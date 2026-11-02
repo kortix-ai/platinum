@@ -3,6 +3,34 @@
 ## Unreleased
 
 ### Added
+- `residential_proxy` in the network config (create and `update_network`): `True`, or
+  `{"country": "us", "bypass": [...]}`. The sandbox's web traffic exits through a residential IP
+  of its own, kept while that residential device stays online.
+- `share_fallback` for a share `node` mount: `vol.share("node", "refuse" | "private")` and
+  `sbx.volumes.attach(path, vol, share="node", share_fallback=...)`. `"refuse"` makes the API answer
+  409 `share_unavailable` instead of mounting a private copy.
+- Mount reads carry `stale` (the volume has a commit the mount did not write and does not show) and
+  `durability` (`"commit"` today).
+
+### Fixed
+- A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
+  https (http only for loopback or an `http://` API you configured), carries no credentials, and
+  sits under the configured API host's parent domain (`api.platinum.dev` <-> `us-east.api.platinum.dev`).
+  Any other value keeps the handle on the configured API, which forwards the call to the owning region.
+  Before, a control plane without `PT_PUBLIC_API_URL` made a `http://localhost` client send its token to
+  `https://api.platinum.dev`. Same on `AsyncPlatinum`.
+- `sandboxes.create(..., wait_for_running=True, wait_timeout_ms=...)` no longer returns
+  a sandbox that is not `running`. The API holds a wait for at most 60 s; past that
+  the SDK now polls until `running` or `wait_timeout_ms` elapses. On the deadline it
+  raises `PlatinumTimeoutError` naming the sandbox and its last state; on a failed,
+  lost or deleted sandbox it raises `PlatinumError` (code `terminal_state`) with the
+  server's error message. `start(wait_for_running=True)` and
+  `stop(wait_for_stopped=True)` behave the same way. Same on `AsyncSandbox`.
+- A waited create/start/stop (and `wait_state`) is bounded by its timeout in total:
+  each poll's request timeout is the time left, and on `AsyncSandbox` the poll is
+  cancelled at the deadline.
+
+### Added
 - `sandbox.expose(port, protocol="tcp")` publishes a raw TCP port (a game server,
   a database, SSH) at `host:public_port`; the result carries `protocol`, `host` and
   `public_port`. A tcp exposure is always public. `proxy_protocol=True` hands the guest a

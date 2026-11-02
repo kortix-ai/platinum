@@ -1,0 +1,134 @@
+{
+  "failedHead": "bd21df737a3de6f29216e8e430c27c18e3b98070",
+  "failedPreview": {
+    "affectedSource": "apps/web/app/layout.tsx",
+    "bun": "1.3.14",
+    "errors": 21,
+    "failedShaNotRerun": true,
+    "module": "@vercel/turbopack-next/internal/font/google/font",
+    "next": "16.2.6",
+    "reportedError": "next/font/google queries have exactly one entry",
+    "url": "https://vercel.com/kortixai/platinum/cDCeeGwr6D2vZNuMyZoosGRXquxt"
+  },
+  "fix": "Self-host the official Inter normal variable font via next/font/local. Preserve --font-inter, 400\u2013600, normal, swap and full Unicode coverage; leave JetBrains Mono unchanged.",
+  "fontSemanticReadback": {
+    "axes": [
+      [
+        "opsz",
+        14.0,
+        14.0,
+        32.0
+      ],
+      [
+        "wght",
+        100.0,
+        400.0,
+        900.0
+      ]
+    ],
+    "cmapHorizontalMetricsAndLayoutVariationTablesExact": true,
+    "glyphs": 2933,
+    "mappedCodepoints": 2849
+  },
+  "kind": "web_build_correctness_fix",
+  "localVerification": {
+    "actualProductionServer": true,
+    "browserTabsClosed": true,
+    "buildExit": 0,
+    "documentation": {
+      "documentWidth": 1440,
+      "fontFamily": "\"IBM Plex Sans\", \"IBM Plex Sans Fallback\", system-ui, sans-serif",
+      "heading": "AI agents",
+      "interVariable": "\"inter\", \"inter Fallback\"",
+      "loadedInter": [
+        {
+          "family": "inter",
+          "status": "unloaded",
+          "weight": "400 600"
+        }
+      ],
+      "localFonts": [
+        {
+          "bytes": 40240,
+          "path": "/_next/static/media/03fc1b4a8d284b5e-s.p.09.f.n_ccld80.woff2"
+        },
+        {
+          "bytes": 40480,
+          "path": "/_next/static/media/70bc3e132a0a741e-s.p.1409xf.ylxg8g.woff2"
+        },
+        {
+          "bytes": 350460,
+          "path": "/_next/static/media/Inter-s.p.0itjch39ot889.woff2"
+        }
+      ],
+      "url": "/docs/agents",
+      "width": 1440
+    },
+    "existingWebTests": {
+      "failed": 0,
+      "passed": 154,
+      "skipped": 0
+    },
+    "hostBun": "1.3.14",
+    "landing": {
+      "documentWidth": 1440,
+      "fontFamily": "inter, \"inter Fallback\", Inter, system-ui, -apple-system, sans-serif",
+      "fontResources": [
+        {
+          "bytes": 350460,
+          "path": "/_next/static/media/Inter-s.p.0itjch39ot889.woff2"
+        }
+      ],
+      "heading": "The sandbox cloud for AI agents.",
+      "inter": [
+        {
+          "status": "loaded",
+          "weight": "400 600"
+        }
+      ],
+      "width": 1440
+    },
+    "mobile": {
+      "documentWidth": 375,
+      "heading": "AI agents",
+      "width": 375
+    },
+    "staticPagesGenerated": 366,
+    "typecheckExit": 0,
+    "visualSurfacesObserved": [
+      "landing1440",
+      "dashboardSignIn1440",
+      "documentation1440",
+      "documentation375"
+    ]
+  },
+  "losslessBenchmarkRoundTrip": {
+    "bundleFilesHashVerified": 291,
+    "independentReplayOfReconstructedBytesEqual": true,
+    "nativeValuesVerified": 8960,
+    "originalEpochBytesReconstructed": 72423956,
+    "sourceIndependentReplay": "2026-10-24-purge-parent-fk-integration.json"
+  },
+  "qualification": {
+    "benchmarkPanelPasswordOrUiChanged": false,
+    "fullFontBytes": 350460,
+    "noLiveAuthenticatedQa": true,
+    "performanceWin": false,
+    "typographyRedesign": false,
+    "webNetworkLatencyImprovementClaimed": false
+  },
+  "source": {
+    "fontTools": "4.61.1",
+    "gitBlob": {
+      "git_blob_oid": "047c92f6e2212473dc436020afed689527076d44",
+      "path": "ofl/inter/Inter[opsz,wght].ttf",
+      "repository": "google/fonts"
+    },
+    "license": "SIL Open Font License 1.1, included",
+    "subset": false,
+    "ttfBytes": 876576,
+    "ttfSha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031",
+    "woff2Bytes": 350460,
+    "woff2Sha256": "13b4cddc57045d40b411008e61588c8f81aa0bd72fe884624831a0ff9c4d159a"
+  }
+}

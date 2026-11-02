@@ -1,0 +1,388 @@
+{
+  "schema_version": 1,
+  "scope": "SDK scratch isolation and trusted PR benchmark launcher only; not full live correctness or Platinum performance",
+  "source": {
+    "pr": 1972,
+    "head": "95e3ea6c6be1218c6031c4f72c389fd71e774e1f",
+    "main_sha": "cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+    "source_archive_sha256": "4c8acf6be8dc060099b0c17dc3790d096be1a750fedbdec7817e5847baa942eb"
+  },
+  "nativeCI": {
+    "pr": {
+      "head": "95e3ea6c6be1218c6031c4f72c389fd71e774e1f",
+      "mode": "pr",
+      "checks": [
+        {
+          "id": 121290441315,
+          "name": "api-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441315"
+        },
+        {
+          "id": 121290441289,
+          "name": "nft-syntax",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441289"
+        },
+        {
+          "id": 121290441269,
+          "name": "go-quality (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441269"
+        },
+        {
+          "id": 121290441257,
+          "name": "mcp",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441257"
+        },
+        {
+          "id": 121290441230,
+          "name": "go-quality (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441230"
+        },
+        {
+          "id": 121290441221,
+          "name": "sdk-py-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441221"
+        },
+        {
+          "id": 121290441206,
+          "name": "edge-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441206"
+        },
+        {
+          "id": 121290441195,
+          "name": "sdk",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441195"
+        },
+        {
+          "id": 121290441194,
+          "name": "route-coverage",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441194"
+        },
+        {
+          "id": 121290441187,
+          "name": "go (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441187"
+        },
+        {
+          "id": 121290441185,
+          "name": "go-quality (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441185"
+        },
+        {
+          "id": 121290441183,
+          "name": "web",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441183"
+        },
+        {
+          "id": 121290441174,
+          "name": "infra-sh",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441174"
+        },
+        {
+          "id": 121290441144,
+          "name": "api-int",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441144"
+        },
+        {
+          "id": 121290441143,
+          "name": "go (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441143"
+        },
+        {
+          "id": 121290441125,
+          "name": "test-guards",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441125"
+        },
+        {
+          "id": 121290441103,
+          "name": "cli",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441103"
+        },
+        {
+          "id": 121290441094,
+          "name": "web-unit",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441094"
+        },
+        {
+          "id": 121290441088,
+          "name": "native-runtime",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441088"
+        },
+        {
+          "id": 121290441087,
+          "name": "api-unit",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441087"
+        },
+        {
+          "id": 121290441049,
+          "name": "go (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290441049"
+        },
+        {
+          "id": 121290441042,
+          "name": "api-coverage",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631330/job/121290441042"
+        },
+        {
+          "id": 121290441034,
+          "name": "gitleaks",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631280/job/121290441034"
+        },
+        {
+          "id": 121290440963,
+          "name": "edge",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40233631263/job/121290440963"
+        },
+        {
+          "id": 121290320554,
+          "name": "Vercel Preview Comments",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://vercel.com/github"
+        }
+      ],
+      "ci_reruns": 0,
+      "workflowSources": [
+        {
+          "git_blob_oid": "e1ed27412f28569e6f5638579b2bc48d44e95e50",
+          "path": ".github/workflows/quality.yml"
+        },
+        {
+          "git_blob_oid": "9ad3563d4993c9543bd735b1dc9b1de2fd29a0ad",
+          "path": ".github/workflows/secret-scan.yml"
+        },
+        {
+          "git_blob_oid": "9b5fa9c34ce907bc7ab0ebd8b02c2f796a1b1378",
+          "path": ".github/workflows/tests.yml"
+        }
+      ],
+      "informationalSkipAuthority": null
+    },
+    "main": {
+      "head": "cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+      "mode": "main",
+      "checks": [
+        {
+          "id": 121292192115,
+          "name": "api-coverage",
+          "status": "completed",
+          "conclusion": "skipped",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292192115"
+        },
+        {
+          "id": 121292191400,
+          "name": "edge-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191400"
+        },
+        {
+          "id": 121292191391,
+          "name": "go-quality (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191391"
+        },
+        {
+          "id": 121292191386,
+          "name": "nft-syntax",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191386"
+        },
+        {
+          "id": 121292191332,
+          "name": "web",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191332"
+        },
+        {
+          "id": 121292191306,
+          "name": "route-coverage",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191306"
+        },
+        {
+          "id": 121292191301,
+          "name": "api-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191301"
+        },
+        {
+          "id": 121292191289,
+          "name": "go-quality (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191289"
+        },
+        {
+          "id": 121292191284,
+          "name": "go-quality (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191284"
+        },
+        {
+          "id": 121292191201,
+          "name": "gitleaks",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214475/job/121292191201"
+        },
+        {
+          "id": 121292191114,
+          "name": "sdk-py-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40234214494/job/121292191114"
+        }
+      ],
+      "ci_reruns": 0,
+      "workflowSources": [
+        {
+          "git_blob_oid": "e1ed27412f28569e6f5638579b2bc48d44e95e50",
+          "path": ".github/workflows/quality.yml"
+        },
+        {
+          "git_blob_oid": "9ad3563d4993c9543bd735b1dc9b1de2fd29a0ad",
+          "path": ".github/workflows/secret-scan.yml"
+        }
+      ],
+      "informationalSkipAuthority": "api-coverage"
+    }
+  },
+  "snapshot": {
+    "sdk_dir": "/opt/platinum-pr-bench/sdk-60d0924f1a5f",
+    "python_prefix": "/opt/platinum-pr-bench/sdk-60d0924f1a5f/py",
+    "python_packages": {
+      "daytona": "0.224.1",
+      "e2b": "2.56.0",
+      "platinum-sdk": "0.5.0"
+    },
+    "node_packages": {
+      "@daytona/sdk": "0.199.0",
+      "e2b": "2.35.0",
+      "@platinum-dev/sdk": "0.9.0",
+      "@platinum-dev/cli": "0.6.0"
+    },
+    "lock_sha256": {
+      "package.json": "b4347188ee5efb810b81154faf6377d65ed7f9b847f4104f7d32cfed780d6579",
+      "bun.lock": "aaccc0873b97c41d47a1bbbb693ea091a0d836f06f304d924003bcb786fbde00"
+    },
+    "only_installed_software_copied": true,
+    "canonical_scripts_copied_or_modified": false,
+    "active_service_configuration_changed": false
+  },
+  "actual_systemd_precedence_smoke": {
+    "systemd_actual_results": [
+      {
+        "variant": "before",
+        "sdk_dir": "/opt/giga-sdk",
+        "exit": 0
+      },
+      {
+        "variant": "unit_environment_only",
+        "sdk_dir": "/opt/giga-sdk",
+        "exit": 0
+      },
+      {
+        "variant": "exec_override",
+        "sdk_dir": "/opt/platinum-pr-bench/sdk-60d0924f1a5f",
+        "exit": 0
+      }
+    ],
+    "shared_environment_file_modified": false,
+    "canonical_sdk_scripts_modified": false,
+    "workloads_started": 0,
+    "actual_loadlab_launcher_smoke": "pending_frozen_source_deployment"
+  },
+  "actual_owned_launcher_smoke": {
+    "actual_owned_run": "ll-20261025T211706-9974",
+    "preset": "api-read-pressure",
+    "state": "running",
+    "actual_runner_pid": 3800151,
+    "actual_frozen_source_verified": true,
+    "actual_sdk_dir": "/opt/platinum-pr-bench/sdk-60d0924f1a5f",
+    "actual_data_epoch_verified": true,
+    "bank_present": false,
+    "native_completed": null,
+    "native_outcomes": null,
+    "all_native_cases_pass_claimed": false,
+    "canonical_sdk_scripts_not_used": true
+  },
+  "full_live_experiment": {
+    "first_attempt_pr": 1968,
+    "first_attempt_result": "FAIL",
+    "corrected_attempt_pr": 1972,
+    "corrected_attempt_result": "FAIL",
+    "all_tests_pass": false,
+    "case_failure_evidence_preserved": true,
+    "default_live_qualification": "not_qualified",
+    "performance_reference": "unavailable",
+    "score": null
+  },
+  "qualification": {
+    "sdk_scratch_isolation_proved": true,
+    "statistical_win": false,
+    "performance_win": false,
+    "fleet_qualified": false,
+    "production_effect_measured": false,
+    "native_reference_qualified": false,
+    "all_live_correctness_passed": false
+  },
+  "limits": [
+    "Actual SDK directory inherited by the real native load-run process; vendor SDK journey execution still awaits the corrected complete cohort.",
+    "No Production or Staging promotion.",
+    "Private GitHub authenticated UI visual not verified."
+  ]
+}

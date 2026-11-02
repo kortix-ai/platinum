@@ -20,20 +20,28 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
 
 // Config configures the daemon.
 type Config struct {
-	DataDir     string // /var/platinum/data/vol (overlays, state)
-	L1Dir       string // /var/platinum/data/vol-blocks
-	L1MaxBytes  int64
-	Store       BlockStore
-	Objects     ObjectStore
-	CP          CPClient
-	Guest       Guest // used by background commits
-	L2          L2    // optional; used per mount when policy.l2 is set
-	Index       IndexBuilder
+	DataDir    string // /var/platinum/data/vol (overlays, state)
+	L1Dir      string // /var/platinum/data/vol-blocks
+	L1MaxBytes int64
+	Store      BlockStore
+	Objects    ObjectStore
+	CP         CPClient
+	Guest      Guest // used by background commits
+	L2         L2    // optional; used per mount when policy.l2 is set
+	Index      IndexBuilder
+	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
+	// such a mount commits whole blocks, which its volume reads as well.
+	Chunks ChunkWriter
+	// Packs reads and writes format 3 locators and reads blocks out of
+	// packs (packed.go). Without it a format 3 mount reads its blocks
+	// through their recipes and writes no locators.
+	Packs       PackStore
 	Journal     JournalReplayer
 	Backend     string // "ublk"
 	Parallelism int
@@ -47,9 +55,95 @@ type Config struct {
 	// Lane tags a context so the store queues its requests fairly per lane
 	// (volimg.WithLane). Optional.
 	Lane func(ctx context.Context, lane string) context.Context
+	// Format tags a context with the volume format its block reads are for
+	// (volimg.WithFormat), so a format 2 volume's look for recipes first.
+	// Optional.
+	Format func(ctx context.Context, format int) context.Context
+	// Progress has fn called for each storage request under ctx that gets
+	// its answer (volimg.WithProgress): a commit's deadline follows it.
+	// Optional.
+	Progress func(ctx context.Context, fn func()) context.Context
 	// CacheAdmit is asked before a block enters the block cache (L1); a
 	// refusal serves the block without keeping it. Optional.
 	CacheAdmit func() bool
+	// DeviceLost fails the VM of a sandbox whose volume device did not come
+	// back after a daemon restart: the guest's disk would never answer
+	// again. Optional.
+	DeviceLost func(sandboxID string)
+	// Hold gives a commit try one hold of the host's commit memory
+	// (volimg.WithCommitHold): its index build and chunk write charge it,
+	// and release gives it back and returns the most it held. It fails
+	// busy (retried) when the host's other commits hold the memory the try
+	// needs. Optional.
+	Hold func(ctx context.Context, r HoldReq) (context.Context, func() int64, error)
+	// JournalMemory charges a try's journal allocations before they happen;
+	// negative n releases memory no longer owned. A refused charge must not
+	// leave a debit. Optional, like Hold (tests may use an unpooled daemon).
+	JournalMemory func(ctx context.Context, n int64) error
+}
+
+// HoldReq is what a commit try asks of the host's commit memory.
+type HoldReq struct {
+	// Since is the commit's first try: past the pool, the youngest
+	// commit gives way.
+	Since time.Time
+	// Need is the most the commit's earlier tries held.
+	Need int64
+	// Blocks are the dirty blocks a format 2 or 3 commit will chunk.
+	Blocks int
+	// Whole: they are stored whole (format 3), one chunk each.
+	Whole bool
+}
+
+// startMountDevice brings up a mount's block device (Mount.startDevice); a
+// test serves mounts without ublk.
+var startMountDevice = func(m *Mount, recover bool) error { return m.startDevice(recover) }
+
+// The kernel calls startDevice makes on a recovery; a test fakes them.
+var (
+	ublkGetInfo      = ublk.GetInfo
+	ublkRecover      = ublk.Recover
+	ublkCreate       = ublk.Create
+	ublkDeleteWithin = ublk.DeleteWithin
+)
+
+// deviceRecoverWait bounds the wait for a device's previous server to let it
+// go after a daemon restart. A daemon killed while its threads sit in
+// uninterruptible I/O on a saturated disk takes far longer than the 10 s
+// recovery used to allow.
+var deviceRecoverWait = 5 * time.Minute
+
+// deviceInfoRetry spaces the retries of a device's state read (or of its
+// recovery) that failed for a reason other than the device's own state.
+var deviceInfoRetry = time.Second
+
+// errDeviceNotRecovered: an open mount's device did not come back. Its VM
+// still holds it, so it is not replaced: the mount is reported lost (the
+// volume is its last commit) and its VM is failed (Config.DeviceLost).
+var errDeviceNotRecovered = errors.New("vold: the guest's device could not be recovered")
+
+// unrecoveredMarker, in a mount's directory, marks a mount whose device did
+// not come back: no later Recover revives it, and its directory goes once the
+// control plane has heard and the device is gone (retireUnrecovered).
+const unrecoveredMarker = "unrecovered"
+
+// unrecoveredPoll spaces the checks of retireUnrecovered.
+var unrecoveredPoll = 10 * time.Second
+
+// format tags ctx with the volume format reads under it are for.
+func (d *Daemon) format(ctx context.Context, format int) context.Context {
+	if d.cfg.Format == nil || format <= 0 {
+		return ctx
+	}
+	return d.cfg.Format(ctx, format)
+}
+
+// hold gives ctx a hold of the host's commit memory (Config.Hold).
+func (d *Daemon) hold(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
+	if d.cfg.Hold == nil {
+		return ctx, func() int64 { return 0 }, nil
+	}
+	return d.cfg.Hold(ctx, r)
 }
 
 // lane tags ctx with a store lane.
@@ -68,12 +162,23 @@ type Daemon struct {
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
+	// opening: the generations an Open is in progress for (lockOpen).
+	opening map[string]chan struct{}
+
+	// retiring: the retireUnrecovered goroutines.
+	retiring sync.WaitGroup
 
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
 	raSem   chan struct{}
+	packs   packState // format 3 reads (packed.go)
 	l2      *l2Tier
 	s3Queue chan fastAckPut
+
+	// metaSem bounds the metadata prefetches in flight (metaprefetch.go;
+	// nil: none), and metaPrefetched counts the blocks they brought in.
+	metaSem        chan struct{}
+	metaPrefetched atomic.Int64
 
 	// Fast-acked commits whose blocks still wait for S3, and the flushed
 	// blocks not yet reported (fastack.go).
@@ -85,6 +190,13 @@ type Daemon struct {
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string
 
+	// replicas are the node replicas this host mounts (replica.go); nil
+	// until EnableReplicas.
+	replicas atomic.Pointer[replicaSet]
+
+	// shares serves node shares into guests (shares.go).
+	shares *Shares
+
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
 	commitUploads atomic.Int64
@@ -93,9 +205,19 @@ type Daemon struct {
 	devNearLimit atomic.Bool
 	wb           *writeBehind
 
+	// idx: commits accepted without their file index, indexed behind
+	// (asyncindex.go).
+	idx     *indexQueue
+	idxOnce sync.Once
+	// idxManual (tests): no index workers; the test runs the queue.
+	idxManual bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
+
+// Shares is the daemon's node share server (shares.go).
+func (d *Daemon) Shares() *Shares { return d.shares }
 
 // New builds the daemon. Call Recover before serving new mounts.
 func New(cfg Config) (*Daemon, error) {
@@ -131,8 +253,8 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
-		metaQ: make(chan string, 1024)}
+		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
 	for i := 0; i < 16; i++ {
@@ -237,6 +359,13 @@ func (d *Daemon) mountDir(id string, gen int) string {
 
 // Open creates (or reattaches to) a mount's device. The device is lazy: it
 // is ready as soon as the image map is loaded, at any volume size.
+//
+// Opens of one generation run one at a time. A host that gave up on an Open
+// (its reopen waits out the closed generation's commit in flight, which can
+// outlast the host's deadline) retries it, and the retry used to load a
+// second Mount over the same directory while the first Open went on to load
+// a third: two commit loops over one set of overlays, a guest booted on
+// either, a leaked device.
 func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	if spec.MountID == "" || spec.Generation <= 0 || spec.JailDir == "" {
 		return nil, fmt.Errorf("vold open: mountId, generation and jailDir are required")
@@ -245,50 +374,141 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		return nil, err
 	}
 	key := mountKey(spec.MountID, spec.Generation)
-	d.mu.Lock()
-	if m := d.mounts[key]; m != nil && !m.closed.Load() {
-		d.mu.Unlock()
-		if err := m.ensureNode(); err != nil {
-			return nil, err
-		}
-		return m, nil
+	release, err := d.lockOpen(ctx, key)
+	if err != nil {
+		return nil, err
 	}
-	if m := d.mounts[key]; m != nil && m.closed.Load() {
-		if spec.Restore && !m.restorable() {
+	m, next, err := d.openGated(ctx, spec, key, release)
+	if next != nil {
+		// Another generation: its own gate (this one is released).
+		return d.Open(ctx, *next)
+	}
+	return m, err
+}
+
+// lockOpen takes the open gate of one generation, waiting under ctx for an
+// Open of it in progress. The returned func releases it.
+func (d *Daemon) lockOpen(ctx context.Context, key string) (func(), error) {
+	for {
+		d.mu.Lock()
+		if d.opening == nil {
+			d.opening = map[string]chan struct{}{}
+		}
+		busy := d.opening[key]
+		if busy == nil {
+			ch := make(chan struct{})
+			d.opening[key] = ch
 			d.mu.Unlock()
-			return nil, ErrNotRestorable
+			return sync.OnceFunc(func() {
+				d.mu.Lock()
+				delete(d.opening, key)
+				d.mu.Unlock()
+				close(ch)
+			}), nil
+		}
+		d.mu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// reopenParkFor is how long a reopen whose caller gave up leaves the closed
+// generation parked for the caller's retry before the Mount gets its commit
+// loop back (parkReopen).
+var reopenParkFor = 2 * time.Minute
+
+// openGated is Open under the generation's gate; release frees the gate,
+// which it does before it returns unless a wait it started goes on (see
+// quiesce). next is a fallback generation for the caller to open instead.
+func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, release func()) (_ *Mount, next *MountSpec, _ error) {
+	keep := false
+	defer func() {
+		if !keep {
+			release()
+		}
+	}()
+	d.mu.Lock()
+	old := d.mounts[key]
+	if old != nil && !old.closed.Load() {
+		d.mu.Unlock()
+		if err := old.ensureNode(); err != nil {
+			return nil, nil, err
+		}
+		return old, nil, nil
+	}
+	if old != nil {
+		if spec.Restore && !old.restorable() {
+			d.mu.Unlock()
+			return nil, nil, ErrNotRestorable
 		}
 		// A closed-but-unflushed generation is reopened with its overlays.
-		m.reopened.Store(true)
-		m.stashAdopt()
-		delete(d.mounts, key)
-		d.mu.Unlock()
-		m.stopLoop()
-	} else {
-		d.mu.Unlock()
+		// The closed Mount stays registered until its replacement is
+		// published, fenced off meanwhile (reopened): it reports nothing,
+		// starts no commit, is never retired, and every RPC for it is
+		// answered "retry".
+		old.reopened.Store(true)
+		old.reopenSeq++
+	}
+	d.mu.Unlock()
+	if old != nil {
+		if err := d.quiesce(ctx, old, key, release); err != nil {
+			keep = true // the gate goes with the wait
+			return nil, nil, err
+		}
+		// Its adoption records go to the new Mount as the try just waited
+		// out left them: one that landed settled some (a copy stashed
+		// before it would bring them back).
+		adoptStash.Delete(old.adoptStashKey())
+		old.stashAdopt()
+		// The base.bin write queued behind its last commit lands before the
+		// load reads it, and from here the directory is the new Mount's:
+		// nothing of the old one writes to it.
+		old.baseWG.Wait()
+		old.superseded.Store(true)
 	}
 	dir := d.mountDir(spec.MountID, spec.Generation)
 	var m *Mount
 	var err error
 	_, serr := os.Stat(filepath.Join(dir, "state.json"))
+	if serr != nil && old != nil {
+		d.mu.Lock()
+		if d.mounts[key] == old {
+			delete(d.mounts, key)
+		}
+		d.mu.Unlock()
+	}
 	if serr != nil && spec.Reopen {
 		if spec.Fallback == nil || spec.Fallback.Reopen || spec.Fallback.MountID != spec.MountID || spec.Fallback.Generation <= spec.Generation {
-			return nil, ErrGenerationGone
+			return nil, nil, ErrGenerationGone
 		}
 		log.Printf("[vold] %s: the unflushed generation is gone; opening generation %d at %s", key, spec.Fallback.Generation, spec.Fallback.Commit.CommitID)
-		next := spec
-		next.VolMount = *spec.Fallback
-		return d.Open(ctx, next)
+		n := spec
+		n.VolMount = *spec.Fallback
+		return nil, &n, nil
+	}
+	// undo puts the generation back as it was after a failed reopen: the old
+	// Mount keeps retrying its commit. Without one (nothing was registered),
+	// the directory is recovered as a restart would.
+	undo := func() {
+		if old != nil {
+			d.reinstate(old)
+		} else if rm, rerr := d.recoverOne(dir); rerr != nil || rm == nil {
+			log.Printf("[vold] %s: reload after a failed reopen: %v", key, rerr)
+		}
 	}
 	if serr == nil {
 		m, err = d.load(dir)
+		if err != nil && old != nil {
+			d.reinstate(old)
+			return nil, nil, err
+		}
 		if err == nil && spec.Restore && !m.restorable() {
 			m.closeFiles()
-			// Put the mount back as it was: it keeps retrying its commit.
-			if rm, rerr := d.recoverOne(dir); rerr != nil || rm == nil {
-				log.Printf("[vold] %s: reload after a refused restore: %v", key, rerr)
-			}
-			return nil, ErrNotRestorable
+			undo()
+			return nil, nil, ErrNotRestorable
 		}
 		if err == nil {
 			// A new VM: one not restored from a memory image booted cold.
@@ -298,23 +518,42 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 			m.stMu.Unlock()
 			if rerr != nil {
 				m.closeFiles()
-				if rm, lerr := d.recoverOne(dir); lerr != nil || rm == nil {
-					log.Printf("[vold] %s: reload after a failed reopen: %v", key, lerr)
-				}
-				return nil, fmt.Errorf("vold: reopen %s: %w", key, rerr)
+				undo()
+				return nil, nil, fmt.Errorf("vold: reopen %s: %w", key, rerr)
 			}
 		}
 	} else {
 		m, err = d.create(ctx, dir, spec)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := m.startDevice(false); err != nil {
-		m.closeFiles()
-		return nil, err
+	if err := startMountDevice(m, false); err != nil {
+		m.abandon(false) // a device it created before failing goes too
+		if old != nil {
+			d.reinstate(old)
+		}
+		return nil, nil, err
 	}
+	m.publishView() // before it is served: /v1/stats never waits for its state lock
 	d.mu.Lock()
+	if cur := d.mounts[key]; cur != nil && cur != old {
+		d.mu.Unlock()
+		m.abandon(true)
+		if old != nil {
+			d.parkReopen(old, key)
+		}
+		return nil, nil, fmt.Errorf("vold: open %s: another Mount holds the generation", key)
+	}
+	if old != nil && ctx.Err() != nil {
+		// The caller gave up on the reopen (and retries): a Mount published
+		// now would be one nobody attaches, beside the one the retry opens.
+		// A fresh Open is published as it always was; its retry reattaches.
+		d.mu.Unlock()
+		m.abandon(false)
+		d.parkReopen(old, key)
+		return nil, nil, ctx.Err()
+	}
 	d.mounts[key] = m
 	var stale []*Mount
 	for _, o := range d.mounts {
@@ -325,13 +564,150 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		}
 	}
 	d.mu.Unlock()
+	if old != nil {
+		// A commit queued on the old Mount as its loop stopped: answered,
+		// not left waiting for its ctx.
+		for drained := false; !drained; {
+			select {
+			case w := <-old.commitCh:
+				w.done <- commitOutcome{err: ErrClosed}
+			default:
+				drained = true
+			}
+		}
+	}
 	m.startLoop()
+	if serr != nil && traceable(spec) {
+		m.startBootTrace()
+	}
+	if d.packed(spec.Policy.Format) {
+		go d.warmLocators(m.org(), m.ls.Load().base)
+	}
+	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
+		go d.prewarmOpened(spec.VolMount)
+	}
 	for _, o := range stale {
 		log.Printf("[vold] %s: dropping the kept view of %s", key, o.key())
 		o.stopLoop()
 		d.retire(o)
 	}
-	return m, nil
+	return m, nil, nil
+}
+
+// quiesce stops a closed Mount's commit loop for a reopen and waits, under
+// ctx, until neither the loop nor a commit outside it (a stop's flush, a
+// merge follower's resubmit) nor its Close runs on it; none starts after
+// (reopened). A Close still stopping the device would remove the node the
+// reopen creates at the same path, and write its state over the new
+// Mount's. When
+// ctx ends first the wait goes on behind, with the open gate, and the
+// generation is parked for the caller's retry (parkReopen).
+func (d *Daemon) quiesce(ctx context.Context, m *Mount, key string, release func()) error {
+	m.closeStop()
+	done := m.loopDone
+	idle := make(chan struct{})
+	go func() {
+		if done != nil {
+			<-done
+		}
+		m.commitMu.Lock()
+		m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+		m.closeMu.Lock()
+		m.closeMu.Unlock() //nolint:staticcheck // and a Close in progress
+		close(idle)
+	}()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+	}
+	log.Printf("[vold] %s: the reopen's caller gave up waiting for the commit in flight (%v); the generation is kept for its retry", key, context.Cause(ctx))
+	go func() {
+		<-idle
+		d.parkReopen(m, key)
+		release()
+	}()
+	return ctx.Err()
+}
+
+// parkReopen leaves a closed Mount whose reopen failed for want of time as
+// it is, loop stopped, for the caller's retry: that retry loads it at once,
+// at whatever its last commit landed. Restarted at once, the loop would take
+// up the commit again and the retry would wait it out once more, or retire
+// a generation that settled, and the retry would open the next one at the
+// head its caller read before (without the writes that just landed). If no
+// Open takes it within reopenParkFor, the Mount gets its loop back.
+func (d *Daemon) parkReopen(m *Mount, key string) {
+	m.superseded.Store(false)
+	if err := m.makeDurable(); err != nil { // a load may have rewritten its state
+		log.Printf("[vold] %s make the parked generation durable: %v", key, err)
+	}
+	d.mu.Lock()
+	seq := m.reopenSeq
+	d.mu.Unlock()
+	time.AfterFunc(reopenParkFor, func() {
+		release, err := d.lockOpen(d.ctx, key)
+		if err != nil {
+			return
+		}
+		defer release()
+		d.mu.Lock()
+		mine := d.mounts[key] == m && m.reopenSeq == seq && m.reopened.Load()
+		d.mu.Unlock()
+		if mine {
+			log.Printf("[vold] %s: no retry reopened the parked generation; it resumes its commit", key)
+			d.reinstate(m)
+		}
+	})
+}
+
+// reinstate gives a closed Mount whose reopen did not happen its commit loop
+// back. Its state is written closed and durable again: a reload may have
+// rewritten it (reopenLocked clears Closed and Synced), and no guest ran on
+// the overlays since the close made them durable. Its reports resume with
+// one now: those it held back while reopened include a landing's.
+// Callers hold the generation's open gate.
+func (d *Daemon) reinstate(m *Mount) {
+	m.superseded.Store(false)
+	if err := m.makeDurable(); err != nil {
+		log.Printf("[vold] %s make the reinstated generation durable: %v", m.key(), err)
+	}
+	// It kept its adoption records; the copy stashed for the reopen goes.
+	adoptStash.Delete(m.adoptStashKey())
+	m.runLoop()
+	d.mu.Lock()
+	m.reopened.Store(false)
+	d.mu.Unlock()
+	go m.reportClosed()
+}
+
+// abandon tears down a Mount built by an Open that does not publish it: its
+// device (when started) and its overlays' files. Its directory stays, with
+// no device id: the kernel hands a freed id to the next device it creates,
+// another mount's, and a later load of the directory would delete that
+// device (or recover it onto these overlays). shared: another Mount holds
+// the generation, and its node and state are left alone.
+func (m *Mount) abandon(shared bool) {
+	if m.dev != nil {
+		if err := stopDevice(m.dev); err != nil {
+			log.Printf("[vold] %s stop the unpublished device: %v", m.key(), err)
+		}
+		m.dev = nil
+	}
+	if !shared {
+		if m.device.NodePath != "" {
+			_ = os.Remove(m.device.NodePath)
+		}
+		m.stMu.Lock()
+		if m.st.DevID >= 0 {
+			m.st.DevID = -1
+			if err := m.saveStateLocked(); err != nil {
+				log.Printf("[vold] %s clear the unpublished device id: %v", m.key(), err)
+			}
+		}
+		m.stMu.Unlock()
+	}
+	m.closeFiles()
 }
 
 func validID(id string) error {
@@ -360,6 +736,15 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	}
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID
+	}
+	// A root disk is built with room for its filesystem to grow online
+	// (VolMount.DeviceBytes). Here, before any epoch exists, so every
+	// overlay and bitmap is sized from the grown base.
+	if spec.Root && m.st.writable() && spec.DeviceBytes > img.SizeBytes {
+		from := img.SizeBytes
+		img.growTo(spec.DeviceBytes)
+		m.st.DeviceBytes = img.SizeBytes
+		log.Printf("[vold] %s: root disk device %d -> %d MiB (the filesystem grows into it online)", spec.MountID, from>>20, img.SizeBytes>>20)
 	}
 	ls := &layerSet{base: img}
 	if m.st.writable() {
@@ -414,6 +799,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		}
 		e.commitID = r.CommitID
 		e.crash = r.Crash
+		e.firstWrite.Store(r.FirstWrite)
 		switch r.State {
 		case epActive:
 			if ls.active != nil { // two actives: the older one is frozen
@@ -449,6 +835,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		m.st.NextEpoch++
 	}
 	m.st.Epochs = recs
+	cleanJournals(dir, m.org(), m.st.VolumeID, recs)
 	m.ls.Store(ls)
 	return m, m.saveState()
 }
@@ -489,6 +876,7 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: base.bin holds %.12s, the state's base is %.12s, and its image cannot be read: %w", dir, tag, st.BaseRef.ImageSha, err)
 		}
+		img.growTo(st.DeviceBytes)
 		log.Printf("[vold] %s: base.bin was behind the last commit; rebuilt from image %.12s", dir, st.BaseRef.ImageSha)
 		if err := writeBase(dir, img, st.BaseRef.ImageSha, false); err != nil {
 			return nil, err
@@ -499,7 +887,12 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 	if err != nil {
 		return nil, err
 	}
-	return unmarshalImageMap(bb, desc)
+	m, err := unmarshalImageMap(bb, desc)
+	if err != nil {
+		return nil, err
+	}
+	m.growTo(st.DeviceBytes)
+	return m, nil
 }
 
 // loadImage reads image.json and its map segments, through the local caches.
@@ -662,6 +1055,27 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 	}()
 }
 
+// prefetchAt is prefetch for block blk of base of a format 3 mount: through
+// its pack, and the rest of the pack with it (packAhead).
+func (d *Daemon) prefetchAt(org string, base *ImageMap, blk int64, sha Sha) {
+	h := sha.String()
+	if d.l1.Has(org, h) || !d.l1.admits() {
+		return
+	}
+	select {
+	case d.raSem <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-d.raSem }()
+		_ = safely(func() error {
+			_, err := d.l1.Ensure(d.ctx, org, h, d.fetchAt(org, base, blk, sha, false))
+			return err
+		})
+	}()
+}
+
 // ---- devices ----
 
 // startDevice creates or recovers the ublk device and its block node.
@@ -673,15 +1087,42 @@ func (m *Mount) startDevice(recover bool) error {
 	devID := m.st.DevID
 	m.stMu.Unlock()
 	if devID >= 0 {
-		info, ierr := ublk.GetInfo(devID)
+		// One bound for the whole recovery of this device: reading its
+		// state and waiting for its previous server to let it go.
+		deadline := time.Now().Add(deviceRecoverWait)
+		info, ierr := ublkGetInfo(devID)
+		for recover && ierr != nil && !errors.Is(ierr, ublk.ErrNoDevice) && time.Now().Before(deadline) {
+			// The control file not answering (fd pressure, EINTR) is no
+			// proof the device is gone: it may still be the VM's.
+			log.Printf("[vold] %s read dev %d: %v; retrying", m.key(), devID, ierr)
+			time.Sleep(deviceInfoRetry)
+			info, ierr = ublkGetInfo(devID)
+		}
 		switch {
 		case ierr == nil && info.State != ublk.StateDead && int64(info.Flags)&ublk.FUserRecovery != 0 && recover:
-			dev, err = ublk.Recover(devID, m.handle, 10*time.Second)
-			if err != nil {
-				log.Printf("[vold] %s recover dev %d: %v; re-creating", m.key(), devID, err)
-				m.dropDevice(devID)
-				dev = nil
+			// An open mount's VM holds this device. A new one would be a disk
+			// the guest never sees, and the one it has would stay unserved:
+			// its I/O fails from then on. So the old device is waited for
+			// (its previous server can take minutes to exit), and never
+			// replaced.
+			t0 := time.Now()
+			for {
+				dev, err = ublkRecover(devID, m.handle, max(time.Until(deadline), 0))
+				if err == nil || errors.Is(err, ublk.ErrNotQuiesced) || errors.Is(err, ublk.ErrDeviceDead) || !time.Now().Before(deadline) {
+					break
+				}
+				log.Printf("[vold] %s recover dev %d: %v; retrying", m.key(), devID, err)
+				time.Sleep(deviceInfoRetry)
 			}
+			if err != nil {
+				log.Printf("[vold] %s recover dev %d: %v; leaving it to its VM", m.key(), devID, err)
+				return fmt.Errorf("%w: dev %d: %v", errDeviceNotRecovered, devID, err)
+			}
+			if took := time.Since(t0); took > 10*time.Second {
+				log.Printf("[vold] %s recovered dev %d after %s", m.key(), devID, took.Round(time.Millisecond))
+			}
+		case recover && ierr != nil && !errors.Is(ierr, ublk.ErrNoDevice):
+			return fmt.Errorf("%w: dev %d: %v", errDeviceNotRecovered, devID, ierr)
 		case ierr == nil:
 			// A live device this process does not serve, or a dead one:
 			// nothing else may own it, so replace it.
@@ -689,7 +1130,7 @@ func (m *Mount) startDevice(recover bool) error {
 		}
 	}
 	if dev == nil {
-		dev, err = ublk.Create(ublk.Config{DevID: -1, Queues: m.d.cfg.Queues, Depth: m.d.cfg.Depth, MaxIO: m.d.cfg.MaxIO,
+		dev, err = ublkCreate(ublk.Config{DevID: -1, Queues: m.d.cfg.Queues, Depth: m.d.cfg.Depth, MaxIO: m.d.cfg.MaxIO,
 			Size: size, ReadOnly: !m.st.writable(), Recovery: true}, m.handle)
 		m.d.checkDeviceHeadroom()
 		if err != nil {
@@ -743,7 +1184,7 @@ const deviceDeleteWait = 5 * time.Second
 // forever, the agent killed the unanswering daemon every 60 s, and no mount
 // on the host came back. The new device gets a fresh id either way.
 func (m *Mount) dropDevice(id int) {
-	if err := ublk.DeleteWithin(id, deviceDeleteWait); err != nil {
+	if err := ublkDeleteWithin(id, deviceDeleteWait); err != nil {
 		log.Printf("[vold] %s: delete old dev %d: %v; leaving it and creating a new one", m.key(), id, err)
 	}
 }
@@ -788,9 +1229,21 @@ func (m *Mount) closeFiles() {
 // server died are quiesced by the kernel and re-attached with user recovery,
 // so the guest sees only latency. State from an earlier boot is discarded:
 // a host reset loses uncommitted data by contract.
+//
+// Mounts recover in parallel: a device whose previous server is still exiting
+// is waited for (up to deviceRecoverWait) without holding up the others.
+// Recover returns once every mount is back or given up on; until then the
+// daemon answers only its liveness and configuration calls (Server.SetRecovering),
+// so no caller reads a mount still recovering as absent.
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
+	// Late indexes first: they read committed images, never a mount.
+	d.RecoverIndexJobs()
 	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
-	var out []*Mount
+	var (
+		mu  sync.Mutex
+		out []*Mount
+		wg  sync.WaitGroup
+	)
 	for _, id := range ids {
 		gens, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
 		for _, g := range gens {
@@ -799,20 +1252,89 @@ func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 				_ = os.RemoveAll(dir)
 				continue
 			}
-			m, err := d.recoverOne(dir)
-			if err != nil {
-				log.Printf("[vold] recover %s: %v", dir, err)
+			if _, err := os.Stat(filepath.Join(dir, unrecoveredMarker)); err == nil {
+				// A mount an earlier daemon gave up on: never revived.
+				d.retiring.Add(1)
+				go d.retireUnrecovered(dir)
 				continue
 			}
-			if m != nil {
-				out = append(out, m)
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m, err := d.recoverOne(dir)
+				if err != nil {
+					log.Printf("[vold] recover %s: %v", dir, err)
+					return
+				}
+				if m != nil {
+					mu.Lock()
+					out = append(out, m)
+					mu.Unlock()
+				}
+			}()
 		}
+	}
+	wg.Wait()
+	for _, id := range ids {
 		if rest, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts", id.Name())); len(rest) == 0 {
 			_ = os.Remove(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
 	return out, nil
+}
+
+// unrecovered gives up on a mount whose device did not come back: the mount
+// is marked so that no later Recover revives it, its VM is failed (the guest's
+// disk never answers again), and the control plane hears it lost, which keeps
+// the row for the sandbox's next start to remount at head.
+func (d *Daemon) unrecovered(dir string, st mountState, cause error) {
+	if err := writeFileDurable(filepath.Join(dir, unrecoveredMarker), []byte(cause.Error())); err != nil {
+		log.Printf("[vold] %s/g%d: mark unrecovered: %v", st.MountID, st.Generation, err)
+	}
+	if d.cfg.DeviceLost != nil && st.SandboxID != "" && !IsReplicaOwner(st.SandboxID) {
+		d.cfg.DeviceLost(st.SandboxID)
+	}
+	d.retiring.Add(1)
+	go d.retireUnrecovered(dir)
+}
+
+// retireUnrecovered reports an unrecovered mount lost and removes its
+// directory once the control plane has the report and its device is gone.
+// A report that does not get through leaves the directory for the next
+// daemon to try again.
+func (d *Daemon) retireUnrecovered(dir string) {
+	defer d.retiring.Done()
+	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	var st mountState
+	if err != nil || json.Unmarshal(b, &st) != nil {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	cause, _ := os.ReadFile(filepath.Join(dir, unrecoveredMarker))
+	if !d.reportEnd(st.MountID, st.Generation, MountReport{State: "lost", Generation: st.Generation,
+		Error: "the volume's device could not be recovered after a daemon restart; uncommitted data is gone: " + strings.TrimSpace(string(cause))}) {
+		return
+	}
+	for st.DevID >= 0 {
+		info, err := ublkGetInfo(st.DevID)
+		if errors.Is(err, ublk.ErrNoDevice) {
+			break
+		}
+		// Deleted once its previous server is gone (a device it still
+		// serves cannot be): the VM it was for has been failed.
+		if err == nil && info.State != ublk.StateLive && ublkDeleteWithin(st.DevID, deviceDeleteWait) == nil {
+			break
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-time.After(unrecoveredPoll):
+		}
+	}
+	log.Printf("[vold] %s/g%d: unrecovered mount retired", st.MountID, st.Generation)
+	_ = os.RemoveAll(dir)
+	_ = os.Remove(filepath.Dir(dir)) // only if empty
 }
 
 func (d *Daemon) recoverOne(dir string) (*Mount, error) {
@@ -862,13 +1384,17 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 		m.stMu.Unlock()
 	}
 	if !m.st.Closed {
-		if err := m.startDevice(true); err != nil {
+		if err := startMountDevice(m, true); err != nil {
 			m.closeFiles()
+			if errors.Is(err, errDeviceNotRecovered) {
+				d.unrecovered(dir, m.st, err)
+			}
 			return nil, err
 		}
 	} else {
 		m.closed.Store(true)
 	}
+	m.publishView()
 	d.mu.Lock()
 	d.mounts[m.key()] = m
 	d.mu.Unlock()
@@ -881,6 +1407,12 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 func (d *Daemon) Shutdown() {
 	for _, m := range d.All() {
 		m.freezeMu.Lock() // never leave mid-freeze
+	}
+	// A replica's host filesystem frozen past its commit (a thaw that
+	// failed and waits for its watchdog) must not outlive this process: the
+	// watchdog goes with it.
+	if rs := d.replicas.Load(); rs != nil {
+		rs.thawAll()
 	}
 	d.cancel()
 }

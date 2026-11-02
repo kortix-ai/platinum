@@ -24,7 +24,7 @@
 // change a test that states why.
 
 import { test, expect, describe } from 'bun:test';
-import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
+import { buildForwardHeaders, buildForwardHeadersWs, isInternalEdgeHeader } from './forwardHeaders';
 
 const TARGET = { port: 9099, shortId: '01kz7e5bz35hgm46b8p8sxacme' };
 const HOST = '9099-01kz7e5bz35hgm46b8p8sxacme.eu-west.sbx.platinum.dev';
@@ -116,6 +116,92 @@ describe('what must reach the app untouched', () => {
     expect(out['cookie']).toBe('sid=xyz');
     expect(out['origin']).toBe('https://app.example');
     expect(out['sec-websocket-protocol']).toBe('chat');
+  });
+});
+
+describe('platform-internal headers never reach the guest', () => {
+  // The route hint is the one that matters: it is a signed credential carrying
+  // an internal IP + org id + exposure map. A guest that could read its own copy
+  // could replay it to the host edge once that internal IP was recycled to
+  // another tenant. Measured live on dev 2026-10-20: every one of these arrived
+  // at an echo server behind a real preview URL before this strip.
+  const internal = {
+    'x-pt-route': 'eyJpZCI6InNieF94In0',
+    'x-pt-route-sig': 'c2lnbmF0dXJl',
+    'x-pt-peer-ip': '203.0.113.9',
+    'x-pt-token': 'tok.mac',
+    'x-pt-preview-token': 'tok.mac',
+    'x-pt-tcp': '1',
+    'x-pt-client': '203.0.113.9 51000',
+    'x-pt-dst': '198.51.100.1 443',
+    'x-daytona-preview-token': 'tok.mac',
+  };
+
+  test('the HTTP path strips the signed route hint and every other x-pt-* header', () => {
+    const out = buildForwardHeaders(req(internal), HOST, TARGET, IP);
+    for (const h of Object.keys(internal)) expect(out.get(h), `${h} leaked to the guest`).toBeNull();
+  });
+
+  test('a future x-pt-* header is stripped by the prefix, no edit needed here', () => {
+    const out = buildForwardHeaders(req({ 'x-pt-something-new': 'v' }), HOST, TARGET, IP);
+    expect(out.get('x-pt-something-new')).toBeNull();
+  });
+
+  test('x-forwarded-* is NOT treated as internal — it is the guest-facing contract', () => {
+    expect(isInternalEdgeHeader('x-forwarded-for')).toBe(false);
+    expect(isInternalEdgeHeader('x-forwarded-proto')).toBe(false);
+    const out = buildForwardHeaders(req({ 'x-pt-route': 'x', 'x-forwarded-proto': 'https' }), HOST, TARGET, IP);
+    expect(out.get('x-forwarded-proto')).toBe('https');
+    expect(out.get('x-forwarded-for')).toBe(IP);
+  });
+
+  test('the WebSocket path never carries an internal header, even if asked to', () => {
+    const out = buildForwardHeadersWs(req({ ...internal, cookie: 'a=1' }), HOST, IP,
+      ['cookie', 'x-pt-route', 'x-pt-token']);
+    expect(out['cookie']).toBe('a=1');
+    expect(out['x-pt-route']).toBeUndefined();
+    expect(out['x-pt-token']).toBeUndefined();
+  });
+
+  test('isInternalEdgeHeader is case-insensitive', () => {
+    expect(isInternalEdgeHeader('X-PT-Route')).toBe(true);
+    expect(isInternalEdgeHeader('X-Daytona-Preview-Token')).toBe(true);
+  });
+});
+
+describe('the platform session never reaches the guest (C1)', () => {
+  // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
+  // it to every preview. Measured on Dev 2026-10-22 with a header-echo guest:
+  // this exact Cookie header arrived verbatim. The guest is whoever owns the
+  // sandbox, so it was a cross-org account takeover by sending someone a link.
+  const SIGNED_IN = '__Secure-pt.session_token=FAKE-VICTIM-TOKEN.sig; __Secure-pt.session_data=FAKE; theirs=1';
+
+  test('HTTP: the session cookies are dropped and the app\'s cookie arrives', () => {
+    const out = buildForwardHeaders(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, TARGET, IP);
+    expect(out.get('cookie')).toBe('theirs=1');
+    expect(buildForwardHeaders(req({ cookie: SIGNED_IN }), HOST, TARGET, IP).get('cookie')).toBe('theirs=1');
+  });
+
+  test('HTTP: a request carrying only platform cookies reaches the guest with no Cookie header', () => {
+    const out = buildForwardHeaders(req({ cookie: '__Secure-pt.session_token=X; __Secure-pt.session_data=Y' }), HOST, TARGET, IP);
+    expect(out.has('cookie')).toBe(false);
+  });
+
+  test('WebSocket: the same rule on the path that carries a plain object', () => {
+    expect(buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, IP)['cookie']).toBe('theirs=1');
+    expect(buildForwardHeadersWs(req({ cookie: SIGNED_IN }), HOST, IP)['cookie']).toBe('theirs=1');
+    expect('cookie' in buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X' }), HOST, IP)).toBe(false);
+  });
+
+  test('WebSocket: a caller-supplied carry list spelling Cookie differently is filtered too', () => {
+    expect(buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, IP, ['Cookie'])['Cookie']).toBe('theirs=1');
+  });
+
+  test('the incoming request still holds the session — only the guest copy is filtered', () => {
+    const incoming = req({ cookie: SIGNED_IN });
+    buildForwardHeaders(incoming, HOST, TARGET, IP);
+    buildForwardHeadersWs(incoming, HOST, IP);
+    expect(incoming.get('cookie')).toBe(SIGNED_IN);
   });
 });
 

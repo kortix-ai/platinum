@@ -114,6 +114,9 @@ mock.module('../hostCommandPolicy', () => ({
   // replaces the whole module, so the name must exist or the import fails to
   // link with "Export named 'stageCloneBudgetS' not found in module".
   stageCloneBudgetS: () => 0,
+  // vol/commits.ts statically imports mergeVisibilityTimeoutS (#2114); same
+  // reason as above, or the whole file fails to link.
+  mergeVisibilityTimeoutS: () => 0,
 }));
 
 const webhooks: any[] = [];

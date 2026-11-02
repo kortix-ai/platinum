@@ -2,8 +2,14 @@
 // would send 256 MiB, forwarded by the edge behind Bun.serve, to a raw TCP
 // client that stops reading after its first bytes.
 import net from 'node:net';
+import { once } from 'node:events';
 import { forwardViaRawSocket, rawHttpForwardDiagnostics } from './rawHttpForward';
 import { edgeTransportDiagnostics } from './transportAdmission';
+import { constrainClientReceiveBuffer } from '../../../tests/socket-receive-buffer.fixture';
+
+// Deliberately broken consumer: the unchanged producer bound must catch a
+// forwarder that eagerly buffers the whole guest body despite a stalled client.
+const greedyNegativeControl = process.argv.includes('--greedy-negative-control');
 
 const MiB = 1024 * 1024;
 type Up = { total: number; sent: number; seed: number };
@@ -45,24 +51,39 @@ const guest = Bun.listen<Up>({
 
 const edge = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 60,
-  fetch: (req) => forwardViaRawSocket({
-    method: req.method, hostname: '127.0.0.1', port: guest.port, pathAndQs: new URL(req.url).pathname,
-    headers: new Headers({ host: 'guest' }), body: null, signal: req.signal, sandboxKey: 'sbx-stall',
-  }),
+  async fetch(req) {
+    const path = new URL(req.url).pathname;
+    // Exercise response startup longer than the stalled observation interval.
+    if (greedyNegativeControl && path === '/') await Bun.sleep(2_200);
+    const response = await forwardViaRawSocket({
+      method: req.method, hostname: '127.0.0.1', port: guest.port, pathAndQs: path,
+      headers: new Headers({ host: 'guest' }), body: null, signal: req.signal, sandboxKey: 'sbx-stall',
+    });
+    return greedyNegativeControl && path === '/'
+      ? new Response(await response.arrayBuffer(), { status: response.status, headers: response.headers })
+      : response;
+  },
 });
 if (edge.port == null) throw new Error('fixture edge did not bind');
 
 const rssBefore = process.memoryUsage().rss;
 const client = net.createConnection({ host: '127.0.0.1', port: edge.port });
 client.on('error', () => {});
-client.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+await once(client, 'connect');
+const receiveBufferBytes = constrainClientReceiveBuffer(client);
 let clientBytes = 0;
 client.on('data', (d) => { clientBytes += d.length; client.pause(); });
+const firstData = once(client, 'data');
+client.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
 
+// Observe an actually stalled reader, not response startup. The unchanged
+// subprocess watchdog bounds readiness if the response never arrives.
+await firstData;
 await Bun.sleep(2_000);
 const stalled = {
   producedBytes: produced,
   clientBytes,
+  receiveBufferBytes,
   rssGrowthBytes: process.memoryUsage().rss - rssBefore,
   pausedForwards: rawHttpForwardDiagnostics().pausedForwards,
   active: edgeTransportDiagnostics().active,
@@ -95,6 +116,7 @@ for (let i = 0; i < 50 && edgeTransportDiagnostics().active > 0; i++) await Bun.
 
 console.log(JSON.stringify({
   bun: Bun.version,
+  greedyNegativeControl,
   stalled,
   producedAtCancel,
   producedAfterCancel: produced,

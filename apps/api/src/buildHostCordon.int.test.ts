@@ -35,7 +35,13 @@ const pick = (p: any, withinSeconds: number) => p`
    WHERE state = 'ready'
      AND id IN (${HEALTHY}, ${CORDONED})
      AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
-   ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
+   ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC,
+            (SELECT count(*) FROM host_commands hc
+              WHERE hc.host_id = hosts.id
+                AND hc.status IN ('pending', 'in_progress')
+                AND hc.op IN ('template.build_from_image', 'template.build_from_spec',
+                              'template.build_from_context', 'template.build_from_git', 'template.patch')) ASC,
+            last_heartbeat DESC
    LIMIT 1`;
 
 async function host(id: string, opts: { cordoned?: boolean; hbAgeSec?: number } = {}) {
@@ -56,6 +62,7 @@ async function host(id: string, opts: { cordoned?: boolean; hbAgeSec?: number } 
 beforeAll(async () => { if (DB_READY) pg = postgres(PG_URL, { max: 4, connect_timeout: 5 }); });
 afterAll(async () => {
   if (!pg) return;
+  await pg`DELETE FROM host_commands WHERE host_id IN (${HEALTHY}, ${CORDONED})`;
   await pg`DELETE FROM hosts WHERE id IN (${HEALTHY}, ${CORDONED})`;
   await pg.end();
 });
@@ -102,5 +109,22 @@ describe('build placement and the cordon', () => {
     expect((await pick(pg!, 60)).length).toBe(0);
     // …and the tolerance tier is what rescues it, unchanged.
     expect((await pick(pg!, 900)).length).toBe(1);
+  });
+
+  dbTest('PROD 2026-10-24: a host with queued builds loses to an idle one', async () => {
+    // The busy host has the fresher heartbeat — under heartbeat-only ordering it
+    // took every new build and they queued behind each other for over an hour.
+    await host(CORDONED, { hbAgeSec: 0 });   // not cordoned here: the BUSY host
+    await host(HEALTHY, { hbAgeSec: 10 });   // the IDLE host
+    for (const [i, status] of ['in_progress', 'in_progress', 'pending'].entries()) {
+      await pg!`INSERT INTO host_commands (id, host_id, op, payload, status)
+                VALUES (${`cmd_bhc_busy_${i}`}, ${CORDONED}, 'template.build_from_context', ${pg!.json({})}, ${status})`;
+    }
+    // A finished build is history, not load.
+    await pg!`INSERT INTO host_commands (id, host_id, op, payload, status)
+              VALUES ('cmd_bhc_done', ${HEALTHY}, 'template.build_from_context', ${pg!.json({})}, 'done')`;
+    const [row] = await pick(pg!, 60);
+    expect(row.id).toBe(HEALTHY);
+    await pg!`DELETE FROM host_commands WHERE host_id IN (${HEALTHY}, ${CORDONED})`;
   });
 });

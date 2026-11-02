@@ -54,7 +54,11 @@ test('deploy-hosts honours the same receipt and refuses to roll on red or unprov
   const doc = Bun.YAML.parse(readFileSync(new URL('../../.github/workflows/deploy-hosts.yml', import.meta.url), 'utf8')) as any;
   const squash = (s: string) => String(s).replace(/\s+/g, ' ').trim();
   expect(squash(doc.jobs.tests.if)).toBe("${{ vars.PT_TESTS_RECEIPT == '' }}");
-  expect(squash(doc.jobs.roll.if)).toBe("${{ !cancelled() && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}");
+  // freshness (push only) skips a roll a newer host-path commit supersedes; a
+  // failed check stops the roll, a skipped one (dispatch) does not.
+  expect(squash(doc.jobs.roll.if)).toBe("${{ !cancelled() && needs.freshness.result != 'failure' && needs.freshness.outputs.superseded_by == '' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}");
+  expect(doc.jobs.roll.needs).toEqual(['tests', 'freshness']);
+  expect(squash(doc.jobs.freshness.if)).toBe("${{ github.event_name == 'push' }}");
   const guard = doc.jobs.roll.steps.find((s: any) => s.name === 'Blocking suite for this SHA');
   expect(doc.jobs.roll.steps.indexOf(guard)).toBe(1); // right after checkout, before SSH or any host
   expect(guard.run).toContain('^[0-9a-f]{32}$');

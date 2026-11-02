@@ -18,7 +18,26 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Typography uses JetBrains Mono and Inter through `next/font`. Inter is bundled
+locally: Next 16.2.6's generated Google Inter loader failed in Vercel with
+`next/font/google queries have exactly one entry`. The local variable font keeps
+the existing `--font-inter`, normal style, 400–600 weights and `swap` behavior;
+JetBrains Mono is unchanged. The complete 350,460-byte font preserves non-Latin
+coverage rather than silently replacing it with a Latin-only subset.
+
+Source: [Google Fonts Inter](https://github.com/google/fonts/tree/main/ofl/inter),
+`Inter[opsz,wght].ttf` Git blob `047c92f6e2212473dc436020afed689527076d44`.
+Its redistribution license is retained in `app/fonts/inter/OFL.txt`.
+Convert without subsetting using FontTools 4.61.1:
+
+```bash
+uvx --from 'fonttools[woff]==4.61.1' fonttools ttLib.woff2 compress Inter.ttf -o app/fonts/inter/Inter.woff2
+```
+
+The bundled WOFF2 SHA-256 is
+`13b4cddc57045d40b411008e61588c8f81aa0bd72fe884624831a0ff9c4d159a`.
+This removes Inter's build-time Google fetch/resolution; it is not a claim that
+the web page became faster.
 
 ## Learn More
 

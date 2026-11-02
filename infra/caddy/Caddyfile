@@ -75,6 +75,13 @@
 		# "Unnecessary" validate warnings.)
 		header_up Host      {host}
 
+		# Defence in depth: the CP→host-edge route hint is a signed credential
+		# the CP builds itself. A client must never supply one. sandboxProxy.ts
+		# already strips any inbound x-pt-route(-sig) and re-signs, but drop it at
+		# the front door too so a client-supplied pair never reaches app code.
+		header_up -X-Pt-Route
+		header_up -X-Pt-Route-Sig
+
 		# WebSocket reliability: pin upstream to HTTP/1.1. Caddy 2.7+ supports
 		# RFC 8441 (WS over HTTP/2) but the h2c → h1 upgrade translation has
 		# intermittent failure modes that produce HTTP/2 502s to the client.

@@ -14,10 +14,15 @@ package main
 //
 //   - PT_GUEST_IPV6 is not 0/off (the kill switch);
 //   - net.ipv6.conf.all.forwarding=1 (prod sets it in 99-platinum-kspp.conf);
-//   - the host has an IPv6 default route. Once seen, the uplink is remembered
-//     for the life of the process: the route is learned from router
-//     advertisements with a lifetime of seconds, and a missed one must not
-//     flap every guest's IPv6;
+//   - the host has an IPv6 default route, AND the route's interface holds a
+//     global unicast address (2000::/3) to masquerade to. A provider can send
+//     router advertisements with no prefix to autoconfigure, which leaves a
+//     default route and only link-local addresses: masquerade then has nothing
+//     to rewrite to, the packets vanish upstream, and every IPv6 connect in a
+//     guest hangs until it times out instead of failing over to IPv4. Once
+//     seen, the uplink is remembered for the life of the process: the route is
+//     learned from router advertisements with a lifetime of seconds, and a
+//     missed one must not flap every guest's IPv6;
 //   - every recovered sandbox's egress policy has been re-applied, OR the
 //     kernel already holds the ON rules (this agent restarted over a host an
 //     IPv6-aware agent programmed). A sandbox with a policy gets no IPv6, and
@@ -34,6 +39,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -115,13 +121,58 @@ func detectIP6UplinkLive() (string, string) {
 	if err := json.Unmarshal(bytes.TrimSpace(out), &routes); err != nil {
 		return "", fmt.Sprintf("ip -6 route: %v", err)
 	}
+	why := "no IPv6 default route"
 	for _, r := range routes {
-		if r.Dev != "" && r.Dev != l2iso.BridgeIface {
+		if r.Dev == "" || r.Dev == l2iso.BridgeIface {
+			continue
+		}
+		ok, err := hasGlobalIP6(r.Dev)
+		if err != nil {
+			why = fmt.Sprintf("ip -6 addr %s: %v", r.Dev, err)
+			continue
+		}
+		if ok {
 			return r.Dev, ""
 		}
+		why = fmt.Sprintf("IPv6 default route via %s, but %s has no global IPv6 address", r.Dev, r.Dev)
 	}
-	return "", "no IPv6 default route"
+	return "", why
 }
+
+// hasGlobalIP6 reports whether dev holds a usable global unicast IPv6
+// address (2000::/3, not tentative or failed duplicate detection). ULAs and
+// link-local addresses do not count: masquerading to them reaches nothing.
+func hasGlobalIP6(dev string) (bool, error) {
+	out, err := runIP("-6", "-j", "addr", "show", "dev", dev, "scope", "global")
+	if err != nil {
+		return false, err
+	}
+	var links []struct {
+		AddrInfo []struct {
+			Family    string `json:"family"`
+			Local     string `json:"local"`
+			Tentative bool   `json:"tentative"`
+			DadFailed bool   `json:"dadfailed"`
+		} `json:"addr_info"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &links); err != nil {
+		return false, err
+	}
+	for _, l := range links {
+		for _, a := range l.AddrInfo {
+			if a.Family != "inet6" || a.Tentative || a.DadFailed {
+				continue
+			}
+			ip, err := netip.ParseAddr(a.Local)
+			if err == nil && globalUnicast6.Contains(ip) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+var globalUnicast6 = netip.MustParsePrefix("2000::/3")
 
 // wantGuestIP6 decides the target state from the host alone (no nft). Caller
 // holds l2Mu. The policy-readiness half is applied by ensureL2Isolation, which

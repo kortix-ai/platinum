@@ -1,0 +1,801 @@
+"""Volumes, deep (docs/volumes.md): all 32 /v1/volumes operations and the 6 sandbox-mount ones.
+CRUD + open-or-create + rename + temporary + the per-org count quota; the files API on binary,
+unicode, empty and 100 MiB data (single PUT, ranges, ETag If-Match, copy/move/delete rules, path
+traversal refused, the 64 MiB single-write cap, the block upload protocol with dedupe and cancel);
+history, tags, restore and fork by commit and tag; mounts at create and by attach, read/write vs
+read-only from two sandboxes, commit/pull/publish/wait, volume_busy while mounted, data surviving
+stop->start and the sandbox's deletion, sub-path mounts, and two writers merging.
+
+The org may hold only a few volumes (free tier: 3), so the checks here run one at a time (the
+gutil.VOLUME_LOCK every volume-making check shares) and delete what they make; names are unique
+per run, and giga volumes a killed run left behind (older than 2 h) are swept first.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import threading
+import time
+import uuid
+
+import gutil as g
+from checks_deep_template import NOPE_SBX, err_ok, raise_bad, rq, shared_template
+from core import Fail, Skip, check, clock
+
+_VOL = g.VOLUME_LOCK  # shared with isolation.account_resources_cross_org: one org-wide quota
+MIB = 1024 * 1024
+
+
+class Vols:
+    """Volumes this check made; deleted after the check's sandboxes, whatever happened."""
+
+    def __init__(self, ctx):
+        self.ctx, self.names = ctx, []
+        g.sweep_stale_volumes(ctx)  # made under _VOL: a leaked giga volume must not eat the quota
+
+    def make(self, tag, **body):
+        name = f"giga-{tag}-{uuid.uuid4().hex[:8]}"
+        code, b, _ = self.ctx.req("POST", "/v1/volumes", {"name": name, **body})
+        if code == 404:
+            raise Skip(f"volumes are not enabled for this org on {self.ctx.t.name}")
+        if code != 201 or not isinstance(b, dict) or b.get("name") != name:
+            raise Fail(f"create volume {name} -> {code}: {str(b)[:160]}")
+        self.names.append(b.get("id") or name)
+        return name, b
+
+    def cleanup(self):
+        with self.ctx.cleanup_phase():
+            for sid in list(self.ctx.sandboxes):
+                self.ctx.delete(sid)
+        for v in self.names:
+            with self.ctx.cleanup_phase(timeout=150):
+                end = time.time() + 120
+                while time.time() < end:  # a deleted sandbox's mounts end a moment after it does
+                    code, _, _ = self.ctx.req("DELETE", f"/v1/volumes/{v}?missing_ok=true", timeout=30)
+                    if code in (204, 404):
+                        break
+                    time.sleep(3)
+                else:
+                    self.ctx.note(f"volume {v} could not be deleted (left behind)")
+
+
+def put(ctx, v, path, data, if_match=None, **q):
+    qs = "".join(f"&{k}={g.q(str(x))}" for k, x in q.items())
+    hdr = {"Content-Type": "application/octet-stream", **({"If-Match": if_match} if if_match else {})}
+    code, body, h = rq(ctx, "PUT", f"/v1/volumes/{v}/files/content?path={g.q(path)}{qs}", data=data, headers=hdr, timeout=180)
+    return code, g.jbody(body), h
+
+
+def get(ctx, v, path, at=None, rng=None):
+    code, body, h = rq(ctx, "GET", f"/v1/volumes/{v}/files/content?path={g.q(path)}" + (f"&at={g.q(at)}" if at else ""),
+                       headers={"Range": rng} if rng else None, timeout=180)
+    return code, body, h
+
+
+def must_put(ctx, v, path, data):
+    code, b, h = put(ctx, v, path, data)
+    if code != 201 or not isinstance(b, dict) or not b.get("commit_id"):
+        raise Fail(f"PUT {path} -> {code}: {str(b)[:160]}")
+    return b
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def gsha(ctx, sid, path):
+    out, rc, _ = ctx.exec(sid, f"sha256sum '{path}' | cut -d' ' -f1", check_rc=False)
+    return out.strip() if rc == 0 else None
+
+
+def mount_of(ctx, sid, mount_path):
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/volumes")
+    for m in (b or {}).get("mounts") or []:
+        if m.get("mount_path") == mount_path:
+            return m
+    return None
+
+
+def wait_mounted(ctx, sid, mid, timeout=90):
+    def ok():
+        code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/volumes/{mid}")
+        st = (b or {}).get("state")
+        if st in ("failed", "lost"):
+            raise Fail(f"mount {mid} on {sid} ended {st}")
+        return st == "mounted"
+    g.until(ok, timeout, 1, f"mount {mid} mounted")
+
+
+def attach(ctx, sid, vol, mount_path, **kw):
+    t0 = clock()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/_", {"volume": vol, "mount_path": mount_path, **kw}, timeout=90)
+    if code not in (201, 202) or not (b or {}).get("id"):
+        raise Fail(f"attach {vol} at {mount_path} -> {code}: {str(b)[:160]}")
+    if b.get("mount_path") != mount_path or bool(b.get("read_only")) != bool(kw.get("read_only")):
+        raise Fail(f"attach answer: {str(b)[:200]}")
+    wait_mounted(ctx, sid, b["id"])
+    ctx.time("attach_to_mounted", (clock() - t0) * 1000)
+    return b["id"]
+
+
+def sandbox_commit(ctx, sid, mid):
+    t0 = clock()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/{mid}/commit", {}, timeout=90)
+    if code != 200 or not (b or {}).get("commit_id") or "overwritten" not in (b or {}):
+        raise Fail(f"commit mount {mid} -> {code}: {str(b)[:160]}")
+    ctx.time("mount_commit", (clock() - t0) * 1000)
+    return b
+
+
+def pull(ctx, sid, mid):
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/{mid}/pull", {}, timeout=90)
+    if code != 200 or not (b or {}).get("mounted_commit_id"):
+        raise Fail(f"pull mount {mid} -> {code}: {str(b)[:160]}")
+    return b
+
+
+# ---- no sandbox -------------------------------------------------------------------------------
+
+@check("volume.deep.crud_contract_quota_errors", "volume")
+def crud(ctx):
+    """limits contract; create (201 contract) / case-insensitive duplicate 409 volume_exists / open
+    existing 200 same id / open new 201 / get by name and id / list + paging / rename (old name
+    404) / rename onto a taken name 409 / bad names 400 / temporary volumes hidden from the list,
+    heartbeat 204 / the org's volume-count quota 403 quota_exceeded(volumes) / unknown 404s /
+    delete 204, again 404, missing_ok 204."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _crud(ctx, vols)
+        finally:
+            vols.cleanup()
+
+
+def _crud(ctx, vols):
+    bad = []
+    code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+    if code == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    for k in ("max_volumes", "max_bytes_per_volume", "commits_per_minute", "max_mounts_per_sandbox", "used_volumes"):
+        if k not in (lim or {}) or not (lim[k] is None or isinstance(lim[k], int)):
+            bad.append(f"limits.{k}={str((lim or {}).get(k))[:40]}")
+    n1, v1 = vols.make("crud")
+    for k, typ in (("id", str), ("name", str), ("temporary", bool), ("live_mounts", int), ("created_at", str), ("size_limit_bytes", int)):
+        if not isinstance(v1.get(k), typ):
+            bad.append(f"create answer {k}={v1.get(k)!r}")
+    if v1.get("kind") != "volume" or v1.get("temporary") is not False:
+        bad.append(f"create answer kind/temporary: {v1.get('kind')}/{v1.get('temporary')}")
+    code, b, _ = ctx.req("POST", "/v1/volumes", {"name": n1.upper()}, retry_503=False)
+    err_ok(bad, "create a name that differs only in case", code, b, {409}, {"volume_exists"})
+    code, b, _ = ctx.req("PUT", f"/v1/volumes/{n1}", {})
+    if code != 200 or (b or {}).get("id") != v1["id"]:
+        bad.append(f"open an existing volume -> {code} {str(b)[:100]}")
+    n2 = f"giga-open-{uuid.uuid4().hex[:8]}"
+    code, b, _ = ctx.req("PUT", f"/v1/volumes/{n2}", {})
+    if code == 201:
+        vols.names.append(b.get("id") or n2)
+    else:
+        bad.append(f"open-or-create a new name -> {code} {str(b)[:100]}")
+    for ref in (n1, v1["id"]):
+        code, b, _ = ctx.req("GET", f"/v1/volumes/{ref}")
+        if code != 200 or (b or {}).get("id") != v1["id"]:
+            bad.append(f"GET /v1/volumes/{ref} -> {code}")
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=1")
+    if code != 200 or len((page or {}).get("volumes") or []) != 1 or not (page or {}).get("next_cursor"):
+        bad.append(f"list limit=1 paging: {code} {str(page)[:120]}")
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=200")
+    names = {x.get("name") for x in (page or {}).get("volumes") or []}
+    if not {n1, n2} <= names:
+        bad.append(f"list lacks {sorted({n1, n2} - names)}")
+    n3 = f"giga-renamed-{uuid.uuid4().hex[:8]}"
+    code, b, _ = ctx.req("PATCH", f"/v1/volumes/{n2}", {"name": n3})
+    if code != 200 or (b or {}).get("name") != n3:
+        bad.append(f"rename -> {code} {str(b)[:100]}")
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{n2}", retry_503=False)
+    err_ok(bad, "GET by the old name after a rename", code, b, {404}, {"volume_not_found"})
+    code, b, _ = ctx.req("PATCH", f"/v1/volumes/{n3}", {"name": n1}, retry_503=False)
+    err_ok(bad, "rename onto a taken name", code, b, {409})
+    code, b, _ = ctx.req("PATCH", f"/v1/volumes/{n3}", {}, retry_503=False)
+    err_ok(bad, "PATCH with nothing to change", code, b, {400})
+    for nm in ("vol_x", "tmp-x", "limits", "a b", "-lead", "x" * 70):
+        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": nm}, retry_503=False)
+        err_ok(bad, f"create name {nm[:12]!r}", code, b, {400}, {"bad_request"})
+        if code == 201:
+            vols.names.append((b or {}).get("id") or nm)
+    code, t, _ = ctx.req("POST", "/v1/volumes", {"temporary": True})
+    if code != 201 or (t or {}).get("temporary") is not True:
+        bad.append(f"create a temporary volume -> {code} {str(t)[:100]}")
+    else:
+        vols.names.append(t["id"])
+        code, page, _ = ctx.req("GET", "/v1/volumes?limit=200")
+        if any(x.get("id") == t["id"] for x in (page or {}).get("volumes") or []):
+            bad.append("a temporary volume is listed without include_temporary")
+        code, page, _ = ctx.req("GET", "/v1/volumes?limit=200&include_temporary=true")
+        if not any(x.get("id") == t["id"] for x in (page or {}).get("volumes") or []):
+            bad.append("include_temporary=true does not list the temporary volume")
+        code, b, _ = ctx.req("POST", f"/v1/volumes/{t['id']}/heartbeat", {})
+        if code != 204:
+            bad.append(f"heartbeat -> {code}")
+        code, _, _ = ctx.req("DELETE", f"/v1/volumes/{t['id']}")
+        if code != 204:
+            bad.append(f"DELETE temporary -> {code}")
+    code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+    mx, used = (lim or {}).get("max_volumes"), (lim or {}).get("used_volumes")
+    if isinstance(mx, int) and isinstance(used, int) and mx - used <= 3:
+        for _ in range(mx - used):
+            vols.make("quota")
+        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": f"giga-over-{uuid.uuid4().hex[:8]}"}, retry_503=False)
+        err_ok(bad, f"create past max_volumes={mx}", code, b, {403}, {"quota_exceeded"})
+        if code == 201:
+            vols.names.append((b or {}).get("id"))
+        elif (b or {}).get("limit") != "volumes":
+            bad.append(f"quota_exceeded names limit={(b or {}).get('limit')!r}, not 'volumes'")
+    else:
+        ctx.note(f"volume-count quota not exercised (max {mx}, used {used})")
+    nope = f"giga-nope-{uuid.uuid4().hex[:8]}"
+    for m, p, body in [("GET", "", None), ("PATCH", "", {"name": "giga-x"}), ("DELETE", "", None), ("GET", "/commits", None),
+                       ("GET", "/tags", None), ("GET", "/files?path=/", None), ("GET", "/mounts", None), ("POST", "/heartbeat", {}),
+                       ("POST", "/fork", {"name": "giga-nope-fork"}), ("POST", "/restore", {"to": "head"})]:
+        code, b, _ = ctx.req(m, f"/v1/volumes/{nope}{p}", body, retry_503=False)
+        err_ok(bad, f"{m} <unknown volume>{p}", code, b, {404}, {"volume_not_found"})
+    code, _, _ = ctx.req("DELETE", f"/v1/volumes/{nope}?missing_ok=true")
+    if code != 204:
+        bad.append(f"DELETE unknown with missing_ok -> {code}")
+    code, _, _ = ctx.req("DELETE", f"/v1/volumes/{n1}")
+    if code != 204:
+        bad.append(f"DELETE -> {code}")
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{n1}", retry_503=False)
+    err_ok(bad, "GET a deleted volume", code, b, {404}, {"volume_not_found"})
+    code, b, _ = ctx.req("DELETE", f"/v1/volumes/{n1}", retry_503=False)
+    err_ok(bad, "DELETE twice", code, b, {404}, {"volume_not_found"})
+    raise_bad(bad)
+
+
+@check("volume.deep.files_api_matrix", "volume")
+def files_api(ctx):
+    """Files API with no sandbox: binary PUT (201 contract, ETag) and byte-exact GET, ranges (206,
+    416), stat, unicode + spaces, empty file, overwrite=false 409 path_exists, If-Match 412, list
+    recursive, copy/move (path_exists unless overwrite), directory_not_empty, path traversal and
+    relative paths 400, the root and lost+found protected, reads at an older commit."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("files")
+            _files(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+def _files(ctx, v):
+    bad = []
+    data = os.urandom(MIB)
+    t0 = clock()
+    code, w, h = put(ctx, v, "/data/bin.dat", data)
+    ctx.time("put_1mib", (clock() - t0) * 1000)
+    if code != 201 or (w or {}).get("path") != "/data/bin.dat" or (w or {}).get("size") != MIB or not (w or {}).get("commit_id"):
+        raise Fail(f"PUT -> {code}: {str(w)[:200]}")
+    etag = h.get("etag")
+    code, body, h = get(ctx, v, "/data/bin.dat")
+    if code != 200 or body != data:
+        bad.append(f"GET content -> {code}, {len(body)} bytes, equal={body == data}")
+    if not h.get("x-pt-commit"):
+        bad.append("GET content has no X-Pt-Commit")
+    code, body, h = get(ctx, v, "/data/bin.dat", rng="bytes=100-199")
+    if code != 206 or body != data[100:200] or "100-199" not in (h.get("content-range") or ""):
+        bad.append(f"range 100-199 -> {code} {len(body)} bytes range={h.get('content-range')}")
+    code, body, _ = get(ctx, v, "/data/bin.dat", rng="bytes=5000000-5000010")
+    err_ok(bad, "range past the end", code, body, {416}, {"range_not_satisfiable"})
+    code, st, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/data/bin.dat')}")
+    if code != 200 or (st or {}).get("size") != MIB:
+        bad.append(f"stat -> {code} {str(st)[:120]}")
+    uni = "/dir with space/ünï 文件 ✓.txt"
+    must_put(ctx, v, uni, "héllo wörld ✓\n".encode())
+    code, body, _ = get(ctx, v, uni)
+    if code != 200 or body != "héllo wörld ✓\n".encode():
+        bad.append(f"unicode path roundtrip -> {code} {body[:40]!r}")
+    must_put(ctx, v, "/empty", b"")
+    code, body, _ = get(ctx, v, "/empty")
+    if code != 200 or body != b"":
+        bad.append(f"empty file -> {code} {len(body)} bytes")
+    code, b, _ = put(ctx, v, "/data/bin.dat", b"x", overwrite="false")
+    err_ok(bad, "PUT overwrite=false onto a file", code, b, {409}, {"path_exists"})
+    code, b, _ = put(ctx, v, "/data/bin.dat", b"x", if_match='"not-the-version"')
+    if code != 412:
+        bad.append(f"If-Match with a stale version -> {code}")
+    if etag:
+        code, b, _ = put(ctx, v, "/data/bin.dat", data, if_match=etag)
+        if code != 201:
+            bad.append(f"If-Match with the current ETag -> {code}")
+    code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/&recursive=true")
+    paths = {e.get("path") for e in (ls or {}).get("entries") or []}
+    if not {"/data/bin.dat", uni, "/empty"} <= paths:
+        bad.append(f"recursive list lacks {sorted({'/data/bin.dat', uni, '/empty'} - paths)}")
+    code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/data")
+    if code != 200 or [e.get("path") for e in (ls or {}).get("entries") or []] != ["/data/bin.dat"]:
+        bad.append(f"list /data -> {code} {str(ls)[:120]}")
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/data/bin.dat", "dst": "/copy/bin.dat"})
+    if code != 200 or get(ctx, v, "/copy/bin.dat")[1] != data:
+        bad.append(f"copy -> {code} {str(b)[:100]}")
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/data/bin.dat", "dst": "/copy/bin.dat"}, retry_503=False)
+    err_ok(bad, "copy onto an existing file", code, b, {409}, {"path_exists"})
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/empty", "dst": "/copy/bin.dat", "overwrite": True})
+    if code != 200 or get(ctx, v, "/copy/bin.dat")[1] != b"":
+        bad.append(f"copy overwrite:true -> {code}")
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/move", {"src": "/data/bin.dat", "dst": "/moved/bin.dat"})
+    if code != 200 or get(ctx, v, "/moved/bin.dat")[1] != data:
+        bad.append(f"move -> {code} {str(b)[:100]}")
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/data/bin.dat')}", retry_503=False)
+    err_ok(bad, "stat a moved-away source", code, b, {404}, {"path_not_found"})
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/move", {"src": "/empty", "dst": "/moved/bin.dat"}, retry_503=False)
+    err_ok(bad, "move onto an existing file", code, b, {409}, {"path_exists"})
+    code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path={g.q('/moved')}", retry_503=False)
+    err_ok(bad, "delete a non-empty dir without recursive", code, b, {409}, {"directory_not_empty"})
+    code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path={g.q('/moved')}&recursive=true")
+    if code != 200 or ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/moved/bin.dat')}", retry_503=False)[0] != 404:
+        bad.append(f"recursive delete -> {code}")
+    for p in ("/../../etc/passwd", "etc/passwd", "/a/../../x"):
+        code, body, _ = get(ctx, v, p)
+        err_ok(bad, f"GET {p!r}", code, body, {400}, {"bad_request"})
+        code, b, _ = put(ctx, v, p, b"x")
+        err_ok(bad, f"PUT {p!r}", code, b, {400}, {"bad_request"})
+    code, body, _ = get(ctx, v, "/dir with space")
+    err_ok(bad, "GET content of a directory", code, body, {409}, {"not_a_file"})
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path={g.q('/empty')}", retry_503=False)
+    err_ok(bad, "list a file as a directory", code, b, {409}, {"not_a_directory"})
+    code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path=/&recursive=true", retry_503=False)
+    err_ok(bad, "delete the volume root", code, b, {400})
+    code, body, _ = get(ctx, v, "/lost+found")
+    err_ok(bad, "read /lost+found", code, body, {404}, {"path_not_found"})
+    c1 = must_put(ctx, v, "/hist.txt", b"version-1")["commit_id"]
+    must_put(ctx, v, "/hist.txt", b"version-2")
+    if get(ctx, v, "/hist.txt", at=c1)[1] != b"version-1" or get(ctx, v, "/hist.txt")[1] != b"version-2":
+        bad.append("reads at=<older commit> vs head do not return each version")
+    raise_bad(bad)
+
+
+@check("volume.deep.single_write_cap_413", "volume")
+def single_write_cap(ctx):
+    """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain
+    client that sends its whole body sees it (Python urllib), and exactly 64 MiB is accepted."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("cap")
+            big = os.urandom(64 * MIB + 1)
+            code, b, _ = put(ctx, v, "/too-big.bin", big)
+            bad = []
+            err_ok(bad, "single write of 64 MiB + 1", code, b, {413}, {"payload_too_large"})
+            t0 = clock()
+            code, b, _ = put(ctx, v, "/max.bin", big[:64 * MIB])
+            ctx.time("put_64mib", (clock() - t0) * 1000)
+            if code != 201 or (b or {}).get("size") != 64 * MIB:
+                bad.append(f"a write of exactly 64 MiB -> {code} {str(b)[:120]}")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
+@check("volume.deep.upload_protocol_100mib", "volume", cost="heavy")
+def upload_100(ctx):
+    """Block upload of a 100 MiB file: plan (every block missing), list in-progress uploads, PUT the
+    blocks (MB/s), commit, download (MB/s) byte-exact; a second plan of the same bytes is fully
+    deduped; a cancelled upload cannot be committed (a second cancel is idempotent or 404); bad block names, oversize
+    blocks, wrong block counts and empty plans are 4xx."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("upload")
+            _upload(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+def _upload(ctx, v):
+    bad = []
+    data = os.urandom(100 * MIB)
+    blocks = [sha(data[i:i + MIB]) for i in range(0, len(data), MIB)]
+    plan = {"files": [{"path": "/big/blob.bin", "size": len(data), "blocks": blocks, "mode": 0o640}], "dirs": ["/big/emptydir"]}
+    code, p, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", plan, timeout=120)
+    up = (p or {}).get("upload_id")
+    if code != 200 or not up or not isinstance((p or {}).get("missing"), list):
+        raise Fail(f"upload plan -> {code}: {str(p)[:200]}")
+    if set(p["missing"]) != set(blocks):
+        bad.append(f"a fresh plan names {len(p['missing'])} missing blocks, not {len(set(blocks))}")
+    code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files/upload")
+    if code != 200 or up not in json.dumps(ls):
+        bad.append(f"in-progress uploads list lacks {up}: {code}")
+    by_sha = {sha(data[i:i + MIB]): data[i:i + MIB] for i in range(0, len(data), MIB)}
+
+    def send(s):
+        for _ in range(3):
+            code, body, _ = rq(ctx, "PUT", f"/v1/volumes/{v}/files/upload/{up}/blocks/{s}", data=by_sha[s],
+                               headers={"Content-Type": "application/octet-stream"}, timeout=120)
+            if code == 204:
+                return None
+            if code not in (0, 429, 502, 503):
+                break
+            time.sleep(2)
+        return f"{s[:8]}: {code} {body[:80]!r}"
+    t0 = clock()
+    with cf.ThreadPoolExecutor(8) as ex:
+        errs = [e for e in ex.map(send, p["missing"]) if e]
+    up_s = clock() - t0
+    if errs:
+        raise Fail(f"{len(errs)} block PUTs failed: {errs[:3]}")
+    ctx.time("upload_100mib_blocks", up_s * 1000)
+    ctx.metric("upload_MBps", round(len(p["missing"]) / max(up_s, 1e-3), 1))  # 1 MiB blocks
+    code, c, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{up}/commit", {}, timeout=180)
+    if code != 200 or not (c or {}).get("commit_id"):
+        raise Fail(f"upload commit -> {code}: {str(c)[:200]}")
+    t0 = clock()
+    code, body, _ = get(ctx, v, "/big/blob.bin")
+    dn_s = clock() - t0
+    ctx.time("download_100mib", dn_s * 1000)
+    ctx.metric("download_MBps", round(len(body) / MIB / max(dn_s, 1e-3), 1))
+    if code != 200 or sha(body) != sha(data):
+        raise Fail(f"downloaded {len(body)} bytes, sha match={sha(body) == sha(data)} (HTTP {code})")
+    code, st, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/big/emptydir')}")
+    if code != 200:
+        bad.append(f"the plan's directory is missing: {code}")
+    plan2 = {"files": [{"path": "/big/copy.bin", "size": len(data), "blocks": blocks}]}
+    code, p2, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", plan2, timeout=120)
+    if code != 200 or (p2 or {}).get("missing") != []:
+        bad.append(f"re-planning stored bytes is not deduped: {code} missing={len((p2 or {}).get('missing') or [])}")
+    else:
+        code, c, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{p2['upload_id']}/commit", {}, timeout=180)
+        if code != 200 or sha(get(ctx, v, "/big/copy.bin")[1]) != sha(data):
+            bad.append(f"deduped commit -> {code}")
+    one = os.urandom(1000)
+    code, p3, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"files": [{"path": "/c.bin", "size": 1000, "blocks": [sha(one)]}]})
+    u3 = (p3 or {}).get("upload_id")
+    if code == 200 and u3:
+        code, b, _ = rq(ctx, "PUT", f"/v1/volumes/{v}/files/upload/{u3}/blocks/{'A' * 64}", data=one, headers={"Content-Type": "application/octet-stream"})
+        err_ok(bad, "a block named by a non-lowercase sha", code, b, {400})
+        code, b, _ = rq(ctx, "PUT", f"/v1/volumes/{v}/files/upload/{u3}/blocks/{sha(one)}", data=os.urandom(MIB + 1), headers={"Content-Type": "application/octet-stream"})
+        err_ok(bad, "a block over 1 MiB", code, b, {413}, {"payload_too_large"})
+        code, b, _ = rq(ctx, "PUT", f"/v1/volumes/{v}/files/upload/{u3}/blocks/{sha(one)}", data=b"not the bytes", headers={"Content-Type": "application/octet-stream"})
+        err_ok(bad, "a block whose bytes do not hash to its name", code, b, {400, 409, 422})
+        code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files/upload/{u3}")
+        if code != 200 or (b or {}).get("cancelled") is not True:
+            bad.append(f"cancel upload -> {code} {str(b)[:100]}")
+        code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files/upload/{u3}", retry_503=False)
+        if code not in (200, 404) or (code == 200 and (b or {}).get("cancelled") is not True):  # idempotent or gone
+            bad.append(f"cancel an upload twice -> {code} {str(b)[:100]}")
+        code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{u3}/commit", {}, retry_503=False)
+        err_ok(bad, "commit a cancelled upload", code, b, {404, 409, 410})
+    else:
+        bad.append(f"small plan -> {code} {str(p3)[:100]}")
+    for body, what in [({"files": [{"path": "/x", "size": 3 * MIB, "blocks": [sha(b'')]}]}, "wrong block count"),
+                       ({"files": []}, "an empty plan"), ({"files": [{"path": "/", "size": 0, "blocks": []}]}, "the root as a file")]:
+        code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", body, retry_503=False)
+        err_ok(bad, f"plan with {what}", code, b, {400}, {"bad_request"})
+    raise_bad(bad)
+
+
+@check("volume.deep.history_tags_restore_fork", "volume")
+def history(ctx):
+    """commits (newest first, contract), commit by id / head / unknown 404 commit_not_found, reads
+    at a commit and at a tag, tag create / move / list / delete (400 bad name, 404 twice), restore
+    to a commit adds a new commit and keeps history, fork at a commit is independent both ways,
+    conflicts paging contract, publish (no mounts) and wait contracts."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("hist")
+            _history(ctx, vols, v)
+        finally:
+            vols.cleanup()
+
+
+def _history(ctx, vols, v):
+    bad = []
+    c1 = must_put(ctx, v, "/h.txt", b"v1")["commit_id"]
+    c2 = must_put(ctx, v, "/h.txt", b"v2")["commit_id"]
+    code, hist, _ = ctx.req("GET", f"/v1/volumes/{v}/commits?limit=20")
+    ids = [c.get("id") for c in (hist or {}).get("commits") or []]
+    if code != 200 or c1 not in ids or c2 not in ids or ids.index(c2) > ids.index(c1):
+        bad.append(f"history not newest-first with both commits: {code} {ids[:5]}")
+    for c in ((hist or {}).get("commits") or [])[:1]:
+        miss = [k for k in ("id", "volume_id", "created_at", "on_head", "stats", "tags") if k not in c]
+        if miss:
+            bad.append(f"commit contract lacks {miss}")
+    code, c, _ = ctx.req("GET", f"/v1/volumes/{v}/commits/{c1}")
+    if code != 200 or (c or {}).get("id") != c1 or "overwritten" not in (c or {}):
+        bad.append(f"GET commit -> {code} {str(c)[:100]}")
+    code, hd, _ = ctx.req("GET", f"/v1/volumes/{v}/commits/head")
+    if code != 200 or (hd or {}).get("id") != ctx.req("GET", f"/v1/volumes/{v}")[1].get("head_commit_id"):
+        bad.append(f"GET commits/head is not the volume's head: {code}")
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/commits/nope-ref", retry_503=False)
+    err_ok(bad, "GET an unknown commit", code, b, {404}, {"commit_not_found"})
+    if get(ctx, v, "/h.txt", at=c1)[1] != b"v1":
+        bad.append("read at=c1 is not v1")
+    code, t, _ = ctx.req("PUT", f"/v1/volumes/{v}/tags/rel-1", {"commit": c1})
+    if code != 200 or (t or {}).get("commit_id") != c1:
+        bad.append(f"PUT tag -> {code} {str(t)[:100]}")
+    code, tl, _ = ctx.req("GET", f"/v1/volumes/{v}/tags")
+    if code != 200 or not any(x.get("name") == "rel-1" for x in (tl or {}).get("tags") or []):
+        bad.append(f"tags list lacks rel-1: {code}")
+    if get(ctx, v, "/h.txt", at="rel-1")[1] != b"v1":
+        bad.append("read at=<tag> is not the tagged version")
+    code, t, _ = ctx.req("PUT", f"/v1/volumes/{v}/tags/rel-1", {"commit": c2})
+    if code != 200 or get(ctx, v, "/h.txt", at="rel-1")[1] != b"v2":
+        bad.append(f"moving a tag -> {code}")
+    code, b, _ = ctx.req("PUT", f"/v1/volumes/{v}/tags/{g.q('bad tag!')}", {}, retry_503=False)
+    err_ok(bad, "PUT a tag with a bad name", code, b, {400}, {"bad_request"})
+    code, b, _ = ctx.req("PUT", f"/v1/volumes/{v}/tags/rel-x", {"commit": "nope-ref"}, retry_503=False)
+    err_ok(bad, "tag an unknown commit", code, b, {404}, {"commit_not_found"})
+    code, _, _ = ctx.req("DELETE", f"/v1/volumes/{v}/tags/rel-1")
+    if code != 204:
+        bad.append(f"DELETE tag -> {code}")
+    code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/tags/rel-1", retry_503=False)
+    err_ok(bad, "DELETE a tag twice", code, b, {404}, {"tag_not_found"})
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/restore", {"to": c1})
+    rid = (r or {}).get("id")
+    if code != 200 or not rid or rid in (c1, c2) or get(ctx, v, "/h.txt")[1] != b"v1":
+        bad.append(f"restore to c1 -> {code} {str(r)[:100]}")
+    ids = [c.get("id") for c in (ctx.req("GET", f"/v1/volumes/{v}/commits?limit=50")[1] or {}).get("commits") or []]
+    if c2 not in ids or (rid and rid not in ids):
+        bad.append("restore dropped history (c2 or the restore commit missing)")
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/restore", {}, retry_503=False)
+    err_ok(bad, "restore without to", code, b, {400}, {"bad_request"})
+    fname = f"giga-fork-{uuid.uuid4().hex[:8]}"
+    t0 = clock()
+    code, f, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": fname, "at": c2})
+    ctx.time("volume_fork", (clock() - t0) * 1000)
+    if code != 201 or (f or {}).get("name") != fname:
+        bad.append(f"fork -> {code} {str(f)[:120]}")
+    else:
+        vols.names.append(f.get("id") or fname)
+        if ((f.get("forked_from") or {}).get("commit_id")) != c2:
+            bad.append(f"fork forked_from={f.get('forked_from')}")
+        if get(ctx, v=fname, path="/h.txt")[1] != b"v2":
+            bad.append("the fork does not hold the forked commit's bytes")
+        must_put(ctx, fname, "/h.txt", b"fork-write")
+        if get(ctx, v, "/h.txt")[1] != b"v1":
+            bad.append("a write to the fork changed the source")
+        must_put(ctx, v, "/h.txt", b"source-write")
+        if get(ctx, fname, "/h.txt")[1] != b"fork-write":
+            bad.append("a write to the source changed the fork")
+        code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": fname}, retry_503=False)
+        err_ok(bad, "fork onto a taken name", code, b, {409}, {"volume_exists"})
+    code, cf_, _ = ctx.req("GET", f"/v1/volumes/{v}/conflicts")
+    if code != 200 or not isinstance((cf_ or {}).get("conflicts"), list) or "more" not in (cf_ or {}):
+        bad.append(f"conflicts contract: {code} {str(cf_)[:100]}")
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/conflicts?after=garbage", retry_503=False)
+    err_ok(bad, "conflicts with a bad cursor", code, b, {400}, {"bad_request"})
+    code, pub, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, timeout=90)
+    if code != 200 or not (pub or {}).get("commit_id") or (pub or {}).get("commits") != []:
+        bad.append(f"publish with no mounts -> {code} {str(pub)[:120]}")
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {"mount_id": "mnt_nope"}, retry_503=False)
+    err_ok(bad, "publish naming an unknown mount", code, b, {404}, {"mount_not_found"})
+    head = (pub or {}).get("commit_id") or c2
+    code, wt, _ = ctx.req("GET", f"/v1/volumes/{v}/wait?commit={head}&timeout=5", timeout=30)
+    if code not in (200, 408):
+        bad.append(f"wait -> {code} {str(wt)[:100]}")
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/wait?commit=not-an-id", retry_503=False)
+    err_ok(bad, "wait on a malformed commit id", code, b, {400}, {"bad_request"})
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/wait?commit={head}&timeout=-1", retry_503=False)
+    err_ok(bad, "wait with a negative timeout", code, b, {400}, {"bad_request"})
+    raise_bad(bad)
+
+
+# ---- with sandboxes ---------------------------------------------------------------------------
+
+@check("volume.deep.mounts_rw_ro_two_sandboxes", "volume", cost="heavy")
+def rw_ro(ctx):
+    """A mounts the volume read/write at create, B attaches it read-only: A sees files-API data,
+    A's 16 MiB write + commit reaches B by pull and the files API byte-exact; B cannot write or
+    commit (read_only_mount); publish + wait (volume and per-mount) agree; the volume, A's fork
+    and A's clone are refused while mounted (volume_busy); bad mount paths, unknown volume and
+    unknown mount are 4xx; detaching B ends its mount, detaching A commits its last write."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("rwro")
+            _rw_ro(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _rw_ro(ctx, v, tpl):
+    bad = []
+    pre = os.urandom(2 * MIB)
+    must_put(ctx, v, "/seed/pre.bin", pre)
+    t0 = clock()
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    ctx.time("create_with_volume_mount", (clock() - t0) * 1000)
+    ma = mount_of(ctx, a, "/data")
+    if not ma or ma.get("read_only"):
+        raise Fail(f"A's /data mount: {ma}")
+    wait_mounted(ctx, a, ma["id"])
+    if gsha(ctx, a, "/data/seed/pre.bin") != sha(pre):
+        bad.append("A does not see the files-API data at /data")
+    b, _ = ctx.create(template=tpl)
+    mb = attach(ctx, b, v, "/ro", read_only=True)
+    code, one, _ = ctx.req("GET", f"/v1/sandboxes/{b}/volumes/{mb}")
+    if code != 200 or one.get("mount_path") != "/ro" or one.get("read_only") is not True:
+        bad.append(f"GET mount -> {code} {str(one)[:120]}")
+    ctx.exec(a, "mkdir -p /data/a && head -c 16M /dev/urandom > /data/a/w.bin && sha256sum /data/a/w.bin | cut -d' ' -f1 > /root/w.sha")
+    want = ctx.exec(a, "cat /root/w.sha")[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    pr = pull(ctx, b, mb)
+    if gsha(ctx, b, "/ro/a/w.bin") != want:
+        bad.append(f"B does not see A's committed write after pull (mounted {pr.get('mounted_commit_id')})")
+    code, body, _ = get(ctx, v, "/a/w.bin")
+    if sha(body) != want:
+        bad.append("the files API does not return A's committed bytes")
+    out, rc, _ = ctx.exec(b, "echo nope > /ro/b.txt", check_rc=False)
+    if rc == 0:
+        bad.append("B wrote to a read-only mount")
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{b}/volumes/{mb}/commit", {}, retry_503=False)
+    err_ok(bad, "commit a read-only mount", code, r, {409}, {"read_only_mount"})
+    code, ms, _ = ctx.req("GET", f"/v1/volumes/{v}/mounts")
+    if code != 200 or {m.get("id") for m in (ms or {}).get("mounts") or []} != {ma["id"], mb}:
+        bad.append(f"volume mounts list: {code} {str(ms)[:160]}")
+    ctx.exec(a, "echo published > /data/pub.txt")
+    t0 = clock()
+    code, pub, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, timeout=90)
+    ctx.time("publish", (clock() - t0) * 1000)
+    if code != 200 or not (pub or {}).get("commit_id"):
+        bad.append(f"publish -> {code} {str(pub)[:120]}")
+    else:
+        x = pub["commit_id"]
+        code, w, _ = ctx.req("GET", f"/v1/volumes/{v}/mounts/{mb}/wait?commit={x}&timeout=30", timeout=60)
+        if code != 200:
+            bad.append(f"per-mount wait for the published commit -> {code} {str(w)[:100]}")
+        elif ctx.exec(b, "cat /ro/pub.txt", check_rc=False)[0].strip() != "published":
+            bad.append("B's wait said applied but B does not see the published file")
+        code, w, _ = ctx.req("GET", f"/v1/volumes/{v}/wait?commit={x}&timeout=30", timeout=60)
+        if code != 200:
+            bad.append(f"volume wait -> {code} {str(w)[:100]}")
+    code, r, _ = ctx.req("DELETE", f"/v1/volumes/{v}", retry_503=False)
+    err_ok(bad, "DELETE a mounted volume", code, r, {409}, {"volume_busy"})
+    for op in ("fork", "clone"):
+        code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/{op}", {}, retry_503=False)
+        err_ok(bad, f"{op} a sandbox with a mounted volume", code, r, {409}, {"volume_busy"})
+        if code in (200, 201, 202) and isinstance(r, dict) and r.get("id"):
+            ctx.sandboxes.append(r["id"])
+    out, _, _ = ctx.exec(a, "command -v pt-vol >/dev/null || { echo NO-PT-VOL; exit 0; }; pt-vol status /data >/dev/null 2>&1; echo s=$?; "
+                            "pt-vol commit /data >/dev/null 2>&1; echo c=$?; pt-vol status /root >/dev/null 2>&1; echo r=$?", check_rc=False)
+    if "NO-PT-VOL" in out:
+        ctx.note("no pt-vol in the guest")
+    elif out.split() != ["s=0", "c=0", "r=4"]:
+        bad.append(f"pt-vol exit codes {out.split()} (wanted status 0, commit 0, not-a-volume 4)")
+    for path in ("/etc/x", "/", "relative", "/usr/local/x", "/data/inner"):
+        code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/_", {"volume": v, "mount_path": path}, timeout=90, retry_503=False)
+        err_ok(bad, f"attach at {path!r}", code, r, {400, 409})
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{b}/volumes/_", {"volume": f"giga-nope-{uuid.uuid4().hex[:6]}", "mount_path": "/x"}, timeout=90, retry_503=False)
+    err_ok(bad, "attach an unknown volume", code, r, {404}, {"volume_not_found"})
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{NOPE_SBX}/volumes/_", {"volume": v, "mount_path": "/x"}, retry_503=False)
+    err_ok(bad, "attach to an unknown sandbox", code, r, {404})
+    for m, p in (("GET", ""), ("DELETE", ""), ("POST", "/commit"), ("POST", "/pull")):
+        code, r, _ = ctx.req(m, f"/v1/sandboxes/{b}/volumes/mnt_nope{p}", {} if m == "POST" else None, retry_503=False)
+        err_ok(bad, f"{m} an unknown mount{p}", code, r, {404}, {"mount_not_found"})
+    code, r, _ = ctx.req("DELETE", f"/v1/sandboxes/{b}/volumes/{mb}", timeout=90)
+    if code not in (200, 202):
+        bad.append(f"detach B -> {code} {str(r)[:100]}")
+    g.until(lambda: ctx.req("GET", f"/v1/sandboxes/{b}/volumes/{mb}", retry_503=False)[0] == 404, 60, 2, "B's mount gone")
+    ctx.exec(a, "echo final > /data/final.txt")
+    t0 = clock()
+    code, r, _ = ctx.req("DELETE", f"/v1/sandboxes/{a}/volumes/{ma['id']}", timeout=90)
+    ctx.time("detach_with_commit", (clock() - t0) * 1000)
+    if code not in (200, 202):
+        bad.append(f"detach A -> {code} {str(r)[:100]}")
+    g.until(lambda: get(ctx, v, "/final.txt")[1] == b"final\n", 60, 2, "A's last write committed by the detach")
+    raise_bad(bad)
+
+
+@check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy")
+def persists(ctx):
+    """A writes 32 MiB + a unicode file to its mount; stop commits it (the files API sees it while
+    A is stopped, and attach to a stopped sandbox is 409 sandbox_not_running); a files-API write
+    made meanwhile is pulled by the restart; after A is deleted the volume and its bytes remain;
+    C mounts only a sub-path and sees exactly that subtree, and its writes land under it."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("persist")
+            _persists(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _persists(ctx, v, tpl):
+    bad = []
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    ma = mount_of(ctx, a, "/data")
+    wait_mounted(ctx, a, ma["id"])
+    ctx.exec(a, "head -c 32M /dev/urandom > /data/big.bin && printf 'ünï ✓' > '/data/ünï 文件.txt' && "
+                "cd /data && sha256sum big.bin 'ünï 文件.txt' > /root/vol.sha && cut -d' ' -f1 /root/vol.sha | head -1")
+    want = ctx.exec(a, "cut -d' ' -f1 /root/vol.sha | head -1")[0].strip()
+    g.stop(ctx, a)
+    code, body, _ = get(ctx, v, "/big.bin")
+    if sha(body) != want:
+        bad.append(f"after stop the files API has {len(body)} bytes of big.bin, not A's (stop did not commit?)")
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/_", {"volume": v, "mount_path": "/other"}, retry_503=False)
+    err_ok(bad, "attach to a stopped sandbox", code, r, {409}, {"sandbox_not_running"})
+    must_put(ctx, v, "/while-stopped.txt", b"api-write")
+    g.start(ctx, a)
+    g.until(lambda: (mount_of(ctx, a, "/data") or {}).get("state") == "mounted", 90, 2, "A's mount back after start")
+    out, rc, _ = ctx.exec(a, "cd /data && sha256sum -c --quiet /root/vol.sha && cat /data/while-stopped.txt", check_rc=False)
+    if rc != 0 or "api-write" not in out:
+        bad.append(f"after stop->start the mount lacks A's data or the newer API write: rc={rc} {out[-120:]!r}")
+    ctx.delete(a)
+    g.until(lambda: g.state_of(ctx, a) in (None, "deleted"), 120, 2, "A deleted")
+    code, vb, _ = ctx.req("GET", f"/v1/volumes/{v}")
+    if code != 200:
+        bad.append(f"the volume is gone after its sandbox was deleted: {code}")
+    if sha(get(ctx, v, "/big.bin")[1]) != want:
+        bad.append("the volume's bytes changed after its sandbox was deleted")
+    must_put(ctx, v, "/users/42/hello.txt", b"for-42")
+    c, _ = ctx.create(template=tpl, volumes={"/home/app": {"volume": v, "subdir": "/users/42"}})
+    mc = mount_of(ctx, c, "/home/app")
+    wait_mounted(ctx, c, mc["id"])
+    out = ctx.exec(c, "cat /home/app/hello.txt; ls /home/app | sort | tr '\\n' ' '")[0]
+    if not out.startswith("for-42") or "big.bin" in out:
+        bad.append(f"the sub-path mount shows {out[:120]!r}, wanted only /users/42")
+    ctx.exec(c, "echo from-c > /home/app/c.txt")
+    sandbox_commit(ctx, c, mc["id"])
+    if get(ctx, v, "/users/42/c.txt")[1] != b"from-c\n":
+        bad.append("a write in the sub-path mount did not land under /users/42")
+    raise_bad(bad)
+
+
+@check("volume.deep.two_writers_merge", "volume", cost="heavy")
+def two_writers(ctx):
+    """Two read/write mounts: different files from each both survive the two commits (each sees
+    both after pull); the same file written by both ends as the LATER commit's bytes everywhere."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("merge")
+            _two_writers(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _two_writers(ctx, v, tpl):
+    bad = []
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    b, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    ma, mb = mount_of(ctx, a, "/data")["id"], mount_of(ctx, b, "/data")["id"]
+    wait_mounted(ctx, a, ma)
+    wait_mounted(ctx, b, mb)
+    ctx.exec(a, "echo from-a > /data/a.txt")
+    ctx.exec(b, "echo from-b > /data/b.txt")
+    sandbox_commit(ctx, a, ma)
+    sandbox_commit(ctx, b, mb)
+    pull(ctx, a, ma)
+    pull(ctx, b, mb)
+    for s, nm in ((a, "A"), (b, "B")):
+        out = ctx.exec(s, "cat /data/a.txt /data/b.txt", check_rc=False)[0].split()
+        if out != ["from-a", "from-b"]:
+            bad.append(f"{nm} sees {out} after both commits and a pull")
+    if get(ctx, v, "/a.txt")[1] != b"from-a\n" or get(ctx, v, "/b.txt")[1] != b"from-b\n":
+        bad.append("the files API lacks one writer's file")
+    # Last-commit-wins, with an order the platform cannot reorder. Writing both
+    # first and committing A then B raced vold's background (cadence) commit:
+    # B's write often landed on its own before A's explicit commit, A's commit
+    # then really was the last to land, and B's explicit commit was a correct
+    # noop — the documented rule held, the check's assumption did not (flaky
+    # 2 in 4 on dev, 2026-10-17). Now A's write is committed before B even
+    # writes, while B's mount still sits on the base without A's file: B's
+    # change lands after A's whichever commit carries it (explicit or cadence).
+    ctx.exec(a, "echo same-from-a > /data/same.txt")
+    sandbox_commit(ctx, a, ma)
+    if get(ctx, v, "/same.txt")[1] != b"same-from-a\n":
+        bad.append("A's committed same.txt is not on the volume")
+    ctx.exec(b, "echo same-from-b > /data/same.txt")
+    rb = sandbox_commit(ctx, b, mb)
+    final = get(ctx, v, "/same.txt")[1]
+    if final != b"same-from-b\n":
+        bad.append(f"same file from two writers ended {final!r}, not the later commit's (last-commit-wins); B's result {str(rb)[:160]}")
+    pull(ctx, a, ma)
+    if ctx.exec(a, "cat /data/same.txt")[0].strip() != "same-from-b":
+        bad.append("A does not converge on the merged file after pull")
+    raise_bad(bad)

@@ -5,10 +5,6 @@ import { readFileSync } from 'node:fs';
 import { GLOBAL_ARGS, handler } from '../util';
 import { render } from '../output';
 
-function readStdin(): string {
-  try { return readFileSync(0, 'utf8'); } catch { return ''; }
-}
-
 export const apiCommand = defineCommand({
   meta: { name: 'api', description: 'Make an authenticated request to any API endpoint (e.g. `pt api /v1/sandboxes`).' },
   args: {
@@ -32,11 +28,12 @@ export const apiCommand = defineCommand({
       if (m) { method = method || m[1].toUpperCase(); path = m[2]; }
     }
 
-    let body: unknown;
+    let body: string | undefined;
     const raw = args.data as string | undefined;
     if (raw !== undefined) {
-      const s = raw === '-' ? readStdin() : raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw;
-      try { body = JSON.parse(s); } catch { body = s; }
+      // The client sends strings verbatim. Parsing here would strip JSON string
+      // quotes and turn JSON null into an absent body; keep every input raw.
+      body = raw === '-' ? readFileSync(0, 'utf8') : raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw;
     }
     const query: Record<string, string> = {};
     if (args.query) for (const kv of String(args.query).split('&')) {

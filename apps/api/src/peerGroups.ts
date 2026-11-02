@@ -7,11 +7,20 @@
 // the entire membership policy, and it is deliberately the narrowest one that
 // makes a cross-microVM celld ensemble possible:
 //
-//     same org  ·  runtime = 'cell'  ·  state = 'running'  ·  same host
+//     same org  ·  same worker  ·  runtime = 'cell'  ·  state = 'running'  ·  same host
 //
 // Nothing else. There is no "same template", no opt-in flag, and no cross-host
 // case: a group only ever authorises traffic that stays on one bridge, because
 // that is the only traffic the bridge drop is blocking.
+//
+// SAME WORKER because a celld fleet is a bucket root, and a Worker is a folder:
+// the org root (worker NULL) or workers/<name> under it. Nodes find each other
+// in their own root's fleet/ and nowhere else, so two cells of one org serving
+// different Workers can never form an ensemble — peering them authorised
+// traffic with no purpose. Worse, it misled the host's stop: cell_stop.go hands
+// off when the cell has a peer, and a handoff with no fleet peer to take it
+// sits out celld's 15 s no-progress window on every stop instead of the 0.24 s
+// preserve.
 //
 // The wire carries SANDBOX IDS, never TAP names or IPs. The agent resolves
 // those from its own vms map, so a stale or wrong answer from here can never
@@ -38,11 +47,20 @@ export const PEER_GROUP_MAX_GROUPS  = 32;
 export const PEER_GROUP_CACHE_MS = 10_000;
 
 export interface PeerGroupWire {
-  id: string;          // org id — opaque to the agent, used only in its logs
+  id: string;          // the fleet: org id, + /workers/<name> for a Worker's cells — opaque to the agent, used only in its logs
   sandboxes: string[];
 }
 
-export interface PeerMemberRow { id: string; orgId: string | null }
+export interface PeerMemberRow { id: string; orgId: string | null; worker?: string | null }
+
+/**
+ * The fleet a cell's celld joins — its bucket root, which is what the host
+ * gives it (cellWorkerBucket in the host-agent). Worker names are [a-z0-9-] and
+ * org ids carry no '/', so two different fleets can never share a key.
+ */
+export function peerFleetKey(orgId: string, worker: string | null | undefined): string {
+  return worker ? `${orgId}/workers/${worker}` : orgId;
+}
 
 // buildPeerGroups is the whole policy, as a pure function so it can be tested
 // without a database.
@@ -53,21 +71,22 @@ export interface PeerMemberRow { id: string; orgId: string | null }
 // churns is worse than one that never forms, because celld reacts to a peer
 // disappearing by reconfiguring its ensemble.
 export function buildPeerGroups(rows: ReadonlyArray<PeerMemberRow>): PeerGroupWire[] {
-  const byOrg = new Map<string, string[]>();
+  const byFleet = new Map<string, string[]>();
   for (const r of rows) {
     if (!r?.id || !r?.orgId) continue;
-    const cur = byOrg.get(r.orgId);
+    const key = peerFleetKey(r.orgId, r.worker);
+    const cur = byFleet.get(key);
     if (cur) cur.push(r.id);
-    else byOrg.set(r.orgId, [r.id]);
+    else byFleet.set(key, [r.id]);
   }
   const out: PeerGroupWire[] = [];
-  for (const [orgId, ids] of byOrg) {
+  for (const [fleet, ids] of byFleet) {
     const members = Array.from(new Set(ids)).sort();
     // A group of one authorises nothing — the agent's DesiredPeerElems drops it
     // anyway (no self-pairs). Don't put it on the wire and don't spend one of
     // the group slots on it.
     if (members.length < 2) continue;
-    out.push({ id: orgId, sandboxes: members.slice(0, PEER_GROUP_MAX_MEMBERS) });
+    out.push({ id: fleet, sandboxes: members.slice(0, PEER_GROUP_MAX_MEMBERS) });
   }
   out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return out.slice(0, PEER_GROUP_MAX_GROUPS);
@@ -88,7 +107,7 @@ async function refresh(): Promise<Map<string, PeerGroupWire[]>> {
     import('drizzle-orm'), import('./db/client'), import('./db/schema'),
   ]);
   const rows = (await db.execute(sql`
-    SELECT id, host_id, org_id
+    SELECT id, host_id, org_id, worker
       FROM ${sandboxes}
      WHERE deleted_at IS NULL
        AND state = 'running'
@@ -99,7 +118,7 @@ async function refresh(): Promise<Map<string, PeerGroupWire[]>> {
   const perHost = new Map<string, PeerMemberRow[]>();
   for (const r of rows) {
     const h = r.host_id as string;
-    const m = { id: r.id as string, orgId: (r.org_id ?? null) as string | null };
+    const m = { id: r.id as string, orgId: (r.org_id ?? null) as string | null, worker: (r.worker ?? null) as string | null };
     const cur = perHost.get(h);
     if (cur) cur.push(m);
     else perHost.set(h, [m]);

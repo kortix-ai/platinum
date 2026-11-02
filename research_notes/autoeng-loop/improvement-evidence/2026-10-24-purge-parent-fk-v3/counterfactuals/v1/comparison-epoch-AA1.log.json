@@ -1,0 +1,27 @@
+{
+  "command": [
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "pt-pfk-net",
+    "--cpus",
+    "1",
+    "--memory",
+    "1g",
+    "-v",
+    "/Users/vukasinkubet/dev:/Users/vukasinkubet/dev:ro",
+    "-v",
+    "/tmp/pt-purge-fk-20261024:/proof",
+    "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+    "bun",
+    "/proof/harness.ts",
+    "epoch",
+    "AA1"
+  ],
+  "started": 1792797978.979996,
+  "completed": 1792798000.8813791,
+  "exit": 1,
+  "stdout": "",
+  "stderr": "2 | import {makeOrg,makeTemplate} from '/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/test/factories';\n3 | const root='/Users/vukasinkubet/dev/platinum-purge-parent-fk', proof='/proof';\n4 | const url='postgres://postgres@pt-pfk-pg/';\n5 | const mk=(db:string,max=4)=>postgres(url+db,{max,prepare:false,onnotice:()=>{},connection:{application_name:'pfk-owned-producer'}});\n6 | const admin=mk('postgres',1); const mode=process.argv[2];\n7 | const assert=(v:unknown,msg:string)=>{if(!v)throw Error(msg)};\n                                                      ^\nerror: sample preparation missed deadline\n      at assert (/proof/harness.ts:7:51)\n      at /proof/harness.ts:50:33\n\nBun v1.4.2 (Linux arm64)\n"
+}

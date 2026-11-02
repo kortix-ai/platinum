@@ -138,7 +138,7 @@ func TestEvictSkipsSandboxWithCommandInFlight(t *testing.T) {
 	defer func() { evictableStopSnaps = prevFn }()
 	const id = "sbx_ev_busy"
 	snap := stagedStopped(t, id, true)
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{id}, nil }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return []string{id}, nil }
 
 	// A sandbox.start past its resume has released the lifecycle lock but is
 	// still in flight: eviction must leave the snapshot alone.
@@ -157,7 +157,9 @@ func TestEvictSkipsSandboxWithCommandInFlight(t *testing.T) {
 
 	// The busy check is repeated under both locks, after the TryLocks.
 	src := strippedSrc(t, "stopsnap_evict.go")
-	fn := src[strings.Index(src, "func evictPushedStopSnaps("):]
+	// evictPushedStopSnaps and evictSteadyStateStopSnaps are thin entry points;
+	// the locking and the busy re-check live in evictStopSnaps.
+	fn := src[strings.Index(src, "func evictStopSnaps("):]
 	fn = fn[:strings.Index(fn, "\n}")]
 	lifecycleLock := strings.Index(fn, "lifecycle.TryLock()")
 	recheck := strings.LastIndex(fn, "sandboxBusy(id)")

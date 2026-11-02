@@ -1,0 +1,231 @@
+{
+ "bench": {
+  "api": "http://127.0.0.1:3000",
+  "key_file": "/etc/giga/bench-user.key",
+  "allow": [
+   "light",
+   "heavy",
+   "destructive"
+  ],
+  "template": "kortix-twin",
+  "shape": [
+   4,
+   8192,
+   20
+  ],
+  "budget_sandboxes": 200,
+  "meta": {
+   "twin_host": "ubuntu@195.154.103.247 /root/.ssh/bench_twin_ed25519",
+   "twin_key": "",
+   "lock": "/run/bench-twin.lock",
+   "webhook_receiver": {
+    "url": "http://78.232.61.137",
+    "ports": [
+     18080,
+     18081,
+     18082,
+     18083,
+     18084,
+     18085,
+     18086,
+     18087,
+     18088,
+     18089
+    ]
+   },
+   "samples": 3,
+   "min_shape": [
+    4,
+    8192,
+    20
+   ],
+   "host_ssh": {
+    "host": "ubuntu@195.154.103.247",
+    "key": "/root/.ssh/bench_twin_ed25519"
+   },
+   "other_key_file": "/etc/giga/bench-orgb.key",
+   "org_key_files": [
+    "/etc/giga/bench-org-01.key",
+    "/etc/giga/bench-org-02.key",
+    "/etc/giga/bench-org-03.key",
+    "/etc/giga/bench-org-04.key",
+    "/etc/giga/bench-org-05.key",
+    "/etc/giga/bench-org-06.key",
+    "/etc/giga/bench-org-07.key",
+    "/etc/giga/bench-org-08.key",
+    "/etc/giga/bench-org-09.key",
+    "/etc/giga/bench-org-10.key"
+   ],
+   "continuity_template": "pt-base",
+   "sdk_template": "pt-base",
+   "not_applicable": {
+    "exec.deep.home_is_users_home": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): HOME=/ is fixed by #1621 in pt-init/invm-agent, which only a template rebuild or the platform agent brings; passes on Dev"
+    },
+    "process.deep.ctrl_c_and_sigint_interrupt": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): SIGINT/SIGHUP ignored in every guest process is fixed by #1621 (guest side); passes on Dev"
+    },
+    "snapshot.deep.scrub_flags_keep_secrets_out_of_clones": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): scrub_env/clear_ssh_keys need the #1619 agent (snap.scrub2); passes on Dev"
+    },
+    "secrets.binding_injects_on_egress": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): the egress CA trust for /exec'd clients on images without /usr/lib/ssl/cert.pem is #1640 (invm-agent + host-agent); httpbin.org answered 3/3; passes on Dev"
+    },
+    "compat.daytona_preview_token": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's edge proxy (/opt/platinum/apps/edge, 2026-10-14) predates #1635's x-daytona-preview-token alias; the CP half is on the bench and Dev passes"
+    },
+    "compat.e2b_envd_domain": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the bench has no PT_E2B_DOMAIN (no wildcard host and certificate the SDKs trust); Development gets one in #1697"
+    }
+   }
+  }
+ },
+ "prod": {
+  "api": "https://api.platinum.dev",
+  "key_file": "/etc/giga/prod.key",
+  "allow": [
+   "light"
+  ],
+  "template": "pt-base",
+  "shape": [
+   1,
+   1024,
+   10
+  ],
+  "budget_sandboxes": 4,
+  "meta": {
+   "org": "Vukasin Kubet's Workspace (Kortix-owned)",
+   "key_id": "key_01M52CN49DGK7QRCM5YD42MSZZ",
+   "tag": "giga_run"
+  }
+ },
+ "dev": {
+  "api": "https://api-dev.platinum.dev",
+  "key_file": "/etc/giga/dev.key",
+  "allow": [
+   "light",
+   "heavy"
+  ],
+  "template": "pt-base",
+  "shape": [
+   1,
+   1024,
+   10
+  ],
+  "budget_sandboxes": 60,
+  "meta": {
+   "org": "Vukasin org on Dev (giga-eval-dev key)",
+   "fleet": "2 dev hosts",
+   "other_key_file": "/etc/giga/dev-orgb.key",
+   "proc_template": "pt-celld",
+   "atomic_template": "grow-alpine",
+   "net_template": "pt-celld",
+   "webhook_receiver": {
+    "url": "http://78.232.61.137",
+    "ports": [
+     18080,
+     18081,
+     18082,
+     18083,
+     18084,
+     18085,
+     18086,
+     18087,
+     18088,
+     18089
+    ]
+   },
+   "admin_key_file": "/etc/giga/dev-admin.key",
+   "org_key_files": [
+    "/etc/giga/dev-orgb.key"
+   ]
+  }
+ },
+ "lane": {
+  "api": "http://78.232.61.154:3000",
+  "key_file": "/etc/giga/lane-user.key",
+  "allow": [
+   "light",
+   "heavy",
+   "destructive"
+  ],
+  "template": "kortix-twin",
+  "shape": [
+   4,
+   8192,
+   20
+  ],
+  "budget_sandboxes": 400,
+  "meta": {
+   "lane": "giga load lane: own CP (STANDARD3-X4C-16G, prod type) + 2 EM hosts (EPYC 8324P 32c, prod family), gh/prod code, prod kernel + CH; research_notes/autoeng-loop/load-lane.md",
+   "lock": "/run/giga-lane.lock",
+   "samples": 3,
+   "min_shape": [
+    4,
+    8192,
+    20
+   ],
+   "host_ssh": {
+    "host": "ubuntu@62.210.216.178",
+    "key": "/root/.ssh/lane_hosts_ed25519"
+   },
+   "hosts_ssh": [
+    {
+     "host": "ubuntu@62.210.216.178",
+     "key": "/root/.ssh/lane_hosts_ed25519"
+    },
+    {
+     "host": "ubuntu@62.210.216.164",
+     "key": "/root/.ssh/lane_hosts_ed25519"
+    }
+   ],
+   "other_key_file": "/etc/giga/lane-orgb.key",
+   "org_key_files": [
+    "/etc/giga/lane-org-01.key",
+    "/etc/giga/lane-org-02.key",
+    "/etc/giga/lane-org-03.key",
+    "/etc/giga/lane-org-04.key",
+    "/etc/giga/lane-org-05.key",
+    "/etc/giga/lane-org-06.key",
+    "/etc/giga/lane-org-07.key",
+    "/etc/giga/lane-org-08.key",
+    "/etc/giga/lane-org-09.key",
+    "/etc/giga/lane-org-10.key"
+   ],
+   "admin_key_file": "/etc/giga/lane-admin.token",
+   "webhook_receiver": {
+    "url": "http://78.232.61.137",
+    "ports": [
+     18080,
+     18081,
+     18082,
+     18083,
+     18084,
+     18085,
+     18086,
+     18087,
+     18088,
+     18089
+    ]
+   },
+   "cp_ssh": {
+    "host": "root@78.232.61.154",
+    "key": "/root/.ssh/lane_cp_ed25519"
+   },
+   "cp_unit": "platinum-lane-cp",
+   "load_scale": "large"
+  }
+ }
+}

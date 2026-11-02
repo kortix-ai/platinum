@@ -1,5 +1,6 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
+import { z } from 'zod';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
@@ -79,11 +80,12 @@ s3Test('the same bundle is the same version; a different bundle is a different o
   expect(v2).not.toBe(version);
 });
 
-s3Test('activate writes both pointers in celld\'s shape and names the cells to restart', async () => {
+s3Test('activate writes both pointers in celld\'s shape and names the cells that will adopt it', async () => {
   const res = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) });
   expect(res.status).toBe(200);
   const body = await res.json() as any;
-  expect(body.restart_required).toBe(true);
+  // celld 0.6 polls the pointer and adopts the version in place.
+  expect(body.restart_required).toBe(false);
   expect(body.cells.map((s: any) => s.id)).toEqual([cellId]);
   const c = makeClient(s3Cfg()!);
   const want = { script_name: 'ptagent', version, prefix: `deploy/ptagent/${version}`, rollout: { percent: 100 } };
@@ -155,6 +157,59 @@ s3Test('a worker that exists only through its cells (nothing deployed yet) is in
   expect((await app.request('/cells-only')).status).toBe(404);   // by name too: no deploy, no cells
 });
 
+s3Test('HTTP Worker association counts, member identities and delete guards retain non-cell rows across states but exclude deleted and foreign rows', async () => {
+  const name = 'association-contract';
+  const ids: string[] = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  const base = `http://127.0.0.1:${server.port}`;
+  const member = z.object({ id: z.string(), state: z.string() }).strict();
+  const detail = z.object({
+    name: z.literal(name), script_name: z.null(), version: z.null(), prefix: z.null(),
+    cells: z.array(member),
+  }).strict();
+  const list = z.object({ workers: z.array(z.object({
+    name: z.string(), script_name: z.string().nullable(), version: z.string().nullable(), cells: z.number(),
+  }).strict()) }).strict();
+  try {
+    for (const [owner, runtime, state] of [
+      [orgId, 'microvm', 'stopped'], [orgId, 'cell', 'failed'],
+      [orgId, 'microvm', 'archived'], [otherOrg, 'microvm', 'running'],
+    ] as const) {
+      const id = await makeSandbox(pg!, { orgId: owner, templateId }, { runtime, state });
+      ids.push(id);
+      await pg!`UPDATE sandboxes SET worker = ${name} WHERE id = ${id}`;
+    }
+    await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${ids[2]!}`;
+    const response = await fetch(`${base}/${name}`);
+    expect(response.status).toBe(200);
+    const body = detail.parse(await response.json());
+    expect(body.cells.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: ids[0]!, state: 'stopped' }, { id: ids[1]!, state: 'failed' },
+    ].sort((a, b) => a.id.localeCompare(b.id)));
+    const inventory = await fetch(base);
+    expect(inventory.status).toBe(200);
+    expect(list.parse(await inventory.json()).workers.find(row => row.name === name))
+      .toEqual({ name, script_name: null, version: null, cells: 2 });
+    const blocked = await fetch(`${base}/${name}`, { method: 'DELETE' });
+    expect(blocked.status).toBe(409);
+    const guard = z.object({ code: z.literal('worker_has_cells'), error: z.string(), cells: z.array(member) })
+      .strict().parse(await blocked.json());
+    expect(guard.cells.sort((a, b) => a.id.localeCompare(b.id))).toEqual(body.cells);
+    // Leave only the non-cell association: narrowing either query to runtime
+    // cell would now lose the Worker and wrongly authorize its deletion.
+    await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${ids[1]!}`;
+    const remaining = await fetch(`${base}/${name}`);
+    expect(remaining.status).toBe(200);
+    expect(detail.parse(await remaining.json()).cells).toEqual([{ id: ids[0]!, state: 'stopped' }]);
+    expect(list.parse(await (await fetch(base)).json()).workers.find(row => row.name === name)?.cells).toBe(1);
+    expect((await fetch(`${base}/${name}`, { method: 'DELETE' })).status).toBe(409);
+  } finally {
+    server.stop(true);
+    for (const id of ids) await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
+    expect((await pg!`SELECT id FROM sandboxes WHERE worker = ${name} AND org_id IN (${orgId}, ${otherOrg})`).length).toBe(0);
+  }
+});
+
 s3Test('a main_module named manifest.json (or "." / "..") is refused — the manifest is written under that key one line after the bundle', async () => {
   // Accepted, the version's "module" would be its own manifest: celld boots
   // JSON as code and the failure looks like anything but the upload.
@@ -183,6 +238,21 @@ s3Test('GET /:name/versions lists every upload newest first with the active one 
   expect(body.versions.filter((v: any) => v.active).length).toBe(1);
   expect(body.versions.find((v: any) => v.active).version).toBe(body.active);
   expect((await other.request('/pi-agent/versions')).status).toBe(404);   // another org: not found, not empty
+});
+
+s3Test("a version celld deployed straight to the bucket, with no versions/ index, is listed and active — giga workers.read_contract, dev 2026-10-23", async () => {
+  // `celld deploy --bucket` is upstream's own deploy, and a version deployed
+  // that way before /v1/worker-storage indexed it (c62-counter on dev,
+  // 2026-10-19) has only celld's manifest: the active version was missing from
+  // its own Worker's versions list.
+  const c = makeClient(s3Cfg()!), v = 'abcdef0123456789';
+  await c.write(key('direct', `deploy/counter/${v}/manifest.json`), JSON.stringify({ schema_version: 1, script_name: 'counter' }));
+  await c.write(key('direct', `deploy/counter/${v}/index.js`), 'export default {}');
+  await c.write(key('direct', 'deploy/current.json'), JSON.stringify({ script_name: 'counter', version: v, prefix: `deploy/counter/${v}` }));
+  const body = await (await app.request('/direct/versions')).json() as any;
+  expect(body.active).toBe(v);
+  expect(body.versions).toEqual([expect.objectContaining({ version: v, script_name: 'counter', active: true })]);
+  expect(body.versions[0].uploaded_at).toBeTruthy();
 });
 
 s3Test('a worker with cells but no upload answers an EMPTY versions list (200), not 404 — the drawer shows "nothing uploaded yet"', async () => {
@@ -223,4 +293,115 @@ s3Test('refusals by name: a bad worker name, a manifest that is not celld\'s, a 
   expect(JSON.stringify(await bad.json())).toMatch(/main_module/);
   const missing = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: '0000000000000000' }) });
   expect(missing.status).toBe(404);
+});
+
+// ROLLBACK OF A WORKER WITH A QUEUE CONSUMER. `celld deploy` attaches each
+// queue it consumes to the exact deployment (deploy/queues/<q>/consumer.json),
+// and celld refuses to load a deployment whose queue is attached elsewhere. An
+// activate that only moved the pointers made every node of such a Worker exit
+// at startup — live.sh on dev, 2026-10-20: deploy v1, deploy v2, activate v1.
+s3Test('activate moves queue consumers with the version, as celld deploy does — a rollback used to brick every node', async () => {
+  const c = makeClient(s3Cfg()!);
+  const w = 'queued', s = 'app';
+  const at = (rest: string) => key(w, rest);
+  const read = async (rest: string) => JSON.parse(await c.file(at(rest)).text());
+  // What `celld deploy` leaves behind for one version: its manifest, our index,
+  // its attachments and both pointers.
+  const celldDeploy = async (v: string, queues: string[], script = s) => {
+    await c.write(at(`deploy/${script}/${v}/manifest.json`), JSON.stringify({ schema_version: 2, version: v, script_name: script, queue_consumers: queues.map((queue) => ({ queue })) }));
+    await c.write(at(`versions/${v}.json`), JSON.stringify({ script_name: script, via: 'celld deploy' }));
+    for (const queue of queues) await c.write(at(`deploy/queues/${queue}/consumer.json`), JSON.stringify({ schema_version: 1, queue, consumer: { script_name: script, version: v, prefix: `deploy/${script}/${v}` } }));
+    const p = JSON.stringify({ script_name: script, version: v, prefix: `deploy/${script}/${v}`, rollout: { percent: 100 } });
+    await c.write(at(`deploy/${script}/current.json`), p);
+    await c.write(at('deploy/current.json'), p);
+  };
+  const activate = (v: string) => app.request(`/${w}/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: v }) });
+  const owner = async (queue: string) => (await read(`deploy/queues/${queue}/consumer.json`)).consumer;
+  const v1 = '1111111111111111', v2 = '2222222222222222', v3 = '3333333333333333';
+  await celldDeploy(v1, ['jobs', 'jobs-dlq']);
+  await celldDeploy(v2, ['jobs', 'jobs-dlq']);
+
+  expect((await activate(v1)).status).toBe(200);
+  for (const q of ['jobs', 'jobs-dlq']) expect(await owner(q), `${q} still attached to v2: every node refuses to load v1`).toEqual({ script_name: s, version: v1, prefix: `deploy/${s}/${v1}` });
+  expect((await read('deploy/current.json')).version).toBe(v1);
+
+  // A version that stops consuming a queue detaches it, as celld deploy does.
+  await celldDeploy(v3, ['jobs']);
+  expect((await activate(v1)).status).toBe(200);   // back on v1, which consumes both
+  expect((await activate(v3)).status).toBe(200);
+  expect(await owner('jobs')).toEqual({ script_name: s, version: v3, prefix: `deploy/${s}/${v3}` });
+  expect(await read('deploy/queues/jobs-dlq/consumer.json')).toEqual({ schema_version: 1, queue: 'jobs-dlq' });
+
+  // A queue another script consumes is refused, and nothing moves.
+  await c.write(at('deploy/queues/jobs/consumer.json'), JSON.stringify({ schema_version: 1, queue: 'jobs', consumer: { script_name: 'other', version: v2, prefix: `deploy/other/${v2}` } }));
+  const refused = await activate(v1);
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as any).code).toBe('queue_consumer_conflict');
+  expect((await read('deploy/current.json')).version).toBe(v3);
+});
+
+// DELETE /:name — `wrangler delete`. A Worker's folder is everything its cells
+// ever wrote (Durable Objects, KV, D1, queues, R2, node logs), not only its
+// versions; without this it stayed in the bucket for good.
+const keysUnder = async (prefix: string) => {
+  const c = makeClient(s3Cfg()!);
+  return (((await c.list({ prefix })).contents ?? []) as { key: string }[]).map((o) => o.key);
+};
+
+s3Test('delete removes the whole folder — versions, pointers and what the cells wrote — and the Worker leaves the list', async () => {
+  const c = makeClient(s3Cfg()!);
+  expect((await upload(app, 'gone')).status).toBe(201);
+  const v = (await (await upload(app, 'gone')).json() as any).version;
+  expect((await app.request('/gone/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: v }) })).status).toBe(200);
+  await c.write(key('gone', 'r2/b/object'), 'r2 bytes');                 // a cell's R2 write
+  await c.write(key('gone', 'nodes/sbx-x-0.json'), '{}');                // its lease
+  await c.write(key('gone-too', 'deploy/current.json'), '{}');           // a NEIGHBOUR whose name extends this one
+  const res = await app.request('/gone', { method: 'DELETE' });
+  expect(res.status, await res.clone().text()).toBe(200);
+  expect((await res.json() as any).deleted_objects).toBeGreaterThanOrEqual(6);
+  expect(await keysUnder(key('gone', ''))).toEqual([]);
+  expect(await keysUnder(key('gone-too', ''))).toEqual([key('gone-too', 'deploy/current.json')]);
+  forgetWorkerList(orgId);
+  const list = await (await app.request('/')).json() as any;
+  expect(list.workers.map((w: any) => w.name)).not.toContain('gone');
+  expect((await app.request('/gone')).status).toBe(404);
+});
+
+s3Test('delete is refused while any cell serves the Worker, running or stopped — it would boot into an empty folder', async () => {
+  expect((await upload(app, 'kept')).status).toBe(201);
+  const stopped = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'stopped' });
+  await pg!`UPDATE sandboxes SET worker = 'kept' WHERE id = ${stopped}`;
+  const res = await app.request('/kept', { method: 'DELETE' });
+  expect(res.status).toBe(409);
+  expect(await res.json()).toMatchObject({ code: 'worker_has_cells' });
+  expect((await keysUnder(key('kept', ''))).length).toBeGreaterThan(0);
+});
+
+s3Test('delete of a Worker that does not exist is a 404, and another org cannot delete this one', async () => {
+  expect((await app.request('/never-was', { method: 'DELETE' })).status).toBe(404);
+  expect((await upload(app, 'mine')).status).toBe(201);
+  expect((await other.request('/mine', { method: 'DELETE' })).status).toBe(404);
+  expect((await keysUnder(key('mine', ''))).length).toBeGreaterThan(0);
+  expect((await app.request('/Bad..Name', { method: 'DELETE' })).status).toBe(400);
+});
+
+// The endpoint a credential names. Through Cloudflare a request body is capped
+// near 100 MB (a container image) and a gzip-encoded object is decoded on the
+// way out (#1802), so an environment can name a hostname that reaches this API
+// without it.
+s3Test('storage-credentials names the API origin by default, and PT_WORKER_STORAGE_URL when it is set', async () => {
+  const saved = { pub: process.env.PT_PUBLIC_API_URL, direct: process.env.PT_WORKER_STORAGE_URL, prod: process.env.PT_PRODUCTION };
+  try {
+    delete process.env.PT_PUBLIC_API_URL; delete process.env.PT_WORKER_STORAGE_URL; delete process.env.PT_PRODUCTION;
+    const endpoint = async () => (await (await app.request('http://api.test/creds/storage-credentials', { method: 'POST' })).json() as any).endpoint;
+    expect(await endpoint()).toBe('http://api.test/v1/worker-storage');
+    process.env.PT_PUBLIC_API_URL = 'https://api-dev.platinum.dev';
+    expect(await endpoint()).toBe('https://api-dev.platinum.dev/v1/worker-storage');
+    process.env.PT_WORKER_STORAGE_URL = 'https://worker-storage-dev.platinum.dev/';
+    expect(await endpoint()).toBe('https://worker-storage-dev.platinum.dev/v1/worker-storage');
+  } finally {
+    for (const [k, v] of [['PT_PUBLIC_API_URL', saved.pub], ['PT_WORKER_STORAGE_URL', saved.direct], ['PT_PRODUCTION', saved.prod]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
 });

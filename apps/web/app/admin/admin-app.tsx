@@ -6,9 +6,7 @@
 // dashboard: CDN ESM imports → npm; tagged-template htm preserved; createRoot
 // boot dropped because Next.js mounts the default-exported component.
 //
-// xterm.js used to be loaded via <script> tags so window.Terminal / FitAddon
-// were globals — we re-publish them from the npm imports below so the existing
-// `new window.Terminal(...)` references in TerminalModal keep working.
+// Terminal and chart dependencies load only when their views open.
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
@@ -18,20 +16,16 @@ import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
-import { ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
+import dynamic from 'next/dynamic';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
   Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText,
 } from 'lucide-react';
-import { Terminal } from 'xterm';
-import { FitAddon } from 'xterm-addon-fit';
-import 'xterm/css/xterm.css';
 import './cache-statistics.css';
-import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
 import {
   cacheDeviceBlocked,
@@ -47,13 +41,14 @@ import {
 import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
 import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
 import { patchOrgOverride } from './org-override-client';
+import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 
-// Re-publish xterm as globals so the original `new window.Terminal({...})` and
-// `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
-if (typeof window !== 'undefined') {
-  (window as any).Terminal = Terminal;
-  (window as any).FitAddon = { FitAddon };
-}
+// Heavy tools are fetched only when their view or dialog is opened.
+const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
+const LazySpawnSandboxModal = React.lazy(() => import('@/components/spawn-sandbox-modal').then(m => ({ default: m.SpawnSandboxModal })));
+const RevenueChart = dynamic(() => import('./admin-charts').then(m => m.RevenueChart), { ssr: false });
+const InferenceChart = dynamic(() => import('./admin-charts').then(m => m.InferenceChart), { ssr: false });
+const LatencyChart = dynamic(() => import('./admin-charts').then(m => m.LatencyChart), { ssr: false });
 
 const html = htm.bind(React.createElement as any) as any;
 
@@ -118,7 +113,7 @@ async function apiJSON(path, token, opts = {}) {
   // 401 → surface to the caller (the auth probe shows the sign-in screen).
   // Admin auth is cookie-based (COOKIE_SENTINEL); there is no client-side
   // token store to clear here.
-  if (r.status === 401) throw new Error('401');
+  if (r.status === 401) { window.dispatchEvent(new Event('pt:admin-unauthorized')); throw new Error('401'); }
   if (!r.ok) throw new Error(`${r.status} ${await r.text().catch(() => '')}`);
   return r.json();
 }
@@ -545,6 +540,21 @@ const Modal = ({ title, onClose, children, wide }) => html`
     </div>
   </div>`;
 
+const ModalLoading = ({ title, onClose }) => {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return html`<${Modal} title=${title} onClose=${onClose}>
+    <div role="status" class="p-4 text-xs text-zinc-500"><${Spinner} /> loading…</div>
+  <//>`;
+};
+const SpawnSandboxModal = (props) => html`
+  <${React.Suspense} fallback=${html`<${ModalLoading} title="new compute unit" onClose=${props.onClose} />`}>
+    <${LazySpawnSandboxModal} ...${props} />
+  <//>`;
+
 const Field = ({ label, hint, children }) => html`
   <label class="block mb-3">
     <div class="label">${label}</div>
@@ -560,39 +570,59 @@ const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} c
 const useInterval = (fn, ms) => {
   const ref = useRef(fn); ref.current = fn;
   useEffect(() => {
-    // Guard: a non-positive / non-finite ms (0, NaN, undefined, negative) would
-    // make setInterval fire continuously and flood the API until the browser
-    // hits ERR_INSUFFICIENT_RESOURCES. Treat any such value as "no polling".
-    // This makes useFetch(path, token, 0) safe = fetch once, never poll.
+    // A zero interval used to flood the API. Hidden pages do not poll, and a
+    // slow response must finish before the next scheduled poll can run.
     if (!Number.isFinite(ms) || ms <= 0) return;
-    const id = setInterval(() => ref.current(), ms); return () => clearInterval(id);
+    let running = false;
+    const tick = async () => {
+      if (document.hidden || running) return;
+      running = true;
+      try { await ref.current(); }
+      finally { running = false; }
+    };
+    const visibility = () => { if (!document.hidden) void tick(); };
+    const timer = setInterval(tick, ms);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', visibility);
+    };
   }, [ms]);
 };
 const useFetch = (path, token, ms) => {
-  const [data, setData] = useState(null);
-  const [err, setErr] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const key = path ? `${token}:${path}` : null;
+  const [result, setResult] = useState({ key: null, data: null, err: null, loading: false });
   const requestRef = useRef(0);
-  const load = useCallback(async () => {
+  const inflightRef = useRef(null);
+  const load = useCallback(() => {
+    if (!path) return Promise.resolve();
+    if (inflightRef.current) return inflightRef.current;
     const request = ++requestRef.current;
-    if (!path) { setData(null); setErr(null); setLoading(false); return; }
+    const pending = (async () => {
     try {
-      const next = await apiJSON(path, token);
+      const data = await apiJSON(path, token);
       if (request !== requestRef.current) return;
-      setData(next); setErr(null);
+      setResult({ key, data, err: null, loading: false });
     } catch (e) {
       if (request !== requestRef.current) return;
-      setErr(e.message);
+      setResult(previous => ({ key, data: previous.key === key ? previous.data : null, err: e.message, loading: false }));
     } finally {
-      if (request === requestRef.current) setLoading(false);
+      if (request === requestRef.current) inflightRef.current = null;
     }
-  }, [path, token]);
+    })();
+    inflightRef.current = pending;
+    return pending;
+  }, [path, token, key]);
   useEffect(() => {
-    setData(null); setErr(null); setLoading(true);
-    load();
+    void load();
+    window.addEventListener('pt:admin-refresh', load);
+    // A tab/filter change must invalidate the previous request before it can
+    // overwrite the new page, including after this component unmounts.
+    return () => { requestRef.current++; inflightRef.current = null; window.removeEventListener('pt:admin-refresh', load); };
   }, [load]);
-  useInterval(load, ms);
-  return { data, err, loading, reload: load };
+  useInterval(load, path ? ms : 0);
+  const current = result.key === key ? result : { data: null, err: null, loading: !!path };
+  return { data: current.data, err: current.err, loading: current.loading, reload: load };
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
@@ -653,22 +683,13 @@ const useDebounced = (value, ms = 300) => {
   return v;
 };
 
+const EMPTY_PAGE = { rows: [], total: 0, has_more: false };
 const usePaginated = (baseUrl, token, { limit, offset, q, extra }, pollMs = 0) => {
-  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
-  const [err, setErr]   = useState(null);
-  const [loading, setLoading] = useState(true);
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (q) params.set('q', q);
   for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== '' && v !== 'all') params.set(k, String(v));
-  const url = `${baseUrl}?${params}`;
-  const load = useCallback(async () => {
-    try { setData(await apiJSON(url, token)); setErr(null); }
-    catch (e) { setErr(e.message); }
-    finally { setLoading(false); }
-  }, [url, token]);
-  useEffect(() => { load(); }, [load]);
-  useInterval(load, pollMs);
-  return { data, err, loading, reload: load };
+  const result = useFetch(`${baseUrl}?${params}`, token, pollMs);
+  return { ...result, data: result.data ?? EMPTY_PAGE };
 };
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -784,6 +805,41 @@ const HostL2Toggle = ({ host, token, onAction }) => {
     </button>`;
 };
 
+// Host pool (apps/api/src/hostPools.ts). PATCH /v1/admin/hosts/:id/pool.
+// 'general' is the shared fleet; any other name is a DEDICATED pool that only
+// creates naming it (e.g. Vulcan's `pool: 'fast'`) are placed into. Moving a
+// host never evicts the sandboxes already on it — it changes where NEW work goes.
+const HostPoolButton = ({ host, token, onAction }) => {
+  const [busy, setBusy] = useState(false);
+  const cur = host.pool || 'general';
+  const change = async () => {
+    const next = await uiPrompt({
+      title: 'Move host to another pool?',
+      subtitle: host.id,
+      body: "'general' = the shared fleet. Any other name is a DEDICATED pool: only sandboxes created with that pool land there, and ordinary sandboxes never do.\n\nSandboxes already on the host stay put; this changes where new work goes.",
+      label: 'pool',
+      defaultValue: cur,
+      placeholder: 'general',
+      confirmLabel: 'Set pool',
+    });
+    if (next == null) return;
+    const pool = String(next).trim().toLowerCase();
+    if (!pool || pool === cur) return;
+    setBusy(true);
+    try {
+      const r = await apiFetch(adminHostPath(host, '/pool'), token, { method: 'PATCH', body: JSON.stringify({ pool }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { await uiAlert({ title: 'pool change failed', subtitle: host.id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onAction?.(`${host.id.slice(0, 24)} → pool ${j.pool}${j.resident_sandboxes ? ` (${j.resident_sandboxes} resident sandboxes stay)` : ''}`);
+    } finally { setBusy(false); }
+  };
+  return html`
+    <button onClick=${change} disabled=${busy} title=${`host pool: ${cur} — click to change`}
+      class=${`icon-btn ${cur !== 'general' ? '!text-violet-400 hover:!text-violet-200' : ''}`}>
+      ${busy ? html`<${Spinner} />` : html`<span class="text-[9px] font-semibold tracking-wide">POOL</span>`}
+    </button>`;
+};
+
 const HostActions = ({ host, token, onAction }) => {
   const [busy, setBusy] = useState(null);
   const setState = async (state, opts = {}) => {
@@ -875,6 +931,7 @@ const HostActions = ({ host, token, onAction }) => {
         <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
       `}
       <${HostL2Toggle} host=${host} token=${token} onAction=${onAction} />
+      <${HostPoolButton} host=${host} token=${token} onAction=${onAction} />
       <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
     </div>`;
 };
@@ -1201,6 +1258,9 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
           <div class="text-[10px] text-zinc-500 mt-0.5">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</div>
+          ${h.pool && h.pool !== 'general'
+            ? html`<div class="text-[10px] text-violet-300 mt-0.5" title="dedicated host pool — only sandboxes created with this pool are placed here">pool ${h.pool}</div>`
+            : null}
           ${/* runner kinds the host advertised on heartbeat — what the scheduler
                gates a runtime's placement on. Absent means an agent older than
                the field, which the CP treats as microvm-only. */
@@ -1276,7 +1336,9 @@ const DatacenterHeading = ({ group }) => html`
     </div>
   </div>`;
 
-const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
+// regionHosts: the unfiltered fleet. The roll bar rolls a whole region on the
+// server whatever pool tab is showing, so its count must cover every pool.
+const HostsView = ({ hosts, regionHosts = hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
   // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
   // the fleet's most common version.
@@ -1303,7 +1365,7 @@ const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }
   return html`<div class="divide-y divide-zinc-800">
     ${groups.map((group, i) => html`<${React.Fragment} key=${group.key}>
       ${(i === 0 || groups[i - 1].region !== group.region) && html`<${RegionRollBar}
-        region=${group.region} hosts=${groups.filter((g) => g.region === group.region).flatMap((g) => g.hosts)}
+        region=${group.region} hosts=${regionHosts.filter((h) => (h.publicRegion || h.region || 'unassigned') === group.region)}
         newest=${newest} currentSet=${currentSet} onAction=${onAction} />`}
       <section aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
         <${DatacenterHeading} group=${group} />
@@ -1538,9 +1600,13 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
 // runs on a fresh Ubuntu bare-metal box. The box self-registers via the
 // token and shows up in the hosts grid within ~5 s. Mirrors the dashboard's
 // AddHostModal — same backend.
+// The pools a new host can join from here. 'general' is the default and is
+// what the API assumes when no pool is sent.
+const HOST_POOLS = ['general', 'fast'];
 const NewHostModal = ({ token, onClose, onMinted }) => {
   const [label, setLabel] = useState('');
   const [region, setRegion] = useState('');
+  const [pool, setPool] = useState('general');
   const [ttl, setTtl] = useState(3600);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -1550,6 +1616,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
     const body = { ttl_seconds: +ttl };
     if (label.trim())  body.label  = label.trim();
     if (region.trim()) body.region = region.trim();
+    if (pool !== 'general') body.pool = pool;
     const r = await apiFetch('/v1/admin/hosts/bootstrap-tokens', token, { method: 'POST', body: JSON.stringify(body) });
     const j = await r.json(); setBusy(false);
     if (!r.ok) { setErr(j.error || `${r.status}`); return; }
@@ -1567,6 +1634,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
           <button onClick=${() => copy(minted.install_command)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
         </div>
       <//>
+      ${minted.pool && minted.pool !== 'general' && html`<div class="text-[11px] text-violet-300 mb-2">this host joins the dedicated pool <span class="font-mono">${minted.pool}</span> on its first register.</div>`}
       <div class="text-[10px] text-zinc-500 mb-3">
         bootstrap token: <span class="text-zinc-300 font-mono">${minted.token_returned_once}</span> ·
         expires ${new Date(minted.expires_at).toLocaleString()}.
@@ -1586,6 +1654,11 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
         <//>
         <${Field} label="region hint (optional)" hint="just a label here; the new host registers with its own region from infra/01-bootstrap.sh">
           <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="eu-west" />
+        <//>
+        <${Field} label="host pool" hint="general = the shared fleet. fast is a DEDICATED pool: only sandboxes created with that pool land on this host">
+          <${Select} value=${pool} onChange=${(e) => setPool(e.target.value)}>
+            ${HOST_POOLS.map((p) => html`<option key=${p} value=${p}>${p}<//>`)}
+          <//>
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
           <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
@@ -1669,6 +1742,15 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSourceVersions }) => {
   const [toast, setToast] = useState(null);
   const [rebalancing, setRebalancing] = useState(false);
+  // Dedicated pools (e.g. fast) get their own tab so they are never read as
+  // part of the shared fleet. 'general' first, then the rest by name.
+  const poolOf = (h) => h.pool || 'general';
+  const counts = {};
+  (hosts || []).forEach((h) => { counts[poolOf(h)] = (counts[poolOf(h)] || 0) + 1; });
+  const pools = Object.entries(counts).sort(([a], [b]) => (a === 'general' ? -1 : b === 'general' ? 1 : a.localeCompare(b)));
+  const [poolPick, setPool] = useState('general');
+  const pool = counts[poolPick] ? poolPick : (pools[0]?.[0] || 'general');
+  const shown = pools.length > 1 ? (hosts || []).filter((h) => poolOf(h) === pool) : hosts;
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3500);
@@ -1733,7 +1815,19 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSour
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} token=${token} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
+      ${pools.length > 1 && html`
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-1 px-3 pt-2.5 border-b border-zinc-800 text-xs" role="tablist" aria-label="Host pool">
+          ${pools.map(([p, n]) => html`
+            <button key=${p} role="tab" aria-selected=${pool === p} onClick=${() => setPool(p)}
+              title=${p === 'general' ? 'the shared fleet: every ordinary sandbox lands here' : `dedicated pool: only sandboxes created with pool '${p}' land here`}
+              class=${'pb-2 border-b transition-colors ' + (pool === p ? (p === 'general' ? 'border-emerald-400 text-zinc-100' : 'border-violet-400 text-violet-200') : 'border-transparent text-zinc-500 hover:text-zinc-200')}>
+              ${p === 'general' ? 'general' : html`pool ${p}`} <span class="tabular-nums text-zinc-500">${n}</span>
+            </button>`)}
+          <div class="ml-auto pb-2 text-[10px] text-zinc-500">
+            ${pool === 'general' ? 'shared fleet' : html`<span class="text-violet-300">dedicated</span>: only sandboxes created with pool ${pool} land here`}
+          </div>
+        </div>`}
+      <${HostsView} hosts=${shown} regionHosts=${hosts} token=${token} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
     </div>`;
 };
 
@@ -3318,100 +3412,10 @@ const BillingView = ({ token }) => {
 };
 
 // ── TERMINAL modal ───────────────────────────────────────────────────────
-const TerminalModal = ({ sandbox, token, onClose }) => {
-  const [status, setStatus] = useState('connecting…');
-  const containerRef = useRef(null);
-  useEffect(() => {
-    const term = new Terminal({
-      cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
-      theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
-    });
-    // The IMPORTED class, not `FitAddon.FitAddon`.
-    //
-    // This read `new FitAddon.FitAddon()`, which is correct only against the
-    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
-    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
-    // Here the identifier resolves to the module-scope `import { FitAddon }`
-    // instead, which IS the class, so `.FitAddon` is undefined and this threw
-    //
-    //   TypeError: FitAddon.FitAddon is not a constructor
-    //
-    // inside useEffect, on every attempt to open a compute unit's terminal from
-    // the admin panel. An effect that throws is not caught by rendering: React
-    // unmounts the tree, and /admin has no error boundary, so the whole page
-    // went to "This page couldn't load" rather than the modal failing.
-    //
-    // The window shim on line ~50 stays — dashboard/page.tsx and
-    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
-    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
-    // file simply has the real import in scope and should use it.
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(containerRef.current);
-    fit.fit();
-    const onResize = () => { try { fit.fit(); } catch {} };
-    window.addEventListener('resize', onResize);
-
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
-    const ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
-    let firstFrame = true;
-    ws.onopen = () => { setStatus(`connected · ${sandbox.internalIp}`); term.focus(); };
-    ws.onmessage = (e) => {
-      let buf = typeof e.data === 'string' ? new TextEncoder().encode(e.data) : new Uint8Array(e.data);
-      if (firstFrame && buf.length >= 4) {
-        const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0);
-        if (len > 0 && len < 256 && buf.length >= 4 + len) buf = buf.subarray(4 + len);
-        firstFrame = false;
-      }
-      if (buf.length) term.write(buf);
-    };
-    ws.onclose = (e) => setStatus(`closed · code ${e.code}${e.reason ? ` · ${e.reason}` : ''}`);
-    ws.onerror = () => setStatus('error');
-    const dispose = term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
-
-    return () => {
-      window.removeEventListener('resize', onResize);
-      try { dispose.dispose(); } catch {}
-      try { ws.close(); } catch {}
-      try { term.dispose(); } catch {}
-    };
-  }, [sandbox.id, token]);
-
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  return html`
-    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-4"
-      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="w-full max-w-4xl max-h-full bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
-        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800 shrink-0">
-          <div class="flex items-center gap-2 min-w-0">
-            <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
-            <div class="min-w-0">
-              <div class="text-xs text-zinc-200 truncate">${sandbox.id}</div>
-              <div class="text-[10px] text-zinc-500 truncate">${status}</div>
-            </div>
-          </div>
-          <button onClick=${onClose} class="w-7 h-7 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
-            <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
-          </button>
-        </div>
-        <!-- min-h-0 + overflow-hidden so a short viewport takes rows off the
-             terminal rather than pushing the footer (and its close hint) off
-             the bottom of the shell. -->
-        <div class="bg-black p-2 min-h-0 overflow-hidden"><div ref=${containerRef} class="admin-term w-full"></div></div>
-        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 shrink-0">
-          <span>type to interact · <kbd class="px-1 bg-zinc-900 border border-zinc-800">esc</kbd> to close</span>
-          <span>${sandbox.cpu}c · ${(sandbox.ramMb/1024).toFixed(1)} gb</span>
-        </div>
-      </div>
-    </div>`;
-};
+const TerminalModal = (props) => html`
+  <${React.Suspense} fallback=${html`<${ModalLoading} title="terminal" onClose=${props.onClose} />`}>
+    <${LazyTerminalModal} ...${props} />
+  <//>`;
 
 // ── CAPACITY ─────────────────────────────────────────────────────────────
 // Cluster capacity dashboard. The one operators look at to answer "do we
@@ -3545,7 +3549,7 @@ const HostBars = ({ hosts, memRefusePct }) => {
     </div>`;
 };
 
-const CapacityView = ({ token, overview }) => {
+const CapacityView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json?regions=all', token, 5000);
   if (loading && !data) return html`<div class="fade-in space-y-3">
     <${SkelStatRow} n=${6} cols=${6} />
@@ -3556,7 +3560,13 @@ const CapacityView = ({ token, overview }) => {
   if (!data) return null;
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
   const rejectionSummary = data.rejection_summary;
-  const recentFailures = rejectionSummary?.last_5_min || 0;
+  // A refusal whose caller pinned a dedicated pool with pool_fallback 'none'
+  // is that pool being full, not the fleet: the caller declined the general
+  // hosts. VULCAN's CI runners do it on purpose (fast 4 vCPU first, then 2 vCPU
+  // on general ~0.3 s later), so counting them here raised the amber banner
+  // hundreds of times a day over hosts that were 70% free.
+  const optedOut = rejectionSummary?.last_5_min_opted_out || 0;
+  const recentFailures = (rejectionSummary?.last_5_min || 0) - optedOut;
   const datacenters = groupHostsByDatacenter(hosts);
   const incomplete = !!data.unavailableRegions?.length;
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
@@ -3564,11 +3574,10 @@ const CapacityView = ({ token, overview }) => {
   const realCpu = cc.cpu_used_pct_avg;
   const realMem = cc.mem_used_pct_avg;
   const memPeak = cc.mem_used_pct_max;
-  // Provisioning-in-flight — the one signal the old standalone dashboard carried
-  // that capacity.json doesn't; folded in here from overview.json so nothing is
-  // lost when that duplicate tab is removed.
-  const st = overview?.stats || {};
-  const provisioning = (st.provisioning || 0) + (st.starting || 0) + (st.resuming || 0) + (st.unarchiving || 0);
+  // Capacity already counts states. Keep this optional during a rolling API
+  // upgrade instead of fetching all inventory just for one subtitle.
+  const st = data.stats;
+  const provisioning = st ? (st.provisioning || 0) + (st.starting || 0) + (st.resuming || 0) + (st.unarchiving || 0) : null;
 
   return html`
     <div class="space-y-3">
@@ -3583,6 +3592,9 @@ const CapacityView = ({ token, overview }) => {
       ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
         ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} placement rejection(s) in the last 5 minutes. Inspect the recorded reasons below; current headroom does not explain past failures.
       </div>`}
+      ${optedOut > 0 && html`<div role="status" class="border border-zinc-800 p-3 text-xs text-zinc-400">
+        ${optedOut}${rejectionSummary.last_5_min_exact ? '' : '+'} refusal(s) in the last 5 minutes asked for a dedicated pool with pool_fallback none. That pool was full and the caller declined the general fleet, so these are not a fleet shortage.
+      </div>`}
 
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
         <${Stat} label="RAM sold"    value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
@@ -3595,7 +3607,7 @@ const CapacityView = ({ token, overview }) => {
         <${Stat} label="CPU sold"    value=${html`<span class=${pctColor(cc.cpu_pct)}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
         <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
-        <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning ? `+${provisioning} provisioning` : 'compute units'} />
+        <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning === null ? 'provisioning unavailable' : provisioning ? `+${provisioning} provisioning` : 'compute units'} />
         <${Stat} label="CPU/RAM slots" value=${cc.headroom_std ?? '—'} sub=${cc.headroom_std == null ? 'regional standard sizes differ' : `× ${cc.std_ram_mb} MiB / ${cc.std_cpu} vCPU · other placement gates apply`} />
       </div>
 
@@ -3632,7 +3644,7 @@ const CapacityView = ({ token, overview }) => {
                 <tr key=${i} class="border-b border-zinc-900">
                   <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
                   <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
-                  <td class="font-mono text-amber-400">${r.resourceId || ''}</td>
+                  <td class="font-mono text-amber-400">${r.resourceId || ''}${r.pool ? html`<span class="text-violet-300"> · pool ${r.pool}${r.poolFallback === 'none' ? ' · no fallback' : ''}</span>` : ''}</td>
                   <td class="px-3 text-zinc-400">${r.excludedHosts?.length ? html`<details>
                     <summary>${[...new Set(r.excludedHosts.map(h => h.reason))].join(', ')}</summary>
                     ${r.excludedHosts.map(h => html`<div key=${h.host_id} class="py-1 font-mono text-[10px]">${h.host_id}: ${h.reason}${h.ram_limit_mb != null ? ` · RAM ${(h.ram_allocated_mb/1024).toFixed(1)} / ${(h.ram_limit_mb/1024).toFixed(1)} GiB limit` : ''}</div>`)}
@@ -6112,6 +6124,7 @@ const ProfitabilityView = ({ token }) => {
       <div class="space-y-2.5 text-[13px]">
         <div class="flex justify-between"><span class="text-zinc-500">revenue</span><span class="tabular-nums">${usd(d.revenue_usd)}</span></div>
         <div class="flex justify-between"><span class="text-zinc-500">infra cost</span><span class="tabular-nums text-zinc-400">−${usd(d.infra_cost_usd)}</span></div>
+        ${d.inference_upstream_cost_usd ? html`<div class="flex justify-between"><span class="text-zinc-500">inference upstream cost</span><span class="tabular-nums text-zinc-400">−${usd(d.inference_upstream_cost_usd, 4)}</span></div>` : ''}
         <div class="flex justify-between pt-2.5 border-t border-zinc-800">
           <span class="text-zinc-200">profit</span>
           <span class=${'tabular-nums font-semibold text-[15px] ' + mColor(d.margin_pct)}>${usd(d.profit_usd)}</span>
@@ -6146,17 +6159,7 @@ const ProfitabilityView = ({ token }) => {
           <div class="text-[10px] text-zinc-600">bars = billed revenue / ${data.series && data.series.bucket || 'day'} · <span class="text-red-400/80">line = infra cost</span></div>
         </div>
         <div style=${{ width: '100%', height: 240 }}>
-          ${chart.length ? html`
-            <${ResponsiveContainer} width="100%" height="100%">
-              <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
-                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
-                <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
-                <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} labelStyle=${{ color: ct.ttLabel }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
-                <${ReferenceLine} y=${costLine} stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
-                <${Bar} dataKey="revenue" fill="#7c3aed" maxBarSize=${44} />
-              <//>
-            <//>
+          ${chart.length ? html`<${RevenueChart} chart=${chart} ct=${ct} costLine=${costLine} />
           ` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no billed usage in this window</div>`}
         </div>
       </div>
@@ -6169,6 +6172,14 @@ const ProfitabilityView = ({ token }) => {
             <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
           </div>`)}
       </div>
+
+      ${data.inference ? html`
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-2">
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 basis-full">inference · ${winLabel} · external orgs</div>
+        <div><div class="text-[10px] text-zinc-600">revenue</div><div class="text-xl tabular-nums">${usd(data.inference.revenue_usd, 4)}</div></div>
+        <div><div class="text-[10px] text-zinc-600">upstream cost</div><div class="text-xl tabular-nums text-zinc-400">−${usd(data.inference.upstream_cost_usd, 4)}</div></div>
+        <div><div class="text-[10px] text-zinc-600">margin</div><div class=${'text-xl tabular-nums ' + mColor(data.inference.margin_pct)}>${usd(data.inference.margin_usd, 4)} <span class="text-[13px]">${data.inference.revenue_usd > 0 ? num(data.inference.margin_pct, 1) + '%' : '—'}</span></div></div>
+      </div>` : ''}
 
       ${intl.orgs && intl.orgs.length ? html`
       <div class="frame bg-zinc-950/40 p-4 sm:p-5">
@@ -6544,27 +6555,10 @@ const metricDays = (days) => {
 
 const MetricChart = ({ data, avgKey, p99Key }) => {
   const theme = React.useContext(ChartThemeCtx);
-  const ct = chartTheme(theme);
-  const avgColor = theme === 'light' ? '#18181b' : '#e4e4e7';
-  const first = data[0]?.day, last = data[data.length - 1]?.day, mid = data[Math.floor(data.length / 2)]?.day;
-  return html`
-    <div style=${{ width: '100%', height: 110 }}>
-      <${ResponsiveContainer} width="100%" height="100%">
-        <${LineChart} data=${data} margin=${{ top: 6, right: 28, left: 0, bottom: 0 }}>
-          <${CartesianGrid} stroke=${ct.grid} vertical=${false} />
-          <${XAxis} dataKey="day" ticks=${[first, mid, last]} interval=${0} tickFormatter=${fmtMetricDay}
-            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
-          <${YAxis} tickCount=${3} tickFormatter=${fmtLatency} width=${56}
-            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
-          <${Tooltip} cursor=${{ stroke: ct.grid }}
-            contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }}
-            labelStyle=${{ color: ct.ttLabel }} labelFormatter=${fmtMetricDay}
-            formatter=${(v, name) => [fmtLatency(v), name]} />
-          <${Line} type="linear" dataKey=${p99Key} name="p99" stroke="#a8902f" strokeWidth=${1.5} dot=${false} connectNulls isAnimationActive=${false} />
-          <${Line} type="linear" dataKey=${avgKey} name="avg" stroke=${avgColor} strokeWidth=${1.5} dot=${false} connectNulls isAnimationActive=${false} />
-        <//>
-      <//>
-    </div>`;
+  return html`<div style=${{ width: '100%', height: 110 }}>
+    <${LatencyChart} data=${data} avgKey=${avgKey} p99Key=${p99Key}
+      theme=${theme} ct=${chartTheme(theme)} fmtMetricDay=${fmtMetricDay} fmtLatency=${fmtLatency} />
+  </div>`;
 };
 
 const MetricRow = ({ title, sub, data, avgKey, p99Key, onClick, open }) => {
@@ -6607,7 +6601,7 @@ const MetricsView = ({ token }) => {
         <div class="flex items-center gap-4 text-zinc-400">
           <span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5 bg-zinc-100"></span>avg</span>
           <span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5" style=${{ background: '#a8902f' }}></span>p99</span>
-          <span class="text-zinc-600">host command created → finished · daily, UTC</span>
+          <span class="text-zinc-600">host command created → finished · daily, UTC · dedicated-pool traffic excluded</span>
         </div>
         <${PlatinumSelect} value=${days} onChange=${(e) => setDays(parseInt(e.target.value))} className="input" style=${{ width: 'auto' }}>
           <option value=${7}>last 7d</option>
@@ -6629,6 +6623,455 @@ const MetricsView = ({ token }) => {
     </div>`;
 };
 
+// ── INFERENCE · every named-model request, by upstream ─────────────────────
+// Reads /internal/admin/inference.json (api/adminInference.ts): one row per
+// request in inference_requests. Upstream identity is internal — it is shown
+// here and nowhere a customer can see. The capacity panel is THIS node's
+// live in-flight count; utilization is busy time / window, all nodes.
+// Workers: every Worker with a cell, worst first, as celld itself reports each
+// cell (host-agent cellstate.go → /internal/admin/workers.json). The sandboxes
+// page for Workers: search, flag filter, paging, and a row opens the Worker —
+// its cells with their actions and logs, its versions, its cells' host events.
+const WORKER_FLAGS = ['flagged', 'split across hosts', 'stale report', 'celld unreachable', 'version skew', 'unbalanced',
+  'memory pressure', 'failed handoffs', 'objects waiting', 'cells failed to start'];
+const wTh = 'px-3 py-2 text-left text-[10px] uppercase tracking-wider text-zinc-500 font-normal';
+const wTd = 'px-3 py-2 text-[12px] text-zinc-300 tabular-nums align-top whitespace-nowrap';
+const wAge = (s) => (s == null ? 'never' : s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h');
+const wFlag = (f) => html`<span key=${f} class=${'badge mr-1 ' + (/unreachable|split|failed/.test(f) ? 'b-err' : 'b-stop')}>${f}</span>`;
+const wTable = (heads, rows, empty) => html`
+  <div class="overflow-x-auto"><table class="w-full">
+    <thead><tr class="border-b border-zinc-800">${heads.map((h) => html`<th key=${h} class=${wTh}>${h}</th>`)}</tr></thead>
+    <tbody>${rows.length ? rows : html`<tr><td colSpan=${heads.length} class="px-3 py-6 text-center text-[12px] text-zinc-600">${empty}</td></tr>`}</tbody>
+  </table></div>`;
+
+const WorkerCellRow = ({ c, token, onAction, onLogs }) => {
+  const [busy, setBusy] = useState(null);
+  const s = c.celld || {};
+  const act = async (op) => {
+    if (op === 'delete' && !(await uiConfirm({ title: 'Delete this cell?', subtitle: c.id, confirmLabel: 'Delete', tone: 'danger' }))) return;
+    setBusy(op);
+    try {
+      const r = await apiFetch(`/v1/sandboxes/${c.id}${op === 'delete' ? '' : '/' + op}`, token, { method: op === 'delete' ? 'DELETE' : 'POST' });
+      if (!r.ok) await uiAlert({ title: `${op} failed`, subtitle: c.id, body: `${r.status} ${await r.text()}`, tone: 'danger' });
+    } finally { setBusy(null); onAction?.(); }
+  };
+  return html`<tr class="border-b border-zinc-900">
+    <td class=${wTd + ' font-mono'}>${c.id}</td>
+    <td class=${wTd}><${Badge} state=${c.state} />${c.errorMessage ? html`<div class="text-[11px] text-red-400 max-w-[220px] truncate" title=${c.errorMessage}>${c.errorMessage}</div>` : ''}</td>
+    <td class=${wTd + ' font-mono'} title=${c.hostId ?? ''}>${c.hostId ? c.hostId.slice(0, 13) + '…' : '—'}<div class="text-[11px] text-zinc-600">${c.internalIp ?? ''} · ${c.cpu}c·${(c.ramMb / 1024).toFixed(1)}g</div></td>
+    <td class=${wTd + ' font-mono'}>${s.version ?? '—'}${s.draining ? html`<span class="text-amber-400"> +${s.draining} draining</span>` : ''}</td>
+    <td class=${wTd}>${s.owned ?? '—'} <span class="text-zinc-600">· ${s.residents ?? '—'} in memory</span></td>
+    <td class=${wTd}>${s.rssBytes == null ? '—' : fmtBytes(s.rssBytes)}${s.pressured ? html`<span class="text-red-400"> pressured</span>` : ''}<div class="text-[11px] text-zinc-600">${s.cpuPct == null ? '' : s.cpuPct + '% cpu'}</div></td>
+    <td class=${wTd}>${s.handedOff ?? '—'} · ${s.rebalanced ?? '—'} · ${s.shed ?? '—'}${(s.handoffFailed || 0) + (s.rebalanceFailed || 0) ? html`<span class="text-red-400"> ${s.handoffFailed + s.rebalanceFailed} failed</span>` : ''}</td>
+    <td class=${wTd}>${s.websockets ?? '—'}</td>
+    <td class=${wTd}>${c.ok === false ? html`<span class="text-red-400">${c.error}</span>` : wAge(c.ageS)}</td>
+    <td class=${wTd + ' text-right whitespace-nowrap'}>
+      <${IconBtn} icon=${ScrollText} label="celld logs" onClick=${() => onLogs(c.id)} />
+      ${c.state === 'running' ? html`<${IconBtn} icon=${Square} label="stop" loading=${busy === 'stop'} onClick=${() => act('stop')} />`
+        : html`<${IconBtn} icon=${Play} label="start" tone="success" loading=${busy === 'start'} onClick=${() => act('start')} />`}
+      <${IconBtn} icon=${Trash2} label="delete" tone="danger" loading=${busy === 'delete'} onClick=${() => act('delete')} />
+    </td>
+  </tr>`;
+};
+
+const WorkerLogs = ({ id, token }) => {
+  const [source, setSource] = useState('celld');
+  const { data, err } = useFetch(`/v1/sandboxes/${id}/logs?source=${source}&tail=300`, token, 10000);
+  return html`<div class="frame bg-black/40 p-3">
+    <div class="flex items-center gap-3 mb-2 text-[11px] text-zinc-500">
+      <span class="font-mono">${id}</span>
+      ${['celld', 'boot'].map((s) => html`<button key=${s} onClick=${() => setSource(s)} class=${source === s ? 'text-violet-300' : 'hover:text-zinc-200'}>${s}</button>`)}
+      ${data?.truncated ? html`<span>last 300 lines</span>` : ''}
+    </div>
+    <pre class="text-[11px] leading-4 text-zinc-300 max-h-80 overflow-auto whitespace-pre-wrap">${err ? err : (data?.lines || []).join('\n') || '(no lines)'}</pre>
+  </div>`;
+};
+
+const WorkerDetail = ({ w, token }) => {
+  const [logs, setLogs] = useState(null);
+  const { data, err, reload } = useFetch(`/internal/admin/workers.json?org=${encodeURIComponent(w.orgId)}&worker=${encodeURIComponent(w.worker ?? '')}`, token, 10000);
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  if (!data) return html`<div class="p-4 text-zinc-500 text-xs">loading…</div>`;
+  const vs = data.versions;
+  // width 0 + min-width 100%: fill the row without widening the Workers table;
+  // the tables inside scroll on their own.
+  return html`<div class="p-4 space-y-5 bg-white/[0.02]" style=${{ width: 0, minWidth: '100%' }}>
+    ${wTable(['cell', 'state', 'host · ip · shape', 'version', 'objects owned', 'RSS', 'out · rebal · shed', 'ws', 'report', ''],
+      data.cells.map((c) => html`<${WorkerCellRow} key=${c.id} c=${c} token=${token} onAction=${reload} onLogs=${(id) => setLogs(logs === id ? null : id)} />`), 'no cells')}
+    ${logs && html`<${WorkerLogs} id=${logs} token=${token} />`}
+    <div class="grid lg:grid-cols-2 gap-5">
+      <div>
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">versions${vs?.active ? html`<span> · live <span class="font-mono normal-case">${vs.active}</span></span>` : ''}</div>
+        ${vs == null ? html`<div class="text-[12px] text-zinc-600">the org root has no versions</div>` : vs.error ? html`<div class="text-[12px] text-red-400">${vs.error}</div>`
+          : wTable(['version', 'script', 'uploaded', 'bytes'], vs.versions.slice(0, 20).map((v) => html`<tr key=${v.version} class="border-b border-zinc-900">
+              <td class=${wTd + ' font-mono'}>${v.version}${v.active ? html`<span class="badge b-run ml-1">live</span>` : ''}</td>
+              <td class=${wTd + ' font-mono'}>${v.script_name ?? '—'}</td>
+              <td class=${wTd}>${ageStr(v.uploaded_at)}</td>
+              <td class=${wTd}>${v.bytes == null ? '—' : fmtBytes(v.bytes)}</td></tr>`), 'nothing deployed')}
+      </div>
+      <div>
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">host events · its cells</div>
+        ${wTable(['when', 'sev', 'kind', 'cell', 'message'], (data.events || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
+          <td class=${wTd}>${ageStr(e.ts)}</td><td class=${wTd}><${Badge} state=${e.severity === 'error' ? 'error' : e.severity === 'warn' ? 'pending' : 'stopped'}>${e.severity}<//></td>
+          <td class=${wTd}>${e.kind}</td><td class=${wTd + ' font-mono text-[11px]'}>${e.sandboxId}</td>
+          <td class=${wTd + ' max-w-[360px] truncate'} title=${e.message}>${e.message}</td></tr>`), 'no host events')}
+      </div>
+    </div>
+  </div>`;
+};
+
+const WorkersView = ({ token }) => {
+  const [q, setQ] = useState('');
+  const dq = useDebounced(q, 300);
+  const [flag, setFlag] = useState('all');
+  const [limit, setLimit] = useState(50);
+  const [offset, setOffset] = useState(0);
+  const [open, setOpen] = useState(null);
+  useEffect(() => { setOffset(0); }, [dq, flag, limit]);
+  const { data, err, loading } = usePaginated('/internal/admin/workers.json', token, { limit, offset, q: dq, extra: { flag } }, 15000);
+  const t = data.totals;
+  const key = (w) => w.orgId + '/' + (w.worker ?? '');
+  return html`<div>
+    ${t && html`<div class="p-3 grid grid-cols-2 md:grid-cols-5 gap-3 border-b border-zinc-800">
+      <${Stat} label="workers" value=${t.workers} sub=${`${t.flagged} flagged`} />
+      <${Stat} label="cells running" value=${t.cells.running ?? 0} sub=${Object.entries(t.cells).filter(([s]) => s !== 'running').map(([s, n]) => `${n} ${s}`).join(' · ') || 'none other'} />
+      <${Stat} label="objects owned" value=${t.owned.toLocaleString()} sub="Durable Objects, KV, D1, queues" />
+      <${Stat} label="in memory" value=${t.residents.toLocaleString()} sub="resident right now" />
+      <${Stat} label="websockets" value=${t.websockets.toLocaleString()} sub="held by cells" />
+    </div>`}
+    <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+      <div class="search-wrap flex-1 max-w-md min-w-[240px]">
+        <${Search} />
+        <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search worker · org…" class="input" />
+      </div>
+      <${PlatinumSelect} value=${flag} onChange=${(e) => setFlag(e.target.value)} className="input" style=${{ width: 'auto' }}>
+        ${['all', ...WORKER_FLAGS].map((f) => html`<option key=${f} value=${f}>${f}</option>`)}
+      <//>
+    </div>
+    ${err ? html`<div class="p-6 text-red-400 text-xs">${err}</div>` : loading && !data.rows.length
+      ? html`<${SkelTable} heads=${['worker', 'cells', 'objects', 'flags']} cols=${[{ w: 220 }, { w: 80 }, { w: 120 }, { w: 240 }]} n=${6} />`
+      : html`<div class="overflow-x-auto"><table class="w-full">
+          <thead><tr class="border-b border-zinc-800">${['', 'worker', 'cells', 'objects owned · min–max', 'in memory', 'websockets', 'peak RSS', 'version', 'oldest report', 'flags'].map((h) => html`<th key=${h} class=${wTh}>${h}</th>`)}</tr></thead>
+          <tbody>${data.rows.length ? data.rows.map((w) => html`<${React.Fragment} key=${key(w)}>
+            <tr onClick=${() => setOpen(open === key(w) ? null : key(w))} class="border-b border-zinc-900 cursor-pointer hover:bg-white/[0.03]">
+              <td class=${wTd}><${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${open === key(w) ? 'rotate-90' : ''}`} strokeWidth=${1.5} /></td>
+              <td class=${wTd}><span class="font-mono">${w.worker ?? '(org root)'}</span><div class="text-[11px] text-zinc-600">${w.orgName ?? w.orgId}</div></td>
+              <td class=${wTd}>${w.running}/${w.cells}${w.hosts.length > 1 ? ` · ${w.hosts.length} hosts` : ''}<div class="text-[11px] text-zinc-600">${Object.entries(w.states).filter(([s]) => s !== 'running').map(([s, n]) => `${n} ${s}`).join(' · ')}</div></td>
+              <td class=${wTd}>${w.owned}${w.ownedMin == null ? '' : html`<span class="text-zinc-600"> · ${w.ownedMin}–${w.ownedMax}</span>`}</td>
+              <td class=${wTd}>${w.residents}</td>
+              <td class=${wTd}>${w.websockets}</td>
+              <td class=${wTd}>${w.rssMaxPct == null ? '—' : w.rssMaxPct + '%'}</td>
+              <td class=${wTd + ' font-mono'}>${w.versions.join(', ') || '—'}</td>
+              <td class=${wTd}>${w.running ? wAge(w.oldestReportS) : '—'}</td>
+              <td class=${wTd}>${w.flags.length ? w.flags.map(wFlag) : html`<span class="text-zinc-600">ok</span>`}</td>
+            </tr>
+            ${open === key(w) && html`<tr><td colSpan="10" class="p-0"><${WorkerDetail} w=${w} token=${token} /></td></tr>`}<//>`)
+          : html`<tr><td colSpan="10" class="px-3 py-6 text-center text-[12px] text-zinc-600">${dq || flag !== 'all' ? 'no Worker matches' : 'no Worker has a cell'}</td></tr>`}</tbody>
+        </table></div>`}
+    <${Pager} total=${data.total} offset=${offset} limit=${limit} totalExact=${data.total_exact !== false} rows=${data.rows?.length}
+              has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+  </div>`;
+};
+
+const InferenceAdminView = ({ token }) => {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
+  const [hours, setHours] = useState(24);
+  const { data, err, loading } = useFetch('/internal/admin/inference.json?hours=' + hours, token, 15000);
+  const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const num = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
+  const pct = (n, d = 1) => ((Number(n) || 0) * 100).toFixed(d) + '%';
+  const ms = (n) => (n == null ? '—' : Number(n) >= 1000 ? (Number(n) / 1000).toFixed(2) + ' s' : Math.round(Number(n)) + ' ms');
+  const mColor = (m) => (m >= 30 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
+  const seg = (opts, val, on) => html`
+    <div class="inline-flex frame bg-black/40 overflow-hidden">
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+    </div>`;
+  if (loading && !data) return html`<div class="fade-in space-y-3"><${SkelChart} height=${220} /><${SkelStatRow} n=${6} cols=${6} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data) return null;
+  const t = data.totals;
+  // The window the server SERVED (it clamps to 1–720 h), never the one requested.
+  const served = data?.hours ?? hours;
+  const winLabel = served === 1 ? '1h' : served % 24 === 0 ? `${served === 24 ? '24h' : served / 24 + 'd'}` : `${served}h`;
+  const ups = [...new Set((data.series || []).flatMap((p) => Object.keys(p.by_upstream || {})))].sort();
+  const palette = ['#7c3aed', '#0ea5e9', '#f59e0b', '#10b981', '#ef4444', '#a1a1aa', '#ec4899'];
+  const chart = (data.series || []).map((p) => ({
+    label: data.bucket === 'hour' ? new Date(p.start).toISOString().slice(11, 16) + 'Z' : new Date(p.start).toISOString().slice(5, 10),
+    ...Object.fromEntries(ups.map((u) => [u, (p.by_upstream || {})[u] || 0])),
+    failed: p.not_served || 0,
+  }));
+  const th = 'px-3 py-2 text-left text-[10px] uppercase tracking-wider text-zinc-500 font-normal';
+  const thr = th + ' text-right';
+  const td = 'px-3 py-2 text-[12px] text-zinc-300';
+  const tdr = td + ' text-right tabular-nums';
+  const table = (heads, rows, empty) => html`
+    <div class="overflow-x-auto">
+      <table class="w-full">
+        <thead><tr class="border-b border-zinc-800">${heads.map((h, i) => html`<th key=${h} class=${i ? thr : th}>${h}</th>`)}</tr></thead>
+        <tbody>${rows.length ? rows : html`<tr><td colspan=${heads.length} class="px-3 py-6 text-center text-[12px] text-zinc-600">${empty}</td></tr>`}</tbody>
+      </table>
+    </div>`;
+  const margin = (r) => (r.charge_usd > 0 ? ((r.charge_usd - r.upstream_cost_usd) / r.charge_usd) * 100 : 0);
+  const tiles = [
+    ['requests · ' + winLabel, num(t.requests), `${num(t.served)} served · ${num(t.aborted)} aborted`],
+    ['error rate', pct(t.error_rate), `${num(t.failed)} failed · ${num(t.request_errors)} bad requests`],
+    ['failover rate', pct(t.failover_rate), `${num(t.failed_over)} served after a failover`],
+    ['tokens', num(t.input_tokens + t.cached_input_tokens + t.output_tokens), `in ${num(t.input_tokens)} · cached ${num(t.cached_input_tokens)} · out ${num(t.output_tokens)}`],
+    ['time to first token', ms(t.ttft_p50_ms), `p95 ${ms(t.ttft_p95_ms)}`],
+    ['upstream cost', usd(t.upstream_cost_usd, 4), 'what the upstreams cost us'],
+  ];
+  const cap = data.capacity || { live: [], configured: [] };
+  const live = new Map((cap.live || []).map((l) => [l.upstream, l]));
+  const capRows = [...new Set([...(cap.configured || []).map((c) => c.upstream), ...(cap.live || []).map((l) => l.upstream)])].map((u) => {
+    const l = live.get(u) || { inFlight: 0, peak: 0, capacity: null };
+    const conf = (cap.configured || []).find((c) => c.upstream === u);
+    const capacity = conf ? conf.capacity : l.capacity;
+    const used = capacity ? Math.min(100, (l.inFlight / capacity) * 100) : null;
+    const hist = (data.upstreams || []).find((x) => x.upstream === u);
+    return html`<tr key=${u} class="border-b border-zinc-900">
+      <td class=${td}><span class="font-mono">${u}</span>${conf ? html`<span class="ml-1.5 text-zinc-600 text-[11px]">${conf.models.join(', ')}</span>` : ''}</td>
+      <td class=${tdr}>${num(l.inFlight)}</td>
+      <td class=${tdr}>${num(l.peak)}</td>
+      <td class=${tdr}>${capacity ?? '∞'}</td>
+      <td class=${tdr}>${used == null ? '—' : html`<div class="flex items-center justify-end gap-2"><div class="w-20 h-1.5 bg-zinc-800 overflow-hidden"><div class=${'h-full ' + (used >= 90 ? 'bg-emerald-500' : 'bg-violet-500')} style=${{ width: used + '%' }}></div></div>${num(used)}%</div>`}</td>
+      <td class=${tdr}>${hist ? num(hist.avg_concurrency, 3) : '—'}</td>
+      <td class=${tdr}>${hist ? num(hist.peak_minute_concurrency, 1) : '—'}</td>
+    </tr>`;
+  });
+  return html`
+    <div class="space-y-6">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+        ${seg([[1, '1h'], [24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
+        <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">internal · upstreams are never shown to customers</span>
+      </div>
+
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-3">
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">revenue · ${winLabel}</div>
+          <div class="text-4xl tabular-nums text-zinc-100">${usd(t.charge_usd, t.charge_usd < 10 ? 4 : 2)}</div>
+        </div>
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin</div>
+          <div class=${'text-2xl tabular-nums ' + mColor(t.margin_pct)}>${usd(t.margin_usd, t.margin_usd < 10 ? 4 : 2)} <span class="text-[14px]">${t.charge_usd > 0 ? num(t.margin_pct, 1) + '%' : '—'}</span></div>
+        </div>
+        ${data.pnl ? html`<div class="sm:ml-auto text-right">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">P&L · external orgs</div>
+          <div class="text-[13px] tabular-nums text-zinc-300">${usd(data.pnl.revenue_usd, 4)} revenue · −${usd(data.pnl.upstream_cost_usd, 4)} cost</div>
+          <div class=${'text-[13px] tabular-nums ' + mColor(data.pnl.margin_pct)}>${usd(data.pnl.margin_usd, 4)} · ${data.pnl.revenue_usd > 0 ? num(data.pnl.margin_pct, 1) + '%' : '—'}</div>
+        </div>` : ''}
+      </div>
+
+      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-zinc-900 frame">
+        ${tiles.map(([label, big, sub]) => html`
+          <div key=${label} class="bg-black px-4 py-3.5">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-500">${label}</div>
+            <div class="text-2xl text-zinc-100 mt-1 tabular-nums">${big}</div>
+            <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
+          </div>`)}
+      </div>
+
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-5">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">requests by upstream</div>
+          <div class="text-[10px] text-zinc-600">per ${data.bucket} · <span class="text-red-400/80">red = not served</span></div>
+        </div>
+        <div style=${{ width: '100%', height: 220 }}>
+          ${t.requests ? html`<${InferenceChart} chart=${chart} ct=${ct} ups=${ups} palette=${palette} />` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no inference requests in this window</div>`}
+        </div>
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">upstreams · ${winLabel}</div>
+        ${table(['upstream', 'share', 'requests', 'tokens', 'revenue', 'cost', 'margin', 'ttft p50 / p95', 'total p50 / p95'],
+          (data.upstreams || []).map((u) => html`<tr key=${u.upstream} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${u.upstream}</span></td>
+            <td class=${tdr}>${pct(u.share)}</td><td class=${tdr}>${num(u.requests)}</td><td class=${tdr}>${num(u.tokens)}</td>
+            <td class=${tdr}>${usd(u.charge_usd, 4)}</td><td class=${tdr}>${usd(u.upstream_cost_usd, 4)}</td>
+            <td class=${tdr + ' ' + mColor(margin(u))}>${num(margin(u), 1)}%</td>
+            <td class=${tdr}>${ms(u.ttft_p50)} / ${ms(u.ttft_p95)}</td><td class=${tdr}>${ms(u.total_p50)} / ${ms(u.total_p95)}</td>
+          </tr>`), 'no served requests')}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">models · ${winLabel}</div>
+        ${table(['model', 'requests', 'not served', 'failed over', 'input', 'cached', 'output', 'revenue', 'margin', 'ttft p50 / p95'],
+          (data.models || []).map((m) => html`<tr key=${m.model} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${m.model}</span></td>
+            <td class=${tdr}>${num(m.requests)}</td><td class=${tdr}>${num(m.not_served)}</td><td class=${tdr}>${num(m.failed_over)}</td>
+            <td class=${tdr}>${num(m.input_tokens)}</td><td class=${tdr}>${num(m.cached_input_tokens)}</td><td class=${tdr}>${num(m.output_tokens)}</td>
+            <td class=${tdr}>${usd(m.charge_usd, 4)}</td><td class=${tdr + ' ' + mColor(margin(m))}>${num(margin(m), 1)}%</td>
+            <td class=${tdr}>${ms(m.ttft_p50)} / ${ms(m.ttft_p95)}</td>
+          </tr>`), 'no requests')}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">capacity · own GPUs fill first, overflow to the vendor chain</span>
+          <span class="text-[10px] text-zinc-600">in-flight + peak: node ${cap.node} · utilization: busy time over ${winLabel}, all nodes</span>
+        </div>
+        ${table(['upstream', 'in flight', 'peak', 'capacity / node', 'used now', 'avg concurrency', 'peak minute'], capRows,
+          'no upstream has served on this node yet')}
+        ${(cap.configured || []).length ? '' : html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-600">no own GPUs configured — add one with PT_INFERENCE_SELF_UPSTREAMS (docs/internal/inference-router.md)</div>`}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">circuit breakers · a failing upstream is skipped, then probed</span>
+          <span class="text-[10px] text-zinc-600">node ${(data.breakers || {}).node || '—'} · opens after 5 consecutive or ≥50% of ≥10 failures in 30 s · cooldown 30 s → 5 min</span>
+        </div>
+        ${table(['upstream', 'model', 'state', 'since', 'reopens', 'consecutive', 'last 30 s', 'last failure'],
+          ((data.breakers || {}).breakers || []).map((b) => html`<tr key=${b.upstream + b.model} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${b.upstream}</span></td><td class=${td}><span class="font-mono">${b.model}</span></td>
+            <td class=${td + ' ' + (b.state === 'closed' ? 'text-emerald-400' : b.state === 'open' ? 'text-red-400' : 'text-amber-400')}>${b.state.replace('_', '-')}</td>
+            <td class=${tdr}>${new Date(b.since).toLocaleTimeString()}</td><td class=${tdr}>${b.reopens_at ? new Date(b.reopens_at).toLocaleTimeString() : '—'}</td>
+            <td class=${tdr}>${num(b.consecutive_failures)}</td><td class=${tdr}>${num(b.window_failures)} / ${num(b.window_requests)}</td>
+            <td class=${td}>${b.last_failure || '—'}</td></tr>`), 'no upstream has served on this node yet')}
+        ${((data.breakers || {}).transitions || []).length ? html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-500 space-y-0.5">
+          ${(data.breakers.transitions || []).slice(0, 10).map((t, i) => html`<div key=${i}><span class="tabular-nums text-zinc-600">${new Date(t.at).toLocaleTimeString()}</span> <span class="font-mono">${t.key}</span> ${t.from} → ${t.to} <span class="text-zinc-600">${t.reason}</span></div>`)}
+        </div>` : ''}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">where time to first token goes · ms from arrival, p50 / p90</span>
+          <span class="text-[10px] text-zinc-600">proxy = middleware + parse + gate + prep · upstream = headers + peek</span>
+        </div>
+        ${table(['upstream', 'requests', 'proxy middleware', 'parse', 'gate', 'prep', 'upstream headers', 'first frame', 'ttft'],
+          (data.phases || []).map((p) => html`<tr key=${p.upstream} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${p.upstream}</span></td><td class=${tdr}>${num(p.n)}</td>
+            ${['middleware', 'parse', 'gate', 'prep', 'upstreamHeaders', 'peek', 'ttft'].map((k) => html`<td key=${k} class=${tdr}>${num(p[k + '_p50'], 1)} / ${num(p[k + '_p90'], 1)}</td>`)}
+          </tr>`), 'no timed requests in this window')}
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="frame">
+          <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">failover reasons · attempts that did not serve</div>
+          ${table(['upstream', 'outcome', 'status', 'count'], (data.failovers || []).map((f, i) => html`<tr key=${i} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${f.upstream}</span></td><td class=${tdr}>${f.outcome.replace('_', ' ')}</td>
+            <td class=${tdr}>${f.status ?? '—'}</td><td class=${tdr}>${num(f.n)}</td></tr>`), 'no failovers')}
+        </div>
+        <div class="frame">
+          <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">errors · requests not served</div>
+          ${table(['class', 'http', 'count'], (data.errors || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
+            <td class=${td}>${(e.error_class || '—').replace('_', ' ')}</td><td class=${tdr}>${e.http_status}</td><td class=${tdr}>${num(e.n)}</td></tr>`), 'no errors')}
+        </div>
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">top orgs · ${winLabel}</div>
+        ${table(['org', 'requests', 'tokens', 'revenue', 'cost'], (data.orgs || []).map((o) => html`<tr key=${o.org_id} class="border-b border-zinc-900">
+          <td class=${td}>${o.name || html`<span class="font-mono">${o.org_id}</span>`}</td><td class=${tdr}>${num(o.requests)}</td>
+          <td class=${tdr}>${num(o.tokens)}</td><td class=${tdr}>${usd(o.charge_usd, 4)}</td><td class=${tdr}>${usd(o.upstream_cost_usd, 4)}</td></tr>`), 'no requests')}
+      </div>
+    </div>`;
+};
+
+// ── orgs · internal beta: PTXP ─────────────────────────────────────────────
+// PTXP is an internal beta, on per org (limits.org_overrides[org].ptxp, written
+// field-by-field by /internal/admin/ptxp — apps/api src/api/ptxpAdmin.ts, which
+// audits every change). An org that is not marked internal (orgs · flags) is
+// enabled only after a second, explicit "external beta" confirmation.
+const PtxpBetaView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/ptxp/orgs', token, 30000);
+  const [q, setQ] = useState('');
+  const dq = useDebounced(q, 300);
+  const [found, setFound] = useState({ q: '', orgs: [], err: null });
+  const [busy, setBusy] = useState('');
+  const [started, setStarted] = useState(null);
+  const searchSeq = useRef(0);
+  const search = useCallback(async (text) => {
+    const seq = ++searchSeq.current;
+    try {
+      const orgs = await searchPtxpOrgs(apiFetch, token, text);
+      if (seq === searchSeq.current) setFound({ q: text, orgs, err: null });
+    } catch (e) {
+      if (seq === searchSeq.current) setFound({ q: text, orgs: [], err: e.message });
+    }
+  }, [token]);
+  useEffect(() => { search(dq); }, [dq, search]);
+
+  const label = (o) => o.name || o.slug || o.id;
+  const toggle = async (o, enable) => {
+    if (!(await uiConfirm({
+      title: enable ? 'Enable PTXP (internal beta)?' : 'Disable PTXP?',
+      subtitle: `${label(o)} · ${o.id}`,
+      body: enable
+        ? `Every member of this org (${o.members}) will see PTXP: /ptxp, the installer and the ptxp CLI. Nothing else about the org changes.`
+        : 'PTXP disappears for every member of this org: /ptxp and the installer answer 404 and the ptxp CLI refuses to start. Their boxes and volumes are kept.',
+      confirmLabel: enable ? 'Enable' : 'Disable',
+      tone: enable ? 'success' : 'danger',
+    }))) return;
+    setBusy(o.id);
+    try {
+      let r = await setPtxpOrg(apiFetch, token, o.id, enable);
+      if (r.needsExternal) {
+        if (!(await uiConfirm({
+          title: 'Enable as an EXTERNAL beta?',
+          subtitle: `${label(r.org)} · ${r.org.id}`,
+          body: 'This org is not marked internal (orgs · flags). PTXP is an internal beta: enabling it here shows PTXP to people outside Kortix. The audit log records it as an external beta.',
+          confirmLabel: 'Enable external beta',
+          tone: 'danger',
+          requireType: 'external',
+        }))) return;
+        r = await setPtxpOrg(apiFetch, token, o.id, true, { external: true });
+      }
+      setStarted(enable && !r.needsExternal && r.org.ptxp ? r.org : null);
+      reload();
+      search(dq);
+    } catch (e) {
+      await uiAlert({ title: 'PTXP change failed', subtitle: o.id, body: e.message, tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+
+  const kind = (o) => html`<span class=${'badge ' + (o.internal ? 'b-run' : 'b-err')}
+    title=${o.internal ? 'marked internal (orgs · flags)' : 'not marked internal: an external beta'}>${o.internal ? 'internal' : 'external'}</span>`;
+  const row = (o) => html`<tr key=${o.id}>
+    <td class="font-mono text-zinc-300">${o.id}</td>
+    <td class="text-zinc-200">${o.name || '—'}</td>
+    <td class="font-mono text-zinc-500">${o.slug || '—'}</td>
+    <td class="tabular-nums text-zinc-400">${o.members}</td>
+    <td class="text-zinc-500">${o.created_at ? new Date(o.created_at).toLocaleDateString() : 'org not found'}</td>
+    <td>${kind(o)}</td>
+    <td class="text-right pr-3">
+      <button class=${'badge ' + (o.ptxp ? 'b-run' : 'b-mut')} style=${{ cursor: 'pointer', opacity: busy === o.id ? 0.5 : 1 }}
+        disabled=${!!busy} aria-pressed=${o.ptxp} onClick=${() => toggle(o, !o.ptxp)}
+      >${busy === o.id ? '…' : o.ptxp ? 'on · disable' : 'off · enable'}</button>
+    </td>
+  </tr>`;
+  const table = (orgs, empty) => orgs.length ? html`<div class="table-scroll"><table class="w-full text-xs data-table">
+      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th>org</th><th>name</th><th>slug</th><th>members</th><th>created</th><th>beta</th><th class="text-right pr-3">ptxp</th>
+      </tr></thead>
+      <tbody class="divide-y divide-zinc-900">${orgs.map(row)}</tbody>
+    </table></div>` : html`<div class="p-4 text-xs text-zinc-500">${empty}</div>`;
+  const how = started && ptxpStartInstructions(window.location.origin);
+
+  return html`<div>
+    <div class="p-3 border-b border-zinc-800 text-xs text-zinc-500">
+      Internal beta. PTXP is ${data?.default_enabled ? html`<span class="text-amber-400">ON for every org by default</span>` : 'off for every org'} except the ones enabled here.
+      Every change is in the audit log (ptxp.org_enabled / ptxp.org_disabled).
+    </div>
+    ${how && html`<div role="status" class="m-3 border border-emerald-700 p-3 text-xs text-zinc-300 space-y-1.5">
+      <div><span class="text-emerald-400">PTXP is on for ${label(started)}.</span> Tell its members how to start: sign in and open <span class="font-mono">${how.page}</span>, or run, with their own API key in PLATINUM_API_KEY:</div>
+      <div class="flex items-center gap-2"><code class="font-mono text-zinc-200 break-all">${how.install}</code>
+        <${Btn} size="sm" onClick=${() => navigator.clipboard?.writeText(how.install)}><${Copy} className="w-3 h-3 inline-block" strokeWidth=${1.5} /><//></div>
+    </div>`}
+    <div class="px-3 pt-3 text-[11px] uppercase tracking-wide text-zinc-500">enabled</div>
+    ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>`
+      : loading && !data ? html`<div class="p-4 text-xs text-zinc-500">loading…</div>`
+      : table(data?.orgs || [], 'no org has PTXP')}
+    <div class="p-3 border-t border-zinc-800 mt-3">
+      <div class="search-wrap max-w-md">
+        <${Search} />
+        <input value=${q} onChange=${(e) => setQ(e.target.value)} class="input"
+          placeholder="find an org: id, slug, name or member email…" aria-label="find an org" />
+      </div>
+    </div>
+    ${found.err ? html`<div class="p-4 text-red-400 text-xs">${found.err}</div>`
+      : dq.trim() ? table(found.orgs, 'no org matches') : null}
+  </div>`;
+};
+
 const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
 ];
@@ -6639,9 +7082,11 @@ const NAV = [
     { id: 'hosts',     label: 'hosts' },
     { id: 'cache-nodes', label: 'cache nodes' },
     { id: 'templates', label: 'templates' },
+    { id: 'workers', label: 'workers' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'metrics',       label: 'metrics',       icon: Activity },
+  { id: 'inference',     label: 'inference',     icon: Cpu },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
     { id: 'activity',    label: 'activity' },
     { id: 'invites',     label: 'invites' },
@@ -6651,6 +7096,7 @@ const NAV = [
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'payments',    label: 'payments · refunds' },
     { id: 'promotions',  label: 'promotions' },
+    { id: 'ptxp',        label: 'internal beta · ptxp' },
     // NOTE: id is 'tier-grants', not 'tiers' — 'tiers' is already taken by the
     // manual per-org tier/limits editor above (OrgTiersView, label 'tiers ·
     // limits'). This tab is the read-only AUTOMATIC tier-upgrade grant log.
@@ -6706,8 +7152,19 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [showAddHost,  setShowAddHost]  = useState(false);
   const [showAddCache, setShowAddCache] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
-  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json?regions=all', token, 5000);
-  useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
+  // Most sections own their data. Fleet inventory must not gate Settings,
+  // paginated lists, charts, or even the navigation itself.
+  const needsHosts = tab === 'fleet' && (sub === 'hosts' || sub === 'cache-nodes');
+  const { data, err, loading } = useFetch(needsHosts ? '/internal/admin/overview.json?regions=all&view=hosts' : null, token, 5000);
+  const templateList = useFetch(showNewSbx ? '/internal/admin/overview.json?regions=all&view=templates' : null, token, 0);
+  const reload = () => window.dispatchEvent(new Event('pt:admin-refresh'));
+  const logoutRef = useRef(onLogout);
+  useEffect(() => { logoutRef.current = onLogout; }, [onLogout]);
+  useEffect(() => {
+    const unauthorized = () => logoutRef.current();
+    window.addEventListener('pt:admin-unauthorized', unauthorized);
+    return () => window.removeEventListener('pt:admin-unauthorized', unauthorized);
+  }, []);
 
   // Identity chip — Better Auth session is the only auth path for the panel UI.
   const [identity, setIdentity] = useState(null);
@@ -6719,9 +7176,6 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   }, []);
 
   // Escape closes the mobile nav drawer — same reflex as every dialog here.
-  // Must stay ABOVE the loading/error early-returns below: a hook declared
-  // after them runs on the loaded render but not the loading one, which is
-  // "Rendered more hooks than during the previous render" and a blank panel.
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
@@ -6753,9 +7207,6 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
-  if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
-
   // section + active sub-tab → which view renders. Sub-tabs are conditionally
   // rendered (never CSS-hidden) so only the active view polls.
   const section = NAV.find((n) => n.id === tab) || NAV[0];
@@ -6778,9 +7229,12 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
   const Body = () => {
     switch (tab) {
-      case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
+      case 'overview':  return html`<${CapacityView} token=${token} />`;
       case 'fleet':
+        if (needsHosts && loading && !data) return html`<${SkelTable} heads=${['host', 'state', 'CPU', 'RAM']} cols=${[{ w: 180 }, { w: 70 }, { w: 90 }, { w: 90 }]} n=${6} />`;
+        if (needsHosts && err && !data) return html`<div role="alert" class="p-6 text-red-400 text-xs">${err}</div>`;
         if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
+        if (activeSub === 'workers') return html`<${Card} title="workers · what celld reports for every cell"><${WorkersView} token=${token} /><//>`;
         if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} onAdd=${() => setShowAddCache(true)} /><//>`;
         return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
@@ -6792,6 +7246,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
         if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
+        if (activeSub === 'ptxp') return html`<${Card} title="internal beta · PTXP"><${PtxpBetaView} token=${token} /><//>`;
         if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
@@ -6800,6 +7255,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
+      case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;
       case 'settings': {
         // One page, one section per sub, reachable horizontally. The sidebar and the
         // mobile strip already route these (NAV.settings.subs); this strip is
@@ -6895,7 +7351,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
             <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
-            <span class="ml-auto">5s poll</span>
+            <span class="ml-auto">${needsHosts ? '5s poll' : 'current section'}</span>
           </div>
           <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
@@ -6953,15 +7409,20 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           </div>`}
 
         <div class="p-2 sm:p-3">
-          ${!!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
+          ${needsHosts && !!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
             Regional inventory incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Showing responding regions.
           </div>`}
+          ${err && data && needsHosts && html`<div role="alert" class="mb-3 text-xs text-amber-400">Inventory refresh failed: ${err}. Showing the last response.</div>`}
           ${Body()}
         </div>
       </main>
 
       ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}
-      ${showNewSbx && html`<${NewSandboxModal} token=${token} templates=${data?.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`}
+      ${showNewSbx && (templateList.data
+        ? html`<${NewSandboxModal} token=${token} templates=${templateList.data.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`
+        : html`<${Modal} title="new compute unit" onClose=${() => setShowNewSbx(false)}>
+            ${templateList.err ? html`<div role="alert" class="text-xs text-red-400">${templateList.err}</div><${Btn} onClick=${templateList.reload}>retry<//>` : html`<div class="text-xs text-zinc-500"><${Spinner} /> loading templates…</div>`}
+          <//>`)}
       ${showNewTpl && html`<${NewTemplateModal} token=${token} onClose=${() => setShowNewTpl(false)} onCreated=${reload} />`}
       ${showAddHost && html`<${NewHostModal} token=${token} onClose=${() => setShowAddHost(false)} onMinted=${() => { setShowAddHost(false); reload(); }} />`}
       ${showAddCache && html`<${NewCacheNodeModal} token=${token} onClose=${() => setShowAddCache(false)} onMinted=${() => { setShowAddCache(false); reload(); }} />`}
@@ -6970,7 +7431,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 };
 
 // ── ROOT ─────────────────────────────────────────────────────────────────
-// Probe /internal/admin/overview.json with cookie only. 200 → signed in as
+// Probe /internal/admin/regions.json with cookie only. 200 → signed in as
 // admin → render Shell. 403 → signed in but not admin → Login with hint.
 // 401 / network err → Login.
 const App = () => {
@@ -7015,7 +7476,12 @@ const App = () => {
   }, [resolvedTheme]);
   useEffect(() => {
     (async () => {
-      const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
+      // The auth probe only needs the admin gate's verdict (401 / 403 / 200), so
+      // it asks the cheapest route behind it. It used to fetch the full
+      // overview.json, which Shell then fetched AGAIN (?regions=all) before
+      // painting anything: two copies of the panel's heaviest read in series
+      // on every cold load (prod 2026-10-15: overview.json p50 2.1 s, p90 12 s).
+      const r = await apiFetch('/internal/admin/regions.json', '').catch(() => null);
       if (r && r.ok) { setAuthed(true); setValidating(false); return; }
       if (r && r.status === 403) setHint('Signed in, but this account is not a platform admin.');
       setValidating(false);

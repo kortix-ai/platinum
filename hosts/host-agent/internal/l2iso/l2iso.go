@@ -562,11 +562,7 @@ func MACToIP(mac string) (ip string, ipNum int, ok bool) {
 // quarantine the fleet.
 type Doc struct {
 	Nftables []struct {
-		Set *struct {
-			Name string          `json:"name"`
-			Type json.RawMessage `json:"type"`
-			Elem []json.RawMessage
-		} `json:"set"`
+		Set   *docSet `json:"set"`
 		Chain *struct {
 			Name string `json:"name"`
 			Type string `json:"type"`
@@ -579,6 +575,28 @@ type Doc struct {
 			Comment string            `json:"comment"`
 		} `json:"rule"`
 	} `json:"nftables"`
+}
+
+// docSet is one set of the document. Size, Timeout (seconds) and Flags stay raw
+// so that a shape this package does not expect fails only the one check that
+// reads them (verifyBuildPeerSet), never Parse, which every guard depends on.
+type docSet struct {
+	Name    string          `json:"name"`
+	Type    json.RawMessage `json:"type"`
+	Elem    []json.RawMessage
+	Size    json.RawMessage `json:"size"`
+	Timeout json.RawMessage `json:"timeout"`
+	Flags   json.RawMessage `json:"flags"`
+}
+
+// set returns the named set, or nil.
+func (d *Doc) set(name string) *docSet {
+	for _, it := range d.Nftables {
+		if it.Set != nil && it.Set.Name == name {
+			return it.Set
+		}
+	}
+	return nil
 }
 
 // Parse decodes `nft -j list table ...` output.
@@ -666,6 +684,25 @@ func parseElem(raw json.RawMessage) (Elem, bool) {
 		return Elem{Tap: wrapped.Elem.Val.Concat[0], Val: wrapped.Elem.Val.Concat[1]}, true
 	}
 	return Elem{}, false
+}
+
+// HasChain reports whether a chain of this name exists in the document, base
+// chain or not. Used by the build-egress glue to tear down a stale chain on a
+// host that no longer has the build slice.
+func (d *Doc) HasChain(name string) bool {
+	for _, it := range d.Nftables {
+		if it.Chain != nil && it.Chain.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// HasSet reports whether a set of this name exists in the document. The
+// build-egress glue uses it to tear down the peer set with its chains.
+func (d *Doc) HasSet(name string) bool {
+	_, ok := d.setKeyType(name)
+	return ok
 }
 
 // chainSpec reports a base chain's hook and priority.
@@ -841,19 +878,25 @@ func VerifyL3(d *Doc, e IP6Egress) error {
 // no rule carrying any other guest-IPv6 tag. Rule text varies by nft version,
 // so the tag stands in for it; IP6Rules is what the unit tests pin.
 func (d *Doc) verifyTagged(chain string, rules []string) error {
-	want := IP6Tag(rules)
+	return d.verifyTaggedPrefix(chain, ip6CommentPrefix, rules, IP6Tag)
+}
+
+// verifyTaggedPrefix is verifyTagged for any family of generation-tagged rules:
+// those whose comment starts with prefix, tagged by tag(rules).
+func (d *Doc) verifyTaggedPrefix(chain, prefix string, rules []string, tag func([]string) string) error {
+	want := tag(rules)
 	n := 0
 	for _, it := range d.Nftables {
-		if it.Rule == nil || it.Rule.Chain != chain || !strings.HasPrefix(it.Rule.Comment, ip6CommentPrefix) {
+		if it.Rule == nil || it.Rule.Chain != chain || !strings.HasPrefix(it.Rule.Comment, prefix) {
 			continue
 		}
 		if it.Rule.Comment != want {
-			return fmt.Errorf("holds guest IPv6 rules %q, want %q", it.Rule.Comment, want)
+			return fmt.Errorf("holds rules %q, want %q", it.Rule.Comment, want)
 		}
 		n++
 	}
 	if n != len(rules) {
-		return fmt.Errorf("holds %d of the %d guest IPv6 rules tagged %q", n, len(rules), want)
+		return fmt.Errorf("holds %d of the %d rules tagged %q", n, len(rules), want)
 	}
 	return nil
 }

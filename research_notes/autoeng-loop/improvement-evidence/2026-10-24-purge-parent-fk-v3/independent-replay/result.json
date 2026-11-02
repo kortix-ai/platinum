@@ -1,0 +1,116 @@
+{
+  "scope": "Independent data-only replay, native timestamp strings unchanged; DB DELETE component, isolated 5s windows, first 2s 20/s burst; no API/S3/fleet claim.",
+  "epochs": [
+    {
+      "label": "AA1",
+      "samples": 20,
+      "verifiedMutations": 800,
+      "deletedParents": 380,
+      "deleteP95Ms": 1316.2354839999898,
+      "writerP95Ms": 10.55292199998803,
+      "maxWriterDispatchLagMs": 10.306639999999788,
+      "independentDatabaseAbsenceReceipts": 20
+    },
+    {
+      "label": "AA2",
+      "samples": 20,
+      "verifiedMutations": 800,
+      "deletedParents": 380,
+      "deleteP95Ms": 1382.1227669999935,
+      "writerP95Ms": 9.163135000009788,
+      "maxWriterDispatchLagMs": 10.658982000022661,
+      "independentDatabaseAbsenceReceipts": 20
+    },
+    {
+      "label": "A1",
+      "samples": 20,
+      "verifiedMutations": 800,
+      "deletedParents": 380,
+      "deleteP95Ms": 1336.7288440000048,
+      "writerP95Ms": 8.676928000000771,
+      "maxWriterDispatchLagMs": 10.276188999999704,
+      "independentDatabaseAbsenceReceipts": 20
+    },
+    {
+      "label": "B1",
+      "samples": 20,
+      "verifiedMutations": 800,
+      "deletedParents": 380,
+      "deleteP95Ms": 247.71676299998944,
+      "writerP95Ms": 10.084705999994185,
+      "maxWriterDispatchLagMs": 12.975808999999572,
+      "independentDatabaseAbsenceReceipts": 20
+    },
+    {
+      "label": "B2",
+      "samples": 20,
+      "verifiedMutations": 800,
+      "deletedParents": 380,
+      "deleteP95Ms": 254.00297300000238,
+      "writerP95Ms": 11.938177000003634,
+      "maxWriterDispatchLagMs": 12.815807999999379,
+      "independentDatabaseAbsenceReceipts": 20
+    },
+    {
+      "label": "A2",
+      "samples": 20,
+      "verifiedMutations": 800,
+      "deletedParents": 380,
+      "deleteP95Ms": 1376.8815789999935,
+      "writerP95Ms": 9.838815000010072,
+      "maxWriterDispatchLagMs": 37.68666000000667,
+      "independentDatabaseAbsenceReceipts": 20
+    }
+  ],
+  "aaP95Ratio": 1.050057367242353,
+  "pairs": [
+    {
+      "reference": "A1",
+      "candidate": "B1",
+      "lowerFraction": 0.8146843586776163,
+      "writerGuardLimitMs": 20
+    },
+    {
+      "reference": "A2",
+      "candidate": "B2",
+      "lowerFraction": 0.8155230072985067,
+      "writerGuardLimitMs": 20
+    }
+  ],
+  "windows": 120,
+  "verifiedMutations": 4800,
+  "deletedParents": 2280,
+  "sourceRefs": [
+    {
+      "file": "AA1.json",
+      "bytes": 12072917,
+      "sha256": "aec98b25c475a8bbffb56497e4fea4b27d427eb70aae9ca63fafb31ee5339783"
+    },
+    {
+      "file": "AA2.json",
+      "bytes": 12074134,
+      "sha256": "394c4ca1de616ec905081c9f9de7b88fcf894c8ee4c48349d288901bb339a094"
+    },
+    {
+      "file": "A1.json",
+      "bytes": 12070857,
+      "sha256": "16be4d0abc0911aaba5f24b774ff6efa7f2064a86c7a1e554ee615a6cafddb8d"
+    },
+    {
+      "file": "B1.json",
+      "bytes": 12066299,
+      "sha256": "86715bb8895a2262804d0b5a5e82507f39827e8f693e1d8daa0ea66e4b75d56a"
+    },
+    {
+      "file": "B2.json",
+      "bytes": 12067351,
+      "sha256": "dbf750944c93d477683ed831c77eda86adbc7d2156ceb78be406199054628103"
+    },
+    {
+      "file": "A2.json",
+      "bytes": 12072398,
+      "sha256": "e7e9e958dc5159559146294ebd65a58dbdd43313595bc15ddddfec454a3d2d9f"
+    }
+  ],
+  "acceptedScopedReplay": true
+}

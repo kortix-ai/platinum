@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
   alertRegion, alertFingerprint,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -12,7 +12,7 @@ const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
-  ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
+  ramAllocRatio: 0.8, boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100, guestDiskFullPct: 95, guestDiskFullMin: 10, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900,
@@ -20,12 +20,30 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
     expect(evaluate(zero, cfg)).toHaveLength(0);
+  });
+
+  // Prod runs max_slot_wal_keep_size = -1: a stalled logical slot fills the disk.
+  test('WAL held by a logical slot warns at 2 GB and pages at 5 GB', () => {
+    const at = (mb: number) => evaluate({ ...zero, walSlotRetainedMb: mb } as Metrics, cfg).filter((a) => a.key === 'wal_slot_retention');
+    expect(at(12)).toHaveLength(0);              // pt_us_east's steady state on 2026-10-16
+    expect(at(2047)).toHaveLength(0);
+    expect(at(2048).map((a) => a.severity)).toEqual(['warning']);
+    expect(at(5120).map((a) => a.severity)).toEqual(['critical']);
+    expect(at(6000)[0].message).toContain('pg_drop_replication_slot');
+  });
+  test('a logical slot with no consumer warns at 10 min and pages at 60', () => {
+    const at = (min: number) => evaluate({ ...zero, walSlotInactiveMin: min } as Metrics, cfg).filter((a) => a.key === 'wal_slot_inactive');
+    expect(at(0)).toHaveLength(0);
+    expect(at(9)).toHaveLength(0);
+    expect(at(10).map((a) => a.severity)).toEqual(['warning']);
+    expect(at(60).map((a) => a.severity)).toEqual(['critical']);
   });
 
   test('stuck provisioning is critical', () => {
@@ -104,6 +122,43 @@ describe('evaluate', () => {
     // And it must still degrade to the cfg value when the row is absent, rather
     // than multiplying by NULL and reporting 0 slots on every host.
     expect(q).toContain('COALESCE');
+  });
+
+  // 2026-10-28: fleetSlots counted 4 GiB RAM slots, so a fleet with room for
+  // forty 4 GiB sandboxes and for no 16 vCPU / 64 GB / 100 GB box at all read
+  // healthy while every new PTXP window got a capacity 503. It counts whole
+  // boxes now: the fewest any of CPU (at the scheduler's own CPU ratio), RAM
+  // and disk allocation can still take.
+  test('fleetSlots counts whole boxes by CPU, RAM and disk, at the scheduler\'s ratios', () => {
+    const src = readFileSync(new URL('./alert-cron.ts', import.meta.url), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '');
+    const q = src.slice(src.indexOf("['fleetSlots'"), src.indexOf("['hostErrorSpike'"));
+    expect(q).toContain('LEAST(');
+    expect(q).toContain('overcommit.cpu_alloc_ratio');
+    expect(q).toContain('cfg.boxCpu');
+    expect(q).toContain('cfg.boxRamMb');
+    expect(q).toContain('disk_total_gb - disk_allocated_gb');
+    expect(q).toContain('cfg.boxDiskGb');
+    const d = readConfig({});
+    expect([d.boxCpu, d.boxRamMb, d.boxDiskGb]).toEqual([16, 65536, 100]);
+    expect(d.fleetSlotsCrit).toBeLessThan(d.fleetSlotsWarn);
+  });
+
+  test('the fleet-capacity page names the box it counts in', () => {
+    const a = evaluate({ ...zero, fleetSlots: 0 } as any, { ...cfg, fleetSlotsWarn: 3, fleetSlotsCrit: 1 });
+    expect(a[0].key).toBe('fleet_capacity_low');
+    expect(a[0].severity).toBe('critical');
+    expect(a[0].message).toContain('16 vCPU/64 GB/100 GB');
+  });
+
+  test('guest_disk_full warns once a box has stayed full past the window, and names it', () => {
+    expect(evaluate({ ...zero, guestDiskFull: 0 } as any, cfg)).toHaveLength(0);
+    const a = evaluate({ ...zero, guestDiskFull: 2 } as any, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', 'sbx_a 97% of 500 GB, sbx_b 96% of 100 GB');
+    expect(a).toHaveLength(1);
+    expect(a[0]).toMatchObject({ key: 'guest_disk_full', severity: 'warning', count: 2 });
+    expect(a[0].message).toContain('sbx_a 97% of 500 GB');
+    expect(a[0].message).toContain('>=95%');
+    expect(a[0].message).toContain('10m');
   });
 
   // us-east, 2026-10-02: app_config is a GLOBAL table, read-only on a regional
@@ -361,7 +416,7 @@ describe('alert region', () => {
     // and host.env alone, so a dead alert-cron or cas-gc run alerted nobody on any
     // control plane, and the bundle's seeded `PT_ONFAILURE_URL=` would have blanked
     // the profile's value even once it was loaded (a later empty line wins).
-    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service']) {
+    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service', 'platinum-vol-sweep-alert.service']) {
       const unit = readFileSync(join(import.meta.dir, '../../../infra/systemd', name), 'utf8');
       const files = [...unit.matchAll(/^EnvironmentFile=(.+)$/gm)].map((m) => m[1]);
       expect(files).toEqual(['-/etc/platinum.env', '-/etc/platinum/alert.env', '-/etc/platinum/host.env']);
@@ -411,10 +466,19 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'volCommitJsonLag', 'volSweepAborted',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
   'heavyStalledHosts',
   'casGcStuckHosts',
+  // Publisher-side WAL held back by logical replication slots (2026-10-16).
+  'walSlotRetainedMb',
+  'walSlotInactiveMin',
+  // A live root or work disk that is not saving (2026-10-27).
+  'volLiveSaveStalled',
+  // The block sweep's pause switch, and who set it (2026-11-01).
+  'volSweepPausedSec', 'volSweepPausedDetail',
+  // Why the last sweep run's aborted orgs aborted.
+  'volSweepAbortedDetail',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -881,6 +945,15 @@ describe('run', () => {
     expect(sql.calls.every((q: string) => q === 'select 1')).toBe(true);
   });
 
+  test('a full control-plane root disk pages even when the database is down', async () => {
+    const sql = makeSql(['fail', 'fail', 'fail'], 'fail');
+    const { posts, deps: d } = deps();
+    const GiB = 1024 ** 3;
+    const alerts = await run(sql, webhookCfg, { ...d, rootDisk: () => ({ path: '/', totalBytes: 17 * GiB, freeBytes: 0.4 * GiB }) });
+    expect(alerts.map(a => a.key)).toEqual(['db_unreachable', 'cp_root_disk:cp-1']);
+    expect(posts[0].payload.alerts[1].severity).toBe('critical');
+  });
+
   test('all-clear stays silent', async () => {
     // fleetSlots is INVERTED — its healthy value is a big number, so the 'ok'
     // fallback of n:0 would mean a fleet with zero placement capacity and would
@@ -1136,11 +1209,26 @@ describe('volumes v1 alerts', () => {
   // on its own with every other metric healthy.
   const cases: Array<[Partial<Metrics>, string | null]> = [
     [{ volUnflushedStale: 1 }, 'vol_unflushed'],
+    [{ volLiveSaveStalled: 1 }, 'vol_live_save_stalled'],
     [{ volMergeFailed: 2 }, 'vol_merge_failed'],
     [{ volMergeBacklogAgeSec: 31 * 60 }, 'vol_merge_backlog'],
     [{ volMergeBacklogAgeSec: 29 * 60 }, null],
     [{ volSweepStaleSec: 37 * 3600 }, 'vol_sweep_stale'],
     [{ volSweepStaleSec: 25 * 3600 }, null],
+    // Past the window but advancing: quiet up to the ceiling for the fleet's
+    // size (36 h per 5000 live volumes), then it pages however it advances.
+    [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, null],
+    [{ volSweepStaleSec: 107 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, null],
+    [{ volSweepStaleSec: 109 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 37 * 3600, volSweepStallSec: 600, volSweepVolumes: 4000 }, 'vol_sweep_stale'],
+    // No progress for 6 h past the window: stuck, at any size.
+    [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 7 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 25 * 3600, volSweepStallSec: 25 * 3600, volSweepVolumes: 13_864 }, null],
+    // Paused (prod 2026-10-31 to 11-01): the stale page names the pause, not a stall.
+    [{ volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    // Paused past H/6 with the sweep not stale yet: its own page.
+    [{ volSweepPausedSec: 7 * 3600 }, 'vol_sweep_paused'],
+    [{ volSweepPausedSec: 5 * 3600 }, null],
     [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
     [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
     [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],
@@ -1152,6 +1240,27 @@ describe('volumes v1 alerts', () => {
       expect(evaluate({ ...zero, ...delta } as Metrics, cfg).map((a) => a.key)).toEqual(key ? [key] : []);
     });
   }
+  test('a paused sweep\'s pages say it is paused, by whom, and how to undo it', () => {
+    const detail = 'set by admin at 2026-10-31 01:44 UTC';
+    const [stale] = evaluate({ ...zero, volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 } as Metrics,
+      cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', detail);
+    expect(stale!.message).toContain('PAUSED');
+    expect(stale!.message).toContain(detail);
+    expect(stale!.message).toContain('DELETE /internal/admin/config/vol.gc.block_sweep_paused');
+    expect(stale!.message).not.toContain('stuck');
+    expect(stale!.count).toBe(115);
+    const [paused] = evaluate({ ...zero, volSweepPausedSec: 7 * 3600 + 120 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', detail);
+    expect(paused!.message).toContain(detail);
+    expect(paused!.message).toContain('global');
+    // Counted in hours: still paused is not worse every tick.
+    expect(paused!.count).toBe(7);
+  });
+  test('the aborted page carries the reasons', () => {
+    const why = 'org_a: aborted, nothing deleted in this pass: maps/ab is referenced but missing';
+    const [a] = evaluate({ ...zero, volSweepAborted: 1 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', '', why);
+    expect(a!.message).toContain(why);
+    expect(a!.message).toContain('journalctl -u platinum-vol-sweep');
+  });
 });
 
 // The literal `cfg` above must carry every key readConfig produces. When
@@ -1311,4 +1420,33 @@ test('a sandbox stuck in stopping pages, and the page says where to look', () =>
 
 test('no sandbox stuck in stopping is silent', () => {
   expect(evaluate(zero, cfg).some((x) => x.key === 'stuck_stopping')).toBe(false);
+});
+
+describe('cp_root_disk — the control-plane node watches its own root filesystem', () => {
+  const GiB = 1024 ** 3;
+  const disk = (totalGb: number, freeGb: number) => ({ path: '/', totalBytes: totalGb * GiB, freeBytes: freeGb * GiB });
+
+  test('the 2026-10-27 pt-cp state (17 GB, 394 MB free) is critical and names the node', () => {
+    const [a] = cpRootDiskAlerts(disk(17, 0.385), 'pt-cp', {});
+    expect(a.severity).toBe('critical');
+    expect(a.key).toBe('cp_root_disk:pt-cp');
+    expect(a.count).toBe(98);
+    expect(a.message).toContain('pt-cp');
+  });
+
+  test('under 15% free warns; plenty free is silent', () => {
+    expect(cpRootDiskAlerts(disk(100, 12), 'n', {})[0].severity).toBe('warning');
+    expect(cpRootDiskAlerts(disk(100, 40), 'n', {})).toHaveLength(0);
+  });
+
+  test('under 8% free, or under the spool floor plus headroom, is critical', () => {
+    expect(cpRootDiskAlerts(disk(100, 7), 'n', {})[0].severity).toBe('critical');
+    // 12% of a small disk is still below 1.5 GiB: uploads are about to refuse.
+    expect(cpRootDiskAlerts(disk(10, 1.2), 'n', {})[0].severity).toBe('critical');
+  });
+
+  test('thresholds are tunable and an unreadable disk raises nothing', () => {
+    expect(cpRootDiskAlerts(disk(100, 20), 'n', { PT_ALERT_CP_DISK_WARN_FREE_PCT: '25' })).toHaveLength(1);
+    expect(cpRootDiskAlerts(null, 'n', {})).toHaveLength(0);
+  });
 });

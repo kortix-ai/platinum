@@ -1,0 +1,36 @@
+// The /terminal answers that must come BEFORE the WebSocket upgrade.
+//
+// server.ts serves the upgrade ahead of app.fetch(), and it used to upgrade
+// first and look at the sandbox afterwards, in websocket.open. So every refusal
+// arrived as a 101 followed by a close frame — which a browser reports as a
+// connection that opened and then crashed — and a plain GET got a 500. Worse,
+// a missing sandbox closed 1011 'no sandbox' while another org's closed 1008
+// 'forbidden', which told a caller which ids exist. These are the HTTP answers
+// the Hono route (api/sandboxes.ts) already gives, in its order.
+import { runtimeRefusal } from './runtimeGate';
+
+export type TerminalRow = { orgId: string; state: string; runtime: string | null; deletedAt: Date | string | null };
+
+const json = (status: number, body: Record<string, unknown>) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+export function terminalPreflight(
+  sandboxId: string,
+  sbx: TerminalRow | undefined,
+  auth: { role: string; orgId: string | null | undefined },
+  upgradeHeader: string | null,
+): Response | null {
+  // Another org's sandbox is indistinguishable from a missing one.
+  if (!sbx || sbx.deletedAt || (auth.role !== 'admin' && sbx.orgId !== auth.orgId)) {
+    return json(404, { error: 'sandbox not found', code: 'sandbox_not_found' });
+  }
+  const refusal = runtimeRefusal(`/${sandboxId}/terminal`, sbx.runtime);
+  if (refusal) return json(refusal.status, refusal.body);
+  if (sbx.state !== 'running') {
+    return json(409, { error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state });
+  }
+  if (upgradeHeader?.toLowerCase() !== 'websocket') {
+    return json(426, { error: 'use websocket upgrade', code: 'upgrade_required' });
+  }
+  return null;
+}

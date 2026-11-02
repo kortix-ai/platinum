@@ -1,0 +1,15 @@
+{
+  "scope": "Read-only diagnosis, not a new mutation/control/retry or rescore.",
+  "inputNativeJSON": "2026-10-24T00:28:51.958732+00:00",
+  "rows": [
+    {
+      "id": "pfk-child-live-0",
+      "actual_native_text": "2026-10-24 00:28:51.958732+00",
+      "inferred_timestamp_bind": "2026-10-24 00:28:51.958+00",
+      "explicit_text_bind": "2026-10-24 00:28:51.958732+00",
+      "inferred_matches": false,
+      "text_matches": true
+    }
+  ],
+  "driverEvidence": "postgres/src/types.js:28-32 timestamp serialize converts string through new Date(x).toISOString(); connection.js:649-653 infers boundOID;971-984 applies OID serializer. Explicit::text keeps OID25 until server-side timestamp cast."
+}

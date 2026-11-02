@@ -20,11 +20,12 @@ type PG = ReturnType<typeof postgres>;
 let seq = 0;
 const uniq = (prefix: string) => `${prefix}_${process.pid}_${Date.now().toString(36)}_${seq++}`;
 
-export async function makeOrg(pg: PG, opts: { id?: string; internal?: boolean } = {}): Promise<string> {
+export async function makeOrg(pg: PG, opts: { id?: string; internal?: boolean; postpaid?: boolean } = {}): Promise<string> {
   const id = opts.id ?? uniq('org_test');
+  const md = { ...(opts.internal ? { internal: 'true' } : {}), ...(opts.postpaid ? { postpaid: 'true' } : {}) };
   await pg`INSERT INTO bauth_organization (id, name, slug, created_at, metadata)
            VALUES (${id}, ${'test org'}, ${id}, now(),
-                   ${opts.internal ? pg.json({ internal: 'true' }) : null})`;
+                   ${Object.keys(md).length ? pg.json(md) : null})`;
   return id;
 }
 
@@ -61,13 +62,16 @@ export async function makeTemplate(
 
 export async function makeHost(
   pg: PG,
-  opts: { id?: string; state?: string; region?: string; lastHeartbeat?: Date } = {},
+  // unarchiveRefsV: int files run in parallel and the archive fleet gate
+  // (archiveTarballReap.ts) reads every ready/draining host, so a host that
+  // must not look like a lagging one sets it in the same INSERT.
+  opts: { id?: string; state?: string; region?: string; lastHeartbeat?: Date; unarchiveRefsV?: number } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('host_test');
   await pg`INSERT INTO hosts
-           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
+           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v)
            VALUES (${id}, ${opts.region ?? 'test-dc'}, 'tz', '203.0.113.97', ${opts.state ?? 'draining'}, 0, 0, 0,
-                   ${opts.lastHeartbeat ?? new Date()}, now())`;
+                   ${opts.lastHeartbeat ?? new Date()}, now(), ${opts.unarchiveRefsV ?? 0})`;
   return id;
 }
 
@@ -153,6 +157,7 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // audit_events references the org NO ACTION too, so it must go first or the
   // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
   // next suite's auto-topup sweep happily treats it as a live candidate.
+  await pg`DELETE FROM inference_requests       WHERE org_id = ${orgId}`;
   await pg`DELETE FROM audit_events             WHERE org_id = ${orgId}`;
   // Settlement rows the org's flushes/receipts left behind (billingSettlementShip):
   // an unshipped row for a deleted org would fail every shipper pass forever.
@@ -160,6 +165,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM billing_settlement_claims WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
+  // No foreign key (migration 0165), so these never block the org DELETE; cleared
+  // so a suite's fixture leaves nothing behind in the shared database.
+  await pg`DELETE FROM volume_billing_events    WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_internal_costs       WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_notifications    WHERE org_id = ${orgId}`;
   await pg`DELETE FROM topup_attempts           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_payment_methods  WHERE org_id = ${orgId}`;
@@ -192,5 +201,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // raised 23503 on this exact row while passing alone. Idempotent, so it is
   // free when nothing raced.
   await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
+  // The tier engine writes these when a test's org verifies, saves a card or
+  // pays while flags.tier_auto_upgrade is on; they reference the org.
+  await pg`DELETE FROM billing_tier_grants      WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_milestone_claims WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_auto_tier            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

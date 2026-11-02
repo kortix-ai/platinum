@@ -14,6 +14,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#gpu-sandboxes-preview">GPU</a> ·
+  <a href="docs/inference.md">Inference</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="DEPLOY.md">Deploy</a> ·
   <a href="SECURITY.md">Security</a> ·
@@ -168,7 +169,7 @@ The internal development and promotion flow lives in
 │  host-agent (Go, root)                        │
 │   ├ cloud-hypervisor per sandbox              │
 │   ├ TAP on pt-br0 (10.42/16) · nft egress   │
-│   ├ XFS reflink rootfs · KSM · S3 archive     │
+│   ├ XFS reflink rootfs · S3 archive           │
 │   └ vsock-rpc proxy :18048                    │
 │                                               │
 │  CH → AF_VSOCK :18047 → invm-agent (2.8 MB)   │
@@ -176,7 +177,7 @@ The internal development and promotion flow lives in
 ```
 
 - **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `pt-br0`, `AF_VSOCK :18047` for control RPC.
-- **Storage:** XFS reflinks → O(1) per-VM rootfs; KSM dedupes guest pages.
+- **Storage:** XFS reflinks → O(1) per-VM rootfs. Guest RAM is not deduplicated: it is mapped `shared=on` (required for snapshot/restore) and never marked mergeable, so the host's KSM merges none of it.
 - **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`PT_CPU_OVERCOMMIT=20` ticket ceiling + `PT_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
 
 ## Deploy

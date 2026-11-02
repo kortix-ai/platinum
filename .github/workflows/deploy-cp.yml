@@ -5,8 +5,10 @@ name: Deploy Control Plane
 #   staging → STAGING
 #   prod    → PRODUCTION
 #
-# Reuses the proven infra/deploy-bundle.sh, which now rolls EACH node in the
-# target list sequentially. Every node's swap is itself zero-downtime
+# Reuses the proven infra/deploy-bundle.sh. It migrates EVERY region's database
+# before ANY region swaps (a region whose migration fails leaves the whole lane
+# on the old code, see "Phases" in the script), then rolls each region's nodes
+# in order. Every node's swap is itself zero-downtime
 # (infra/cp-swap.sh: SO_REUSEPORT blue-green — brings up the inactive color on a
 # private health port, gates on status:ok + the new PT_SOURCE_VERSION, drains the
 # old, never unbinds :3000, AUTO-ROLLS-BACK if the new color fails its gate). So
@@ -56,6 +58,8 @@ on:
       # deploy-breaking bug in it shipped to main without redeploying.)
       - 'infra/env.sh'
       - 'infra/scripts/select-cp-targets.py'
+      - 'infra/scripts/cp-disk-maintenance.sh'
+      - 'infra/scripts/apply-hand-migrations.sh'
       - 'infra/systemd/platinum-control-plane@.service'
       - '.github/workflows/deploy-cp.yml'
   workflow_dispatch:
@@ -84,9 +88,14 @@ jobs:
     # Explicit because a skipped `needs` would skip this job by default. Red or
     # cancelled tests still stop the deploy; skipped tests need a receipt.
     if: ${{ !cancelled() && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || 'Development' }}
-    timeout-minutes: 20
+    # 40, not 20: migrations now run with statement_timeout=0, so a concurrent
+    # index build on a large table runs to completion instead of being cancelled
+    # at the role's 30 s, and the slowest region's build gates every swap. A job
+    # timeout mid-build is survivable (nothing swapped; the next deploy drops the
+    # INVALID copy and rebuilds) but should not be the normal case.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -163,6 +172,27 @@ jobs:
               echo "::notice title=CI deploy public key::$deploy_public_key platinum-ci-deploy"
               exit 1
             fi
+          done
+
+      # A deploy writes a staged tree, binaries and a dependency install onto
+      # each node's root disk. On 2026-10-27 pt-cp's 17 GB root was at 98%
+      # (394 MB free): the upload spool already refused every file upload, and a
+      # deploy onto that disk could have taken the API down. So every node first
+      # sheds its reclaimable bytes (infra/scripts/cp-disk-maintenance.sh, the
+      # same fixed set cp-maintenance.yml applies), and the deploy refuses, before
+      # it writes anything, on a node still under the floor.
+      - name: Root-disk preflight (prune, then refuse below the floor)
+        env:
+          MIN_FREE_MB: ${{ vars.CP_DEPLOY_MIN_FREE_MB || '1536' }}
+        run: |
+          set -euo pipefail
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            echo "::group::$alias root disk"
+            ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" \
+              "sudo -n env PT_MAINT_MODE=predeploy PT_MAINT_MIN_FREE_MB=$MIN_FREE_MB bash -s" \
+              < infra/scripts/cp-disk-maintenance.sh
+            echo "::endgroup::"
           done
 
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for

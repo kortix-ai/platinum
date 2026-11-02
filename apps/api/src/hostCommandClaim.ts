@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
+import { BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from './buildOps';
 
 /**
  * The most sandbox.archive commands a host holds at once. Anything past this
@@ -25,11 +26,23 @@ import { hostCommands } from './db/schema';
  */
 export const ARCHIVE_CLAIM_INFLIGHT_PER_HOST = 4;
 
+// Builds follow the same rule, capped at the host's build slots (buildGate,
+// buildio.go) and not at twice them: a pending build can still be moved to an
+// idle host (reconcileQueuedBuilds), one delivered early cannot. Prod
+// 2026-10-24: a 2-slot host was handed 8 builds at once; the extras waited up to
+// 90 min for a slot on the host, invisible and on the visibility clock.
+
 /** Hand `hostId` up to `max` of its runnable commands, oldest first, and mark
  *  them in_progress. The ONLY thing that gives a command to a host; the poll
  *  route decides only when it runs. */
 export async function claimHostCommands(hostId: string, max: number): Promise<any[]> {
-  return await db.execute(sql`
+  return await db.execute(claimHostCommandsSql(hostId, max)) as any[];
+}
+
+/** The claim statement itself, for claimHostCommands and for a test that
+ *  checks how Postgres plans it. */
+export function claimHostCommandsSql(hostId: string, max: number) {
+  return sql`
     WITH archive_held AS (
       -- Archives the host already has. An unacked row older than 3 s is not
       -- held: the poll below redelivers it, so it competes for a slot instead.
@@ -37,6 +50,26 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        WHERE host_id = ${hostId} AND op = 'sandbox.archive'
          AND status = 'in_progress' AND finished_at IS NULL
          AND (acked_at IS NOT NULL OR picked_at >= now() - interval '3 seconds')
+    ), build_held AS (
+      SELECT COUNT(*)::int AS n FROM ${hostCommands}
+       WHERE host_id = ${hostId} AND op IN ${BUILD_GATED_OPS_SQL}
+         AND status = 'in_progress' AND finished_at IS NULL
+         AND (acked_at IS NOT NULL OR picked_at >= now() - interval '3 seconds')
+    ), build_slots AS (
+      SELECT ${HOST_BUILD_SLOTS_SQL} AS n FROM hosts WHERE hosts.id = ${hostId}
+    ), unfinished AS MATERIALIZED (
+      -- This host's unfinished commands: every row the delete barrier below
+      -- can match, and a superset of what runnable hands out. Read once, from
+      -- the unfinished partial index. The barrier used to be a subquery
+      -- against the whole table, which the planner answered from
+      -- host_commands_sbx_idx: every command the sandbox ever had, fetched
+      -- from the heap to test finished_at, once per candidate. Prod 2026-10-31:
+      -- a long-lived volume sandbox has ~1,600 rows (416 ms to count cold), so
+      -- its sandbox.start sat 0.3-2 s between picked_at and the host's ack
+      -- (p90 1.26 s) while a fresh sandbox's took 10 ms. MATERIALIZED, so the
+      -- planner cannot fold it back into that subquery.
+      SELECT id, op, sandbox_id, created_at FROM ${hostCommands}
+       WHERE host_id = ${hostId} AND finished_at IS NULL
     ), runnable AS (
       SELECT hc.id, hc.op, hc.created_at FROM ${hostCommands} hc
        WHERE hc.host_id = ${hostId} AND hc.finished_at IS NULL AND (
@@ -50,17 +83,21 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        -- Without this, a poll could hand a live backup and sandbox.delete to
        -- two goroutines at once.  The host guard then has to refuse the
        -- delete (correctly), but immediate retries only race the same backup.
-       AND (hc.sandbox_id IS NULL OR NOT EXISTS (
-         SELECT 1 FROM ${hostCommands} barrier
-          WHERE barrier.host_id = hc.host_id
-            AND barrier.sandbox_id = hc.sandbox_id
-            AND barrier.finished_at IS NULL
+       --
+       -- A bare NOT EXISTS, so Postgres plans it as a hash anti-join on
+       -- sandbox_id: linear in this host's unfinished commands. Wrapped in
+       -- 'sandbox_id IS NULL OR ...' (which adds nothing: a NULL sandbox_id
+       -- equals no barrier row, so NOT EXISTS is already true for it) it was a
+       -- per-row scan of the CTE, quadratic in a lost host's backlog.
+       AND NOT EXISTS (
+         SELECT 1 FROM unfinished barrier
+          WHERE barrier.sandbox_id = hc.sandbox_id
             AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
             AND (
               hc.op = 'sandbox.delete'
               OR barrier.op = 'sandbox.delete'
             )
-       ))
+       )
     ), archive_next AS (
       -- Chosen from RUNNABLE archives only: one fenced behind a delete must
       -- not take a slot, or it starves the archives that could run.
@@ -68,10 +105,18 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        WHERE op = 'sandbox.archive'
        ORDER BY created_at ASC, id ASC
        LIMIT GREATEST(0, ${ARCHIVE_CLAIM_INFLIGHT_PER_HOST} - (SELECT n FROM archive_held))
+    ), build_next AS (
+      SELECT id FROM runnable
+       WHERE op IN ${BUILD_GATED_OPS_SQL}
+       ORDER BY created_at ASC, id ASC
+       LIMIT GREATEST(0, COALESCE((SELECT n FROM build_slots), 0) - (SELECT n FROM build_held))
     ), picked AS (
       SELECT hc.id FROM ${hostCommands} hc
-       WHERE hc.id IN (SELECT id FROM runnable)
+       -- Keep this row-locking scan host-local even when runnable is materialized.
+       WHERE hc.host_id = ${hostId}
+         AND hc.id IN (SELECT id FROM runnable)
          AND (hc.op <> 'sandbox.archive' OR hc.id IN (SELECT id FROM archive_next))
+         AND (hc.op NOT IN ${BUILD_GATED_OPS_SQL} OR hc.id IN (SELECT id FROM build_next))
          -- Restated on the row itself: runnable is read from the snapshot, and
          -- only these predicates are rechecked once the row lock is taken, so
          -- they are what stop a row a concurrent poll just claimed going twice.
@@ -104,5 +149,5 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        SET status = 'in_progress', picked_at = now()
      WHERE id IN (SELECT id FROM picked)
      RETURNING *
-  `) as any[];
+  `;
 }

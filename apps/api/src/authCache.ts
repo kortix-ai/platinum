@@ -26,10 +26,19 @@
 //      along and authenticate() checks it per request, so a key that expires
 //      mid-TTL starts failing immediately rather than at the next refresh.
 //
-//   3. REVOCATION IS EXACT IN-PROCESS. Every revoke path calls evict() in the
-//      same transaction scope, so the CP that performed it never serves a stale
-//      row — not "within 30 s", but on the next request. The TTL is a backstop
-//      for the one case that cannot be signalled: another process.
+//   3. REVOCATION IS EXACT IN-PROCESS AND PROPAGATED TO EVERY OTHER PROCESS.
+//      Every revoke path calls evict() after its transaction commits, so the CP
+//      that performed it never serves a stale row — not "within 30 s", but on
+//      the next request. The same transaction appends the evicted keys to
+//      auth_invalidations, which every other process polls about once a second
+//      (authInvalidation.ts) and feeds to invalidateFromRemote(). The TTL is
+//      now only the floor when that poll is failing.
+//
+//   3a. A LOAD THAT STARTED BEFORE AN EVICTION NEVER STORES ITS ROW. A request
+//      that read the pre-revoke row and finishes after evict() ran would
+//      otherwise put that row back for a full TTL — the eviction undone by a
+//      read that was already in flight. Loads in flight are tracked per key;
+//      evict() marks them stale and a stale load answers its own request only.
 //
 //   4. NEGATIVE ENTRIES ARE SHORT AND SEPARATE. A miss caches for 3 s, not 30.
 //      An unknown key must not be cheap to probe, and a key minted a moment ago
@@ -56,18 +65,51 @@
 // same shape from a different direction: their orchestrator cache reconciles on
 // a 20 s ticker rather than trusting pushes.
 //
-// MULTI-REGION SEAM
-// With one control plane, in-process eviction is exact and the TTL never
-// matters. With two, a revoke on the EU CP must reach the US CP, and the
-// answer is a polled invalidations table — NOT a new dependency. That hooks in
-// at exactly one place, invalidateFromRemote() below, which is why eviction is
-// funnelled through a single function today even though it has one caller.
+// MULTI-PROCESS INVALIDATION
+// There is never only one process. Prod runs an EU and a US control plane, and
+// each runs two colours for the length of a blue-green swap. In-process
+// eviction alone left a key revoked on one of them working on the others for
+// the whole TTL (measured 30,180 ms EU→US, reports/us-east-repair-2026-09-27.md).
+// The answer is a polled invalidations table — NOT a new dependency — and it
+// hooks in at exactly one place, invalidateFromRemote() below. The poller and
+// its replica-ordering argument live in authInvalidation.ts.
+//
+// WHEN THE DATABASE CANNOT ANSWER (cached() only)
+// The managed Postgres closes established connections from its side, sometimes
+// in bursts of a dozen within a second. A refresh that lands in one of those
+// bursts used to fail or stall, and every request for that credential missed at
+// once, each running its own lookup — a host agent with a few calls in flight
+// filled the internal auth lane by itself and its other calls were shed as
+// `503 overloaded`. Two rules now hold:
+//
+//   7. ONE LOAD PER KEY. Concurrent misses on the same key share one lookup.
+//      evict() detaches the shared load, so a request arriving after a revoke
+//      never joins a read that started before it.
+//
+//   8. A VERIFIED ROW OUTLIVES ITS TTL ONLY WHILE THE DATABASE CANNOT ANSWER.
+//      A positive row that expired less than STALE_GRACE_MS ago is served when
+//      the refresh fails on infrastructure (dbErrors.ts) or auth overload, and
+//      to concurrent callers while a refresh is in flight. Never a negative
+//      entry, never after evict(), never when the database answered: an answer
+//      from the database always replaces the row, including with null. The
+//      hash compare and expiresAt check still run on the served row (note 1, 2).
+//
+// REVOCATION WINDOW, stated once: revoked on this process — next request.
+// Revoked on another process — about one poll (~1 s). If the invalidation poll
+// is failing too, at most TTL_HIT_MS + STALE_GRACE_MS (60 s) after this process
+// last read the row from the database.
+
+import { isInfrastructureDbError } from './dbErrors';
+import { AuthOverloadedError } from './authSemaphore';
 
 /** Positive entries. Long enough to erase the round trip, short enough that a
  *  cross-process change converges without anyone thinking about it. */
 const TTL_HIT_MS = 30_000;
 /** Negative entries. Deliberately an order of magnitude shorter — see note 4. */
 const TTL_MISS_MS = 3_000;
+/** How long past TTL_HIT_MS a verified row may still be served when its
+ *  refresh cannot reach the database (note 8). */
+export const STALE_GRACE_MS = 30_000;
 /** Hard ceiling on entries, so a key-probing flood cannot grow the heap. The
  *  real working set is tiny (prod: 37 active keys, 25 memberships), so this is
  *  a bound on abuse, not on normal load. */
@@ -77,14 +119,59 @@ const MAX_ENTRIES = 10_000;
  *  should be revertible without a deploy, and it doubles as the A/B control for
  *  benchmarking: same binary, one flag, no other variable. */
 const ENABLED = process.env.PT_AUTH_CACHE !== '0';
+/** Exported for the invalidation poller: nothing to invalidate when off. */
+export const AUTH_CACHE_ENABLED = ENABLED;
 
 type Entry<T> = { value: T | null; expiresAt: number };
 
 const store = new Map<string, Entry<unknown>>();
 
+/** Loads in flight, per key (note 3a). Bounded by concurrent requests, and
+ *  every entry is removed when its load settles. */
+type Load = { stale: boolean };
+const loading = new Map<string, Set<Load>>();
+
+function beginLoad(key: string): Load {
+  const load: Load = { stale: false };
+  let set = loading.get(key);
+  if (!set) { set = new Set(); loading.set(key, set); }
+  set.add(load);
+  return load;
+}
+
+function endLoad(key: string, load: Load): void {
+  const set = loading.get(key);
+  if (!set) return;
+  set.delete(load);
+  if (set.size === 0) loading.delete(key);
+}
+
+/** Read through `loader`, unless an eviction raced it: then the value answers
+ *  this one request and is not stored (note 3a). */
+async function load<T>(key: string, loader: () => Promise<T | null>): Promise<{ value: T | null; storable: boolean }> {
+  const l = beginLoad(key);
+  try {
+    const value = await loader();
+    return { value, storable: !l.stale };
+  } finally {
+    endLoad(key, l);
+  }
+}
+
+/** Shared load per key (note 7). Removed when it settles or when evict() runs. */
+const pending = new Map<string, Promise<{ value: unknown; storable: boolean }>>();
+
+/** A refresh failure that means "could not check", not "the answer is no". */
+function couldNotCheck(e: unknown): boolean {
+  if (isInfrastructureDbError(e)) return true;
+  const err = e as any;
+  return err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError';
+}
+
 let hits = 0;
 let misses = 0;
 let evictions = 0;
+let staleServed = 0;
 
 /** Wall clock, isolated so tests can drive expiry deterministically. */
 let now = () => Date.now();
@@ -111,12 +198,39 @@ export async function cached<T>(key: string, loader: () => Promise<T | null>): P
     return hit.value as T | null;
   }
   misses++;
-  const value = await loader();
-  // Re-check the budget at insert time rather than on read: eviction is the
-  // rare path and must not cost anything on a hit.
-  if (store.size >= MAX_ENTRIES) evictOldest();
-  store.set(key, { value, expiresAt: now() + (value === null ? TTL_MISS_MS : TTL_HIT_MS) });
-  return value;
+  // A verified row still inside its grace (note 8). Read now, not after the
+  // load, so an evict() that lands during the load is honoured.
+  const servable = (): T | null | undefined => {
+    const e = store.get(key);
+    return e && e.value !== null && now() <= e.expiresAt + STALE_GRACE_MS ? e.value as T : undefined;
+  };
+  let shared = pending.get(key);
+  if (shared) {
+    const stale = servable();
+    if (stale !== undefined) { staleServed++; return stale; }
+  } else {
+    shared = load(key, loader).then((r) => {
+      if (r.storable) {
+        // Re-check the budget at insert time rather than on read: eviction is
+        // the rare path and must not cost anything on a hit.
+        if (!store.has(key) && store.size >= MAX_ENTRIES) evictOldest();
+        store.set(key, { value: r.value, expiresAt: now() + (r.value === null ? TTL_MISS_MS : TTL_HIT_MS) });
+      }
+      return r;
+    });
+    pending.set(key, shared);
+    const settle = () => { if (pending.get(key) === shared) pending.delete(key); };
+    shared.then(settle, settle);
+  }
+  try {
+    return (await shared).value as T | null;
+  } catch (e) {
+    if (couldNotCheck(e)) {
+      const stale = servable();
+      if (stale !== undefined) { staleServed++; return stale; }
+    }
+    throw e;
+  }
 }
 
 /**
@@ -129,23 +243,38 @@ export async function cached<T>(key: string, loader: () => Promise<T | null>): P
  */
 export function evict(key: string): void {
   if (store.delete(key)) evictions++;
+  pending.delete(key);
+  const inFlight = loading.get(key);
+  if (inFlight) for (const l of inFlight) l.stale = true;
 }
 
 /** Drop every entry whose key starts with `prefix`. For changes that invalidate
  *  a family at once — removing a member invalidates their role in that org, and
  *  every key they minted. */
 export function evictPrefix(prefix: string): void {
-  for (const k of store.keys()) if (k.startsWith(prefix)) evict(k);
+  for (const k of [...store.keys(), ...loading.keys(), ...pending.keys()]) if (k.startsWith(prefix)) evict(k);
 }
 
 /**
- * The multi-region seam. Today nothing calls this: one control plane means
- * evict() is already exact. When a second CP exists, a poller reads new rows
- * from an invalidations table and feeds them here — the cache itself does not
- * change, and neither does any call site in auth.ts.
+ * Evictions decided by ANOTHER process: authInvalidation.ts feeds every new
+ * auth_invalidations row here. Exactly evict(), so a remote revoke and a local
+ * one cannot diverge — including the in-flight rule of note 3a, which is what
+ * stops a load racing the poll from putting the revoked row straight back.
  */
 export function invalidateFromRemote(keys: string[]): void {
   for (const k of keys) evict(k);
+}
+
+/**
+ * Drop everything, including loads in flight. The poller's answer when it
+ * cannot prove it saw every invalidation (authInvalidation.ts): a flush costs
+ * one reload per live credential and can never keep a revoked one.
+ */
+export function invalidateAllFromRemote(): void {
+  evictions += store.size;
+  store.clear();
+  pending.clear();
+  for (const set of loading.values()) for (const l of set) l.stale = true;
 }
 
 /** Oldest-expiry-first eviction. O(n) over a bounded map, on a path that only
@@ -210,22 +339,25 @@ export async function cachedPositive<T>(key: string, ttlMs: number, loader: () =
     return hit.value as T;
   }
   misses++;
-  const value = await loader();
+  const { value, storable } = await load(key, loader);
   if (value === null) return null;
+  if (!storable) return value;
   if (store.size >= MAX_ENTRIES) evictOldest();
   store.set(key, { value, expiresAt: now() + ttlMs });
   return value;
 }
 
 export function authCacheStats(): {
-  enabled: boolean; size: number; hits: number; misses: number; evictions: number; hitRate: number;
+  enabled: boolean; size: number; hits: number; misses: number; evictions: number; staleServed: number; hitRate: number;
 } {
   const total = hits + misses;
-  return { enabled: ENABLED, size: store.size, hits, misses, evictions, hitRate: total ? hits / total : 0 };
+  return { enabled: ENABLED, size: store.size, hits, misses, evictions, staleServed, hitRate: total ? hits / total : 0 };
 }
 
 /** Full reset. Tests only — production eviction is per-key on purpose. */
 export function __clearAuthCacheForTests(): void {
   store.clear();
-  hits = 0; misses = 0; evictions = 0;
+  loading.clear();
+  pending.clear();
+  hits = 0; misses = 0; evictions = 0; staleServed = 0;
 }

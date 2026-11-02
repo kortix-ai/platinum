@@ -101,7 +101,7 @@ func TestPeerTotalsAccumulateAcrossReconciles(t *testing.T) {
 	}
 }
 
-// A cell's delete withdraws its peer elements INLINE (delPeerElems), not in a
+// A cell's delete withdraws its peer elements INLINE (releaseTapBindings), not in a
 // reconcile; the totals must count that path too, or pairsDeleted reads 0 for
 // the common case — as it did on dev right after the totals shipped.
 func TestInlineWithdrawalCountsInTotals(t *testing.T) {
@@ -118,24 +118,29 @@ func TestInlineWithdrawalCountsInTotals(t *testing.T) {
 	l2Mu.Lock()
 	prev := peerTotalsAcc
 	peerTotalsAcc = peerTotals{}
-	delPeerElems("pt-a")
-	got := peerTotalsAcc
-	peerTotalsAcc = prev
 	l2Mu.Unlock()
-	joined := strings.Join(r.cmds, "|")
+	t.Cleanup(func() { l2Mu.Lock(); peerTotalsAcc = prev; l2Mu.Unlock() })
+	releaseTapBindings("pt-a")
+	l2Mu.Lock()
+	got := peerTotalsAcc
+	l2Mu.Unlock()
+	joined := r.everything()
 	if strings.Count(joined, "delete element bridge pt_l2_v1 peer_pairs") != 2 || strings.Count(joined, "delete element inet platinum_filter peer_ips") != 2 {
-		t.Fatalf("expected 2 pair + 2 ip deletions for pt-a, cmds=%v", r.cmds)
+		t.Fatalf("expected 2 pair + 2 ip deletions for pt-a, got %s", joined)
 	}
 	if got.PairsDeleted != 2 || got.IPsDeleted != 2 || got.Failures != 0 {
 		t.Fatalf("inline withdrawal must count into totals: want pairsDeleted 2, ipsDeleted 2, failures 0; got %+v", got)
 	}
-	// A failed delete counts as a failure, not a deletion.
+	// A failed delete counts as a failure, not a deletion: the batch fails, and
+	// one element of the one-by-one retry is refused.
+	r.deleteBatchErr = errors.New("exit status 1")
 	r.nextErr[`delete element bridge pt_l2_v1 peer_pairs { "pt-a" . "pt-b" }`] = errors.New("exit status 1")
 	l2Mu.Lock()
 	peerTotalsAcc = peerTotals{}
-	delPeerElems("pt-a")
+	l2Mu.Unlock()
+	releaseTapBindings("pt-a")
+	l2Mu.Lock()
 	got2 := peerTotalsAcc
-	peerTotalsAcc = prev
 	l2Mu.Unlock()
 	if got2.Failures != 1 || got2.PairsDeleted != 1 {
 		t.Fatalf("one refused pair delete: want failures 1, pairsDeleted 1; got %+v", got2)

@@ -1,0 +1,2328 @@
+{
+  "schemaVersion": 1,
+  "archive": "2026-10-25-native-acquisition-evidence.tar.xz",
+  "archiveSHA256": "1b7ad5649bdbbf2488b0b695735b2d72a5f673cd2e2a27bb26eb49cd49a98869",
+  "archiveBytes": 579940,
+  "memberCount": 462,
+  "memberBytes": 11966814,
+  "everyMemberVerified": true,
+  "entries": [
+    {
+      "path": "bench-host-readonly-snapshot.json",
+      "bytes": 1545,
+      "sha256": "7aa82b463d2ab6b77b586afb2f4571f4a47f002e06cca1479bacde99b647e471"
+    },
+    {
+      "path": "cleanup-remote.py",
+      "bytes": 4243,
+      "sha256": "6dbe2cb12dc26c753f328df00bae3021afaf2cf2b8b9860966231d00a7499f4c"
+    },
+    {
+      "path": "evidence-index.json",
+      "bytes": 3778,
+      "sha256": "16d9bddc00effc1160ec27d1cf6513f798a44417b0415f3fe0a9c71b743e8407"
+    },
+    {
+      "path": "local-resource-cleanup.json",
+      "bytes": 2357,
+      "sha256": "2def4933448fb1cad2373f64319464254a2f19a743be2fac1902192a45150153"
+    },
+    {
+      "path": "local-sleep-call-analysis.json",
+      "bytes": 4223,
+      "sha256": "1862633db40de49f459d2bb73537d351bfcc929edd2b1e120627981b3759ac12"
+    },
+    {
+      "path": "native-libc-control-2432f63e/approval.json",
+      "bytes": 1912,
+      "sha256": "1db8cae4a47defa8f2509afdaf28bf1bd970ff56cfe01eadab766b3195faa985"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/controller.json",
+      "bytes": 2418,
+      "sha256": "fdc66997c0920782cc82908b1ecd10e399cd98f938d40893b6b7615a74afce88"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-result.json",
+      "bytes": 123194,
+      "sha256": "32623fa874a347e3140484e59eeb3ab977830bf94d7891a5aa68e0e4d8773d21"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-score-plan.json",
+      "bytes": 3782,
+      "sha256": "062ca44b587c19886b15c2e4e7ffc7789563bb39fa25c1a3dde561e54a58baec"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-score-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-score-result.json",
+      "bytes": 112318,
+      "sha256": "1729e94978ccea38bd9424cb4659e243c91f05a07764557a533a9a87142aade9"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-warmup-plan.json",
+      "bytes": 714,
+      "sha256": "4f7acee010637811661bbe3b7bcdea81fd68868dd64ee35f5d1f3bfd66294cb4"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-warmup-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/pilot-0-warmup-result.json",
+      "bytes": 6545,
+      "sha256": "a89e083a0496b3ab27269a5723d9f62727284c92aad54454ff6f23b3110e5309"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/stdout.txt",
+      "bytes": 245,
+      "sha256": "3bde80d2055c7278aad361843647aba93b2a9fc009191ee63aa1f433ad356394"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-0/transport.json",
+      "bytes": 147,
+      "sha256": "f53f7c617bb9668a0a7d58b6509be8d1e18697e79dfe1ef63c826639e35caada"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/controller.json",
+      "bytes": 2419,
+      "sha256": "bd2ac5cc9197d3e45942ca7f369dd48189b17f1ebe6339b8be252854bb1a8486"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-result.json",
+      "bytes": 123257,
+      "sha256": "b847a4156f46e6fcd9a71d467f3c91b09637df74d862ffef1fb79f4ddd8276fa"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-score-plan.json",
+      "bytes": 3785,
+      "sha256": "3e0cb9ccb0aa44c5ec5e462c9847611ca59325077a72433e84cf758c4912b1be"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-score-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-score-result.json",
+      "bytes": 112378,
+      "sha256": "e8d3eaa26058111cf1e0c2690be3b6dcc284d3e77ceb166549c00d55e96f4b48"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-warmup-plan.json",
+      "bytes": 717,
+      "sha256": "e440320acb55775210b4689fcf45184cb3c8f9b7d161d4ee703438c757573e62"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-warmup-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/pilot-1-warmup-result.json",
+      "bytes": 6546,
+      "sha256": "e01bf727009a7ece09ace1951d32ff09545f55fdc3363e7a307c5236d5fd0c29"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/stdout.txt",
+      "bytes": 249,
+      "sha256": "fd6f9b1fd4de0f9e3031e34df6c02ac492e0bfc398d22fe366dd7406aa894a63"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-1/transport.json",
+      "bytes": 147,
+      "sha256": "a764b7c3495057ce57a127946591b2fcf6040eb6b8ced1777e43794f7571c45e"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/controller.json",
+      "bytes": 2436,
+      "sha256": "5b7949ddbca23154b3fb282e4f3ff761d7c7e4bf2f2ef7fdd4960f45adcfdde6"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-result.json",
+      "bytes": 123901,
+      "sha256": "fdb5e751b9118741e1a9d72c351c56e70b19d5123f6c4bf8c280efa0279d2be1"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-score-plan.json",
+      "bytes": 3785,
+      "sha256": "a0baaefafa8b33138906044472fbcc6acfcef004fc4846b336c99b0e2a4782a0"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-score-raw.jsonl",
+      "bytes": 114039,
+      "sha256": "c940deb4307cbeb4ae1a67dddbacd69f39318af7aa7722aaddf06336269394df"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-score-result.json",
+      "bytes": 113022,
+      "sha256": "a59910f822b5ceffd38dbcd48cfd8fbc10c9ecd7f2b728e486acf12c6ef2877a"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-warmup-plan.json",
+      "bytes": 717,
+      "sha256": "9888aaaa56f9081362b632a7952bc826893e321ac8248fabf763aaebc38ff0a1"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-warmup-raw.jsonl",
+      "bytes": 5648,
+      "sha256": "3fa88724d2bcd204f9940cddfecb5792f0c3c9943435f57c7701772c407c5742"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/pilot-2-warmup-result.json",
+      "bytes": 6585,
+      "sha256": "4617f9e6af2822a4f4286d55ab56ba07877aed6543e429fe2400aef3fcdcebfe"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/stdout.txt",
+      "bytes": 257,
+      "sha256": "29ac76bf67eec40ac328e55d4e29a8d819c611623a7a77bc2bfe0e7cc708c8e0"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-2/transport.json",
+      "bytes": 147,
+      "sha256": "7b9a6b25f6c400d5a2e59d88b8213e05299e134a2ad9c8f90aeee4678d59f2be"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/controller.json",
+      "bytes": 2432,
+      "sha256": "87fb8d63eacc62ba55b85e1b766afcbafd50427bad8359b59c92f89e9e9607a2"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-result.json",
+      "bytes": 123859,
+      "sha256": "6d78dae847643f803bcf98b4e70a245234a7f1fe66e3a84b7670cca60751286a"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-score-plan.json",
+      "bytes": 3778,
+      "sha256": "70e4bd1fb217adbbb619b936ddcb270d2f8a15085f304a2efba85eae9a445f9a"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-score-raw.jsonl",
+      "bytes": 114043,
+      "sha256": "3b21d4822be676ecadd4243ab6b86381e6cc653f54d57c11896aefd8b3719bdc"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-score-result.json",
+      "bytes": 112983,
+      "sha256": "d69ed2b207505d5464561568beed8eab6419833fc55e83a5253b215d469d880e"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-warmup-plan.json",
+      "bytes": 714,
+      "sha256": "de6a2d6c4edd38f248e98793a076bd9a03563047240757473f3e6267996246ac"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-warmup-raw.jsonl",
+      "bytes": 5648,
+      "sha256": "1e3ace9b44d395c8d2ccb9b1115bfcbbee0cce9bdc68f24f98a5262c726a8595"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/pilot-3-warmup-result.json",
+      "bytes": 6571,
+      "sha256": "28b6bff79414a548eaa9ea8bdd0dd12e36af667296c905d42b0d65d74d3dfa8b"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/stdout.txt",
+      "bytes": 253,
+      "sha256": "8d45a4aad274053ecba5f916dcd1b0b52557aaa005585c5f53146c2d696b14d2"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/pilot-3/transport.json",
+      "bytes": 147,
+      "sha256": "a9bc2940ffb304ac3f12c66cff3aae6d2114fa95b43cd3028856eb1d2dd1cbac"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/result.json",
+      "bytes": 11346,
+      "sha256": "f203459e2c2406fbe69897335861d0eb7d9386f7a6c7d2d5d99b63913f4240a5"
+    },
+    {
+      "path": "native-libc-control-2432f63e/pilot/started.json",
+      "bytes": 250,
+      "sha256": "63d5e33fdc53d9801b98a912c5bebe4038ca20fdbc467e38959eb4a9c2ee120e"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-app-remove.json",
+      "bytes": 294,
+      "sha256": "584df62579dbd18e61cad3ed1f1ba63ad4619c55c46ca32ab68b003a17ce345d"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-app.json",
+      "bytes": 833,
+      "sha256": "24aecc22370f11d239121432806f589b60e76fabccbd826d44de6456b9293b3f"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-mkdir.json",
+      "bytes": 277,
+      "sha256": "db46da7f298baee7af6e868ac2619fd76f684762ce2558d9db218bc07bba8e66"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-raw-sha.json",
+      "bytes": 1591,
+      "sha256": "f3eeb42ced0f919433df8bcbcc68334f7b39d8876d5ca3d42d6761b9e4987002"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-source-sha.json",
+      "bytes": 527,
+      "sha256": "5c17d358054485efbf7f2a4af073c922f9d90bd30ad51eb48034d1c84f8338ab"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-tar.json",
+      "bytes": 421,
+      "sha256": "6d8b4580acc126029f2e3328e1ab6df1c78748de6ac4b7220c6606ff7dbfedeb"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-volume-owner.json",
+      "bytes": 361,
+      "sha256": "046b96cb39b0c292780316dc98d7c2789e886bc4d388fb29c4ddbbf057a0bc49"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-volume-remove.json",
+      "bytes": 309,
+      "sha256": "2833794fac03bfda4806013abb9db74cc347e3844ef1d2c47558b51449e42f41"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-0-volume.json",
+      "bytes": 372,
+      "sha256": "f90d08782a4ce2d5c5bac02055f7c64c3714bf98b740783641e63817a385f932"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-app-remove.json",
+      "bytes": 294,
+      "sha256": "9a54c10837826dd82569e837f1246c14308966acadc1a842edc86632e7ed20d8"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-app.json",
+      "bytes": 835,
+      "sha256": "c38e1e81a7a7fc691c34ccff2f8e1f38d83eb7fce5e31bb5ce1b268bc1f8fdea"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-mkdir.json",
+      "bytes": 277,
+      "sha256": "5d1c79cfff6e46c3b2a414d04077388bd13771b58eb79c5a81cd909b62bbc368"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-raw-sha.json",
+      "bytes": 1590,
+      "sha256": "825a99ef9d683735cc8ed0d201eb342c43f128d55fdeb7eaf3079a21b12362d2"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-source-sha.json",
+      "bytes": 527,
+      "sha256": "731a477705e5ec15822083b3d4249d7cbd82e1d48942ebaa6a14d5fe9bb63b97"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-tar.json",
+      "bytes": 422,
+      "sha256": "84d950ac2d3420065baea1c6f46a8c51c16a6a20fb862610f6bb2a5f90270d7c"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-volume-owner.json",
+      "bytes": 361,
+      "sha256": "978e563b56f717d797b6eb1246379dd019a9b48bc6f934f3be2262d45a247f88"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-volume-remove.json",
+      "bytes": 309,
+      "sha256": "c2eb63c4a77eb8c5bd7342f9f5408af134e140b4ffb18e04a0b292c0a4039036"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-1-volume.json",
+      "bytes": 372,
+      "sha256": "f0fd1d75d1a7e5e359a16284dec5c5bcb4191788ae694c4f99e4f3f0eb6838a9"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-app-remove.json",
+      "bytes": 294,
+      "sha256": "9b8f7c528d9d748889207005d0dc29a16c880a5b425ba9765fa9a697d471e777"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-app.json",
+      "bytes": 835,
+      "sha256": "769c392f3e90c84082ae09bdd728149536046f002c5fdaa8d4a58fa0ca53a6f0"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-mkdir.json",
+      "bytes": 276,
+      "sha256": "e8f3812af1bad1304f83584b8ff4c80f564c4c84154fa30296bb0527f4b6aca6"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-raw-sha.json",
+      "bytes": 1590,
+      "sha256": "f71dca3a63cb11fbd1f1d5f39111fd97c1ba77cbd4c60d3d6d97e01f056a245c"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-source-sha.json",
+      "bytes": 528,
+      "sha256": "f51595768a7b7b39dd5c8e3c33a4a0200ee04aeffc5ffaf52bb03c9e3d7ce3b2"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-tar.json",
+      "bytes": 421,
+      "sha256": "b435f32d2f08ae542fb973849144544b0961b936d36931ce61c56a1f138344a4"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-volume-owner.json",
+      "bytes": 361,
+      "sha256": "f52393e4c13b2d1e90d2990f775b7f2a8c2f3b7167d7d3aa93361f30c8fa94f5"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-volume-remove.json",
+      "bytes": 309,
+      "sha256": "9bc5b889e8340f85030e494a2cc11065895069a71a02c407d25b5c7eee90178a"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-2-volume.json",
+      "bytes": 372,
+      "sha256": "26869f5eb6488b0a8621a9123497b84da6828189f5920a7b4c670d18d7f646fa"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-app-remove.json",
+      "bytes": 294,
+      "sha256": "6d165e8ae698c4c0740b29af05aaf45faebb50bb3aa3cc9bc360d5af856f4321"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-app.json",
+      "bytes": 833,
+      "sha256": "a139b2212f381a34ffe3453a1fa20fbfec183abc26448397031c9ced45371f02"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-mkdir.json",
+      "bytes": 277,
+      "sha256": "2b4e23722ad41edcba3d5342ff7be9ea28784632bec49bb78e558fb34e594ded"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-raw-sha.json",
+      "bytes": 1590,
+      "sha256": "e4f92a5b60a1d311e4e4eb0c9d2efd73be2ff62a7e88e6f9c4bb185568cfe092"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-source-sha.json",
+      "bytes": 528,
+      "sha256": "e6032ecac60e9eb94774308bf5effe6d3e04cdda94bf010fa0b1a9741ba0e910"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-tar.json",
+      "bytes": 421,
+      "sha256": "735033029fe862fa736cd0da66791295f947e3653071de6ae07f4997f498b4f8"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-volume-owner.json",
+      "bytes": 362,
+      "sha256": "e76d0f8c1c3d2102d07969cd769b3611177b4334b4abe2d8130faea830095e10"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-volume-remove.json",
+      "bytes": 309,
+      "sha256": "ad42d047095469d67d21a43fc9007f965a293967948ccf1e9c99a040d5fce01d"
+    },
+    {
+      "path": "native-libc-control-2432f63e/receipts/pilot-3-volume.json",
+      "bytes": 372,
+      "sha256": "22503525cf356b0a797616d4ef76728c8dddd33e19722f988f397afb91fc109d"
+    },
+    {
+      "path": "native-libc-control-2432f63e/run-pilot.py",
+      "bytes": 7163,
+      "sha256": "33a9c55446dc7c1d3428e167ca7f1b7a41f5e1dfbc7ccf3a6f128413c9ed7390"
+    },
+    {
+      "path": "native-libc-control-2432f63e/timer-pilot.ts",
+      "bytes": 5508,
+      "sha256": "68080a816b333597311fcd0cbc0a6dfafb50a8d1f584ae125a60561851a55277"
+    },
+    {
+      "path": "native-linux-142-control/approval.json",
+      "bytes": 2745,
+      "sha256": "5b19988b020bca933fca1861193fe3df13dc57c9bf71ef0723eba372d09b44ae"
+    },
+    {
+      "path": "native-linux-142-control/capture-transport.json",
+      "bytes": 489,
+      "sha256": "d9beba09539385dd4e167139cc87ee516a0887b9f8016184b20c12d342debaf5"
+    },
+    {
+      "path": "native-linux-142-control/captured/approval.json",
+      "bytes": 2745,
+      "sha256": "5b19988b020bca933fca1861193fe3df13dc57c9bf71ef0723eba372d09b44ae"
+    },
+    {
+      "path": "native-linux-142-control/captured/capture-manifest.json",
+      "bytes": 7432,
+      "sha256": "9d62d388d5249608d7da5a2b895d658df3726bcb010dc059c161e9cdde66609f"
+    },
+    {
+      "path": "native-linux-142-control/captured/controller-result.json",
+      "bytes": 7738,
+      "sha256": "b3cf2f4c315912579df05a5e454678aeb769d37172f18a198c27d451a8acd2e3"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-result.json",
+      "bytes": 123168,
+      "sha256": "57a01b634bb1cab8eebc9ebc2049abd48c0a495443ca589d08d33171aaa5cab3"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-score-plan.json",
+      "bytes": 3787,
+      "sha256": "5d898775e08d9b48a09354ec66134ab15e3584990c0860df179b8a8849c2d247"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-score-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-score-result.json",
+      "bytes": 112256,
+      "sha256": "a0c0fe36de4e5ca0470871d90c3d5bdc41977c6f541570b897661015332cf84a"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-warmup-plan.json",
+      "bytes": 719,
+      "sha256": "beb6c46a0cc8a4d8a094b3f2c1e85dbc47f61140fde40ffdaf573a573b562dfd"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-warmup-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-0-warmup-result.json",
+      "bytes": 6885,
+      "sha256": "7b954ded38f08a5c957efd1e602d6b036edba23eaf440bf9dc66323284a58fca"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-result.json",
+      "bytes": 123157,
+      "sha256": "adfd9a04c3f191ee121d6f8c1ad631087d8b8cbf685dff5f5c1cf2b934866ee9"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-score-plan.json",
+      "bytes": 3789,
+      "sha256": "5cbdf077ab6766f35e9c9a1fdb75eca733f7885f117ac811bddac7af955c66cf"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-score-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-score-result.json",
+      "bytes": 112243,
+      "sha256": "a01d68b72911d31de8ac24cf7d919a61f4c903852022d492acd5e01fb47f254f"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-warmup-plan.json",
+      "bytes": 721,
+      "sha256": "070cb0489f420cc718c51ddbfc1bbd7e9e8b8bfff55096041213337060e6e93f"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-warmup-raw.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-1-warmup-result.json",
+      "bytes": 6885,
+      "sha256": "f93d1dbf0b4470e8463314ed690bfe31ed6df116b2f5fa43b64faec746ef0cc3"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-result.json",
+      "bytes": 123722,
+      "sha256": "c94df2b74e920e3d405a39e410223859cbf3b6e909c112610f1dd00b62952da5"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-score-plan.json",
+      "bytes": 3789,
+      "sha256": "873cb1cb2fa70cbeff975dff1ef770f60b8c3a8c457a9af1611fe2c4b023b78b"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-score-raw.jsonl",
+      "bytes": 113580,
+      "sha256": "159c62c50744118c1439dff0cf9bc5696084ff23c2323c77e0ca46b70ec507dd"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-score-result.json",
+      "bytes": 112808,
+      "sha256": "de4e47dc4df68a48f62aa95365224165f4cc24f1c2e1f575a624f1532a7cb0b8"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-warmup-plan.json",
+      "bytes": 721,
+      "sha256": "2a6d4592aced01ef79da25c0807e838bcffe374c47c4c37bccd8c845ef7043dd"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-warmup-raw.jsonl",
+      "bytes": 5635,
+      "sha256": "ab1575a4c5d9cad0e1c7e3356c5f4b0e72ccb6301faee4aec32ad83a7fd15486"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-2-warmup-result.json",
+      "bytes": 6921,
+      "sha256": "002385930e849bfc0be07b6a73057f75f101b80650e15395b5649857facecf5c"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-result.json",
+      "bytes": 123714,
+      "sha256": "ca319b06ddc7bc9ef035046728551e17c55302fd947a6b22655cb9adc42947bf"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-score-plan.json",
+      "bytes": 3787,
+      "sha256": "0fe5b7b0176c4291529112a4c63e3ff5220b750fde8727091012e7e7c2c9b0b2"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-score-raw.jsonl",
+      "bytes": 113594,
+      "sha256": "30603828a1119af613c084547bcf21a871d7f31fd822c89c6959c1d662c31e32"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-score-result.json",
+      "bytes": 112802,
+      "sha256": "9c31611fb60fb2154163edab3d49ca2c526dbe1d8c67f8c949637424baf62759"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-warmup-plan.json",
+      "bytes": 719,
+      "sha256": "bffd7f1283d6316be585a5add896e2e645b83d90ae933bf9be12db3035187a91"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-warmup-raw.jsonl",
+      "bytes": 5636,
+      "sha256": "108f95b3d54f7b95727ec5598af68be77c9593a67e258fe8d960e1dc16810a20"
+    },
+    {
+      "path": "native-linux-142-control/captured/out/pilot-3-warmup-result.json",
+      "bytes": 6917,
+      "sha256": "90bbb746e0bf8cfe33ba9281d0461f3bef01735a956e59e179373329f955e972"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/host-preflight.json",
+      "bytes": 756,
+      "sha256": "e8e97ea9898be9311dc1637e94437c567f116402cebf6f52e2451d4f8fc43b3e"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/next-bench-rate.timer.json",
+      "bytes": 241,
+      "sha256": "95cd131837cdf55843b0858064544b7813a1bc12715e74619e4f00a7394859ab"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/next-bench-suite.timer.json",
+      "bytes": 242,
+      "sha256": "b40607e8a9aa199bf95c0253afe5af4e66f5bd04bf898ceb5adfad24fe8e350b"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-0-native.json",
+      "bytes": 1705,
+      "sha256": "0e152fc759f8d27a238d0ada35d1da45359484e8076de1eeb2fcb72a9f97e72e"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-0-unit-state.json",
+      "bytes": 263,
+      "sha256": "be9a8f8348ab0f4ffeaea982dc5489e9ea93b1e65f672958c64193af363814f0"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-1-native.json",
+      "bytes": 1710,
+      "sha256": "ac7dcee65898c5fc5b08c2967f5c33edb283b9def94bb9657c9730f89b141563"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-1-unit-state.json",
+      "bytes": 264,
+      "sha256": "82896c6695f3d81c3f3b65c60979b4fad6e94875ce74b734ce45c6be3df02407"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-2-native.json",
+      "bytes": 1717,
+      "sha256": "554c379c285692cc3b828e4bd059438bed49ff103dba1a496e7fa396ab1fed2d"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-2-unit-state.json",
+      "bytes": 264,
+      "sha256": "06555a14364cacf78df040f096bcc301b11d250a1d8620026ec1155613993513"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-3-native.json",
+      "bytes": 1713,
+      "sha256": "669ee9a91abf2f2ec904874ddc29f423b7e6ebf42fa64ed5d5b399e478f2952c"
+    },
+    {
+      "path": "native-linux-142-control/captured/receipts/pilot-3-unit-state.json",
+      "bytes": 262,
+      "sha256": "dcce5dee603aaa34cdf82178674827e1c49fd14beae6c0486cd185fa92ca2423"
+    },
+    {
+      "path": "native-linux-142-control/captured/remote-controller.py",
+      "bytes": 7497,
+      "sha256": "15d0c78b6f7e7aeb69e7f22074a84eeb4a6a8cf23641da1d38456acc0bb7acff"
+    },
+    {
+      "path": "native-linux-142-control/captured/started.json",
+      "bytes": 201,
+      "sha256": "a45f0d2bca1bf787524fa8b5f440fcde06ddc5c507a992849f0fb5cd67b4c563"
+    },
+    {
+      "path": "native-linux-142-control/captured/timer-pilot.ts",
+      "bytes": 6028,
+      "sha256": "bdf6ef00d937835b5c0d0311f4ab1155ced4bbf58f4d3655a5421740c0b23acf"
+    },
+    {
+      "path": "native-linux-142-control/remote-controller.py",
+      "bytes": 7497,
+      "sha256": "15d0c78b6f7e7aeb69e7f22074a84eeb4a6a8cf23641da1d38456acc0bb7acff"
+    },
+    {
+      "path": "native-linux-142-control/setup-receipts.json",
+      "bytes": 1275,
+      "sha256": "5f7d09891144749f9fe5baf55166048e5f704ec2038e33a95bd7fa27666207bf"
+    },
+    {
+      "path": "native-linux-142-control/timer-pilot.ts",
+      "bytes": 6028,
+      "sha256": "bdf6ef00d937835b5c0d0311f4ab1155ced4bbf58f4d3655a5421740c0b23acf"
+    },
+    {
+      "path": "native-postgres-readonly-inventory.json",
+      "bytes": 1102,
+      "sha256": "4d519cae46627d3482cacf5f33326fc25fac72df33f1bd858bf8818586987c33"
+    },
+    {
+      "path": "native-setup-failure-lineage.json",
+      "bytes": 1340,
+      "sha256": "535168d2d864a275e9bf6048b082f33309650addbafbd7793c45f3da3ec636ba"
+    },
+    {
+      "path": "native-smoke-qualification.json",
+      "bytes": 3016,
+      "sha256": "7c94092a5be25c2d6cf9354c79c0e9174b7fec474ea4fc5043357a4fcbe99a11"
+    },
+    {
+      "path": "native-sql-smoke/capture-transport.json",
+      "bytes": 605,
+      "sha256": "41b7bba70d78c28c57d1ac8a96655474b177091ae343e7054a30e02a7cbe8cae"
+    },
+    {
+      "path": "native-sql-smoke/captured/capture-manifest.json",
+      "bytes": 5005,
+      "sha256": "57bda66ff225a0728281a8270b3cce7ae923678096690c9a0b28689d52d168e4"
+    },
+    {
+      "path": "native-sql-smoke/captured/controller-result.json",
+      "bytes": 6239,
+      "sha256": "e2e8de3b6bfbed3aec76fea9e5af0dd9014713fd3fb5b01772b40a5f42cda90b"
+    },
+    {
+      "path": "native-sql-smoke/captured/parent-approval.json",
+      "bytes": 3578,
+      "sha256": "50c67f5f6da76eba60b5a07a127d2a1126e44e0ed11caae535c3326b1efd66e6"
+    },
+    {
+      "path": "native-sql-smoke/captured/pg-server.sh",
+      "bytes": 620,
+      "sha256": "b3dfeffc149230524054e91e458e6e7ed0f8b4295b280112ebb9fc2fa21d784e"
+    },
+    {
+      "path": "native-sql-smoke/captured/probes/cluster-seal.json",
+      "bytes": 391,
+      "sha256": "2f0411755107140ec8bd4f93610c2d402ffa7a551fa45339326d14ee55d30b5b"
+    },
+    {
+      "path": "native-sql-smoke/captured/probes/consumer-oracle.ts",
+      "bytes": 6600,
+      "sha256": "b98515f7f93e212e526a42d43d658372446394d1f37f91ecd5b775cda2656983"
+    },
+    {
+      "path": "native-sql-smoke/captured/probes/dynamic.ts",
+      "bytes": 23276,
+      "sha256": "ea68d28add807bdd102988e6a84fa2a7abe4fe18068adfc60bd1f95007dca8ed"
+    },
+    {
+      "path": "native-sql-smoke/captured/probes/own-check.ts",
+      "bytes": 1022,
+      "sha256": "6865490ec25a2548e7d0426b2bd1ab11dafab111ed134ef2041653418143331c"
+    },
+    {
+      "path": "native-sql-smoke/captured/probes/preflight.ts",
+      "bytes": 7020,
+      "sha256": "958325b4fa08a4c3155c43cd1d4a49b5e508f91e28372e97498f0bda701105a8"
+    },
+    {
+      "path": "native-sql-smoke/captured/probes/preregistration.json",
+      "bytes": 2641,
+      "sha256": "4bcc3623ba8305322813f4a7f16a6f46d642335b1e6c5a096433cbce040a27e3"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/canonical-migrate.json",
+      "bytes": 1707,
+      "sha256": "3f6fb3d11a5d3bcf3f6da5d323d6863fbaa515c0e7b16962561137b1a6fbcaf0"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/dependencies.json",
+      "bytes": 1875,
+      "sha256": "5262bd14f1b87cb789b0f66adae1b16054138aadf52dd284188c44c2a777f209"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/operational-0.json",
+      "bytes": 829,
+      "sha256": "004c543ba91e889b70304c33b04aa5e28f26824a86ab451722219c7ef007c668"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/owned-create-db.json",
+      "bytes": 668,
+      "sha256": "e5b9b22661c8f38bffac92865d6e5b749a92539831ea4f1cbdf8fe9a3432ce85"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/ownership-before-ddl.json",
+      "bytes": 1880,
+      "sha256": "03cd56b54e58568b3b5fb55a33a6d7417b8b03ba2db1d941a1a79188fd8015d8"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-control.json",
+      "bytes": 2589,
+      "sha256": "e5efb7e725054a25d05e0473cc9493039c81a3c7c88d992bad376770185ef5bd"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-final-journal.json",
+      "bytes": 4422,
+      "sha256": "9acd276aefab246a9d4b66fd8344860510e35509cf0150a76c373765da46ceea"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-identity.json",
+      "bytes": 672,
+      "sha256": "14c6b892326aeae27c6e3098a1afa98a7e815b2524ce6b010af9106c464dcc5d"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-pid-0.json",
+      "bytes": 251,
+      "sha256": "fa4c26d86670ab0c86b938ab9afd9895619aff2cb99ffc125b29d6ba5afb7a04"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-ready-0.json",
+      "bytes": 302,
+      "sha256": "3b4988c451d16bb0a8999cb8d74958b0525b23e62ce8ef110ab48834de58b29e"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-ready-1.json",
+      "bytes": 302,
+      "sha256": "f57d5c68119fb504393f6c86b15a36606876ebbfd757a42b3e57fc66c2e0de61"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-ready-2.json",
+      "bytes": 302,
+      "sha256": "4f862fc39b6d3741be573fc7a1d6ffb1935eb7c9cf5dca7abc07b4b1bd41e200"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-ready-3.json",
+      "bytes": 312,
+      "sha256": "3ac0887dc2790b27825c3752068cfce0bdec3be7e51be94d107e253909260486"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-start.json",
+      "bytes": 1067,
+      "sha256": "eb4e2f8144ade0d24263224e6588cdba7015ad1f111f6022c8be07f4cf28a5f4"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-stop.json",
+      "bytes": 200,
+      "sha256": "12cb91c1c8c236979bac9f2e130a02995f2609e4e6c659be8a60a513b9ff2456"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/pg-version.json",
+      "bytes": 224,
+      "sha256": "54cd826a62d0d659a7314c7937b43d3f494b991f4c55bc2ea57d03a88e62493b"
+    },
+    {
+      "path": "native-sql-smoke/captured/receipts/remaining-owned-units.json",
+      "bytes": 245,
+      "sha256": "536c8bc4658ce694bfd423cb9cb69547e44da0e19ffe9214b3dd18067d5b42c4"
+    },
+    {
+      "path": "native-sql-smoke/captured/remote-sql-controller.py",
+      "bytes": 15582,
+      "sha256": "fc01ec9acf96f984fc4d8227812c2f93096223792d76e906dc3097c08b9d8687"
+    },
+    {
+      "path": "native-sql-smoke/captured/runtime-source-manifest.json",
+      "bytes": 101238,
+      "sha256": "33be4c006560f2ebdce4bd781db74c5ddd74e299e509cc8d60c80b459fc83608"
+    },
+    {
+      "path": "native-sql-smoke/captured/started.json",
+      "bytes": 160,
+      "sha256": "c5c44d0dd6dbe2ed13647a8fe7ebed403ddeea9228d9100e7af8f2dfbcaed346"
+    },
+    {
+      "path": "native-sql-smoke/parent-approval.json",
+      "bytes": 3578,
+      "sha256": "50c67f5f6da76eba60b5a07a127d2a1126e44e0ed11caae535c3326b1efd66e6"
+    },
+    {
+      "path": "native-sql-smoke/pg-server.sh",
+      "bytes": 620,
+      "sha256": "b3dfeffc149230524054e91e458e6e7ed0f8b4295b280112ebb9fc2fa21d784e"
+    },
+    {
+      "path": "native-sql-smoke/postgres-binary-provenance.json",
+      "bytes": 905,
+      "sha256": "55851c7497cd8f4d8b373e95635888464fddbad94f3121a2569d06b71a4effb6"
+    },
+    {
+      "path": "native-sql-smoke/probes/consumer-oracle.ts",
+      "bytes": 6600,
+      "sha256": "b98515f7f93e212e526a42d43d658372446394d1f37f91ecd5b775cda2656983"
+    },
+    {
+      "path": "native-sql-smoke/probes/dynamic.ts",
+      "bytes": 23276,
+      "sha256": "ea68d28add807bdd102988e6a84fa2a7abe4fe18068adfc60bd1f95007dca8ed"
+    },
+    {
+      "path": "native-sql-smoke/probes/own-check.ts",
+      "bytes": 1022,
+      "sha256": "6865490ec25a2548e7d0426b2bd1ab11dafab111ed134ef2041653418143331c"
+    },
+    {
+      "path": "native-sql-smoke/probes/preflight.ts",
+      "bytes": 7020,
+      "sha256": "958325b4fa08a4c3155c43cd1d4a49b5e508f91e28372e97498f0bda701105a8"
+    },
+    {
+      "path": "native-sql-smoke/probes/preregistration.json",
+      "bytes": 2641,
+      "sha256": "4bcc3623ba8305322813f4a7f16a6f46d642335b1e6c5a096433cbce040a27e3"
+    },
+    {
+      "path": "native-sql-smoke/remote-sql-controller.py",
+      "bytes": 15582,
+      "sha256": "fc01ec9acf96f984fc4d8227812c2f93096223792d76e906dc3097c08b9d8687"
+    },
+    {
+      "path": "native-sql-smoke/replay-native-smoke.py",
+      "bytes": 11653,
+      "sha256": "1a655d2e6fcf37537d92fae53a320599933df51205773dc47bcad7bb6af1e8ae"
+    },
+    {
+      "path": "native-sql-smoke/runtime-source-manifest.json",
+      "bytes": 101238,
+      "sha256": "33be4c006560f2ebdce4bd781db74c5ddd74e299e509cc8d60c80b459fc83608"
+    },
+    {
+      "path": "native-sql-smoke/setup-receipts.json",
+      "bytes": 1702,
+      "sha256": "a77ab6c2af3964ad7b36f725ad0a36eceb077091b85d3556ea7c7e8b63c11a53"
+    },
+    {
+      "path": "native-sql-smoke/source-materialization-attempt1.json",
+      "bytes": 329,
+      "sha256": "51fe7e46f84e0f3afcf2ffb143bdd456516164badcfde88a27c0247a39138504"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/capture-transport.json",
+      "bytes": 557,
+      "sha256": "4d456d9bdcfff3ed858c878138c1a0216d7909d08cad5cbf569bbbb7e658e76a"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/capture-manifest.json",
+      "bytes": 18615,
+      "sha256": "9638e8e8b737cf6478a8f957e95bf413c0aed745398d521e03830cc6b97da982"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/controller-result.json",
+      "bytes": 6271,
+      "sha256": "7399c3202fde1c730cd5bac2105b11be342bda2800055ac157b3e6d659356545"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-manifest.json",
+      "bytes": 10197,
+      "sha256": "9512f89b6ff5b7a3b2f83d2fd65247b19c28526ec727a1e7de5f819d932297fe"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-0.json",
+      "bytes": 208,
+      "sha256": "51a8b7b374f21e9906d23ceaff86994aea626581c70456ecd7c2cad1a6233330"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-1.json",
+      "bytes": 214,
+      "sha256": "eafe7f4bbd276f7d4a569da640a4467b988871b1b822911a9058bd63afa7d999"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-10.json",
+      "bytes": 219,
+      "sha256": "dc4cafcdd544f4d7b8013c641478352bed9e72683020652d4c430b39a5cca047"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-11.json",
+      "bytes": 229,
+      "sha256": "c5fd0cb94a2d33d599710174585160664b83bbda00a01197b10fbdad57141194"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-12.json",
+      "bytes": 220,
+      "sha256": "0b01e64cf0af2ab36eb420dd31731ff1fe1ea5aadaa45d3f79978b9c3f2c836c"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-13.json",
+      "bytes": 215,
+      "sha256": "3bbe8b6195af8bb064e81070d80516d2d34f50f47fb008703a74fe54822cba98"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-14.json",
+      "bytes": 219,
+      "sha256": "dbae56e7e29837b0c1b0dadea68235502dc68f45f65b62751e69659f0ae82d16"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-15.json",
+      "bytes": 227,
+      "sha256": "caa74a5945813e876afaffc3e2e0d8131a050d41f91c0fb92787f1d40ea44f51"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-16.json",
+      "bytes": 214,
+      "sha256": "33ef6ef9d6e257974de5ca9804c74ff93f26d0de4ee04ea9042b351cb566100f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-17.json",
+      "bytes": 220,
+      "sha256": "0ff2605be8da713cfc62b19ed277a91d5a0afa494ecf18c9993e86e29e2583f9"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-18.json",
+      "bytes": 222,
+      "sha256": "199b611813a93b08afdea6ba0d816b82cd1c7c179746ebec2d2a9942f0eca116"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-19.json",
+      "bytes": 227,
+      "sha256": "e823d6f83b42763f88910929a8388a0e346962da390d7a11618ca4446c7c60f8"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-2.json",
+      "bytes": 218,
+      "sha256": "4fdc8dc13b993f37acc0996c57d0bb90856be4e02dd9bc6d8b43d29097ed4da4"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-20.json",
+      "bytes": 235,
+      "sha256": "a4021075c8a721e51f6e81b594b273571be4d3a68362fba3673f7ccc0d1cc99e"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-21.json",
+      "bytes": 220,
+      "sha256": "f77874a9adfe1bb7bf9308511d7dbcbaa7a410a4cdaff75f0ea73a1f28e20c61"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-22.json",
+      "bytes": 228,
+      "sha256": "3ed19ef9a9939d4d6106afbdb5a29251f838c2e621bd3b1add5abc1946c18c31"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-23.json",
+      "bytes": 224,
+      "sha256": "68951f365b95196a1daecf4654c2eeed0ae4c39ccd522fef7e4bda1010c90ff7"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-24.json",
+      "bytes": 225,
+      "sha256": "4f46b85168dbc9f9c581d6af00ffc3abf61090475066c2d97354b185a38f9135"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-25.json",
+      "bytes": 226,
+      "sha256": "07a52717b51f1ba4bae0554ced02aee5d6995500b5996e53cdf022893a31714d"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-26.json",
+      "bytes": 223,
+      "sha256": "ee3b9bc41c2d2773c2e5c34b1e0dbc172ecb4a5fed078a2e89c96d40eec1c32f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-27.json",
+      "bytes": 225,
+      "sha256": "94fb3cde980fa9c9aefcc10971f5d3621969b8f96e230df250b6bb4c8e3d2548"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-28.json",
+      "bytes": 235,
+      "sha256": "67f6bdfbe2b7a6a16424b3a175674dce2a996023f859641bb3af3e9458d68d54"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-29.json",
+      "bytes": 230,
+      "sha256": "69e95ea2a5c3e218bc1bd0b0ac0a55658f9439c1ea0a593ee811c9b53d94404e"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-3.json",
+      "bytes": 225,
+      "sha256": "989c204b1a436895b5db3019d7ceca424d84a821aead203e2710252c2d6e45a9"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-30.json",
+      "bytes": 226,
+      "sha256": "d683259a4e8746265433af0cdca66267c4e44893e22ffb3e250753e436e47171"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-31.json",
+      "bytes": 223,
+      "sha256": "76747f92b8676981b4c2afaf78f0f45e9cb46e1b79da8b43a55c2ea36cba438b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-32.json",
+      "bytes": 232,
+      "sha256": "faa9a1ae9d3f7b04494f4d481dc2c4bf435a22b51484f82365fd13ea584f39c6"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-33.json",
+      "bytes": 219,
+      "sha256": "6d805b0dfa10a8e414639860f2e2641598727ecea91cce6d049bbb03f4ef12b8"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-34.json",
+      "bytes": 229,
+      "sha256": "f1922f471cc0b8841bb907c01bae1b10418153a7bd3cc907477adae4457d6ea8"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-35.json",
+      "bytes": 234,
+      "sha256": "7945a0cbbd89c882d47289c9248de42d3b0bffff270d9f37cf381f18f1b531b2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-36.json",
+      "bytes": 223,
+      "sha256": "34ef059a3619fddffb8a48a7255bec12a27265214010b71b71d0abb769c3fbbe"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-37.json",
+      "bytes": 264,
+      "sha256": "07f93a4d6c85b2ac5ad62b3efe11af505f6a061a25862471ddeebcca32bccc05"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-38.json",
+      "bytes": 201,
+      "sha256": "819d4699b58d09aeba02f4823c257b1451259cf97e47b4e819923b0007fec42b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-4.json",
+      "bytes": 211,
+      "sha256": "9581c612c36521d65351d4a1af3be9350d8eed4e6ce08832e31b7a36f97d6e18"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-5.json",
+      "bytes": 222,
+      "sha256": "5c917988623a6157cf9100faa22dd8670864249c9b4d5ffa42a627293854e822"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-6.json",
+      "bytes": 215,
+      "sha256": "ee0598de50e6da6af94c476b64c08db990cc5c30a543a463df6fd5d26e06c2b6"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-7.json",
+      "bytes": 219,
+      "sha256": "ed4f5608e3f6a3836ff04e904cd32cf10683381196ab7d97fb8d416c07b8d2b2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-8.json",
+      "bytes": 217,
+      "sha256": "879b3a9ae8f3988d085f671ca7d20d83f2a10cd09a23e66ee1f5ecce88dfc236"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/operational-progress-9.json",
+      "bytes": 216,
+      "sha256": "e619f11bf37edfd4154a7efae4ef3d89f4dc3715234c98d0a73518a41eaee563"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/parent-approval.json",
+      "bytes": 4173,
+      "sha256": "43b7cb406dd147bf22e1a933aa7ad2de6012e11d43e7b8a0bcf90984f4f4cc02"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/pg-server.sh",
+      "bytes": 624,
+      "sha256": "206138b0ae5f283ed1552371df9d8b1b4a9153ec22f8c6912c994ec07cf72ce5"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/approval.json",
+      "bytes": 385,
+      "sha256": "17484b4a4cb48c14ffdd684567b195e804ff4ff047a7c9818f8dfc03653a2df0"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/cluster-seal.json",
+      "bytes": 394,
+      "sha256": "00dc2055f8a035546e54f855e23c9a0718a05fd9688e5243dbc269715a0b1adb"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/consumer-oracle.ts",
+      "bytes": 6601,
+      "sha256": "598576cd23d59aedda4607222bf294d10f3a5e58ac901bf2dcb239f147b543ee"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/dynamic.ts",
+      "bytes": 23284,
+      "sha256": "4e3e4257f4acc0556da9bfde491e7f0901a19724787faf50a0af980d48ba5b48"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/own-check.ts",
+      "bytes": 1024,
+      "sha256": "605a8cc49e3a185bb0d41042884d95276116a8a69ed9b5139cfb04e98a71519f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/preflight.ts",
+      "bytes": 7028,
+      "sha256": "a3fa6d4df79cfec31af96c9c63bed5552abd618ea0d92ac8d99030531925bea2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/preregistration.json",
+      "bytes": 3237,
+      "sha256": "8cea61eec132ed818710c59820d8e3136caca5dfec69347c3fa0d8b3f6a20835"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/probes/runtime-input.json",
+      "bytes": 11425,
+      "sha256": "43d08c633cd94b20bd4654486846e377ff9f21701e4617cfc5db63cf3dc96bb7"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/raw/preflight-native.json",
+      "bytes": 231656,
+      "sha256": "ed00e7d0a601dacd7d37d702917473f97e5fe30b9c9e408b941b5aca4cf19c11"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/canonical-migrate.json",
+      "bytes": 1715,
+      "sha256": "d13b12f95b0d257becaa02505e177d95ededb544708437ab5743e395adbfcb80"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/dependencies.json",
+      "bytes": 1881,
+      "sha256": "c67bc5bb60eb270ef760b208bd94120186c96dc77b9e6eba1237482d2119b233"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/exact-ledger-guard.json",
+      "bytes": 1783,
+      "sha256": "48ec9c0229d446e3f45f6ca2d207233e36f3680dc2b0ef8df3465256cafa9a86"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/native-preflight.json",
+      "bytes": 2222,
+      "sha256": "3c709827182500db3baf82142d04b3e18fe7e8f0c80752bf244d5e8807addc17"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-0.json",
+      "bytes": 830,
+      "sha256": "e7f6ada7c12222233b17a7d6a3598170b11138329505a7c1baca2f0444d5b67d"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-1.json",
+      "bytes": 930,
+      "sha256": "f179dec6368a3657b33e58f5ac9a6ece3354f04ac7101743f6335d35f9c241d3"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-10.json",
+      "bytes": 688,
+      "sha256": "34535317080b23a3f25f1de9b75c363fab384c64d2cb446286358ac6f3c1330f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-11.json",
+      "bytes": 678,
+      "sha256": "c74343e9b8fdfe2221157bae8e78554cca268335b9a196d9f02e7872ca163916"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-12.json",
+      "bytes": 709,
+      "sha256": "0344b0e2f3586ad70624d44661167935bb59ada4b095dcea4df9f5fc7509bc9b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-13.json",
+      "bytes": 678,
+      "sha256": "5e4d6d554c6427e536f2d59fb16efd6304207d0cdfce18f23dcde7df0d45b02a"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-14.json",
+      "bytes": 678,
+      "sha256": "17b45faa37a2847f4b39bfb9ab45f3ff4f850705a2f8f3fbaefd569970d04462"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-15.json",
+      "bytes": 678,
+      "sha256": "39c01e60beeba99347cc80b4f307c142f872321fc8a9359ff8d36ec5b58e5e82"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-16.json",
+      "bytes": 688,
+      "sha256": "c2ba6ffadfda2a79ea038a9c1b87e12fd448e118f130a51fd31e85f5a91b5b65"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-17.json",
+      "bytes": 677,
+      "sha256": "52b08e4713f116c89eccc6931396b3a781de2a9a346578f4a665f0356337df95"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-18.json",
+      "bytes": 671,
+      "sha256": "b63cbc55f9ec9b6d424410b8bf5eac840730f5890b6057cfa8144c42f083d9d3"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-19.json",
+      "bytes": 677,
+      "sha256": "11c2739ae4b8e649807a7a7bfb0b7e3cadf9ef4ec872faef1b7d1e0cbbf53591"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-2.json",
+      "bytes": 745,
+      "sha256": "db6b52446a458a7d90209647c240fe7622a472191a6dd4726219f5e974789eea"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-20.json",
+      "bytes": 678,
+      "sha256": "f6479f729755be9f85c621bfe605335ef48c9314190d884226688c9aab452862"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-21.json",
+      "bytes": 703,
+      "sha256": "1e8ca623602294947980b9dc22e0c67ceed05eaecc1549e177cc907d9287b13e"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-22.json",
+      "bytes": 677,
+      "sha256": "26a1ace58d1262d65c8faa60827af6ffb37cdb4afdc0727e79ed90aba0448043"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-23.json",
+      "bytes": 676,
+      "sha256": "41256ac317ce295421c1aabed04a3760f7dfedb991fa3f9eeb704dfc4e463d9d"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-24.json",
+      "bytes": 678,
+      "sha256": "02e2b8a8596da4f857a6c1773f2745fc963234316bd1d43ffc95752c43a84c21"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-25.json",
+      "bytes": 677,
+      "sha256": "b42a03c659b6f7948b364aac9344a9613bb34042bd65a311aab5b9fba93a138b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-26.json",
+      "bytes": 678,
+      "sha256": "77d71ccd310c50bc3e6b75f32663a5be47d111a6b2c7a0aded6eaee911104161"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-27.json",
+      "bytes": 677,
+      "sha256": "f4b026a58ff7b7e2553926e20b53b32fd97e691c60f34eb7a352dd96f833d6b1"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-28.json",
+      "bytes": 689,
+      "sha256": "6b3106fd36488d646d4bebaece1a0ecd67d068eb5a8a76d1e6dd0fbb0f227ee6"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-29.json",
+      "bytes": 674,
+      "sha256": "5bf5d570d83b588fb68740adce6ed4bb2cc369d7f1335a8b99308b63c772142f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-3.json",
+      "bytes": 741,
+      "sha256": "9da55f3a96618a08232cfd250762866cc47628254a7d40b1331ce7f4e42f0219"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-30.json",
+      "bytes": 692,
+      "sha256": "e55533beccdb73ba48095f0edd2da6b256cf9c32c3b2e238746b80adc56602e3"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-31.json",
+      "bytes": 678,
+      "sha256": "cae32ec9a60b5ce08d9270da02231293dc1c9dbfe75d6ce13f55df2d02bbab84"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-32.json",
+      "bytes": 772,
+      "sha256": "04684bf86f38aab060f119400e948844d69e066fc08612a22b23226ecabaf0a2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-33.json",
+      "bytes": 675,
+      "sha256": "c37cb377ffd5fa44f2c14d1579c540d9ba34abbd04b8f6ec60cefc3e2232460b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-34.json",
+      "bytes": 678,
+      "sha256": "a9554e26be18a424768cf0e451ad75a7835f874c7146ecf9b04326c3f95d4c9b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-35.json",
+      "bytes": 678,
+      "sha256": "641f04fe798b2aa3f7d65e53efc37f223589c5e16d905a734e097f6d7885951a"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-36.json",
+      "bytes": 677,
+      "sha256": "48036581aa1c9a68987e39aec8f98d4c307a51506ae13ff0e8865baab4a9a279"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-38.json",
+      "bytes": 1906,
+      "sha256": "648e6e092fdce637b3dbe3e4dfe172fc0f908a61b77732ac8d504943a8744f88"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-4.json",
+      "bytes": 740,
+      "sha256": "0945c25cef45018c002c0749e4d28edf7601c1e2a7d072838395f42d6ad9434f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-5.json",
+      "bytes": 858,
+      "sha256": "774bbbacefbcb47eb351edbfb87e1c41bfc80da6005eba0b62f4b7d74493c9f6"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-6.json",
+      "bytes": 771,
+      "sha256": "d5961e87775b47ccf1febe84ec50e570ee01b7565ccc226db2009dd1b56f3f75"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-7.json",
+      "bytes": 761,
+      "sha256": "2fa8411d11315b08a01f7c1e59ef306f0809fee778bcbaaa34e55b263400101e"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-8.json",
+      "bytes": 760,
+      "sha256": "bc984876f89776a837f419e59431ceefe33e5552af615a515aa2024d31156fd7"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/operational-9.json",
+      "bytes": 785,
+      "sha256": "ea0cd4f468aff8e769fecb6f6dfc65491b84c8291a35db9887bbc1fcb65554d8"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/owned-create-db.json",
+      "bytes": 669,
+      "sha256": "f818c7c4791af2d709b856f878f308c76381e06d40e83b00d8b6025e8165c294"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/ownership-before-ddl.json",
+      "bytes": 1889,
+      "sha256": "952c9a1b0864282a5e2644acd25ef782572bab5fa637bd6507c14a0d8ea97fa8"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-control.json",
+      "bytes": 2591,
+      "sha256": "e0f25e735a7b4357d17b108eb72d0e5a9513c399d972d228b7d1dfcbb50bba43"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-final-journal.json",
+      "bytes": 4436,
+      "sha256": "dfb69eac9068c7a64465a923ee2d618923dccdfd50970da0b12c39c5a0064d12"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-identity.json",
+      "bytes": 674,
+      "sha256": "e7f5db8951f86d06ac54c46d7084549db4e1e4e607de93ae17683f06af514d4f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-pid-0.json",
+      "bytes": 252,
+      "sha256": "b84df7f7686ccaa57d6400092aeabf976a9ea54cc43f905b9b688a8c2f5980dd"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-ready-0.json",
+      "bytes": 301,
+      "sha256": "049beb853ff58292cd572b913ab001be238add8ac26a24bad8eee16b12331ea2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-ready-1.json",
+      "bytes": 302,
+      "sha256": "4537b00b75774a4f4b4951686f345a3f42cec86b1dc2e62261e838e64f06167b"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-ready-2.json",
+      "bytes": 312,
+      "sha256": "06b49d636acfb9560657aaa5e18042d0839de00cafd2587e8dd77d7d9f54630c"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-start.json",
+      "bytes": 1071,
+      "sha256": "17a54ae6421444d15397e141c0a9a21ec82bed327cdb4723c27972cd37ad73fb"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-stop.json",
+      "bytes": 201,
+      "sha256": "047d8866c8b1113810e7ba7ebe27b45ad52a616121bb6449d797ba082e58c442"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/pg-version.json",
+      "bytes": 224,
+      "sha256": "68bdb34a04da78c6aa5d174b40c2580e02e4aa6fa4dac71d5a3057b49cc640ad"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/preflight-disk.json",
+      "bytes": 412,
+      "sha256": "302281a289fb65c1c8a2ae08d6bc3393dadd4bab3d3ed96cb207caf3f74ef4c2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/remaining-owned-units.json",
+      "bytes": 246,
+      "sha256": "d400947682a142c1f27293a6c152ad4b8dccd0acc769e81809d6616beebcea69"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/timer-bench-rate.timer.json",
+      "bytes": 240,
+      "sha256": "bd0fd18586cacaa177fa8609c39f1bc271e3727bf714b9e600046ccd4f9d7c81"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/receipts/timer-bench-suite.timer.json",
+      "bytes": 242,
+      "sha256": "c49ba20ca875acb06d396f990d96ff96ec38b4401f59bd3863741106e8da1ccc"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/remote-sql-controller.py",
+      "bytes": 15584,
+      "sha256": "687a0816cff6b76c60baabe769ed7374ef8e8bdc7f026edc7fee1292b7ddd05f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/runtime-source-manifest.json",
+      "bytes": 101238,
+      "sha256": "33be4c006560f2ebdce4bd781db74c5ddd74e299e509cc8d60c80b459fc83608"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/captured/started.json",
+      "bytes": 160,
+      "sha256": "9fc6c1f80ef29d41781fabe8793b190b7fbba11648a1b86da277d521eef662fa"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/parent-approval.json",
+      "bytes": 4173,
+      "sha256": "43b7cb406dd147bf22e1a933aa7ad2de6012e11d43e7b8a0bcf90984f4f4cc02"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/pg-server.sh",
+      "bytes": 624,
+      "sha256": "206138b0ae5f283ed1552371df9d8b1b4a9153ec22f8c6912c994ec07cf72ce5"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/probes/consumer-oracle.ts",
+      "bytes": 6601,
+      "sha256": "598576cd23d59aedda4607222bf294d10f3a5e58ac901bf2dcb239f147b543ee"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/probes/dynamic.ts",
+      "bytes": 23284,
+      "sha256": "4e3e4257f4acc0556da9bfde491e7f0901a19724787faf50a0af980d48ba5b48"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/probes/own-check.ts",
+      "bytes": 1024,
+      "sha256": "605a8cc49e3a185bb0d41042884d95276116a8a69ed9b5139cfb04e98a71519f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/probes/preflight.ts",
+      "bytes": 7028,
+      "sha256": "a3fa6d4df79cfec31af96c9c63bed5552abd618ea0d92ac8d99030531925bea2"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/probes/preregistration.json",
+      "bytes": 3237,
+      "sha256": "8cea61eec132ed818710c59820d8e3136caca5dfec69347c3fa0d8b3f6a20835"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/remote-sql-controller.py",
+      "bytes": 15584,
+      "sha256": "687a0816cff6b76c60baabe769ed7374ef8e8bdc7f026edc7fee1292b7ddd05f"
+    },
+    {
+      "path": "native-sql-smoke-fixed-path/setup-receipts.json",
+      "bytes": 1515,
+      "sha256": "e157b81f33a8bf92be05b30d6f443d2e45b03f6f8729328dcef6d72302b9b5f2"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/capture-transport.json",
+      "bytes": 558,
+      "sha256": "6cb2d2d3e73c23dcab84ddba00f5d3b02d94db6853041b0424548e9f694672fb"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/capture-manifest.json",
+      "bytes": 19962,
+      "sha256": "ac1487cd744b6b16e1c589eb6ae420a5c2d99da3d4e550bda1da6ecd3b23a0d7"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/controller-result.json",
+      "bytes": 8315,
+      "sha256": "f0fbc39a3ef580c725784cd63f5019b36c28482d234d0c9e2b80b6abfe34821c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-manifest.json",
+      "bytes": 10197,
+      "sha256": "9512f89b6ff5b7a3b2f83d2fd65247b19c28526ec727a1e7de5f819d932297fe"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-0.json",
+      "bytes": 208,
+      "sha256": "51a8b7b374f21e9906d23ceaff86994aea626581c70456ecd7c2cad1a6233330"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-1.json",
+      "bytes": 214,
+      "sha256": "eafe7f4bbd276f7d4a569da640a4467b988871b1b822911a9058bd63afa7d999"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-10.json",
+      "bytes": 219,
+      "sha256": "dc4cafcdd544f4d7b8013c641478352bed9e72683020652d4c430b39a5cca047"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-11.json",
+      "bytes": 229,
+      "sha256": "c5fd0cb94a2d33d599710174585160664b83bbda00a01197b10fbdad57141194"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-12.json",
+      "bytes": 220,
+      "sha256": "0b01e64cf0af2ab36eb420dd31731ff1fe1ea5aadaa45d3f79978b9c3f2c836c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-13.json",
+      "bytes": 215,
+      "sha256": "3bbe8b6195af8bb064e81070d80516d2d34f50f47fb008703a74fe54822cba98"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-14.json",
+      "bytes": 219,
+      "sha256": "dbae56e7e29837b0c1b0dadea68235502dc68f45f65b62751e69659f0ae82d16"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-15.json",
+      "bytes": 227,
+      "sha256": "caa74a5945813e876afaffc3e2e0d8131a050d41f91c0fb92787f1d40ea44f51"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-16.json",
+      "bytes": 214,
+      "sha256": "33ef6ef9d6e257974de5ca9804c74ff93f26d0de4ee04ea9042b351cb566100f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-17.json",
+      "bytes": 220,
+      "sha256": "0ff2605be8da713cfc62b19ed277a91d5a0afa494ecf18c9993e86e29e2583f9"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-18.json",
+      "bytes": 222,
+      "sha256": "199b611813a93b08afdea6ba0d816b82cd1c7c179746ebec2d2a9942f0eca116"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-19.json",
+      "bytes": 227,
+      "sha256": "e823d6f83b42763f88910929a8388a0e346962da390d7a11618ca4446c7c60f8"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-2.json",
+      "bytes": 218,
+      "sha256": "4fdc8dc13b993f37acc0996c57d0bb90856be4e02dd9bc6d8b43d29097ed4da4"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-20.json",
+      "bytes": 235,
+      "sha256": "a4021075c8a721e51f6e81b594b273571be4d3a68362fba3673f7ccc0d1cc99e"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-21.json",
+      "bytes": 220,
+      "sha256": "f77874a9adfe1bb7bf9308511d7dbcbaa7a410a4cdaff75f0ea73a1f28e20c61"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-22.json",
+      "bytes": 228,
+      "sha256": "3ed19ef9a9939d4d6106afbdb5a29251f838c2e621bd3b1add5abc1946c18c31"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-23.json",
+      "bytes": 224,
+      "sha256": "68951f365b95196a1daecf4654c2eeed0ae4c39ccd522fef7e4bda1010c90ff7"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-24.json",
+      "bytes": 225,
+      "sha256": "4f46b85168dbc9f9c581d6af00ffc3abf61090475066c2d97354b185a38f9135"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-25.json",
+      "bytes": 226,
+      "sha256": "07a52717b51f1ba4bae0554ced02aee5d6995500b5996e53cdf022893a31714d"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-26.json",
+      "bytes": 223,
+      "sha256": "ee3b9bc41c2d2773c2e5c34b1e0dbc172ecb4a5fed078a2e89c96d40eec1c32f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-27.json",
+      "bytes": 225,
+      "sha256": "94fb3cde980fa9c9aefcc10971f5d3621969b8f96e230df250b6bb4c8e3d2548"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-28.json",
+      "bytes": 235,
+      "sha256": "67f6bdfbe2b7a6a16424b3a175674dce2a996023f859641bb3af3e9458d68d54"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-29.json",
+      "bytes": 230,
+      "sha256": "69e95ea2a5c3e218bc1bd0b0ac0a55658f9439c1ea0a593ee811c9b53d94404e"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-3.json",
+      "bytes": 225,
+      "sha256": "989c204b1a436895b5db3019d7ceca424d84a821aead203e2710252c2d6e45a9"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-30.json",
+      "bytes": 226,
+      "sha256": "d683259a4e8746265433af0cdca66267c4e44893e22ffb3e250753e436e47171"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-31.json",
+      "bytes": 223,
+      "sha256": "76747f92b8676981b4c2afaf78f0f45e9cb46e1b79da8b43a55c2ea36cba438b"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-32.json",
+      "bytes": 232,
+      "sha256": "faa9a1ae9d3f7b04494f4d481dc2c4bf435a22b51484f82365fd13ea584f39c6"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-33.json",
+      "bytes": 219,
+      "sha256": "6d805b0dfa10a8e414639860f2e2641598727ecea91cce6d049bbb03f4ef12b8"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-34.json",
+      "bytes": 229,
+      "sha256": "f1922f471cc0b8841bb907c01bae1b10418153a7bd3cc907477adae4457d6ea8"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-35.json",
+      "bytes": 234,
+      "sha256": "7945a0cbbd89c882d47289c9248de42d3b0bffff270d9f37cf381f18f1b531b2"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-36.json",
+      "bytes": 223,
+      "sha256": "34ef059a3619fddffb8a48a7255bec12a27265214010b71b71d0abb769c3fbbe"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-37.json",
+      "bytes": 264,
+      "sha256": "07f93a4d6c85b2ac5ad62b3efe11af505f6a061a25862471ddeebcca32bccc05"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-38.json",
+      "bytes": 201,
+      "sha256": "819d4699b58d09aeba02f4823c257b1451259cf97e47b4e819923b0007fec42b"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-4.json",
+      "bytes": 211,
+      "sha256": "9581c612c36521d65351d4a1af3be9350d8eed4e6ce08832e31b7a36f97d6e18"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-5.json",
+      "bytes": 222,
+      "sha256": "5c917988623a6157cf9100faa22dd8670864249c9b4d5ffa42a627293854e822"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-6.json",
+      "bytes": 215,
+      "sha256": "ee0598de50e6da6af94c476b64c08db990cc5c30a543a463df6fd5d26e06c2b6"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-7.json",
+      "bytes": 219,
+      "sha256": "ed4f5608e3f6a3836ff04e904cd32cf10683381196ab7d97fb8d416c07b8d2b2"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-8.json",
+      "bytes": 217,
+      "sha256": "879b3a9ae8f3988d085f671ca7d20d83f2a10cd09a23e66ee1f5ecce88dfc236"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/operational-progress-9.json",
+      "bytes": 216,
+      "sha256": "e619f11bf37edfd4154a7efae4ef3d89f4dc3715234c98d0a73518a41eaee563"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/parent-approval.json",
+      "bytes": 4618,
+      "sha256": "d333063c8e2b8af4394e8afb9c076564d44b248610f3e4a3ba60cf63eedcfbed"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/pg-server.sh",
+      "bytes": 624,
+      "sha256": "078ed5f2f3ec8192ac0ed8cec78c7a7748ee832d3f4515ab863d6e0534eb1125"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/approval.json",
+      "bytes": 385,
+      "sha256": "96ba3caacc1823adffe58c2cb3bd8ebec84ae173bc0f9f059db5e6ed3720b3f5"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/cluster-seal.json",
+      "bytes": 394,
+      "sha256": "477b2fb8faa5af65bcd06b4a082bb95c0122fcd1510d82b71d25331541f01e71"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/consumer-oracle.ts",
+      "bytes": 6601,
+      "sha256": "52dc06e66f647f3dc05ad0e2259e16c5f3bd7eae9e042ba3539f95a9ac56f22f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/dynamic.ts",
+      "bytes": 23284,
+      "sha256": "25e4e876d162b8e463f8a8171394670b4bdcc01cfa83bfd15a06130d1a07de6c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/own-check.ts",
+      "bytes": 1024,
+      "sha256": "ba473e0c78735b61040b1d1ab5a737252ea0179f56e2a3bffc145270e382a56b"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/preflight.ts",
+      "bytes": 7028,
+      "sha256": "851528f44025d991eb5492e17558e6510775a43efb9e4678ccc1321eeffd400c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/preregistration.json",
+      "bytes": 3775,
+      "sha256": "e7979448d1d872adb553b3218fe72e0d35df30b5fa315bc59abadde0ccbb4ada"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/probes/runtime-input.json",
+      "bytes": 11425,
+      "sha256": "376b67c3807a17890f66b5a58c61c76d0f2a1902b692dcaa470a948ca6474625"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/raw/native-smoke-03-mixed-raw.jsonl",
+      "bytes": 5417844,
+      "sha256": "ccf231c98c083ec2a1fd1da29ecda86a8df0214de2fdcac085cc4300f186e2b2"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/raw/native-smoke-03-mixed-result.json",
+      "bytes": 1190177,
+      "sha256": "cbe6b0c87ba1eb0d287240d411a56b000e36d7bd531084a893de5681851a2310"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/raw/native-smoke-03-mixed-score.json",
+      "bytes": 1107015,
+      "sha256": "949756bcd71f85386581a5675379a2960551b63ff7604ffcb14e7481474d70bd"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/raw/native-smoke-03-mixed-warmup.json",
+      "bytes": 87566,
+      "sha256": "374a1d5e071c35ffc2313dc3fe279ca9a3d6a69a13d5d3fa9f9ae5d56f790702"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/raw/preflight-native.json",
+      "bytes": 231656,
+      "sha256": "124e0c569ef1e8ae343aadf5ba2e5cc29434876caeb456164c02a97a705c74e5"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/canonical-migrate.json",
+      "bytes": 1715,
+      "sha256": "6e07d97515f7454f40e54c0044ee78a15f70ddd75dde1550224db8b8a8f5d598"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/command-smoke.json",
+      "bytes": 2117,
+      "sha256": "8c873eed9c4a8a2f2c47a5da37a4fb7167780c736c52f2b89c1c28673f814fcf"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/dependencies.json",
+      "bytes": 1881,
+      "sha256": "9a5907977cf457e0b26e6bf1a10a2d53ab7b60bf77c4707ddea033788293ac84"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/exact-ledger-guard.json",
+      "bytes": 1783,
+      "sha256": "7a63d1c28388738154722072692af8dc2081f37911a1730274b0a02dd15fa903"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/final-disk.json",
+      "bytes": 415,
+      "sha256": "81960f1cc2225d109e8a0d34787e340ab1cb8ed4164d14607f60a254905abf60"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/independent-post-pool-counts.json",
+      "bytes": 838,
+      "sha256": "7e80da667e61f9f6f48b6627fc7e889e167e10de00f8d20d5d546734af4e8832"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/native-preflight.json",
+      "bytes": 2223,
+      "sha256": "3db1e35935dc4eb69bea37f9f768f2eb06997ba128a2dc35c2f06e4e6f517798"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-0.json",
+      "bytes": 829,
+      "sha256": "5aae180a4712db9c374b12a7d0c1b3c420cd4b788591f9be9425b6b3d76294dc"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-1.json",
+      "bytes": 932,
+      "sha256": "d2250257e32d6e33a33308762363d8d7f2f1e43575b5ff5bb092fe64feb562ac"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-10.json",
+      "bytes": 687,
+      "sha256": "505157c5de5d43cc05af9393494390d454213cf92f763dba1033dfd34b55165d"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-11.json",
+      "bytes": 677,
+      "sha256": "719841d26f8400a60bbb4a0bc737525f4f897b60b21772aaa7105770529c3ace"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-12.json",
+      "bytes": 709,
+      "sha256": "273e35e9eb5318fb904b758ad0154a0303314c6d568388c6e6724999256f4746"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-13.json",
+      "bytes": 678,
+      "sha256": "d642a00cfebca4b3ee240bfd7e00a1da185793fefbcf13133a5927ad485ccb97"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-14.json",
+      "bytes": 678,
+      "sha256": "413a999535c3edbc52f8349419cf10f459eac02b480bb75371f3e0d208ad5998"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-15.json",
+      "bytes": 676,
+      "sha256": "9b9ccee08074a39c86b2c110e06d878b6e49ec5c895392aea4d49085b8a88abd"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-16.json",
+      "bytes": 687,
+      "sha256": "ffbe47430ca12469edede0a95f929a677aabbc0a77b54c02b9f77cd307556738"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-17.json",
+      "bytes": 677,
+      "sha256": "792e48ba6108b4e01a1f4aa75ddcdb6c4223826e55825e03683345af55dffc7c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-18.json",
+      "bytes": 671,
+      "sha256": "442f19d6f3a18deeb77d2d7a26fd7d4ad1b2106d2abdc32d5a58251ab70cabb3"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-19.json",
+      "bytes": 677,
+      "sha256": "b6dcd869255e3eab9e453cdcc94e581c3edf528ae16854ebdc734d744fbf63e4"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-2.json",
+      "bytes": 745,
+      "sha256": "056ca1b338c576acb3fe317643d65c54a566267f77d2f8e4cdc47c4e5b97826e"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-20.json",
+      "bytes": 678,
+      "sha256": "96cd394a55f97946db09c02e69e8594dcf8284242db3b3f463d634f7c4960326"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-21.json",
+      "bytes": 703,
+      "sha256": "2cbaeaeadacb852e37f20c04111b7d97a8fc2937bab73907a98904a65fa7bd55"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-22.json",
+      "bytes": 678,
+      "sha256": "d46389fa65f637ca3f4bcf609206eeb34671b5b4ed0b3bb5ebd3c36ddfb86632"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-23.json",
+      "bytes": 677,
+      "sha256": "9562828a801cd523ef966b33a9863898c7f7ec98d0743739b1ccd798d5fc06c6"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-24.json",
+      "bytes": 677,
+      "sha256": "5e669d3b30159a0a80cffc635b3a64e8e3abcbedb0419a624b888d3e188ac0e7"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-25.json",
+      "bytes": 678,
+      "sha256": "67fd19ff0348f92b1fe7791a5e04b09b909faeefb2e93d1e81ca6db77aa5d89d"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-26.json",
+      "bytes": 676,
+      "sha256": "18f7c7ac48691c3da80472222e1647c6cfaaa8fb92a528002d14fb7d7b27ae4e"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-27.json",
+      "bytes": 677,
+      "sha256": "481c0aef5bc1ef3eef6005c293812b7f4bd2747efec5079208e22e5285227cf2"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-28.json",
+      "bytes": 689,
+      "sha256": "678515132c51ed4727a625dcf4afda074c6e921159c8fe6a641b74159b21d912"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-29.json",
+      "bytes": 674,
+      "sha256": "7a6d494e79881b9946f16a87400b74779f57cb738c13decd9ad3eb52093e2048"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-3.json",
+      "bytes": 741,
+      "sha256": "b1b7fd2e5c05dea0b607dd44b189c8e15102ee7ed3418d075971f78eb6a3db1f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-30.json",
+      "bytes": 692,
+      "sha256": "784f154169b2a1fc35f7cb0e4a17223177fc36ad3e1b1d145965ec729ff0eb5d"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-31.json",
+      "bytes": 677,
+      "sha256": "728eef93397dade9bd1de7ef8d8980896186837c351a5a766cfaa21934406cbf"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-32.json",
+      "bytes": 771,
+      "sha256": "caf684d11c140a23d1fc44329846448bedd88a69733655a35540e6ba81410921"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-33.json",
+      "bytes": 677,
+      "sha256": "dcc60cecd3116ad006cd6a31aa9a8476c51ae8236e3c4cec64e2aafa21ced97d"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-34.json",
+      "bytes": 678,
+      "sha256": "e841efe4e06baeea79bdd1eb3fbce247f73cbcc769bc44bbd6d9ede0b1f6b17f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-35.json",
+      "bytes": 678,
+      "sha256": "48b9a9d1b43ab6c2ac0ea77c83ff9f8fa141e0b3f1aec17b7a0dbcfb49509a02"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-36.json",
+      "bytes": 677,
+      "sha256": "1e970d8709183ecd678320826311b401fd2802a961fc185b35e1f7f0ef7f46f7"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-38.json",
+      "bytes": 1906,
+      "sha256": "f0716466486a9f7ac731d4e3a3a3903c7596da8344ca9dc0e82c0cc14738d720"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-4.json",
+      "bytes": 740,
+      "sha256": "a1de15efd3b926861d48758fb3f07abc88f063149a316210bebf1f0118c60a9d"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-5.json",
+      "bytes": 859,
+      "sha256": "b20eb7ef67c21bc0bdbd47f906fb73188d02d14ecc1d56807e9fe1c8964c8d91"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-6.json",
+      "bytes": 771,
+      "sha256": "b8f91ad294eb5ff494ca14b52e96c4db9bfb3db7a7d4a0560374a95494125d41"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-7.json",
+      "bytes": 761,
+      "sha256": "be0e11704d44e87ae89dc6478cb12cde55e9e6fd53e6fee269910eb1cd14c4e6"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-8.json",
+      "bytes": 760,
+      "sha256": "567bc8e8215df067664bd973d4704e177781c74f7ce373045eeafb800d241bcb"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/operational-9.json",
+      "bytes": 786,
+      "sha256": "7367304b19bd38edda0363a837f0643c8598ac6cb04bad616810c7bfe98372c2"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/owned-create-db.json",
+      "bytes": 669,
+      "sha256": "8b4bc72be6deb3c89b5e9d86a1898087ada103c6b3e4e2e34e72514996acf8b5"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/ownership-before-ddl.json",
+      "bytes": 1889,
+      "sha256": "ce7d3b73b442b7ff4699e369d6272cd3ed0c2bec7b562b078bd1aad251db6689"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-control.json",
+      "bytes": 2591,
+      "sha256": "499028dd9d3d6cfee3718ace2b8e414d1a5cdcafb8726ef62449737d18532390"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-final-journal.json",
+      "bytes": 5376,
+      "sha256": "4ae7b044aa25747c1f6982caef20e51fcd058ade1f8756be96e0dc7351dc822f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-identity.json",
+      "bytes": 674,
+      "sha256": "ac47dc928419614a9f93e45a0725b65b6ff8eaaa74ae6a8949dca5aff159f9f0"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-pid-0.json",
+      "bytes": 252,
+      "sha256": "11975ce8adb82b945088fd961f21d1e5e1fc10c5ca310f8517af201e16905213"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-ready-0.json",
+      "bytes": 302,
+      "sha256": "723f66a71deb865a6a8381a2a847c0cd768ab706d1d1270aad8154094d3c22af"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-ready-1.json",
+      "bytes": 300,
+      "sha256": "f6aba7c016c94e111ca0abb462cfa3d93ad2ec4ef9ceb89ef66f39d4a8ad376c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-ready-2.json",
+      "bytes": 312,
+      "sha256": "2b50a6a892be8e47de6c9b229baa422a897c50bc5d64c8f27e22d66edfdf0479"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-start.json",
+      "bytes": 1072,
+      "sha256": "1e5a504fa78309f2b95b18ad334f03a739a4081506b81fce32861354e6e76ac7"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-stop.json",
+      "bytes": 202,
+      "sha256": "b99a0fdf4cfef26a6ad884e57c988b1354d120a21397d590aeece332e5c3a61e"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/pg-version.json",
+      "bytes": 222,
+      "sha256": "65b5186d4906b6c098a4c495e022d1c1588493216fcef08417c8728205857f1a"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/preflight-disk.json",
+      "bytes": 413,
+      "sha256": "2cf5029eda589a4616f8d56aa300fb64a242a8470bd509f4d61b36181c1baac1"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/remaining-owned-units.json",
+      "bytes": 246,
+      "sha256": "c5ff8e1eac557489e8cbe64ac5fbc925b278dd9e4a0cbc8f0f854e409c08fd74"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/timer-bench-rate.timer.json",
+      "bytes": 240,
+      "sha256": "6acecbca81b2fe535afd1baa3e4381e738c5680d63919f8a7bf91c9a284bf6bd"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/receipts/timer-bench-suite.timer.json",
+      "bytes": 243,
+      "sha256": "afc98e54e84e9232b784d780654fcaf7e074c02f55fc01a7e601ccedf5970a93"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/remote-sql-controller.py",
+      "bytes": 16342,
+      "sha256": "e6a5140ef3d9e30f0a5e0c32bcb231ba5f2c0fdec76739c807bc3fd71812cac9"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/runtime-source-manifest.json",
+      "bytes": 101238,
+      "sha256": "33be4c006560f2ebdce4bd781db74c5ddd74e299e509cc8d60c80b459fc83608"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/scheduled-release.json",
+      "bytes": 199,
+      "sha256": "8dbd35d174dd8011d680fb688df2ac7c3453e77cbe91fd926f68036048ef2206"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/captured/started.json",
+      "bytes": 160,
+      "sha256": "e885b0e06efb3c39cce4e9e89f6ef989ebbab42fd7466fcfea421411fe8ffef8"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/parent-approval.json",
+      "bytes": 4618,
+      "sha256": "d333063c8e2b8af4394e8afb9c076564d44b248610f3e4a3ba60cf63eedcfbed"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/pg-server.sh",
+      "bytes": 624,
+      "sha256": "078ed5f2f3ec8192ac0ed8cec78c7a7748ee832d3f4515ab863d6e0534eb1125"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/probes/consumer-oracle.ts",
+      "bytes": 6601,
+      "sha256": "52dc06e66f647f3dc05ad0e2259e16c5f3bd7eae9e042ba3539f95a9ac56f22f"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/probes/dynamic.ts",
+      "bytes": 23284,
+      "sha256": "25e4e876d162b8e463f8a8171394670b4bdcc01cfa83bfd15a06130d1a07de6c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/probes/own-check.ts",
+      "bytes": 1024,
+      "sha256": "ba473e0c78735b61040b1d1ab5a737252ea0179f56e2a3bffc145270e382a56b"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/probes/preflight.ts",
+      "bytes": 7028,
+      "sha256": "851528f44025d991eb5492e17558e6510775a43efb9e4678ccc1321eeffd400c"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/probes/preregistration.json",
+      "bytes": 3775,
+      "sha256": "e7979448d1d872adb553b3218fe72e0d35df30b5fa315bc59abadde0ccbb4ada"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/remote-sql-controller.py",
+      "bytes": 16342,
+      "sha256": "e6a5140ef3d9e30f0a5e0c32bcb231ba5f2c0fdec76739c807bc3fd71812cac9"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/replay-native-smoke.py",
+      "bytes": 11653,
+      "sha256": "f21a93e6ab4177b42ea172a4f5ba4c14a9103c06d7bfecd1dc25f0c71e9e079e"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/replay-process.json",
+      "bytes": 684,
+      "sha256": "79ac3fb6d76cdacfbd784f86876fc6967ba35df7d12066835eb47b2ab6230094"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/replay-result.json",
+      "bytes": 569,
+      "sha256": "5f88cbc5dcd4f7747c9bac6fb40c7686e231e6cce7495fe5ccaac700030c0e2b"
+    },
+    {
+      "path": "native-sql-smoke-scheduled/setup-receipts.json",
+      "bytes": 1504,
+      "sha256": "cdd203857d75c6c9aee5666885fa2dd95c58616e68030b6d5a796dd522b4a662"
+    },
+    {
+      "path": "native-x64-binary-acquisition.json",
+      "bytes": 2031,
+      "sha256": "7ca22d553056496c11b55af95e386a01c79d44a3f3493c7ce4e2d1425c96af25"
+    },
+    {
+      "path": "native-x64-image-inspect.json",
+      "bytes": 3418,
+      "sha256": "a17d34fa7240dd3954bb6c5cd37cedad15718de0cf60ae116ffabc578a296142"
+    },
+    {
+      "path": "observe.py",
+      "bytes": 2092,
+      "sha256": "6b9d8617dfb520bb17043f3be2ce36f284755d82775e5050ed6b06eaf8ac1266"
+    },
+    {
+      "path": "observe.ts",
+      "bytes": 934,
+      "sha256": "944af3d89512f124be75ba547cdb4cc9a4d91ea30754c4b275aa2d7abd104416"
+    },
+    {
+      "path": "observer-result.json",
+      "bytes": 4147,
+      "sha256": "33a016bd8cb291674493bca32d6b6ff12c04a5f998f21d3dd1d2f792d497a359"
+    },
+    {
+      "path": "original-runtime-manifest.json",
+      "bytes": 1641,
+      "sha256": "37981519229d999cedb7e95e29c0a891ba40270ca034c6fa12183e62ad936e0f"
+    },
+    {
+      "path": "outcome-summary.json",
+      "bytes": 6597,
+      "sha256": "e0ac1e9e545123d750fa6560c651896ceb9a8ad6958c08327721d036b37dfacb"
+    },
+    {
+      "path": "publication-prerequisites.json",
+      "bytes": 598,
+      "sha256": "7ae0613d4c628990ed6c0f285b72cff3a214c62c471eff65741f7277180a93fa"
+    },
+    {
+      "path": "remote-cleanup-authorization.json",
+      "bytes": 1848,
+      "sha256": "2cb62f914f26701a0d0fc8f4cb34320a2fa4100aef1b4746dd380fb811279a06"
+    },
+    {
+      "path": "remote-cleanup-process.json",
+      "bytes": 6111,
+      "sha256": "67872e66f0324494348c6b7445caa28d10289e66ba042d0ad5b827473d87e98a"
+    },
+    {
+      "path": "remote-cleanup-result.json",
+      "bytes": 5089,
+      "sha256": "9853733dae94b9748fc28247272c30f88fe0e4479f177ec116d41e97f81c0d2f"
+    },
+    {
+      "path": "remote-readonly-snapshot.json",
+      "bytes": 2337,
+      "sha256": "17ccd39e1971cf01db3c927801a58645190530c4cba1ecb0ef59a3a97236a23a"
+    },
+    {
+      "path": "replay-timer-controls.py",
+      "bytes": 4760,
+      "sha256": "f094f5a0f9a7437284ca598789d933a65efe4056632cb7f6871ad7d286cf9717"
+    },
+    {
+      "path": "timer-replay-process.json",
+      "bytes": 3950,
+      "sha256": "5aa5d15d2ef8cc21b8c5d811f2a6bb91ea9022927e61d0f03b96ccb7a292427b"
+    },
+    {
+      "path": "timer-replay-result.json",
+      "bytes": 3510,
+      "sha256": "35fa1458a7b49e1c9ea290a0febd14758c26dbe70593fe28f98e40602e371fd8"
+    },
+    {
+      "path": "timer-slack-disposition.json",
+      "bytes": 179,
+      "sha256": "4284971766dcbb16c7fa43b60865a2c6a8ed2deeb39f00d52ad5dbf24be607d4"
+    }
+  ],
+  "exclusions": [
+    "native-linux-142-control/bun:79,500,640B publicvendorbinary; exactimmutableOCIplatformandSHAretained, not committed",
+    "native-sql-smoke/runtime-source/:580exactcurrentmainsourcefiles, fullmanifest+priorfrozenarchive retained",
+    "native-sql-smoke/runtime-source.tar: duplicate9,379,840B priorarchive member",
+    "native-sql-smoke/frozen-dynamic.ts,frozen-consumer-oracle.ts,frozen-preflight.ts: read-onlycontextcopies; original priorarchive+hash retained; every adaptedexecutedsource retained"
+  ],
+  "scope": "INVESTIGATION_ONLY_NO_PRODUCT_TIMING_OR_ALL_BANK_QUALIFICATION"
+}

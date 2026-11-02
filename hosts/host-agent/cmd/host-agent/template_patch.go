@@ -21,6 +21,7 @@ package main
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -162,9 +163,10 @@ func debugfsReplaceScript(guestPath, hostSrc string, mode uint32) string {
 // replaceFileInExt4 swaps a single file inside a raw ext4 image via debugfs (no
 // mount; debugfs ships with e2fsprogs and operates on the raw image).
 func replaceFileInExt4(ext4Path, guestPath, hostSrc string, mode uint32) error {
-	cmd := exec.Command("debugfs", "-w", "-f", "-", ext4Path)
-	cmd.Stdin = strings.NewReader(debugfsReplaceScript(guestPath, hostSrc, mode))
-	if out, err := cmd.CombinedOutput(); err != nil {
+	t := guestFS(ext4Path, "debugfs", "-w", "-f", "-", ext4Path) // guestfs_jail.go
+	t.Reads = []string{hostSrc}
+	t.Stdin = []byte(debugfsReplaceScript(guestPath, hostSrc, mode))
+	if out, err := t.combinedOutput(); err != nil {
 		return fmt.Errorf("debugfs replace %s in %s: %w: %s", guestPath, ext4Path, err, out)
 	}
 	return nil
@@ -284,17 +286,24 @@ func fsckExt4Idle(ext4Path string) (fsckOutcome, error) {
 	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
 }
 
+// fsckExt4Command runs the check in the guestfs jail (guestfs_jail.go): the
+// image is the guest's, and so is every byte e2fsck parses. The jail hands back
+// e2fsck's own exit status, so the bitmask below reads exactly as before.
 func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, error) {
-	cmd := exec.Command(program, args...)
+	t := guestFS(ext4Path, append([]string{program}, args...)...)
 	// structuralFsckFindings deliberately matches e2fsck's stable English
 	// diagnostics; do not let an operator locale turn a structural repair into
 	// an unclassified/benign-looking line.
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	out, cerr := cmd.CombinedOutput()
-	if cmd.ProcessState == nil {
-		return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
+	t.Env = []string{"LC_ALL=C"}
+	out, cerr := t.combinedOutput()
+	code := 0
+	if cerr != nil {
+		var ee *exec.ExitError
+		if !errors.As(cerr, &ee) {
+			return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
+		}
+		code = ee.ExitCode()
 	}
-	code := cmd.ProcessState.ExitCode()
 	if code < 0 || code > 2 {
 		return fsckOutcome{}, fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
@@ -519,7 +528,7 @@ var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
 // used to confirm the patch wrote the FULL file (debugfs script mode hides an
 // inner write failure behind a 0 exit code).
 func ext4FileSize(ext4Path, guestPath string) (int64, error) {
-	out, err := exec.Command("debugfs", "-R", "stat "+guestPath, ext4Path).CombinedOutput()
+	out, err := guestFS(ext4Path, "debugfs", "-R", "stat "+guestPath, ext4Path).readOnly().combinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("debugfs stat %s: %w: %s", guestPath, err, truncateBytes(out, 200))
 	}

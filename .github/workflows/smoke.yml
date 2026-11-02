@@ -42,7 +42,7 @@ on:
 
 jobs:
   smoke:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ inputs.environment == 'production' && 'Production' || inputs.environment == 'staging' && 'Staging' || 'Development' }}
     timeout-minutes: 10
     steps:

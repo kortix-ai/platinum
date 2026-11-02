@@ -41,7 +41,7 @@ export function _resetResponseStreamDiagnosticsForTests() {
 // keep the registered stream reachable.
 type SettleState = {
   settled: boolean;
-  release: () => void;
+  release: (failed: boolean) => void;
   reader: { cancel(reason?: unknown): Promise<void> };
   token: object;
 };
@@ -53,7 +53,7 @@ function settle(state: SettleState, kind: SettleKind) {
   counters.active--;
   counters[kind]++;
   try {
-    state.release();
+    state.release(kind !== 'closed');
   } catch (error) {
     counters.releaseErrors++;
     console.error('[responseStream] release threw:', (error as Error)?.stack ?? error);
@@ -83,17 +83,17 @@ function openReader(source: ReadableStream<Uint8Array>) {
 }
 
 /**
- * Wrap `source` so `release` runs exactly once when the returned stream closes,
- * errors, is cancelled, or is collected unsettled. `release` must not throw;
- * if it does, the error is logged and counted, never propagated into the stream.
+ * Wrap `source` so `release` runs exactly once with false when the stream closes
+ * or true when it errors, is cancelled, or is collected unsettled. `release`
+ * must not throw; errors are logged and counted, never propagated into the stream.
  * The caller gives up `source`: it is locked here and cancelled on cancel.
  */
-export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: () => void): ReadableStream<Uint8Array> {
+export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: (failed: boolean) => void): ReadableStream<Uint8Array> {
   const opened = openReader(source);
   if ('error' in opened) {
     // A locked or otherwise unusable source: nothing will ever settle it, so
     // release now and hand back a stream that reports the failure.
-    try { release(); } catch {}
+    try { release(true); } catch {}
     return new ReadableStream<Uint8Array>({ start(c) { c.error(opened.error); } });
   }
   const reader = opened.reader;
@@ -157,7 +157,9 @@ export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: () 
 // ~4 KiB/s. A client that stops reading stops Bun pulling, so nothing on the
 // body side (the consumer-idle limit in invmAgent.ts included) is ever
 // observed; the timer is what cuts it, which cancels the body and settles it.
-// Settling re-arms the same timeout, so what is still buffered drains under it.
+// Healthy completion re-arms that drain timeout. An error/cancel instead uses
+// the minimum nonzero timeout: erroring a backpressured stream alone does not
+// close its downstream socket while Bun's native sink has stopped pulling.
 
 /** Bun caps a per-request timeout at 255 s. */
 export const DRAIN_IDLE_TIMEOUT_S = 255;
@@ -177,20 +179,21 @@ export function bindServerRequest(forwarded: Request, original: Request): void {
 
 /**
  * Put `request`'s response under an idle timeout of `restoreSeconds` instead of
- * the server's; the returned function re-arms it once the body settles.
+ * the server's; the returned function re-arms it on normal completion, or arms
+ * a short timeout on failure to close a write-blocked downstream connection.
  * Idempotent. Never 0: a client that stops reading must still be cut. A no-op
  * when `server` is not a Bun server (tests, other runtimes).
  */
-export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = DRAIN_IDLE_TIMEOUT_S): () => void {
+export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = DRAIN_IDLE_TIMEOUT_S): (failed: boolean) => void {
   const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
   if (typeof timeout !== 'function') return () => {};
   const target = originals.get(request) ?? request;
   const set = (seconds: number) => { try { timeout.call(server, target, seconds); } catch {} };
   set(restoreSeconds);
   let restored = false;
-  return () => {
+  return (failed: boolean) => {
     if (restored) return;
     restored = true;
-    set(restoreSeconds);
+    set(failed ? 1 : restoreSeconds);
   };
 }

@@ -45,6 +45,18 @@ export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'repl
   globalCircuitShortCircuited: number | null;
 };
 
+// WHERE, not FILTER: shipped rows are kept for SHIPPED_RETENTION_DAYS, so the
+// table is millions of rows of which a handful are pending. FILTER read every
+// one of them on each scrape (prod: a 926 MB scan per minute that hit the 30 s
+// statement_timeout). The WHERE matches billing_settlement_outbox_pending_idx.
+export const OUTBOX_HEALTH_SQL = sql`
+  SELECT count(*)::int AS pending,
+         count(*) FILTER (WHERE attempts > 0)::int AS failing,
+         COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at)))::int, 0) AS oldest_age_s
+    FROM billing_settlement_outbox
+   WHERE shipped_at IS NULL
+`;
+
 export async function regionHealth(): Promise<RegionHealth> {
   const region = publicRegionForDatacenter(PT_REGION) ?? PT_REGION ?? '';
   const base: RegionHealth = {
@@ -68,12 +80,7 @@ export async function regionHealth(): Promise<RegionHealth> {
       FROM audit_outbox
   `).catch(() => [{ pending: 0, oldest_age_s: 0, max_attempts: 0 }]) as Promise<Array<{ pending: number; oldest_age_s: number; max_attempts: number }>>;
 
-  const outboxQ = db.execute(sql`
-    SELECT count(*) FILTER (WHERE shipped_at IS NULL)::int AS pending,
-           count(*) FILTER (WHERE shipped_at IS NULL AND attempts > 0)::int AS failing,
-           COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at) FILTER (WHERE shipped_at IS NULL)))::int, 0) AS oldest_age_s
-      FROM billing_settlement_outbox
-  `) as Promise<Array<{ pending: number; failing: number; oldest_age_s: number }>>;
+  const outboxQ = db.execute(OUTBOX_HEALTH_SQL) as Promise<Array<{ pending: number; failing: number; oldest_age_s: number }>>;
 
   const [o, a, replication] = await Promise.all([
     outboxQ, auditQ, GLOBAL_DB_IS_SEPARATE ? readReplication() : Promise.resolve(null),

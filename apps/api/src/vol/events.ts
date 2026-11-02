@@ -3,6 +3,8 @@
 // carries no data, the waiter re-reads the row, and a missed event costs one
 // backstop interval, never a lost result (another CP may have made the write).
 
+import { isTransientDbConnectionError } from '../dbErrors';
+
 const waiters = new Map<string, Set<() => void>>();
 // When each key was last notified, so a waiter whose read raced a notify
 // looks again at once instead of a backstop later. Bounded, oldest out.
@@ -51,7 +53,16 @@ export async function waitUntil<T>(key: string, timeoutMs: number, check: () => 
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const readAt = Date.now();
-    const v = await check();
+    let v: T | null | undefined;
+    try {
+      v = await check();
+    } catch (e) {
+      // A check that lost its pooled connection is a read to retry at the
+      // next backstop, not the end of the wait (see waitForCommand).
+      if (!isTransientDbConnectionError(e) || deadline - Date.now() <= 0) throw e;
+      await waitVol(key, Math.min(deadline - Date.now(), backstopMs));
+      continue;
+    }
     if (v !== null && v !== undefined) return v;
     const left = deadline - Date.now();
     if (left <= 0) return null;

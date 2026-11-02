@@ -102,20 +102,25 @@ export function dispatchCovering(runs: readonly RunReceipt[], q: { sha: string; 
 // commit triggered, silently never ran, so Dev never got that code. Same with
 // 1f80d781 → 9f72f4a4 earlier that day.
 //
-// So a push diffs against the newest push on its branch whose pipeline ran to
-// a verdict. Its changes then include every commit whose own pipeline was
-// cancelled, superseded or abandoned, and each completed pipeline covers
-// everything since the previous one.
+// So a push diffs against the newest push on its branch whose pipeline
+// SUCCEEDED. Its changes then include every commit whose own pipeline was
+// cancelled, superseded, abandoned or FAILED, and each green pipeline covers
+// everything since the previous one. A failed one deployed nothing: counting
+// it as a base dropped its work the same way (2026-10-20: e9420f20's suite
+// failed on a flaky test, "nothing deployed"; the next push, 2f8e9966, diffed
+// against it, changed only verify/giga, ran quality checks and deployed
+// nothing, so the API fix in e9420f20 never reached Dev).
 
 /**
- * The newest commit on `ref` whose push pipeline ran to a verdict (success or
- * failure). Cancelled and abandoned runs ran nothing, so they never count.
- * Dispatches never count either: they run one chosen workflow, not the push's
- * set. Undefined = no such run, and the caller must run the full pipeline.
+ * The newest commit on `ref` whose push pipeline succeeded. Cancelled and
+ * abandoned runs ran nothing, and a failed one deployed nothing, so none of
+ * them count. Dispatches never count either: they run one chosen workflow, not
+ * the push's set. Undefined = no such run, and the caller must run the full
+ * pipeline.
  */
 export function settledPushBase(runs: readonly RunReceipt[], ref: string): string | undefined {
   return runs
-    .filter(r => r.ref === ref && r.event === 'push' && r.status === 'completed' && (r.conclusion === 'success' || r.conclusion === 'failure'))
+    .filter(r => r.ref === ref && r.event === 'push' && r.status === 'completed' && r.conclusion === 'success')
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.sha;
 }
 
@@ -163,10 +168,21 @@ export function dispatchEnvironment(ref: string, requested?: unknown): string {
   return lane;
 }
 
+// A scheduled run fires on the first CI branch (main). It gets that lane's
+// GitHub Environment (its vars and secrets) only when one of its jobs names
+// that environment, as GitHub gives environment secrets only to such jobs:
+// bench-dev.yml (environment: Development) reads PT_BENCH_TOKEN, while
+// nightly.yml, which names none, still runs with no lane credentials.
+export function scheduleEnvironment(branch: string, jobs: Record<string, Record<string, unknown>> | undefined): string | null {
+  const lane = ({ main: 'Development', staging: 'Staging', prod: 'Production' } as Record<string, string>)[branch];
+  if (!lane) return null;
+  return Object.values(jobs ?? {}).some(j => typeof j.environment === 'string' && j.environment.toLowerCase() === lane.toLowerCase()) ? lane : null;
+}
+
 // Promotions hold their guest while waiting for an 8-GiB deployment guest.
 // Keep the small orchestration jobs from consuming that deployment capacity.
 export function runSize(workflows: string[] | undefined, configured: { cpu?: number; ramMb?: number; diskGb?: number }) {
-  if (workflows?.length === 1 && /^\.github\/workflows\/(promote-staging|promote-prod|smoke)\.yml$/.test(workflows[0])) {
+  if (workflows?.length === 1 && /^\.github\/workflows\/(promote-staging|promote-prod|smoke|bench-dev)\.yml$/.test(workflows[0])) {
     return { ...configured, cpu: Math.min(configured.cpu ?? 2, 2), ramMb: Math.min(configured.ramMb ?? 4096, 4096) };
   }
   return configured;

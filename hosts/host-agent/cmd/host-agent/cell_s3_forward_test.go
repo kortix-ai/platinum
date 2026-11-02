@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -293,6 +294,42 @@ func TestGatewayStreamsObjectBodiesUntouched(t *testing.T) {
 	}
 }
 
+// An R2 object stored with httpMetadata.contentEncoding "gzip" is stored by S3
+// with Content-Encoding: gzip, and S3 hands back exactly those bytes. Go's
+// transport, left to itself, asks for gzip and quietly gunzips any response
+// that says gzip — so the guest got other bytes, no Content-Encoding and no
+// Content-Length, and R2 get() of such an object returned the wrong body.
+func TestGatewayReturnsAStoredContentEncodingAsStored(t *testing.T) {
+	resetCellS3(t)
+	var stored bytes.Buffer
+	zw := gzip.NewWriter(&stored)
+	_, _ = zw.Write([]byte(strings.Repeat("hello gz\n", 20)))
+	_ = zw.Close()
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(stored.Len()))
+		w.WriteHeader(200)
+		_, _ = w.Write(stored.Bytes())
+	}
+	g := newTestCellGateway(t, fp)
+	g.client = &http.Client{Timeout: 30 * time.Second, Transport: cellS3Transport()}
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/r2/b/enc.gz", time.Now().UTC(), nil))
+	if !bytes.Equal(rec.Body.Bytes(), stored.Bytes()) {
+		t.Fatalf("the guest got %d bytes, not the %d stored", rec.Body.Len(), stored.Len())
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("Content-Length") != strconv.Itoa(stored.Len()) {
+		t.Fatalf("stored headers lost: Content-Encoding %q Content-Length %q", rec.Header().Get("Content-Encoding"), rec.Header().Get("Content-Length"))
+	}
+	if ae := fpHdr(fp).Get("Accept-Encoding"); ae != "" {
+		t.Fatalf("the gateway asked the provider for %q; the guest asked for nothing", ae)
+	}
+}
+
 // The request body has to reach the provider — this is a write path.
 func TestGatewayForwardsTheRequestBody(t *testing.T) {
 	resetCellS3(t)
@@ -316,8 +353,9 @@ func TestGatewayForwardsTheRequestBody(t *testing.T) {
 	}
 }
 
-// Batch delete carries its keys in the body, which nothing here scopes. It must
-// be refused rather than forwarded blind.
+// Request shapes nobody has reasoned about are refused rather than forwarded
+// blind. Batch delete is NOT among them any more — it is scoped, see the
+// DeleteObjects tests below — but an object-level ?delete is.
 func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
@@ -326,7 +364,7 @@ func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 	now := time.Now().UTC()
 
 	for _, tc := range []struct{ method, target string }{
-		{"POST", "/bkt/?delete"},
+		{"POST", "/bkt/k?delete"},
 		{"POST", "/bkt/k"},
 		{"PATCH", "/bkt/k"},
 		{"DELETE", "/bkt/"},
@@ -560,12 +598,14 @@ func TestSpawnPathOrderingIsFenced(t *testing.T) {
 		t.Fatalf("managed storage env must be applied after the caller's and before the stash (fold=%d stash=%d)", fold, stash)
 	}
 
-	// The IP binding must land after setupTAP (there is no address before it)
-	// and before the VM is launched (or a guest could send while unbound).
-	tap := strings.Index(src, "if err := setupTAP(tapName, mac, ip); err != nil {")
+	// The IP binding must land after the TAP is set up (there is no address
+	// before it) and before the VM is launched (or a guest could send while
+	// unbound).
+	tap := strings.Index(src, "prepareTapNetwork(sandboxID, tapName, mac, ip, egress, false)")
 	bind := strings.Index(src, "bindCellS3IdentityIP(sandboxID, ip)")
-	if tap < 0 || bind < 0 || bind < tap {
-		t.Fatalf("the credential must be bound after setupTAP (tap=%d bind=%d)", tap, bind)
+	launch := strings.Index(src, "tTap := time.Now()")
+	if tap < 0 || bind < 0 || bind < tap || launch < bind {
+		t.Fatalf("the credential must be bound after the TAP and before the launch (tap=%d bind=%d launch=%d)", tap, bind, launch)
 	}
 
 	// Revocation must be on the delete path, above the teardown that can fail.

@@ -258,9 +258,24 @@ cd ../.. && bash infra/env.sh check && bash infra/env.sh diff prod   # must be: 
 bash infra/env.sh keys push prod                                    # new key → team vault
 ```
 
-Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret and commit the
-re-encrypted profile. Teammates pick the new key up from the vault
-automatically; anyone holding a local `.env.keys` runs `env.sh keys pull`.
+Then put the new key in the lane's **GitHub Environment** secret, the one
+`deploy-cp.yml` reads (`DOTENV_PRIVATE_KEY` in `Production`, `Staging` or
+`Development`), and commit the re-encrypted profile. Pipe it from
+`.env.keys` so it never reaches a terminal:
+
+```bash
+grep -m1 '^DOTENV_PRIVATE_KEY_PROD=' apps/api/.env.keys | cut -d= -f2- | tr -d '"\n' \
+  | gh secret set DOTENV_PRIVATE_KEY --env Production --repo kortix-ai/platinum
+```
+
+The repository-level `DOTENV_PRIVATE_KEY_PROD` is not what the deploy reads.
+Updating only that one leaves every deploy of the lane failing with
+`[DECRYPTION_FAILED]` while the old color keeps serving, so nothing pages:
+the 2026-10-04 rotation did this, and no Production deploy succeeded until
+2026-10-25. After the commit lands, a deploy of the lane is the proof.
+
+Teammates pick the new key up from the vault automatically; anyone holding a
+local `.env.keys` runs `env.sh keys pull`.
 
 A new keypair only stops *future* decryption. The old ciphertext is still in git
 history and anyone who had the old key can still read it there. If a key was

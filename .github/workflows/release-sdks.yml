@@ -62,7 +62,7 @@ concurrency:
 
 jobs:
   resolve:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
     outputs:
       dir: ${{ steps.r.outputs.dir }}
       registry: ${{ steps.r.outputs.registry }}
@@ -107,7 +107,7 @@ jobs:
   npm:
     needs: resolve
     if: needs.resolve.outputs.registry == 'npm'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write   # provenance attestation
@@ -159,6 +159,22 @@ jobs:
             console.log("README.md present in tarball ✓");
           '
 
+      - name: Guard — the public CLI carries no PTXP
+        if: needs.resolve.outputs.dir == 'packages/cli'
+        working-directory: packages/cli
+        run: |
+          # PTXP is an internal beta (src/internal.ts; test/public-build.test.ts).
+          # The tarball holds dist/pt.js alone, and nothing in it names PTXP.
+          npm pack --dry-run --json > /tmp/pack.json
+          node -e '
+            const files = require("/tmp/pack.json")[0].files.map(f => f.path).filter(p => p.startsWith("dist/"));
+            if (files.join() !== "dist/pt.js") { console.error("::error::unexpected dist files: " + files.join(", ")); process.exit(1); }
+          '
+          if grep -inE 'ptxp|platinum experience|commands/box|internal/admin' dist/pt.js >/dev/null; then
+            echo "::error::dist/pt.js contains PTXP code"; exit 1
+          fi
+          echo "no PTXP in the public CLI ✓"
+
       - name: Skip if version already published
         id: pub
         working-directory: ${{ needs.resolve.outputs.dir }}
@@ -189,7 +205,7 @@ jobs:
   pypi:
     needs: resolve
     if: needs.resolve.outputs.registry == 'pypi'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
     # No GitHub environment — private repos need admin (and a paid plan) to
     # create one. Configure the PyPI trusted publisher with a BLANK environment.
     permissions:

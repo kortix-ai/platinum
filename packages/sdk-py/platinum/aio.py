@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 import httpx
 
 from . import (
+    _pinnable_origin,
     AtomicReplaceUnsupportedError,
     ConflictError,
     ExecResult,
@@ -61,6 +62,9 @@ from . import (
     _check_allow,
     _port_segment,
     _resource_id_segment,
+    _SNAPSHOT_NAME_DEPRECATED,
+    _TYPE_DEPRECATED,
+    _warn_deprecated,
     _secret_path,
     _serialize_secret_attach,
     _str,
@@ -68,6 +72,13 @@ from . import (
     _to_sandbox_secrets,
     _to_secret,
     _to_secret_page,
+    # waited lifecycle calls — one definition of the continuation past the
+    # server's 60s hold, shared with the sync client.
+    _WAIT_CONTINUE_INTERVAL,
+    _poll_timeout,
+    _settled,
+    _terminal_message,
+    _wait_timeout_message,
 )
 
 from ._volumes import (
@@ -101,8 +112,12 @@ class AsyncPlatinum:
 
     def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
         """This client, addressed at another API origin (see ``Platinum._for_origin``).
-        Sandbox handles pin themselves to the control plane that owns the sandbox."""
-        o = (origin or "").strip().rstrip("/")
+        Sandbox handles pin themselves to the control plane that owns the sandbox,
+        but only when ``_pinnable_origin`` accepts it (it gets the token)."""
+        raw = origin.strip().rstrip("/") if isinstance(origin, str) else ""
+        if not raw or raw == self.api_url:
+            return self
+        o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
         pinned = self._origins.get(o)
@@ -211,6 +226,8 @@ class _AsyncSandboxes:
                      region: Optional[str] = None,
                      runtime: Optional[str] = None,
                      worker: Optional[str] = None,
+                     pool: Optional[str] = None,
+                     pool_fallback: Optional[str] = None,
                      name: Optional[str] = None,
                      cpu: Optional[int] = None,
                      ram_mb: Optional[int] = None,
@@ -240,14 +257,20 @@ class _AsyncSandboxes:
         contract — the egress a credential needs is derived and applied
         before first boot, nothing lands in the guest, and an unresolvable
         entry fails the create.
+
+        ``type`` is deprecated: the API ignores it, so it is no longer sent and
+        passing it emits a DeprecationWarning.
         """
+        if type is not None:
+            _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
         if template is not None:
             body["template"] = template
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
@@ -275,9 +298,14 @@ class _AsyncSandboxes:
             query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
+        started = time.time()
         r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                            host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
+                           host_id=r.get("host_id"), exposed=r.get("exposed") or [])
+        if query is not None and r.get("state") != "running":
+            await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                  poll_past_deadline=False, last=r)
+        return sbx
 
     async def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
@@ -553,11 +581,10 @@ class _AsyncWebhooks:
 class AsyncSandbox:
     def __init__(self, client: AsyncPlatinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
-                 host_id: Optional[str] = None, warm: Optional[bool] = None,
+                 host_id: Optional[str] = None,
                  exposed: Optional[list[dict[str, Any]]] = None):
         self._c = client
         self.id = sandbox_id
-        self.warm = bool(warm)
         self.name = name
         self.host_id = host_id
         self.exposed: list[dict[str, Any]] = exposed or []
@@ -587,20 +614,46 @@ class AsyncSandbox:
         return await self.wait_state("running", timeout=timeout, interval=interval)
 
     async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+        """Async twin of ``Sandbox.wait_state``. Each poll is bounded by the
+        time left (and cancelled at the deadline), so the whole wait is bounded
+        by ``timeout``; cancelling the awaiting task stops it at once."""
+        return await self._wait_until(target, time.time() + timeout, interval)
+
+    async def _wait_until(self, target: str, deadline: float, interval: float, *,
+                          poll_past_deadline: bool = True,
+                          last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """See ``Sandbox._wait_until``."""
         if target == "paused":
             target = "stopped"  # a paused sandbox is reported as stopped
-        deadline = time.time() + timeout
+        path = f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}"
+        first = True
         while True:
-            last = await self.refresh()
-            st = last.get("state")
+            left = deadline - time.time()
+            if left <= 0 and not (first and poll_past_deadline):
+                break
+            first = False
+            poll = self._c.request("GET", path, timeout=_poll_timeout(self._c._http, left))
+            try:
+                # wait_for hard-cancels the poll at the deadline even if the
+                # transport would not time out on its own.
+                s = cast("dict[str, Any]", await (asyncio.wait_for(poll, left) if left > 0 else poll))
+            except (PlatinumTimeoutError, asyncio.TimeoutError):
+                if time.time() >= deadline:
+                    break  # the poll was cut because the budget ran out
+                raise
+            self.host_id = s.get("hostId", self.host_id)
+            self.name = s.get("name")
+            last = s
+            st = s.get("state")
             if st == target:
-                return last
+                return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
+                raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
             if time.time() + interval >= deadline:
                 break
             await asyncio.sleep(interval)
-        raise PlatinumTimeoutError(last, f"timeout waiting for {target} ({last.get('state')})")
+        last = last or {}
+        raise PlatinumTimeoutError(last, _wait_timeout_message(self.id, target, last))
 
     async def delete(self) -> None:
         await self._c.sandboxes.delete(self.id)
@@ -627,19 +680,31 @@ class AsyncSandbox:
                    wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", await self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
+            return r
+        s = await self._wait_until("stopped", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                   poll_past_deadline=False, last=r)
+        return _settled(r, s, self.id)
 
     async def start(self, wait_for_running: bool = False,
                     wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", await self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "running"):
+            return r
+        s = await self._wait_until("running", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                   poll_past_deadline=False, last=r)
+        return _settled(r, s, self.id)
 
     async def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
                      disk_gb: Optional[int] = None) -> dict[str, Any]:
@@ -657,8 +722,10 @@ class AsyncSandbox:
     async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                        clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
         """Async twin of Sandbox.snapshot — see its docstring for semantics."""
+        if name is not None:
+            _warn_deprecated(_SNAPSHOT_NAME_DEPRECATED)
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
-                                     json=_compact({"name": name, "scrub_env": scrub_env,
+                                     json=_compact({"scrub_env": scrub_env,
                                                     "clear_tmp": clear_tmp,
                                                     "clear_ssh_keys": clear_ssh_keys})))
 
@@ -690,6 +757,11 @@ class AsyncSandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return await self._c.sandboxes.update(self.id, auto_resume=enabled)
+
+    async def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
+        """Async twin of Sandbox.set_env — see its docstring for semantics."""
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/env", json={"env": env}))
 
     async def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
@@ -1176,6 +1248,12 @@ class _AsyncWorkers:
     async def activate(self, name: str, version: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
+
+    async def storage_credentials(self, name: str, *, ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A short-lived S3 credential for this worker's folder, for stock celld tooling."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/storage-credentials",
+            json={"ttl_seconds": ttl_seconds} if ttl_seconds else {}))
 
     async def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
         from . import manifest_from_wrangler

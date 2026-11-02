@@ -29,6 +29,8 @@
 !apps/api/.env.example
 
 *.pem
+# Public certificates compiled into the guest kernel (infra/kernel/README.md); not a key.
+!infra/kernel/ubuntu-6.8.0-88-trusted-certs.pem
 *.key
 *_rsa
 *_ed25519
@@ -99,3 +101,14 @@ hosts/pt-ka/pt-ka
 
 # auto-generated at deploy by server.ts boot writer
 apps/api/openapi.json
+
+# giga eval: per-runner targets (keys are referenced by file/env, but the file stays local)
+verify/giga/targets.json
+verify/giga/__pycache__/
+
+# Bench results (verify/bench/run.ts); the durable copy lives in the platinum-bench volume
+verify/bench/results/
+
+# The patched Cloud Hypervisor built by infra/ch/build-patched-ch.sh. Ignored so the
+# deploy-hosts roll does not see a dirty tree and refuse its own host-agent (2026-10-18).
+infra/ch/cloud-hypervisor

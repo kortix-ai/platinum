@@ -56,6 +56,14 @@ export function bindingsFromRows(rows: Row[]): DirectTcpBinding[] {
   return out;
 }
 
+/** The row-level test "this sandbox has at least one direct tcp exposure". It is
+ *  the predicate of the partial index sandboxes_direct_tcp_idx
+ *  (migrations/2026-10-15-sandboxes-direct-tcp-index.sql) and MUST stay
+ *  byte-identical to it: the planner uses a partial index only when it can prove
+ *  the query implies the index predicate. A literal, never a bind parameter, for
+ *  the same reason. */
+export const DIRECT_TCP_JSONPATH = `'$.* ? (@.direct == true && @.protocol == "tcp")'`;
+
 /** Every direct tcp exposure of a live sandbox placed on `hostId`. Placement is
  *  in the SQL, so a host is never told about another host's sandbox. */
 export async function directTcpRows(db: { execute: (q: any) => Promise<unknown> }, hostId: string): Promise<Row[]> {
@@ -69,6 +77,25 @@ export async function directTcpRows(db: { execute: (q: any) => Promise<unknown> 
       LEFT JOIN bauth_organization o ON o.id = s.org_id
      WHERE s.host_id = ${hostId}
        AND s.deleted_at IS NULL
+       -- Exclude archived boxes BEFORE the LATERAL jsonb_each: an archived (or
+       -- archiving) sandbox has no VM on this host (its memory image is off-host
+       -- in S3), so it can serve no direct-tcp connection and cannot wake-on-connect
+       -- the way a stopped+auto_resume box can — a connection to it would need a
+       -- multi-minute unarchive, which this fast edge path never drives. So archived
+       -- rows contribute zero bindings yet, without this clause, the query still
+       -- de-TOASTs every archived row's wide exposures jsonb. On prod 2026-10-14
+       -- that was ~85% of ~14k rows/host (59k archived fleet-wide, 0 of any state had
+       -- a direct-tcp exposure), and the wasted DataFileRead/TOAST I/O was a dominant
+       -- source of the pool-starving disk saturation that inflates sandbox.create's
+       -- pre-commit time (create pickup p90 12s while stop/start/backup were 0.05s).
+       -- Index-backed by sbx_host_state_idx(host_id, state); drops no real binding.
+       AND s.state NOT IN ('archived', 'archiving')
+       -- Only sandboxes that HAVE a direct tcp exposure, via the partial index
+       -- sandboxes_direct_tcp_idx. Without it every edge poll read every live
+       -- row on the host (~13k pages) to find, on prod 2026-10-15, nothing:
+       -- 1.2 polls/s, mean 3.2 s, 23% of all control-plane request time, and
+       -- the disk reads that starved the pool for everything else.
+       AND (s.metadata -> 'exposures') @? ${sql.raw(DIRECT_TCP_JSONPATH)}
        AND e.value->>'protocol' = 'tcp'
        AND e.value->>'direct' = 'true'
      ORDER BY s.id, e.key`) as Row[];

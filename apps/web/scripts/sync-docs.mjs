@@ -21,14 +21,17 @@ const SRC = join(webRoot, '..', '..', 'docs'); // repo docs/
 const DEST = join(webRoot, 'content', 'docs');
 const EXCLUDE_FILE = join(webRoot, 'docs-site-exclude.txt');
 
-// Exclude list: one basename per line, '#' comments and blanks ignored.
+// Exclude list: one basename per line, '#' comments and blanks ignored. A line
+// ending in '/' excludes that whole directory (e.g. `internal/`).
 const excluded = new Set(
   readFileSync(EXCLUDE_FILE, 'utf8')
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#')),
 );
-const isExcluded = (relPath) => excluded.has(relPath) || excluded.has(relPath.split('/').pop());
+const excludedDirs = [...excluded].filter((l) => l.endsWith('/'));
+const isExcluded = (relPath) => excluded.has(relPath) || excluded.has(relPath.split('/').pop())
+  || excludedDirs.some((d) => relPath.startsWith(d));
 
 function walk(dir, base = dir) {
   const out = [];

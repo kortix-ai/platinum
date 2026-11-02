@@ -21,6 +21,10 @@ pt mcp init claude          # or: cursor | windsurf
 
 ### Scoping flags on `pt mcp start`
 
+Both `pt mcp start` and the standalone `platinum-mcp` server read the environment
+variables below; on `pt mcp start` a flag overrides its variable. An invalid value
+stops the server instead of starting it with wider access.
+
 | Flag | Effect |
 |---|---|
 | `--permissions read,exec,write,manage` | Register selected groups (`read`, `exec`, `write`, `manage`). Default is `read,exec,write`; `manage` is opt-in (env: `PT_MCP_PERMISSIONS`) |

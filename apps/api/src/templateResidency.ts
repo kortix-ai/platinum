@@ -30,6 +30,7 @@ import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { bucketForRegion, publicRegionForDatacenter, datacenterBuckets } from './regions';
 import { PT_REGION } from './cpRegion';
+import { regionScope } from './regionSql';
 import { s3Cfg, makeClient } from './s3';
 import type { S3Cfg } from './s3';
 
@@ -579,6 +580,62 @@ function drain(replicate: Replicate): void {
       }
     }
   })().finally(() => { draining = null; });
+}
+
+// ── Follow the org ──────────────────────────────────────────────────────────
+//
+// requestResidency starts a copy only when a create or prepare asks for it, so
+// the first create of every new template in a region paid the whole copy. A
+// self-host 2026-10-17: its template rebuilt at 19:00:33, the first us-east
+// create came 4 s later and was refused `replicating` 7 times (79.6 s).
+//
+// An org that boots sandboxes in this region will boot its next template here
+// too. So each cycle queues the copy of every template that org built in the
+// last day, the moment it is ready, before any create asks.
+
+/** An org counts as booting here if it created a sandbox here within this window. */
+export const FOLLOW_ORG_WINDOW = '7 days';
+/** Templates younger than this are followed; older ones wait for a create, as before. */
+export const FOLLOW_TEMPLATE_WINDOW = '24 hours';
+
+/**
+ * Queue the copy into this control plane's region of each recent, ready
+ * template whose org created a sandbox here recently. Inert without a regional
+ * bucket. The queue copies one template at a time and skips chunks the target
+ * already has. Returns how many copies it queued.
+ */
+export async function followOrgsIntoRegion(
+  opts: { request?: typeof requestResidency } = {},
+): Promise<number> {
+  const region = publicRegionForDatacenter(PT_REGION);
+  if (!region || !bucketForRegion(region)) return 0;
+  const { resident } = residencySql(sql`t`);
+  const rows = await db.execute(sql`
+    SELECT t.id, t.manifest_s3_key, t.manifest_s3_bucket, t.region
+      FROM templates t
+     WHERE t.state = 'ready'
+       AND t.manifest_s3_key IS NOT NULL
+       AND t.org_id IS NOT NULL
+       AND t.created_at > NOW() - ${sql.raw(`INTERVAL '${FOLLOW_TEMPLATE_WINDOW}'`)}
+       AND NOT ${resident}
+       AND EXISTS (
+         SELECT 1 FROM sandboxes s
+          WHERE s.org_id = t.org_id
+            AND s.created_at > NOW() - ${sql.raw(`INTERVAL '${FOLLOW_ORG_WINDOW}'`)}
+            AND ${regionScope(sql`s.region`)}
+       )
+     ORDER BY t.created_at DESC
+     LIMIT 20
+  `) as Array<{ id: string; manifest_s3_key: string; manifest_s3_bucket: string | null; region: string | null }>;
+  let queued = 0;
+  for (const r of rows) {
+    const tpl: TemplateLike = { id: r.id, manifestS3Key: r.manifest_s3_key, manifestS3Bucket: r.manifest_s3_bucket, region: r.region };
+    const residency = await residencyFor(tpl, region);
+    if (residency.resident) continue;
+    if ((opts.request ?? requestResidency)(tpl, residency) === 'queued') queued++;
+  }
+  if (queued) console.log(`[residency] following orgs into ${region}: queued ${queued} template cop${queued === 1 ? 'y' : 'ies'}`);
+  return queued;
 }
 
 /** Resolves when the background queue is empty. Tests only. */

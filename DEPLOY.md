@@ -109,7 +109,12 @@ sudo systemctl status platinum-control-plane platinum-host-agent platinum-edge-p
 curl http://127.0.0.1:3000/health
 ```
 
-### 6. Enable KSM (memory dedup across snapshot clones)
+### 6. Enable KSM
+
+KSM does not deduplicate guest RAM. Guest memory is mapped `shared=on` (required
+for snapshot/restore) and is never marked mergeable, so KSM merges none of it.
+The host agent also turns KSM on and sets its own scan rate at startup
+(`hosts/host-agent/cmd/host-agent/ksm.go`).
 
 ```sh
 echo 1    | sudo tee /sys/kernel/mm/ksm/run
@@ -174,6 +179,14 @@ curl -fsSL -H "Authorization: Bearer $TOK" $API_URL/install.sh \
 # sandboxes. Failure: host stays in 'verifying' — `journalctl -u
 # platinum-host-agent` for the specific reason.
 ```
+
+**Dedicated host pool (e.g. fast CI hosts).** Add `"pool":"fast"` to the bootstrap-token body; the host joins that pool at its first register and only sandboxes created with `pool: "fast"` are placed on it (see OPS.md "Host pools"). An already-enrolled host: `curl -X PATCH "$API_URL/v1/admin/hosts/$HOST_ID/pool" -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"pool":"fast"}'`. Enable the pool for the caller's org with `limits.org_overrides["<org>"].pools = ["fast"]`.
+
+**Private network / tailnet control plane.** By default the installer firewalls the host's `:18048` to the CP's *public egress* IP (from api.ipify.org) and registers the host under its own public IP. When the CP reaches hosts only over a private network or a tailnet, set `PT_CP_ADVERTISE_IP=<CP private/tailnet IPv4>` in the CP env (used as the `:18048` allow rule) and pass the host's private/tailnet IP as the fifth argument (`… $TOK $API_URL <REGION> <ZONE> <HOST_IP>`, or `PT_HOST_IP` if your sudo keeps env). `HOST_IP` replaces auto-detect for registration, the `:18048` cert SAN, and `/etc/platinum/host.env` (`PUBLIC_IP` + `PT_INTERNAL_IP`). The host's registered public IP becomes `HOST_IP`. Point `API_URL` at the CP's private address too, so polls ride the same network. Both unset = unchanged behaviour.
+
+**/boot preflight.** Before its first `apt-get` the installer runs `infra/scripts/boot-space-preflight.sh`. If `/boot` has less than 200 MB free (`PT_BOOT_MIN_FREE_MB`) or dpkg has unfinished work, it purges, oldest first, only kernels that are not running, not the GRUB default and not the pinned kernel (`PIN_KVER`). It logs every package, runs `dpkg --configure -a`, and stops the install with the numbers if dpkg still fails or `/boot` stays under 100 MB (`PT_BOOT_FAIL_FREE_MB`). On a healthy `/boot` it changes nothing. Set `PT_BOOT_PREFLIGHT_DRY_RUN=1` to see what it would remove.
+
+**SMT is turned off on every host.** `01-bootstrap.sh` puts `nosmt` on the GRUB cmdline unconditionally (with `mds=full,nosmt`, `retbleed=auto,nosmt` and the rest), and `02-verify.sh` warns if SMT is still active. This is deliberate: SECURITY.md lists SMT off as a host hardening control, so tenant guests cannot attack each other through hyperthread side channels. There is no knob for it. It halves the thread count, so a 16-core/32-thread desktop CPU (e.g. Ryzen 9950X) comes up with 16 CPUs. Size capacity on cores.
 
 For sandbox→CP RPC over an untrusted network you still need the vsock-rpc TLS cert + nft rules from the "Split-box deployment" section below; bake those into a systemd drop-in AFTER the installer's reboot, then `systemctl restart platinum-host-agent`.
 
@@ -572,7 +585,7 @@ sudo journalctl -u platinum-host-agent -f
 # DB
 sudo -u postgres psql platinum
 
-# KSM dedup status
+# KSM merged pages (host-wide; guest RAM is never mergeable, so this is not guest dedup)
 echo "$(($(cat /sys/kernel/mm/ksm/pages_sharing) * 4 / 1024)) MB merged"
 
 # Force snapshot template rebuild

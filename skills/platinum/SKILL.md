@@ -1,6 +1,6 @@
 ---
 name: platinum
-description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, manage templates from Docker images.
+description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork a running sandbox's disk, manage templates from Docker images. Also serves OpenAI-compatible model inference.
 ---
 
 # platinum — Platinum sandbox cloud skill
@@ -61,7 +61,8 @@ for (const e of await sbx.files.list("/root/outputs")) {
   if (!e.is_dir) fs.writeFileSync(e.name, await sbx.files.read("/root/outputs/" + e.name));
 }
 
-// 5. Fork — snapshot + clone in one call. ~66 ms.
+// 5. Fork — copies the disk (not memory or processes) into a new sandbox that
+//    cold-boots. Returns while the fork is still "resuming"; poll it until "running".
 const clone = await sbx.fork();
 
 await sbx.delete();
@@ -106,6 +107,19 @@ Wire Platinum into Claude Code / Cursor / Windsurf with the CLI: `pt mcp init <c
 ```
 
 The agent gets 11 task-shaped tools: `sandbox_{create,list,delete,expose}`, `run_command`, `run_code`, `fs_{read,write,list,search}`, `template_list`. Omit a `sandbox_id` and calls target one auto-managed default sandbox. Scope with `pt mcp start --readonly` or `--permissions read,exec,write,manage`.
+
+## Inference
+
+OpenAI-compatible chat completions with one fixed price per model and zero data retention. Use any OpenAI client with base URL `https://api.platinum.dev/v1/inference` and an API key with the `inference` scope (`pt key create --name inference --scope inference`).
+
+```python
+import os
+from openai import OpenAI
+client = OpenAI(base_url="https://api.platinum.dev/v1/inference", api_key=os.environ["PLATINUM_API_KEY"])
+reply = client.chat.completions.create(model="deepseek-v4.1-flash", messages=[{"role": "user", "content": "hi"}])
+```
+
+`GET /v1/inference/models` lists models with prices and capabilities; `usage.cost` on every response is the cost in USD. Every org has it; usage is billed to credits per token like every Platinum resource, and a billed org at a zero balance gets 402 `insufficient_credits` before anything runs. Guide: <https://www.platinum.dev/docs/inference>.
 
 ## Live API reference
 

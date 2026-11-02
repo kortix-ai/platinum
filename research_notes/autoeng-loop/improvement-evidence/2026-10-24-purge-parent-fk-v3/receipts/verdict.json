@@ -1,0 +1,133 @@
+{
+  "scope": "Isolated5s windows;20writes/s burst only first2s; DB DELETE component only, not continuous load, S3 completion or public API.",
+  "aa": {
+    "epochs": [
+      {
+        "label": "AA1",
+        "protocol": "isolated-file-copy-local-windows-v3",
+        "samples": 20,
+        "writes": 800,
+        "deleteP95Ms": 1316.2354839999898,
+        "writeP95Ms": 10.55292199998803,
+        "oracleFailures": 0,
+        "early": 0,
+        "late": 0,
+        "completionLate": 0,
+        "fixedBarrierSchedulePass": true,
+        "cleanup": 20,
+        "maxDispatchLagMs": 10.306639999999788,
+        "admitted": true
+      },
+      {
+        "label": "AA2",
+        "protocol": "isolated-file-copy-local-windows-v3",
+        "samples": 20,
+        "writes": 800,
+        "deleteP95Ms": 1382.1227669999935,
+        "writeP95Ms": 9.163135000009788,
+        "oracleFailures": 0,
+        "early": 0,
+        "late": 0,
+        "completionLate": 0,
+        "fixedBarrierSchedulePass": true,
+        "cleanup": 20,
+        "maxDispatchLagMs": 10.658982000022661,
+        "admitted": true
+      }
+    ],
+    "p95Ratio": 1.050057367242353,
+    "admitted": true
+  },
+  "epochs": [
+    {
+      "label": "A1",
+      "protocol": "isolated-file-copy-local-windows-v3",
+      "samples": 20,
+      "writes": 800,
+      "deleteP95Ms": 1336.7288440000048,
+      "writeP95Ms": 8.676928000000771,
+      "oracleFailures": 0,
+      "early": 0,
+      "late": 0,
+      "completionLate": 0,
+      "fixedBarrierSchedulePass": true,
+      "cleanup": 20,
+      "maxDispatchLagMs": 10.361164999994799,
+      "admitted": true
+    },
+    {
+      "label": "B1",
+      "protocol": "isolated-file-copy-local-windows-v3",
+      "samples": 20,
+      "writes": 800,
+      "deleteP95Ms": 247.71676299998944,
+      "writeP95Ms": 10.084705999994185,
+      "oracleFailures": 0,
+      "early": 0,
+      "late": 0,
+      "completionLate": 0,
+      "fixedBarrierSchedulePass": true,
+      "cleanup": 20,
+      "maxDispatchLagMs": 12.975808999999572,
+      "admitted": true
+    },
+    {
+      "label": "B2",
+      "protocol": "isolated-file-copy-local-windows-v3",
+      "samples": 20,
+      "writes": 800,
+      "deleteP95Ms": 254.00297300000238,
+      "writeP95Ms": 11.938177000003634,
+      "oracleFailures": 0,
+      "early": 0,
+      "late": 0,
+      "completionLate": 0,
+      "fixedBarrierSchedulePass": true,
+      "cleanup": 20,
+      "maxDispatchLagMs": 12.815807999999379,
+      "admitted": true
+    },
+    {
+      "label": "A2",
+      "protocol": "isolated-file-copy-local-windows-v3",
+      "samples": 20,
+      "writes": 800,
+      "deleteP95Ms": 1376.8815789999935,
+      "writeP95Ms": 9.838815000010072,
+      "oracleFailures": 0,
+      "early": 0,
+      "late": 0,
+      "completionLate": 0,
+      "fixedBarrierSchedulePass": true,
+      "cleanup": 20,
+      "maxDispatchLagMs": 44.00133699999424,
+      "admitted": true
+    }
+  ],
+  "pairs": [
+    {
+      "baseline": "A1",
+      "candidate": "B1",
+      "improvement": 0.8146843586776163,
+      "objective": true,
+      "writeGuard": true
+    },
+    {
+      "baseline": "A2",
+      "candidate": "B2",
+      "improvement": 0.8155230072985067,
+      "objective": true,
+      "writeGuard": true
+    }
+  ],
+  "space": {
+    "bytes": 16384,
+    "growthFraction": 5.2555511759295755e-05,
+    "pass": true
+  },
+  "genericFK": {
+    "preparedGenericUsed": true,
+    "indexUsed": true
+  },
+  "accepted": true
+}

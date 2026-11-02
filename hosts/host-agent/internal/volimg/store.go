@@ -78,12 +78,16 @@ type S3Store struct {
 
 	meta   *lru
 	blocks *lru
+	frames *lru // decoded format 2 frames (chunkstore.go)
 
 	puts   atomic.Int64 // PUTs in flight
 	hedges atomic.Int64 // hedge requests in flight
 
 	fallback atomic.Pointer[MetaFallback]
 	blockFB  atomic.Pointer[BlockFallback]
+
+	// chunkedOrgs: org -> when a read without a format last found a recipe.
+	chunkedOrgs sync.Map
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit
@@ -181,6 +185,22 @@ func VolumeOf(ctx context.Context) string {
 	return v
 }
 
+type progressCtxKey struct{}
+
+// WithProgress has fn called each time a storage request under ctx gets its
+// answer (a PUT, GET, HEAD or copy that S3 completed, a missing key
+// included): a long job's watchdog tells a slow job from a stuck one by it.
+func WithProgress(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+// Progressed reports progress to the WithProgress hook under ctx, if any.
+func Progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressCtxKey{}).(func()); ok {
+		fn()
+	}
+}
+
 // GetFileSha reads a commit file (image.json or index.bin, kind "image" or
 // "index") whose bytes hash to sha. When S3 has no such object yet, a store
 // with a metadata fallback asks the control plane.
@@ -207,6 +227,13 @@ type knownKey struct {
 	org string
 	sha SHA
 }
+
+// PackTrustedFor is the longest a writer takes a pack for live without
+// asking S3: a claim that finds it touched within dedupRefreshAge does not
+// touch it again, and the known set then trusts it for knownTTL more. A
+// commit that reuses it lands up to its own time bound later, and the sum
+// must stay below the sweep's trash window (vold's commitCap check).
+const PackTrustedFor = dedupRefreshAge + knownTTL
 
 const (
 	dedupRefreshAge = 24 * time.Hour
@@ -285,6 +312,9 @@ func NewS3Store(cfg S3Config) *S3Store {
 		sem:    newFairSem(cfg.Parallelism),
 		known:  map[knownKey]time.Time{},
 		meta:   newLRU(cfg.CacheBytes),
+		// A frame is shared by the blocks around it: a cold read of a run of
+		// blocks fetches each once.
+		frames: newLRU(64 << 20),
 	}
 	if bc > 0 {
 		s.blocks = newLRU(bc)
@@ -336,6 +366,14 @@ func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
 // Parallelism is the store's full request budget.
 func (s *S3Store) Parallelism() int { return s.sem.size }
 
+// Share is the requests the store keeps in flight now: its Parallelism, or
+// less while SetShare has lowered it.
+func (s *S3Store) Share() int {
+	s.sem.mu.Lock()
+	defer s.sem.mu.Unlock()
+	return s.sem.limit
+}
+
 func isNoSuchKey(err error) bool {
 	if err == nil {
 		return false
@@ -356,6 +394,11 @@ func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration
 // abandoned and reports errGetStalled, so the caller resends at once rather
 // than wait out timeout; a caller's last attempt passes cut=false.
 func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool) ([]byte, error) {
+	return s.getHedgedRange(ctx, key, timeout, limit, cut, 0, -1)
+}
+
+// getHedgedRange is getHedged for n bytes at off (n < 0: the whole object).
+func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool, off, n int64) ([]byte, error) {
 	hedge := hedgeAfter
 	if !strings.Contains(key, "/"+string(KindBlocks)+"/") {
 		hedge = smallGetHedge
@@ -368,15 +411,25 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	fetch := func(hedge bool) {
-		if hedge {
-			defer s.endHedge()
-		} else {
+		held := hedge // startHedge already admitted the hedge
+		if !hedge {
 			if err := s.acquire(cctx); err != nil {
 				ch <- res{nil, err}
 				return
 			}
-			defer s.release()
+			held = true
 		}
+		release := func() {
+			if held {
+				if hedge {
+					s.endHedge()
+				} else {
+					s.release()
+				}
+				held = false
+			}
+		}
+		defer release()
 		rctx, rcancel := context.WithCancel(cctx)
 		defer rcancel()
 		var stalled atomic.Bool
@@ -386,10 +439,26 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 			wd = time.AfterFunc(getStallAfter(0), func() { stalled.Store(true); rcancel() })
 			defer wd.Stop()
 		}
-		b, err := func() ([]byte, error) {
-			obj, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
-			if err != nil {
-				return nil, err
+		read := func() ([]byte, error) {
+			var obj io.ReadCloser
+			if n >= 0 {
+				// A ranged read goes through Core, which sends the Range as
+				// given (the Object reader manages offsets of its own).
+				opts := minio.GetObjectOptions{}
+				if err := opts.SetRange(off, off+n-1); err != nil {
+					return nil, err
+				}
+				body, _, _, err := minio.Core{Client: s.mc}.GetObject(rctx, s.bucket, key, opts)
+				if err != nil {
+					return nil, err
+				}
+				obj = body
+			} else {
+				o, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
+				if err != nil {
+					return nil, err
+				}
+				obj = o
 			}
 			defer obj.Close()
 			var out bytes.Buffer
@@ -410,7 +479,44 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 					return nil, rerr
 				}
 			}
-		}()
+		}
+		var b []byte
+		var err error
+		for attempt := 0; ; attempt++ {
+			b, err = read()
+			// MinIO treats a response-header timeout as a context deadline
+			// and does not retry it. On the last, long round, resend only
+			// while this round still has time; never reset its deadline.
+			// Earlier rounds use their existing stall watchdog instead.
+			if cut || attempt >= 4 || !errors.Is(err, context.DeadlineExceeded) || rctx.Err() != nil {
+				break
+			}
+			release() // do not hold a scarce request slot during backoff
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-rctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				err = rctx.Err()
+			}
+			if rctx.Err() != nil {
+				break
+			}
+			if hedge {
+				if !s.startHedge() {
+					break
+				}
+			} else if aerr := s.acquire(rctx); aerr != nil {
+				err = aerr
+				break
+			}
+			held = true
+		}
 		if err != nil && stalled.Load() && cctx.Err() == nil {
 			err = fmt.Errorf("%w after %s: %v", errGetStalled, time.Since(start).Round(time.Millisecond), err)
 		}
@@ -431,9 +537,11 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.b, nil
 			}
 			if isNoSuchKey(r.err) {
+				Progressed(ctx)
 				return nil, ErrNotFound
 			}
 			lastErr = r.err
@@ -481,6 +589,11 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 }
 
 func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
+	// A winning hedge can return while a canceled request still reads its
+	// body. Encode may have returned the caller's buffer unchanged, and the
+	// caller may reuse it as soon as put returns. Own one immutable copy for
+	// every retry and hedge; those readers keep it alive until they finish.
+	body = bytes.Clone(body)
 	var err error
 	const attempts = 4
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -563,6 +676,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		case err := <-ch:
 			pending--
 			if err == nil {
+				Progressed(ctx)
 				return nil
 			}
 			lastErr = err
@@ -633,6 +747,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.oi, r.ok, nil
 			}
 			lastErr = r.err
@@ -656,6 +771,9 @@ func (s *S3Store) refresh(ctx context.Context, key string) error {
 		minio.CopyDestOptions{Bucket: s.bucket, Object: key, ReplaceMetadata: true,
 			UserMetadata: map[string]string{"Content-Type": "application/octet-stream"}},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: key})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -668,6 +786,9 @@ func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: from})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -715,15 +836,14 @@ func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []by
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		rerr := s.refresh(ctx, key)
-		if rerr == nil {
+		if s.refresh(ctx, key) == nil {
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		if !isNoSuchKey(rerr) {
-			return sha, false, rerr
-		}
-		// Swept between the HEAD and the copy: fall through and PUT.
+		// Swept between the HEAD and the copy, or the copy failed (a
+		// self-copy has one 10 s try, and one that hangs on a single key
+		// failed every seed build that held the block): we hold the bytes,
+		// and a PUT is a claim too, so fall through and PUT.
 	}
 	if err := s.put(ctx, key, Encode(raw)); err != nil {
 		return sha, false, err
@@ -819,7 +939,23 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 			return b, nil
 		}
 	}
-	raw, err := s.getObject(ctx, KindBlocks, org, sha)
+	// A format 2 block is a recipe (chunkstore.go). A format 2 volume looks
+	// there first; anything else only when no format 1 copy exists, so a
+	// reader of either format reads both.
+	var raw []byte
+	err = ErrNotFound
+	first := s.recipeFirst(ctx, org)
+	if first {
+		raw, err = assembleBlock(ctx, s, org, shaHex)
+	}
+	if errors.Is(err, ErrNotFound) {
+		raw, err = s.getObject(ctx, KindBlocks, org, sha)
+		if errors.Is(err, ErrNotFound) && !first {
+			if raw, err = assembleBlock(ctx, s, org, shaHex); err == nil {
+				s.noteChunked(ctx, org)
+			}
+		}
+	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.waitBlock(ctx, org, sha)
 	}
@@ -968,6 +1104,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	} else if oi.Size > total {
 		total = oi.Size
 	}
+	Progressed(ctx)
 	return b, total, oi.LastModified, true, nil
 }
 
@@ -986,12 +1123,11 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 	}
 	if ok {
 		if time.Since(oi.LastModified) > dedupRefreshAge {
-			if rerr := s.refresh(ctx, key); rerr == nil {
+			if s.refresh(ctx, key) == nil {
 				s.markKnown(org, sha)
 				return nil
-			} else if !isNoSuchKey(rerr) {
-				return rerr
 			}
+			// Swept, or the copy failed: store a fresh copy below.
 		} else {
 			s.markKnown(org, sha)
 			return nil

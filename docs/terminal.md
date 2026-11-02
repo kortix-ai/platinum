@@ -72,13 +72,27 @@ Output is the raw shell stream. Feed it straight to an xterm. When the socket cl
 
 Keystrokes and output count as [auto-stop](sandboxes.md) activity. An idle terminal does not keep the sandbox alive.
 
+## Refusals
+
+A request the API can refuse is refused before the upgrade, with an HTTP status and a JSON `code`, like every other route:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `401` | | no or invalid credential |
+| `403` | | host credential, a key without `sandboxes:write`, or a key scoped to another sandbox |
+| `404` | `sandbox_not_found` | no such sandbox in your org (another org's sandbox answers the same) |
+| `409` | `sandbox_not_running` | the sandbox is not `running`; `state` says what it is |
+| `426` | `upgrade_required` | a plain HTTP request, without `Upgrade: websocket` |
+| `501` | `runtime_capability_unsupported` | the sandbox's runtime has no terminal |
+
 ## Close codes
+
+After the upgrade:
 
 | Code | Meaning |
 |---|---|
 | `1000` | shell exited |
-| `1008` | sandbox belongs to another org |
-| `1011` | unknown sandbox, not running, or upstream error — the reason string says which |
+| `1011` | the guest could not be reached, or an upstream error — the reason string says which |
 | `1012` | the API is restarting — reconnect immediately |
 
 ## Inject SSH keys

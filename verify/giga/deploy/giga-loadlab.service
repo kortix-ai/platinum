@@ -1,0 +1,17 @@
+[Unit]
+Description=giga Load Lab API (verify/giga/LOADLAB.md) on :8090 — starts runs as giga-loadlab-<id> units
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/bench-suite.env
+Environment=GIGA_TARGETS=/opt/giga/targets.json
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/opt/giga
+ExecStart=/usr/bin/python3 -u /opt/giga/loadlab.py --port 8090
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

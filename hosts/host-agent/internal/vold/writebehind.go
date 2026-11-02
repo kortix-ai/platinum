@@ -104,7 +104,7 @@ func (w *writeBehind) loop() {
 			continue // a commit's own uploads come first
 		}
 		for _, m := range w.d.All() {
-			if m.st.ReadOnly || m.closed.Load() || !m.st.Policy.WriteBehind {
+			if m.st.ReadOnly || m.closed.Load() || !m.st.Policy.WriteBehind || m.st.Policy.Format >= FormatChunked {
 				continue
 			}
 			w.scan(m)

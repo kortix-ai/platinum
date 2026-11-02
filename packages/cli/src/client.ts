@@ -35,7 +35,47 @@ export interface Client {
 }
 
 const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
-const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key']);
+
+// `--debug` echoes request bodies, and bodies carry credentials: `pt sandbox
+// create --env K=V` (envVars), `pt template build --token`, `pt api -d
+// '{"value":…}'`, app runtime_env. Security review 2026-10-22 reproduced the
+// first three in plaintext on stderr. Values under a credential-shaped key, and every
+// value of an env map, are replaced; key names stay, since they are the
+// debugging signal. A body that is not JSON cannot be inspected, so only its
+// size is logged.
+const REDACTED = '[redacted]';
+const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment']);
+const SECRET_KEY = /token|secret|password|passwd|passphrase|apikey|privatekey|accesskey|credential|cookie|authorization/;
+const IDENTIFIER_KEY = /(id|ids|name|names)$/;
+
+function redactValue(key: string, v: unknown): unknown {
+  const k = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (ENV_MAP_KEYS.has(k) && v && typeof v === 'object') {
+    return Array.isArray(v)
+      ? v.map(() => REDACTED)
+      : Object.fromEntries(Object.keys(v).map((name) => [name, REDACTED]));
+  }
+  if (k === 'value' || (SECRET_KEY.test(k) && !IDENTIFIER_KEY.test(k))) return v === null || v === undefined ? v : REDACTED;
+  return redactTree(v);
+}
+
+function redactTree(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(redactTree);
+  if (v && typeof v === 'object') {
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, redactValue(k, x)]));
+  }
+  return v;
+}
+
+/** What `--debug` may print for a JSON-or-string request body. Exported for tests. */
+export function debugBody(body: unknown): string {
+  let tree: unknown = body;
+  if (typeof body === 'string') {
+    try { tree = JSON.parse(body); } catch { return `<${body.length} chars, not JSON>`; }
+  }
+  return JSON.stringify(redactTree(tree)).slice(0, 500);
+}
+const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key', 'x-pt-operator']);
 
 function safeHeaders(input?: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -54,7 +94,17 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
   const debug = opts.debug ?? !!process.env.PLATINUM_DEBUG;
 
   async function request(method: string, path: string, o: RequestOpts = {}) {
-    const url = new URL(/^https?:\/\//.test(path) ? path : base + (path.startsWith('/') ? path : '/' + path));
+    const absolute = /^https?:\/\//.test(path);
+    const url = new URL(absolute ? path : base + (path.startsWith('/') ? path : '/' + path));
+    // An absolute URL (only `pt api` passes one) used to get the org bearer
+    // whatever its origin, so `pt api https://other.host/…` handed the key to
+    // that host (security review 2026-10-22, reproduced). The credential is
+    // only ever sent to the API the profile points at; targeting another
+    // control plane is an explicit `--api-url`, which also picks its origin.
+    if (absolute && opts.token && url.origin !== new URL(base).origin) {
+      throw new Error(`refusing to send your Platinum credential to ${url.origin} — the configured API is ${new URL(base).origin}. `
+        + `Pass a path (pt api /v1/…), or point the CLI at that control plane with --api-url ${url.origin}.`);
+    }
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
@@ -76,7 +126,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       } else {
         headers['content-type'] = 'application/json';
         bodyInit = typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
-        bodyLog = bodyInit.slice(0, 500);
+        if (debug) bodyLog = debugBody(o.body);
       }
     }
     if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);

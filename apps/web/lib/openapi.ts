@@ -13,7 +13,8 @@ const HIDDEN_TAGS = new Set(['internal', 'admin', 'auth', 'billing', 'gpu', 'cap
 // Operator-only operations that live under an otherwise-public tag.
 // migrate is admin-gated server-side (tenants get 403) — showing it with a
 // playground Send button would be misleading.
-const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate']);
+// PTXP-only (flags.ptxp_enabled): never in the public reference.
+const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate', '/v1/sandboxes/{id}/layout']);
 
 // Sidebar copy for the tags we keep (falls back to the tag name).
 const TAG_TITLES: Record<string, string> = {
@@ -21,6 +22,7 @@ const TAG_TITLES: Record<string, string> = {
   files: 'Files',
   templates: 'Templates',
   webhooks: 'Webhooks',
+  inference: 'Inference',
   ops: 'Platform',
   regions: 'Platform',
   me: 'Platform',

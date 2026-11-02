@@ -1,0 +1,21 @@
+[
+  {
+    "container": "/pt-pfkv3-pg",
+    "id": "41588e17ccb1cfcc16735ca4479ff5f0f2bacf57fdc065472f981248a28c3220",
+    "image": "sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d",
+    "mounts": [
+      {
+        "Type": "volume",
+        "Name": "ea34041a3d5d5ad34e0551880d59c72f1f88e90bb6eb19224767304427e55c83",
+        "Source": "/var/lib/docker/volumes/ea34041a3d5d5ad34e0551880d59c72f1f88e90bb6eb19224767304427e55c83/_data",
+        "Destination": "/var/lib/postgresql/data",
+        "Driver": "local",
+        "Mode": "",
+        "RW": true,
+        "Propagation": ""
+      }
+    ],
+    "cpu": 2000000000,
+    "memory": 3221225472
+  }
+]

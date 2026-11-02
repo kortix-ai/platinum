@@ -271,17 +271,28 @@ export async function uncoveredMeteredRows(
   const scope = opts.sandboxIds && opts.sandboxIds.length > 0
     ? sql` AND be.sandbox_id IN (${sql.raw(opts.sandboxIds.map(lit).join(','))})`
     : sql``;
-  // A floor of '-infinity' rather than a branch: the bound is one GREATEST
-  // either way, so the plan an operator reads in EXPLAIN is the same plan the
-  // sentinel runs, and there is no second SQL shape to keep in step.
+  // A floor of '-infinity' rather than a branch, so the plan an operator reads
+  // in EXPLAIN is the same plan the sentinel runs, and there is no second SQL
+  // shape to keep in step.
   const floor = opts.notBefore ? opts.notBefore.toISOString() : '-infinity';
+  // THREE BOUNDS, NOT ONE GREATEST. They select the same rows (a NULL dual start
+  // -- no segment yet -- bounds nothing, as GREATEST would have ignored it), but
+  // the planner cannot see through a GREATEST over the CTE's column: it
+  // estimated ~1M rows for a 30-minute window and chose a merge anti join that
+  // seq-scanned and SORTED all of billing_usage_segments, on every 60 s tick
+  // (prod 2026-10-28: 6.4M rows, 6 GB, cancelled at the 30 s statement timeout
+  // every time, so the sentinel had not completed a scan in days). Separate,
+  // the window is an index range on ts with one segment probe per row.
+  // min(created_at) is served by billing_usage_segments_created_at_idx
+  // (migrations/2026-10-28-billing-usage-segments-time-indexes.sql).
   const [r] = await ex.execute(sql`
     WITH dual_start AS (SELECT min(created_at) AS t FROM billing_usage_segments)
     SELECT count(*)::int AS n, max(be.ts)::text AS newest
       FROM billing_events be, dual_start d
      WHERE be.event_type = 'sandbox.uptime'
-       AND be.ts > GREATEST(now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}, d.t,
-                            ${floor}::timestamptz)${scope}
+       AND be.ts > now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}
+       AND be.ts > COALESCE(d.t, '-infinity')
+       AND be.ts > ${floor}::timestamptz${scope}
        AND NOT EXISTS (
          SELECT 1 FROM billing_usage_segments g
           WHERE g.sandbox_id = be.sandbox_id
@@ -512,7 +523,10 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
  * Zero is the only acceptable answer, and it is cheap enough to run on a
  * schedule rather than once.
  */
-export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = db): Promise<{ boundary: string | null; straddling: number }> {
+export async function verifyCutover(
+  ex: { execute: (q: any) => Promise<any> } = db,
+  opts: { recentHours?: number } = {},
+): Promise<{ boundary: string | null; straddling: number }> {
   const c = cfgString(K.COMPACT_READ_FROM);
   if (!c) return { boundary: null, straddling: 0 };
   // A segment that COUNTS (settled_through >= C) but STARTED below the boundary
@@ -531,11 +545,17 @@ export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = 
   // immediately so it can never absorb anything else. Its raw row sits above the
   // boundary and is excluded, so it is counted once. A span that crosses the
   // boundary AND absorbed more than one settlement is the real defect.
+  // recentHours: only segments that can still change (open, or closed within
+  // the window), for the same reason as segmentInvariants' window. A closed
+  // segment is never updated again, so a NEW straddler is always one of those.
+  const recent = opts.recentHours === undefined
+    ? sql``
+    : sql` AND (ended_at IS NULL OR ended_at >= now() - make_interval(hours => ${opts.recentHours}))`;
   const [r] = await ex.execute(sql`
     SELECT count(*)::int AS n FROM billing_usage_segments
      WHERE settled_through >= ${c}::timestamptz
        AND started_at < ${c}::timestamptz
-       AND settle_count > 1`) as any[];
+       AND settle_count > 1${recent}`) as any[];
   return { boundary: String(c), straddling: Number(r?.n ?? 0) };
 }
 
@@ -570,11 +590,12 @@ export const cutoverActor = (who: string): string => `${CUTOVER_ACTOR_PREFIX}${w
 //   • uncovered rows — `billing_events` over the LAST 30 MINUTES and above C.
 //     Index Scan on billing_ts_idx, 21,000 rows examined, 575 buffers, 10.6 ms.
 //     The row count is a function of the WINDOW, not of the table;
-//   • straddling segments — `billing_usage_segments` above C. Seq Scan, 94
-//     buffers, 0.8 ms; that table is bounded by design at one row per (sandbox,
-//     resource, period), which is the entire point of the representation;
-//   • the segment invariants — the same table, no join to billing_events.
-//     300 buffers, 3.4 ms.
+//   • straddling segments and the segment invariants — `billing_usage_segments`.
+//     0.8 ms and 3.4 ms at 1,400 segments, on the belief that the table stays
+//     that small. It does not: closed segments accumulate (prod 2026-10-14: 642k
+//     rows, 637 MB), and five full scans of it a minute became the largest read
+//     on the database. The 60s tick now reads only the segments that can still
+//     change; the whole table is read on the summary cadence.
 // The reconcile SUMMARY is the one expensive part (it aggregates credit_ledger
 // and, through reconcileSegments, billing_events), so it runs on its own slower
 // sub-cadence rather than every tick. See SENTINEL_SUMMARY_EVERY_MS.
@@ -681,8 +702,11 @@ export async function boundarySentinelScan(
 
   const [uncovered, straddle, inv, fence, armed] = await Promise.all([
     uncoveredMeteredRows(ex, { notBefore }),
-    verifyCutover(ex),
-    segmentInvariants(ex),
+    opts.summary ? verifyCutover(ex) : verifyCutover(ex, { recentHours: SENTINEL_INVARIANT_RECENT_HOURS }),
+    // Recent segments only on the 60 s tick; every segment on the summary
+    // cadence. The narrow form finds every NEW breach (see segmentInvariants),
+    // the full one keeps the guarantee that one anywhere is found.
+    segmentInvariants(ex, undefined, { recentHours: opts.summary ? SENTINEL_SUMMARY_INVARIANT_HOURS : SENTINEL_INVARIANT_RECENT_HOURS }),
     // Bounded by the same 30-minute window and driven by an index on refused_at,
     // over a table that is EMPTY on a healthy fleet. It is the cheapest of the
     // four by a wide margin and the only one that can see an 'accumulators'-mode
@@ -751,7 +775,10 @@ export async function boundarySentinelScan(
     // Never allowed to fail the scan. The three checks above are the ones that
     // page; the summary is context, and losing context must not cost the alarm.
     try {
-      report.summary = await reconcileSummary(ex);
+      report.summary = await reconcileSummary(ex, {
+        parity: billingSinks().mode === 'dual',
+        invariantHours: SENTINEL_SUMMARY_INVARIANT_HOURS,
+      });
       report.summaryAt = report.at;
     } catch (e: any) {
       console.warn(`[billing-sentinel] reconcile summary err: ${e?.message ?? e}`);
@@ -779,6 +806,30 @@ export const SENTINEL_TICK_MS = 60_000;
  * and cost a connection on the busiest process in the fleet.
  */
 export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
+
+/**
+ * How far back the 60 s tick looks for closed segments. Only a segment closed
+ * since the last full pass can carry a breach that pass has not seen, and full
+ * passes run every SENTINEL_SUMMARY_EVERY_MS, so this needs to cover that and
+ * a settlement's lag with room to spare.
+ */
+export const SENTINEL_INVARIANT_RECENT_HOURS = 2;
+
+/**
+ * How far back the summary cadence looks: a day, not the whole table.
+ *
+ * It used to read every segment ever written, on the theory that a breach
+ * anywhere must be found. On prod that is 6.4M rows / 6 GB, and the pass hit the
+ * 30 s statement_timeout every time it ran (every 30 min, and on every process
+ * start: 2026-10-28 16:27, 16:29, 16:45, 17:15, 17:41, 18:11, 18:41, 18:49), so
+ * it found nothing anywhere and read 6 GB to do it. A closed segment is never
+ * written again (segmentInvariants: every writer updates only WHERE ended_at IS
+ * NULL), so a breach is born in an open segment and the 60 s tick sees it there
+ * and for SENTINEL_INVARIANT_RECENT_HOURS after it closes; the summary's day
+ * covers a sentinel that was down for most of one. Both arms are served by the
+ * ended_at index, and it completes.
+ */
+export const SENTINEL_SUMMARY_INVARIANT_HOURS = 24;
 
 let running = false;
 
@@ -815,8 +866,13 @@ export function startBoundarySentinel(
       if (isLeader()) {
         try {
           const wantSummary = Date.now() - lastSummary >= summaryEveryMs;
+          // Counted from the ATTEMPT, not from a success. Advancing only on
+          // success turned a summary that timed out into one retried on every
+          // tick: the slowest query in the sentinel, run every minute instead
+          // of every half hour, on exactly the database that was too busy to
+          // answer it (prod 2026-10-13 onward).
+          if (wantSummary) lastSummary = Date.now();
           const r = await boundarySentinelScan(ex, { summary: wantSummary });
-          if (wantSummary && r.summaryAt === r.at) lastSummary = r.at;
           // Logged only when there is something to say. A silent watcher that
           // prints a clean line every minute buries the one line that matters.
           if (r.findings.length > 0) {

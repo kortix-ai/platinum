@@ -1,0 +1,3 @@
+-- Metadata records sandboxes_worker_associations_idx; the hot-table index is
+-- built CONCURRENTLY outside this transaction by
+-- migrations/2026-10-23-sandboxes-worker-associations-index.sql.

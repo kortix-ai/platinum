@@ -12,7 +12,7 @@
 // Real Postgres; owns its fixtures; cleaned after.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
-import type postgres from 'postgres';
+import type { Sql } from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
@@ -20,7 +20,7 @@ import { sandboxesRoute } from './sandboxes';
 // Plain words, no entropy: a realistic-looking key here trips the gitleaks hook.
 const CANARY = 'this-env-value-must-never-leave-the-control-plane';
 
-let pg: ReturnType<typeof postgres> | null = null;
+let pg: Sql | null = null;
 let ORG = '', TPL = '', HOST = '', SBX = '';
 
 function appAs(auth: () => Record<string, unknown>) {
@@ -36,17 +36,22 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
-  TPL = await makeTemplate(pg, { orgId: ORG } as any);
+  TPL = await makeTemplate(pg);
   HOST = await makeHost(pg, { state: 'ready' });
   SBX = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
   await pg`UPDATE sandboxes SET env_vars = ${pg.json({ OPENAI_API_KEY: CANARY, HOME: '/root' })} WHERE id = ${SBX}`;
 });
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`.catch(() => {});
-  await cleanupOrg(pg, ORG).catch(() => {});
-  await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
-  await pg.end();
+  try {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${SBX}`;
+    await pg`DELETE FROM templates WHERE id = ${TPL}`;
+    await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+    await cleanupOrg(pg, ORG);
+  } finally {
+    await pg.end();
+  }
 });
 
 /** Asserts the response is the sandbox, names its env keys, and holds no value. */

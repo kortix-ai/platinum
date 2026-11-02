@@ -115,7 +115,9 @@ test('the session resolver re-raises infrastructure instead of returning null', 
 });
 
 test('the request boundary answers 503 for it, before the auth branch', () => {
-  const SERVER = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+  // The request-boundary mapping lives in apiOnError.ts (server.ts and the
+  // compat dispatcher both install it).
+  const SERVER = readFileSync(join(import.meta.dir, 'apiOnError.ts'), 'utf8');
   const unavailable = SERVER.indexOf('err instanceof AuthUnavailableError');
   const authBranch = SERVER.indexOf("const isAuth = m === 'auth';");
   expect(unavailable, 'the AuthUnavailableError branch must exist').toBeGreaterThan(-1);
@@ -131,7 +133,9 @@ test('the API-key path gets the same answer through the request boundary', () =>
   // authenticateInner has no catch blocks, so its infrastructure errors arrive
   // raw. Before this they matched only two narrow classes and everything else
   // became an unhandled 500 during a pool stumble.
-  const SERVER = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+  // The request-boundary mapping lives in apiOnError.ts (server.ts and the
+  // compat dispatcher both install it).
+  const SERVER = readFileSync(join(import.meta.dir, 'apiOnError.ts'), 'utf8');
   const i = SERVER.indexOf('isDatabaseUnavailableError(err)');
   expect(i, 'the broad infrastructure branch must exist at the request boundary').toBeGreaterThan(-1);
   const branch = SERVER.slice(i, i + 900);

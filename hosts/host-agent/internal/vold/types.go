@@ -20,6 +20,17 @@ const (
 
 	CommitFreezeHold = 10 * time.Second
 	PauseFreezeHold  = 30 * time.Second
+	// GuestFreezeTimeout bounds the guest's answer to a freeze: its syncfs
+	// of the volume (writers keep going) and then FIFREEZE. A guest under a
+	// sustained writer takes more than the hold for that, and the hold only
+	// starts once FIFREEZE returns, so the two are separate. A guest with
+	// the refreeze op gets it once more (freezeGuest).
+	GuestFreezeTimeout = 30 * time.Second
+	// PauseFreezeTimeout bounds a pause freeze from its call to the guest's
+	// answer, wait for freezeMu included: the stop that asks for it gives
+	// up after 15 s and runs on as if the volume were never frozen, so one
+	// that lands later would be held by nobody.
+	PauseFreezeTimeout = 12 * time.Second
 
 	GuestCap = "vol1"
 )
@@ -35,6 +46,11 @@ type CommitRef struct {
 
 // Policy is the per-mount commit policy from the control plane.
 type Policy struct {
+	// Format is the volume's storage format, sent for format 2 (chunked
+	// blocks, volimg/chunked.go): its blocks are mostly recipes, so reads
+	// look for one first. Absent: the store guesses (either way both kinds
+	// read).
+	Format        int   `json:"format,omitempty"`
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
 	L2            bool  `json:"l2"`
@@ -55,13 +71,60 @@ type Policy struct {
 	WriteBehind bool `json:"writeBehind,omitempty"`
 	// FlushDebounceMs overrides the host's guest-FLUSH debounce when set.
 	FlushDebounceMs int64 `json:"flushDebounceMs,omitempty"`
+	// DriveLogFlushGapMinMs and DriveLogFlushGapMaxMs override the spacing of
+	// a drive-log mount's flush commits (driveLogFlushGap) when set, so the
+	// control plane can trade edit latency against merge load per volume
+	// without a host rollout.
+	DriveLogFlushGapMinMs int64 `json:"driveLogFlushGapMinMs,omitempty"`
+	DriveLogFlushGapMaxMs int64 `json:"driveLogFlushGapMaxMs,omitempty"`
 	// SyncBudgetMs (a root disk's policy): a cadence commit whose guest sync
 	// took longer than this found a guest writing hard. Freezing it then
 	// would stall its writers behind everything still dirty, so the commit
 	// is put off, for at most MaxDeferMs; explicit commits never wait.
 	SyncBudgetMs int64 `json:"syncBudgetMs,omitempty"`
 	MaxDeferMs   int64 `json:"maxDeferMs,omitempty"`
+	// Prewarm: a mount opened fresh (not reopened, not a root disk) pulls its
+	// commit's blocks into L1 in the background (prewarm.go), ahead of the
+	// guest's first walk and full read.
+	Prewarm bool `json:"prewarm,omitempty"`
+	// Durability is what a guest flush (fsync, FUA) waits for on a
+	// read/write mount (flushdur.go): "commit" (absent: the host default,
+	// PT_VOL_FLUSH_DURABILITY, else commit) acks at once and the data is
+	// durable with the next commit; "node" acks once the overlay is on this
+	// host's disk; "peer" also once the blocks and a flush manifest are on
+	// the regional L2 (S3 without one).
+	Durability string `json:"durability,omitempty"`
+	// AsyncIndex (a single-writer mount: a root disk or an exclusive data
+	// volume, ptxp-v2 P1, behind the control plane's flag): a commit is
+	// accepted once its blocks and image.json are durable, with no file
+	// index (CommitReq.IndexPending). The index is built afterwards, in
+	// commit order, and reported on its own (asyncindex.go). A failed or
+	// too-large index never fails a save, holds a stop or refuses a start.
+	// A drive-log, chunked or sub_path mount ignores it (their commits need
+	// the index to be merged or logged).
+	AsyncIndex bool `json:"asyncIndex,omitempty"`
+	// The work RPO (ptxp-v2 section 2, "RPO for work"), for a single-writer
+	// mount. Zero turns each part off.
+	//   RpoAlertS: past this many seconds with a write not yet in a commit,
+	//   alert vold.rpo_breach (at most once an hour per mount).
+	//   BackpressureS / BackpressureBytes: past this many seconds unsaved,
+	//   or this many dirty bytes, the device's writes are slowed (never
+	//   failed) until a commit lands (backpressure.go).
+	RpoAlertS         int64 `json:"rpoAlertS,omitempty"`
+	BackpressureS     int64 `json:"backpressureS,omitempty"`
+	BackpressureBytes int64 `json:"backpressureBytes,omitempty"`
+	// ReportSave puts the mount in the heartbeat's volSave list (its dirty
+	// bytes and the age of its oldest unsaved write), so the control plane
+	// can show and enforce its RPO between commits.
+	ReportSave bool `json:"reportSave,omitempty"`
 }
+
+// Flush durability levels (Policy.Durability).
+const (
+	DurabilityCommit = "commit"
+	DurabilityNode   = "node"
+	DurabilityPeer   = "peer"
+)
 
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
 // inline commit metadata, the meta-flushed and blocks-flushed reports, GET
@@ -71,8 +134,51 @@ type Policy struct {
 // the restored guest with the volMounts it carries. 5 adds the drive change
 // log (volume.logapply, policy.driveLog). 6: read-only drive views apply the
 // change log too (volume.logapply on a view), and drive log entries may carry
-// small files' bytes inline.
-const VolCapability = 6
+// small files' bytes inline. 7: a writable sub_path drive mount appends to the
+// change log too (its paths relative to its subdir; the control plane puts the
+// subdir in front), and a receiver cuts an entry's commitSubPath off before it
+// looks the path up in the writer's commit. 8: node replicas
+// (volume.replica.open/close): one read/write mount of a volume per host,
+// served by no VM, its filesystem mounted by the host kernel and frozen there
+// for commits. A host advertises 8 only once its daemon set replicas up
+// (VolCapabilityNoReplica otherwise). 9: a node replica is a full drive-sync
+// participant: volume.logapply and volume.sync with a replicaId apply other
+// writers' changes into the replica's host filesystem (cmd/host-agent
+// vol_replica_sync.go), change-log cursors survive an agent restart, and each
+// drive log append names the generation that made its commit. 10: the
+// sequencer stream (cmd/host-agent vol_seq.go, internal/volseq): the control
+// plane long-polls a node replica's host for each closed small-file change
+// as it happens and pushes the volume's ordered stream back, applied
+// natively into the replica; a change-log entry may name the stream version
+// it is again (streamVid), which a receiver relabels instead of rewriting.
+// 11: node share moves (P7): a memory image records its mounted shares in
+// the S3 sidecar (vol-shares.json), and one whose share is served here from
+// another replica of the same volume resumes (its relay is mounted again at
+// once) instead of cold-booting. 12 (ptxp-v2 P1): policy.asyncIndex (a
+// commit may arrive with indexPending and no index; the host reports the
+// index later through POST vol/commits/:id/index), the RPO policy
+// (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
+// 13: a volume.logapply may carry its append's rows (prev, last, entries:
+// cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
+// applies them before it reads the log (it still reads it after them).
+const VolCapability = 13
+
+// VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
+// ladder (beside vol_v, so it never races other volume work for a step).
+// 1: the host reads chunked blocks (volimg/chunked.go): a block stored as a
+// recipe of chunks in packs reads like a whole one, wherever the host reads
+// blocks (mounts, the gateway, prewarm). The control plane places format 2
+// volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
+// changed blocks as recipes (Config.Chunks), deduplicated through the chunk
+// catalog. 3: format 3 (packed blocks, volimg/locator.go): a format 3 mount
+// reads its blocks through the segment locators, a pack range at a time, and
+// commits its changed blocks whole into packs, with a locator per changed
+// segment.
+const VolChunkV = 3
+
+// VolCapabilityNoReplica is what a host whose daemon could not set node
+// replicas up advertises: everything VolCapability holds but them.
+const VolCapabilityNoReplica = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -130,10 +236,29 @@ type VolMount struct {
 	// this device (vda) instead of a template copy, and the guest never
 	// mounts it through the volume verbs (the kernel mounts it as /).
 	Root bool `json:"root,omitempty"`
+	// Exclusive marks the volume's one writer (the PTXP v2 work volume): the
+	// control plane re-points it at head on every boot, so it is never pulled
+	// after one, and it commits on a root disk's cadence (Policy carries it).
+	Exclusive bool `json:"exclusive,omitempty"`
+	// DeviceBytes (a root disk only): the size the device is built at when
+	// the image is smaller. The new space is holes, so nothing is stored for
+	// it, and the guest's filesystem stays at its own size: it can then grow
+	// online into the space (host-agent disk_grow.go) without the device
+	// changing size, which a ublk device cannot do on the hosts' kernel 6.8
+	// (UBLK_U_CMD_UPDATE_SIZE is 6.16+). The image never shrinks.
+	DeviceBytes int64 `json:"deviceBytes,omitempty"`
 	// Drive: a read/write mount of a drive-mode volume. The control plane
 	// catches it up with head file by file (volume.sync), without unmounting
 	// it, so nothing else swaps its disk to catch it up.
 	Drive bool `json:"drive,omitempty"`
+	// Optional: the caller marked the mount required: false. A boot whose
+	// device for it cannot be opened, or whose guest cannot mount it, goes on
+	// without it: the device is closed, nothing is left at the mount path, and
+	// the mount is reported failed, which the control plane holds and retries
+	// (apps/api/src/vol/optionalMounts.ts). Never set on a root disk, an
+	// exclusive mount or an unflushed reopen, and ignored there
+	// (host-agent volOptional): those keep the boot strict.
+	Optional bool `json:"optional,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
@@ -184,6 +309,11 @@ type CommitResult struct {
 	// HeadRef is the head a merge wait saw land (the derived image for a
 	// sub_path mount), so a pull can open it without asking again.
 	HeadRef *CommitRef `json:"headRef,omitempty"`
+	// Finished: the host commands (CommitOpts.CommandID) the control plane
+	// finished with this result at the head CAS (CommitReq.Command). Like
+	// Ref, between vold and host-agent only: the agent clears it before it
+	// completes the command, so its completion carries what was recorded.
+	Finished []string `json:"finished,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.
@@ -199,6 +329,11 @@ type CommitStats struct {
 	// RemovedCopies (IndexResult.Removed) go to the merge job with the
 	// commit: a commit that carries any is never a noop or foreign-only.
 	RemovedCopies []RemovedCopy `json:"removed_copies,omitempty"`
+	// ResubmitOf: this commit is the mount's resubmission of a side commit
+	// whose merge job failed (the first one, through any resubmissions in
+	// between): a copy of the mount's image under a new id, whose entries
+	// keep the vids of the commits that wrote them.
+	ResubmitOf string `json:"resubmit_of,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.
@@ -266,6 +401,46 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// Unchanged: the commit's file index is its base's (IndexResult.Unchanged),
+	// so a merge of it would change nothing on head. The image still moved
+	// (the mount and unmount rewrite ext4's own metadata), so the commit is
+	// recorded and becomes the mount's base, but a side commit is recorded
+	// with its job already done instead of queueing a merge.
+	Unchanged bool `json:"unchanged,omitempty"`
+	// IndexPending (Policy.AsyncIndex): IndexSha is empty and the file index
+	// follows (IndexCP.CommitIndexed). The control plane takes such a commit
+	// only as a fast-forward of a single-writer mount; anything else is
+	// refused with index_required and the mount indexes inline again.
+	IndexPending bool `json:"indexPending,omitempty"`
+	// Command: the volume.commit host commands this commit answers, and the
+	// result each would be completed with if the commit lands on the head.
+	// The control plane finishes them in the head CAS's transaction and
+	// names them in CommitResp.CommandsFinished; one that does not know the
+	// field ignores it, and the host completes them as before.
+	Command *CommitCommand `json:"command,omitempty"`
+}
+
+// CommitCommand is CommitReq.Command.
+type CommitCommand struct {
+	IDs    []string     `json:"ids"`
+	Result CommitResult `json:"result"`
+}
+
+// IndexReport is the file index of a commit accepted without one
+// (CommitReq.IndexPending): index.bin and its pages are in S3 when it is sent.
+type IndexReport struct {
+	VolumeID     string `json:"volumeId"`
+	IndexSha     string `json:"indexSha"`
+	LogicalBytes int64  `json:"logicalBytes"`
+	FileCount    int64  `json:"fileCount"`
+	ChangedPaths int    `json:"changedPaths"`
+	DeletedPaths int    `json:"deletedPaths"`
+}
+
+// IndexCP reports late indexes. A CPClient that lacks it never commits
+// without an index.
+type IndexCP interface {
+	CommitIndexed(ctx context.Context, commitID string, r IndexReport) error
 }
 
 type CommitResp struct {
@@ -273,6 +448,9 @@ type CommitResp struct {
 	HeadCommitID string `json:"headCommitId"`
 	Seq          *int64 `json:"seq,omitempty"`
 	MergeJobID   string `json:"mergeJobId,omitempty"`
+	// CommandsFinished: the ids of CommitReq.Command finished with this
+	// commit as their answer (CommitReq.Command's result).
+	CommandsFinished []string `json:"commandsFinished,omitempty"`
 }
 
 type HeadResp struct {
@@ -339,6 +517,20 @@ const GuestSyncCap = "vol1.sync"
 // GuestSyncer is a Guest that can syncfs one volume's filesystem.
 type GuestSyncer interface {
 	Sync(ctx context.Context, sandboxID, serial string) error
+}
+
+// GuestRefreezeCap is the guest capability for the refreeze op.
+const GuestRefreezeCap = "vol1.refreeze"
+
+// GuestRefreezer is a Guest whose freezes can be tagged with an id and kept.
+// Refreeze is Freeze tagged id; a volume the guest holds frozen under the
+// same id keeps that freeze, its watchdog re-armed for hold, and answers as
+// a freeze does. A freeze held under any other id, or none, is refused
+// "already frozen" as Freeze refuses it. The guest runs one freeze of a
+// volume at a time, so a refreeze sent while the freeze it names is still
+// in its syncfs or FIFREEZE answers once that freeze has frozen.
+type GuestRefreezer interface {
+	Refreeze(ctx context.Context, sandboxID, serial string, hold time.Duration, id string) error
 }
 
 // Guest is implemented by host-agent over the in-VM agent's vsock.
@@ -410,6 +602,8 @@ type IndexReq struct {
 	// DriveLog asks for IndexResult.LogChanges, small files and new folders
 	// with their content inline (LogChange.Inline).
 	DriveLog bool
+	// Files asks for IndexResult.Files (a format 2 commit).
+	Files bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
@@ -426,6 +620,12 @@ type AdoptEntry struct {
 	// so size and mtime alone could also describe a file the guest wrote
 	// over it and dated back (a restore, rsync -t).
 	Ino uint64 `json:"ino,omitempty"`
+	// CtimeNs, when set, must match too: the copy's ctime once it is in
+	// place (the rename moves it, so it is learned after: see Mount.Placed).
+	// A guest that writes over the copy in place and dates it back (cp -p,
+	// rsync --inplace -t) keeps its size, mtime and inode; not its ctime.
+	// 0: unknown, matched without.
+	CtimeNs int64 `json:"ctimeNs,omitempty"`
 	// Dir: a directory the sync made, matched by Ino alone.
 	Dir bool `json:"dir,omitempty"`
 	// Pending: recorded before the sync made the directory or link, so a
@@ -485,10 +685,35 @@ type IndexResult struct {
 	// moving with its children. Nothing in it is this mount's own, so there
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
+	// Unchanged: the delta against the base index is empty and no placed
+	// copy went missing. Every path is as the base's index has it, so a merge
+	// (which works from the index alone) has nothing to fold in; what moved
+	// is typically filesystem metadata (the superblock, the journal, group
+	// descriptors a mount or unmount rewrites). The index sees a write only
+	// through the inode (mtime, ctime, size, extents): an in-place write of
+	// the same size whose timestamp never reached the disk (lazytime, or the
+	// guest gone before jbd2 committed it) looks unchanged here, as it does
+	// to the merge.
+	Unchanged bool
 	// Removed are the placed copies (IndexReq.Adopt with PlacedAt) the
 	// image no longer holds and the delta does not decide: see RemovedCopy.
 	// Their paths are in Adopted too.
 	Removed []RemovedCopy
+	// Files are the regular files the commit created or changed, with their
+	// extents: a format 2 commit cuts their data along each file
+	// (ChunkWriter), so the same file stores the same chunks in any image.
+	Files []FileExtents
+}
+
+// FileExtents is one regular file's data in the image.
+type FileExtents struct {
+	Ino     uint64
+	Extents []FileExtent
+}
+
+// FileExtent maps Len bytes of a file at FileOff to the image at ImageOff.
+type FileExtent struct {
+	FileOff, ImageOff, Len int64
 }
 
 // LogChange is one ordinary change a commit made itself: "put" (a file
@@ -552,12 +777,76 @@ func (c LogChange) plain() LogChange {
 type DriveLogReq struct {
 	Commit  CommitRef   `json:"commit"`
 	Entries []LogChange `json:"entries"`
+	// Generation is the mount generation that made the commit (a replica's
+	// epoch). The control plane fences an append from a generation that is no
+	// longer the writer (409 mount_fenced, never retried).
+	Generation int `json:"generation,omitempty"`
 }
 
 // DriveLogCP appends to a drive volume's change log. A CPClient that lacks
 // it never appends.
 type DriveLogCP interface {
 	AppendDriveLog(ctx context.Context, mountID string, r DriveLogReq) error
+}
+
+// ChunkWriter stores a format 2 commit's changed blocks: each as a recipe
+// of file-aligned, content-defined chunks in packs, deduplicated through the
+// control plane's chunk catalog (volimg.WriteChunked).
+type ChunkWriter interface {
+	WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error)
+}
+
+// ChunkedReq is one commit's format 2 write.
+type ChunkedReq struct {
+	Org, VolumeID, CommitID string
+	// Image is the new image, frozen.
+	Image ImageView
+	// Dirty reports a 4 KiB unit the commit changed; a changed block's other
+	// units are its base block's.
+	Dirty func(unit int64) bool
+	// Blocks are the changed blocks to store (none all zero) and their shas;
+	// Base the base image's sha of each (zero: a hole).
+	Blocks map[int64]Sha
+	Base   map[int64]Sha
+	// Files are the commit's changed regular files (IndexResult.Files).
+	Files []FileExtents
+	// Known looks up a chunk an earlier try of this commit stored.
+	Known func(Sha) (ChunkRef, bool)
+	// Whole (format 3): each block is stored whole, one chunk, packed in
+	// block order; Files is not needed.
+	Whole bool
+	// OnStored is handed each pack's chunks once the pack is stored, from
+	// the upload that stored it (concurrently): what the next try passes as
+	// Known. A memory refusal fails this attempt before publication; records
+	// already buffered remain on disk for the next attempt.
+	OnStored func([]ChunkRef) error
+	// Prefetch are packs Known names that the write claims ahead, in
+	// parallel, before it reuses their chunks: an earlier process stored
+	// them, so this one's store has claimed none.
+	Prefetch []Sha
+	// Reported, when set, is handed the wait for the write's catalog
+	// reports still in flight when it returns (volimg.ChunkedWrite.Reported):
+	// the caller runs it before it is done, and it answers those reports'
+	// catalog errors. Bounded once the write's context is done. Unset, the
+	// write waits itself.
+	Reported func(wait func() (catalogErrors int))
+}
+
+// ChunkedResult describes a format 2 write.
+type ChunkedResult struct {
+	Recipes, RawBlocks, Packs                           int
+	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
+	NewBytes, UploadedBytes                             int64
+	PlanMs, WaitMs                                      int64
+	// Placed (Whole): each block stored as one whole-block chunk, by block.
+	Placed map[int64]ChunkRef
+}
+
+// ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).
+type ChunkRef struct {
+	Sha, Pack                 Sha
+	Off                       uint64
+	Stored, FrameRaw, At, Raw uint32
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's
@@ -592,7 +881,14 @@ var (
 	ErrNotFound       = errors.New("vold: mount not found")
 	ErrGenerationGone = coded("generation_gone", "the unflushed generation to reopen is no longer on this host")
 	ErrFenced         = coded("mount_fenced", "this generation of the mount is no longer its writer: the sandbox was started elsewhere")
+	ErrVolumeDeleted  = &CodedError{Code: "volume_not_found", Msg: "the mount's volume was deleted; its writes can no longer be saved"}
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
+	// ErrReopening answers a request for a generation an Open is taking over.
+	ErrReopening = &CodedError{Code: "unavailable", Msg: "the mount is being reopened; retry shortly", Retryable: true}
+	// ErrRecovering answers every mount call while the daemon is still
+	// bringing back the mounts an earlier daemon served (Server.SetRecovering):
+	// a mount not back yet must not read as absent.
+	ErrRecovering = &CodedError{Code: "unavailable", Msg: "the volume daemon is recovering its mounts; retry shortly", Retryable: true}
 )

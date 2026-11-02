@@ -17,7 +17,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
-import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
+import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced, trackGuestDiskFull } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
 
@@ -1274,5 +1274,72 @@ dbTest('a system-destroyed sandbox with NO backup does not page — there was no
     expect((await gather(pg!, readConfig({}))).metrics.restorableDestroyed).toBe(before);
   } finally {
     await rdCleanup();
+  }
+});
+
+// guest_disk_full: a running box at >=95% of its own disk for over 10 minutes.
+// The cron is stateless between runs, so the first sighting is kept in
+// region_state and the page waits until the box has stayed full that long.
+dbTest('guest_disk_full counts a box only once it has stayed full for the window, by its bytes', async () => {
+  const GIB = 1024 ** 3;
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    const full = await makeSandbox(pg!, { orgId: org, templateId: tpl, hostId: host }, { state: 'running', diskGb: 500 });
+    const fine = await makeSandbox(pg!, { orgId: org, templateId: tpl, hostId: host }, { state: 'running', diskGb: 500 });
+    const vm = (used: number, avail: number) => pg!.json({ usedPct: used, totalBytes: 500 * GIB, availBytes: avail * GIB, at: new Date().toISOString() });
+    // Reported 63%, but only 10 GB of 500 left: full by its bytes.
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(63, 10)}::jsonb) WHERE id = ${full}`;
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(50, 250)}::jsonb) WHERE id = ${fine}`;
+    await pg!`DELETE FROM region_state WHERE key = 'alert.guest_disk_full_since'`;
+    const cfg = readConfig({});
+    const t0 = Date.now();
+    const first = await trackGuestDiskFull(pg!, cfg, t0);
+    expect(first.ids, 'just seen full: not yet').not.toContain(full);
+    const later = await trackGuestDiskFull(pg!, cfg, t0 + 11 * 60_000);
+    expect(later.ids).toContain(full);
+    expect(later.ids).not.toContain(fine);
+    expect(later.detail).toContain(full);
+    expect(evaluate({ ...(await gather(pg!, cfg)).metrics, guestDiskFull: later.count }, cfg, 0, '', '', '', '', later.detail)
+      .some((a) => a.key === 'guest_disk_full')).toBe(true);
+    // It frees space: it leaves the map, and a new fill starts the window again.
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(40, 300)}::jsonb) WHERE id = ${full}`;
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 12 * 60_000)).ids).not.toContain(full);
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(96, 5)}::jsonb) WHERE id = ${full}`;
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 13 * 60_000)).ids).not.toContain(full);
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 24 * 60_000)).ids).toContain(full);
+    // A stopped box is not paged.
+    await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${full}`;
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 30 * 60_000)).ids).not.toContain(full);
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = 'alert.guest_disk_full_since'`;
+    await pg!`DELETE FROM sandboxes WHERE org_id = ${org}`;
+    await pg!`DELETE FROM templates WHERE id = ${tpl}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
+    await cleanupOrg(pg!, org);
+  }
+});
+
+// fleet_capacity_low counts whole boxes: a host with all the RAM in the world
+// and no CPU left has room for none.
+dbTest('fleetSlots counts the fewest boxes any of CPU, RAM and disk can still take', async () => {
+  const cfg = { ...readConfig({}), boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100 };
+  const base = (await gather(pg!, cfg)).metrics.fleetSlots as number;
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    // RAM never the limit here (room for hundreds of boxes at any sane ratio);
+    // the CPU ratio is whatever app_config says, 1.0 when it says nothing.
+    const [r] = await pg!`SELECT COALESCE((SELECT (value #>> '{}')::float8 FROM app_config
+                            WHERE key = 'overcommit.cpu_alloc_ratio' AND jsonb_typeof(value) = 'number'), 1.0) AS ratio` as any[];
+    const set = (cpuTotal: number, diskFreeGb: number) => pg!`UPDATE hosts
+        SET pool = 'general', cpu_total = ${cpuTotal}, cpu_allocated = 0, ram_total_mb = ${65536 * 1000}, ram_allocated_mb = 0,
+            disk_total_gb = ${diskFreeGb}, disk_allocated_gb = 0, last_heartbeat = now(), metadata = '{}'::jsonb WHERE id = ${host}`;
+    await set(32, 10_000);
+    expect((await gather(pg!, cfg)).metrics.fleetSlots, 'CPU for two boxes: two').toBe(base + Math.floor(32 * Number(r.ratio) / 16));
+    await set(32 * 16, 150);
+    expect((await gather(pg!, cfg)).metrics.fleetSlots, 'disk for one 100 GB box: one').toBe(base + 1);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
   }
 });

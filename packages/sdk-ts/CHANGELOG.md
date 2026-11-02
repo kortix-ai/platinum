@@ -3,6 +3,40 @@
 ## Unreleased
 
 ### Added
+- `network.residentialProxy` on create and `sbx.updateNetwork()`: `true`, or
+  `{ country?: 'us', bypass?: [...] }`. The sandbox's web traffic exits through a residential IP
+  of its own, kept while that residential device stays online. `NetworkView.residential_proxy`
+  reads it back.
+- `share_fallback` for a share `node` mount: `vol.share('node', 'refuse' | 'private')` and
+  `sbx.volumes.attach(path, vol, { share: 'node', shareFallback })`. `'refuse'` makes the API
+  answer 409 `share_unavailable` (a `ConflictError`) instead of mounting a private copy.
+- `VolumeMount.stale` (the volume has a commit the mount did not write and does not show) and
+  `VolumeMount.durability` (`'commit'` today).
+
+### Fixed
+- Managed-process `stream()` accepts SSE CRLF and CR line endings as well as LF,
+  including CRLF split across reads. Valid streams no longer lose stdout,
+  stderr and the terminal exit/error event solely because of their framing.
+- A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
+  https (http only for loopback or an `http://` API you configured), carries no credentials, and
+  sits under the configured API host's parent domain (`api.platinum.dev` ↔ `us-east.api.platinum.dev`).
+  Any other value keeps the handle on the configured API, which forwards the call to the owning region.
+  Before, a control plane without `PT_PUBLIC_API_URL` made a `http://localhost` client send its token to
+  `https://api.platinum.dev`.
+- `sandboxes.create(spec, { waitForRunning: true, waitTimeoutMs })` no longer resolves
+  with a sandbox that is not `running`. The API holds a wait for at most 60 s; past
+  that the SDK now polls until `running` or `waitTimeoutMs` elapses. On the deadline it
+  throws `PlatinumTimeoutError` naming the sandbox and its last state; on a failed,
+  lost or deleted sandbox it throws `PlatinumError` (`code: 'terminal_state'`) with the
+  server's error message. `sandbox.start({ waitForRunning })` and
+  `sandbox.stop({ waitForStopped })` behave the same way.
+- A waited create/start/stop is bounded by `waitTimeoutMs` in total: each follow-up
+  poll is cut at the deadline, so a slow GET cannot stretch the wait past it. The
+  `signal` passed to `create` now also stops the follow-up polling (it rejects with
+  `PlatinumConnectionError`) instead of resolving once the sandbox is running.
+  `waitState` accepts a `signal` too.
+
+### Added
 - `sandbox.expose(port, { protocol: 'tcp' })` publishes a raw TCP port (a game
   server, a database, SSH) at `host:public_port`. The result carries `protocol`,
   `host` and `public_port`. A tcp exposure is always public. `expose: [{ port,

@@ -349,16 +349,58 @@ func ensureGuestModules(guestKver, modulesBase string) (bool, error) {
 		}
 	}
 
-	return false, fmt.Errorf(
-		"cannot source a COMPLETE guest kernel module set for %s (need vsock + "+
-			"the two vmw_vsock transports + virtiofs) under "+
-			"/usr/lib/modules/%s, /lib/modules/%s, or _kernel/modules/%s, and "+
-			"`apt-get install linux-modules[-extra]-%s` did not yield them. "+
-			"Remediate: on this host run `bash /opt/platinum/infra/scripts/get-vmlinux.sh "+
-			"/var/platinum/data/templates/_kernel/vmlinux` (re-stages from archive), "+
-			"OR ship the guest kernel's /lib/modules/%s tree. Building with this "+
-			"host's kernel (%s) modules would brick every VM from the template.",
-		guestKver, guestKver, guestKver, guestKver, guestKver, guestKver, hostUnameR())
+	return false, guestKmodUnavailableErr(guestKver, hostUnameR(), os.Getenv("PT_GUEST_KVER"))
+}
+
+// guestKmodUnavailableErr is what the self-test and the build guard report when
+// no complete module set for the staged guest kernel can be sourced. Its
+// remediation has to be one that actually heals: it used to say "re-run
+// get-vmlinux.sh (re-stages from archive)", and get-vmlinux.sh then printed
+// "vmlinux already present" and kept the very kernel whose modules were missing,
+// so the host sat in 'verifying' forever (rig 2026-10-14: vmlinux 7.0.0-15 left
+// by an older install, host on 7.0.0-29, 7.0.0-15 gone from the archive).
+// get-vmlinux.sh now replaces a staged kernel it cannot complete — keeping the
+// old file beside it — and this text says exactly what that will do.
+//
+// It always names the kernel to pin. Run WITHOUT PT_GUEST_KVER, get-vmlinux.sh
+// replaces the guest kernel with this host's OWN kernel: on a fleet that is a
+// host with a different guest kernel from every other host, whose templates
+// then boot nowhere else. fleetKver is the fleet guest kernel this host was
+// installed with (PT_GUEST_KVER in host.env, written by install.sh from the
+// control plane's dist/vmlinux); empty when unknown.
+func guestKmodUnavailableErr(guestKver, hostKver, fleetKver string) error {
+	const script = "/opt/platinum/infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux"
+	var fix string
+	switch {
+	case fleetKver != "" && fleetKver == guestKver:
+		// The staged kernel IS the fleet kernel: replacing it would break fleet
+		// consistency. The fix is its module set, then a pinned re-run to stage it.
+		fix = fmt.Sprintf("%s is the fleet guest kernel (PT_GUEST_KVER), so keep it: copy a complete "+
+			"modules-%s.tar.zst (the control plane's dist/, or _kernel/ on any host that staged it) into "+
+			"/var/platinum/data/templates/_kernel/, then on a drained host run "+
+			"`sudo PT_GUEST_KVER=%s bash %s` to stage it; then `sudo systemctl restart platinum-host-agent`.",
+			guestKver, guestKver, guestKver, script)
+	default:
+		pin := fleetKver
+		if pin == "" {
+			pin = "<fleet guest kernel: the version dist/vmlinux on the control plane reports>"
+		}
+		fix = fmt.Sprintf("Remediate (on a drained host): `sudo PT_GUEST_KVER=%s bash %s` replaces it with "+
+			"the fleet guest kernel %s, keeps the old file as vmlinux.stale-%s-<time>, and stages that "+
+			"kernel's modules; then `sudo systemctl restart platinum-host-agent`. Templates built for %s "+
+			"cannot boot on this host afterwards. Do not drop PT_GUEST_KVER: unpinned, the script stages "+
+			"this host's own kernel (%s), which no other host's templates are built for. Alternatively "+
+			"ship a complete modules-%s.tar.zst from a host that has it into _kernel/ to keep %s.",
+			pin, script, pin, guestKver, guestKver, hostKver, guestKver, guestKver)
+	}
+	return fmt.Errorf(
+		"cannot source a COMPLETE guest kernel module set for the staged guest kernel %s "+
+			"(need vsock + the two vmw_vsock transports + virtiofs): not in "+
+			"_kernel/modules/%s or its durable bundle _kernel/modules-%s.tar.zst, not under "+
+			"/usr/lib/modules/%s or /lib/modules/%s, and `apt-get install linux-modules[-extra]-%s` "+
+			"did not yield them. %s Building with this host's kernel (%s) modules would brick every "+
+			"VM from the template.",
+		guestKver, guestKver, guestKver, guestKver, guestKver, guestKver, fix, hostKver)
 }
 
 func hostUnameR() string {

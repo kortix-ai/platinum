@@ -169,7 +169,7 @@ pt vol log data                               # history, newest first
 | `pt vol restore <name> <ref>` | Make a commit or tag current again, as a new commit. |
 | `pt vol fork <name> <new> [--at ref]` | Create a new volume from a commit (head by default). |
 | `pt vol commit\|pull\|status <sbx_id>:/mount` | Commit a mount now, pull the latest version into it, or show its state. |
-| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path]` | Mount volumes at create. Repeatable. |
+| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path][:optional]` | Mount volumes at create. Repeatable. `:optional` sends `required: false`: the create never fails for that mount (see [Optional mounts](volumes.md#optional-mounts)). |
 | `pt shell -v NAME[:/mount][:ro]` | Open a shell in a throwaway sandbox with volumes mounted (at `/mnt/NAME` by default). On exit it commits every read/write mount and deletes the sandbox, unless `--keep`. |
 
 Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
@@ -223,9 +223,9 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 |---|---|
 | `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Store a secret. `--allow` is exact hostnames (no wildcards); `--header` is the request headers the value is written into. |
 | `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
-| `pt secret get <id>` | One secret and its live bindings. |
-| `pt secret rotate <id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
-| `pt secret rm <id>` | Delete: revokes every binding and erases the stored value. |
+| `pt secret get <name\|id>` | One secret and its live bindings. |
+| `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
 | `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
 | `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
@@ -306,8 +306,11 @@ pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ## Workers
 
 ```
-pt worker deploy [dir] [--name <worker>] [--bundle <built file>] [--no-activate]
+pt worker deploy [dir] [--name <worker>] [--dry-run]
+pt worker credentials <name> [--ttl <seconds>] [--env]
 pt worker list · pt worker get <name> · pt worker activate <name> <version>
 ```
 
-`deploy` reads `wrangler.json[c]` in `dir` and the module it already built (`main`), derives celld's manifest, uploads it (`POST /v1/workers/<name>/versions`, version = first 16 hex of sha256) and activates it. No storage credentials and no celld binary; on celld 0.3.0 the cells it names must be restarted to load the version.
+`deploy` runs stock `celld deploy` on `dir` (its `wrangler.json[c]`, unmodified) against the Worker's storage endpoint, with a short-lived credential for that one Worker in celld's environment — every binding celld supports deploys as it would to a self-hosted fleet, and running cells adopt the version within 30 s. It needs `celld` (0.6.2) and `esbuild` on `PATH`, or `PT_CELLD`. Without celld it uploads one built module through the API (`--bundle`, `--no-activate`), which carries Durable Objects, services and string vars only, and refuses a config declaring anything else by name.
+
+`credentials --env` prints `export AWS_…` lines and the celld flags, for `celld r2 …`, `celld cell list` and friends.

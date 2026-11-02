@@ -91,14 +91,21 @@ inside **one transaction** for the whole pending batch. Two consequences:
 - `CREATE INDEX CONCURRENTLY` is illegal inside a transaction block (25001), so
   it cannot be the fix *in that dir*.
 
-So an index on a hot table (`billing_events`, `status_samples`, `host_events`,
-`host_commands`, `audit_events`, `sandboxes`, `webhook_deliveries`,
-`credit_ledger`, `bauth_session`) goes in the hand-applied dir,
+So an index on any table that already exists goes in the hand-applied dir,
 `apps/api/migrations/<YYYY-MM-DD>-<name>.sql`, as
-`CREATE INDEX CONCURRENTLY IF NOT EXISTS`. CI enforces this
-(`apps/api/src/db/lint-migrations.ts`, run by the db-migrations lint job). An
-index on a table CREATEd in the same file is exempt: it has no rows and no other
-session can see it.
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`, preceded by a cleanup that drops an
+INVALID copy of that index (a cancelled concurrent build leaves one, and
+IF NOT EXISTS would skip it forever; see
+`2026-10-28-volume-commits-index-pending-rebuild.sql`). CI enforces this
+(`apps/api/src/db/lint-migrations.ts`, run by the db-migrations lint job) for
+every table, not a list of hot ones. An index on a table CREATEd in the same
+file is exempt: it has no rows and no other session can see it.
+
+Both lanes run with `statement_timeout = 0` for their own session (the 30 s cap
+lives on the database role), the hand lane through
+`infra/scripts/apply-hand-migrations.sh`, which also fails the deploy, before
+the swap, if any index is left invalid. A deploy migrates every region's
+database before any region swaps.
 
 `drizzle-kit generate` will emit the `CREATE INDEX` into the drizzle dir anyway.
 Delete that one statement from the generated file **before the PR merges** (the
@@ -122,6 +129,174 @@ Prod's `DATABASE_URL` is the pooled one and a long build pins one pooler server
 connection for its whole duration. If a concurrent build is interrupted it leaves
 an **INVALID** index behind, which `IF NOT EXISTS` then skips forever: the remedy
 is `DROP INDEX CONCURRENTLY <name>;` and a rebuild, never a new drizzle migration.
+
+`2026-10-23-sandboxes-org-live-count-index.sql` adds the compact
+`sandboxes_org_live_count_idx` for exact paginated totals. The ordered-page
+index stays in place; stopped, archived and failed rows still count until
+soft-deleted. Drizzle `0149` records its metadata, while the hand lane performs
+the concurrent build. Verify the hand lane completed before attributing a count
+latency change to this release; no query or API response contract changes.
+
+`2026-10-23-sandboxes-worker-associations-index.sql` adds the distinct sparse
+`sandboxes_worker_associations_idx` on `(org_id, worker)` for the public Workers
+`cellCounts`/`cellsOf` predicates: undeleted rows with a non-null Worker,
+**regardless of runtime or state**. Public create validation is not a database
+constraint. Do not substitute `runtime = 'cell'` or replace the upstream
+`sandboxes_cells_idx`, which serves the admin runtime-cell inventory. Drizzle
+`0152` records metadata only; run the concurrent hand lane before deployment and
+verify `pg_index.indisvalid`.
+
+The initial local experiment on 2026-10-23 used the actual Workers HTTP router, a migrated
+PostgreSQL 16 database with 200,000 wide sandbox rows/current indexes, real
+MinIO, and isolated Linux arm64 Bun 1.4.2. The target org had 50,000
+unassociated rows and 200 associated rows across four states and both
+cell/microvm runtimes. Foreign associations, soft-deleted rows, null Workers
+and an invalid-name association were retained. Healthy A/A preceded fixed
+100-arrivals/s ABBA: all 3,200 measured responses matched exact inventory and
+all 640 competing unassociated-row writes completed without retries or drops.
+Scheduled-arrival HTTP p95 was A1 5,880.94 ms / B1 4.49 ms / B2 4.67 ms /
+A2 5,457.40 ms; the baseline saturated, so these are queue-inclusive load
+results, **not** an unsaturated latency or fleet-wide improvement claim.
+Maximum dispatch lag was 10.60 ms. Writer p95 was A 11.53/11.65 ms versus
+B 8.18/8.81 ms. Separate HTTP member identity/state, tenant, soft-deletion and
+DELETE-409 guards passed before, with and after reversing the candidate.
+
+Diagnostic count plans changed from a parallel sequential scan (33,410 shared
+buffers, 23.41 ms) to an index-only scan (8 buffers, 0.133 ms); member lookup
+used the same sparse index. Its 16 KiB was 0.0056% of the baseline 293.6 MB
+total relation footprint. Storage and B-tree maintenance scale with live
+associations, not with all sandbox history: insert/delete/reassociation pays
+an additional index write. There is no included state/identity payload or new
+indexed state column. The write guard covers unassociated updates, not the
+worst-case association churn rate. Raw preregistration, every arrival, plans,
+oracles and verdict are retained in the run artifact
+`pt-worker-association-20261023`; Darwin native HTTP remains unqualified.
+That first experiment is **INVALID for strict acceptance**: its preregistered
+zero-owned-row cleanup readback was not obtained before physical teardown.
+The timed-out DELETE and correctly refused TRUNCATE remain in the raw record;
+resource destruction does not retroactively satisfy that missing assertion.
+
+A fresh preregistered replication, `pt-worker-association-20261023-v2`, preserved
+the dataset, objective, arrival rates, A/A and ABBA sizes, API oracles and
+performance guards; only fixture cleanup changed. Its strict acceptance is
+**held**: A/A p95 ratio was 1.041, all 3,200 ABBA responses and 640 competing
+UPDATE completions were accounted exactly once, with maximum dispatch lag
+14.55 ms, but each writer recorded SQL completion without checking affected
+rows or independently reading back the expected value. That is not verified
+mutation/state proof; the original timing and successful cleanup remain
+retained without rescoring. The old producer also lacked a no-premature-
+dispatch guard against timer rounding.
+Queue-inclusive HTTP p95 was A1 5,784.73 ms / B1 3.70 ms / B2 3.68 ms /
+A2 6,281.40 ms; writer p95 was A 11.10/13.44 ms versus B 7.25/7.34 ms.
+The same saturation, sparse-workload and non-fleet limits apply. Diagnostic
+count plans used 33,410 versus 8 buffers; the candidate remained 16 KiB.
+
+V2 cleanup committed 400 normal DELETE batches of 500 sandbox rows, retaining
+the production hard-delete trigger and all 200,003 audit/tombstone rows
+(200,000 distinct hard deletions). Independent readbacks proved zero owned
+sandbox/Worker-association/template/organization rows and missing recorded
+storage keys **before** destroying the dedicated database. All owned containers,
+network and three provenance-recorded data volumes were then independently
+absent; private credential files were removed. No TRUNCATE, disabled trigger
+or retained-audit deletion was used. Initial prefixture readiness/setup failures
+remain in the V2 artifact, separate from the admitted timing epochs.
+
+V3, `pt-worker-association-20261023-v3`, corrected that owning measurement gap
+without changing source/index, dataset, HTTP workload, rates, phase sizes or
+acceptance thresholds. Every scheduled writer required exactly one
+`UPDATE ... RETURNING id,error_message` row and an independent SELECT through
+a separate pool matching the exact ID and epoch-qualified value. The same
+extra verification reads ran in every arm and count toward writer latency.
+Timer delays round upward and recheck the monotonic deadline before dispatch;
+fixed original deadlines remain, and any premature dispatch is rejected.
+
+V3 passed strict scoped acceptance: A/A p95 ratio 1.223; all 3,200 ABBA HTTP
+responses and 640 independently verified mutations accounted exactly once
+(800 additional HTTP / 160 verified mutations in A/A), zero oracle errors,
+no premature dispatch and maximum dispatch lag 31.60 ms. Queue-inclusive
+HTTP p95 was A1 5,594.07 ms / B1 5.54 ms / B2 5.52 ms / A2 5,550.68 ms.
+Writer p95, including independent readback, was A 20.81/16.85 ms versus
+B 10.05/10.71 ms. Diagnostic count buffers remained 33,410 versus 8; the
+index stayed 16 KiB. Baseline saturation and all non-fleet limits still apply.
+V3 also repeated the complete bounded/audited cleanup above: exact zero owned
+model/key readbacks before teardown, 200,003 audit/tombstones retained until
+database destruction, then independent absence of all owned containers,
+network and three volumes, with private credential files removed. V1/V2
+remain retained with their original qualification failures, not rescored.
+
+A cleanup-only `parent_id` FK-support index was created **after** the final
+comparative epoch; it is not part of this candidate or any measured HTTP epoch.
+Its separate diagnostic plans and source references are retained with the
+cleanup record. The unindexed self-FK probe scanned 33,373 buffers versus 2
+after indexing; those cleanup-only numbers did not qualify that earlier HTTP
+candidate for a hard-delete performance claim.
+
+Deletion audit migration `0153` adds nullable descriptor and bucket locators
+and updates the existing tombstone/hard-delete recording function. It changes
+neither trigger firing rules nor 30/90-day retention. Existing history remains
+NULL where those locators were never recorded; do not backfill it from today's
+storage configuration. This transactional migration creates no hot-table index.
+That audit-only correctness release did not include the then-unqualified
+parent-FK experiment.
+
+`2026-10-24-sandboxes-parent-fk-index.sql` is a separately qualified follow-on.
+It adds `sandboxes_parent_fk_idx` on `(parent_id) WHERE parent_id IS NOT NULL`.
+The self-FK's `ON DELETE SET NULL` action must find **all** children, including
+soft-deleted rows and rows in other organizations. Keep the existing
+`sandboxes_parent_idx` live-child inventory index: its `(org_id, parent_id)`
+key and live-row predicate serve a different query and cannot cover this check.
+No organization, state, runtime or deletion-state restriction belongs on the
+FK-support index; no purge/failed-start predicate or 30/90-day retention changes.
+
+Drizzle `0154`, generated from audit migration `0153`, records metadata only.
+Run the concurrent hand file against the direct endpoint, outside the
+transactional migrator, before deployment; verify `pg_index.indisvalid` and
+`indisready`. If an interrupted build leaves an invalid index, drop only that
+invalid index concurrently and rerun the hand file: `IF NOT EXISTS` will not
+repair it. Non-null parent inserts, parent changes and deletes pay the
+additional B-tree maintenance cost; null-root rows occupy no index entries.
+
+The separate FK V3 experiment admitted A/A (p95 ratio 1.050) before ABBA.
+Its one registered objective was at least 50% lower **DB DELETE+RETURNING
+round-trip p95** in both pairs, using the SQL captured from the unmodified
+production purge export. It did not measure the held-count query, asynchronous
+S3 completion, public API latency or fleet behavior.
+
+| Arm | DELETE p95 (ms) | Writer p95 including independent readback (ms) |
+|---|---:|---:|
+| A1 | 1,336.73 | 8.68 |
+| B1 | 247.72 | 10.08 |
+| B2 | 254.00 | 11.94 |
+| A2 | 1,376.88 | 9.84 |
+
+The two DELETE pairs improved 81.47% and 81.55%. Writer p95 **increased**,
+but remained inside the registered per-epoch 50 ms and paired guards; this is
+not an all-latencies-lower or statistical/global WIN claim. Every epoch kept
+20 samples, 800 verified writes and 20 independently absent sample databases.
+All 120 samples began from equivalent 200,000-row clones; all 4,800 mutation
+RETURNING/separate-SELECT oracles and native-microsecond row/child/retention/
+audit guards passed. Maximum dispatch lag was 44.001 ms, with no early, late,
+over-4-second or dropped operations. The index stayed 16 KiB; sandbox relation
+growth was 0.0053%.
+
+These were isolated five-second load windows with variable setup gaps:
+40 writes at 50 ms offsets in the first two seconds (20/s burst, 40% duty,
+8/s window average), with the purge at +500 ms. All sample and plan clones
+used native `FILE_COPY` pre/post-checkpoint completion before identical
+read-only full-row warmup and clock publication. Durability, planner, pool and
+resource settings stayed unchanged. PostgreSQL-native JSON retained timestamp
+microseconds; a committed +1 microsecond/same-millisecond child mutation was
+rejected by the same full-row validator. Prior setup/delivery-invalid attempts,
+the zero-row timestamp-bind control and diagnostic-only clone probes remain
+retained and unqualified, not rescored.
+
+Separate actual-DELETE EXPLAINs attributed 1,077.429 / 3.214 / 1,064.201 ms to
+the parent self-FK's 19 trigger calls before/with/after the index. They do not
+expose the internal RI statement's plan. The separately prepared external
+lookup is **only an analogous planner diagnostic**, not proof of that internal
+plan. Full raw epochs, all writes, plans, source bindings, controls and
+independent audit-retaining physical cleanup are retained in
+[`2026-10-24-purge-parent-fk-v3`](research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-parent-fk-v3/result.json).
 
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)

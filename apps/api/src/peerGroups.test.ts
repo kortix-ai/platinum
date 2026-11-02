@@ -5,7 +5,7 @@
 // So these tests are about a security boundary, not a data shape: what must
 // never appear on the wire matters more than what must.
 import { test, expect } from 'bun:test';
-import { buildPeerGroups, PEER_GROUP_MAX_MEMBERS, PEER_GROUP_MAX_GROUPS } from './peerGroups';
+import { buildPeerGroups, peerFleetKey, PEER_GROUP_MAX_MEMBERS, PEER_GROUP_MAX_GROUPS } from './peerGroups';
 
 const m = (id: string, orgId: string | null) => ({ id, orgId });
 
@@ -26,6 +26,37 @@ test('GROUPS NEVER MERGE ORGS — the one property that matters', () => {
   }
   expect(g.find(x => x.id === 'org_1')!.sandboxes).toEqual(['sbx_A', 'sbx_B']);
   expect(g.find(x => x.id === 'org_2')!.sandboxes).toEqual(['sbx_X', 'sbx_Y']);
+});
+
+test('cells of one org serving DIFFERENT Workers never share a group', () => {
+  // A Worker is a folder, and a celld fleet is a bucket root: the org root, or
+  // workers/<name> under it. Cells of two Workers can never form an ensemble,
+  // so peering them is traffic with no purpose — and it made each one's stop a
+  // 15 s handoff to nobody (cell_stop.go hands off whenever it has a peer).
+  const w = (id: string, worker: string | null) => ({ id, orgId: 'org_1', worker });
+  const g = buildPeerGroups([
+    w('sbx_A', 'shop'), w('sbx_B', 'shop'),
+    w('sbx_C', 'blog'),
+    w('sbx_D', null), w('sbx_E', null),
+  ]);
+  expect(g).toEqual([
+    { id: 'org_1', sandboxes: ['sbx_D', 'sbx_E'] },
+    { id: 'org_1/workers/shop', sandboxes: ['sbx_A', 'sbx_B'] },
+  ]);
+  // The org root is its own fleet, not a wildcard over the org's Workers.
+  expect(buildPeerGroups([w('sbx_A', 'shop'), w('sbx_D', null)])).toEqual([]);
+});
+
+test('a worker name cannot forge another org\'s fleet key', () => {
+  // Org ids carry no '/', worker names are [a-z0-9-]: the key is unambiguous.
+  expect(peerFleetKey('org_1', 'x')).toBe('org_1/workers/x');
+  expect(peerFleetKey('org_1', null)).toBe('org_1');
+  expect(peerFleetKey('org_1', '')).toBe('org_1');
+  const g = buildPeerGroups([
+    { id: 'sbx_A', orgId: 'org_1', worker: 'x' },
+    { id: 'sbx_B', orgId: 'org_2', worker: 'x' },
+  ]);
+  expect(g, 'two orgs with the same worker name were grouped').toEqual([]);
 });
 
 test('a lone cell authorises nothing and does not reach the wire', () => {

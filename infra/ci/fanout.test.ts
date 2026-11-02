@@ -232,13 +232,24 @@ test('a red leg on any guest deploys nothing', async () => {
   expect(r.deletes.sort()).toEqual(['sbx_0', 'sbx_1', 'sbx_2']);
 });
 
-test('an org quota refusal backs off and retries instead of failing the run', async () => {
-  const r = rig({ guests: 3, refuseExtras: 2, refusePrimary: 1 });
+test('quota refusals preserve every check, one deployment and exact guest cleanup', async () => {
+  const budget = new GuestBudget(3);
+  expect(budget.tryAcquire()).toBe(true); // the controller owns the first guest's token
+  const r = rig({ guests: 3, budget, refuseExtras: 2, refusePrimary: 1 });
   const out = await runUnit(r.pt, r.input);
+  expect(r.creates[0].refused).toBe(true);
+  expect(out.error).toBeUndefined();
   expect(out.ok).toBe(true);
-  expect(r.creates.filter(c => c.refused)).toHaveLength(5); // the first guest once, each additional guest twice
-  expect(out.guests!.every(g => !g.fallback)).toBe(true);
-  expect(r.deletes).toHaveLength(3);
+  // An additional guest may legitimately exhaust its capacity window and hand
+  // its share back. The scheduler must neither lose nor duplicate those checks.
+  const checks = r.starts.filter(s => s.cmd.includes("-W '/work/ci/p1/"))
+    .flatMap(s => jobsIn(s.cmd)).sort();
+  expect(checks).toEqual(['api-int', 'api-unit', 'gitleaks', 'go hosts/host-agent', 'go hosts/invm-agent']);
+  expect(out.jobs.map(j => j.job).sort()).toEqual(['api-int', 'api-unit', 'deploy', 'gitleaks', 'go', 'go', 'tests']);
+  expect(r.starts.filter(s => s.cmd.includes('/work/ci/p2-')).map(s => s.sbx)).toEqual(['sbx_0']);
+  const created = r.creates.flatMap(c => c.id ? [c.id] : []).sort();
+  expect(r.deletes.sort()).toEqual(created);
+  expect(budget.inUse).toBe(1);
 });
 
 test('a guest that never gets capacity hands its share back to the first guest', async () => {

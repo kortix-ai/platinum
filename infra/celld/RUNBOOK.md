@@ -353,32 +353,37 @@ before that fix shipped can still land here.
 
 ## Upgrading celld
 
-**Not a rolling operation.** celld's v0.4.0 release notes:
+**Not a rolling operation across versions that cannot share a fleet** — and
+0.3 → 0.6 is one of those twice over (peer protocol 2 → 5; the 0.5 wake-index
+format). v0.6.2 enforces it: it refuses to start while any node lease in its
+prefix is live.
 
-> A v0.3.0 fleet must stop completely before v0.4.0 is deployed. The two
-> versions cannot share a fleet because the peer tunnel protocol and large
-> Workers KV value references are incompatible.
+A fleet is one **worker folder** (`orgs/<org>/workers/<name>/`, celld's
+`nodes/` live there), so "the fleet" means every cell serving that worker, on
+every host. Rolling hosts one at a time, which is how `deploy-hosts.yml`
+correctly rolls the agent, would produce precisely the mixed fleet celld
+forbids. Per worker:
 
-A fleet is per ORG (`orgs/<org>/nodes/`), so "the fleet" means **every cell
-sandbox that org has, on every host** — not the cells on one host. Rolling
-hosts one at a time, which is how `deploy-hosts.yml` correctly rolls the agent,
-would produce precisely the mixed fleet the release notes forbid.
+1. Stop every cell of the worker. On a new host the stop runs `celld-stop`
+   first (a clean handoff); on an old one it is a crash-stop, which v0.6.2
+   recovers from — slower, not lossy.
+2. Wait more than one lease (10 s), so every node lease in the folder lapses.
+3. Recreate (or start) the cells on the new template. The first v0.6.2 node
+   upgrades the folder's alarm index once (`existing fleet wake index upgraded
+   during startup seeds=N`) and serves.
+4. Never let a v0.3.0 node of that folder boot again. The format marker cannot
+   stop an old binary; the template pin is what does.
 
-The order:
+**The data needs no migration.** Measured 2026-10-19 (MinIO, real binaries):
+v0.3.0 wrote three Durable Objects with storage, SQL rows, one fired alarm and
+one pending; after a clean stop and 12 s, v0.6.2 on the same prefix read all of
+it back, loaded the deployment v0.3.0's `celld deploy` had written, fired the
+pending alarm on time, and took new writes. Rollback is a restore of the
+stopped folder, never an old binary on an upgraded one.
 
-1. Stop every cell sandbox in the org (or fleet-wide, if upgrading everyone).
-2. Bump the tag AND the sha256 in `pt-celld.spec.json` together, and the
-   `--version` assertion beside them. `test/boot_test.sh` fails if any of the
-   three is dropped.
-3. Rebuild the template.
-4. Start the cells again.
-
-Data is not at risk across this: a cell's state is in the bucket under
-`orgs/<org>/`, and a stopped cell has already replicated. What IS at risk is
-running the two versions concurrently, which is why step 1 is not optional.
-
-v0.4.0 has been verified against this integration — the full live suite passes
-10/10 against it — so the bump itself is expected to be uneventful.
+**Template:** bump the tag, the sha256 and the `--version` assertion in
+`pt-celld.spec.json` together (`test/boot_test.sh` fails if any is dropped),
+then rebuild. Re-run `verify/workers-parity/live.sh` against the environment.
 
 ## Would the L1/L2 CAS cache make cell spawns faster? No.
 
@@ -428,67 +433,22 @@ What WOULD move these numbers, in order of how cheap they are:
 
 ## I deployed a new worker and the cells still run the old one
 
-Expected on celld 0.3.0, and not a fault.
+On celld 0.6 they do not, for long: every node polls `deploy/current.json`
+every `CELLD_DEPLOY_POLL_S` (30 s) and adopts a new version in place — requests
+in flight finish on the old deployment, new ones use the new one, Durable
+Objects move at safe points. Allow 30 s.
 
-celld loads a deployment **at process start**. A Platinum `sandbox.stop` is
-`pauseAndSave` — a memory snapshot — and `sandbox.start` restores it, so the
-guest RESUMES with celld's process exactly where it was. It never re-reads
-`deploy/current.json`, so a stop/start is not a restart and the new version is
-not picked up.
+If a cell still serves the old bundle after a minute:
 
-Measured on dev 2026-08-30: after deploying version `5508bbb4` and
-stop/starting the sandbox, the cell still served `226cef93`. A sandbox created
-fresh at the same moment served `5508bbb4` immediately.
-
-**Amended 2026-09-06/07 — the version is bound per NODE, and a host runs more
-than one, so a stale deploy is intermittent rather than absent.**
-
-Measured, with a marked bundle: activating a version does not change what an
-already-running cell serves; `celldctl deploy --target platinum --restart`
-rolls the cells the activate call names, one at a time, and after the roll they
-serve the new one — `7852fd19` reached a running cell only that way.
-
-The part that makes this confusing in practice: which cells are affected looks
-random. On dev, with `5ae58c50` ACTIVE on the `pi-agent` worker and it being the
-only cell on that worker, a session's cell served the previous script while
-cells created through the API minutes earlier and later served the new one —
-same host, same org, same worker. The split is perfectly reproducible by WHO
-created the cell, and every difference that can be tested from outside was
-ruled out one at a time: the name (a probe named exactly like a session box
-served the new script), the body shape, the disk size the session asks for,
-the host, the org, the ordering against the deploy, and the key — asked from
-inside the API container, the Kortix credential reports the same org and the
-same ACTIVE version this one does.
-
-The likeliest remaining account is that a host runs several celld nodes, each
-holding whatever it loaded at process start, and that the two callers are
-landing on different ones for a reason not visible through the API. It is not
-confirmed. `--restart` reaches the nodes that currently HOLD a named cell; a
-node holding none is not named, stays up, and would serve its old script to the
-next cell placed there, which fits — but so would other explanations, and this
-one should be settled from the host side before it is relied on.
-
-So the deploy's own success says nothing about what a session will run. Verify
-by asking a cell for a field only the new bundle answers, and if it is wrong,
-roll again with a cell alive on the stale node.
-
-**How to tell which version a cell is serving** without guessing: request a
-path only the new script handles. The old one answers it too (a Worker's
-default export usually forwards unknown paths onward), so a stale deployment
-looks like a wrong-shaped response rather than a 404 — which is exactly how
-this was found.
-
-**To roll a new worker out:** recreate the sandboxes. Deleting and creating is
-safe for a cell in a way it is not for a microVM — the cell's state is in
-`orgs/<org>/`, not the rootfs, so a fresh cell reads its data back. The
-sandbox id changes, which changes the celld node id (`cellNodePrefix`), and a
-node that has gone away expires out of `nodes/` on its own.
-
-**For a fleet you cannot recreate**, celld 0.4.0 lists "nodes can adopt a new
-deployment without restarting" as a new feature — which is itself the
-confirmation that 0.3.0 does not. See "Upgrading celld" above; it is not a
-rolling upgrade, and the version pin exists for that reason.
-
-This is the operative constraint for anything session-shaped running on cells:
-**shipping a new bundle does not reach running sessions.** Plan a deploy as a
-recreate, or plan for the upgrade.
+- **Is it a v0.3.0 cell?** Cells created on the old template run the old
+  binary until recreated, and 0.3.0 loaded a deployment only at process start
+  (that was this section's whole subject before the upgrade). Check the
+  template the sandbox was created from.
+- **Was the pointer moved?** `pt worker get <name>` shows the active version;
+  `celld deploy` moves both `deploy/<script>/current.json` and
+  `deploy/current.json`, and a deploy of a *service target* moves the latter
+  too — deploy the main app last.
+- **How to tell which version a cell is serving** without guessing: request a
+  path only the new script handles. A stale deployment looks like a
+  wrong-shaped response rather than a 404 (a default export usually forwards
+  unknown paths onward), which is how this was first found.

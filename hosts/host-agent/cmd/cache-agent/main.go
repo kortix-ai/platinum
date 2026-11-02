@@ -591,6 +591,9 @@ type controlPlaneConfig struct {
 	// lastInsight is when the content profile last reached the control
 	// plane. It rides one beat in insightEvery, not all of them.
 	lastInsight time.Time
+	// gc is the runtime's GC cost and heap headroom (runtimestats.go). Nil in
+	// tests that build a config by hand; the beat then omits those fields.
+	gc *gcPressure
 	// peers is the region's ring with a grant bound to this node, from the
 	// heartbeat; self is this node's endpoint as the ring names it.
 	peers *regionalcache.Manager
@@ -651,7 +654,7 @@ func controlPlaneConfigFromEnv() (*controlPlaneConfig, error) {
 		storage:           storageGuardFromEnv(),
 		filesystemTotal:   filesystemTotalBytes,
 		interval:          5 * time.Second, failClosedAfter: 30 * time.Second,
-		peers: regionalcache.NewManager(nil),
+		peers: regionalcache.NewManager(nil), gc: newGCPressure(),
 	}, nil
 }
 
@@ -814,6 +817,11 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		// keeps it as node_capacity_bytes so drift between the registry row
 		// and node reality is observable instead of silent.
 		"capacity_bytes": st.CapacityBytes,
+	}
+	if c.gc != nil {
+		for k, v := range c.gc.fields() {
+			heartbeat[k] = v
+		}
 	}
 	// The SIZE of the filesystem holding the cache, alongside its free space.
 	// On a node that owns its whole filesystem the control plane bounds a

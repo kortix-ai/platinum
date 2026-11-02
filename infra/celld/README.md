@@ -6,7 +6,93 @@ inside it are one tenant's own cells, which already trust each other. celld's do
 explicit that it is *"not safe for hostile multi-tenant use"* — so **never put two orgs
 on one celld node.**
 
-Verified end-to-end on dev, 2026-08-27, against celld v0.3.0.
+Runs **celld v0.6.2**. Measured on dev's cloud-hypervisor hosts 2026-10-19 with
+`verify/workers-parity` — one Worker exercising every binding and runtime API
+celld ships (KV incl. >1 MiB values, R2 incl. multipart and ranges, D1, Durable
+Objects incl. SQL, RPC, alarms, facets and hibernating WebSockets through the
+edge, Queues with a dead-letter queue, Workflows, Dynamic Workers with Tail
+Workers and CPU limits, service bindings, static assets, cron, outbound fetch
+and raw TCP): **102 of 104** claims passed on hosts still running the old
+gateway, and the two that did not were both R2 deletes, which need the gateway's
+DeleteObjects support in this same change. Against the new gateway path
+(locally, MinIO): **104 of 104**.
+
+## Containers and the Sandbox SDK run in the cell
+
+`pt-celld` ships a container engine (Debian's `docker.io`, plus the guest kernel
+modules nested containers need) and `celld-boot.sh` starts it before celld, so a
+Durable Object's `ctx.container`, `@cloudflare/containers` and the Cloudflare
+Sandbox SDK work as upstream documents. Measured on a dev cell, 2026-10-19:
+
+| | |
+|---|---|
+| Containers example, first request (image load + fence + start) | 6.4 s |
+| …the same container, warm | 168 ms |
+| Sandbox SDK: `exec`, `writeFile`/`readFile`, `startProcess` + `listProcesses`, a second sandbox | all pass; 25 s cold (225 MB image), 0.2–0.6 s warm |
+| a container connecting to the host's S3 gateway, the node's `:8090`, the host | **refused** (celld's nftables fence) |
+| a container connecting to the Internet | connects |
+
+The engine shares the microVM's kernel, which is the tenant's own boundary —
+the same trust as Docker in any Platinum sandbox — and celld's fence keeps
+containers off 10/8 (the gateway, peers, the host). `CELLD_CONTAINERS=0` keeps
+the engine off.
+
+## Workers are Cloudflare Workers, deployed with stock celld
+
+Since 0.4 celld serves KV, R2, Queues, Workflows, D1, the Cache API and
+HTMLRewriter natively, and since 0.5–0.6 Containers, Dynamic Workers, Python
+Workers and facets. The JS shim this directory used to carry for v0.3.0
+(`bindings/`, `build.mjs`, `.platinum-build/`) is gone: a project deploys with
+its own `wrangler.jsonc`, unmodified.
+
+```bash
+pt worker deploy ./my-worker            # runs `celld deploy` for you
+# or, by hand, with any celld tooling:
+eval "$(pt worker credentials my-worker --env)"   # exports CELLD_BUCKET and S3_ENDPOINT too
+celld deploy ./my-worker
+celld r2 list my-bucket
+celld cell list
+```
+
+**The endpoint should not go through Cloudflare.** Cloudflare caps a request
+body near 100 MB (a container image), and it gunzips an object stored with
+`Content-Encoding: gzip` for celld, which never asks for gzip, and drops the
+length. Caddy's default `reverse_proxy` transport does the same gunzip. So an
+environment sets `PT_WORKER_STORAGE_URL` to a DNS-only hostname whose Caddy
+site serves only `/v1/worker-storage`, with no `encode` and
+`transport http { compression off }`, proxying to `PT_WORKER_STORAGE_PORT`:
+a listener for worker storage alone, because the API listener refuses any body
+over 128 MiB and `celld deploy` PUTs a container image whole. Dev runs
+`https://worker-storage-dev.platinum.dev`, added 2026-10-20 in the
+hand-managed `/etc/caddy/Caddyfile` (backup `Caddyfile.bak-pre-worker-storage-*`).
+Measured there: a 150 MB put took 19 s, and a gzip object came back byte for
+byte with its `contentEncoding`. Without it the endpoint is the API origin:
+through Cloudflare the CP decodes such an object itself, so the length is exact
+(`cf-ray` present, #1802), and marks answers `no-transform`.
+
+Python Workers deploy the same way (`main: src/entry.py`, the `python_workers`
+flag, packages vendored by `pywrangler sync`): `celld deploy` embeds Pyodide
+0.28.3 in the bundle, so the guest needs nothing. Measured on a dev cell,
+2026-10-19, with upstream's example: BeautifulSoup under Pyodide summarised a
+page in 6.8 s cold (the interpreter's first boot) and the KV read back took
+160 ms.
+
+`pt worker credentials` mints a short-lived S3 credential for ONE worker's
+folder (`orgs/<org>/workers/<name>/`); `/v1/worker-storage` is an S3 endpoint
+fenced exactly like the host's cell gateway (`apps/api/src/workerStorage.ts`).
+So everything `celld deploy` does — bundling, assets, queue consumer
+attachments, crons, Python and Wasm modules, the compare-and-swap on the
+pointer — happens exactly as on a self-hosted fleet. Running cells adopt the
+new version within 30 s, without a restart.
+
+**A Worker's values are `vars` in its wrangler config.** celld 0.5+ refuses to
+start with any `CELLD_VAR_*` in its environment (the v0.3.0 per-node override),
+so the API refuses them at create (`runtime_env_removed`) rather than letting a
+cell crash-loop — for a template whose pinned celld is 0.5+ (read from its
+build spec), so a cell still on a v0.3.0 template keeps reading them. There is
+no per-cell value any more: a fleet runs one deployment. A value that differs
+per cell belongs in a separate Worker — a folder per session, deployed with its
+`vars` — or in the request.
 
 ## OFF BY DEFAULT
 
@@ -122,9 +208,9 @@ why it defaults to false.
 
 
 ```bash
-curl -X POST "$PT_API_URL/v1/sandboxes" \
-  -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' \
-  -d "{\"image\": $(cat pt-celld.spec.json), \"exposed_ports\": [8080]}"
+pt worker deploy ./my-worker
+pt sandbox create -t pt-celld --runtime cell --worker my-worker
+pt sandbox expose <id> 8080
 ```
 
 **No credentials in the request.** The host mints this sandbox its own S3
@@ -133,16 +219,29 @@ holds the provider key and applies the org's prefix to every request. See
 [CREDENTIALS.md](CREDENTIALS.md) — passing raw `AWS_*` in `envVars` hands the
 sandbox the whole bucket, which is what that gateway exists to stop.
 
-Then deploy an application to the same bucket prefix — a node with no deployment exits
-with `read s3://.../deploy/current.json: no such key`, which is correct, not a fault:
+Deploy before (or after) creating the cell: a node with no deployment logs
+`read s3://.../deploy/current.json: no such key` and serves once one lands.
+The gateway roots the cell at its worker's folder; the guest addresses its
+namespace from the root and never learns that a prefix exists.
 
-```bash
-celld deploy . --bucket s3://YOUR-BUCKET/orgs/<org_id> \
-  --endpoint https://s3.fr-par.scw.cloud --region fr-par
-```
+Re-run the whole claim set on an environment with
+`verify/workers-parity/live.sh` (deploy, cell, every claim through the edge,
+stop/start, durability across the cold boot).
 
-The gateway scopes the prefix per org; the guest addresses its namespace from
-the root and never learns that a prefix exists.
+`verify/workers-parity/dist.sh` covers where a Worker's objects live. On Dev
+on 2026-10-23, it ran with three cells, idle eviction at 30 s, and 300 objects
+created through one cell:
+
+- The objects started 301/0/0 and spread to 178/64/92 in 63 s.
+- A fourth cell took its share in 21 s (83/64/76/80).
+- The cell holding the most was killed. Every object answered again with its
+  state within 9.1 s of the kill command returning.
+- Afterwards, all 300 objects read correctly through every surviving cell.
+
+Durable writes measured from the host took 27 ms (p50) on one cell, where the
+bucket confirms them, and 28 ms (p50, 84 ms p99) on four cells, where a
+follower does. The floor is the follower's fsync inside the guest: celld's
+`log_append_serve` line shows `entry_fsync_us` at a 12 ms median.
 
 See [RUNBOOK.md](RUNBOOK.md) for the failure modes and what each one looks like
 from the outside.
@@ -229,58 +328,56 @@ Every one of these was a real failure during the spike.
    log. This is the single most expensive mistake available here.
 7. **The fd limit caps residency.** celld reads `ulimit -n` at startup: 4096 fds means it
    refuses to hold more than ~512 cells. `CELLD_NOFILE` raises it.
+8. **One working directory per node, stable across restarts** (`CELLD_WATCH`). celld's
+   default is `$TMPDIR/celld-<pid>`, so every supervisor restart orphaned the last one's
+   SQLite cache and follower fragments, which upstream says to keep.
+9. **A restart waits out a whole lease.** The first wait is `CELLD_TTL_MS` (10 s) plus a
+   second, doubling to four leases: upstream's supervisor contract, because a node
+   restarted inside its predecessor's lease races that lease's authority.
+10. **A host stop is not a crash.** The host runs `celld-stop` in the guest first:
+    `handoff` (SIGTERM — prove writes, final snapshot, release ownership to a peer) for a
+    paired cell, `preserve` (`POST /shutdown?handoff=preserve`, keep ownership for the
+    same node's restart) for a cell alone. Measured: handoff with no peer sits out its
+    no-progress window, 15 s on every stop; preserve exits in 0.24 s and the restart
+    serves in 1.7 s with every acknowledged write present. The stop marker it drops keeps
+    the supervisor from restarting the node mid-stop.
+11. **Hosts older than this template inject six `CELLD_VAR_PT_S3_*`** (the retired R2 shim's
+    credential) and celld 0.5+ refuses to start with any `CELLD_VAR_*`; the script drops
+    exactly those six, and leaves a user's own to fail loudly.
 
 ## The celld version is pinned, and that is load-bearing
 
-`pt-celld.spec.json` installs **celld v0.3.0**, verified by sha256
-(`25385ab5…`) and asserted again from the binary's own `--version`. All three
-fail the BUILD rather than surfacing later.
+`pt-celld.spec.json` installs **celld v0.6.2**, verified by sha256 of the
+extracted binary (`0c9ef440…`, the `.gz` matches GitHub's published asset
+digest) and asserted again from the binary's own `--version`. All three fail
+the BUILD rather than surfacing later. `test/boot_test.sh` fails if the pin,
+the checksum or the assertion is removed.
 
-It used to install `releases/latest`, and **v0.4.0 is already published** — so
-the first template build would have shipped a version nobody had verified, into
-the tenant boundary, with no change in this repo.
+celld is **pre-1.0**, and 0.3 → 0.6 broke three things this integration
+depended on, none of which a version bump alone would have surfaced:
 
-Everything measured in these documents is version-specific, and celld is
-**pre-1.0**, where none of it is API:
+- **`CELLD_VAR_*` stops the node.** Any variable with that prefix (and a list
+  of removed names: `CELLD_OUTPUT_GATE`, `CELLD_STORAGE_PROBE`, …) makes celld
+  exit at startup, `--version` included. The host injected six for the R2 shim
+  and users set their own; see `cellStorage.ts` `CELLD_REMOVED_ENV_KEYS`.
+- **R2 `delete()` is S3 DeleteObjects**, as are KV blob sweeps, facet deletes
+  and LTX/node-log GC. The host gateway refused `POST ?delete` outright; it now
+  scopes every `<Key>` in the body with the path fence's own rules.
+- **A ranged GET is a startup gate** (celld's storage probe requires 206 +
+  `Content-Range`). The gateway forwards Range unchanged, so this held — but it
+  is a boot gate now, not a feature.
 
-- the payload signature style the gateway assumes (a real hex SHA-256 per
-  request, never `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`);
-- the exact strings the live tests grep for — `fleet acks enabled`,
-  `acks ride the bucket`, `gray follower … evicted`;
-- the `--advertise` and `--internal-listen` flags `celld-boot.sh` passes;
-- the write-all/ack-all tier and its 400 ms eviction backstop.
+Also changed, and handled: the public health path is
+`/.well-known/celld/health`; a deployment is adopted in place (no restart);
+SIGTERM is a real handoff; restarts must wait a lease.
 
-A second reason to pin, specific to this design: two hosts building the
-template at different times would otherwise get different celld versions, and
-an org's cells on those hosts share one fleet. Different protocol versions in
-one distributed log is not a risk worth taking for a convenience.
-
-**celld says so itself.** The v0.4.0 release notes, published 2026-08-28:
-
-> A v0.3.0 fleet must stop completely before v0.4.0 is deployed. The two
-> versions cannot share a fleet because the peer tunnel protocol and large
-> Workers KV value references are incompatible.
-
-That is the exact hazard, stated by the vendor. An unpinned template makes it
-reachable by ordinary operation: rebuild the template after a celld release and
-cells created before and after it share one org fleet while speaking
-incompatible peer-tunnel protocols. Pinning makes a template rebuild
-reproducible, which is what removes it.
-
-**Moving to a newer celld is a deliberate change**: bump the tag and the
-checksum together, re-run the live suite, and re-check the strings above.
-`test/boot_test.sh` fails if the pin, the checksum or the assertion is removed.
-
-**v0.4.0 is already verified against this integration** — the full live suite
-passes 10/10 against it: the conditional-write storage probe through the
-gateway, the payload signature style, every degrade string the tests grep for,
-the `--advertise` / `--internal-listen` flags, and the ack-tier behaviour. So
-the upgrade is a version bump, not a re-engineering job.
-
-What it is NOT is a rolling one. Because the two versions cannot share a fleet,
-**every cell in an org must be stopped before any of them runs the new version**
-— a host-at-a-time roll would produce exactly the mixed fleet the release notes
-forbid. Plan it as a stop, upgrade, start; see RUNBOOK.md.
+**Upgrading a worker from v0.3.0 is stop-all, per worker folder.** The peer
+protocol went 2 → 5 and v0.6.2 refuses to start while any node lease in the
+prefix is live, so no v0.3.0 and v0.6.2 node may share a `workers/<name>`
+folder. Stop every cell of the worker, wait > 10 s (leases lapse), recreate
+them on the new template. The data needs no migration: v0.6.2 reads v0.3.0's
+LTX, ownership and deploy records, and migrates the alarm index once at first
+start. See RUNBOOK.md.
 
 ## Host-loss recovery for a cell is a fresh boot, not a restore
 
@@ -335,27 +432,19 @@ Run against Development 2026-08-30, real cells on `em-hungry-lewin`:
 | c | DO state survives STOP then START | **n=9 preserved** (`stoppedAt 17:41:30`, `startedAt 17:42:02`) |
 | d | the cell can call OUT | **`{"ok":true,"status":200,"ms":49}`** to example.com, 114 ms to api-dev |
 
-### Two things that reading (c) too fast would get wrong
+### What changed since this was measured
 
-**A Platinum stop/start is a PAUSE/RESUME, not a reboot.** `sandbox.stop` runs
-`pauseAndSave`, which writes a memory snapshot; `sandbox.start` restores it. So
-(c) proves the product-level property — a resumed session keeps its data — but
-it does NOT prove the state was reconstructed from object storage. That is a
-different property, and it is proven elsewhere in these documents by the
-acked-write tests (200/200 survive a SIGKILL of the acking node).
+(c) was measured when a stop was a memory snapshot, so it proved the product
+property (a resumed session keeps its data) without proving that state came
+back from object storage. A cell's stop is now **disk-only** (`pause.go`): every
+start is a cold boot that reads the cell back from the bucket, and
+`verify/workers-parity/live.sh` checks exactly that — a marker written to KV,
+R2, D1 and a Durable Object before the stop, read after the start.
 
-**A redeploy is therefore NOT picked up by an existing cell.** celld loads a
-deployment at process start, and a pause/resume never restarts the process.
-Measured: after deploying version `5508bbb4` and stop/starting the sandbox, the
-cell still served `226cef93` — the old script, which forwards every path to the
-Counter, so `/egress` came back as a counter reading. A FRESH sandbox
-cold-booted the same instant served the new one immediately.
-
-For anyone running pi-worker on cells this is the operative fact: **shipping a
-new agent bundle does not reach running sessions.** Recreate the sandbox, or
-move to celld 0.4.0, whose release notes list "nodes can adopt a new deployment
-without restarting" as a new feature — which is itself confirmation that 0.3.0
-does not.
+And a redeploy now reaches running cells: celld 0.6 polls the pointer and
+adopts a new version in place within 30 s (requests in flight finish on the
+old one). On v0.3.0 it did not, and a session kept serving the bundle it booted
+with.
 
 ### Reaching a cell from outside on dev
 
@@ -391,14 +480,38 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
 ## Known ceilings
 
 - ~~**No cross-VM fleets.**~~ **Solved.** `internal/l2iso` now carries a peer
-  allowlist the control plane fills from `src/peerGroups.ts` (same org, both
-  `runtime='cell'`, both running, same host). Proven at 1,051 writes/s with zero
+  allowlist the control plane fills from `src/peerGroups.ts` (same org, same Worker,
+  both `runtime='cell'`, both running, same host). Proven at 1,051 writes/s with zero
   ack-tier degradation and zero loss across an owner kill.
 - **Guest egress concurrency.** ~300 cells uploading LTX segments at once exhausted the
   guest's egress path (`Generic S3 error … retry_timeout:30s`). One connection is fast
-  (0.57 ms TCP); concurrency is the limit.
-- **Code rollout needs a restart.** A running node keeps serving its old deployment after
-  `celld deploy`; data survives the restart, but the process must be recycled.
+  (0.57 ms TCP); concurrency is the limit. It is the host's uplink, not the gateway
+  (2026-10-20, dev, 48 x 5 MiB to Scaleway): from the host 52-62 MiB/s direct and
+  56-58 MiB/s through the gateway; from a Worker's `R2.put` in a cell 60-100 MiB/s, the
+  slowest part 4 s at 64 in flight. A 5 MiB part reaches celld's 30 s deadline only with
+  ~300 in flight (`TestCellS3LiveThroughputOverhead`, run on a host).
+- ~~**Code rollout needs a restart.**~~ **Gone with celld 0.6:** a node adopts a new
+  `deploy/current.json` within `CELLD_DEPLOY_POLL_S` (30 s), in place.
+- **No per-cell values.** A fleet runs one deployment, so `vars` are per Worker. A
+  value that differs per cell — a session id, a token — needs its own Worker, or the
+  request.
+- **Container images ride the deploy, whole.** `celld deploy` uploads each image as one
+  `deploy/images/<key>.tar` PUT. Cloudflare refuses a request body over ~100 MB (api-dev,
+  2026-10-19: 120 MB → 413, 90 MB passes), and the API listener one over 128 MiB, so an
+  image deploys only through `PT_WORKER_STORAGE_URL` and its own listener
+  (`PT_WORKER_STORAGE_PORT`, up to 5 GiB). Through them on dev (2026-10-21) the Sandbox
+  SDK example's image (`cloudflare/sandbox:0.12.9`, a 593 MB tar) uploaded in 18 s with the
+  CP's memory flat. A cell's first `exec` took 28 s, loading the image and starting the
+  container, then 0.3 s; files, a background server and a second sandbox all worked.
+  An environment without the two still fails above ~100 MB at the upload.
+- **Reads through the endpoint carry their length.** celld's S3 client refuses a GET
+  with no `Content-Length`, and Bun sends a streamed body chunked whatever header is set.
+  So the endpoint reads a body of up to 64 MiB whole (every `celld deploy` reads the
+  previous manifest back) and a larger one into the `PUT /files` spool on the CP's disk
+  (`PT_FILE_UPLOAD_SPOOL_DIR`, at most `PT_FILE_UPLOAD_SPOOL_BYTES`, 4 GiB, at once), and
+  sends it from there with its length; a full spool answers `SlowDown`, which celld
+  retries. Only an object larger than the whole spool streams without a length: read it
+  in ranges, each sized by its range.
 
 ## The application-side trap
 

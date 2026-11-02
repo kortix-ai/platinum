@@ -29,17 +29,42 @@ set -euo pipefail
 : "${PT_VSOCK_RPC_TOKEN:?need PT_VSOCK_RPC_TOKEN = the CP PT_VSOCK_PROXY_TOKEN}"
 : "${PT_CP_IP:?need PT_CP_IP = control-plane IP allowed to reach :18048}"
 
-VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
-VSOCK_KEY=/etc/platinum/tls/host-vsock.key
-mkdir -p /etc/platinum/tls
+# PT_VSOCK_TLS_DIR / PT_NFTABLES_CONF: test seams only (host.env hard-codes the paths).
+TLS_DIR="${PT_VSOCK_TLS_DIR:-/etc/platinum/tls}"
+NFT_CONF="${PT_NFTABLES_CONF:-/etc/nftables.conf}"
+VSOCK_CERT="$TLS_DIR/host-vsock.crt"
+VSOCK_KEY="$TLS_DIR/host-vsock.key"
+mkdir -p "$TLS_DIR"
 
 # 1. Cert — idempotent: keep an existing one so re-runs don't churn the CP trust
-# bundle. SAN MUST list every IP the CP might dial :18048 on, or TLS fails
-# ERR_TLS_CERT_ALTNAME_INVALID and the host is silently excluded.
+# bundle, but ONLY while its SAN still covers every IP the CP might dial :18048 on
+# (public IP, 127.0.0.1, PT_INTERNAL_IP). A missing one fails TLS with
+# ERR_TLS_CERT_ALTNAME_INVALID and the host is silently excluded — e.g. a re-run
+# that adds HOST_IP for a private/tailnet CP must reach the SAN, so then the cert
+# is regenerated (and re-POSTed in step 3).
+cert_san_ips() {
+  openssl x509 -in "$VSOCK_CERT" -noout -text 2>/dev/null \
+    | grep -oE 'IP Address:[0-9a-fA-F.:]+' | sed 's/^IP Address://'
+}
+PUBIP="${PUBLIC_IP:-$(curl -fsS --retry 3 https://api.ipify.org 2>/dev/null || echo)}"
+WANT_IPS=()
+[ -z "$PUBIP" ] || WANT_IPS+=("$PUBIP")
+WANT_IPS+=(127.0.0.1)
+# The one-command installer's explicit HOST_IP is both PUBLIC_IP and PT_INTERNAL_IP — list it once.
+if [ -n "${PT_INTERNAL_IP:-}" ] && [ "$PT_INTERNAL_IP" != "$PUBIP" ]; then WANT_IPS+=("$PT_INTERNAL_IP"); fi
+REGEN=""
 if [ ! -s "$VSOCK_CERT" ] || [ ! -s "$VSOCK_KEY" ]; then
-  PUBIP="${PUBLIC_IP:-$(curl -fsS --retry 3 https://api.ipify.org 2>/dev/null || echo)}"
+  REGEN="no cert yet"
+else
+  HAVE_IPS=" $(cert_san_ips | tr '\n' ' ')"
+  for ip in "${WANT_IPS[@]}"; do
+    case "$HAVE_IPS" in *" $ip "*) ;; *) REGEN="${REGEN:+$REGEN, }SAN lacks $ip" ;; esac
+  done
+fi
+if [ -n "$REGEN" ]; then
   [ -n "$PUBIP" ] || { echo "setup-vsock-rpc: could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
-  SAN="IP:$PUBIP,IP:127.0.0.1${PT_INTERNAL_IP:+,IP:$PT_INTERNAL_IP}"
+  SAN=""
+  for ip in "${WANT_IPS[@]}"; do SAN="${SAN:+$SAN,}IP:$ip"; done
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
     -subj '/CN=platinum-host-vsock-proxy' \
@@ -47,23 +72,23 @@ if [ ! -s "$VSOCK_CERT" ] || [ ! -s "$VSOCK_KEY" ]; then
     -addext "subjectAltName=$SAN" \
     -days 825
   chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
-  echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $SAN)"
+  echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $SAN; reason: $REGEN)"
 else
-  echo "setup-vsock-rpc: keeping existing $VSOCK_CERT"
+  echo "setup-vsock-rpc: keeping existing $VSOCK_CERT (SAN already covers ${WANT_IPS[*]})"
 fi
 
 # 2. Firewall :18048 to the CP IP only. platinum_filter is built by 01-bootstrap;
 # put the rules in a dedicated chain we flush each run (idempotent even if PT_CP_IP
 # changed). Insert the jump BEFORE any default-deny in the input chain, else the
-# probe SYN is dropped first → proxy_reachable=false. Re-persist /etc/nftables.conf
-# (01-bootstrap wrote a static base-only one; these runtime rules would be lost on
-# reboot otherwise).
+# probe SYN is dropped first → proxy_reachable=false.
 nft list chain inet platinum_filter input >/dev/null 2>&1 \
   || nft add chain inet platinum_filter input '{ type filter hook input priority 0; policy accept; }'
 nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
   && nft flush chain inet platinum_filter vsock_rpc \
   || nft add chain inet platinum_filter vsock_rpc
-if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
+# grep without -q in these pipelines: -q exits on the match, nft dies of SIGPIPE, and
+# pipefail turns a hit into a miss (a second jump, or a dropped base ruleset).
+if ! nft list chain inet platinum_filter input | grep 'jump vsock_rpc' >/dev/null; then
   drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1 || true)
   if [ -n "$drop_h" ]; then
     nft insert rule inet platinum_filter input handle "$drop_h" tcp dport 18048 jump vsock_rpc
@@ -73,11 +98,76 @@ if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
 fi
 nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
 nft add rule inet platinum_filter vsock_rpc drop
-{ printf '#!/usr/sbin/nft -f\nflush ruleset\n'; nft list ruleset; } > /etc/nftables.conf
-chmod 600 /etc/nftables.conf
-nft -c -f /etc/nftables.conf >/dev/null 2>&1 \
-  && echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted /etc/nftables.conf" \
-  || echo "setup-vsock-rpc: WARN /etc/nftables.conf failed validation — check before reboot"
+
+# Persist the same rules for boot as a marked block at the top of $NFT_CONF,
+# rewritten on each run. Only Platinum's own table goes in the file: never
+# `flush ruleset` (it would wipe Docker's and Tailscale's rules on a reload) and
+# never a dump of the live ruleset (on a host running Docker or Tailscale it holds
+# iptables-nft rules that `nft -f` refuses at boot, so nftables.service fails and
+# none of these chains come back: :18048 open to the internet, no forward chain
+# for egress policy). The file is applied with `nft -f` and merges into live
+# state: the block declares the chains it needs, flushes only vsock_rpc, and its
+# input chain starts with the jump, so the base ruleset's default-deny, appended
+# to the same chain below it, comes after the jump.
+BEGIN_MARK='# BEGIN pt-vsock-rpc (managed by setup-vsock-rpc.sh)'
+END_MARK='# END pt-vsock-rpc'
+BASE_NFT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/nftables-base.nft"
+rest=""
+if [ -f "$NFT_CONF" ]; then
+  rest=$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+    $0 == b { skip = 1; next }
+    skip && $0 == e { skip = 0; next }
+    !skip' "$NFT_CONF" | sed '1{/^#!/d;}')
+fi
+# A file an older version of this script wrote: a live-ruleset dump, whose
+# vsock_rpc chain sits outside the markers. Replace it with the base ruleset when
+# this host runs it (01-bootstrap.sh), else with the block alone. The dump itself
+# says so: after a reboot on that file nftables.service failed, so the live input
+# chain lacks the base default-deny even on a host that had it.
+if grep -qE '^[[:space:]]*chain vsock_rpc' <<<"$rest"; then
+  if [ -f "$BASE_NFT" ] && { grep -q 'ct state new drop' <<<"$rest" \
+       || nft list chain inet platinum_filter input 2>/dev/null | grep 'ct state new drop' >/dev/null; }; then
+    rest=$(sed '1{/^#!/d;}' "$BASE_NFT")
+    echo "setup-vsock-rpc: replaced a dumped ruleset in $NFT_CONF with $(basename "$BASE_NFT")"
+  else
+    rest=""
+    echo "setup-vsock-rpc: dropped a dumped ruleset from $NFT_CONF"
+  fi
+fi
+# Another file's `flush ruleset` (the distro default has one) would wipe the
+# block above it and other software's rules; keep it as a comment.
+rest=$(sed -E 's/^([[:space:]]*)flush ruleset/\1# flush ruleset  (disabled by setup-vsock-rpc.sh: keeps other tables)/' <<<"$rest")
+tmp="$NFT_CONF.pt-new"
+{
+  printf '#!/usr/sbin/nft -f\n%s\n' "$BEGIN_MARK"
+  cat <<NFT
+table inet platinum_filter {
+    chain vsock_rpc {
+    }
+    chain input {
+        type filter hook input priority 0; policy accept;
+        tcp dport 18048 jump vsock_rpc comment "pt-vsock-rpc"
+    }
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+    }
+}
+flush chain inet platinum_filter vsock_rpc
+table inet platinum_filter {
+    chain vsock_rpc {
+        ip saddr $PT_CP_IP accept
+        drop
+    }
+}
+NFT
+  printf '%s\n' "$END_MARK"
+  [ -z "$rest" ] || printf '%s\n' "$rest"
+} > "$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$NFT_CONF"
+nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
+  && echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted $NFT_CONF" \
+  || echo "setup-vsock-rpc: WARN $NFT_CONF failed validation — check before reboot"
 
 # 3. Auto-trust: hand the cert to the CP so it trusts this host LIVE — no manual
 # PEM append, no CP restart (the CP's /vsock-cert endpoint appends it + reloads the

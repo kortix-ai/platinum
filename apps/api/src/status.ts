@@ -9,7 +9,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
-import { hostHealthGate, ramAllocRatio } from './scheduler';
+import { hostHealthGate, ramAllocRatioSql } from './scheduler';
 
 export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
@@ -20,6 +20,17 @@ export type Component = { key: string; name: string; status: Level; detail: stri
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fork','sandbox.restore_from_backup')`;
 
 // Live status from current truth. Order: API, provisioning, then one row per region.
+// A host the compute component counts as KNOWN (so not ready means affected).
+// An operator's drain — state 'draining' from the drain endpoint or the
+// host-state route, for maintenance or a placement change — on a host that is
+// still heartbeating is a decision, not damage: its sandboxes run, new ones go
+// elsewhere. Counting it put "Degraded performance · some hosts affected" on the
+// PUBLIC page for a routine drain (2026-10-30, the fast host drained for its
+// slow creates). A draining host that stops heartbeating counts again (a host
+// is down), and quarantined / lost always count: those are faults.
+export const COUNTED_HOST = sql`state <> 'gone'
+  AND NOT (state = 'draining' AND last_heartbeat > now() - interval '60 seconds')`;
+
 export async function computeComponents(): Promise<Component[]> {
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
@@ -56,11 +67,11 @@ export async function computeComponents(): Promise<Component[]> {
   // to have one predicate, not two that must be kept in sync by hand — the
   // scheduler is the authority on what it will actually place on.
   const f = ((await db.execute(sql`
-    SELECT count(*) FILTER (WHERE state <> 'gone')                                                    AS known,
+    SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
                               AND (cpu_total - cpu_allocated) > 0
-                              AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) > 0
+                              AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) > 0
                               AND (disk_total_gb - disk_allocated_gb) > 0
                               AND ${hostHealthGate()}) AS placeable
       FROM hosts
@@ -167,24 +178,35 @@ async function getUptime(component: string, days = 90): Promise<{ uptime_pct: nu
 // failures are the provisioning component's job — and the seed-baker org is
 // excluded for the same reason it is there. Median, not mean: one stuck
 // command must not move the number. No counts: volume is inventory.
+// "with volume": the same create or resume when a data volume (not a root
+// disk) was mounted while it ran, so the two lines side by side show what a
+// mount costs. One host_commands scan feeds both (the CTE); a second scan
+// would double the ~1.9 s this query takes on prod.
 const PERF_BUCKET_S = 3 * 3600;
 const PERF_BUCKETS = (7 * 86_400) / PERF_BUCKET_S; // 56 × 3 h, all inside the 7-day purge window
 const PERF_METRICS = [
+  { key: 'create',        name: 'Create' },
+  { key: 'create_volume', name: 'Create with volume' },
+  { key: 'resume',        name: 'Resume' },
+  { key: 'resume_volume', name: 'Resume with volume' },
+  { key: 'stop',          name: 'Stop' },
+] as const;
+const VOLUME_METRICS = [
   { key: 'create', name: 'Create' },
-  { key: 'resume', name: 'Resume' },
-  { key: 'stop',   name: 'Stop' },
+  { key: 'fork',   name: 'Fork' },
 ] as const;
 
 export type PerfPoint = { t: string; median_s: number };
 export type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
 export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
+export type Volumes = Performance & { dedup_ratio: number | null };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
 // Pure: rows of (metric, bucket|null, median) → payload. The bucket-less row is
 // the 7-day median (GROUPING SETS), the rest are the graph.
-export function buildPerformance(rows: any[], firstBucket: number): Performance {
-  const metrics = PERF_METRICS.map((m) => {
+export function buildPerformance(rows: any[], firstBucket: number, list: readonly { key: string; name: string }[] = PERF_METRICS): Performance {
+  const metrics = list.map((m) => {
     const mine = rows.filter((r) => r.metric === m.key);
     const all = mine.find((r) => r.bucket == null);
     const series = mine.filter((r) => r.bucket != null)
@@ -199,35 +221,76 @@ export function buildPerformance(rows: any[], firstBucket: number): Performance 
 export async function queryPerformance(nowMs = Date.now()): Promise<Performance> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
   const rows = (await db.execute(sql`
-    SELECT CASE hc.op WHEN 'sandbox.start' THEN 'resume' WHEN 'sandbox.stop' THEN 'stop' ELSE 'create' END AS metric,
-           floor(extract(epoch FROM hc.created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM hc.finished_at - hc.created_at)) AS median
-      FROM host_commands hc
-     WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
-       AND hc.status = 'done' AND hc.finished_at IS NOT NULL
-       AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
-       AND hc.sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal')
+    WITH cmds AS MATERIALIZED (
+      SELECT CASE hc.op WHEN 'sandbox.start' THEN 'resume' WHEN 'sandbox.stop' THEN 'stop' ELSE 'create' END AS metric,
+             hc.sandbox_id, hc.created_at, hc.finished_at
+        FROM host_commands hc
+       WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
+         AND hc.status = 'done' AND hc.finished_at IS NOT NULL
+         AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
+         AND hc.sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal'))
+    SELECT metric, floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - created_at)) AS median
+      FROM (SELECT metric, created_at, finished_at FROM cmds
+            UNION ALL
+            SELECT metric || '_volume', created_at, finished_at FROM cmds c
+             WHERE metric <> 'stop' AND EXISTS (SELECT 1 FROM volume_mounts m
+                     WHERE m.sandbox_id = c.sandbox_id AND m.mount_path <> '/' AND m.created_at <= c.finished_at
+                       AND (m.unmounted_at IS NULL OR m.unmounted_at > c.created_at))) x
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
   `)) as any[];
   return buildPerformance(rows, firstBucket);
 }
 
+// ── Volumes: create, fork, dedup ──────────────────────────────────────────
+// Create and fork read volumes.create_ms, written on the row they make
+// (vol/service.ts): reading it from the commit chain cost 7 s of cold heap
+// reads on prod, this table is ~10 MB. Root disks are left out: a sandbox's
+// own disk is not a volume anyone made.
+// Dedup ratio: the files on live data volumes ÷ the bytes stored for them.
+// unique_bytes counts each stored object once (the oldest volume that reaches
+// it pays), compressed, history included, and is measured by the daily sweep,
+// so unswept volumes are left out. Shown whatever it is; no bytes, only the
+// ratio, for the same inventory reason as above.
+export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
+  const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
+  const rows = (await db.execute(sql`
+    SELECT CASE WHEN forked_from_volume_id IS NULL THEN 'create' ELSE 'fork' END AS metric,
+           floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY create_ms / 1000.0) AS median
+      FROM volumes
+     WHERE create_ms IS NOT NULL AND mount_path IS DISTINCT FROM '/'
+       AND created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
+     GROUP BY GROUPING SETS ((metric, bucket), (metric))
+  `)) as any[];
+  const [d] = (await db.execute(sql`
+    SELECT sum(logical_bytes)::float8 / nullif(sum(unique_bytes), 0) AS ratio
+      FROM volumes
+     WHERE driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/' AND swept_at IS NOT NULL
+  `)) as any[];
+  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)) };
+}
+
 // Stale-while-revalidate, single-flight. A failing or slow query can never take
 // the status page down with it: the first-ever load waits at most 2 s, after
 // that the page always answers from the last good result.
-let perf: { at: number; data: Performance } | null = null;
-let perfInflight: Promise<void> | null = null;
 const PERF_CACHE_MS = 10 * 60_000;
-async function getPerformance(): Promise<Performance | null> {
-  if (!perf || Date.now() - perf.at > PERF_CACHE_MS) {
-    perfInflight ??= queryPerformance()
-      .then((data) => { perf = { at: Date.now(), data }; })
-      .catch((e: any) => console.warn(`[status] performance err: ${e?.message ?? e}`))
-      .finally(() => { perfInflight = null; });
-    if (!perf) await Promise.race([perfInflight, Bun.sleep(2_000)]);
-  }
-  return perf?.data ?? null;
+function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
+  let last: { at: number; data: T } | null = null;
+  let inflight: Promise<void> | null = null;
+  return async () => {
+    if (!last || Date.now() - last.at > PERF_CACHE_MS) {
+      inflight ??= load()
+        .then((data) => { last = { at: Date.now(), data }; })
+        .catch((e: any) => console.warn(`[status] ${name} err: ${e?.message ?? e}`))
+        .finally(() => { inflight = null; });
+      if (!last) await Promise.race([inflight, Bun.sleep(2_000)]);
+    }
+    return last?.data ?? null;
+  };
 }
+const getPerformance = staleWhileRevalidate('performance', () => queryPerformance());
+const getVolumes = staleWhileRevalidate('volumes', () => queryVolumes());
 
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.
@@ -237,9 +300,10 @@ export async function getStatus(): Promise<any> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.data;
   const components = await computeComponents();
   const withUptime = await Promise.all(components.map(async (c) => ({ ...c, ...(await getUptime(c.key)) })));
+  const [performance, volumes] = await Promise.all([getPerformance(), getVolumes()]);
   const data = {
     updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
-    performance: await getPerformance(),
+    performance, volumes,
   };
   cache = { at: Date.now(), data };
   return data;
@@ -297,12 +361,17 @@ function perfGraph(m: PerfMetric, from: string, bucketHours: number): string {
 <path d="M${xs[0]},${GH}L${pts.join('L')}L${xs[xs.length - 1]},${GH}Z" fill="#18181b"/><path d="M${pts.join('L')}" fill="none" stroke="#a1a1aa" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg><div class="hv"><span style="flex-basis:${pct(edges[0][0])}"></span>${strips}</div></div>`;
 }
 
-function renderPerformance(p: Performance | null | undefined): string {
+export const fmtRatio = (r: number | null): string => (r == null ? '—' : `${r < 1 ? r.toFixed(2) : r.toFixed(1)}×`);
+
+function renderPerformance(p: Performance | null | undefined, title = 'Performance · last 7 days', extra = ''): string {
   if (!p) return '';
-  return `<div class=title style="margin-top:36px">Performance · last 7 days</div><div class=perf>${p.metrics.map((m) => `<div class=c>
+  return `<div class=title style="margin-top:36px">${title}</div><div class=perf>${p.metrics.map((m) => `<div class=c>
       <div class=h><span class=n>${esc(m.name)}</span><span class=u><b>${fmtSecs(m.median_s)}</b><small> median</small></span></div>
-      ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}</div>`;
+      ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}${extra}</div>`;
 }
+
+const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v ? `<div class=c>
+      <div class=h><span class=n>Dedup ratio</span><span class=u><b>${fmtRatio(v.dedup_ratio)}</b><small> files ÷ stored, now</small></span></div></div>` : '');
 
 export function renderStatusHtml(data: any): string {
   const ov: Level = data.overall;
@@ -348,6 +417,7 @@ footer code{color:#71717a}
 <div class=banner><span class=bd style="background:${COLOR[ov]}"></span>${banner}</div>
 ${rows}
 ${renderPerformance(data.performance)}
+${renderVolumes(data.volumes)}
 <footer>Updated <code>${esc(data.updated_at)}</code> · <code>/status.json</code></footer>
 </div></body></html>`;
 }

@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "scope": "Parent independent complete72-plan/144-resource/native-arm replay; exact qualified source/final19native tests; preserved unrelated upstream build placement scope and final owned-runtime reclamation. No latency/statistical/fleet WIN.",
+  "compressed_bytes": 35252,
+  "compressed_sha256": "923786955c66367dc031a51d4683447a98523598dc8c0a4d8e9aa85c48537bec",
+  "regular_files": 11,
+  "raw_member_bytes": 121514,
+  "members": [
+    {
+      "path": "parent/host-command-wal2-parent-approval.json",
+      "bytes": 562,
+      "sha256": "5f7436fa80d476a719b242e8649f51e113b49829b497938f1186d47775eadd76"
+    },
+    {
+      "path": "parent/host-command-wal2-parent-replay.json",
+      "bytes": 3268,
+      "sha256": "2b65553d2785fe9af0ad230a58d3c75fd7943abf924dc9ea5c6ee22f320bbb2d"
+    },
+    {
+      "path": "parent/host-command-wal2-final-claim-suite.json",
+      "bytes": 2000,
+      "sha256": "f9cbaec71c0af7b48df787235f5d0087dea03867a899f39c4126748a39c2b030"
+    },
+    {
+      "path": "parent/host-command-wal2-final-longpoll-suite.json",
+      "bytes": 3446,
+      "sha256": "749b2e69af76caa783b44975c9ac30fcb36d3bff58622ba7b3d470fc5b5d6ad9"
+    },
+    {
+      "path": "parent/host-command-wal2-runtime-cleanup.json",
+      "bytes": 2006,
+      "sha256": "0ef03fd60b42b2a97731bbacfb1beac753273ec02c4873449678903d81301939"
+    },
+    {
+      "path": "parent/host-command-wal2-upstream-scope.json",
+      "bytes": 859,
+      "sha256": "251c7c954b882430aef65f57cdcb6a71623af3e0d947088182c27a0f923482f3"
+    },
+    {
+      "path": "final-source/hostCommandClaim.ts",
+      "bytes": 5987,
+      "sha256": "d70cbd31f8e3be3be220e9ed6397a82a75227c75c52f706cc51fe8fb89cff9ab"
+    },
+    {
+      "path": "final-source/hostCommandClaim.int.test.ts",
+      "bytes": 9819,
+      "sha256": "a4c1c8494262e8ef29b52abd4c9d55cba2316ec5aaa6f5f343edc1cb60c87e51"
+    },
+    {
+      "path": "final-source/commandLongPoll.int.test.ts",
+      "bytes": 13961,
+      "sha256": "da5d8dc59dbed405a8009149bad8e03aaf3d80d6ca9c5b495c107316484d1057"
+    },
+    {
+      "path": "final-source/flow-map.test.ts",
+      "bytes": 56895,
+      "sha256": "edfe2040ad19e422132c4d55e9c644b70429b3886f9193134de962f6e881e10c"
+    },
+    {
+      "path": "final-source/flow-README.md",
+      "bytes": 22711,
+      "sha256": "df5d25e403da3a531b4238253fcb8ce8b516290c16d9240536b2ec6f66897347"
+    }
+  ]
+}

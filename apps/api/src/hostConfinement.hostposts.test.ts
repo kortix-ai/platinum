@@ -31,8 +31,8 @@ const HOST_AUTH = { role: 'host', hostId: 'host_abc', scopes: ['host'] } as any;
  * Every `/internal/hosts/%s/...` format string the agent hands to postJSON,
  * with Go's verbs replaced by concrete segments.
  */
-function hostPostedPaths(): { path: string; file: string }[] {
-  const out: { path: string; file: string }[] = [];
+function hostPostedPaths(): { path: string; file: string; vol?: boolean }[] {
+  const out: { path: string; file: string; vol?: boolean }[] = [];
   for (const f of readdirSync(HOST_AGENT_DIR)) {
     if (!f.endsWith('.go') || f.endsWith('_test.go')) continue;
     const src = readFileSync(join(HOST_AGENT_DIR, f), 'utf8');
@@ -48,6 +48,13 @@ function hostPostedPaths(): { path: string; file: string }[] {
       const path = raw.replace(/%[sdv]/g, 'x1');
       out.push({ path, file: f });
     }
+    // The volume control-plane client builds its paths with volPath("…")
+    // (vol_cp.go): /internal/hosts/<id>/vol/<rel>. A literal scan never saw
+    // them, which is how a new vold route shipped 403-ed (2026-10-27,
+    // vol/commits/:id/index).
+    for (const m of src.matchAll(/volPath\("([A-Za-z0-9_\-/%.]+)"/g)) {
+      out.push({ path: `/internal/hosts/x1/vol/${m[1]!.replace(/%[sdv]/g, 'x1')}`, file: f, vol: true });
+    }
   }
   return out;
 }
@@ -62,11 +69,12 @@ describe('the host-agent can reach every endpoint it posts to', () => {
   });
 
   const seen = new Set<string>();
-  for (const { path, file } of posted) {
+  for (const { path, file, vol } of posted) {
     if (seen.has(path)) continue;
     seen.add(path);
     test(`${path} (${file}) is allowlisted for a host credential`, () => {
-      const denial = hostConfinementDenial(HOST_AUTH, 'POST', path);
+      // A vol route is a GET or a POST (the client has both); either listed is enough.
+      const denial = vol && hostConfinementDenial(HOST_AUTH, 'GET', path) === null ? null : hostConfinementDenial(HOST_AUTH, 'POST', path);
       expect(
         denial,
         `the host-agent POSTs ${path} (${file}) but hostConfinement.ts does not allow it — `

@@ -1,0 +1,135 @@
+{
+  "contract": {
+    "version": 1,
+    "purpose": "One preregistered component optimization only; every scoped oracle must pass before any timing is accepted",
+    "reference_commit": "84eb5ba8a",
+    "reference_workers_sha256": "a1e6b2bc352fee2e93fd31dacbf6f6d09cee2ce168ec72067d1bc20f8d5e784e",
+    "objective": {
+      "metric": "cold_worker_inventory_scheduled_completion_p95_ms",
+      "direction": "lower",
+      "scope": "listWorkers component over real native MinIO LIST and pointer GET; excludes HTTP/auth/DB count latency; not guest/fleet/statistical WIN"
+    },
+    "dataset": {
+      "workers": 1007,
+      "ghost_prefixes": 1,
+      "foreign_sentinels": 1,
+      "pointer_reads_per_target": 1008,
+      "list_pages_per_target": 2,
+      "exact_ordered_names_script_and_version_required": true
+    },
+    "target": {
+      "samples": 24,
+      "spacing_ms": 2000,
+      "warmup_cold_queries": 2,
+      "all_24_completions_inside_running_window": true
+    },
+    "load": {
+      "independent_lanes": 2,
+      "scheduled_cycles_per_lane_per_s": 10,
+      "payload_bytes": 262144,
+      "cycle": [
+        "real MinIO PUT",
+        "independent GET and exact byte equality",
+        "owned sandbox metadata UPDATE",
+        "independent PostgreSQL readback"
+      ],
+      "per_phase_total_cycles": 980,
+      "per_phase_scored_cycles": 960,
+      "load_warmup_ms": 1000,
+      "drain_included_in_raw_observations": true
+    },
+    "gates": {
+      "max_arrival_lateness_ms": 100,
+      "minimum_load_in_window_share": 0.99,
+      "exact_all_oracles": true,
+      "no_errors_or_retries": true,
+      "maximum_pointer_reads_in_flight": 32,
+      "all_dispatched_work_joined": true,
+      "independent_cleanup_absence": true,
+      "aa_p95_max_over_min": 1.5,
+      "competing_cycle_candidate_limit": "reference * 1.25 + 2ms",
+      "minimum_observed_target_improvement": 0.05
+    },
+    "arms": [
+      "reference-calibration-a",
+      "reference-calibration-b",
+      "reference-a",
+      "candidate-a",
+      "candidate-b",
+      "reference-b"
+    ],
+    "candidate_design": "Only after healthy A/A: replace per-32-pointer barriers with32 rolling readers, preserve source order and32-flight bound, stop scheduling and join dispatched reads on source failure. No cache TTL, storage calls, workload, output or oracle changes.",
+    "runtime": {
+      "bun": "1.4.2",
+      "os": "Linux arm64",
+      "bun_image": "sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+      "minio_image_id": "sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20",
+      "postgres": "16",
+      "internal_network": true,
+      "public_ports": 0,
+      "cpus": {
+        "runner": 2,
+        "MinIO": 1,
+        "PostgreSQL": 1
+      },
+      "memory": {
+        "runner": "1536MiB",
+        "MinIO": "1GiB",
+        "PostgreSQL": "1GiB"
+      },
+      "storage": "owned disposable disk-backed MinIO; owned tmpfs PostgreSQL"
+    },
+    "score_policy": "Any incorrect/incomplete/late/under-delivered/unclean cohort, failed A/A or failed competing-write guard yields null. Failed/INVALID attempts retained. Otherwise only an observed scoped component change, never a certified WIN.",
+    "preconditions": "Other finite exploratory CPU/DB work must be finished before calibration/comparison. No candidate source implemented or observed at registration. Profiling was exploratory under possible concurrent fixture work and is not an optimization result.",
+    "earlier_invalid_setup_attempts": [
+      {
+        "stage": "operational migration setup",
+        "outcome": "INVALID_SETUP",
+        "error": "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+        "cause": "postgres simple-query sent whole multi-statement SQL file as one implicit transaction; canonical integration docs require psql per file",
+        "source": "bootstrap.ts"
+      },
+      {
+        "stage": "first fixed integrity smoke",
+        "outcome": "INVALID_FIXTURE",
+        "error": "MinIO InternalError: no space left on device during unchanged 256KiB competing writes",
+        "post_failure_df": "512MiB tmpfs later showed632KiB used; no sustained fullness claimed",
+        "resolution": "replace owned volatile S3 tmpfs with owned disposable disk volume; keep identical requests, payloads, cycle count and assertions; no latency comparison across fixture change",
+        "raw_log": "integrity-after.log",
+        "cleanup": "failed program exited; original owned S3 container and isolated database replaced/reset below"
+      },
+      {
+        "stage": "replacement MinIO initialization",
+        "outcome": "INVALID_SETUP",
+        "error": "NoSuchBucket after ready endpoint returned200",
+        "resolution": "create owned pt-int bucket explicitly using authenticated S3 PUT; do not rely on image default-bucket automation"
+      }
+    ]
+  },
+  "profiler_source_sha256": "9948a0307bcf7c1956875bce9ea95865de790b447cfe90c28a0bb6cfbb50c96a",
+  "profiler_source": "import assert from 'node:assert/strict';\nimport {listWorkers,forgetWorkerList} from '/Users/vukasinkubet/dev/platinum-controlled-load-next/apps/api/src/api/workers.ts';\nimport {makeClient,s3Cfg} from '/Users/vukasinkubet/dev/platinum-controlled-load-next/apps/api/src/s3.ts';\nimport {intPg,DB_READY} from '/Users/vukasinkubet/dev/platinum-controlled-load-next/apps/api/src/test/integration.ts';\nimport {makeOrg,makeTemplate,makeSandbox,cleanupOrg} from '/Users/vukasinkubet/dev/platinum-controlled-load-next/apps/api/src/test/factories.ts';\nassert(DB_READY);assert.equal(new URL(process.env.DATABASE_URL!).hostname,'pt-cold-pg-6457acb29a');\nconst phase=process.argv[2],profile=phase==='profile';\nconst contract=profile?null:await Bun.file('/proof/cold-contract.json').json();\nconst n=profile?3:contract.target.samples,spacing=profile?0:contract.target.spacing_ms;\nconst duration=profile?15000:contract.target.samples*spacing,loadStep=100;\nconst pg=intPg(6),client=makeClient(s3Cfg()!),org=await makeOrg(pg),foreign=await makeOrg(pg),template=await makeTemplate(pg);\nconst cells=[];for(let i=0;i<2;i++)cells.push(await makeSandbox(pg,{orgId:org,templateId:template},{state:'stopped'}));\nconst names=Array.from({length:1007},(_,i)=>`cold-worker-${String(i).padStart(4,'0')}`),version='0000000000000001';\nconst root=(owner:string,name:string)=>`orgs/${owner}/workers/${name}/`;\nconst body=JSON.stringify({script_name:'cold-script',version});\nconst writes:[string,string][]=[...names.map(name=>[root(org,name)+'deploy/current.json',body] as [string,string]),[root(org,'ghost')+'nodes/boot','ghost'],[root(foreign,'foreign-worker')+'deploy/current.json','foreign-sentinel']];\nconst expected=names.map(name=>({name,script_name:'cold-script',version}));\nconst loadKeys=[0,1].map(i=>`owned-cold-load/${org}/${i}`);\nconst sourceSHA=new Bun.CryptoHasher('sha256').update(await Bun.file('/Users/vukasinkubet/dev/platinum-controlled-load-next/apps/api/src/api/workers.ts').arrayBuffer()).digest('hex');\nconst target:any[]=[],loads:any[][]=[[],[]],warmup:any[]=[],errors:any[]=[];\nlet active=0,peak=0,reads:any[]=[],lists:any[]=[],loadPromise:Promise<void[]>|undefined,loadAt=0,measureAt=0,measureEnd=0;\nconst observedClient={\n async list(options:any){const start=performance.now();try{return await client.list(options);}finally{lists.push({start,end:performance.now(),token:options.continuationToken??null});}},\n file(key:string){const file=client.file(key);return {async text(){const start=performance.now();peak=Math.max(peak,++active);let code=null;try{return await file.text();}catch(error:any){code=error.code;throw error;}finally{active--;reads.push({name:key.slice(`orgs/${org}/workers/`.length),start,end:performance.now(),code});}}};}\n};\nconst wait=async(at:number)=>{const delay=at-performance.now();if(delay>0)await Bun.sleep(delay);};\nasync function query(intended:number){\n await wait(intended);const started=performance.now();reads=[];lists=[];peak=0;forgetWorkerList(org);\n const rows=await listWorkers(observedClient,org),completed=performance.now();\n assert.deepEqual(rows,expected);assert.equal(lists.length,2);assert.equal(reads.length,1008);assert(peak<=32&&peak>1);assert.equal(active,0);\n assert.equal(reads.filter(row=>row.code==='NoSuchKey').length,1);assert(reads.every(row=>row.code===null||row.code==='NoSuchKey'));\n return {intended,started,completed,scheduled_ms:completed-intended,service_ms:completed-started,arrival_lateness_ms:started-intended,peak,rows:rows.length,reads,lists};\n}\nlet cleanup=false;\ntry{\n for(let i=0;i<writes.length;i+=32)await Promise.all(writes.slice(i,i+32).map(([key,value])=>client.write(key,value)));\n for(let i=0;i<2;i++)warmup.push(await query(performance.now()));\n loadAt=performance.now()+1500;measureAt=loadAt+1000;measureEnd=measureAt+duration;\n const cycles=Math.ceil((measureEnd-loadAt)/loadStep);\n const payload=Uint8Array.from({length:262144},(_,i)=>(i*13+7)%251);\n loadPromise=Promise.all(loadKeys.map(async(key,lane)=>{\n  for(let i=0;i<cycles;i++){\n   const intended=loadAt+i*loadStep;await wait(intended);const started=performance.now();\n   await client.write(key,payload);assert.deepEqual(new Uint8Array(await client.file(key).arrayBuffer()),payload);\n   const update=await pg`UPDATE sandboxes SET metadata=jsonb_build_object('lane',${lane}::int,'revision',${i+1}::int) WHERE id=${cells[lane]} AND org_id=${org} RETURNING id`;\n   assert.equal(update.length,1);const readback=await pg`SELECT metadata FROM sandboxes WHERE id=${cells[lane]} AND org_id=${org}`;assert.deepEqual(readback[0].metadata,{lane,revision:i+1});\n   loads[lane].push({intended,started,completed:performance.now(),revision:i+1});\n  }\n }));\n for(let i=0;i<n;i++)target.push(await query(profile?Math.max(measureAt,performance.now()):measureAt+i*spacing));\n await loadPromise;\n assert(target.every(row=>loads.some(lane=>lane.some(load=>load.started<row.completed&&load.completed>row.started))));\n assert.equal(await client.file(root(foreign,'foreign-worker')+'deploy/current.json').text(),'foreign-sentinel');\n} catch(error:any){errors.push({name:error.name,code:error.code??null,message:String(error.message)});process.exitCode=1;}\nfinally{\n const settled=await Promise.allSettled([loadPromise]);for(const row of settled)if(row.status==='rejected')errors.push({name:row.reason?.name??'Error',code:row.reason?.code??null,message:String(row.reason?.message??row.reason)});\n for(let i=0;i<writes.length;i+=32)await Promise.all(writes.slice(i,i+32).map(([key])=>client.delete(key)));\n for(const key of loadKeys)await client.delete(key);\n for(const owner of [org,foreign]){const absent=await client.list({prefix:`orgs/${owner}/`});assert.equal(absent.contents?.length??0,0);assert.equal(absent.isTruncated,false);forgetWorkerList(owner);}\n for(const key of loadKeys)assert.equal(await client.exists(key),false);\n await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(cells)}`;await pg`DELETE FROM sandboxes WHERE id IN ${pg(cells)}`;await pg`DELETE FROM templates WHERE id=${template}`;\n for(const owner of [org,foreign])await cleanupOrg(pg,owner);\n assert.equal((await pg`SELECT id FROM bauth_organization WHERE id IN (${org},${foreign})`).length,0);assert.equal((await pg`SELECT id FROM sandboxes WHERE id IN ${pg(cells)}`).length,0);await pg.end();cleanup=true;\n}\nconst percentile=(values:number[],p:number)=>{const v=[...values].sort((a,b)=>a-b),r=(v.length-1)*p;return v.length?v[Math.floor(r)]+(v[Math.ceil(r)]-v[Math.floor(r)])*(r-Math.floor(r)):null;};\nconst allLoads=loads.flat(),scoredLoads=allLoads.filter(row=>row.intended>=measureAt&&row.intended<measureEnd);\nconst gates={errors:errors.length===0,exact_target_count:target.length===n,exact_load_count:loads.every(lane=>lane.length===Math.ceil((measureEnd-loadAt)/loadStep)),target_arrival:profile||target.every(row=>row.arrival_lateness_ms<=contract.gates.max_arrival_lateness_ms),load_arrival:profile||scoredLoads.every(row=>row.started-row.intended<=contract.gates.max_arrival_lateness_ms),target_completion:profile||target.every(row=>row.completed<=measureEnd),load_completion:profile||scoredLoads.filter(row=>row.completed<=measureEnd).length/scoredLoads.length>=contract.gates.minimum_load_in_window_share,cleanup};\nconst proof={phase,scope:'cold Worker listing component over real MinIO; not full HTTP, guest, fleet or statistical certification',runtime:Bun.version,platform:process.platform,arch:process.arch,sourceSHA,dataset:{workers:1007,ghost:1,foreignSentinels:1},window:{loadAt,measureAt,measureEnd},gates,errors,warmup,target,loads,summary:{target_p95_ms:percentile(target.map(row=>row.scheduled_ms),.95),target_service_p95_ms:percentile(target.map(row=>row.service_ms),.95),competing_cycle_p95_ms:percentile(scoredLoads.map(row=>row.completed-row.intended),.95),target_n:target.length,scored_load_n:scoredLoads.length,load_total:allLoads.length,peak:Math.max(...target.map(row=>row.peak)),cleanup},score:null};\nawait Bun.write('/proof/'+phase+'.json',JSON.stringify(proof)+'\\n');console.log(JSON.stringify({phase,gates,summary:proof.summary,sourceSHA,errors}));if(!Object.values(gates).every(Boolean))process.exitCode=1;\n",
+  "exploratory_profile": {
+    "summary": {
+      "target_p95_ms": 507.82648860000006,
+      "target_service_p95_ms": 507.3381785999994,
+      "competing_cycle_p95_ms": 89.93810519999984,
+      "target_n": 3,
+      "scored_load_n": 300,
+      "load_total": 320,
+      "peak": 32,
+      "cleanup": true
+    },
+    "sourceSHA": "a1e6b2bc352fee2e93fd31dacbf6f6d09cee2ce168ec72067d1bc20f8d5e784e",
+    "candidate_not_implemented": true,
+    "not_used_as_comparison": true
+  },
+  "known_integrity_gates": {
+    "Worker_read_integrity": {
+      "before_failures": 7,
+      "after_failures": 0,
+      "HTTP_scenarios": 10,
+      "byte_exact_competing_cycles": 1024
+    },
+    "Darwin_native_framing": "still unresolved; Linux component proof does not override it"
+  }
+}

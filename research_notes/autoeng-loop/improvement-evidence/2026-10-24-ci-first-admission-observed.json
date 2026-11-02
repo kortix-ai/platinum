@@ -1,0 +1,437 @@
+{
+  "schema": 1,
+  "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+  "pr": 1931,
+  "runs": [
+    {
+      "id": 40093613240,
+      "path": ".github/workflows/tests.yml",
+      "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+      "event": "pull_request",
+      "created": "2026-10-24T12:21:49Z",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "attempt": 1,
+      "checkSuite": 108674136509,
+      "jobs": [
+        {
+          "id": 120871185747,
+          "name": "sdk",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185868,
+          "name": "cli",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185875,
+          "name": "go (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185895,
+          "name": "infra-sh",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185898,
+          "name": "api-unit",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185918,
+          "name": "mcp",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185939,
+          "name": "native-runtime",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185940,
+          "name": "edge",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185951,
+          "name": "go (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871185978,
+          "name": "go (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186031,
+          "name": "api-int",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186065,
+          "name": "test-guards",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186077,
+          "name": "web-unit",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        }
+      ]
+    },
+    {
+      "id": 40093613192,
+      "path": ".github/workflows/secret-scan.yml",
+      "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+      "event": "pull_request",
+      "created": "2026-10-24T12:21:49Z",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "attempt": 1,
+      "checkSuite": 108674136369,
+      "jobs": [
+        {
+          "id": 120871185664,
+          "name": "gitleaks",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        }
+      ]
+    },
+    {
+      "id": 40093613440,
+      "path": ".github/workflows/secret-scan.yml",
+      "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+      "event": "pull_request",
+      "created": "2026-10-24T12:21:49Z",
+      "status": "completed",
+      "conclusion": "success",
+      "attempt": 1,
+      "checkSuite": 108674137036,
+      "jobs": [
+        {
+          "id": 120871189376,
+          "name": "gitleaks",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 13
+        }
+      ]
+    },
+    {
+      "id": 40093613277,
+      "path": ".github/workflows/quality.yml",
+      "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+      "event": "pull_request",
+      "created": "2026-10-24T12:21:49Z",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "attempt": 1,
+      "checkSuite": 108674136579,
+      "jobs": [
+        {
+          "id": 120871185941,
+          "name": "web",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186099,
+          "name": "go-quality (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186114,
+          "name": "api-coverage",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186116,
+          "name": "edge-typecheck",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186132,
+          "name": "go-quality (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186192,
+          "name": "go-quality (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186228,
+          "name": "route-coverage",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186249,
+          "name": "nft-syntax",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186265,
+          "name": "sdk-py-typecheck",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        },
+        {
+          "id": 120871186270,
+          "name": "api-typecheck",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "stepCount": 0
+        }
+      ]
+    },
+    {
+      "id": 40093613294,
+      "path": ".github/workflows/tests.yml",
+      "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+      "event": "pull_request",
+      "created": "2026-10-24T12:21:49Z",
+      "status": "completed",
+      "conclusion": "success",
+      "attempt": 1,
+      "checkSuite": 108674136622,
+      "jobs": [
+        {
+          "id": 120871191863,
+          "name": "native-runtime",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 10
+        },
+        {
+          "id": 120871192021,
+          "name": "edge",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 10
+        },
+        {
+          "id": 120871192027,
+          "name": "infra-sh",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 10
+        },
+        {
+          "id": 120871192055,
+          "name": "go (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 12
+        },
+        {
+          "id": 120871192057,
+          "name": "api-int",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 15
+        },
+        {
+          "id": 120871192063,
+          "name": "api-unit",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 10
+        },
+        {
+          "id": 120871192077,
+          "name": "cli",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 12
+        },
+        {
+          "id": 120871192134,
+          "name": "web-unit",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 10
+        },
+        {
+          "id": 120871192136,
+          "name": "sdk",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 13
+        },
+        {
+          "id": 120871192192,
+          "name": "go (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 12
+        },
+        {
+          "id": 120871192230,
+          "name": "mcp",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 11
+        },
+        {
+          "id": 120871192249,
+          "name": "go (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 12
+        },
+        {
+          "id": 120871192292,
+          "name": "test-guards",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 14
+        }
+      ]
+    },
+    {
+      "id": 40093613308,
+      "path": ".github/workflows/quality.yml",
+      "head": "9b5b8c292f6d1ae48b83b59a8e5d6ca42660c94f",
+      "event": "pull_request",
+      "created": "2026-10-24T12:21:49Z",
+      "status": "completed",
+      "conclusion": "success",
+      "attempt": 1,
+      "checkSuite": 108674136663,
+      "jobs": [
+        {
+          "id": 120871189361,
+          "name": "edge-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        },
+        {
+          "id": 120871189410,
+          "name": "api-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        },
+        {
+          "id": 120871189427,
+          "name": "web",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        },
+        {
+          "id": 120871189429,
+          "name": "route-coverage",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 13
+        },
+        {
+          "id": 120871189442,
+          "name": "nft-syntax",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 12
+        },
+        {
+          "id": 120871189463,
+          "name": "go-quality (hosts/pt-ka)",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        },
+        {
+          "id": 120871189475,
+          "name": "go-quality (hosts/host-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        },
+        {
+          "id": 120871189497,
+          "name": "api-coverage",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 15
+        },
+        {
+          "id": 120871189534,
+          "name": "sdk-py-typecheck",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        },
+        {
+          "id": 120871189539,
+          "name": "go-quality (hosts/invm-agent)",
+          "status": "completed",
+          "conclusion": "success",
+          "stepCount": 9
+        }
+      ]
+    }
+  ],
+  "completedSuccessfulWorkflows": 3,
+  "completedSuccessfulJobs": 24,
+  "automaticZeroStepCancelledDuplicates": 3,
+  "validationCreditForCancelledRuns": false,
+  "mergeAuthority": false,
+  "qualification": "Require clean synchronized exact-head cohort after actual required catalog update; do not call cancelled duplicate runs passing tests.",
+  "nextActualSourceChange": "ci-lifecycle suite omitted the new expr.test.ts; executable journey map now includes it, per-file isolation/ownership edges and explicit local-billing qualification limits.",
+  "flowValidation": {
+    "journeys": 32,
+    "suites": 43,
+    "explicitGaps": 20,
+    "tool": "bg634",
+    "result": "PASS_CONTRACT_NOT_EXECUTED_LIVE_JOURNEYS"
+  },
+  "sameShaReruns": 0,
+  "labelToggles": 0
+}

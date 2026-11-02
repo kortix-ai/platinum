@@ -29,21 +29,27 @@ import { schedule } from './scheduler';
 let pg: ReturnType<typeof postgres> | null = null;
 const hostIds: string[] = [];
 
-/** A ready host with an explicit RAM commitment and reported CPU load. */
-async function host(o: { ramAllocMb: number; cpuUsedPct: number; cpuAlloc?: number }): Promise<string> {
+/** A ready host with an explicit RAM commitment and reported CPU load. An
+ *  optional `ioPressurePct` sets the PSI io_pressure_pct the host reports; omitted
+ *  leaves the field absent (the fail-open case — treated as 0). */
+async function host(o: { ramAllocMb: number; cpuUsedPct: number; cpuAlloc?: number; ioPressurePct?: number }): Promise<string> {
   const id = await makeHost(pg!, { state: 'ready' });
   hostIds.push(id);
+  // jsonb_strip_nulls drops any key whose value is NULL, so an undefined
+  // ioPressurePct leaves the field genuinely ABSENT (the fail-open case) while a
+  // provided value is stored — no conditional SQL fragment needed.
   await pg!`UPDATE hosts
                SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
                    cpu_allocated = ${o.cpuAlloc ?? 0},
                    ram_allocated_mb = ${o.ramAllocMb},
                    disk_allocated_gb = 0,
                    last_heartbeat = now(),
-                   metadata = jsonb_build_object(
+                   metadata = jsonb_strip_nulls(jsonb_build_object(
                      'cpu_used_pct', ${o.cpuUsedPct}::float,
+                     'io_pressure_pct', ${o.ioPressurePct ?? null}::float,
                      'diskUsage', jsonb_build_object(
                        'fsTotalBytes', 7450000000000::float,
-                       'fsAvailBytes', 4000000000000::float))
+                       'fsAvailBytes', 4000000000000::float)))
              WHERE id = ${id}`;
   return id;
 }
@@ -114,6 +120,34 @@ dbTest('CPU still breaks ties when RAM is equal', async () => {
   const idle = await host({ ramAllocMb: 150_000, cpuUsedPct: 5 });
   const won = await lottery(60);
   expect((won[idle] ?? 0)).toBeGreaterThan(won[busy] ?? 0);
+});
+
+dbTest('I/O-idle de-rating: an I/O-stalled host loses to an idle peer at equal RAM and CPU', async () => {
+  await reset();
+  // The 2026-10-14 create-pickup case. A host byte-moving on disk reads a LOW
+  // cpu_used_pct, so the cpu-idle term alone would FAVOUR it even though it is not
+  // sitting in a long-poll and a create placed there misses its post-commit wake.
+  // Equal RAM + equal CPU here, so the io_pressure penalty is the ONLY discriminator:
+  // the stalled host (io 80 ⇒ ×0.2) must lose decisively to the idle peer
+  // (io 0 ⇒ ×1.0). Weight ratio 5:1, p(idle) ≈ 0.83.
+  const stalled = await host({ ramAllocMb: 150_000, cpuUsedPct: 10, ioPressurePct: 80 });
+  const idle    = await host({ ramAllocMb: 150_000, cpuUsedPct: 10, ioPressurePct: 0 });
+  // gap mean = 0.66n, sd(gap) ≈ 2·√(n·0.83·0.17); n=150 ⇒ gap ≈ 99, ~11 sd from a tie.
+  const won = await lottery(150);
+  expect((won[idle] ?? 0)).toBeGreaterThan(won[stalled] ?? 0);
+});
+
+dbTest('I/O penalty FAILS OPEN: a host that omits io_pressure_pct keeps full weight', async () => {
+  await reset();
+  // One host reports io 0 explicitly; the other omits the field entirely. COALESCE
+  // treats both as 0, so neither dominates — a metadata gap (old agent, dropped
+  // field) can never cost a host the lottery or, in the limit, empty the fleet.
+  const reports = await host({ ramAllocMb: 150_000, cpuUsedPct: 10, ioPressurePct: 0 });
+  const omits   = await host({ ramAllocMb: 150_000, cpuUsedPct: 10 });
+  const won = await lottery(200);
+  // Neither runs away: each lands well inside a wide band around 50% (±20pts).
+  expect((won[reports] ?? 0)).toBeGreaterThan(200 * 0.3);
+  expect((won[omits]   ?? 0)).toBeGreaterThan(200 * 0.3);
 });
 
 dbTest('a host past the RAM reserve is not selected at all', async () => {

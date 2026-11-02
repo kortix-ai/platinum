@@ -27,6 +27,9 @@ import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchan
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
 import { deploy } from '../apps/rollout';
+import { creditGateBlockReason } from '../billingGate';
+import { isOverLimit } from '../spendLimits';
+import { isUserOverLimit } from '../userSpendLimits';
 import type { AuthCtx } from '../auth';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
@@ -182,6 +185,36 @@ function gitWebhookInfo(a: typeof apps.$inferSelect) {
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a.id), content_type: 'application/json', events: ['push'] };
 }
 
+// The spend gates a push must pass, because nothing else on its path asks them
+// (security review M5). This route sits before the /v1 middleware, so the
+// tombstone / suspension / hard-limit / per-user-cap checks in server.ts never
+// run; deploy() then drives the template and sandbox routes through an
+// in-process loopback that skips every middleware as well, and the create
+// handler's credit gate only fires after the template build has already run.
+// Same verdicts and codes as server.ts and the sandbox create handler. The
+// per-user cap is the app creator's: a push is that member's standing "deploy
+// on push" instruction, and the one they could no longer issue through POST
+// /v1/apps/:id/deploy once capped. Fail-open like every one of these gates.
+// Refused, not queued: GitHub records the delivery as failed and does not
+// retry it, so nothing loops.
+async function gitPushSpendRefusal(app: typeof apps.$inferSelect): Promise<{ status: 402 | 403 | 410; body: { error: string; code: string } } | null> {
+  // tombstone, suspension and the prepaid-credit check in one round trip
+  // (allowlist scoping and the internal-org exemption live inside it).
+  const reason = await creditGateBlockReason(app.orgId);
+  if (reason === 'org_deleted') return { status: 410, body: { error: 'this organization has been deleted', code: 'organization_deleted' } };
+  if (reason === 'org_suspended') return { status: 403, body: { error: 'this organization is suspended', code: 'organization_suspended' } };
+  if (isOverLimit(app.orgId)) {
+    return { status: 402, body: { error: 'usage limit reached — raise it under Billing → Limits or wait for the period to reset', code: 'usage_limit_exceeded' } };
+  }
+  if (app.createdBy && isUserOverLimit(app.orgId, app.createdBy)) {
+    return { status: 402, body: { error: "the app creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' } };
+  }
+  if (reason === 'insufficient_credits') {
+    return { status: 402, body: { error: 'insufficient credits — add credits to deploy', code: 'insufficient_credits' } };
+  }
+  return null;
+}
+
 // PUBLIC handler (no auth middleware — registered before it in server.ts).
 // GitHub authenticates via the X-Hub-Signature-256 HMAC over the raw body. On a
 // push to the app's tracked branch we kick a blue-green redeploy (URL never drops).
@@ -202,6 +235,11 @@ export async function handleGitPush(c: any): Promise<Response> {
   const branch = String(payload.ref || '').replace('refs/heads/', '');
   const wantRef = (app.source as any).ref || '';
   if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
+  const refused = await gitPushSpendRefusal(app);
+  if (refused) {
+    console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
+    return c.json(refused.body, refused.status);
+  }
   // Deploy as the app owner (org-scoped, same as a normal redeploy).
   const auth = { orgId: app.orgId, role: 'org', userId: null, apiKeyId: 'git-webhook' } as unknown as AuthCtx;
   void deploy(auth, app.id).catch((e) => console.warn(`[apps] webhook redeploy ${app.id} failed: ${e?.message ?? e}`));

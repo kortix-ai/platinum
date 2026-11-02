@@ -13,6 +13,8 @@ import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
 import { actorTypeOf, auditRaw } from '../../audit';
 import { scopeAllows } from '../../scopes';
+import { confinementRoots } from '../../sandboxScope';
+import { displayTemplateName } from '../../defaultTemplate';
 
 const shortId = (fullId: string) => fullId.replace(/^sbx_/, '').toLowerCase();
 const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
@@ -22,13 +24,44 @@ const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
 // eq(id)). So every id coming back from a vendor must be resolved to the real
 // stored id via a case-insensitive, org-scoped lookup — the same shape the edge
 // proxy's lookupRoute uses. Throws 404 if the org doesn't own it.
+//
+// It is also where a `sandbox:<id>` key is confined on this plane, because not
+// every caller dispatches afterwards: setLifecycleTimers writes the row
+// directly, and e2b connect mints the envd access token off a getSandbox. The
+// dispatcher's own object gate (dispatch.ts) would refuse those only AFTER the
+// write, or not at all. See resolveConfined.
 export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<string> {
   const cand = candidateId(idOrShort);
+  const roots = confinementRoots(auth);
+  if (roots.length) return resolveConfined(auth, cand, roots);
   const scope = auth.role === 'admin'
     ? sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.deletedAt} is null`
     : sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.orgId} = ${auth.orgId} and ${sandboxes.deletedAt} is null`;
   const [row] = await db.select({ id: sandboxes.id }).from(sandboxes).where(scope).limit(1);
   if (!row) throw new CompatError(404, 'sandbox not found', 'not_found');
+  return row.id;
+}
+
+// A `sandbox:<id>` key: the answers the native /v1 gate gives, in its order.
+// That gate runs BEFORE the handler's existence check, so anything outside the
+// key's subtree is 403 whether or not it exists — no oracle over the rest of
+// the org's ids (another org's id included, which an unconfined key still sees
+// as a plain 404 above). Inside the subtree, a missing or deleted row is the
+// handler's ordinary 404: an SDK that connect()s to a child it already killed
+// must still get NotFound, not a scope error it would read as a bad key.
+// Deliberately not filtered on deleted_at, for the same reason (inScope is not
+// either); lower(id) is indexed (sandboxes_lower_id_idx).
+async function resolveConfined(auth: AuthCtx, cand: string, roots: string[]): Promise<string> {
+  const [row] = await db.select({ id: sandboxes.id, parentId: sandboxes.parentId, deletedAt: sandboxes.deletedAt })
+    .from(sandboxes)
+    .where(sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.orgId} = ${auth.orgId}`)
+    .limit(1);
+  const isRoot = roots.some((r) => r.toLowerCase() === cand.toLowerCase());
+  const inside = isRoot || (!!row && (roots.includes(row.id) || (!!row.parentId && roots.includes(row.parentId))));
+  if (!inside) {
+    throw new CompatError(403, `this API key is scoped to sandbox ${roots.join(', ')} and its children`, 'sandbox_out_of_scope');
+  }
+  if (!row || row.deletedAt) throw new CompatError(404, 'sandbox not found', 'not_found');
   return row.id;
 }
 
@@ -39,7 +72,7 @@ export function rowToNeutral(row: any): NeutralSandbox {
     id: shortId(id),
     fullId: candidateId(id),
     name: row.name ?? null,
-    template: row.templateName ?? row.template ?? null,
+    template: displayTemplateName(row.templateName ?? row.template ?? null),
     state: toNeutralState(row.state),
     cpu: row.cpu ?? null,
     ramMb: row.ramMb ?? row.ram_mb ?? null,
@@ -171,17 +204,29 @@ export async function renameSandbox(auth: AuthCtx, id: string, name: string | nu
 }
 
 // Lifecycle passthroughs — each maps to a native sub-route.
-async function lifecycle(auth: AuthCtx, id: string, action: string, body?: unknown): Promise<NeutralSandbox> {
+async function lifecycle(
+  auth: AuthCtx, id: string, action: string, body?: unknown, query?: Record<string, string | number | undefined>,
+): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
-  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}));
+  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}, query));
+  // A start/resume answer says what it restored; carry it to the vendor answer.
+  const lastRestore = typeof res?.restore === 'string' && typeof res?.ram_restored === 'boolean'
+    ? { restore: res.restore as string, ramRestored: res.ram_restored as boolean } : undefined;
   // Some lifecycle endpoints return {id,state}; re-fetch for a full neutral row.
-  try { return await getSandbox(auth, full); } catch { return rowToNeutral({ id: full, ...res }); }
+  let row: NeutralSandbox;
+  try { row = await getSandbox(auth, full); } catch { row = rowToNeutral({ id: full, ...res }); }
+  return lastRestore ? { ...row, lastRestore } : row;
 }
 
 export const startSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'start');
 export const stopSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'stop');
 export const pauseSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'pause');
-export const resumeSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'resume');
+/** `waitForRunning` holds the answer until the host confirms (native
+ *  ?wait_for_state=running, capped at 60 s there): a vendor whose resume or
+ *  connect hands back a usable sandbox must not answer while it is `starting`. */
+export const resumeSandbox = (auth: AuthCtx, id: string, opts?: { waitForRunning?: boolean }) =>
+  lifecycle(auth, id, 'resume', undefined,
+    opts?.waitForRunning ? { wait_for_state: 'running', wait_timeout_ms: 60_000 } : undefined);
 
 /** Freeze a STOPPED sandbox to cold storage (native POST /:id/archive).
  *
@@ -209,6 +254,12 @@ export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSan
   // read-after-own-write, not a race. Only a 404 falls back to the receipt:
   // swallowing a 402/403/500 here would render cpu/ram/disk as 0 — plausible
   // and wrong — instead of telling the caller what went wrong.
+  //
+  // A `sandbox:<id>` key needs no fallback of its own any more: native fork
+  // makes its copy a child of the key's scope root (confinedCopyParent), so the
+  // read below is in scope. It used to leave the copy unparented — a 201
+  // receipt, then 403 sandbox_out_of_scope on the GET — and this caught that
+  // 403 so the caller at least learnt the id of a sandbox it could not touch.
   try {
     return await getSandbox(auth, newId);
   } catch (e) {

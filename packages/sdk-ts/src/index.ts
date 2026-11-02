@@ -6,7 +6,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 //   const dn = new Platinum({ token: process.env.PT_TOKEN! });
 //   const sbx = await dn.sandboxes.create({
 //     template: 'kortix-computer',
-//     type:     'ephemeral',     // auto-stop 15m, archive 7d, delete 30d
+//     auto_stop_minutes: 15,
 //     region:   'fr-par',
 //     env:      { OPENAI_API_KEY: '…' },
 //   });
@@ -32,6 +32,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 // ───────────────────────── types ─────────────────────────
 
 import { portSegment, resourceIdSegment } from './resource-id.js';
+import { pinnableOrigin } from './origin.js';
 
 /** The hosted control plane: what a client talks to when neither the options
  *  nor PLATINUM_API_URL / PT_API_URL name another one. */
@@ -45,6 +46,9 @@ export interface PlatinumOptions {
   timeoutMs?: number;    // per-request default; file I/O calls override per call
 }
 
+/** @deprecated The API ignores `type`; set `auto_stop_minutes`,
+ *  `auto_archive_days` and `auto_delete_days` instead. Removed in the next
+ *  minor release. */
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
 
@@ -85,7 +89,9 @@ export interface SandboxSpec {
    *  template on-demand, then boots the sandbox in one call. With
    *  `waitForRunning: true`, the create resolves when the VM is ready. */
   image?:             SandboxImageSpec | { toImageSpec(): Record<string, unknown> };
-  /** persistent (default) | ephemeral (auto-stop 15m, archive 7d, delete 30d). */
+  /** @deprecated Ignored by the API and no longer sent. Set
+   *  `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` instead.
+   *  Removed in the next minor release. */
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
@@ -93,6 +99,18 @@ export interface SandboxSpec {
   runtime?:           string;
   /** A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with runtime 'cell'. */
   worker?:            string;
+  /** Host pool to place on, e.g. `'fast'`. Omitted (or `'general'`) = the
+   *  general fleet only — a dedicated pool is never used for a create that does
+   *  not name it. A dedicated pool must be enabled for your organization
+   *  (403 `pool_not_enabled` otherwise). Region still applies within the pool.
+   *  The created sandbox reports where it actually landed as `placed_pool` /
+   *  `placedPool`. */
+  pool?:              string;
+  /** What to do when `pool` has no room: `'any'` (default) places on the
+   *  general fleet instead; `'none'` fails with the usual no-capacity 503.
+   *  Only valid together with `pool`. Also governs later re-placements
+   *  (resume relocation, failover) of this sandbox. */
+  pool_fallback?:     'any' | 'none';
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
@@ -105,7 +123,7 @@ export interface SandboxSpec {
   ssh_keys?:          string[];
   /** Default language for `runCode` calls. */
   language?:          ExecLang;
-  /** Auto-lifecycle overrides — 0 = disabled. Defaults set by `type`. */
+  /** Auto-lifecycle overrides — 0 = disabled. Omitted = the server defaults. */
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
@@ -189,6 +207,14 @@ type NetworkList = string[] | ((ctx: NetworkSelectorCtx) => string[]);
  * Registering a rule grants no egress by itself — reference the host in
  * `allowOut` too (`allowOut: ({ rules }) => [...rules.keys()]`).
  *
+ * `residentialProxy: true` sends the sandbox's web traffic (:80/:443) out
+ * through a residential IP instead of the datacenter address. Each sandbox
+ * keeps its exit IP while that residential device stays online, and moves to
+ * another when it drops. Pass `{ country: 'us' }` to pick the exit country and
+ * `bypass` for hosts that must dial directly (package registries already do).
+ * UDP other than DNS is dropped while it is on, so HTTP/3 and WebRTC cannot
+ * reveal the real address. Billed per GiB moved through the proxy.
+ *
  * Domain matching reads the TLS SNI on :443 and the Host header on :80. Other
  * ports are filtered by address only. Header injection into HTTPS terminates
  * TLS at the host for THAT host alone, using a certificate authority generated
@@ -201,6 +227,15 @@ export interface NetworkConfig {
   rules?:    Record<string, NetworkRule[]> | Map<string, NetworkRule[]>;
   /** Also settable at the top level of the create options. */
   allowInternetAccess?: boolean;
+  /** Exit through a residential IP. `false` or absent = off. */
+  residentialProxy?: boolean | ResidentialProxyConfig;
+}
+
+export interface ResidentialProxyConfig {
+  /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
+  country?: string;
+  /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
+  bypass?: string[];
 }
 
 /** Resolve the selector callbacks and Map form into the plain JSON the API
@@ -217,6 +252,7 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   if (denyOut)  out.deny_out  = denyOut;
   if (net.rules) out.rules = rules;
   if (net.allowInternetAccess !== undefined) out.allow_internet_access = net.allowInternetAccess;
+  if (net.residentialProxy !== undefined) out.residential_proxy = net.residentialProxy;
   return out;
 }
 
@@ -231,6 +267,9 @@ export interface NetworkView {
   allow_out: string[];
   deny_out: string[];
   rules: Record<string, NetworkRule[]>;
+  /** Present only while the residential proxy is on. `bypass` lists your own
+   *  entries; the default registries are not repeated. */
+  residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
   applied_at?: string;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
@@ -249,6 +288,7 @@ export interface NetworkView {
     allow_out: string[];
     deny_out: string[];
     rules: Record<string, NetworkRule[]>;
+    residential_proxy?: { country: string | null; bypass: string[] };
   };
   /** What the control plane added on your behalf, so a UI can say "this host is
    *  reachable BECAUSE a secret is bound" instead of showing rules the user did
@@ -641,6 +681,8 @@ export interface SandboxState {
   state: 'pending' | 'provisioning' | 'starting' | 'running' | 'stopping'
        | 'stopped' | 'resuming' | 'restoring' | 'archiving' | 'archived' | 'unarchiving'
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
+  /** @deprecated The API does not return `type`; this is always undefined.
+   *  Removed in the next minor release. */
   type?: SandboxType;
   region: string | null;
   /** The API origin that owns this sandbox (its region's control plane), e.g.
@@ -652,6 +694,14 @@ export interface SandboxState {
   runtime?: string;
   /** A cell's Worker folder under the org prefix; null/absent = the org root. */
   worker?: string | null;
+  /** Host pool the create asked for (null = none: general fleet only). */
+  pool?: string | null;
+  /** The create's `pool_fallback` ('any' | 'none'); null without a pool. */
+  poolFallback?: 'any' | 'none' | null;
+  /** Host pool the sandbox actually landed in ('general' or e.g. 'fast').
+   *  `pool: 'fast'` with `placedPool: 'general'` is a spillover. null on
+   *  sandboxes placed before host pools existed (the general fleet). */
+  placedPool?: string | null;
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -670,6 +720,10 @@ export interface SandboxState {
   createdAt: string;
   startedAt: string | null;
   stoppedAt: string | null;
+  /** Whether the latest stop saved memory. false: it saved only the disk, so the
+   *  next start cold-boots and every process is gone. null: unknown (not stopped
+   *  since it last ran, or its host does not report it). */
+  memory_saved?: boolean | null;
   deletedAt: string | null;
   /** Public region + datacenter labels the API derives per row. */
   datacenter?: string | null;
@@ -836,9 +890,11 @@ export {
 } from './volumes.js';
 export type {
   VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
-  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
+  VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
+  VolumeDiffSide, VolumeDiffChange, VolumeDiffPage, VolumeDiffOptions,
+  VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
@@ -889,9 +945,16 @@ export class Platinum {
    * client that built them, so a prototype view still sent refresh, waitState
    * and delete to the global endpoint. One client per origin, shared by every
    * handle in that region.
+   *
+   * The origin is server-supplied, and pinning hands it this client's token,
+   * so it must pass pinnableOrigin() (https, no userinfo, under the configured
+   * host's parent domain). An origin that fails returns `this`, which leaves
+   * the handle on the endpoint the user configured (see origin.ts).
    */
   forOrigin(origin?: string | null): Platinum {
-    const o = (origin ?? '').trim().replace(/\/+$/, '');
+    const raw = (typeof origin === 'string' ? origin : '').trim().replace(/\/+$/, '');
+    if (!raw || raw === this.apiUrl) return this;
+    const o = pinnableOrigin(this.apiUrl, raw);
     if (!o || o === this.apiUrl) return this;
     let pinned = this._origins.get(o);
     if (!pinned) {
@@ -1051,9 +1114,20 @@ export class Platinum {
       fd.append('manifest', JSON.stringify(input.manifest));
       return this.request('POST', `/v1/workers/${encodeURIComponent(name)}/versions`, undefined, { rawBody: fd });
     },
-    /** POST /v1/workers/:name/activate — point the worker at a version; cells named in the reply need a restart on celld 0.3.0. */
+    /** DELETE /v1/workers/:name — the whole folder: versions and everything its cells wrote. 409 while any cell serves it. */
+    delete: async (name: string): Promise<{ name: string; deleted_objects: number }> =>
+      this.request('DELETE', `/v1/workers/${encodeURIComponent(name)}`),
+    /** POST /v1/workers/:name/activate — point the worker at a version; running cells adopt it in place within 30 s. */
     activate: async (name: string, version: string): Promise<WorkerActivation> =>
       this.request('POST', `/v1/workers/${encodeURIComponent(name)}/activate`, { version }),
+    /**
+     * POST /v1/workers/:name/storage-credentials — a short-lived S3 credential
+     * for this worker's folder, for stock celld tooling (`celld deploy`,
+     * `celld r2`, `celld cell list`): `--bucket <bucket> --endpoint <endpoint>
+     * --region <region>` with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+     */
+    storageCredentials: async (name: string, opts: { ttlSeconds?: number } = {}): Promise<WorkerStorageCredentials> =>
+      this.request('POST', `/v1/workers/${encodeURIComponent(name)}/storage-credentials`, opts.ttlSeconds ? { ttl_seconds: opts.ttlSeconds } : {}),
     /** Build the manifest from wrangler config, upload, activate. */
     deploy: async (name: string, input: { wrangler: WranglerConfig; bundle: Uint8Array | Blob }): Promise<WorkerActivation> => {
       const v = await this.workers.deployVersion(name, { bundle: input.bundle, manifest: manifestFromWrangler(input.wrangler) });
@@ -1071,15 +1145,20 @@ export class Platinum {
      * RTT, no client-side polling. Inline-image creates pay the build cost
      * the first time and cache-hit thereafter, so bump the timeout when you
      * expect a fresh build (default 60s; recommend 600000 for inline).
-     * Note: inline-image builds run in-handler for the full timeout, but the
-     * post-boot STATE wait is clamped to 60s server-side — check the returned
-     * state (or waitRunning()) if your boot can exceed that.
+     * The server clamps its post-boot STATE hold to 60s, so when the POST
+     * comes back before `running` the SDK keeps polling until `running` or
+     * `waitTimeoutMs` (measured from the call) elapses. A waited create
+     * therefore never resolves with a non-running sandbox: it throws
+     * PlatinumTimeoutError on the deadline and PlatinumError
+     * (`code: 'terminal_state'`) if the sandbox fails or is deleted.
      */
     create: async (
       spec: SandboxSpec,
       opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
     ): Promise<Sandbox> => {
       const body: Record<string, unknown> = { ...spec };
+      // `type` is deprecated and ignored by the API; never put it on the wire.
+      delete body.type;
       // Convert a Template builder into the wire shape Platinum expects.
       if (spec.image && typeof (spec.image as { toImageSpec?: unknown }).toImageSpec === 'function') {
         body.image = (spec.image as { toImageSpec(): Record<string, unknown> }).toImageSpec();
@@ -1101,27 +1180,36 @@ export class Platinum {
       // RPC timeout slightly above the server-side wait so the connection
       // outlives the hold. Inline-image builds can run minutes — caller
       // controls via waitTimeoutMs.
-      const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
+      const waitMs = opts?.waitTimeoutMs ?? 60_000;
+      const startedAt = Date.now();
+      const rpcMs = wait ? waitMs + 30_000 : this.timeoutMs;
       const created = await this.request<{
-        id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
-        api_url?: string;
+        id: string; name?: string | null; state: string; host_id: string;
+        api_url?: string; placed_pool?: string | null;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
       );
       // The handle talks to the control plane that OWNS the sandbox (its region);
       // the client object itself keeps talking to the global endpoint.
-      return new Sandbox(this.forOrigin(created.api_url), created.id, {
-        state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
+      const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, {
+        state: created.state, name: created.name ?? null, hostId: created.host_id,
+        placedPool: created.placed_pool ?? null,
         exposed: created.exposed,
       });
+      if (wait && created.state !== 'running') {
+        await sbx._waitUntil('running', startedAt + waitMs, {
+          intervalMs: WAIT_CONTINUE_INTERVAL_MS, signal: opts?.signal, last: created,
+        });
+      }
+      return sbx;
     },
     get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`),
     /** Fetch an existing sandbox by id and return a hydrated handle (name,
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
-      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null, placedPool: s.placedPool ?? null });
     },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
@@ -1362,7 +1450,8 @@ export interface SandboxInit {
   state?: string;
   name?:  string | null;
   hostId?: string | null;
-  warm?:  boolean;
+  /** Host pool it landed in (create's `placed_pool`). */
+  placedPool?: string | null;
   /** Ports the create() call already exposed via the inline `expose:` field
    *  on the spawn request. Skips a follow-up POST /v1/sandboxes/:id/expose. */
   exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
@@ -1392,12 +1481,14 @@ export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
 export class Sandbox {
   public readonly id: string;
-  /** True if the create() returned a warm-pool VM (claim, not spawn). */
-  readonly warm: boolean;
   /** Display label set at create (or via .rename()), or null if none. */
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
+  /** Host pool the sandbox landed in ('general', or the requested pool e.g.
+   *  'fast'). Seeded from create; refreshed by `.refresh()`. null when unknown
+   *  (a handle from `connect()` before `.refresh()`). */
+  placedPool: string | null;
   /** Ports currently exposed on this handle. Seeded from the create response's
    *  inline `expose:` and kept in sync as you call `.expose()` / `.unexpose()`. */
   private _exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
@@ -1427,9 +1518,9 @@ export class Sandbox {
 
   constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
     this.id = resourceIdSegment(id, 'sandbox id');
-    this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
+    this.placedPool = init.placedPool ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
     this.volumes = new SandboxVolumes(client, this.id);
@@ -1446,6 +1537,7 @@ export class Sandbox {
     const s = await this.client.sandboxes.get(this.id);
     this.hostId = s.hostId;
     this.name = s.name ?? null;
+    if (s.placedPool !== undefined) this.placedPool = s.placedPool ?? null;
     return s;
   }
 
@@ -1456,25 +1548,76 @@ export class Sandbox {
 
   /** Block until the sandbox reaches `target` (e.g. 'stopped' after .stop()
    *  or .pause()). Throws PlatinumError on a terminal failure state and
-   *  PlatinumTimeoutError when the deadline expires. Always polls at least
+   *  PlatinumTimeoutError when the deadline expires. The whole wait — each
+   *  poll's request included — is bounded by `timeoutMs`; an aborted `signal`
+   *  rejects at once with PlatinumConnectionError. Always polls at least
    *  once, even with timeoutMs <= 0. */
-  async waitState(target: SandboxState['state'] | 'paused', opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+  async waitState(
+    target: SandboxState['state'] | 'paused',
+    opts?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal },
+  ): Promise<SandboxState> {
+    return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 30_000), {
+      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true,
+    });
+  }
+
+  /** The poll loop behind waitState and the waited lifecycle calls. Every GET
+   *  is cut at `deadline` (its client timeout is the time left) and by
+   *  `signal`, so neither a slow poll nor a caller abort lets the wait run on.
+   *  `pollPastDeadline` keeps waitState's "polls at least once" contract; the
+   *  lifecycle continuations pass false (the server already held the POST for
+   *  the budget) and seed `last` with the POST's state.
+   *  @internal */
+  async _waitUntil(
+    target: SandboxState['state'] | 'paused',
+    deadline: number,
+    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string } },
+  ): Promise<SandboxState> {
     // A paused sandbox is reported as `stopped` (pause is an alias for stop).
     if (target === 'paused') target = 'stopped';
-    const timeoutMs = opts?.timeoutMs ?? 30_000;
-    const intervalMs = opts?.intervalMs ?? 250;
-    const deadline = Date.now() + timeoutMs;
-    let last: SandboxState;
-    do {
-      last = await this.refresh();
-      if (last.state === target) return last;
-      if (last.state.startsWith('failed') || last.state === 'lost' || last.state === 'deleted') {
-        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`, 'terminal_state');
+    const intervalMs = opts.intervalMs ?? 250;
+    const signal = opts.signal;
+    let last: { state: string } | undefined = opts.last;
+    const aborted = (cause?: unknown) =>
+      new PlatinumConnectionError(undefined, `sandbox ${this.id}: wait for ${target} aborted by caller`, cause ?? signal?.reason);
+    const timeout = () =>
+      new PlatinumTimeoutError(last, `sandbox ${this.id}: timeout waiting for ${target} (last: ${last?.state ?? 'unknown'})`);
+    let first = true;
+    for (;;) {
+      if (signal?.aborted) throw aborted();
+      const left = deadline - Date.now();
+      if (left <= 0 && !(first && opts.pollPastDeadline)) throw timeout();
+      first = false;
+      let s: SandboxState;
+      try {
+        // Raced, not just timed out: the request's own timer and the caller
+        // signal abort fetch, but a transport that ignores its signal must
+        // still not stretch the wait past `deadline` or an abort.
+        s = await raceDeadline(
+          this.client.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(this.id, 'sandbox id')}`, undefined, {
+            timeoutMs: left > 0 ? Math.min(left, this.client.timeoutMs) : this.client.timeoutMs,
+            signal,
+          }),
+          left > 0 ? left : undefined,
+          signal,
+        );
+      } catch (e) {
+        if (signal?.aborted) throw aborted(e);
+        // The poll was cut because the wait's budget ran out.
+        if ((e === DEADLINE || e instanceof PlatinumTimeoutError) && Date.now() >= deadline) throw timeout();
+        throw e;
       }
-      if (Date.now() + intervalMs >= deadline) break;
-      await sleep(intervalMs);
-    } while (Date.now() < deadline);
-    throw new PlatinumTimeoutError(last, `timeout waiting for ${target} (last: ${last.state})`);
+      this.hostId = s.hostId;
+      this.name = s.name ?? null;
+      last = s;
+      if (s.state === target) return s;
+      if (s.state.startsWith('failed') || s.state === 'lost' || s.state === 'deleted') {
+        const detail = s.errorMessage ? `: ${s.errorMessage}` : '';
+        throw new PlatinumError(0, s, `sandbox ${this.id} entered terminal state: ${s.state}${detail}`, 'terminal_state');
+      }
+      if (Date.now() + intervalMs >= deadline) throw timeout();
+      if (!(await abortableSleep(intervalMs, signal))) throw aborted();
+    }
   }
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
@@ -1521,9 +1664,10 @@ export class Sandbox {
   /** Merge environment variables into this sandbox. A null value REMOVES that
    *  key; keys you do not mention are left untouched.
    *
-   *  APPLIES ON THE NEXT COLD BOOT, not immediately: a running guest keeps the
-   *  environment it was exec'd with, exactly like `docker run -e`. Call this,
-   *  then stop and start the sandbox, for the new value to take effect.
+   *  New commands and processes (exec, processes, runCode) see the change at
+   *  once, removals included. Processes already running, and anything started
+   *  from the guest's boot environment (services started at boot, terminal
+   *  shells), keep the old environment until the sandbox's next cold boot.
    *
    *  Use it to rotate a credential the sandbox holds. Without it a sandbox's
    *  environment was fixed at create for its whole life, so a rotated token
@@ -1547,26 +1691,38 @@ export class Sandbox {
 
   /** POST /:id/stop — stop the VM, keep identity + disk (restart later with
    *  .start()). `waitForStopped` holds the response server-side until the host
-   *  confirms (no client polling; server caps the hold at 60 s). */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string }> {
+   *  confirms. The server caps that hold at 60 s; past it the SDK polls until
+   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
+   *  A waited stop carries `memory_saved`: false when the host could save only
+   *  the disk (the next start cold-boots it), null when unknown. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const startedAt = Date.now();
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
+    if (!wait || r?.state === 'stopped') return r;
+    const s = await this._waitUntil('stopped', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
+    return { ...r, id: s.id ?? this.id, state: s.state, ...(s.memory_saved !== undefined ? { memory_saved: s.memory_saved } : {}) };
   }
 
   /** POST /:id/start — start a stopped/archived sandbox (also retries a
    *  transiently failed resume). Idempotent: a start already in flight is
-   *  joined (202), a running sandbox answers 200. Same wait semantics as .stop(). */
+   *  joined (202), a running sandbox answers 200. Same wait semantics as
+   *  .stop(): a waited start resolves only once `running`, or throws. */
   async start(opts?: { waitForRunning?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; host_id?: string }> {
     const wait = opts?.waitForRunning || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/start`, {}, {
+    const startedAt = Date.now();
+    const r = await this.client.request<{ id: string; state: string; host_id?: string }>('POST', `/v1/sandboxes/${this.id}/start`, {}, {
       query: wait ? { wait_for_state: 'running', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
+    if (!wait || r?.state === 'running') return r;
+    const s = await this._waitUntil('running', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
+    return { ...r, id: s.id ?? this.id, state: s.state, host_id: s.hostId ?? r?.host_id };
   }
 
   /** POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox and
@@ -2000,6 +2156,44 @@ export class Sandbox {
 // ───────────────────────── helpers ─────────────────────────
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+
+const DEADLINE = Symbol('deadline');
+
+/** Settle with `p`, or reject with DEADLINE after `ms` (if given) or with the
+ *  signal's reason once it aborts — whichever comes first. A late rejection of
+ *  `p` is swallowed so it never surfaces as unhandled. */
+function raceDeadline<T>(p: Promise<T>, ms: number | undefined, signal?: AbortSignal): Promise<T> {
+  if (ms === undefined && !signal) return p;
+  return new Promise<T>((resolve, reject) => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => { done(); reject(signal?.reason); };
+    const done = () => { if (t) clearTimeout(t); signal?.removeEventListener('abort', onAbort); };
+    p.then((v) => { done(); resolve(v); }, (e) => { done(); reject(e); });
+    if (ms !== undefined) t = setTimeout(() => { done(); reject(DEADLINE); }, ms);
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+/** Sleep `ms`, cut short by `signal`: resolves true after the full sleep,
+ *  false as soon as the signal aborts. */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (!signal) return sleep(ms).then(() => true);
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(t); resolve(false); };
+    const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(true); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// Poll cadence once a server-side wait (`?wait_for_state=`, capped at 60 s by
+// the API) has returned before the target state. Polls GET rather than
+// re-issuing the POST: a create cannot be re-sent, and re-sending /start after
+// a failure would start the sandbox again.
+const WAIT_CONTINUE_INTERVAL_MS = 1_000;
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
 // Declarative image / template builder (E2B Template parity).
@@ -2016,3 +2210,4 @@ export type { WranglerConfig, WorkerManifestInput } from './workers.js';
 export type Worker = { name: string; script_name: string | null; version: string | null; prefix?: string | null; cells: number | Array<{ id: string; state: string }> };
 export type WorkerVersion = { name: string; script_name: string; version: string; prefix: string; bytes: number };
 export type WorkerActivation = { name: string; script_name: string; version: string; cells: Array<{ id: string; state: string }>; restart_required: boolean };
+export type WorkerStorageCredentials = { worker: string; access_key_id: string; secret_access_key: string; region: string; endpoint: string; bucket: string; expires_at: string };

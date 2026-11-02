@@ -7,7 +7,7 @@ import { dbGlobal } from '../db/global';
 import { pinnableHostId } from '../templateHostPin';
 import { hosts, templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
-import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
+import { desc, eq, and, or, ne, isNull, inArray, sql as sqlExpr } from 'drizzle-orm';
 import {
   normalizeToPublicRegion,
   resolveRegionToDatacenters,
@@ -17,17 +17,25 @@ import {
 } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
-import { orgLimits, orgTemplateSizeCapMb } from '../config';
+import { orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
+import { creditGateBlockReason } from '../billingGate';
+import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
+import { buildPathError } from '../buildPaths';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
+import { GENERAL_POOL } from '../hostPools';
+import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
+import { specSteps } from './templateSpecSteps';
+import { s3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
@@ -58,6 +66,16 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 // destroy build reproducibility. We reject both the template version and the
 // image tag (whichever follows the last `:`) against this set.
 const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+
+// A template delete asks every ready host for a cas.gc so the dead template's
+// chunks leave the disk promptly. A host that already had one enqueued this
+// recently is skipped: a sweep run again minutes later finds almost nothing new,
+// because a chunk younger than the host's 2 h safety window is never swept and
+// the host's own 6 h periodic sweep collects the rest. Not skipping was a herd:
+// one org deleting a template every minute or two (prod 2026-10-14) put the
+// whole fleet's live-set request on the database at once, every time, until
+// those requests hit the statement timeout together.
+export const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
 
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
@@ -97,7 +115,9 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-): Promise<{ id: string; region: string | null } | null> {
+  opts: { avoidHostIds?: readonly string[] } = {},
+): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
+  const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
   // TWO-TIER liveness. Tier 1 is a fresh heartbeat; tier 2 tolerates a host that
@@ -133,25 +153,80 @@ export async function pickHealthyBuildHost(
   // fleet-wide cordon means builds 503 outright. The two-tier liveness below
   // exists for exactly that reason: this path is deliberately reluctant to fail
   // the caller.
+  //
+  // A DEDICATED pool is an exclusion, not a preference (hostPools.ts): a build
+  // names no pool, so it goes to the general fleet like any unpooled create.
+  // PROD 2026-10-15: the new fast-pool host (guest kernel 6.8.0-100, the fleet
+  // runs 6.8.0-88) had the freshest heartbeat and took Kortix builds within
+  // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
+  // then failed to boot on every general host ("cold-boot exhausted 3
+  // host(s)"), and the builds ate capacity the pool exists to keep free.
+  // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
+  // while others sat idle; one waited 73 min for a slot):
+  //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
+  //   2. a free build slot (slots minus pending + in_progress builds);
+  //   3. the fewest open builds;
+  //   4. the freshest heartbeat.
+  // A host with no free slot is still a valid answer: the build waits there as
+  // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
+  // Concurrent picks read the same loads, so a parallel burst can land on one
+  // host (Development 2026-10-24: 9 parallel builds → 6, 3, 0); the same pass
+  // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
-      SELECT id, region FROM hosts
-       WHERE state='ready'
-         AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
-         ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
-         AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
+      SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
+             (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned
+        FROM hosts
+        CROSS JOIN LATERAL (
+          SELECT count(*)::int AS open FROM host_commands hc
+           WHERE hc.host_id = hosts.id
+             AND hc.status IN ('pending', 'in_progress')
+             AND hc.op IN ${BUILD_GATED_OPS_SQL}
+        ) load
+       WHERE hosts.state='ready'
+         AND hosts.pool = ${GENERAL_POOL}
+         AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
+         ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
+         AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+       ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
+                ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
+                (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                load.open ASC,
+                hosts.last_heartbeat DESC
        LIMIT 1`);
     return (rows as any[])[0] ?? null;
   };
   const fresh = await pick(BUILD_HOST_FRESH_S);
-  if (fresh) return fresh;
+  if (fresh) return { ...fresh, stale: false };
   const stale = await pick(BUILD_HOST_TOLERANCE_S);
   if (stale) {
     console.warn(`[build] no host with a fresh heartbeat; queueing on ${stale.id} `
       + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
   }
-  return stale;
+  return stale ? { ...stale, stale: true } : null;
+}
+
+// Prepaid-credit gate for a build path, mirroring native create
+// (api/sandboxes.ts): a build runs podman on the shared build fleet, so an org
+// that may not start new compute must not start a build either. The /v1 spend
+// gate (server.ts) already refuses a POST from a tombstoned/suspended/over-limit
+// org before the handler runs; this adds the one check it does NOT make — the
+// prepaid-credit balance — so an ENFORCED org with a $0/negative balance can't
+// get a free build in front of the 402 it would hit on create. When enforcement
+// is off (the shipped default) creditGateBlockReason returns null for balance,
+// so high-volume builders on default settings are unaffected (they still meter).
+// Admin builds (cluster-wide/global images) are exempt, like create. Returns a
+// Response to short-circuit, or null to proceed. Kept here, not only in the
+// middleware, so a future non-/v1 build caller inherits the same floor.
+async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | null> {
+  if (auth.role === 'admin') return null;
+  const reason = await creditGateBlockReason(auth.orgId);
+  if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+  if (reason === 'insufficient_credits') {
+    return c.json({ error: 'insufficient credits — add credits to build templates', code: 'insufficient_credits' }, 402);
+  }
+  return null;
 }
 
 // Shared prelude for every base-template build path: size cap + cheap collision
@@ -216,7 +291,9 @@ async function pickBuildHost(
   // the scheduler — hosts store DC codes (nl-ams), so a literal `region = 'eu-west'`
   // match finds nothing and 503s. null region = build anywhere. Delegates to
   // pickHealthyBuildHost (above) for the actual selection query.
-  const host = await pickHealthyBuildHost(args.region);
+  const host = await pickHealthyBuildHost(args.region, null, {
+    avoidHostIds: await lineageAvoidHosts(auth.orgId, args.name),
+  });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
@@ -279,7 +356,13 @@ async function admitBaseTemplateBuild(
 
     // The admitting member pays for the build minutes in their per-member
     // total (buildMetering.ts); the org pays either way.
-    await tx.insert(templates).values({ ...values, createdBy: values.createdBy ?? auth.userId ?? null });
+    // A new build starts 'queued': it is a pending command until a host with a
+    // free build slot claims it. The host's first log post clears it.
+    await tx.insert(templates).values({
+      ...values,
+      createdBy: values.createdBy ?? auth.userId ?? null,
+      ...(values.state === 'building' && values.buildPhase === undefined ? { buildPhase: 'queued' } : {}),
+    });
     return { kind: 'created' };
   });
 }
@@ -411,6 +494,9 @@ export function hashImageSpec(spec: ImageSpec): string {
  *   - building → wait (another request triggered the build)
  *   - missing  → build it, wait
  *   - failed   → throw (caller decides whether to retry by changing the spec)
+ *   - with flags.inline_guest_contract, a create that finds no ready build for
+ *     the current GUEST_CONTRACT but one for an older contract is served that
+ *     one at once while the current build runs in the background
  *
  * Used by:
  *   - POST /v1/sandboxes when body.image is present (inline build+boot)
@@ -423,20 +509,45 @@ export async function resolveImageSpecToTemplate(
 ): Promise<{ templateId: string; built: boolean; hash: string }> {
   const hash = hashImageSpec(spec);
   const region = normalizeToPublicRegion(spec.region) ?? publicRegionForDatacenter(PT_REGION);
-  const name = inlineTemplateName(hash, region, PT_HOME_REGION);
+  // flags.inline_guest_contract: the guest contract joins the cache key, so a
+  // guest-facing template-from-docker.sh change reaches default templates
+  // (guestContract.ts). Off, names are what they always were.
+  const contract = cfgBool(K.INLINE_GUEST_CONTRACT) ? GUEST_CONTRACT : 0;
+  const name = inlineTemplateName(contract ? contractedSpecHash(hash, contract) : hash, region, PT_HOME_REGION);
   // Inline sandbox-image builds (POST /v1/sandboxes with body.image) are always
   // org-scoped — an implementation detail of that org's sandbox, never a global.
   const orgScope = auth.orgId;
+  const scope = orgScope ? eq(templates.orgId, orgScope) : sqlExpr`${templates.orgId} IS NULL`;
 
   // Cache lookup: same org + same hash-derived name.
-  const [existing] = await db.select().from(templates).where(and(
-    eq(templates.name, name),
-    orgScope ? eq(templates.orgId, orgScope) : sqlExpr`${templates.orgId} IS NULL`,
-  )).limit(1);
+  const [existing] = await db.select().from(templates).where(and(eq(templates.name, name), scope)).limit(1);
 
   const waitMs = opts?.waitTimeoutMs ?? 300_000;
+  if (existing?.state === 'ready') return { templateId: existing.id, built: false, hash };
+
+  // A contract bump must not make a create wait a build (66 s p50, 146 s p90 for
+  // a default-image build on prod, 2026-10). Serve the newest ready build of an
+  // older contract and build the current one behind it; the next create after
+  // that build lands gets it.
+  if (contract) {
+    const previousNames = previousSpecHashes(hash, contract).map((h) => inlineTemplateName(h, region, PT_HOME_REGION));
+    const prevRows = await db.select().from(templates).where(and(
+      inArray(templates.name, previousNames), scope, eq(templates.state, 'ready'),
+    ));
+    const previous = previousNames.map((n) => prevRows.find((r) => r.name === n)).find(Boolean);
+    if (previous) {
+      const recentFailure = existing?.state === 'failed'
+        && Date.now() - new Date(existing.createdAt as any).getTime() < INLINE_REBUILD_BACKOFF_MS;
+      if (!existing || (existing.state === 'failed' && !recentFailure)) {
+        if (existing) await dbGlobal.delete(templates).where(eq(templates.id, existing.id));
+        void buildInlineTemplate(spec, auth, name, hash, 0).catch((e) =>
+          console.warn(`[templates] background build of ${name} for ${orgScope ?? 'global'}: ${(e as Error).message}`));
+      }
+      return { templateId: previous.id, built: false, hash };
+    }
+  }
+
   if (existing) {
-    if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
     if (existing.state === 'building') {
       const ok = await waitForTemplateReady(existing.id, waitMs);
       if (ok) return { templateId: existing.id, built: true, hash };
@@ -451,7 +562,30 @@ export async function resolveImageSpecToTemplate(
     }
   }
 
-  // Build it.
+  return buildInlineTemplate(spec, auth, name, hash, waitMs);
+}
+
+/** A failed current-contract build is retried behind the previous build at most
+ *  this often, so an image the new contract cannot build is not rebuilt on every
+ *  create. */
+const INLINE_REBUILD_BACKOFF_MS = 15 * 60_000;
+
+/** Build the inline template `name` and wait up to waitMs for it (0 = return as
+ *  soon as the build is admitted and queued). */
+async function buildInlineTemplate(
+  spec: ImageSpec,
+  auth: AuthCtx,
+  name: string,
+  hash: string,
+  waitMs: number,
+): Promise<{ templateId: string; built: boolean; hash: string }> {
+  const orgScope = auth.orgId;
+  const waitFor = async (id: string) => {
+    if (waitMs === 0) return { templateId: id, built: true, hash };
+    const ok = await waitForTemplateReady(id, waitMs);
+    if (ok) return { templateId: id, built: true, hash };
+    throw new Error(`Template ${id} did not reach ready within ${waitMs}ms`);
+  };
   const hostOrErr = await pickBuildHost(auth, {
     name, version: '1.0.0', image: spec.base_image,
     sizeMb: spec.size_mb ?? 1024,
@@ -469,11 +603,7 @@ export async function resolveImageSpecToTemplate(
       if (responseBody.state === 'ready') {
         return { templateId: responseBody.id, built: false, hash };
       }
-      if (responseBody.state === 'building') {
-        const ok = await waitForTemplateReady(responseBody.id, waitMs);
-        if (ok) return { templateId: responseBody.id, built: true, hash };
-        throw new Error(`Template ${responseBody.id} did not reach ready within ${waitMs}ms`);
-      }
+      if (responseBody.state === 'building') return waitFor(responseBody.id);
     }
     throw new Error(`No build host: ${responseText}`);
   }
@@ -514,9 +644,7 @@ export async function resolveImageSpecToTemplate(
   if (admission.kind === 'existing') {
     const existing = admission.template;
     if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
-    const ok = await waitForTemplateReady(existing.id, waitMs);
-    if (ok) return { templateId: existing.id, built: true, hash };
-    throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
+    return waitFor(existing.id);
   }
   if (admission.kind === 'quota_exceeded') {
     const response = baseTemplateAdmissionResponse(admission)!;
@@ -538,9 +666,7 @@ export async function resolveImageSpecToTemplate(
     },
   });
 
-  const ok = await waitForTemplateReady(tplId, waitMs);
-  if (!ok) throw new Error(`Template ${tplId} did not reach ready within ${waitMs}ms`);
-  return { templateId: tplId, built: true, hash };
+  return waitFor(tplId);
 }
 
 /** Local-DB poll until template reaches `ready` or `failed`. 500ms tick is
@@ -724,7 +850,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const [parent] = await db.select().from(templates).where(eq(templates.id, parentId)).limit(1);
     if (!parent || (auth.role !== 'admin' && parent.orgId != null && parent.orgId !== auth.orgId)) {
-      return c.json({ error: 'template not found' }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     }
     if (parent.state !== 'ready') {
       return c.json({ error: `parent template is ${parent.state}, not ready` }, 409);
@@ -779,6 +905,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: 'stateful',
       captureCondition: body.capture_condition ?? parent.captureCondition,
       captureEnv: body.capture_env ?? null,
+      // Same rootfs, so the same single guest kernel it boots on.
+      guestKernel: parent.guestKernel,
       buildSpec: { derived_from: parent.id },
     });
     await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
@@ -799,6 +927,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //     is auto-discovered if entrypoint is omitted (see template-from-docker.sh).
   .post('/from-image', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -897,6 +1027,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name: body.name,
       image: body.image,
       state: 'building',
+      global: scope.orgId === null,
       message: 'build queued — poll GET /v1/templates to see state=ready (or state=failed with build_logs)',
     }, 202);
   })
@@ -926,12 +1057,14 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // existing template-from-docker.sh script.
   .post('/from-spec', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
       version:        z.string().default('1.0.0'),
       base_image:     z.string().min(1).max(256),
-      steps:          z.array(z.record(z.unknown())).default([]),
+      steps:          specSteps.default([]),
       entrypoint:     z.string().optional(),
       ready_cmd:      z.string().optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
@@ -1007,18 +1140,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
     const regional = await regionalCreate(c, body.region, true);
     if (regional) return regional;
-    const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
-    const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
-    if (!bucket || !endpoint || !access || !secret) {
+    const s3 = s3Cfg();
+    if (!s3) {
       return c.json({ error: 'from-build requires object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
     }
     const contextS3Key = `build-contexts/${ulid()}.tar.gz`;
-    const s3 = new (Bun as any).S3Client({
-      bucket, endpoint: `https://${endpoint}`, region: process.env.PT_S3_REGION ?? 'us-east-1',
-      accessKeyId: access, secretAccessKey: secret,
-    });
     // 1h to upload — generous for a multi-100MB context over a slow link.
-    const uploadUrl = s3.presign(contextS3Key, { method: 'PUT', expiresIn: 3600 });
+    // presignObjectUrl, not Bun's presign(): that one 403s for an access key
+    // holding a reserved character (Scaleway's key@project form), see s3.ts.
+    const uploadUrl = await presignObjectUrl(s3, contextS3Key, { method: 'PUT', expiresIn: 3600 });
     await audit(c, 'template.upload_presigned', { resourceType: 'template',
       metadata: { context_s3_key: contextS3Key } });
     return c.json({ context_s3_key: contextS3Key, upload_url: uploadUrl });
@@ -1032,11 +1162,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // express as inline from-spec steps (large baked binaries).
   .post('/from-build', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
-      dockerfile:      z.string().min(1).max(256).default('Dockerfile'),
+      // Inside the uploaded context, never a ../ or absolute path (LM1, buildPaths.ts).
+      dockerfile:      z.string().min(1).max(256).default('Dockerfile').superRefine((v, ctx) => {
+        const e = buildPathError(v);
+        if (e) ctx.addIssue({ code: z.ZodIssueCode.custom, message: e });
+      }),
       // Auto-size (omit → host sizes from the built image) is paired with the
       // host-agent that understands --size-mb auto; until that host roll ships,
       // keep the safe default so an omitted size never reaches an old host as 0.
@@ -1116,6 +1252,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Powers apps' `source:{kind:'git'}` but is a general template primitive.
   .post('/from-git', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1132,6 +1270,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
       region:          z.string().min(1).max(64).optional(),
+    }).superRefine((b, ctx) => {
+      // LM1 (buildPaths.ts): the subdir, and the dockerfile RELATIVE TO it, must
+      // stay inside the clone. `../../Dockerfile` from a monorepo package is fine.
+      const sub = b.subdir ? buildPathError(b.subdir) : null;
+      if (sub) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['subdir'], message: sub });
+      const df = b.dockerfile ? buildPathError(b.dockerfile, sub ? '' : b.subdir ?? '') : null;
+      if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
 
     const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
@@ -1245,6 +1390,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: src.capture,
       captureCondition: src.captureCondition,
       captureEnv: src.captureEnv,
+      // Files are replaced inside the source's rootfs; its kernel modules — and
+      // so the one guest kernel it boots on — carry over (guestKernel.ts).
+      guestKernel: src.guestKernel,
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
@@ -1406,11 +1554,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'template not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     // Org-scoped visibility: caller must own the template OR it's global,
     // OR they're a super-admin. Mirrors the list-view filter.
     if (auth.role !== 'admin' && tpl.orgId != null && tpl.orgId !== auth.orgId) {
-      return c.json({ error: 'template not found' }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     }
     // The template is visible (own-org or global), but its build internals are
     // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
@@ -1435,7 +1583,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       entrypoint:     z.string().nullable().optional(),
     }).parse(await c.req.json());
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
@@ -1480,7 +1628,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
@@ -1496,7 +1644,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // terminal (host lost / visibility timeout) has no live command — we still flip
     // the template to failed so it's deletable (parity with DELETE's escape hatch).
     const live = await db.execute(sqlExpr`
-      SELECT id, host_id FROM host_commands
+      SELECT id, host_id, op, picked_at FROM host_commands
        WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
          AND payload->>'templateId' = ${id}
          AND status IN ('pending', 'in_progress')
@@ -1517,7 +1665,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            SET status = 'failed', finished_at = NOW(),
                error_message = 'cancelled by user'
          WHERE id = ${cmd.id} AND finished_at IS NULL
-         RETURNING host_id`) as any[];
+         RETURNING host_id, picked_at`) as any[];
       // Signal the host to SIGKILL the running build pgroup for this template.
       const hostId = term[0]?.host_id ?? cmd.host_id ?? tpl.hostId;
       if (hostId) {
@@ -1526,6 +1674,26 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           op: 'template.build_cancel',
           payload: { templateId: id },
         });
+      }
+      // Bill the CPU the build already burned before the SIGKILL. Without this,
+      // a start→cancel loop is unmetered free compute on the shared build fleet:
+      // the /commands/complete ratify path (hosts.ts) only meters ready /
+      // tenant-fault builds, and the finished_at we just set makes a late
+      // completion a no-op there. Only when WE won the terminalize race (term has
+      // a row) and the build had actually been picked up (picked_at set — a
+      // never-claimed 'pending' build burned nothing). Wall-clock picked_at→now;
+      // no host-reported active window survives the kill, so wall-clock stands,
+      // exactly as it does for an agent too old to report one. Idempotent on the
+      // command id, so a concurrent ratify/stall meter never double-bills. Fired
+      // off the response path (like ratify) — a metering slip must not fail a
+      // cancel the user asked for.
+      const pickedAt = term[0]?.picked_at ? new Date(term[0].picked_at) : null;
+      if (term.length && pickedAt) {
+        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
+          commandId: cmd.id, op: cmd.op, templateId: id,
+          orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
+          pickedAt, finishedAt: new Date(), outcome: 'cancelled',
+        })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
       }
     }
     // Flip the template to failed with a cancel note so it's now deletable. Guard
@@ -1549,7 +1717,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     // Admins can delete any template; non-admin can only delete their own org's.
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
@@ -1670,9 +1838,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return;
       }
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`) as any[];
+      const recentlySwept = new Set((await db.execute(sqlExpr`
+        SELECT DISTINCT host_id FROM host_commands
+         WHERE op = 'cas.gc'
+           AND created_at > now() - make_interval(mins => ${TEMPLATE_DELETE_GC_COOLDOWN_MIN})`) as any[])
+        .map((r) => r.host_id));
       for (const h of ready) {
         await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });
-        await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+        if (!recentlySwept.has(h.id)) {
+          await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+        }
       }
     };
     await evictRootfs();

@@ -1,0 +1,293 @@
+Subject: [PATCH] net_util: validate guest checksum offload before the TAP write (CVE-2026-99999)
+
+A guest controls the virtio_net_hdr the TX path writes to the TAP. A
+NEEDS_CSUM csum_start inside the IPv4 header lets an unpatched host
+kernel (ip_do_fragment) write the checksum over the parsed header:
+PwnEscape, CVE-2026-99999, fixed upstream by 6785011f8b16. Copy the
+packet head out of guest memory, enforce csum_start >= network header +
+IHL on that copy, and write the copy so the guest cannot change it after
+the check.
+
+Platinum-Temporary: remove once every host kernel carries upstream 6785011f8b16 ("ipv4: validate checksum_start before completing checksum"), from Ubuntu's fixed kernel or Livepatch
+Platinum-Review-By: 2026-11-17
+---
+diff --git a/net_util/src/lib.rs b/net_util/src/lib.rs
+index 7152c16..1860583 100644
+--- a/net_util/src/lib.rs
++++ b/net_util/src/lib.rs
+@@ -10,6 +10,7 @@ mod mac;
+ mod open_tap;
+ mod queue_pair;
+ mod tap;
++mod tx_guard;
+ 
+ use std::io::Error as IoError;
+ use std::net::IpAddr;
+diff --git a/net_util/src/queue_pair.rs b/net_util/src/queue_pair.rs
+index 337d64c..94805c4 100644
+--- a/net_util/src/queue_pair.rs
++++ b/net_util/src/queue_pair.rs
+@@ -16,13 +16,14 @@ use vm_memory::bitmap::Bitmap;
+ use vm_memory::{Bytes, GuestAddress, GuestMemory};
+ use vm_virtio::{AccessPlatform, Translatable};
+ 
+-use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
++use super::{Tap, register_listener, tx_guard, unregister_listener, vnet_hdr_len};
+ 
+ #[derive(Clone)]
+ pub struct TxVirtio {
+     pub counter_bytes: Wrapping<u64>,
+     pub counter_frames: Wrapping<u64>,
+     iovecs: IovecBuffer,
++    csum_drops: u64,
+ }
+ 
+ impl Default for TxVirtio {
+@@ -37,6 +38,7 @@ impl TxVirtio {
+             counter_bytes: Wrapping(0),
+             counter_frames: Wrapping(0),
+             iovecs: IovecBuffer::new(),
++            csum_drops: 0,
+         }
+     }
+ 
+@@ -112,8 +114,35 @@ impl TxVirtio {
+                 return Err(e);
+             }
+ 
++            // Platinum (CVE-2026-99999): write a validated copy of the packet's
++            // head, never the guest's live header. See tx_guard.rs.
++            let total_len: usize = iovecs.iter().map(|v| v.iov_len).sum();
++            let mut head = [0u8; tx_guard::HEAD_LEN];
++            // SAFETY: each iovec was built above from a guest memory slice of
++            // exactly iov_len bytes.
++            let head_len = unsafe { tx_guard::take_head(&mut iovecs, &mut head) };
++            let verdict = tx_guard::check(&head[..head_len], total_len);
++            if head_len > 0 {
++                iovecs.insert(
++                    0,
++                    libc::iovec {
++                        iov_base: head.as_mut_ptr().cast(),
++                        iov_len: head_len,
++                    },
++                );
++            }
++
+             let bytes_sent = if iovecs.is_empty() {
+                 0
++            } else if let Err(why) = verdict {
++                self.csum_drops += 1;
++                if self.csum_drops.is_power_of_two() {
++                    error!(
++                        "net: tx: dropped guest packet whose checksum offload is unsafe: {why} ({} so far)",
++                        self.csum_drops
++                    );
++                }
++                0
+             } else {
+                 // SAFETY: FFI call with correct arguments
+                 let result = unsafe {
+diff --git a/net_util/src/tx_guard.rs b/net_util/src/tx_guard.rs
+new file mode 100644
+index 0000000..9d13ff5
+--- /dev/null
++++ b/net_util/src/tx_guard.rs
+@@ -0,0 +1,198 @@
++// Copyright © 2026 Kortix
++//
++// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
++
++//! Platinum patch: validate guest checksum-offload metadata before it reaches
++//! the host kernel (CVE-2026-99999, "PwnEscape").
++//!
++//! The TX path writes the guest's virtio_net_hdr to the TAP verbatim, and the
++//! host's tun_get_user() turns it into a CHECKSUM_PARTIAL skb. A csum_start
++//! that points inside the IPv4 header lets ip_do_fragment() write the checksum
++//! over the already-parsed header: guest-controlled host kernel memory writes.
++//! Upstream 6785011f8b16 ("ipv4: validate checksum_start before completing
++//! checksum") rejects csum_start < network header + IHL; this enforces the same
++//! invariant here so an unpatched host kernel never sees such a packet.
++//!
++//! The header bytes are copied out of guest memory once, checked, and that copy
++//! is what gets written. Checking guest memory in place would let another vCPU
++//! rewrite the header between the check and the writev().
++
++use crate::vnet_hdr_len;
++
++/// Bytes copied out of guest memory per packet: virtio_net_hdr_v1 (12) +
++/// Ethernet (14) + the largest IPv4 header (60), rounded up.
++pub const HEAD_LEN: usize = 128;
++
++const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
++const ETH_HLEN: usize = 14;
++const ETH_P_IP: u16 = 0x0800;
++const ETH_P_IPV6: u16 = 0x86dd;
++const IPV6_HLEN: usize = 40;
++
++/// Copies up to `buf.len()` leading bytes of the chain into `buf` and advances
++/// `iovecs` past them, so `buf` can be written in their place. Returns the
++/// number of bytes copied.
++///
++/// # Safety
++///
++/// Every iovec must describe `iov_len` readable bytes.
++pub unsafe fn take_head(iovecs: &mut Vec<libc::iovec>, buf: &mut [u8]) -> usize {
++    let mut n = 0;
++    let mut consumed = 0;
++    while n < buf.len() && consumed < iovecs.len() {
++        let v = &mut iovecs[consumed];
++        let k = (buf.len() - n).min(v.iov_len);
++        // SAFETY: the caller guarantees v describes iov_len readable bytes, and
++        // buf[n..] has at least k bytes.
++        unsafe {
++            std::ptr::copy_nonoverlapping(v.iov_base as *const u8, buf[n..].as_mut_ptr(), k);
++            v.iov_base = (v.iov_base as *mut u8).add(k).cast();
++        }
++        v.iov_len -= k;
++        n += k;
++        if v.iov_len == 0 {
++            consumed += 1;
++        }
++    }
++    iovecs.drain(..consumed);
++    n
++}
++
++/// Checks a TX packet's checksum-offload request. `head` is the copied start of
++/// the packet (virtio_net_hdr_v1 then the Ethernet frame), `total` the length
++/// of the whole packet including the header.
++pub fn check(head: &[u8], total: usize) -> Result<(), &'static str> {
++    let hdr = vnet_hdr_len();
++    // Shorter than the header: the TAP rejects it with EINVAL.
++    if head.len() < hdr || head[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
++        return Ok(());
++    }
++    let csum_start = u16::from_le_bytes([head[6], head[7]]) as usize;
++    let csum_offset = u16::from_le_bytes([head[8], head[9]]) as usize;
++    let frame = &head[hdr..];
++    if csum_start + csum_offset + 2 > total - hdr {
++        return Err("checksum field past the end of the packet");
++    }
++    if frame.len() < ETH_HLEN + 1 {
++        return Err("checksum offload on a runt frame");
++    }
++    match u16::from_be_bytes([frame[12], frame[13]]) {
++        ETH_P_IP => {
++            let ip = frame[ETH_HLEN];
++            let ihl = (ip & 0x0f) as usize * 4;
++            if ip >> 4 != 4 || ihl < 20 {
++                return Err("checksum offload on a malformed IPv4 header");
++            }
++            if csum_start < ETH_HLEN + ihl {
++                return Err("checksum start inside the IPv4 header");
++            }
++        }
++        ETH_P_IPV6 => {
++            if csum_start < ETH_HLEN + IPV6_HLEN {
++                return Err("checksum start inside the IPv6 header");
++            }
++        }
++        // VLAN tags and other link-layer headers move the network header; a
++        // sandbox guest has no business offloading checksums on them.
++        _ => return Err("checksum offload on a non-IP frame"),
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A NEEDS_CSUM packet: vnet header, Ethernet, IPv4 with the given IHL
++    /// (words), then a TCP-sized payload.
++    fn ipv4(ihl_words: u8, csum_start: u16, csum_offset: u16) -> Vec<u8> {
++        let mut p = vec![0u8; vnet_hdr_len()];
++        p[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
++        p[6..8].copy_from_slice(&csum_start.to_le_bytes());
++        p[8..10].copy_from_slice(&csum_offset.to_le_bytes());
++        p.extend_from_slice(&[0u8; 12]);
++        p.extend_from_slice(&ETH_P_IP.to_be_bytes());
++        let mut ip = vec![0u8; ihl_words as usize * 4];
++        ip[0] = 0x40 | ihl_words;
++        p.extend_from_slice(&ip);
++        p.extend_from_slice(&[0u8; 40]);
++        p
++    }
++
++    #[test]
++    fn a_linux_tcp_checksum_offload_passes() {
++        // What a Linux guest sends: csum_start at the TCP header, offset 16.
++        let p = ipv4(5, 34, 16);
++        assert_eq!(check(&p, p.len()), Ok(()));
++        let p = ipv4(15, 74, 6); // UDP after a 60-byte IPv4 header
++        assert_eq!(check(&p, p.len()), Ok(()));
++    }
++
++    #[test]
++    fn checksum_start_inside_the_ipv4_header_is_dropped() {
++        let p = ipv4(5, 14, 10); // the PwnEscape shape: start at the IP header
++        assert!(check(&p, p.len()).is_err());
++        let p = ipv4(15, 34, 6); // past a 20-byte header, inside a 60-byte one
++        assert!(check(&p, p.len()).is_err());
++        let p = ipv4(5, 0, 10);
++        assert!(check(&p, p.len()).is_err());
++    }
++
++    #[test]
++    fn malformed_ipv4_and_out_of_bounds_fields_are_dropped() {
++        let p = ipv4(4, 34, 16); // IHL below 5
++        assert!(check(&p, p.len()).is_err());
++        let mut p = ipv4(5, 34, 16);
++        p[vnet_hdr_len() + ETH_HLEN] = 0x65; // version 6 under an IPv4 ethertype
++        assert!(check(&p, p.len()).is_err());
++        let p = ipv4(5, 34, 0xffff);
++        assert!(check(&p, p.len()).is_err());
++    }
++
++    #[test]
++    fn ipv6_and_non_ip_frames() {
++        let mut p = ipv4(5, 54, 16);
++        let et = vnet_hdr_len() + 12;
++        p[et..et + 2].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
++        p.extend_from_slice(&[0u8; 40]);
++        assert_eq!(check(&p, p.len()), Ok(()));
++        p[6..8].copy_from_slice(&30u16.to_le_bytes());
++        assert!(check(&p, p.len()).is_err());
++        p[et..et + 2].copy_from_slice(&0x8100u16.to_be_bytes()); // 802.1Q
++        p[6..8].copy_from_slice(&80u16.to_le_bytes());
++        assert!(check(&p, p.len()).is_err());
++    }
++
++    #[test]
++    fn packets_without_checksum_offload_pass_untouched() {
++        let mut p = ipv4(5, 14, 10);
++        p[0] = 0;
++        assert_eq!(check(&p, p.len()), Ok(()));
++        assert_eq!(check(&[1, 0, 0], 3), Ok(()));
++    }
++
++    #[test]
++    fn take_head_copies_across_iovecs_and_leaves_the_rest() {
++        let a: Vec<u8> = (0..10).collect();
++        let b: Vec<u8> = (10..200).collect();
++        let iov = |s: &[u8]| libc::iovec {
++            iov_base: s.as_ptr() as *mut libc::c_void,
++            iov_len: s.len(),
++        };
++        let mut iovecs = vec![iov(&a), iov(&b)];
++        let mut head = [0u8; HEAD_LEN];
++        // SAFETY: both iovecs point at live Vecs of their stated length.
++        let n = unsafe { take_head(&mut iovecs, &mut head) };
++        assert_eq!(n, HEAD_LEN);
++        assert_eq!(&head[..], &(0..HEAD_LEN as u8).collect::<Vec<_>>()[..]);
++        assert_eq!(iovecs.len(), 1);
++        assert_eq!(iovecs[0].iov_len, 200 - HEAD_LEN);
++        assert_eq!(iovecs[0].iov_base as *const u8, b[HEAD_LEN - 10..].as_ptr());
++
++        let short = [7u8; 20];
++        let mut iovecs = vec![iov(&short)];
++        // SAFETY: as above.
++        let n = unsafe { take_head(&mut iovecs, &mut head) };
++        assert_eq!((n, iovecs.len()), (20, 0));
++    }
++}

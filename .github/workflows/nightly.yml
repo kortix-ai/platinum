@@ -47,7 +47,7 @@ jobs:
   # a fail means an escape was actually proven — exactly the nightly signal we
   # want. Output is uploaded so a rare escape is inspectable after the fact.
   race-stress:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +73,7 @@ jobs:
   # Cold-boot the CP against a fresh migrated Postgres, prove /health answers,
   # then take an advisory latency reading. Boot failure => job fails (the point).
   cp-boot-perf:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 30 # a hanging CP would otherwise ride each request's 10s abort for ~17min, then the 6h job default
     services:
       postgres:
@@ -159,7 +159,7 @@ jobs:
   # subsequent step keys off it, so with no secrets the job goes green with a
   # notice instead of failing on missing config.
   sdk-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     env:
       PT_E2E_TOKEN: ${{ secrets.PT_E2E_TOKEN }}
       PT_E2E_API_URL: ${{ secrets.PT_E2E_API_URL }}

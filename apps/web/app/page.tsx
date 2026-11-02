@@ -61,7 +61,7 @@ export default async function Home() {
                   '@type': 'Offer',
                   price: '0.0324',
                   priceCurrency: 'USD',
-                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. $10 free credit at signup.',
+                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. Egress $0.04 per GiB.',
                 },
                 provider: { '@id': `${SITE_ORIGIN}/#org` },
               },
@@ -141,7 +141,9 @@ export default async function Home() {
       <RightPane>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">README</span></div>
+          <div className="pt-band">
+            <span className="pt-label">README</span>
+          </div>
 
           <h1 className="pt-hero-h1">
             <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>

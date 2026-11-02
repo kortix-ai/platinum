@@ -1,0 +1,18 @@
+{
+  "replay": {
+    "journal_bytes": 157349,
+    "journal_sha256": "cd70663a5d8d1b70f741e236cc098235902623bd1b00723a5b32907fd26092b9",
+    "record_classes": {
+      "PASS": 33,
+      "UNQUALIFIED": 9
+    },
+    "records": 42,
+    "references": 199,
+    "unique_evidence_files": 67
+  },
+  "original40_record_bytes_unchanged": true,
+  "original_prefix_sha256": "30490b50aa87b2ce766c146e2aa3a24eff743906e8d3a4a75557001974fdbcb5",
+  "append_only_new_records": 2,
+  "scope_legend": "PASS here means each journal record's scoped proof, not independent experiments, full live correctness or global performance WINs",
+  "new_live_score": null
+}

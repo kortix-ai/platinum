@@ -47,7 +47,12 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorizat
 ```
 
 - A restore deletes files created after the snapshot. Files deleted after the snapshot come back.
-- Scrub flags (`scrub_env`, `clear_tmp`, `clear_ssh_keys`) wipe secrets before a snapshot goes into a clone or fork.
+- Scrub flags wipe secrets from the sandbox's disk before the snapshot is taken, so a clone of it never sees them. They change the running sandbox too.
+  - `scrub_env: ["KEY", …]` removes those variables from `/etc/pt-env` and `/etc/environment`, and from s6's envdir when it is on disk. A clone boots without them.
+  - `clear_ssh_keys: true` empties every user's `authorized_keys` and deletes their private keys (`~/.ssh/id_*` and any other file in `.ssh` holding a private key). Public keys, `known_hosts` and `config` stay.
+  - `clear_tmp: true` empties `/tmp` and `/var/tmp`.
+  - The snapshot fails instead of capturing a secret it could not remove.
+  - A sandbox whose template predates the agent that can scrub gets `409 scrub_unsupported_agent`: rebuild the template and snapshot a sandbox created from it. If the agent does not answer its capability probe, the answer is `503 scrub_unverifiable`; retry.
 - Each snapshot is a full disk copy. It stays until you delete it.
 
 ## Clone or fork a sandbox
@@ -106,7 +111,23 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $P
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Backups run automatically every 60 minutes. Call `backup` yourself for a tighter cadence.
+Call `backup` yourself when you need a fresher copy than the automatic schedule gives.
+
+### Know what a backup protects
+
+| Property | Automatic backups |
+|---|---|
+| When | Only while the sandbox is `running`. The first one about 3 minutes after the sandbox is created, then whenever the last completed backup is older than `backup_interval_min` (default `60`). `0` turns automatic backups off; a manual `backup` still works. |
+| What | The root disk. Memory and running processes are not backed up. |
+| How many | One per sandbox. Each backup overwrites the last, so there is no backup history. Use [snapshots](#take-list-restore-and-delete-snapshots) for points in time. |
+| Not covered | Sandboxes whose root disk is a [volume](volumes.md) (the volume keeps its own copy), and runtimes without snapshot support. |
+
+When a host is lost:
+
+- After the host has been silent for 10 minutes, each of its running sandboxes is restored on another host from its backup. This happens only when that backup is at most 1.5 × `backup_interval_min` old (90 minutes at the default). With `backup_interval_min: 0`, a manual backup is restored whatever its age.
+- Disk writes made after that backup are lost, and so is all memory. At the default interval that can be up to about 90 minutes of disk writes.
+- With an older backup, or none, the sandbox goes to `failed-start` instead. Its disk stays on the lost host, and any backup stays in storage. Call `restore-from-backup` to accept the older copy.
+- A `stop` answers before its snapshot has finished copying off the host. If the host is lost before that copy completes, `start` answers `503` with `code: "relocation_snapshot_unavailable"`. Call `restore-from-backup` to boot the last backup (disk only) on another host.
 
 ## Compare what survives what
 

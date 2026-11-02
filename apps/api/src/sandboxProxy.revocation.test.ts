@@ -17,6 +17,7 @@ mock.module('./db/client', () => ({
   },
 }));
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');
+const { mintHmacToken } = await import('./hmac');
 const { previewRevocationDenial } = await import('./previewRevocation');
 beforeEach(() => { revoked = unavailable = stalled = cancelled = false; seen = []; });
 const request = (query = '', headers: Record<string, string> = {}) => new Request(`http://${host}/${query}`, { headers: { host, ...headers } });
@@ -35,7 +36,7 @@ for (const carrier of ['query', 'x-pt-token', 'x-pt-preview-token']) {
   });
 }
 test('a previously allowed token is refused after revocation, without stale allow caching', async () => {
-  const req = request('?t=fixture');
+  const req = request('?t=' + await mintHmacToken(id, 8080, 600));
   expect((await resolveSandboxWebSocketUpgrade(req)).kind).toBe('upgrade');
   revoked = true;
   expect((await resolveSandboxWebSocketUpgrade(req)).kind).toBe('response');
@@ -65,4 +66,36 @@ test('a stalled catalogue is cancelled and denied within a bounded deadline', as
   expect((await previewRevocationDenial(request('?t=fixture'), false))?.status).toBe(503);
   expect(cancelled).toBe(true);
   expect(Date.now() - start).toBeLessThan(3000);
+});
+
+// The CP judges a private port's token BEFORE the 101 (giga network.edge_websocket,
+// 2026-10-16: no token got a 101 then close 1011 "upstream error", which a browser
+// reads as a crash). Same verdicts as the edge, same verifier.
+const verdictOf = async (req: Request) => {
+  const r = await resolveSandboxWebSocketUpgrade(req);
+  if (r.kind === 'upgrade') return 'upgrade';
+  return `${r.response.status} ${(await r.response.text()).match(/(token-required|bad-token|port-not-exposed)/)?.[1] ?? '?'}`;
+};
+test('a private port without a token is a 404 token-required, never a 101', async () => {
+  expect(await verdictOf(request())).toBe('404 token-required');
+});
+test('a forged, expired, foreign or stale-generation token is a 404 bad-token before the upgrade', async () => {
+  expect(await verdictOf(request('?t=not.a-token'))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken(id, 8080, -10)))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken('sbx_01OTHEROTHEROTHEROTHEROTHE', 8080, 600)))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken(id, 9090, 600)))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken(id, 8080, 600, 3)))).toBe('404 bad-token');
+});
+test('a valid token on any carrier upgrades', async () => {
+  const t = await mintHmacToken(id, 8080, 600);
+  expect(await verdictOf(request('?t=' + t))).toBe('upgrade');
+  expect(await verdictOf(request('', { 'x-pt-preview-token': t }))).toBe('upgrade');
+  expect(await verdictOf(request('', { 'x-daytona-preview-token': t }))).toBe('upgrade');
+});
+test('a public port needs no token, and a port that is not exposed is refused', async () => {
+  const saved = row.metadata.exposures['8080'];
+  row.metadata.exposures['8080'] = { public: true, has_token: false } as any;
+  try { expect(await verdictOf(request())).toBe('upgrade'); } finally { row.metadata.exposures['8080'] = saved; }
+  const other = new Request(`http://9090-${id.slice(4).toLowerCase()}.sbx.test/`, { headers: { host: `9090-${id.slice(4).toLowerCase()}.sbx.test` } });
+  expect(await verdictOf(other)).toBe('404 port-not-exposed');
 });

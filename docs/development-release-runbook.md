@@ -95,38 +95,34 @@ Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 
 ### Platinum CI execution
 
-The Platinum controller runs workflow YAML in disposable Development sandboxes and posts `Platinum / …` commit statuses.
-Add `ready-for-test` to a non-draft PR to run its checks.
-Pushes rerun checks while that label remains.
-Remove the label or convert to draft to cancel checks and reclaim the guest.
+Native GitHub Actions currently execute the workflow YAML. The `CI_RUNNER_*`
+repository variables select the runner classes. The currently inactive Platinum
+controller is not a prerequisite for PR checks; do not restart it to replace
+missing GitHub Actions results.
 
-Remove and re-add the label to retry the same commit.
-Wait one controller poll between removal and addition, normally 30 seconds.
-Unlabelled PRs allocate no sandbox, and PR results do not block merging.
-The blocking suite must pass on a SHA before it deploys to any lane. It runs
-once per exact SHA: a promotion of a SHA main already tested deploys on that
-run's receipt (infra/ci/README.md, Test once per SHA).
+Add `ready-for-test` to a non-draft PR for its first admission. Further pushes
+run checks while that label remains. Preserve a failed run and repair the
+source on a new SHA; do not toggle labels or rerun a failed SHA to obtain green.
+Unadmitted opening events have isolated concurrency and cannot cancel admitted
+checks. Empty guarded runs are not passing tests; the admitted workflows must
+finish green for the exact head.
 
-This execution path is independent of GitHub Actions billing.
-Each PR/commit run shares one guest.
-Independent PR checks use two executor lanes with separate tool caches; all
-service-backed jobs share one sequential lane with fresh per-job containers.
-Matrix legs stay sequential within each lane. Deployments retain their dependency
-graph and sequential executor.
-
-Use the repository's `PLATINUM_CI_URL` and provide `PLATINUM_CI_TOKEN` through
-the process environment. Never place the token in a command argument. Dispatch
-and wait for an exact deployment with:
+PR checks and main deployment gates are separate executions. `tests.yml` has no
+standalone main-push trigger: the deployment workflows call its blocking suite.
+Check both `deploy-cp.yml` and `deploy-hosts.yml` when their source paths apply;
+one successful deployment does not qualify the other. A failed test blocks that
+workflow's deployment.
 
 ```bash
-node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref main --sha <full-sha> --wait
+gh pr checks <number> --watch
+gh run list --commit <full-sha>
+gh run view <run-id> --json headSha,status,conclusion,jobs
 ```
 
-The returned `/runs/<id>` receipt binds the workflow, branch and SHA to its
-conclusion; `/logs/<id>` holds the execution log. A branch update or an accepted
-dispatch is not deployment proof. Controller setup, lane credential mirroring,
-backup opt-out bootstrap order and independent physical cleanup verification
-are documented in [`infra/ci/README.md`](../infra/ci/README.md).
+Record the exact SHA, workflow and job conclusions, per-node version proof,
+public TLS health/manifest/auth-gate results and authenticated smoke. A green
+PR, branch update or successful dispatch is not live deployment proof.
+Push-only informational coverage skips are not passing tests.
 
 ## Promote Development to Staging
 
@@ -298,6 +294,34 @@ cd hosts/host-agent
 CGO_ENABLED=1 GOMAXPROCS=2 go test -race -p 2 -count=1 ./...
 ```
 
+Root filesystem parsers fail closed if the jail cannot be constructed. That
+failure refuses the backup, restore or cold boot; it must not run the parser
+unjailed. `PT_GUESTFS_JAIL=off` is an explicit unsafe operator override, not an
+automatic recovery path.
+
+Verify successful root-tool isolation separately on an inactive-agent Linux VM
+with working mount/PID/network/IPC/UTS namespaces and e2fsprogs:
+
+```bash
+sudo env -u PT_GUESTFS_JAIL -u PT_SKIP_JAIL \
+  CGO_ENABLED=1 GOMAXPROCS=2 go test -race -count=1 \
+  -run '^TestGuestFS(ToolCannotReachTheHost|JailPreservesExitCodeAndOutput|JailRealE2fsckCorrectsAndClassifies)$' \
+  ./cmd/host-agent
+```
+
+A restricted-container refusal proves fail-closed behavior, not successful
+isolation or a working cold boot. Keep those evidence tiers separate.
+
+Classifier fixtures inject the existing subprocess boundary for controlled exit
+codes and long diagnostic output. They do not create images or prove isolation;
+keep them independent of namespace availability and retain the real-root tests
+above as the isolation/repair evidence.
+
+Snapshot physical-sharing checks need FICLONE and usable FIEMAP extents. Their
+byte-copy negative control must explicitly disable reflinks
+(`cp --reflink=never`): plain `cp` can also CoW-clone by default. Unsupported
+cloning or ambiguous physical evidence is unqualified, not a sharing proof.
+
 ## Failure and rollback
 
 If a deploy fails, do not advance the next lane. Read the exact downstream
@@ -319,6 +343,38 @@ append-only and expand-only. A code rollback must tolerate the migrated schema.
 Retrying `deploy-cp.yml` on the same branch is valid when the code is correct
 and the failure was transient. The workflow still reruns tests, exact-version
 proof, and smoke checks.
+
+### Break-glass: a fresh control-plane process
+
+Use this when the live process is up but degraded and is not recovering. Signs:
+
+- it is GC-bound at 100% CPU;
+- the DB pool is starved and `[db.dropped]` lines are piling up;
+- the event loop is wedged.
+
+The code is fine, so a deploy's ~25-minute suite buys nothing. `cp-restart.yml`
+replaces the process for the SHA that is already live in about two minutes:
+
+```sh
+gh workflow run cp-restart.yml --ref prod -f environment=Production \
+  -f reason="GC-bound at 100% CPU since 20:10"
+```
+
+It is the same health-gated blue-green swap a deploy ends with. It goes through
+`infra/cp-handover.sh` to `infra/cp-swap.sh`:
+
+- The other colour starts on the code already on the node.
+- It must pass its health gate before the old colour is drained.
+- A failed gate leaves the old process serving.
+- The workflow then proves that each node serves the same version from a new
+  PID.
+
+What it does not do:
+
+- It never ships code, runs migrations, or replaces a rollback.
+- It refuses while a CAS sweep holds its lease. `allow_sweep_interrupt` overrides
+  that on Production only.
+- It shares deploy-cp's concurrency group, so it never races a deploy.
 
 ### Scoped regional repair
 

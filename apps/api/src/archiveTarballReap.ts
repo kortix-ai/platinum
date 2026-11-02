@@ -358,6 +358,9 @@ async function fleetGateCached(): Promise<ReapGate> {
 /** Test seam: forget the cached fleet verdict. */
 export function resetFleetGateCache(): void { fleetGateCache = null; }
 
+/** Test seam: pin the cached fleet verdict for one TTL (the gate's own rule is archiveReapGate). */
+export function primeFleetGateCache(gate: ReapGate): void { fleetGateCache = { at: Date.now(), gate }; }
+
 /**
  * Attach snapRefs to every sandbox.archive command in a claim, where the refs
  * are complete and current. A command that gets none behaves exactly as before

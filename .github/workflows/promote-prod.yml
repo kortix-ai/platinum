@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   promote:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: Production
     timeout-minutes: 40
     steps:
@@ -49,8 +49,10 @@ jobs:
           fetch-depth: 0
           ref: prod
       - name: Fast-forward prod → staging
+        id: ff
         run: |
           set -euo pipefail
+          echo "before=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin staging
@@ -153,3 +155,35 @@ jobs:
             echo "- prod: \`${target:0:12}\`"
             echo "- deploy: $deploy_url"
           } >> "$GITHUB_STEP_SUMMARY"
+      # Every ptxp user runs the build prod tested: a change under ptxp/ (or
+      # the skill it embeds) that reached prod is released, tagged
+      # ptxp-v<Cargo major.minor>.<the commit's build number> on the prod
+      # commit (ptxp-release.yml builds, publishes and smoke-tests it). Runs
+      # only after the exact prod deploy above was verified.
+      - name: Cut a ptxp release when ptxp changed
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ steps.ff.outputs.before }}
+          CONTROLLER: ${{ vars.PLATINUM_CI_URL }}
+        run: |
+          set -euo pipefail
+          after="$(git rev-parse HEAD)"
+          if git diff --quiet "$BEFORE" "$after" -- ptxp skills/platinum-experience; then
+            echo "→ no ptxp change in ${BEFORE:0:9}..${after:0:9}: no release"
+            exit 0
+          fi
+          cargo="$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' ptxp/Cargo.toml)"
+          tag="ptxp-v${cargo%.*}.$(git rev-list --count "$after")"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "→ $tag exists already"
+            exit 0
+          fi
+          git tag "$tag" "$after"
+          git push origin "refs/tags/$tag"
+          # The Platinum CI controller polls tags; on GitHub a GITHUB_TOKEN
+          # push starts no workflow, so the release is dispatched on the tag.
+          if [ -z "$CONTROLLER" ]; then
+            gh workflow run ptxp-release.yml --ref "$tag" -f tag="$tag" -f publish=true
+          fi
+          echo "- ptxp release: \`$tag\` (${after:0:12})" >> "$GITHUB_STEP_SUMMARY"

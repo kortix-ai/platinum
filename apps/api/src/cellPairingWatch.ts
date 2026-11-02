@@ -37,23 +37,24 @@ import { captureMessage } from './observability';
  */
 export const CELL_UNPAIRED_AFTER_MS = 10 * 60_000;
 
-/** One alert per (host, org) per hour while it stays unpaired. */
+/** One alert per (host, org, Worker) per hour while it stays unpaired. */
 export const CELL_UNPAIRED_SUPPRESSION_MS = 60 * 60_000;
 
 const CHECK_INTERVAL_MS = 5 * 60_000;
 
-/** `${hostId}:${orgId}` -> when we last escalated. Cleared when it pairs. */
+/** `${hostId}:${orgId}:${worker}` -> when we last escalated. Cleared when it pairs. */
 const escalated = new Map<string, number>();
 let started = false;
 
 export type UnpairedCellRow = {
   hostId: string;
   orgId: string;
+  worker: string | null;
   sandboxId: string;
   startedAt: Date | null;
 };
 
-export const unpairedKey = (r: { hostId: string; orgId: string }) => `${r.hostId}:${r.orgId}`;
+export const unpairedKey = (r: { hostId: string; orgId: string; worker?: string | null }) => `${r.hostId}:${r.orgId}:${r.worker ?? ''}`;
 
 /**
  * Decide which unpaired cells to escalate for, and record it. Pure apart from
@@ -84,11 +85,11 @@ export function escalateUnpairedCells(
 export function __resetCellPairingWatchForTests(): void { escalated.clear(); }
 
 /**
- * Orgs with exactly one running cell on a host, running long enough that a
+ * Workers with exactly one running cell on a host, running long enough that a
  * partner would have arrived.
  *
  * The predicate mirrors peerGroups.ts exactly — same runtime, same state, same
- * deleted_at, same host grouping — because the whole point is to report what
+ * deleted_at, same (host, org, Worker) grouping — because the whole point is to report what
  * that query DROPS. If the two ever disagree, this reports on a population the
  * allowlist does not serve.
  */
@@ -96,7 +97,7 @@ export async function checkUnpairedCells(now = new Date()): Promise<UnpairedCell
   // `now` drives the SUPPRESSION clock below; the window itself is computed in
   // SQL so no JS Date is ever bound as a parameter.
   const rows = (await db.execute(sql`
-    SELECT host_id, org_id, min(id) AS sandbox_id, min(started_at) AS started_at
+    SELECT host_id, org_id, worker, min(id) AS sandbox_id, min(started_at) AS started_at
       FROM sandboxes
      WHERE deleted_at IS NULL
        AND state = 'running'
@@ -105,7 +106,7 @@ export async function checkUnpairedCells(now = new Date()): Promise<UnpairedCell
        AND org_id IS NOT NULL
        AND started_at IS NOT NULL
        AND started_at < NOW() - (${CELL_UNPAIRED_AFTER_MS / 1000} || ' seconds')::INTERVAL
-     GROUP BY host_id, org_id
+     GROUP BY host_id, org_id, worker
     HAVING count(*) = 1
      LIMIT 200
   `)) as any[];
@@ -113,6 +114,7 @@ export async function checkUnpairedCells(now = new Date()): Promise<UnpairedCell
   const unpaired: UnpairedCellRow[] = rows.map((r) => ({
     hostId: r.host_id as string,
     orgId: r.org_id as string,
+    worker: (r.worker ?? null) as string | null,
     sandboxId: r.sandbox_id as string,
     startedAt: r.started_at ? new Date(r.started_at) : null,
   }));
@@ -121,7 +123,7 @@ export async function checkUnpairedCells(now = new Date()): Promise<UnpairedCell
     captureMessage(
       `cell ${row.sandboxId} has no peer on host ${row.hostId} — durable writes are on BUCKET acks ` +
       `(~90 ms, surviving only the bucket) instead of fleet acks (~4 ms, surviving a lost microVM). ` +
-      `A second cell for org ${row.orgId} on this host restores it.`,
+      `A second cell of ${row.worker ? `Worker ${row.worker}` : `org ${row.orgId}'s root fleet`} restores it (it is placed on this host).`,
       'warning',
     );
   }

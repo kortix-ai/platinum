@@ -1,0 +1,192 @@
+# PTXP: the founder's intent and the decisions behind it
+
+Read this before changing PTXP's product behaviour, its rollout or its
+visibility. It records what the founder asked for and why, so a later session
+continues the same product instead of re-deriving it.
+
+- The contract (requirements, objects, wire behaviour): [`docs/internal/ptxp.md`](../docs/internal/ptxp.md).
+- The v2 design (durability classes, elastic box, implicit compute, phases): [`docs/internal/ptxp-v2.md`](../docs/internal/ptxp-v2.md).
+- How the Rust code meets the contract: [`DESIGN.md`](DESIGN.md).
+
+Recorded 2026-10-28.
+
+## North star
+
+**A seamless, autoscaling cloud dev computer with a local developer
+experience.** You keep developing exactly as on your laptop: your editor,
+`localhost`, your files, your agents. The computer behind it is a (micro)VM on
+Platinum that grows and shrinks with the work, never runs out and never loses
+anything. At the end of the day it is one VM that autoscales dynamically, with
+very good DX/UX.
+
+- **Your Desktop is a volume.** Everything is volume-first: the setup (OS,
+  tools), home (logins, agent sessions), work (code) and caches are volumes;
+  compute is a function applied to them, attached anywhere and replaced at
+  will. There is one Desktop per user, one main config.
+- **Local DX.** The Desktop shows up on your computer while you develop:
+  every port on `localhost`, your computer's files at the same paths on the
+  machine (`/mac`, screenshots, clipboard), terminals that never drop, and the
+  code synced to your computer so local tools and editors see it.
+- **Compute is implicit and elastic.** You never pick a size or a machine.
+  You use exactly what the work needs and pay for exactly that.
+- **Roadmap, in order** (founder, 2026-10-28/29):
+  1. **Vertical first**: live CPU/RAM resize of the running machine up to a
+     per-machine cap, plus live migration to move it to a bigger or emptier
+     host when it outgrows its node. "Dynamically upgrade your compute if you
+     need more."
+  2. **Horizontal later**: more machines on the same Desktop, placed per
+     session (window, agent, service), behind three illusions: one live
+     filesystem (shared `/work`), one network (`localhost` is the Desktop),
+     one process view. Copies of `work` only when isolation is asked for.
+  3. **Team pools**: a trusted team shares one compute pool and one bill
+     while each person keeps their own Desktop (their volumes, sessions and
+     agents). The pool is sized for the team's combined peak (developers are
+     rarely all busy at once), scales vertically and horizontally, bursts into
+     general capacity when full, and shares a team setup image and a team
+     cache. Per-person scoped keys are a prerequisite.
+  4. Platform-wide, Platinum moves to volumes as the only source of truth and
+     a stateless compute layer: hosts hold caches and RAM only ("Neon, for
+     whole computers"; costs and steps in §12).
+  5. A single machine never spans hosts: one VM tops out at one host
+     (multi-host single-system-image is too slow for dev work); beyond that
+     is horizontal.
+
+Ideas beyond the roadmap (compute as a function, workers forked at now, a
+shared cache, defrag, durability tiers, a premium workstation tier, two-way
+local sync) are kept under "Future ideas" in §12: recorded, not planned.
+
+The full design is [`docs/internal/ptxp-v2.md` §12](../docs/internal/ptxp-v2.md#12-north-star-the-elastic-desktop).
+
+## The bar
+
+PTXP is an **S-tier cloud dev experience**: one durable computer on Platinum
+that a developer and their coding agents live in.
+
+- **Stateful**: work, sessions and agents survive restarts, host loss and
+  sleep. Losing a byte of a user's work is the worst outcome PTXP can have.
+- **Implicit compute**: the user has *your computer*, never boxes. Machines,
+  sizes, names and housekeeping are the system's job (a user may still
+  name them: *Names* below). A housekeeping chore
+  that needs a user command is a design gap: the box does it by itself and
+  says so in one quiet line.
+- **General**: every rule works for every user, repo layout, package manager
+  and coding agent (Claude Code, Codex, opencode). Nothing is shaped around
+  one person's setup.
+- **Calm**: no question, timeout or prompt ever creates, stops or renames a
+  machine. Windows reconnect by themselves; nothing freezes or sits in
+  "reconnecting".
+- **A window is indistinguishable from a local tab** (founder, 2026-11-02:
+  "flawlessly work same as local"). Mouse, scroll, selection, copy, titles,
+  colours and the cursor behave as in a local tab, before, during and after
+  any reconnect or sleep. **PTXP never sets terminal modes of its own**: the
+  terminal is only ever in the modes the box's current program set, and
+  nothing PTXP makes is ever typed or printed. The one deliberate
+  difference: a program that died with mouse/focus reporting on leaves it on
+  in a local tab (its shell then gets every move typed); a window turns it
+  off once a shell is at its prompt. When the holder cannot vouch for the
+  program's modes (a box with an older ptxp), the window fails closed: no
+  reporting at all. Guarded in CI by the local-tab oracle
+  (`ptxp-term` session tests `a_window_is_a_local_tab_*`,
+  `over_an_older_holder_*`) and live by `verify/experience/wake/run.py`.
+
+## Visibility: internal beta
+
+PTXP is **private, internal only**. The founder: "I basically only want to
+use PTXP internally right now as beta … entirely".
+
+- Gate: `flags.ptxp_enabled` (default false) plus the per-org override
+  `limits.org_overrides[orgId].ptxp`. `GET /v1/auth/me` reports
+  `features.ptxpEnabled`; the CLI, web routes, release downloads and
+  `ptxp update` all check it.
+- Orgs without it see 404 everywhere: `/ptxp/**`, `/experience/**`,
+  installer, releases, the layout API, docs, sitemap, OpenAPI.
+- Admin control: Admin › orgs › *internal beta · ptxp*, or
+  `pt admin ptxp list|enable|disable <org-id|slug|email>` (internal builds
+  only). Only orgs marked internal (`metadata.internal`) can be enabled; an
+  outside org needs the explicit `--external` override.
+- Enabled on 2026-10-28: Production **Kortix** (`org_01KVE121TXMT2H3JW4RAETZ3FV`)
+  and **Kortix Dev** (`org_01KVJSRFEQQQK4G1XGXT9SXKPT`); Development
+  **Kortix Inc** (`org_01KRKAYHARJC30GEH77PRQNXK7`).
+- Releases are private GitHub releases, served only to signed-in members of
+  enabled orgs. The public `@platinum-dev/cli` npm build carries no PTXP code
+  (`bun run build`); `bun run build:internal` builds the full CLI. A test and
+  the release workflow fail if PTXP code reaches the public build.
+
+Making PTXP public is the founder's decision alone.
+
+## Product decisions
+
+| Topic | Decision |
+|---|---|
+| Identity | One identity: *your computer on Platinum* (home + work). The laptop is *this computer*. Boxes are *machines*, the saved OS is the *saved setup*. The system picks the **primary** machine; it moves by itself after a rescue. `--box` is hidden, for scripts. |
+| Storage | Split by what each byte is worth: **work** volume (repos, uncommitted changes; RPO ≤ 60 s), **machine** root (OS, tools), **home** (logins, sessions), **scratch** (caches, package stores, build output; never saved or replicated: "node modules caches … being replicated is ofc useless"). Databases and Docker volumes stay on a saved disk. |
+| Size | Default machine is laptop-class: 16 vCPU, 64 GB RAM, 100 GB disk growing live by itself at 90% up to 500 GB (root disks are billed by bytes stored). Capacity shortage steps down to a smaller machine instead of failing. |
+| Names | Users name their computer and machines whatever they like (founder, 2026-10-28: "give option so u can name em whatever u want"): `ptxp rename <name>` (your computer) or `ptxp rename <machine> <name>`, and a rename on each machine card of `/ptxp/app`. A rename never drops a window or a forwarded port. Messages still say *your computer* for the primary; the name shows where machines are listed (`status -v`, the web cards). |
+| Scaling | Vertical first: live CPU/RAM resize up to a per-machine cap, live migration to a bigger or emptier host. Horizontal (more machines on one Desktop, placed per session) comes after. Until then a second machine is a fork of the current one as it is now, for an explicit task or agent. |
+| Live resize (2026-10-30) | Founder: "ensure perfect hot resize will work flawlessly e2e down & up". Every machine boots with room both ways, for every user, automatically: at a **floor** of a quarter of its size (never under 2 GB) with memory up to a **ceiling** of 8x the floor plugged live, so a 64 GB machine moves live between 16 and 128 GB and 1 to 32 vCPU (`docs/internal/live-resize.md`). It still has the size it asked for when it is ready. Billing and host capacity follow the size it has, never the ceiling. A RAM decrease never takes memory in use: it stops at use + a margin and says so. `ptxp resize` changes a running machine live without asking; outside the range it says why and asks before a restart (never a silent restart). The in-box context states the range, so an agent answers "can you downscale to 48 GB" from facts. A machine booted before this keeps its shape until its next start. |
+| Window title (2026-10-30) | The title belongs to the program in the window (Claude Code names its session there). Founder: "it hijacks what I would actually want to see there". A connected window never writes a title of its own; cost and usage are `ptxp usage` and `ptxp status`. Only while a window is reconnecting or its machine sleeps does it show that state, pushed on the title stack and popped as soon as it is back. |
+| Housekeeping | The machine cleans itself (finished pushed worktrees, unused caches, Docker build cache) daily and from 80% full, before any disk grow. No `gc` command for users. |
+| Work safety | On a box, `git` goes through a safety net that saves what a destructive command would remove to `/work/.recovered/` first; `ptxp recover` restores it. |
+| Sessions | Every window, its folder and its agent session are recorded on a saved volume and reopen after a restart; agent resume commands are pre-typed, never run. |
+| Idle | Only real activity keeps a machine awake; it sleeps when idle and a window waits for it. Spend caps never fail open. |
+| Releases | Every build is stamped with its commit (`ptxp --version`), never downgrades a box, and is released automatically when ptxp changes reach prod. |
+| Agent links | The founder's bar (2026-10-30): copy one URL from the PTXP docs or app, say "move this project to PTXP" to any coding agent, and the whole project moves with every secret, variable, login and tool it needs from the entire machine. The URL is an agent link, `platinum.dev/ptxp/move.md?k=ptxpl_…`: an HMAC token (`PT_PTXP_LINK_SECRET`, `apps/api/src/ptxpAgentLink.ts`) naming only the org and an expiry (24 h), minted by a signed-in member (`POST /v1/ptxp/agent-link`, "Copy for your agent"). It opens only the runbook, the installer and ptxp downloads; no API route accepts it; each use re-checks the org still has PTXP (the web gate posts it to `/v1/ptxp/agent-link/check`, body only). Never a real API key in a URL. Everything else stays the same 404. The URL is in request logs (Vercel), so it is kept short-lived and low-power instead of secret. |
+| Docs | One source, `ptxp/docs/*.md` (plus the agent prompts in `ptxp/prompts/`): embedded in the binary (`ptxp docs [topic]`, no web sign-in needed) and rendered at platinum.dev/ptxp/docs behind the same gate (404 for every other org). Each page opens with the private-beta note. The founder's use case (2026-10-30): any coding agent, told one sentence, moves the work in progress (repo or worktree, uncommitted/untracked/stashed state, env files, the agent conversation) to the user's computer on Platinum and proves parity: "Move this work to my PTXP box: run `ptxp docs move` and follow it." |
+
+## Lessons the incidents taught
+
+Each is a rule now; the PR that encodes it is the source of truth.
+
+- **A save that fails is an emergency, not a retry loop.** A root disk failed
+  to save for 4 h and lost 14.6 GB at stop (2026-10-27, #2028/#2034); a work
+  volume's 85 GB backlog stalled for 5 h on one oversized chunk-claim request
+  (2026-10-28, #2118). Stops never discard unsaved data, saves batch large
+  backlogs, and `vol_live_save_stalled` pages within 10–15 min (#2083).
+- **Prove a page reaches a human.** No alert webhook is configured; delivery
+  through Better Stack is unverified (open below).
+- **A fork or save waits for the last write** (#2080).
+- **Migrations survive the 30 s statement timeout, and every region migrates
+  before any region swaps** (#2064, #2081). Merged migrations are append-only.
+- **One link per computer, never machine-to-machine**: two link daemons
+  replacing each other froze every terminal (#2068). A machine restart or
+  link change ends every terminal stream within ~15 s so windows reconnect
+  (#2086).
+- **A sleep or a network change redials everything at once; an outage types
+  nothing.** The link's own timers stop while a laptop sleeps (2026-10-30: 12–80 s
+  to come back, and an outage's mouse moves typed into a shell as `35;81;6M…`).
+  A window holds no reports and keys only through a sub-second blip, and comes
+  back in the program's modes the box names.
+- **A box's ptxp must keep up with the computer's**: main2 ran the
+  2026-10-27 build for a week (`/usr/local/bin/ptxp` 0.1.0), so no holder fix
+  reached it, and a window over it typed mouse reports into zsh
+  (`35;43;22M…`, 2026-11-02). Windows now fail closed over such a holder; the
+  box still has to be brought current.
+- **Tests never read the developer's real config**: CI runs with an empty
+  `XDG_CONFIG_HOME`.
+- **The control plane's disk is production**: crashed sweep spill filled it
+  and refused every upload (#2056); deploys clean first.
+
+## Open items (2026-10-28)
+
+1. Alert delivery: confirm Better Stack pages a person for critical
+   `[alert:*]` events, or set `PT_ALERT_WEBHOOK_URL` as an environment secret.
+2. Private downloads: set `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of
+   `kortix-ai/platinum`) on the production Vercel project; until then the
+   installer and `ptxp update` cannot download.
+3. Ordinary (non-root-volume) sandboxes: autogrow is off by default
+   (`limits.disk_autogrow_max_gb = 0`) because their disks bill by size.
+   Recommendation: opt-in plus a "disk almost full" warning; founder to decide.
+4. Unfinished: idle-stop live E2E and `/v1/billing/limits` latency; a
+   session-restore follow-up.
+5. Host `45.81.254.124` cannot be rolled (refuses the CI key); keep internal
+   orgs off it.
+6. The founder's machine `main2` keeps a 7.7 GB safety copy of `/work` at
+   `/var/lib/pt/work-mirror/`; delete it once confirmed unneeded.
+7. Pricing: the founder wants PTXP compute priced at a 60% margin over what
+   Platinum actually pays (today's list price is 9 µ$/vCPU-s, 3 µ$/GiB-s,
+   72 µ$/GB-h for all of Platinum; a 16 CPU / 64 GB machine is $1.21/h).
+   Before deciding: confirm the real host cost (the config's
+   `pricing.infra_cost_per_host_hour_usd` = $1.0 is an estimate for an
+   EM-I520E) and measure real fleet utilization; at $1/h and ~50% sold, 60%
+   margin is ~$0.026/vCPU-h and ~$0.0065/GB-h (~$0.83/h for 16/64). Platform-
+   wide price changes are a separate, customer-facing decision.

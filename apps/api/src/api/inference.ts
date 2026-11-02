@@ -1,7 +1,16 @@
-// /v1/inference — OpenAI-compatible reverse proxy to a self-hosted GPU host
-// (TabbyAPI / ExLlamaV3 serving a quantized model). Minimal v0:
+// /v1/inference — OpenAI-compatible inference.
 //
-//   * The namespace is gated by flags.inference_enabled (server.ts): OFF ⇒ 404,
+// Two paths:
+//
+//   * NAMED MODELS (inferenceModels.ts): POST /chat/completions whose `model` is
+//     in the registry goes through that model's upstream chain (routeModel
+//     below). The caller sees the public model id and Platinum's price as
+//     `usage.cost` (USD), never the upstream's.
+//   * The self-hosted GPU box (TabbyAPI / ExLlamaV3): every other request is
+//     proxied to PT_INFERENCE_UPSTREAM_URL as before.
+//
+//   * The namespace is gated by inferenceEnabled(org) (server.ts): the global
+//     flags.inference_enabled, or a per-org `inference` override. OFF ⇒ 404,
 //     hidden from the SDK/OpenAPI and the dashboard, no code path runs.
 //   * The `inference` scope is enforced by the generic /v1 gate in server.ts
 //     (inference:read on GET, inference:write on POST) — no per-handler check.
@@ -26,9 +35,21 @@ import { billingSinks, cfgNumber, configLoaded, K } from '../config';
 import { debitEnabledFor } from '../billingFinalize';
 import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
-import { creditGateBlockReason } from '../billingGate';
+import { creditGateBlockReason, liveFlags, type GateFlags } from '../billingGate';
+import { namedInferenceAllowed } from '../config';
+import { noteUpstreamUse } from '../inferenceWarm';
+import { breakerAllows, breakerRecord, breakerRelease, breakerState } from '../inferenceBreaker';
 import { suspendedResponse } from '../orgSuspension';
 import { captureMessage } from '../observability';
+import { sql } from 'drizzle-orm';
+import { usageMicros, usageWindow } from '../usageSource';
+import { chargeMicros } from '../meterCharge';
+import { recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
+import {
+  acquireSlot, routeOrder, selfSteps,
+  costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
+  type InferenceModel, type TokenCounts, type UpstreamRequest,
+} from '../inferenceModels';
 
 const upstreamBase = () => (process.env.PT_INFERENCE_UPSTREAM_URL ?? '').replace(/\/+$/, '');
 const upstreamToken = () => process.env.PT_INFERENCE_UPSTREAM_TOKEN ?? '';
@@ -66,7 +87,26 @@ const price = (key: string): number => Math.max(0, Math.round(cfgNumber(key)));
 // is the usage given up on, loudly.
 const METER_ATTEMPTS = 4;
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
+export type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
+
 export async function meterTokens(orgId: string, userId: string | null, model: string | null, usage: unknown): Promise<void> {
+  const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | null | undefined;
+  const inTok = Math.max(0, Math.floor(Number(u?.prompt_tokens ?? 0)) || 0);
+  const outTok = Math.max(0, Math.floor(Number(u?.completion_tokens ?? 0)) || 0);
+  await meterLines(orgId, userId, model, () => [
+    { sizeClass: 'input_tokens', quantity: inTok, unitPriceMicros: price(K.INPUT_TOKENS_PRICE) },
+    { sizeClass: 'output_tokens', quantity: outTok, unitPriceMicros: price(K.OUTPUT_TOKENS_PRICE) },
+  ], { inputTokens: inTok, outputTokens: outTok });
+}
+
+/**
+ * Meter one request: a billing_events row per non-zero line, and the settlement
+ * rows its µ$ owe. `lines` is called only once config is loaded (a price read
+ * before then would freeze the shipped defaults). A line's µ$ use the same
+ * size_class divisor every usage reader uses (chargeMicros).
+ */
+export async function meterLines(orgId: string, userId: string | null, model: string | null,
+  lines: () => MeterLine[], metadata: Record<string, unknown>, debitFlags?: GateFlags): Promise<void> {
   // Same rule as reserveRequest: never freeze the shipped defaults as a price.
   if (!configLoaded()) {
     console.error(`[inference] config not loaded yet; tokens not metered org=${orgId}`);
@@ -74,26 +114,22 @@ export async function meterTokens(orgId: string, userId: string | null, model: s
   }
   const sinks = billingSinks();
   if (!sinks.metering) return;
-  const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | null | undefined;
-  const inTok = Math.max(0, Math.floor(Number(u?.prompt_tokens ?? 0)) || 0);
-  const outTok = Math.max(0, Math.floor(Number(u?.completion_tokens ?? 0)) || 0);
-  if (!inTok && !outTok) return;
-  const inPrice = price(K.INPUT_TOKENS_PRICE), outPrice = price(K.OUTPUT_TOKENS_PRICE);
-  const micros = inTok * inPrice + outTok * outPrice;
+  const priced = lines().filter((l) => l.quantity > 0);
+  if (!priced.length) return;
+  let micros = 0;
+  for (const l of priced) micros += chargeMicros(l.quantity, l.unitPriceMicros, l.sizeClass);
   if (!Number.isSafeInteger(micros)) throw new Error('inference charge exceeds safe integer range');
   const ts = new Date();
   const period = new Date(Date.UTC(ts.getUTCFullYear(), ts.getUTCMonth(), 1)).toISOString();
   const base = { orgId, sandboxId: null, userId, eventType: 'inference.tokens', storageTier: model, ts };
-  const rows: Array<typeof base & { id: string; sizeClass: string; quantity: number; unitPriceMicros: number }> = [];
-  if (inTok) rows.push({ ...base, id: `bill_${ulid()}`, sizeClass: 'input_tokens', quantity: inTok, unitPriceMicros: inPrice });
-  if (outTok) rows.push({ ...base, id: `bill_${ulid()}`, sizeClass: 'output_tokens', quantity: outTok, unitPriceMicros: outPrice });
+  const rows = priced.map((l) => ({ ...base, id: `bill_${ulid()}`, sizeClass: l.sizeClass, quantity: l.quantity, unitPriceMicros: l.unitPriceMicros }));
   const key = `inference:${rows[0].id}`;
   let keys: string[] = [];
   for (let attempt = 1; ; attempt++) {
     try {
       // Resolved before the transaction opens (see debitEnabledFor), and inside
       // the retry: a scope lookup that fails is retried like the write.
-      let enforced = micros > 0 && await debitEnabledFor(orgId);
+      let enforced = micros > 0 && await debitEnabledFor(orgId, debitFlags);
       if (enforced && !(await ledgerDedupReady())) {
         console.error(`[inference] not debiting org=${orgId} micros=${micros}: the credit_ledger dedup guard is NOT `
           + 'enforcing, so a replayed debit could charge twice; usage is still recorded and accrued');
@@ -106,7 +142,7 @@ export async function meterTokens(orgId: string, userId: string | null, model: s
       }
       if (enforced) {
         owed.push({ key, kind: 'inference', target: 'debit', orgId, periodStart: period, micros,
-          bumpDebited: sinks.accumulators, metadata: { model, inputTokens: inTok, outputTokens: outTok, period } });
+          bumpDebited: sinks.accumulators, metadata: { model, ...metadata, period } });
       }
       keys = await db.transaction(async (tx) => {
         await tx.insert(billingEvents).values(rows);
@@ -119,9 +155,9 @@ export async function meterTokens(orgId: string, userId: string | null, model: s
       if (attempt > 1 && (e?.code === '23505' || e?.cause?.code === '23505')) return;
       if (attempt >= METER_ATTEMPTS) {
         const msg = `inference usage LOST after ${attempt} attempts: tokens served but not metered`;
-        console.error(`[inference] ${msg} org=${orgId} model=${model ?? '-'} in=${inTok} out=${outTok} `
+        console.error(`[inference] ${msg} org=${orgId} model=${model ?? '-'} lines=${JSON.stringify(priced)} `
           + `micros=${micros}: ${e?.message ?? e}`);
-        captureMessage(msg, 'error', { alertKey: 'inference.metering_lost', orgId, model, inTok, outTok, micros });
+        captureMessage(msg, 'error', { alertKey: 'inference.metering_lost', orgId, model, lines: priced, micros });
         return;
       }
       console.warn(`[inference] metering attempt ${attempt} failed org=${orgId}, retrying: ${e?.message ?? e}`);
@@ -143,10 +179,20 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 // at the shipped price of 0 a request costs nothing, and nothing changes. With a
 // price, an empty wallet in an enforced org used to be served and then debited
 // below zero, one request at a time. Same answers and shapes as the sandbox path.
-async function inferenceSpendGate(c: any, auth: AuthCtx): Promise<Response | null> {
+// Inference is billed by the same system as every other meter (owner,
+// 2026-10-22): debited and gated exactly when billing enforcement covers the
+// org (billing.enforced + allowlist; internal orgs exempt). While enforcement
+// is off, inference is metered (billing_events, inference_requests) and not
+// debited, like sandboxes.
+async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
-  if (price(K.INPUT_TOKENS_PRICE) <= 0 && price(K.OUTPUT_TOKENS_PRICE) <= 0) return null;
-  const reason = await creditGateBlockReason(auth.orgId);
+  if (!priced) return null;
+  // No database round trip when billing cannot refuse this org (enforcement
+  // off, or the org outside the enforcement allowlist): a deleted or suspended
+  // org was already refused by the /v1 write gate in server.ts.
+  const flags: GateFlags = liveFlags();
+  if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
+  const reason = await creditGateBlockReason(auth.orgId, undefined, flags);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
   if (reason === 'insufficient_credits') {
@@ -256,12 +302,634 @@ function sniffUsageStream(body: ReadableStream<Uint8Array>, stripUsage: boolean,
   });
 }
 
+
+// ── Named models ────────────────────────────────────────────────────────────
+
+// Statuses that say "this upstream cannot serve now", so the next one may.
+// Anything else in 4xx (400 context_length_exceeded, 413, 422) is about the
+// request and would repeat on every upstream: it goes straight to the caller.
+const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409, 425, 429].includes(s);
+
+/**
+ * How long a stream may send only SSE comments before it is committed anyway.
+ * OpenRouter answers 200 at once and reports an endpoint's rejection as the
+ * first `data:` frame; an error there served nothing, so it fails over.
+ */
+export const STREAM_COMMIT_MS = 10_000;
+
+/**
+ * How long a streamed request waits for an upstream's response headers before
+ * trying the next upstream. Streams answer headers before the prefill, so a
+ * silent upstream is a hung one. The last upstream has no limit: the caller's
+ * own timeout governs it (the Kortix gateway waits 90 s for headers).
+ */
+const streamHeaderTimeoutMs = () => Number(process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS) || 30_000;
+const STREAM_PEEK_MAX_CHARS = 64 * 1024;
+
+// Bun's reader type, whatever the body's element type is declared as.
+type Reader = ReadableStreamDefaultReader<Uint8Array>;
+type ReadResult = Awaited<ReturnType<Reader['read']>>;
+
+type Settled = { tokens: TokenCounts; chargeMicros: number; upstreamCostMicros: number; estimated?: boolean };
+
+// A served response that never reported usage (the caller aborted a stream
+// before the final usage chunk, an upstream error mid-stream, an upstream that
+// omits usage) still cost tokens. It is billed once from an estimate: about 4
+// characters per token, input from the request, output from what was actually
+// delivered. Flagged `estimated` in the settlement metadata and the log.
+const CHARS_PER_TOKEN = 4;
+export const promptChars = (body: Record<string, any>) =>
+  JSON.stringify(body.messages ?? '').length + (body.tools ? JSON.stringify(body.tools).length : 0);
+/** Characters of model output in one choice delta or message. */
+function outputChars(part: any): number {
+  if (!part || typeof part !== 'object') return 0;
+  let n = 0;
+  for (const k of ['content', 'reasoning_content', 'reasoning']) if (typeof part[k] === 'string') n += part[k].length;
+  if (Array.isArray(part.tool_calls)) for (const t of part.tool_calls) n += String(t?.function?.name ?? '').length + String(t?.function?.arguments ?? '').length;
+  return n;
+}
+function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: number, outChars: number): Settled | null {
+  const s = settleUsage({
+    prompt_tokens: Math.ceil(inChars / CHARS_PER_TOKEN),
+    completion_tokens: Math.ceil(outChars / CHARS_PER_TOKEN),
+  }, model, req);
+  return s && { ...s, estimated: true };
+}
+
+/** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
+function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
+  const tokens = tokenCounts(usage);
+  const step = req.step;
+  const reported = typeof usage.cost === 'number' ? usage.cost * 1_000_000 : null;
+  delete usage.cost; delete usage.cost_details; delete usage.is_byok;
+  if (!tokens) return null;
+  const charge = costMicros(tokens, model.price);
+  usage.cost = Number((charge / 1_000_000).toFixed(9));
+  const upstreamCostMicros = 'cost' in step ? costMicros(tokens, step.cost) : reported ?? 0;
+  return { tokens, chargeMicros: charge, upstreamCostMicros };
+}
+
+/** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
+// Upstream names that must never reach a caller. Platinum Inference is the
+// provider; which vendor served a request is internal (logged, never returned).
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform)\b/gi;
+export const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
+
+/**
+ * One response object as the caller sees it: Platinum's response id, the
+ * public model id, Platinum's price, and nothing that names the upstream
+ * (provider fields, upstream ids and fingerprints, error metadata).
+ */
+function rewriteObject(j: any, model: InferenceModel, req: UpstreamRequest, responseId: string): Settled | null {
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+  if ('model' in j) j.model = model.id;
+  if ('id' in j) j.id = responseId;
+  delete j.provider; delete j.system_fingerprint;
+  if (Array.isArray(j.choices)) for (const choice of j.choices) if (choice && typeof choice === 'object') delete choice.native_finish_reason;
+  if (j.error && typeof j.error === 'object') {
+    delete j.error.metadata;
+    if (typeof j.error.message === 'string') j.error.message = scrubUpstreamNames(j.error.message);
+  }
+  return j.usage && typeof j.usage === 'object' ? settleUsage(j.usage, model, req) : null;
+}
+
+function meterRouted(orgId: string, userId: string | null, model: InferenceModel, req: UpstreamRequest,
+  s: Settled, attempts: number): void {
+  const p = model.price;
+  void meterLines(orgId, userId, model.id, () => [
+    { sizeClass: 'input_mtok', quantity: s.tokens.input, unitPriceMicros: p.input },
+    { sizeClass: 'cached_input_mtok', quantity: s.tokens.cachedInput, unitPriceMicros: p.cachedInput },
+    { sizeClass: 'output_mtok', quantity: s.tokens.output, unitPriceMicros: p.output },
+  ], {
+    upstream: req.upstream, attempts, inputTokens: s.tokens.input, cachedInputTokens: s.tokens.cachedInput,
+    outputTokens: s.tokens.output, upstreamCostMicros: Math.round(s.upstreamCostMicros),
+    ...(s.estimated ? { estimated: true } : {}),
+  }).catch((e) => console.error(`[inference] token metering failed org=${orgId}: ${(e as Error)?.message ?? e}`));
+  console.log(`[inference] served org=${orgId} model=${model.id} upstream=${req.upstream} attempts=${attempts} `
+    + `in=${s.tokens.input} cached=${s.tokens.cachedInput} out=${s.tokens.output} `
+    + `charge_micros=${s.chargeMicros.toFixed(3)} upstream_cost_micros=${s.upstreamCostMicros.toFixed(3)}`
+    + (s.estimated ? ' estimated=true' : ''));
+}
+
+/**
+ * Reads a stream up to its first `data:` frame, for at most STREAM_COMMIT_MS.
+ * Returns the bytes read (to replay) and whether that frame was an error.
+ */
+async function peekFirstFrame(reader: Reader, signal: AbortSignal):
+  Promise<{ read: Uint8Array[]; error: { status: number; body: string } | null; pending: Promise<ReadResult> | null }> {
+  const dec = new TextDecoder();
+  const read: Uint8Array[] = [];
+  let text = '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const commit = new Promise<'commit'>((resolve) => {
+    timer = setTimeout(() => resolve('commit'), signal.aborted ? 0 : STREAM_COMMIT_MS);
+    signal.addEventListener('abort', () => resolve('commit'), { once: true });
+  });
+  try {
+    while (text.length <= STREAM_PEEK_MAX_CHARS) {
+      const reading = reader.read();
+      const next = await Promise.race([reading, commit]);
+      if (next === 'commit') return { read, error: null, pending: reading };
+      if (next.done) break;
+      read.push(next.value);
+      text += dec.decode(next.value, { stream: true });
+      const line = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').find((l) => l.startsWith('data:'));
+      if (!line) continue;
+      const payload = line.slice(5).trim();
+      let error: { code?: unknown } | undefined;
+      try { error = (JSON.parse(payload) as { error?: { code?: unknown } }).error; } catch { /* [DONE] or not JSON */ }
+      if (error && typeof error === 'object') {
+        const code = Number(error.code);
+        return { read, error: { status: code >= 400 && code <= 599 ? code : 502, body: payload }, pending: null };
+      }
+      break;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  return { read, error: null, pending: null };
+}
+
+/**
+ * The caller's stream: the peeked bytes, then the rest, one SSE event at a time
+ * with the public model id and Platinum's `usage.cost`. With `stripUsage` the
+ * usage-only event (added by our include_usage) is dropped. The usage is
+ * metered exactly once however the stream ends.
+ */
+function relayStream(reader: Reader, peeked: Uint8Array[],
+  pending: Promise<ReadResult> | null, stripUsage: boolean,
+  model: InferenceModel, req: UpstreamRequest, responseId: string, inChars: number,
+  onEnd: (s: Settled | null, how: 'done' | 'error' | 'cancel') => void): ReadableStream<Uint8Array> {
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  const SEP = /\r?\n\r?\n/;
+  let tail = '';
+  let settled: Settled | null = null;
+  let outChars = 0;
+  let reported = false;
+  const report = (how: 'done' | 'error' | 'cancel') => {
+    if (reported) return;
+    reported = true;
+    onEnd(settled ?? estimatedSettle(model, req, inChars, outChars), how);
+  };
+  const queue = [...peeked];
+  // One SSE event → the text to forward, or null to drop it.
+  const rewrite = (event: string): string | null => {
+    const lines = event.split(/\r?\n/);
+    const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+    // Upstream SSE comments can name the upstream (": OPENROUTER PROCESSING"):
+    // a comment-only event becomes a neutral keepalive.
+    if (!data) return ': keepalive';
+    if (data === '[DONE]') return 'data: [DONE]';
+    let j: any;
+    try { j = JSON.parse(data); } catch { return event; }
+    const s = rewriteObject(j, model, req, responseId);
+    if (s) settled = s;
+    if (Array.isArray(j?.choices)) for (const choice of j.choices) outChars += outputChars(choice?.delta);
+    if (stripUsage && j?.usage && Array.isArray(j.choices) && j.choices.length === 0) return null;
+    return `data: ${JSON.stringify(j)}`;
+  };
+  // Returns whether anything was enqueued.
+  const push = (ctrl: ReadableStreamDefaultController<Uint8Array>, chunk: string, final: boolean): boolean => {
+    tail += chunk;
+    let m: RegExpExecArray | null;
+    let out = '';
+    while ((m = SEP.exec(tail))) {
+      const event = tail.slice(0, m.index);
+      tail = tail.slice(m.index + m[0].length);
+      const kept = rewrite(event);
+      if (kept !== null) out += `${kept}\n\n`;
+    }
+    if (final && tail.trim()) {
+      const kept = rewrite(tail);
+      if (kept !== null) out += kept;
+      tail = '';
+    }
+    if (out) ctrl.enqueue(enc.encode(out));
+    return out !== '';
+  };
+  return new ReadableStream<Uint8Array>({
+    // Reads until something is enqueued or the stream ends. A pull that
+    // returns having enqueued nothing (a chunk that ends mid-event) is never
+    // called again, and the stream stalls until the load balancer cuts it.
+    async pull(ctrl) {
+      for (;;) {
+        const first = queue.shift();
+        if (first) {
+          if (push(ctrl, dec.decode(first, { stream: true }), false)) return;
+          continue;
+        }
+        let r: ReadResult;
+        try {
+          r = await (pending ?? reader.read());
+          pending = null;
+        } catch (e) {
+          report('error');
+          ctrl.error(e);
+          return;
+        }
+        if (r.done) {
+          push(ctrl, dec.decode(), true);
+          report('done');
+          ctrl.close();
+          return;
+        }
+        if (push(ctrl, dec.decode(r.value, { stream: true }), false)) return;
+      }
+    },
+    cancel(reason) {
+      report('cancel');
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+/** The upstream's error message without its identity, in the OpenAI error shape. */
+/**
+ * The caller's error, in the OpenAI shape. A request error (400/413/422) keeps
+ * the upstream's explanation — the caller needs it (e.g. context_length_exceeded)
+ * — with upstream names scrubbed. Anything else is Platinum's own message.
+ */
+function errorBody(status: number, raw: string, requestError = false): string {
+  let message: string;
+  if (requestError) {
+    message = raw.slice(0, 2_000);
+    try {
+      const j = JSON.parse(raw) as any;
+      const m = j?.error?.message ?? j?.message ?? j?.error;
+      if (typeof m === 'string') message = m;
+    } catch { /* not JSON: keep the text */ }
+    message = scrubUpstreamNames(message);
+  } else {
+    message = status === 429 ? 'The model is busy. Retry shortly.' : 'The model is temporarily unavailable. Retry shortly.';
+  }
+  return JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : requestError ? 'invalid_request_error' : 'upstream_error', code: status } });
+}
+
+/**
+ * Where a named-model request spends its time before the caller's first byte,
+ * in ms from arrival (internal only: logged and stored on inference_requests,
+ * never returned). `middleware` covers auth and every /v1 gate.
+ */
+export type Phases = {
+  middleware?: number; parse?: number; gate?: number; prep?: number;
+  upstreamHeaders?: number; peek?: number; ttft?: number;
+};
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+const isObject = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Why `messages` is not a well-formed chat history, or null. Entries are never dropped: the caller fixes the request. */
+export function malformedMessages(messages: unknown): string | null {
+  if (messages === undefined) return null;
+  if (!Array.isArray(messages)) return "'messages' must be an array of message objects";
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!isObject(m)) return `'messages[${i}]' must be an object`;
+    if (Array.isArray(m.content)) {
+      for (let j = 0; j < m.content.length; j++) {
+        if (!isObject(m.content[j])) return `'messages[${i}].content[${j}]' must be an object`;
+      }
+    }
+  }
+  return null;
+}
+
+async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Record<string, any>,
+  phases: Phases = {}): Promise<Response> {
+  const t0 = Date.now();
+  const reqStart: number = c.get('reqStart') ?? performance.now();
+  const tPrep = performance.now();
+  const stream = body.stream === true;
+  const responseId = `chatcmpl-${ulid().toLowerCase()}`;
+  const stripUsage = stream && body.stream_options?.include_usage !== true;
+  const payload = stream ? { ...body, stream_options: { ...(body.stream_options ?? {}), include_usage: true } } : body;
+  // Derive the upstream session server-side from the authenticated orgId so a
+  // tenant cannot set another org's session id: the raw x-platinum-session (or
+  // the per-user default) is namespaced + HMAC'd per (org, client session), so
+  // it stays stable for cache locality within the org but never collides across
+  // orgs and is not tenant-forgeable (inferenceModels.ts upstreamSession).
+  const session = upstreamSession(auth.orgId, c.req.header('x-platinum-session') || (auth.userId ?? 'key'));
+  const today = new Date().toISOString().slice(0, 10);
+  const signal: AbortSignal = c.req.raw.signal;
+  const orgId = auth.orgId;
+  const userId = auth.userId ?? null;
+  // The internal record of this request (inferenceRequests.ts), finished once.
+  const trail: Attempt[] = [];
+  const record = (status: RequestStatus, httpStatus: number, extra: Partial<InferenceRequestRecord> = {}) =>
+    recordInferenceRequest({
+      orgId, userId, apiKeyId: auth.apiKeyId ?? null, model: model.id, stream, status, httpStatus, upstream: null, trail,
+      ttftMs: null, totalMs: Date.now() - t0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, estimated: false,
+      chargeMicros: 0, upstreamCostMicros: 0, session, errorClass: null, phases, ...extra,
+    });
+  const served = (req: UpstreamRequest, s: Settled | null, attempts: number, ttftMs: number, how: 'done' | 'error' | 'cancel' = 'done') => {
+    if (s) meterRouted(orgId, userId, model, req, s, attempts);
+    record(how === 'done' ? 'served' : how === 'cancel' ? 'aborted' : 'failed', 200, {
+      upstream: req.upstream, ttftMs, errorClass: how === 'error' ? 'stream_error' : null,
+      inputTokens: s?.tokens.input ?? 0, cachedInputTokens: s?.tokens.cachedInput ?? 0, outputTokens: s?.tokens.output ?? 0,
+      estimated: Boolean(s?.estimated), chargeMicros: s?.chargeMicros ?? 0, upstreamCostMicros: s?.upstreamCostMicros ?? 0,
+    });
+  };
+
+  const malformed = malformedMessages(body.messages);
+  if (malformed) {
+    record('request_error', 400, { errorClass: 'invalid_request' });
+    return c.json({ error: { message: malformed, type: 'invalid_request_error', code: 'invalid_messages' } }, 400);
+  }
+
+  const requests = routeOrder(model, session).map((step) => upstreamRequest(step, payload, session, today))
+    .filter((r): r is UpstreamRequest => r !== null);
+  if (!requests.length) {
+    record('unavailable', 503);
+    return c.json({ error: { message: `${model.id} is not available right now`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
+  }
+  phases.prep = round1(performance.now() - tPrep);
+  // Circuit breakers (inferenceBreaker.ts): a step whose breaker is open is
+  // skipped. When every step is open the breakers are ignored for this
+  // request — they reorder work, they never refuse it.
+  const breakersOn = requests.some((r) => breakerState(r.upstream, model.id) !== 'open');
+  let last = { status: 502, body: '' };
+  let attempts = 0;
+  for (let i = 0; i < requests.length; i++) {
+    const req = requests[i]!;
+    // Own GPUs are capacity-limited: a full box is skipped (spill to the next step).
+    const slot = acquireSlot(req.upstream, req.capacity);
+    if (!slot) { trail.push({ upstream: req.upstream, outcome: 'full', ms: 0 }); continue; }
+    if (breakersOn && !breakerAllows(req.upstream, model.id)) {
+      slot();
+      trail.push({ upstream: req.upstream, outcome: 'skipped_open', ms: 0 });
+      continue;
+    }
+    let settled = false;
+    const release = () => { slot(); if (!settled) { settled = true; breakerRelease(req.upstream, model.id); } };
+    const health = (ok: boolean, reason?: string) => { settled = true; breakerRecord(req.upstream, model.id, ok, reason); };
+    attempts += 1;
+    const ta = Date.now();
+    const fail = (outcome: AttemptOutcome, status?: number) => {
+      // A request error (400/413/422) is the caller's: the upstream answered.
+      if (outcome === 'status' && status && !FAILOVER_STATUS(status)) health(true);
+      else if (!signal.aborted) health(false, status ? `${outcome} ${status}` : outcome);
+      release();
+      trail.push({ upstream: req.upstream, outcome, ...(status ? { status } : {}), ms: Date.now() - ta });
+    };
+    let res: Response;
+    const lastStep = i === requests.length - 1;
+    const headerTimer = stream && !lastStep ? new AbortController() : null;
+    const timer = headerTimer ? setTimeout(() => headerTimer.abort(), streamHeaderTimeoutMs()) : undefined;
+    const tFetch = performance.now();
+    try {
+      res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body),
+        signal: headerTimer ? AbortSignal.any([signal, headerTimer.signal]) : signal });
+      phases.upstreamHeaders = round1(performance.now() - tFetch);
+      noteUpstreamUse(req.upstream);
+    } catch (e) {
+      if (signal.aborted) {
+        fail('unreachable');
+        record('aborted', 499);
+        return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+      }
+      if (headerTimer?.signal.aborted) {
+        fail('header_timeout');
+        last = { status: 504, body: `no response headers in ${streamHeaderTimeoutMs()} ms` };
+        console.warn(`[inference] ${model.id} upstream=${req.upstream} header timeout, failing over`);
+        continue;
+      }
+      fail('unreachable');
+      last = { status: 502, body: `upstream unreachable: ${(e as Error)?.message ?? e}` };
+      console.warn(`[inference] ${model.id} upstream=${req.upstream} unreachable, failing over: ${last.body}`);
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      fail('status', res.status);
+      if (!FAILOVER_STATUS(res.status)) {
+        record('request_error', res.status);
+        return new Response(errorBody(res.status, text, true), { status: res.status, headers: { 'content-type': 'application/json' } });
+      }
+      last = { status: res.status, body: text };
+      console.warn(`[inference] ${model.id} upstream=${req.upstream} status=${res.status}, failing over`);
+      continue;
+    }
+    const ct = res.headers.get('content-type') ?? '';
+    if (stream && ct.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader() as unknown as Reader;
+      const tPeek = performance.now();
+      const peek = await peekFirstFrame(reader, signal);
+      phases.peek = round1(performance.now() - tPeek);
+      if (peek.error) {
+        await reader.cancel().catch(() => {});
+        fail('error_frame', peek.error.status);
+        last = peek.error;
+        console.warn(`[inference] ${model.id} upstream=${req.upstream} error frame ${peek.error.status}, failing over`);
+        continue;
+      }
+      const ttftMs = Date.now() - t0;
+      health(true);
+      phases.ttft = round1(performance.now() - reqStart);
+      logPhases(model.id, req.upstream, phases);
+      trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
+      const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req, responseId, promptChars(body),
+        (s, how) => { release(); served(req, s, attempts, ttftMs, how); });
+      return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
+    }
+    const text = await res.text().catch(() => '');
+    let j: any;
+    try { j = JSON.parse(text); } catch {
+      fail('bad_body');
+      last = { status: 502, body: text };
+      continue;
+    }
+    if (j?.error && !j?.choices) {
+      const status = Number(j.error.code) >= 400 ? Number(j.error.code) : 502;
+      fail('status', status);
+      last = { status, body: text };
+      continue;
+    }
+    health(true);
+    release();
+    phases.ttft = round1(performance.now() - reqStart);
+    logPhases(model.id, req.upstream, phases);
+    trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
+    const s = rewriteObject(j, model, req, responseId)
+      ?? estimatedSettle(model, req, promptChars(body),
+        (Array.isArray(j?.choices) ? j.choices : []).reduce((n: number, c: any) => n + outputChars(c?.message), 0));
+    served(req, s, attempts, Date.now() - t0);
+    return c.json(j, 200);
+  }
+  // 401/402/403/404 from an upstream are Platinum's own credential or balance
+  // problems, never the caller's: they surface as 503.
+  const status = last.status === 429 ? 429 : last.status >= 500 ? last.status : 503;
+  record('failed', status);
+  return new Response(errorBody(status, last.body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function logPhases(model: string, upstream: string, p: Phases): void {
+  // The proxy's own share of time-to-first-token: everything but the upstream.
+  const own = (p.middleware ?? 0) + (p.parse ?? 0) + (p.gate ?? 0) + (p.prep ?? 0);
+  console.log(`[inference-timing] model=${model} upstream=${upstream} own=${round1(own)} mw=${p.middleware} parse=${p.parse} `
+    + `gate=${p.gate} prep=${p.prep} headers=${p.upstreamHeaders} peek=${p.peek ?? '-'} ttft=${p.ttft}`);
+}
+
+// The GPU box's own model list, cached per process. It is the same for every
+// caller (one global upstream, one global token), so one fetch serves them all.
+// The request path never waits on the box: it answers from the cache and, when
+// the cache is older than BOX_FRESH_MS, starts one background refresh (at most
+// one in flight, at most one try per BOX_RETRY_MS). A failed refresh keeps the
+// last good list until it is BOX_MAX_STALE_MS old; past that the box's models
+// drop out, as they do when the box is down.
+const BOX_FRESH_MS = 60_000;
+const BOX_RETRY_MS = 15_000;
+const BOX_MAX_STALE_MS = 10 * 60_000;
+type BoxCache = { base: string; data: unknown[]; at: number };
+let boxCache: BoxCache | null = null;
+let boxRefresh: Promise<void> | null = null;
+let boxTriedAt = 0;
+
+async function fetchBoxModels(base: string): Promise<void> {
+  try {
+    // Bounded: a box that does not answer must not hold a refresh open.
+    const r = await fetch(`${base}/v1/models`, {
+      headers: upstreamToken() ? { authorization: `Bearer ${upstreamToken()}` } : {},
+      signal: AbortSignal.timeout(3_000),
+    });
+    const j = await r.json() as { data?: unknown[] };
+    if (r.ok && Array.isArray(j?.data)) boxCache = { base, data: j.data, at: Date.now() };
+  } catch { /* the box is down: keep the last good list */ }
+}
+
+/** Fetch the box's /v1/models once (single-flight); keep the previous list on any failure. */
+export function refreshBoxModels(): Promise<void> {
+  if (boxRefresh) return boxRefresh;
+  const base = upstreamBase();
+  if (!base) return Promise.resolve();
+  boxTriedAt = Date.now();
+  const run: Promise<void> = fetchBoxModels(base).finally(() => { if (boxRefresh === run) boxRefresh = null; });
+  boxRefresh = run;
+  return run;
+}
+
+/** The box's models from the cache, refreshing in the background when due. Never waits. */
+function boxModels(now = Date.now()): unknown[] {
+  const base = upstreamBase();
+  if (!base) return [];
+  const cached = boxCache?.base === base ? boxCache : null;
+  if ((!cached || now - cached.at >= BOX_FRESH_MS) && now - boxTriedAt >= BOX_RETRY_MS) void refreshBoxModels();
+  return cached && now - cached.at < BOX_MAX_STALE_MS ? cached.data : [];
+}
+
+export function __resetBoxModelsForTest(): void {
+  boxCache = null;
+  boxRefresh = null;
+  boxTriedAt = 0;
+}
+
+/** OpenAI's model list: the named models, then whatever the GPU box serves. */
+async function listModels(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  const named = (auth.role === 'admin' || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
+    .filter((m) => selfSteps(m.id).length > 0 || m.chain.some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
+    .map((m) => ({
+      id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
+      context_length: m.contextLength, max_output_tokens: m.maxOutputTokens,
+      modalities: { input: m.vision ? ['text', 'image'] : ['text'], output: ['text'] },
+      capabilities: { tools: true, reasoning: m.reasoningEfforts.length > 0 },
+      reasoning_efforts: m.reasoningEfforts,
+      // Every upstream in every chain is zero-data-retention (inferenceModels.ts):
+      // Morph and Zen by contract, OpenRouter by its ZDR-only pool.
+      zdr: true,
+      data_collection: 'deny',
+      // USD per 1M tokens.
+      pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
+    }));
+  return c.json({ object: 'list', data: [...boxModels(), ...named] });
+}
+
+type UsageTotals = { requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
+type ModelUsage = UsageTotals & { model: string };
+type BucketUsage = UsageTotals & { start: string };
+
+/**
+ * The org's inference usage over the last `hours` (1–2160): totals, per model,
+ * and a series in hourly (≤ 48 h) or daily buckets, from the same
+ * billing_events rows and µ$ expression every usage reader sums. One request
+ * writes one row per token class, so requests = the larger of its input and
+ * output row counts.
+ */
+export async function inferenceUsage(orgId: string, hours: number): Promise<{
+  hours: number; days: number; bucket: 'hour' | 'day'; totals: UsageTotals; models: ModelUsage[]; series: BucketUsage[];
+}> {
+  const bucket: 'hour' | 'day' = hours <= 48 ? 'hour' : 'day';
+  const since = new Date(Date.now() - hours * 3_600_000).toISOString();
+  const rows = await db.execute(sql`
+    SELECT COALESCE(storage_tier, 'unknown') AS model, size_class,
+           date_trunc(${bucket}, ts AT TIME ZONE 'UTC') AS b,
+           SUM(quantity)::float8 AS q, SUM(${usageMicros()})::float8 AS micros, COUNT(*)::int AS n
+      FROM ${usageWindow(new Date(since))} usage_events
+     WHERE org_id = ${orgId} AND event_type = 'inference.tokens'
+     GROUP BY 1, 2, 3`) as unknown as Array<{ model: string; size_class: string; b: string | Date; q: number; micros: number; n: number }>;
+  type Acc = UsageTotals & { inRows: number; outRows: number };
+  const blank = (): Acc => ({ requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0, inRows: 0, outRows: 0 });
+  const add = (a: Acc, cls: string, q: number, micros: number, n: number) => {
+    if (cls === 'input_tokens') { a.input_tokens += q; a.inRows += n; }
+    else if (cls === 'cached_input_tokens') a.cached_input_tokens += q;
+    else if (cls === 'output_tokens') { a.output_tokens += q; a.outRows += n; }
+    a.cost_usd += micros / 1e6;
+  };
+  const done = ({ inRows, outRows, ...a }: Acc): UsageTotals => ({ ...a, requests: Math.max(inRows, outRows), cost_usd: Number(a.cost_usd.toFixed(9)) });
+  const byModel = new Map<string, Acc>(), byBucket = new Map<string, Acc>(), total = blank();
+  for (const r of rows) {
+    const cls = r.size_class.replace(/_mtok$/, '_tokens');
+    const key = new Date(typeof r.b === 'string' ? r.b + 'Z' : r.b).toISOString();
+    for (const [map, k] of [[byModel, r.model], [byBucket, key]] as const) {
+      const a = map.get(k) ?? blank(); add(a, cls, Number(r.q), Number(r.micros), r.n); map.set(k, a);
+    }
+    add(total, cls, Number(r.q), Number(r.micros), r.n);
+  }
+  // Every bucket in the window, empty ones included, so a chart has no gaps.
+  const step = bucket === 'hour' ? 3_600_000 : 86_400_000;
+  const first = new Date(since); bucket === 'hour' ? first.setUTCMinutes(0, 0, 0) : first.setUTCHours(0, 0, 0, 0);
+  const series: BucketUsage[] = [];
+  for (let t = first.getTime(); t <= Date.now(); t += step) {
+    const k = new Date(t).toISOString();
+    series.push({ start: k, ...done(byBucket.get(k) ?? blank()) });
+  }
+  const models = [...byModel].map(([model, a]) => ({ model, ...done(a) })).sort((a, b) => b.cost_usd - a.cost_usd);
+  return { hours, days: Math.round(hours / 24), bucket, totals: done(total), models, series };
+}
+
 export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/models', (c) => listModels(c))
+  .get('/usage', async (c) => {
+    // ?hours=24 or ?days=30 (legacy); 1 h to 90 days.
+    const hours = Number(c.req.query('hours')) || (Number(c.req.query('days')) || 30) * 24;
+    return c.json(await inferenceUsage(c.get('auth').orgId, Math.min(2160, Math.max(1, Math.floor(hours)))));
+  })
   .all('/*', async (c) => {
+    const auth = c.get('auth');
+    if (c.req.method === 'POST' && c.req.path.endsWith('/chat/completions')) {
+      const tEntry = performance.now();
+      const phases: Phases = { middleware: round1(tEntry - ((c as any).get('reqStart') ?? tEntry)) };
+      let parsed: any = null;
+      try { parsed = await c.req.raw.clone().json(); } catch { /* not JSON: the box answers it */ }
+      phases.parse = round1(performance.now() - tEntry);
+      const tGate = performance.now();
+      const model = inferenceModel(parsed?.model);
+      if (model) {
+        if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
+          return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);
+        }
+        const blocked = await inferenceSpendGate(c, auth, true);
+        if (blocked) return blocked;
+        phases.gate = round1(performance.now() - tGate);
+        return routeModel(c, auth, model, parsed, phases);
+      }
+    }
+
     const base = upstreamBase();
     if (!base) return c.json({ error: 'inference upstream not configured', code: 'not_configured' }, 503);
 
-    const auth = c.get('auth');
     const url = new URL(c.req.url);
     // Mounted at /v1/inference; forward the remainder under the upstream's /v1
     // (TabbyAPI serves /v1/chat/completions, /v1/completions, /v1/models, …).
@@ -274,18 +942,28 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const method = c.req.method;
     if (method !== 'GET' && method !== 'HEAD') {
-      const blocked = await inferenceSpendGate(c, auth);
+      const blocked = await inferenceSpendGate(c, auth,
+        price(K.INPUT_TOKENS_PRICE) > 0 || price(K.OUTPUT_TOKENS_PRICE) > 0);
       if (blocked) return blocked;
     }
     const { body, stripUsage } = requestStreamUsage(
       method === 'GET' || method === 'HEAD' ? undefined : await c.req.raw.arrayBuffer());
 
+    // The box must answer with headers in 30 s; a dead box used to hold the
+    // caller's request open forever. The timer stops once headers arrive.
+    const headerTimer = new AbortController();
+    const timer = setTimeout(() => headerTimer.abort(), 30_000);
     let upstream: Response;
     try {
-      upstream = await fetch(target, { method, headers, body });
+      upstream = await fetch(target, { method, headers, body, signal: AbortSignal.any([c.req.raw.signal, headerTimer.signal]) });
     } catch (e) {
+      if (headerTimer.signal.aborted) {
+        return c.json({ error: 'inference upstream did not answer in 30 s', code: 'gateway_timeout' }, 504);
+      }
       return c.json({ error: 'inference upstream unreachable', code: 'bad_gateway',
         detail: String((e as Error)?.message ?? e) }, 502);
+    } finally {
+      clearTimeout(timer);
     }
 
     const orgId = auth.orgId;

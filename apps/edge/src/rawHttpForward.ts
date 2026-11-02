@@ -42,47 +42,47 @@ function indexOfCRLF(buf: Uint8Array): number {
 /**
  * Bun.serve's idleTimeout counts only the server's own reads and writes, so a
  * response write-blocked on a slow but progressing reader looks idle: with the
- * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
- * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
- * closed the download silently. A forward given `idle` holds the server timer
+ * kernel and client buffers full, Bun neither writes nor pulls until the
+ * reader drains most of them. That can exceed the server timer even for a
+ * progressing download. A forward given `idle` holds the server timer
  * at EDGE_DRAIN_IDLE_TIMEOUT_S (never off) while its body is open and bounds
  * the body itself:
  *  - paused (EDGE_RESPONSE_HIGH_WATER_BYTES queued, guest paused): the client
  *    must pull within `clientStallMs`. A live reader pulls each time it has
- *    drained its buffers, so this is the slowest reader served
- *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
+ *    drained its buffers. The allowed minimum rate depends on those buffers,
+ *    which may span several MiB; a stalled pull is not proof of zero wire reads.
  *  - otherwise: guest bytes or a pull within `upstreamIdleMs`, the bound the
  *    server timer gave a silent guest before.
- * Once the body settles the server timer is re-armed (the suspend callback's
- * restore) so what is still buffered must drain.
+ * Once the body completes the server timer is re-armed for a healthy drain.
+ * A failed body instead gets a short timeout: erroring its stream drops the
+ * guest socket, but Bun may still hold client output behind a stalled reader.
  */
 export const EDGE_CLIENT_STALL_MS = 300_000;
 /** Bun caps a per-request timeout at 255 s. */
 export const EDGE_DRAIN_IDLE_TIMEOUT_S = 255;
 export type EdgeIdleControl = {
-  /** Suspend the server idle timeout; returns the restore, called once on settle. */
-  suspend: () => () => void;
+  /** Returns the once-only restore: healthy drains stay long, failures are cut. */
+  suspend: () => (failed: boolean) => void;
   upstreamIdleMs: number;
   clientStallMs?: number;
 };
 
 /**
- * Put `request` (the Request Bun.serve gave fetch()) under an idle timeout of
- * `restoreSeconds` instead of the server's; the returned function re-arms it
- * once the body settles. Idempotent. Never 0, so a client that stops reading is
- * cut by the timer even if the body's own stall check never fires. A no-op when
- * `server` has no timeout().
+ * Put `request` (the Request Bun.serve gave fetch()) under a finite drain
+ * timeout while its body is open. On normal completion re-arm that timeout so
+ * buffered output can drain; on failure give Bun's client connection a 1 s
+ * idle timeout instead. Stream errors alone do not close write-blocked output.
+ * Idempotent, and never 0 (which would disable the timeout).
  */
-export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = EDGE_DRAIN_IDLE_TIMEOUT_S): () => void {
-  const timeout = (server as { timeout?: (r: Request, s: number) => void } | null | undefined)?.timeout;
-  if (typeof timeout !== 'function') return () => {};
-  const set = (seconds: number) => { try { timeout.call(server, request, seconds); } catch {} };
+export function suspendServerIdleTimeout(server: { timeout: (request: Request, seconds: number) => void }, request: Request, restoreSeconds = EDGE_DRAIN_IDLE_TIMEOUT_S): (failed: boolean) => void {
+  // The client may already have disconnected when the body settles.
+  const set = (seconds: number) => { try { server.timeout(request, seconds); } catch {} };
   set(restoreSeconds);
   let restored = false;
-  return () => {
+  return (failed) => {
     if (restored) return;
     restored = true;
-    set(restoreSeconds);
+    set(failed ? 1 : restoreSeconds);
   };
 }
 
@@ -189,15 +189,15 @@ export function forwardViaRawSocketInner(opts: {
     let chunkExpectSize = true;
     let readingTrailers = false;
     // Body-level idle limits (EdgeIdleControl); armed only while the body is open.
-    let restoreIdle: (() => void) | undefined;
+    let restoreIdle: ((failed: boolean) => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let lastProgressAt = 0;
     let pausedAt = 0;
 
-    const finish = () => {
+    const finish = (failed = false) => {
       if (socketPaused) { socketPaused = false; pausedForwards--; }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
-      try { settle(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
+      try { settle(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(failed); } catch {} }
     };
     const cleanup = () => { try { opts.signal?.removeEventListener('abort', onAbort); } catch {} };
     const closeSocket = (abrupt = false) => {
@@ -219,7 +219,7 @@ export function forwardViaRawSocketInner(opts: {
       if (body !== 'open') return;
       body = 'settled';
       try { controller!.error(reason); } catch {}
-      finish();
+      finish(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
     // Resolve BEFORE ending the socket: Bun can deliver `close` synchronously.
@@ -229,7 +229,7 @@ export function forwardViaRawSocketInner(opts: {
       cancelUpload(error);
       errorBody(error);
       if (!resolved) { resolved = true; resolve(edgeVerdict(reason, status, reason)); }
-      finish();
+      finish(true);
       closeSocket(true);
     };
     const pumpUpload = async (socket: any) => {
@@ -443,7 +443,7 @@ export function forwardViaRawSocketInner(opts: {
           dead = true;
           cleanup();
           cancelUpload(reason);
-          finish();
+          finish(true);
           closeSocket(true);
         },
       }, { highWaterMark: EDGE_RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });

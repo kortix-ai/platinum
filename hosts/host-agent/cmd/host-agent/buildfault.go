@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -20,7 +21,8 @@ import (
 // only the shapes that are unambiguously the tenant's — so drift can only make
 // us page MORE, never less.
 var tenantInputUnusable = regexp.MustCompile(
-	`(?i)requested access to the resource is denied|unauthorized: authentication required|` +
+	`(?i)requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|` +
+		`unauthorized: authentication required|` +
 		`manifest unknown|name unknown|invalid reference format|repository name must be lowercase|` +
 		`not found: manifest unknown|could not read username|invalid username or password|` +
 		`permission denied \(publickey\)`)
@@ -68,10 +70,17 @@ func isDeferredNotFailed(op, errMsg string) bool {
 func isSubjectGoneFailure(op, errMsg string) bool {
 	// A live disk grow the guest cannot take is final for that box, and the
 	// control plane stops asking (disk_grow.go); nobody can act on a page.
-	if op == "sandbox.grow_disk" && strings.HasPrefix(errMsg, growDiskUnsupported) {
+	// A root disk that grows at its next start is waiting, not failing.
+	if op == "sandbox.grow_disk" && (strings.HasPrefix(errMsg, growDiskUnsupported) || strings.HasPrefix(errMsg, growDiskLater)) {
 		return true
 	}
-	if op != "sandbox.backup" && op != "sandbox.egress_policy" && op != "sandbox.grow_disk" {
+	// A live resize the VM cannot take (no headroom at boot, an old guest) is
+	// answered by the control plane's stop-and-resize fallback; a busy one by a
+	// retry (live_resize.go). Neither is anything an operator can act on.
+	if op == "sandbox.resize_live" && (strings.HasPrefix(errMsg, liveResizeUnsupported) || strings.HasPrefix(errMsg, liveResizeBusy)) {
+		return true
+	}
+	if op != "sandbox.backup" && op != "sandbox.egress_policy" && op != "sandbox.grow_disk" && op != "sandbox.resize_live" {
 		return false
 	}
 	return strings.Contains(errMsg, "not running on this host")
@@ -200,13 +209,15 @@ func isVolumeBusyRefusal(result any) bool {
 	return ok && r["code"] == "volume_busy"
 }
 
-// volCallerRefusalCodes: guest refusals of the mount path the caller chose.
-// The CP answers the caller 409/400 naming the path and files the failure
-// benign; nothing on the host is broken, so it does not page.
+// volCallerRefusalCodes: guest refusals of the mount path the caller chose,
+// and a sub_path folder too large to mount. The CP answers the caller
+// 409/400/422 and files the failure benign; nothing on the host is broken,
+// so it does not page.
 var volCallerRefusalCodes = map[string]bool{
 	"mount_path_in_use":        true,
 	"mount_path_not_directory": true,
 	"mount_path_invalid":       true,
+	"sub_path_too_large":       true,
 }
 
 // isVolumeCallerRefusal: a volume op refused with a caller-validation code.
@@ -217,6 +228,32 @@ func isVolumeCallerRefusal(op string, result any) bool {
 	}
 	code, _ := r["code"].(string)
 	return volCallerRefusalCodes[code]
+}
+
+// isOptionalVolumeAttach: an attach of a mount its caller marked required:
+// false (volume.mount, volume.share.attach). Its failure is a state the
+// caller sees, not an incident: the control plane holds the mount pending
+// with the failure's code and attaches it again with backoff
+// (apps/api/src/vol/optionalMounts.ts), and files the failure warn
+// (buildRetry.ts isOptionalMountAttach). Paged, one broken folder would page
+// once per retry for as long as its sandboxes run. A host that is itself
+// broken still pages through its health and every required op.
+func isOptionalVolumeAttach(op string, payload json.RawMessage) bool {
+	switch op {
+	case "volume.mount":
+		var p struct {
+			Mount struct {
+				Optional bool `json:"optional"`
+			} `json:"mount"`
+		}
+		return json.Unmarshal(payload, &p) == nil && p.Mount.Optional
+	case "volume.share.attach":
+		var p struct {
+			Optional bool `json:"optional"`
+		}
+		return json.Unmarshal(payload, &p) == nil && p.Optional
+	}
+	return false
 }
 
 // isVolumeSubjectGone: a volume op whose mount or sandbox ended while it

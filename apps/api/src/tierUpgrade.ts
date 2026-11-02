@@ -34,7 +34,7 @@ import { ulid } from 'ulid';
 import {
   cfgBool, cfgNumber, cfgString, cfgJson, K,
   refreshAutoTierOrg, orgIsAutoManaged,
-  orgLimits, orgSpecLimits, orgPoolLimits,
+  orgLimits, orgSpecLimits, orgPoolLimits, rootDiskCapGb,
 } from './config';
 import { applyCreditAdjustment, type CreditExecutor } from './credits';
 
@@ -558,7 +558,7 @@ export interface TierStatus {
   enabled: boolean;
   managed: boolean;                 // false ⇒ manual/internal (no auto progression)
   currentTier: string;
-  limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; inflight: number; templates: number };
+  limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; maxRootDiskGb?: number; inflight: number; templates: number };
   // Each rung carries its OWN resource bundle (same shape as the top-level `limits`
   // above) so the dashboard can show what that rung unlocks without a second call.
   // Resolved purely from limits.tiers[rung.tier] + global defaults (see
@@ -587,6 +587,7 @@ function limitsOf(orgId: string): TierStatus['limits'] {
   return {
     poolCpu: pool.maxTotalCpu, poolRamMb: pool.maxTotalRamMb, poolDiskGb: pool.maxTotalDiskGb,
     maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb,
+    maxRootDiskGb: rootDiskCapGb(orgId),
     inflight: lim.inflight, templates: lim.templates,
   };
 }

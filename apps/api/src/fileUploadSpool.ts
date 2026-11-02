@@ -112,7 +112,15 @@ export const FILE_UPLOAD_SPOOL_IDLE_MS = ENV_LIMITS.idleReceiveMs;
 export const FILE_UPLOAD_SPOOL_ABSOLUTE_MS = ENV_LIMITS.absoluteReceiveMs;
 export const FILE_UPLOAD_SPOOL_MIN_FREE_BYTES = ENV_LIMITS.minFreeBytes;
 export const FILE_UPLOAD_INPUT_ENVELOPE_BYTES = ENV_LIMITS.inputEnvelopeBytes;
-export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 64 * 1024;
+// The unit the spool writes and replays in. Every replayed chunk is a fresh
+// allocation, an awaited read and two JS stream hops (the spool's pull, then
+// prefixedStream's) before Bun's native sink: a 64 MiB upload at 64 KiB was
+// 1,024 of each. Measured through this exact pipeline (Bun 1.3.14, 64 MiB
+// body into a local sink): 1,401 ms CPU per GB at 64 KiB, 846 at 256 KiB,
+// 588 at 1 MiB. On the lane, the PR benchmark's mixed-arrivals load moves
+// 64 MiB files through a CP whose single thread saturated (2026-10-28). 1 MiB
+// stays inside the 2 MiB input envelope each upload is already accounted for.
+export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 1024 * 1024;
 
 export type FileUploadSpoolRefusal =
   | 'busy'                 // no slot / capacity within the wait
@@ -412,17 +420,17 @@ function drain() {
 const hasEligibleWaiter = () => waiters.some((w) => !orgAtCap(w.org));
 
 /**
- * Reserve a spool slot and `bytes` of spool quota (the transport cap when
- * `bytes` is not a valid size). Waits up to `waitMs`, abortable. An org that
+ * Reserve a spool slot and `bytes` of spool quota (`max`, the transport cap
+ * by default, when `bytes` is not a valid size). Waits up to `waitMs`, abortable. An org that
  * already holds FILE_UPLOAD_SPOOL_MAX_PER_ORG slots waits too (refused as
  * 'org-cap' if still capped when the wait ends); only an org already queueing
  * half the waiter list is refused at once.
  */
 export async function acquireFileUploadSpool(
-  bytes: number, waitMs = L.waitMs, signal?: AbortSignal, orgId?: string | null,
+  bytes: number, waitMs = L.waitMs, signal?: AbortSignal, orgId?: string | null, max = MAX_REQUEST_BODY_BYTES,
 ): Promise<SpoolGrant> {
   if (signal?.aborted) throw abortError();
-  const reserve = Number.isSafeInteger(bytes) && bytes >= 0 ? Math.min(bytes, MAX_REQUEST_BODY_BYTES) : MAX_REQUEST_BODY_BYTES;
+  const reserve = Number.isSafeInteger(bytes) && bytes >= 0 ? Math.min(bytes, max) : max;
   if (reserve > L.capacityBytes) { counters.refusedBusy++; throw new FileUploadSpoolExhausted('too-large-for-spool'); }
   try { await accountExistingSpoolFiles(); }
   catch (error) {
@@ -541,15 +549,17 @@ function admissionError(error: unknown, kind: 'transfer' | 'memory'): Error {
 /**
  * Fully receive and validate a file upload before the guest sees write_file.
  * A disconnect, timeout or length mismatch leaves no spool file and holds nothing.
+ * `maxBytes` (default the transport cap) bounds a body that is not a request's.
  */
 export async function spoolFileUpload(
   body: ReadableStream<Uint8Array> | null,
   declaredLength: number | null,
   signal?: AbortSignal,
-  options?: { orgId?: string | null },
+  options?: { orgId?: string | null; maxBytes?: number },
 ): Promise<FileUploadSpool> {
   const declared = declaredLength !== null && Number.isSafeInteger(declaredLength) && declaredLength >= 0 ? declaredLength : null;
-  if (declared !== null && declared > MAX_REQUEST_BODY_BYTES) throw new FileUploadTooLarge();
+  const max = options?.maxBytes ?? MAX_REQUEST_BODY_BYTES;
+  if (declared !== null && declared > max) throw new FileUploadTooLarge();
   const orgId = options?.orgId;
   const deadline = Date.now() + L.waitMs;
   const remaining = () => Math.max(1, deadline - Date.now());
@@ -567,7 +577,7 @@ export async function spoolFileUpload(
   catch (error) { throw admissionError(error, 'transfer'); }
   try { memory = await acquireBodyBudget(L.inputEnvelopeBytes, remaining(), signal); }
   catch (error) { releaseAdmission(); throw admissionError(error, 'memory'); }
-  try { spool = await acquireFileUploadSpool(declared ?? MAX_REQUEST_BODY_BYTES, remaining(), signal, orgId); }
+  try { spool = await acquireFileUploadSpool(declared ?? max, remaining(), signal, orgId, max); }
   catch (error) { releaseAdmission(); throw error; }
 
   const grantRef = spool;
@@ -652,7 +662,7 @@ export async function spoolFileUpload(
           console.warn(`[file-upload-spool] spool-chunk-oversize: ${value.byteLength} bytes > ${L.maxInputChunkBytes}`);
           throw new FileUploadSpoolExhausted('chunk-oversize');
         }
-        if (written + value.byteLength > MAX_REQUEST_BODY_BYTES) throw new FileUploadTooLarge();
+        if (written + value.byteLength > max) throw new FileUploadTooLarge();
         if (declared !== null && written + value.byteLength > declared) throw new FileUploadLengthMismatch();
         for (let offset = 0; offset < value.byteLength;) {
           const end = Math.min(value.byteLength, offset + FILE_UPLOAD_SPOOL_CHUNK_BYTES);

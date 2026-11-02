@@ -19,9 +19,12 @@ name: Tests
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
+#   go-volfs-trixie — the vol suites (volimg, volgw, volseq, vold) inside
+#          debian:trixie amd64, against the pt-volfs and mke2fs hosts ship
+#          (libext2fs 1.47.2, built as infra/build-host-binaries.sh builds it).
 #   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
 #          Caddy sandbox edge. 48 suites, of which CI ran one.
-#   test-guards — fast repo grep: fails on committed focused tests
+#   test-guards — focused-test ban, CI lifecycle and benchmark/evaluator evidence guards.
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
 # failure (14-day retention) so red runs are debuggable without a re-run.
@@ -40,7 +43,13 @@ on:
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
   # standalone push run and a deploy-gating run never share a group.
-  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
+  # Opening without admission can arrive after the label event. Its no-op run
+  # must never cancel the admitted checks for the same head.
+  group: >-
+    tests-${{ github.workflow }}-${{ github.ref }}-${{
+      (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||
+       (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&
+      github.run_id || 'checks' }}
   cancel-in-progress: true
 
 jobs:
@@ -49,8 +58,8 @@ jobs:
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # Some infra shell guards drive `bun test` or a bun runner. Pinned to the
@@ -79,9 +88,38 @@ jobs:
         run: bun test infra/ci
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
+      - name: Feature evidence (evidence/README.md)
+        # The validator's own tests, then every committed evidence file. A PR
+        # labelled `feature` must also carry its own file (feature-evidence job).
+        run: |
+          python3 -m unittest discover -s evidence -p '*_test.py'
+          python3 evidence/check.py
+      - name: Giga benchmark evidence guards
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("verify/giga", pattern="test_*.py")
+          if suite.countTestCases() == 0:
+              raise SystemExit("Giga detector discovery found no tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
+      - name: Paired evaluator honesty guards
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("research_notes/autoeng-loop", pattern="test_eval*.py")
+          if suite.countTestCases() == 0:
+              raise SystemExit("Evaluator honesty discovery found no tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
+          python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke
       - name: host deployment guards
         run: |
-          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
+          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh infra/scripts/apply-migrate-rsync-guard.sh infra/pt-migrate-rsync-guard.sh
           # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
           # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
           # simply never runs, with nothing red to tell you. A test that never
@@ -110,9 +148,25 @@ jobs:
   #              The migrate step below runs BEFORE the tests, so an unreachable
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
+  feature-evidence:
+    # A PR labelled `feature` is refused without evidence/<pr>-<feature>.json
+    # whose commits are in the branch's history (AGENTS.md, evidence/README.md).
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'feature')
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: this PR's evidence
+        run: python3 evidence/check.py --pr ${{ github.event.pull_request.number }} --git
+
   api-unit:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -148,7 +202,7 @@ jobs:
 
   api-int:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
       postgres:
@@ -193,16 +247,12 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          # One copy of the migrated database per test worker (see the test
-          # step). CREATE DATABASE … TEMPLATE copies the files, so it is exact
-          # and takes well under a second each. Four workers, whatever the core
-          # count: every test process opens a pool of up to 17 connections
-          # (db/client.ts: 8 + 8 control + 1 meter) and the service allows 100.
+          # Keep the migrated database pristine. Each integration file clones
+          # a fresh leased slot in test-files.sh, including sequential reuse.
+          # Four workers: each process may open 17 connections (8 app, 8
+          # control, 1 meter), and the service allows 100.
           jobs=$(nproc); [ "$jobs" -le 4 ] || jobs=4
           echo "API_INT_JOBS=$jobs" >> "$GITHUB_ENV"
-          for k in $(seq 1 "$jobs"); do
-            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
-          done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
           # The step speaks plain S3 (SigV4 via curl) with the job's PT_INT_S3_*
@@ -228,13 +278,14 @@ jobs:
           # empty match so this BLOCKING lane can't pass vacuously.
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
-          # Each running file gets its own database (platinum_test_w<slot>,
-          # cloned by the migrate step), so files run side by side without
-          # seeing each other's rows, advisory locks or LISTEN channels.
+          # Every file starts from the pristine migrated database, even when
+          # a worker slot is reused. File-global billing/configuration checks
+          # must not see earlier files' retained rows.
           # selfHeal.reuseport asserts which process answers on a kernel port,
           # and the port space is shared by every process on the machine, so it
           # runs alone after the others.
           find src scripts -name '*.int.test.ts' | sort | \
+            TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
             bash scripts/test-files.sh "$RUNNER_TEMP/api-int" "$API_INT_JOBS" 2>&1 | tee "$RUNNER_TEMP/api-int.log"
@@ -248,7 +299,7 @@ jobs:
 
   edge:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -259,7 +310,7 @@ jobs:
         run: |
           set -o pipefail
           bun install
-          bun test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
+          bun run test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -268,9 +319,30 @@ jobs:
           path: ${{ runner.temp }}/edge-tests.log
           retention-days: 14
 
+  native-runtime:
+    if: *pr_checks
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.2 }
+      - name: Native HTTP calibration in the isolated CI runtime
+        working-directory: apps/edge
+        run: |
+          set -o pipefail
+          bun --no-env-file run calibrate:runtime 2>&1 | tee "$RUNNER_TEMP/native-runtime.log"
+      - name: upload calibration failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-runtime-logs
+          path: ${{ runner.temp }}/native-runtime.log
+          retention-days: 14
+
   sdk:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -288,8 +360,11 @@ jobs:
         working-directory: packages/sdk-py
         run: |
           set -o pipefail
-          pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
-          pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          # Keep installs and pytest on the selected interpreter, outside the
+          # runner's externally managed system Python.
+          python -m venv "$RUNNER_TEMP/sdk-py-tests"
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -300,7 +375,7 @@ jobs:
 
   mcp:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -327,7 +402,7 @@ jobs:
 
   cli:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -368,7 +443,7 @@ jobs:
   # a red quality run and a green test run both appear as "web".
   web-unit:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -400,7 +475,7 @@ jobs:
   # fails the job if any did, so one red suite cannot hide behind the others.
   infra-sh:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -432,8 +507,8 @@ jobs:
 
   go:
     if: *pr_checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -445,6 +520,14 @@ jobs:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
           cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Build real ext4 test helper
+        if: matrix.module == 'hosts/host-agent'
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          command -v mke2fs >/dev/null
+          bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
+          echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
       - name: build + test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         # MODULE_SLUG: artifact names can't contain '/'.
@@ -463,7 +546,29 @@ jobs:
           # 5.6 GB: vold's block tests set it whatever the package count). Above
           # 4 is unmeasured, so it stays capped there.
           p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
-          GOMAXPROCS=$p go test -race -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # Stream case starts and outcomes: package-buffered output hid the
+          # stalled package when the outer CI deadline interrupted this job.
+          # A test binary blocked in uninterruptible I/O ignores the timeout and
+          # SIGKILL, and go test prints nothing of a package until it exits. So
+          # past the timeout, name every test binary still alive (its cwd is its
+          # package) with the kernel stack of each task in D state.
+          (
+            sleep 1200 </dev/null >/dev/null 2>&1
+            for d in /proc/[0-9]*; do
+              exe=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -1)
+              case "$exe" in *.test) ;; *) continue ;; esac
+              echo "::error::stuck test binary ${d#/proc/} in $(readlink "$d/cwd")"
+              for t in "$d"/task/*; do
+                grep -q '^State:.D' "$t/status" 2>/dev/null || continue
+                echo "task ${t##*/} wchan $(cat "$t/wchan")"
+                sudo -n cat "$t/stack" 2>/dev/null || cat "$t/stack" 2>/dev/null
+              done
+            done 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          ) &
+          trap "kill $! 2>/dev/null" EXIT
+          # Bound each package below the 25-minute job limit. Timeouts are failures;
+          # a stalled guest /proc inventory must be fixed, not given more time.
+          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
@@ -485,10 +590,64 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
           sudo chown "$(id -u):$(id -g)" /mnt/reflink
           TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # vold reflinks a format 2 commit's whole blocks from the overlay
+          # into L1; on ext4 those tests skip.
+          TMPDIR=/mnt/reflink go test -race -v -run 'ComposeL1|InsertClone|RangeExtents' ./internal/vold/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: go-test-logs-${{ env.MODULE_SLUG }}
           path: ${{ runner.temp }}/go-tests.log
+          retention-days: 14
+
+  # The go job links the shipped helper but formats its test images with the
+  # runner's mke2fs (Ubuntu's), and the delta index has broken on what
+  # another libext2fs does: mke2fs 1.47 makes an orphan file by default, and
+  # inode reuse decides which inode-table blocks a commit dirties. This leg
+  # runs the vol suites on exactly what hosts run: debian:trixie, amd64,
+  # libext2fs and mke2fs 1.47.2, pt-volfs built as build-host-binaries.sh
+  # builds it. The runner's Go toolchain and module cache are mounted in.
+  go-volfs-trixie:
+    if: *pr_checks
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: vol suites on debian:trixie (libext2fs 1.47.2)
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          go mod download
+          net=()
+          if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then net=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
+          docker run --rm "${net[@]}" --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE":/src:ro -w /src/hosts/host-agent \
+            -v "$(go env GOROOT)":/usr/local/go:ro \
+            -v "$(go env GOMODCACHE)":/gomod:ro \
+            -e GOMODCACHE=/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
+            -e GOPROXY=off -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
+            -e PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            debian:trixie-slim sh -ec '
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev e2fsprogs >/dev/null
+              dpkg-query -W -f "libext2fs-dev \${Version}\n" libext2fs-dev
+              mke2fs -V 2>&1 | head -1
+              cp cmd/pt-volfs/main.c cmd/pt-volfs/Makefile /tmp/ && make -s -C /tmp OUT=/tmp/pt-volfs
+              # As on the runner, not root: the root-only loop-mount tests
+              # skip, and pt-volfs refuses to serve as root.
+              PT_VOLFS_TEST_HELPER=/tmp/pt-volfs setpriv --reuid=65534 --regid=65534 --clear-groups \
+                go test -count=1 -timeout 18m \
+                ./internal/volimg/ ./internal/volgw/ ./internal/volseq/ ./internal/vold/
+            ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-volfs-trixie-logs
+          path: ${{ runner.temp }}/go-volfs.log
           retention-days: 14

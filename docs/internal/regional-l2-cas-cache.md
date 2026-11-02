@@ -803,6 +803,11 @@ The complete order, including replica control and demand hydration, is in
 - Silent packet drop falls back within the latency budget.
 - Full L2 serves hits and rejects fills without blocking materialization.
 - A topology change does not fail an in-flight materialization.
+- Liveset reshard coverage selects content-derived template keys won by the
+  joining node for the actual loopback membership, checks both old copies and an
+  empty destination, then verifies migrated bytes with destination-only reads
+  before the dead/fill eviction flood. Single-copy snapshots that remain within
+  the two-node read set do not count as handoffs.
 - Feature disabled produces the existing behavior and metrics.
 - Quarantined Object Storage recovery still works.
 

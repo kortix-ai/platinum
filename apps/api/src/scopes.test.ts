@@ -11,6 +11,7 @@ import {
   requiredScope, scopeAllows, terminalScopeAllowed, pathToResource,
   normalizeScopes, suspiciousScopePath, SCOPE_RESOURCES, SCOPE_PRESETS,
 } from './scopes';
+import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from './oauth';
 
 describe('requiredScope', () => {
   test('GET terminal upgrade requires sandboxes:WRITE (not read)', () => {
@@ -366,5 +367,71 @@ describe('a volume mount addressed by its encoded guest path', () => {
     res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fterminal', { method: 'GET' });
     expect(await res.text()).toBe('MOUNT /terminal');
     expect(graded).toEqual(['sandboxes:read', 'sandboxes:write', 'sandboxes:read']);
+  });
+});
+
+// ── An OAuth-issued '*' is narrowed away from secrets + inference ───────────
+//
+// Finding: scopeAllows(['*'], 'secrets', 'use') returned true, so an OAuth
+// client that phished user consent to a bare '*' obtained secrets:use
+// (irreversible credential disclosure) and inference spend — even though those
+// resources are never grantable over OAuth (OAUTH_EXCLUDED_SCOPE_RESOURCES).
+// An OAuth credential now passes that list as `starExcept`; a real API key with
+// '*' does not, so it is UNCHANGED.
+describe("an OAuth '*' does not reach secrets or inference", () => {
+  const EXCL = OAUTH_EXCLUDED_SCOPE_RESOURCES;   // ['secrets','inference']
+
+  test('an OAuth * is refused every action on the excluded resources', () => {
+    for (const action of ['use', 'read', 'write'] as const) {
+      expect(scopeAllows(['*'], 'secrets', action, EXCL)).toBe(false);
+    }
+    for (const action of ['read', 'write'] as const) {
+      expect(scopeAllows(['*'], 'inference', action, EXCL)).toBe(false);
+    }
+  });
+
+  test('an OAuth * still grants every non-excluded resource', () => {
+    for (const r of ['sandboxes', 'templates', 'volumes', 'apps'] as const) {
+      expect(scopeAllows(['*'], r, 'write', EXCL)).toBe(true);
+      expect(scopeAllows(['*'], r, 'read', EXCL)).toBe(true);
+    }
+    // …and account-level routes (resource null) stay full account access.
+    expect(scopeAllows(['*'], null, 'write', EXCL)).toBe(true);
+  });
+
+  test('a real API-key * is UNCHANGED — starExcept defaults to empty', () => {
+    expect(scopeAllows(['*'], 'secrets', 'use')).toBe(true);
+    expect(scopeAllows(['*'], 'inference', 'write')).toBe(true);
+    expect(scopeAllows(['*'], 'secrets', 'use', [])).toBe(true);
+  });
+
+  test('narrowing touches ONLY the excluded resources, not the whole * grant', () => {
+    // A single excluded resource does not disable * for the others.
+    expect(scopeAllows(['*'], 'secrets', 'use', ['secrets'])).toBe(false);
+    expect(scopeAllows(['*'], 'inference', 'write', ['secrets'])).toBe(true);  // not excluded here
+  });
+
+  // The /v1 gate decision (server.ts) is fast-path '*' UNLESS it is an OAuth
+  // credential whose path resolves to an excluded resource — then grade with
+  // the exclusion list. This reproduces exactly that composition.
+  test('gate composition: OAuth * denied on secrets/inference, allowed elsewhere', () => {
+    const gatePasses = (oauth: boolean, method: string, path: string): boolean => {
+      const scopes = ['*'];
+      const starRes = oauth ? pathToResource(path) : null;
+      if (!(starRes && (EXCL as readonly string[]).includes(starRes))) return true;   // fast-path
+      const { resource, action } = requiredScope(method, path);
+      return !!resource && scopeAllows(scopes, resource, action, oauth ? EXCL : undefined);
+    };
+    // OAuth *: the two excluded resources are refused…
+    expect(gatePasses(true, 'POST', '/v1/inference/chat/completions')).toBe(false);
+    expect(gatePasses(true, 'POST', '/v1/secrets/bindings')).toBe(false);   // graded secrets:use
+    expect(gatePasses(true, 'GET', '/v1/secrets')).toBe(false);
+    // …everything else still passes.
+    expect(gatePasses(true, 'POST', '/v1/sandboxes')).toBe(true);
+    expect(gatePasses(true, 'GET', '/v1/templates')).toBe(true);
+    expect(gatePasses(true, 'GET', '/v1/billing')).toBe(true);              // account-level (resource null)
+    // A real API-key * is unchanged: it fast-paths everywhere.
+    expect(gatePasses(false, 'POST', '/v1/inference/chat/completions')).toBe(true);
+    expect(gatePasses(false, 'POST', '/v1/secrets/bindings')).toBe(true);
   });
 });

@@ -9,7 +9,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 
 export type VolumeUsageRow = {
-  resource_kind: 'volume' | 'volume_snapshot';
+  resource_kind: 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
   resource_id: string;
   gib_hours: number;
   /** What the meter computed, whether or not anyone was charged. */
@@ -20,6 +20,9 @@ export type VolumeUsageRow = {
   /** False if the day was not one contiguous run at one size and one price. */
   uniform: boolean;
   days: number;
+  /** A volume's derived sub_path images and the history they keep retained
+   *  and billed (vol/gc.ts mountImagePins). null: none used in 7 days. */
+  mount_image_pins?: import('./vol/gc').MountImagePins | null;
 };
 
 export type VolumeUsageSummary = {
@@ -69,6 +72,7 @@ export async function getVolumeUsage(
     uniform: r.uniform !== false,
     days: Number(r.days ?? 0),
   }));
+  await attachMountImagePins(resources);
 
   // Totals are over EVERY row in the window, not the LIMITed page above: a
   // truncated `resources` list must never shrink the org's total.
@@ -171,14 +175,19 @@ export function volumeUserPeriodSql(orgId: string, periodStartMs: number, userId
   const d = new Date(periodStartMs);
   const from = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
   const to = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  // Volumes and scratch disks (sandbox_scratch_disks, migration 0159), each by
+  // the member who created it.
   return sql`
-    SELECT v.created_by AS user_id, SUM(u.amount_micros)::float8 AS micros
+    SELECT o.created_by AS user_id, SUM(u.amount_micros)::float8 AS micros
       FROM volume_billing_usage u
-      JOIN volumes v ON v.id = u.resource_id AND v.org_id = u.org_id
-     WHERE u.org_id = ${orgId} AND u.resource_kind = 'volume'
+      JOIN (SELECT id, org_id, created_by, 'volume'::text AS kind FROM volumes
+            UNION ALL
+            SELECT id, org_id, created_by, 'scratch'::text AS kind FROM sandbox_scratch_disks) o
+        ON o.id = u.resource_id AND o.org_id = u.org_id AND o.kind = u.resource_kind
+     WHERE u.org_id = ${orgId} AND u.resource_kind IN ('volume', 'scratch')
        AND u.usage_day >= ${from} AND u.usage_day < ${to}
-       AND ${userId === undefined ? sql`v.created_by IS NOT NULL` : sql`v.created_by = ${userId}`}
-     GROUP BY v.created_by`;
+       AND ${userId === undefined ? sql`o.created_by IS NOT NULL` : sql`o.created_by = ${userId}`}
+     GROUP BY o.created_by`;
 }
 
 /** Share of a receipt's settled span that lies at or after `from`. */
@@ -227,4 +236,25 @@ export async function volumeSeriesSpend(orgId: string, sinceMs: number, step: 'h
      GROUP BY 1
   `) as any[];
   return new Map(rows.map((r) => [new Date(r.bucket).toISOString(), Number(r.micros ?? 0)]));
+}
+
+/** Volumes on this page that a mount image pins, at most this many measured per call. */
+const PIN_SCAN_MAX = 50;
+
+/** Fill mount_image_pins on the page's volumes: null unless a derived sub_path
+ *  image was used in the last 7 days, which is when it holds history. */
+async function attachMountImagePins(resources: VolumeUsageRow[]): Promise<void> {
+  const vols = resources.filter((r) => r.resource_kind === 'volume');
+  for (const r of vols) r.mount_image_pins = null;
+  if (!vols.length) return;
+  const { mountImagePins, SUBIMAGE_PIN_DAYS } = await import('./vol/gc');
+  const pinned = await db.execute(sql`
+    SELECT DISTINCT volume_id FROM volume_subimages
+     WHERE volume_id IN (${sql.join(vols.map((r) => sql`${r.resource_id}`), sql`, `)})
+       AND last_used_at > now() - make_interval(days => ${SUBIMAGE_PIN_DAYS})
+     LIMIT ${PIN_SCAN_MAX}`) as Array<{ volume_id: string }>;
+  for (const { volume_id } of pinned) {
+    const row = vols.find((r) => r.resource_id === volume_id);
+    if (row) row.mount_image_pins = await mountImagePins(volume_id);
+  }
 }

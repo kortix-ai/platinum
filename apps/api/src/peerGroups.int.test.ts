@@ -43,11 +43,11 @@ afterAll(async () => {
 
 /** A sandbox with an explicit runtime — the factory only writes the default. */
 async function cell(o: {
-  orgId: string; hostId: string | null; state?: string; runtime?: string; deleted?: boolean;
+  orgId: string; hostId: string | null; state?: string; runtime?: string; deleted?: boolean; worker?: string;
 }): Promise<string> {
   const id = await makeSandbox(pg!, { orgId: o.orgId, templateId: tplId, hostId: o.hostId },
     { state: o.state ?? 'running' });
-  await pg!`UPDATE sandboxes SET runtime = ${o.runtime ?? 'cell'} WHERE id = ${id}`;
+  await pg!`UPDATE sandboxes SET runtime = ${o.runtime ?? 'cell'}, worker = ${o.worker ?? null} WHERE id = ${id}`;
   if (o.deleted) await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
   return id;
 }
@@ -75,6 +75,7 @@ dbTest('the query filters on all four predicates, and each one alone excludes', 
     await cell({ orgId: orgB, hostId: hostB, runtime: 'microvm' }), // not a cell
     await cell({ orgId: orgB, hostId: hostA }),                     // another host
     await cell({ orgId: orgA, hostId: hostB }),                     // another org
+    await cell({ orgId: orgB, hostId: hostB, worker: 'other' }),    // another Worker's fleet
   ];
 
   const g = await groups(hostB);
@@ -130,5 +131,25 @@ dbTest('staleness can only delay a GRANT — a stopped peer is gone on the next 
   if (forA) {
     expect(forA.sandboxes).not.toContain(a);
     expect(forA.sandboxes).not.toContain(b);
+  }
+});
+
+dbTest('the query reads the worker: one org, two Workers, two groups', async () => {
+  // What peerGroups.test.ts proves of the policy only holds if the row carries
+  // the column — a SELECT without it groups every cell under the org root.
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    const s1 = await cell({ orgId: orgA, hostId: host, worker: 'shop' });
+    const s2 = await cell({ orgId: orgA, hostId: host, worker: 'shop' });
+    const b1 = await cell({ orgId: orgA, hostId: host, worker: 'blog' });
+    const b2 = await cell({ orgId: orgA, hostId: host, worker: 'blog' });
+    const g = await groups(host);
+    expect(g.map((x) => x.id)).toEqual([`${orgA}/workers/blog`, `${orgA}/workers/shop`]);
+    expect(g[0].sandboxes.sort()).toEqual([b1, b2].sort());
+    expect(g[1].sandboxes.sort()).toEqual([s1, s2].sort());
+  } finally {
+    await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE host_id = ${host})`;
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${host}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
   }
 });

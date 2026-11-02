@@ -26,6 +26,10 @@ OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/
 grep -q '^\*\.sbx-dev\.example, \*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" && pass "the site block names the bare domain and one wildcard per region" || fail "site block: $(head -2 "$T/conf.d/sbx.caddy")"
 grep -q 'on_demand' "$T/conf.d/sbx.caddy" && grep -q 'ask http://127.0.0.1:3000/internal/tls-ask' "$T/Caddyfile" && pass "on-demand TLS with the CP's ask endpoint in the global block" || fail "on_demand/ask missing"
 [ "$(grep -c '^import .*conf.d/\*\.caddy' "$T/Caddyfile")" = "1" ] && pass "the import line is present once" || fail "import lines: $(grep -c 'conf.d' "$T/Caddyfile")"
+# A client must never supply the CP→host-edge route hint. The block drops it
+# before the request reaches the CP (the CP strips+re-signs too; this is the
+# front-door layer). Both header_up removals must be present.
+grep -q 'header_up -X-Pt-Route$' "$T/conf.d/sbx.caddy" && grep -q 'header_up -X-Pt-Route-Sig' "$T/conf.d/sbx.caddy" && pass "the block strips a client-supplied x-pt-route(-sig) hint" || fail "hint strip missing from the generated block"
 bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east >/dev/null 2>&1
 [ "$(grep -c 'on_demand_tls' "$T/Caddyfile")" = "1" ] && [ "$(grep -c '^import .*conf.d' "$T/Caddyfile")" = "1" ] && pass "a second run changes nothing — idempotent" || fail "second run duplicated: $(grep -c on_demand_tls "$T/Caddyfile") global, $(grep -c 'conf.d' "$T/Caddyfile") imports"
 # a main file with NO global block at all, comments first: the installer must add one before the first site
@@ -82,6 +86,6 @@ OUT=$(CADDY=true bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Cadd
 # a main file serving it still gets its region blocks — two claims for that,
 # one replacing the claim that asserted the bug. The guard caught the drift
 # first (INCOMPLETE 15 of 13), which is what it is for.
-EXPECTED_PASSES=15
+EXPECTED_PASSES=16
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

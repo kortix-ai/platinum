@@ -1,0 +1,567 @@
+{
+  "schema_version": 1,
+  "release": {
+    "pr": "https://github.com/kortix-ai/platinum/pull/1918",
+    "head_sha": "da763ceafb9d32379e456cdf55485815b3982922",
+    "main_sha": "378248fa9e384da155f1d551fca3ba6c84228aca",
+    "receipt": "https://github.com/kortix-ai/platinum/pull/1918#issuecomment-6377437931",
+    "canonical_run": "https://ci.163.172.177.145.sslip.io/runs/4ab84db1a644bc4ea67058d7ecf8864c",
+    "ci": {
+      "pr": {
+        "sha": "da763ceafb9d32379e456cdf55485815b3982922",
+        "green": 30,
+        "total": 30,
+        "contexts": {
+          "Platinum / api-coverage": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / api-int": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / api-typecheck": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / api-unit": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / cli": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / drift": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / edge": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / edge-typecheck": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / gitleaks": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / go (hosts/host-agent)": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / go (hosts/invm-agent)": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / go (hosts/pt-ka)": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / go-quality (hosts/host-agent)": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / go-quality (hosts/invm-agent)": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / go-quality (hosts/pt-ka)": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / immutability": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / infra-sh": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / lint": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / mcp": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / native-runtime": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / nft-syntax": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / route-coverage": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / sdk": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / sdk-py-typecheck": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / shadow-db": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / test-guards": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / web": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Platinum / web-unit": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/5c47d6b6593104450d26a065b65b5fbe"
+          },
+          "Vercel": {
+            "state": "success",
+            "target_url": "https://vercel.com/kortixai/platinum/6RyBZ1p2U9tgWkW6W3ss1pn39FkC"
+          },
+          "CheckRun / Vercel Preview Comments / 29": {
+            "state": "success",
+            "target_url": "https://vercel.com/github"
+          }
+        }
+      },
+      "main": {
+        "sha": "378248fa9e384da155f1d551fca3ba6c84228aca",
+        "green": 17,
+        "total": 17,
+        "contexts": {
+          "Platinum / Deploy Control Plane @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / api-coverage @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / api-typecheck @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / drift @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / edge-typecheck @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / gitleaks @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / go-quality (hosts/host-agent) @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / go-quality (hosts/invm-agent) @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / go-quality (hosts/pt-ka) @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / immutability @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / lint @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / nft-syntax @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / route-coverage @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / sdk-py-typecheck @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / shadow-db @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Platinum / web @ main": {
+            "state": "success",
+            "target_url": "https://ci.163.172.177.145.sslip.io/logs/4ab84db1a644bc4ea67058d7ecf8864c"
+          },
+          "Vercel": {
+            "state": "success",
+            "target_url": "https://vercel.com/kortixai/platinum/DWUskK8xe5VtY7Np6wr4uoi81tJR"
+          }
+        }
+      }
+    },
+    "development": {
+      "expected_version": "git:378248fa9e38",
+      "counts": {
+        "host_readbacks": 0,
+        "host_health_gates": 0,
+        "exact_cp_serving_markers": 2,
+        "exact_host_version_markers": 0,
+        "authenticated_smoke_200": 1,
+        "public_health_tls": 1,
+        "public_manifest": 1,
+        "public_auth_gate": 1,
+        "exact_cp_protocol_fences": 0
+      },
+      "raw_logs_not_exported": true,
+      "canonical_control_plane_runs": [
+        "4ab84db1a644bc4ea67058d7ecf8864c"
+      ],
+      "public_probes": [
+        {
+          "path": "/health",
+          "status": 200,
+          "tls_verified": true
+        },
+        {
+          "path": "/",
+          "status": 200,
+          "tls_verified": true,
+          "expected_source_marker_present": true
+        },
+        {
+          "path": "/v1/sandboxes",
+          "status": 401,
+          "tls_verified": true
+        }
+      ],
+      "authenticated_smoke_authority": "Exact-SHA canonical Development rollout log",
+      "source_required_deployments": [
+        "control-plane"
+      ],
+      "hosts": "not_required",
+      "staging": "not_promoted",
+      "production": "not_promoted_or_measured",
+      "aged_tombstone_and_storage_disposal_live_flow": "BLOCKED: dedicated QA credentials/aged fixture unavailable; no personal or Production fallback."
+    },
+    "deployment_scope": {
+      "sha": "378248fa9e384da155f1d551fca3ba6c84228aca",
+      "changed_files": [
+        "UPGRADE.md",
+        "apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql",
+        "apps/api/drizzle/migrations/meta/0153_snapshot.json",
+        "apps/api/drizzle/migrations/meta/_journal.json",
+        "apps/api/src/db/schema.ts",
+        "apps/api/src/purgeRestorable.int.test.ts",
+        "apps/api/src/reconciler.reapBuckets.test.ts",
+        "apps/api/src/reconciler.ts",
+        "apps/api/src/sandboxDeletionLedger.int.test.ts",
+        "docs/sandboxes.md",
+        "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-audit.json",
+        "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-correctness-final.json",
+        "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-file-durability.json",
+        "tests/test.ts"
+      ],
+      "paths": {
+        "control-plane": {
+          "workflow": ".github/workflows/deploy-cp.yml",
+          "workflow_blob": "cca49838e125d9c615636bb171504ab0fc93eacb",
+          "paths": [
+            "apps/api/**",
+            "packages/**",
+            "infra/deploy-bundle.sh",
+            "infra/cp-swap.sh",
+            "infra/caddy/**",
+            "infra/env.sh",
+            "infra/scripts/select-cp-targets.py",
+            "infra/systemd/platinum-control-plane@.service",
+            ".github/workflows/deploy-cp.yml"
+          ],
+          "matched_delta": [
+            "apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql",
+            "apps/api/drizzle/migrations/meta/0153_snapshot.json",
+            "apps/api/drizzle/migrations/meta/_journal.json",
+            "apps/api/src/db/schema.ts",
+            "apps/api/src/purgeRestorable.int.test.ts",
+            "apps/api/src/reconciler.reapBuckets.test.ts",
+            "apps/api/src/reconciler.ts",
+            "apps/api/src/sandboxDeletionLedger.int.test.ts"
+          ],
+          "required": true
+        },
+        "hosts": {
+          "workflow": ".github/workflows/deploy-hosts.yml",
+          "workflow_blob": "30acd0ba2c70870e6f5d8d7f29ba5d6e710d390b",
+          "paths": [
+            "hosts/**",
+            "apps/edge/**",
+            "infra/build-host-binaries.sh",
+            "infra/deploy-hosts.sh",
+            "infra/env.sh",
+            "infra/scripts/apply-host-cas-env.sh",
+            "infra/scripts/render-edge-env.sh",
+            "infra/scripts/verify-control-plane-manifest.sh",
+            "infra/scripts/verify-host-agent-readback.sh",
+            "infra/scripts/select-cp-targets.py",
+            "infra/scripts/read-cp-runtime.sh",
+            "infra/scripts/cp-runtime-read.py",
+            "infra/scripts/resolve-host-cp.sh",
+            "infra/test/regional-deployment.test.sh",
+            "infra/test/verify-host-agent-readback.test.sh",
+            "infra/scripts/cleanup-legacy-volume-units.sh",
+            "infra/test/cleanup-legacy-volume-units.test.sh",
+            "infra/test/deploy-hosts-cas-env.test.sh",
+            "infra/restart-edge-proxy.sh",
+            "infra/scripts/host-install.sh",
+            "infra/pt-migrate-rsync-guard.sh",
+            "infra/scripts/apply-migrate-rsync-guard.sh",
+            "infra/test/pt-migrate-rsync-guard.test.sh",
+            "infra/scripts/verify-fleet-list.sh",
+            "infra/test/verify-fleet-list.test.sh",
+            "infra/scripts/ensure-host-netfilter.sh",
+            "infra/test/ensure-host-netfilter.test.sh",
+            "infra/scripts/ensure-direct-tcp-firewall.sh",
+            "infra/test/ensure-direct-tcp-firewall.test.sh",
+            "infra/test/deploy-hosts-secret-carrier.test.sh",
+            "infra/scripts/promote-host-secret-carrier.sh",
+            "infra/test/promote-host-secret-carrier.test.sh",
+            "infra/scripts/template-from-docker.sh",
+            "infra/scripts/build-guest-rootfs.sh",
+            "infra/systemd/platinum-host-agent.service",
+            "infra/systemd/platinum-edge-proxy.service",
+            ".github/workflows/deploy-hosts.yml"
+          ],
+          "matched_delta": [],
+          "required": false
+        }
+      }
+    },
+    "web_changed": false,
+    "production_promoted": false,
+    "staging_promoted": false
+  },
+  "source_binding": {
+    "descriptor_commit": "1e65ee29c53c7886b39ef466e4c12b6fd7a523a8",
+    "audit_final_commit": "070b5157b581c23b2d3ee60296cfd6274ab2fa66",
+    "tested_and_deployed_subtree": {
+      "path": "apps/api",
+      "git_tree_oid": "51ef9955b5bba5fb239cab03ad6c93f58f242641"
+    },
+    "actual_api_subtree_equal_tested_head": true,
+    "publication_gate": {
+      "prior_failed_head": "469b133182c87b0a12b410eb176b0971d28e1350",
+      "prior_failed_run": "cf5721864d1a68c2238fd194368c218d",
+      "rule": "generic-api-key",
+      "classification": "False positive: the value exactly matches the public tested and deployed Git subtree identity, not a credential.",
+      "correction": "Represent the identity as an explicit Git object type and path. No scanner rule, allowlist or threshold is changed.",
+      "prior_failed_sha_rerun": false
+    },
+    "actual_main_matches_final_source_file_hashes": {
+      "apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+      "apps/api/src/db/schema.ts": "71b62f5629de15052e90d4c5184ae507b26dee36d3ca681b94c3332d499eaad0",
+      "apps/api/src/purgeRestorable.int.test.ts": "9b28a9b6e33edcf6f532dbfe725a7a330deb3ca3874f0f528e6f3a5c58c8802a",
+      "apps/api/src/reconciler.reapBuckets.test.ts": "7a3c1b3e817650522f852ec2247a4f0d775e270835391ac8ee582d5ef4b24eb8",
+      "apps/api/src/reconciler.ts": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+      "apps/api/src/sandboxDeletionLedger.int.test.ts": "97711875db835c7c1d3a5d620b18c2102331fa7182b67bed6573f3733521d033"
+    },
+    "base_tracked_journal": 152,
+    "release_tracked_journal": 153,
+    "historical_154_authority": "2026-10-24-purge-audit.json is a genuine earlier unpublished source observation, not the actual release153 proof. The durable file-durability artifact likewise does not prove release audit migration execution.",
+    "parent_fk_candidate_or_obsolete_153_index_or_154_audit_metadata_in_release": false,
+    "performance_v1_v2_shipped": false
+  },
+  "local_correctness": {
+    "descriptor_scope": {
+      "scope": "independent replay of retained facts, not new runtime execution",
+      "raw_rows_before": 16,
+      "raw_rows_after": 9,
+      "purged_rows": 7,
+      "detached_children": 2,
+      "held_recoverable_rows": 2,
+      "settled_native_deletes": 26,
+      "final_key_oracles": 68,
+      "synthetic_byte_models": 50,
+      "surviving_manifest_reconstructions": 6,
+      "descriptor_before_after_status": [
+        200,
+        404
+      ],
+      "descriptor_before_after_deletes": [
+        3,
+        4
+      ],
+      "invalid_setup_attempts_retained": 3,
+      "observed_audit_columns": 23,
+      "audit_gap_fixed_by_this_receipt": false,
+      "owned_database_zero_readbacks": 2,
+      "owned_anonymous_volumes_absent": 4,
+      "operation_receipt_granularity": "160/120 readbacks are producer-asserted aggregate counts; per-operation historical request/response bodies were not retained"
+    },
+    "release_audit_scope": {
+      "source_commit": "070b5157b581c23b2d3ee60296cfd6274ab2fa66",
+      "fresh_pg_upgrade": "tracked journal152 to153",
+      "operational_migrations": {
+        "count": 37,
+        "first_and_reapply_passed": true
+      },
+      "actual_export": "purgeSoftDeletedSandboxes",
+      "bucket_qualified_audit_and_exact_child_preservation": true,
+      "legacy_bucket_and_descriptor_fields_remain_null": true,
+      "prior_audit_events_immutable": true,
+      "api_tests_passed": 47,
+      "catalog_tests_passed": 12,
+      "selected_checks_skipped": 0,
+      "selected_checks": [
+        {
+          "check": "api-types",
+          "exit": 0,
+          "passed": true,
+          "skipped": 0,
+          "summary": []
+        },
+        {
+          "check": "deletion-ledger",
+          "exit": 0,
+          "passed": true,
+          "skipped": 0,
+          "summary": [
+            "\n 32 pass",
+            " 0 fail"
+          ]
+        },
+        {
+          "check": "retention-boundaries",
+          "exit": 0,
+          "passed": true,
+          "skipped": 0,
+          "summary": [
+            "\n 11 pass",
+            " 0 fail"
+          ]
+        },
+        {
+          "check": "bucket-identity",
+          "exit": 0,
+          "passed": true,
+          "skipped": 0,
+          "summary": [
+            "\n 4 pass",
+            " 0 fail"
+          ]
+        },
+        {
+          "check": "flow-map",
+          "exit": 0,
+          "passed": true,
+          "skipped": 0,
+          "summary": []
+        },
+        {
+          "check": "catalog",
+          "exit": 0,
+          "passed": true,
+          "skipped": 0,
+          "summary": [
+            "\n 12 pass",
+            " 0 fail"
+          ]
+        }
+      ],
+      "canonical_guards": [
+        {
+          "check": "journal153",
+          "exit": 0,
+          "passed": true
+        },
+        {
+          "check": "canonical-static-lint153",
+          "exit": 0,
+          "passed": true
+        },
+        {
+          "check": "hot-index-lint153",
+          "exit": 0,
+          "passed": true
+        },
+        {
+          "check": "schema-drift153",
+          "exit": 0,
+          "passed": true
+        },
+        {
+          "check": "final-journal153",
+          "exit": 0,
+          "passed": true
+        }
+      ],
+      "owned_fixture_models_absent": true,
+      "audit_rows_retained_until_owned_database_destruction": 46,
+      "physical_cleanup": {
+        "audit_retained_until_database_destruction": true,
+        "no_s3_fixture_or_object_cleanup_claim": true,
+        "physical_absence": {
+          "container:pt-retention-bun-9a274018a7": true,
+          "container:pt-retention-pg-9a274018a7": true,
+          "network:pt-retention-9a274018a7": true
+        },
+        "private_envfiles_absent": 2,
+        "state_before_destruction": {
+          "api_keys": 0,
+          "hosts": 0,
+          "organizations": 0,
+          "parent_fk_candidate": 0,
+          "retained_audit_rows": 46,
+          "sandboxes": 0,
+          "server_version": "16.15 (Debian 16.15-1.pgdg13+2)",
+          "serving_indexes": [
+            {
+              "name": "sandboxes_cells_idx",
+              "ready": true,
+              "valid": true
+            },
+            {
+              "name": "sandboxes_worker_associations_idx",
+              "ready": true,
+              "valid": true
+            }
+          ],
+          "templates": 0
+        }
+      },
+      "object_cleanup_claimed_by_final_pg_proof": false
+    },
+    "historical_raw_limits": {
+      "invalid_setup_attempts_retained": 3,
+      "opaque_trace_events_omitted": 17,
+      "minio_160_120_counts": "Producer-asserted aggregate counts, no independent per-operation historical request/response raw. The 68 final key oracles are independently retained.",
+      "descriptor_runtime_source": "Historical raw descriptor cutover 452d73a41141310bb477691d45fb82b6269c6a77; final release reconciler file hash matches this retained fixed blob. Narrow release source is separately bound above."
+    }
+  },
+  "qualification": {
+    "metrics": [],
+    "statistical_win": false,
+    "fleet_qualified": false,
+    "global_score_claimed": false,
+    "performance_win": false,
+    "production_effect_measured": false,
+    "guest_execution": false,
+    "frozen_c8_rescored": false,
+    "limits": [
+      "Two correctness improvements only; no timing or speedup claim, and no new phase performance claim.",
+      "Local isolated PostgreSQL/MinIO evidence is not live guest recovery, public auth/rate-limit, fleet or Production qualification.",
+      "Live aged-tombstone/storage-disposal human flow BLOCKED: dedicated QA credentials and aged fixture unavailable; no personal, Production or alternate-environment fallback.",
+      "Darwin native Bun 1.4.2 framing limitation remains unresolved.",
+      "Frozen C8 remains 528 selected, 242 saved IDs, 59 failed, zero qualified and score NULL; historical failures retained."
+    ]
+  }
+}

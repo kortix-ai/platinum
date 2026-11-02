@@ -1,0 +1,29 @@
+{
+  "parentPrerequisite": "bed06bdfb8548e8e41feb612365da3fd75d6e0e1",
+  "localPrerequisite": "98845dfb0",
+  "untimedIndexCommit": "60ee90a8c",
+  "approvedScope": "Exact source DB DELETE component, 19 eligible / 200k rows, common final descriptor projection and common nullable audit columns/trigger semantics in every fresh-clone arm. No async S3/full API claim.",
+  "beforeAnyTiming": true,
+  "originalPreregistration": "preregistration.json",
+  "priorBindingRetained": "preregistration-final-source-amendment.json",
+  "modelAmendment": "Four existing special rows now carry independently returned/read-back non-null backup buckets; user31 has archive key/bucket and system91 has immutable descriptor/snapshot bucket. Eligibility, child identities, row count, schedules, sample counts, rates, objective and all admission/guard thresholds unchanged. DB metadata fixture only; actual S3 byte proof belongs to separate durability slice.",
+  "auditGuards": "Every hard-delete audit matches org, tombstone, state, error, had_backup, five original key columns plus descriptor and all three buckets against exact preimage; all 5 legacy audit identities and unknown NULL locators preserved.",
+  "commonTriggerSha256": "8639e5c27fa6d374ad031a9fa57546f915ae5e41477c825e8d7c7bbec659c314",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024/harness.ts": "a70cf481267210009d2bf2c06491ecda9635b6de4ebbee7f65c31c484ca681fb",
+    "/tmp/pt-purge-fk-20261024/capture.ts": "b5b23fca2e63d5809a7eebe0408623ba42893102da47a8216ab1d66e12f296e3",
+    "/tmp/pt-purge-fk-20261024/preregistration.json": "c6039560f3cfca6ef1be923fe59e889fc7ae47cc7b77846a0ac30e33d9501d60",
+    "/tmp/pt-purge-fk-20261024/production-query-audit154.json": "8efc96081a00de89aa0ae3885d63726588453ebfa443a29580f657df74cc1b15",
+    "/tmp/pt-purge-fk-20261024/baseline-state-audit154.json": "eced141678297467ab8852e5d7571b9c16d390dce0a088bab5cb9eb7794610dc",
+    "/tmp/pt-purge-fk-20261024/baseline-state-audit154-indexes.json": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca",
+    "/tmp/pt-purge-fk-20261024/baseline-state-audit154-preimages.json": "01c0f1530f28b84445a65991501d5ce2e1d84231c393775be071419a7d5e32e1",
+    "/tmp/pt-purge-fk-20261024/canonical-operational-baseline.json": "5cbb7878bfb3d19d8254724010b6e5c022487a5c3e7bebd81b759a6b948a92c8",
+    "/tmp/pt-purge-fk-20261024/common-audit154-independent-readback.json": "97b78b9486fc7b5c09d1b8fb4f03bbc68d9c787d394c7d2f5ac92c5123841713",
+    "/tmp/pt-purge-fk-20261024/common-audit-storage-model.json": "f214d57a69abdb00f9873de86dde4aaa5996d63e3203dc6abce5d9bc3b686bb3",
+    "/tmp/pt-purge-fk-20261024/analyze.py": "60b62b392e54267be3943496c0fa117680e0e9a0ad26eef1eac6c29ea51f80be",
+    "/tmp/pt-purge-fk-20261024/run-comparisons.py": "bf2870da54dbdad252737dc24de5e4e7f6d2f1320e3ce6ee6de80a7cdb1191d3",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/reconciler.ts": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/db/schema.ts": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/0154_sandbox_deletion_storage_audit.sql": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1"
+  }
+}

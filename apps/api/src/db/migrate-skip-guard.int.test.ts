@@ -114,6 +114,12 @@ test.skipIf(!DB_READY)('a fresh database still migrates and still reports succes
     expect(out).toContain('up to date');
     const [{ n }] = await pg<{ n: number }[]>`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`;
     expect(n).toBe(migrations.length);
+    // It names what it applied, so a deploy log shows the migration ran.
+    expect(out).toContain(`[migrate] applied ${migrations.length}: `);
+    const again = runMigrator(dbUrl);
+    const [out2, code2] = await Promise.all([new Response(again.stdout).text(), again.exited]);
+    expect(code2).toBe(0);
+    expect(out2).toContain('[migrate] nothing to apply; up to date');
   });
 }, 120_000);
 

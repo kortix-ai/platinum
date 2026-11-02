@@ -1,6 +1,7 @@
 package volimg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"regexp"
@@ -82,7 +83,13 @@ type Plan struct {
 	// to the job's subPath ("" when none). A folded job (PlanOpts.SideVids)
 	// hands each report to the commit that made that change.
 	OverwrittenKeys, SkippedKeys []string
-	key                          string
+	// OwnCount is how many of the job's writes carry one of its own vids
+	// (PlanOpts.SideVid, SideVids, OwnVids); ForeignCount how many were
+	// not applied as another version's copy (PlanOpts.SideVid). A side
+	// commit with foreign writes and no own one is not a mount's commit as
+	// made: see PlanOpts.own.
+	OwnCount, ForeignCount int
+	key                    string
 }
 
 func (p *Plan) over(path, reason string) {
@@ -247,6 +254,12 @@ type PlanOpts struct {
 	// of their vids is the mount's own; any other vid is a copy. BaseVid is
 	// the first one's base, Given and Removed are the chain's.
 	SideVids [][16]byte
+	// OwnVids are more vids the side commit's own writes carry: the mount's
+	// earlier commits the side holds unmerged. A commit the mount resubmits
+	// after its merge job failed is a copy of an earlier commit's image
+	// under a new id, so its entries keep the vids they were written with.
+	// Read as copies, every file of it was dropped and the job still merged.
+	OwnVids [][16]byte
 	// KeepBoth (drive mode): a file both this job and another commit changed
 	// since the job's base keeps the newer write at its path (see
 	// writeTime), and the older version is kept beside it as one conflict
@@ -316,16 +329,29 @@ func (o *PlanOpts) own(v [16]byte) bool {
 	if len(o.SideVids) > 0 {
 		return o.isSide(v)
 	}
-	return o.SideVid == ([16]byte{}) || v == o.SideVid
+	return o.SideVid == ([16]byte{}) || v == o.SideVid || o.ownExtra(v)
 }
 
 // isSide reports whether v is exactly a side vid of the job.
 func (o *PlanOpts) isSide(v [16]byte) bool {
+	if o.ownExtra(v) {
+		return true
+	}
 	if len(o.SideVids) == 0 {
 		return o.SideVid != ([16]byte{}) && v == o.SideVid
 	}
 	for _, s := range o.SideVids {
 		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ownExtra reports whether v is one of OwnVids.
+func (o *PlanOpts) ownExtra(v [16]byte) bool {
+	for _, s := range o.OwnVids {
+		if s == v && v != ([16]byte{}) {
 			return true
 		}
 	}
@@ -391,6 +417,12 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return nil, err
 	}
 	var dels, writes []Change
+	kidChanged := map[string]bool{} // folders (job paths) a change was made in
+	for _, c := range valid {
+		if c.Path != "" {
+			kidChanged[ParentOf(c.Path)] = true
+		}
+	}
 	for _, c := range valid {
 		if fams[c.Path] {
 			continue
@@ -468,7 +500,17 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			return nil, err
 		}
 		if len(kids) == 0 {
-			h.remove(p) // R10
+			// R10, as R7/R8 for a file: only the folder this writer removed.
+			// One made again (or changed) after its base is a newer change.
+			ok, err := dirUnchangedSince(ctx, o, p, cur, d.B)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				plan.skip(p, ReasonDeleteLost)
+				continue
+			}
+			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 			continue
 		}
@@ -605,10 +647,17 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 	for _, w := range writes {
 		p := pre(w.Path)
 		plan.key = w.Path
+		if o.own(w.M.Vid) {
+			plan.OwnCount++
+		}
 		if (w.M.Type != TypeDir || o.KeepBoth) && !o.own(w.M.Vid) {
 			// A copy of someone else's version, not this job's change. In
 			// drive mode that includes a directory: the sync adopts the ones
 			// it makes, and every directory the mount changed carries SideVid.
+			// Counted: a side holding nothing but such copies is checked by
+			// the caller (it may be a commit renamed from the one that wrote
+			// them, whose versions were then never applied).
+			plan.ForeignCount++
 			continue
 		}
 		if o.KeepBoth && (w.M.Type == TypeDir || w.M.Type == TypeSymlink) {
@@ -629,6 +678,23 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				if ok && !o.isSide(g.Vid) && sameCopy(g, w.M) {
 					continue
 				}
+			}
+		}
+		if !o.KeepBoth && w.B != nil && dirTimesOnly(w.B, w.M) {
+			// Git mode: the same folder as the base had, only its times
+			// moved. Nothing of its own to apply: head keeps its version
+			// (R12), so a folder's vid moves only when the folder itself
+			// changes, and a remover's R10 still finds the version it saw.
+			// Where head removed it and the job changed a child of it (the
+			// child's own rules decided that), it is not brought back; a
+			// child written under it does that (R4). Decided before the
+			// ancestors, which it would otherwise bring back too.
+			cur, ok, err := h.Lookup(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if ok && cur.Type == TypeDir || !ok && kidChanged[w.Path] {
+				continue
 			}
 		}
 		// Ancestors, shallowest first (the root always exists).
@@ -781,8 +847,55 @@ func sameLink(a, b *Entry) bool {
 // new one, which it never saw. A copy of head's link indexed with the
 // mount's own vid was taken after head's version, so it still matches.
 func madeAfter(cur, b *Entry) bool {
-	c, o := vidNs(cur.Vid), vidNs(b.Vid)
+	return VidAfter(cur.Vid, b.Vid)
+}
+
+// VidAfter reports whether vid a names a commit taken after the one b
+// names (their ULID times). A vid that is not a commit's decides nothing.
+func VidAfter(a, b [16]byte) bool {
+	c, o := vidNs(a), vidNs(b)
 	return c > 0 && o > 0 && c > o
+}
+
+// dirUnchangedSince reports whether head's empty folder cur at p is the one
+// a job's deletion removed (b, the job's base entry): the same version, or,
+// in drive mode, none newer. A folder's vid is the last commit that changed
+// its inode, so one made again after b has a newer vid.
+//
+// In git mode b is a head commit's entry: any other vid at head is a later
+// change. In drive mode b is the mount's previous commit's, whose folders
+// carry the mount's own vid once their times moved (and its merge skipped
+// that as no change, so head kept its own): only a head version made after
+// b, and not the one the mount was last given (Given), is newer.
+func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry) (bool, error) {
+	if cur.Vid == b.Vid {
+		return true, nil
+	}
+	if !o.KeepBoth {
+		return false, nil
+	}
+	if o.Given != nil {
+		g, ok, err := o.Given.Lookup(ctx, p)
+		if err != nil {
+			return false, err
+		}
+		if ok && g.Type == TypeDir && g.Vid == cur.Vid {
+			return true, nil // the mount was given this version and removed it
+		}
+	}
+	return !madeAfter(cur, b), nil
+}
+
+// dirTimesOnly reports whether m is the folder b was, changed only in what
+// moves with its children (times, size, link count): the same object (inode
+// and generation: a folder removed and made again is a new one) with the
+// same mode, owner and extended attributes. b and m are a job's base and
+// side, entries of the same image's history, so an unchanged folder keeps
+// its inode; where they are not (another image's numbering), they differ
+// and the folder is applied as before.
+func dirTimesOnly(b, m *Entry) bool {
+	return b.Type == TypeDir && m.Type == TypeDir && b.Ino == m.Ino && b.Igen == m.Igen &&
+		b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID && bytes.Equal(b.Xattrs, m.Xattrs)
 }
 
 // conflictLabel is the " (conflict …)" label a copy's name carries, and

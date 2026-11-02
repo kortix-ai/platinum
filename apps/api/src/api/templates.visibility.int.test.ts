@@ -137,3 +137,11 @@ dbTest('concurrent bulk deletions remove every selected template and update the 
     expect(await (await request(`?name=${id}`)).json()).toEqual([]);
   }
 });
+
+dbTest('list and get say whether a template is global', async () => {
+  for (const [key, global] of [['globalReady', true], ['ready', false]] as const) {
+    const rows = await (await request(`?name=${fixtures[key]}`)).json() as any[];
+    expect(rows.map((t) => [t.id, t.global])).toEqual([[fixtures[key], global]]);
+    expect((await (await request(`/${fixtures[key]}`)).json() as any).global).toBe(global);
+  }
+});

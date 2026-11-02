@@ -368,15 +368,16 @@ func TestStageAndReleaseBindTheDerivedIPv6(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
 	stageTapBindings("pt-tap-9", l2iso.Binding{IP: "10.42.3.9", MAC: "02:42:00:00:03:09"})
-	if !strings.Contains(strings.Join(r.cmds, "|"), `add element bridge pt_l2_v1 tap_ip6 { "pt-tap-9" . fd11:17ec:184c::a2a:309 }`) {
-		t.Fatalf("stage must bind the derived IPv6: %v", r.cmds)
+	if !strings.Contains(r.everything(), `add element bridge pt_l2_v1 tap_ip6 { "pt-tap-9" . fd11:17ec:184c::a2a:309 }`) {
+		t.Fatalf("stage must bind the derived IPv6: %v %v", r.cmds, r.scripts)
 	}
+	r.scripts = nil
 	r.cmds = nil
 	r.tables["bridge pt_l2_v1"] = `{"nftables":[
 	 {"set":{"family":"bridge","name":"tap_ip6","table":"pt_l2_v1","type":["ifname","ipv6_addr"],
 	   "elem":[{"concat":["pt-tap-9","fd11:17ec:184c::a2a:309"]},{"concat":["pt-tap-8","fd11:17ec:184c::a2a:308"]}]}}]}`
 	releaseTapBindings("pt-tap-9")
-	joined := strings.Join(r.cmds, "|")
+	joined := r.everything()
 	if !strings.Contains(joined, `delete element bridge pt_l2_v1 tap_ip6 { "pt-tap-9" . fd11:17ec:184c::a2a:309 }`) || strings.Contains(joined, "pt-tap-8") {
 		t.Fatalf("release must drop exactly this TAP's IPv6 binding: %v", r.cmds)
 	}
@@ -420,5 +421,39 @@ func TestGuestIP6WiringFences(t *testing.T) {
 	}
 	if !strings.Contains(eg, "defer egressRecovered.Store(true)") {
 		t.Fatal("recoverEgressPolicies must release the guest IPv6 wait")
+	}
+}
+
+// A default route alone is not an uplink: a provider's router advertisement
+// can carry no prefix, leaving the host with a route and only link-local
+// addresses. Guest IPv6 masqueraded there hangs instead of failing.
+func TestDetectIP6UplinkNeedsAGlobalAddress(t *testing.T) {
+	oldIP := runIP
+	t.Cleanup(func() { runIP = oldIP })
+	route := `[{"dst":"default","gateway":"fe80::1","dev":"enp11s0","protocol":"ra"}]`
+	cases := []struct {
+		name, addrs, wantDev, wantWhy string
+	}{
+		{"global address", `[{"ifname":"enp11s0","addr_info":[{"family":"inet6","local":"2a01:4f8:1:2::5","prefixlen":64}]}]`, "enp11s0", ""},
+		{"link-local only", `[]`, "", "IPv6 default route via enp11s0, but enp11s0 has no global IPv6 address"},
+		{"ULA only", `[{"ifname":"enp11s0","addr_info":[{"family":"inet6","local":"fd00:1::5","prefixlen":64}]}]`, "", "IPv6 default route via enp11s0, but enp11s0 has no global IPv6 address"},
+		{"tentative global", `[{"ifname":"enp11s0","addr_info":[{"family":"inet6","local":"2a01:4f8:1:2::5","prefixlen":64,"tentative":true}]}]`, "", "IPv6 default route via enp11s0, but enp11s0 has no global IPv6 address"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			runIP = func(args ...string) ([]byte, error) {
+				switch strings.Join(args, " ") {
+				case "-6 -j route show default":
+					return []byte(route), nil
+				case "-6 -j addr show dev enp11s0 scope global":
+					return []byte(c.addrs), nil
+				}
+				return nil, fmt.Errorf("unexpected ip %v", args)
+			}
+			dev, why := detectIP6UplinkLive()
+			if dev != c.wantDev || why != c.wantWhy {
+				t.Fatalf("detectIP6UplinkLive() = %q, %q; want %q, %q", dev, why, c.wantDev, c.wantWhy)
+			}
+		})
 	}
 }

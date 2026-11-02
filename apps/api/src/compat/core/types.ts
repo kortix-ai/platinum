@@ -48,6 +48,10 @@ export interface NeutralSandbox {
   createdAt: string | null; // ISO
   updatedAt: string | null; // ISO
   exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
+  /** Set only on the answer to a start/resume: what that start restored
+   *  (startRestore.ts). `ramRestored: false` means the box cold-booted its kept
+   *  disk and every process from before the stop is gone. */
+  lastRestore?: { restore: string; ramRestored: boolean };
 }
 
 export interface NeutralCreateSpec {

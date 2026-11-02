@@ -966,7 +966,7 @@ func doProcStart(r req) resp {
 
 	cmd := exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), r.Env...)
+	cmd.Env = append(childEnv(os.Environ()), r.Env...)
 
 	if r.PTY {
 		cols, rows := r.Cols, r.Rows
@@ -1102,12 +1102,15 @@ func doProcLogs(r req) resp {
 	if limit > maxLogsLimit {
 		limit = maxLogsLimit
 	}
-	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
-	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	p.mu.Lock()
 	running, code, timedOut, sig := p.running, p.exitCode, p.timedOut, p.exitSignal
 	drained := p.stdoutEOF && p.stderrEOF
 	p.mu.Unlock()
+	// Sample EOF before reading the rings. A pump appends its final bytes before
+	// setting EOF; sampling it afterwards could certify an earlier, empty read
+	// as drained and make a tail stop before collecting those final bytes.
+	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
+	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	out := resp{
 		OK: true,
 		// Both bools go out EXPLICITLY, including when false. A caller tailing
@@ -1356,7 +1359,7 @@ func doAgentInfo() resp {
 		ImageSHA256:  currentAgentImageSHA256(),
 		// Coarse feature tags, not a version number. Add tags, never remove or
 		// repurpose them — a caller gates behaviour on membership.
-		Caps:      []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview", "vol1.stage"},
+		Caps:      guestCaps(), // volshare.go
 		Pid:       os.Getpid(),
 		UptimeSec: int64(time.Since(agentStartedAt).Seconds()),
 		ProcCount: procReg.count(),

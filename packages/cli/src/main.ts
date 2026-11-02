@@ -34,6 +34,8 @@ import { mcpCommand } from './commands/mcp';
 import { openCommand } from './commands/open';
 import { completionCommand } from './commands/completion';
 import { updateCommand } from './commands/update';
+// Internal-only commands (PTXP) are one import; the public build gets null (internal.public.ts).
+import { INTERNAL } from './internal';
 
 const main = defineCommand({
   meta: { name: 'pt', version: VERSION, description: 'Platinum — sandboxes, templates & apps from your terminal.' },
@@ -44,6 +46,7 @@ const main = defineCommand({
     configure: configureCommand,
     config: configCommand,
     whoami: whoamiCommand,
+    ...INTERNAL?.commands,
     sandbox: sandboxCommand,
     shell: shellCommand,
     vol: volumeCommand,
@@ -86,12 +89,14 @@ function hoistGlobalFlags(argv: string[]): string[] {
 // Shown after the auto-generated usage, keyed by command path.
 const EXAMPLES: Record<string, [string, string][]> = {
   'pt': [
+    ...(INTERNAL ? [INTERNAL.rootExample] : []),
     ['pt init', 'authenticate + print next steps'],
     ['pt sandbox create', "create a sandbox (auto-picks a ready template), wait until running"],
     ["pt sandbox exec <id> 'echo hi'", 'run a command inside it'],
     ['pt sandbox list -o json', 'machine-readable output for scripting'],
     ['pt api /v1/sandboxes', 'authenticated call to any API endpoint'],
   ],
+  ...INTERNAL?.examples,
   'pt sandbox': [
     ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],
     ["pt sandbox exec <id> 'uname -a'", 'run a shell command inside'],
@@ -204,23 +209,37 @@ function unknownCommand(w: Walked): never {
 }
 
 async function printUsage(w: Walked): Promise<void> {
-  await showUsage(w.cmd, w.parent);
+  const renameUsage = INTERNAL?.renameUsage;
+  const log = console.log, write = process.stdout.write.bind(process.stdout);
+  const rename = (x: unknown) => (typeof x === 'string' && renameUsage ? renameUsage(x) : x);
+  if (renameUsage) {
+    console.log = (...a: unknown[]) => log(...a.map(rename));
+    process.stdout.write = ((c: any, ...rest: any[]) => write(rename(c) as any, ...rest)) as typeof process.stdout.write;
+  }
+  try { await showUsage(w.cmd, w.parent); } finally { console.log = log; process.stdout.write = write; }
   const ex = EXAMPLES[w.path.join(' ')];
   if (ex) {
     const pad = Math.max(...ex.map(([c]) => c.length)) + 3;
     process.stdout.write('EXAMPLES\n\n' + ex.map(([c, d]) => `  ${paint.cyan(c.padEnd(pad))}${paint.dim(d)}`).join('\n') + '\n\n');
   }
   if (w.path.length === 1) {
+    if (INTERNAL) process.stdout.write(paint.dim(INTERNAL.rootHint) + '\n');
     process.stdout.write(paint.dim('New here? Run ') + paint.cyan('pt init') + paint.dim(' · Docs: ') + paint.cyan('https://platinum.dev/docs') + paint.dim(' · Dashboard: ') + paint.cyan('pt open') + '\n\n');
   }
 }
 
-// citty's parser swallows a bare `-`, so `pt vol cp - data:/f` (stdin) and
-// `pt vol cp data:/f -` (stdout) would lose an operand. Only that command gives
-// `-` a meaning, so only there is it carried through as a sentinel.
+// citty's parser swallows a bare `-`, so volume cp carries stdio operands
+// through as a sentinel. API data uses the explicit --data=- form instead.
 const argv = process.argv.slice(2);
 const volCp = (argv[0] === 'vol' || argv[0] === 'volume') && argv[1] === 'cp';
 const rawArgs = hoistGlobalFlags(volCp ? argv.map((a) => (a === '-' ? STDIO_OPERAND : a)) : argv);
+if (rawArgs[0] === 'api') {
+  for (let i = 1; i < rawArgs.length && rawArgs[i] !== '--'; i++) {
+    if ((rawArgs[i] === '-d' || rawArgs[i] === '--data') && rawArgs[i + 1] === '-') {
+      rawArgs.splice(i, 2, '--data=-');
+    }
+  }
+}
 updateCheck();   // non-blocking; notifies if a newer pt is out
 // A reader that exits early (`pt vol list -o json | head -1`) closes the pipe.
 // That is the reader's choice, not a failure: stop quietly instead of dumping
@@ -233,6 +252,13 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
+  // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
+  // pipes still get the usage text.
+  if (INTERNAL && rawArgs.length === 0 && INTERNAL.experience && process.stdin.isTTY && process.stderr.isTTY) {
+    try { await INTERNAL.runExperience(); } catch (e) { fail(e); }
+    return;
+  }
+  if (rawArgs.length === 1 && INTERNAL?.bareDefaults[rawArgs[0]]) rawArgs.push(INTERNAL.bareDefaults[rawArgs[0]]);
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
@@ -248,3 +274,4 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
     process.exit(1);
   }
 })();
+

@@ -32,6 +32,10 @@ grep -qxF -- "$OLD" "$WORK/pt-init" && bad "the tmpfs line is still there" || pa
 { head -3 "$WORK/pt-init"; tail -1 "$WORK/pt-init"; } | diff -q - <(printf '#!/bin/sh\nmount -t proc proc /proc 2>/dev/null\nmkdir -p /tmp /run /var/log\nip link set lo up 2>/dev/null\n') >/dev/null \
   && pass "every other line is untouched" || bad "lines around the block changed"
 sh -n "$WORK/pt-init" && pass "the patched pt-init is valid sh" || bad "the patched pt-init does not parse"
+# The block builds /tmp in the background; an old pt-init starts invm-agent
+# without waiting for it, so the migration must wait right after the block.
+[ "$(sed -n '/^# <<< pt-tmp/{n;p;}' "$WORK/pt-init")" = 'wait "$PT_TMP_PID" 2>/dev/null' ] \
+  && pass "a migrated pt-init waits for /tmp right after the block" || bad "a migrated pt-init does not wait for the background /tmp build"
 [ "$(stat -c %a "$WORK/pt-init" 2>/dev/null || stat -f %Lp "$WORK/pt-init")" = 750 ] && pass "its mode is kept" || bad "its mode changed"
 [ -z "$(ls "$WORK" | grep -F 'pt-init.pt-tmp.')" ] && pass "no temporary file is left beside it" || bad "a temporary file was left behind"
 

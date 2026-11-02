@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inGlobalHalf, type DbTx } from '../db/global';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
 import { sha256Hex } from '../crypto';
@@ -20,9 +21,11 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { audit } from '../audit';
 import { adminHostRegion } from '../adminHostRegion';
 import { publicRegionForDatacenter } from '../regions';
+import { GENERAL_POOL, isDedicatedPool, poolNameSchema } from '../hostPools';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -284,6 +287,30 @@ async function stampHostRoll(ids: string[], d: Extract<HostRollDispatch, { ok: t
   }
 }
 
+// A host's machine credential, revoked, and the revoke announced to every
+// control-plane process (authInvalidation.ts) in the same transaction. Both
+// tables are GLOBAL and `hosts` is REGIONAL (db/ownership.ts), so the host
+// delete runs this through inGlobalHalf (db/global.ts) once its regional
+// delete has found the row. RETURNING the PREFIX, not the id: the auth cache
+// is keyed by prefix (it is what a bearer token carries), so an id is not
+// something we can evict with.
+async function revokeHostKeys(g: DbTx, id: string): Promise<string[]> {
+  // Match on the structural api_keys.host_id binding, with the legacy
+  // `host:<id>` name as a fallback for keys minted before that column existed —
+  // the same pair bootstrapClaimDenied (api/hosts.ts) matches on, and gated on
+  // the key actually carrying the host scope so an ordinary org key that
+  // happens to be NAMED "host:…" is left alone.
+  const revoked = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    isNull(apiKeys.revokedAt),
+    or(
+      eq(apiKeys.hostId, id),
+      and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
+    ),
+  )).returning({ prefix: apiKeys.prefix });
+  await recordAuthInvalidations(g, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
+  return revoked.map((k) => k.prefix);
+}
+
 export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .use('/hosts/*', adminHostRegion)
 
@@ -383,7 +410,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id`) as any[];
     await db.execute(sql`
       UPDATE ${hosts}
-         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt')
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt'
+                         - 'probationBlocked' - 'probationBlockedAt')
        WHERE id = ${id}`);
     const { recordHostEvent } = await import('../hostEvents');
     recordHostEvent({
@@ -394,6 +422,30 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'host.uncordoned', { resourceType: 'host', resourceId: id,
       metadata: { reason: body.reason, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length } });
     return c.json({ id, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length });
+  })
+
+  // Move a host between host pools (src/hostPools.ts). Takes effect on the
+  // next placement: the scheduler reads hosts.pool on every attempt (and
+  // re-checks it inside the allocating UPDATE). Sandboxes already on the host
+  // stay where they are — a pool decides where NEW work goes, it never evicts;
+  // drain the host first if its current tenants must leave. Their placed_pool
+  // keeps the pool they landed in.
+  .patch('/hosts/:id/pool', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const parsed = z.object({ pool: poolNameSchema }).safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? 'invalid pool', code: 'bad_request' }, 400);
+    const id = c.req.param('id');
+    const [prev] = await db.select({ pool: hosts.pool }).from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!prev) return c.json({ error: 'host not found' }, 404);
+    const [r] = await db.update(hosts).set({ pool: parsed.data.pool })
+      .where(eq(hosts.id, id)).returning({ id: hosts.id, pool: hosts.pool });
+    if (!r) return c.json({ error: 'host not found' }, 404);
+    const [{ residents }] = await db.execute(sql`
+      SELECT count(*)::int AS residents FROM ${sandboxes}
+       WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'`) as any[];
+    await audit(c, 'host.pool_changed', { resourceType: 'host', resourceId: id,
+      metadata: { pool: r.pool, previous_pool: prev.pool } });
+    return c.json({ id: r.id, pool: r.pool, previous_pool: prev.pool, dedicated: isDedicatedPool(r.pool), resident_sandboxes: Number(residents ?? 0) });
   })
 
   .post('/hosts/:id/state', async (c) => {
@@ -793,12 +845,21 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // deleted it, schedulable, with no second action from anyone. A decommission
   // that does not take the credential away is not a decommission.
   //
-  // Both writes in one transaction, so a partial failure cannot leave the
-  // asymmetry that matters: a revoked key with the row still present is a host
-  // an operator can see and re-bootstrap, while a deleted row with a live key
-  // is the silent-resurrection bug above. The 409 guards run BEFORE the
-  // transaction, so refusing the delete never touches the credential — the
-  // host is still carrying sandboxes and must keep talking to the CP.
+  // Ordered so a partial failure cannot leave the asymmetry that matters: a
+  // revoked key with the row still present is a host an operator can see and
+  // re-bootstrap (and a retried delete finishes), while a deleted row with a
+  // live key is the silent-resurrection bug above. In one database both writes
+  // are one transaction. On a regional control plane they cannot be — `hosts`
+  // is REGIONAL, api_keys GLOBAL — so the revoke commits in the home database
+  // first and the row delete commits here after it (inGlobalHalf, db/global.ts).
+  // Until that split the revoke rode the regional transaction and failed 42501
+  // there, and every host delete on us-east answered 409 with the host and its
+  // key both still in place (machineCredentials.regional.int.test.ts). The 409
+  // guards run BEFORE the transaction, so refusing the delete never touches
+  // the credential — the host is still carrying sandboxes and must keep
+  // talking to the CP — and the credential half runs only once THIS region's
+  // delete found the row, so an id that is not a host here never revokes
+  // another region's machine.
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -840,22 +901,10 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const outcome = await db.transaction(async (tx) => {
         const r = await tx.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
         if (!r[0]) return { missing: true as const };
-        // Match on the structural api_keys.host_id binding, with the legacy
-        // `host:<id>` name as a fallback for keys minted before that column
-        // existed — the same pair bootstrapClaimDenied (api/hosts.ts) matches
-        // on, and gated on the key actually carrying the host scope so an
-        // ordinary org key that happens to be NAMED "host:…" is left alone.
-        // RETURNING the PREFIX, not the id: the auth cache is keyed by prefix
-        // (it is what a bearer token carries), so an id is not something we can
-        // evict with.
-        const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-          isNull(apiKeys.revokedAt),
-          or(
-            eq(apiKeys.hostId, id),
-            and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
-          ),
-        )).returning({ prefix: apiKeys.prefix });
-        return { missing: false as const, prefixes: revoked.map((k) => k.prefix) };
+        // Every other control-plane process drops the key too
+        // (authInvalidation.ts) — not only this one.
+        const prefixes = await inGlobalHalf(tx, (g) => revokeHostKeys(g, id));
+        return { missing: false as const, prefixes };
       });
       if (outcome.missing) return c.json({ error: 'host not found' }, 404);
       // AFTER commit, never before: evicting inside the transaction lets a
@@ -883,8 +932,13 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Without it the command lands the host in "<region> <region>", which
       // registers a real machine under a zone that exists nowhere else.
       zone:         z.string().min(1).max(64).optional(),
+      // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
+      // the shared fleet; anything else is a DEDICATED pool that only creates
+      // naming it are placed into (e.g. 'fast' for the Vulcan CI hosts).
+      pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const pool = body.pool && body.pool !== GENERAL_POOL ? body.pool : null;
     const id = `htok_${ulid()}`;
     // 16 bytes of entropy → 26 base32 chars. Prefix lets log scrapers spot
     // a leaked token by shape alone, the same pattern as `pt_live_…` keys.
@@ -897,6 +951,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id, tokenHash,
       label: body.label ?? null,
       region: body.region ?? null,
+      pool,
       createdBy: auth.userId ?? 'admin-token',
       expiresAt,
     });
@@ -915,10 +970,11 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : '';
     const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
     await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
-      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, expires_at: expiresAt.toISOString() } });
+      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null,
+      pool: pool ?? GENERAL_POOL,
       // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
       token_returned_once: secret,
       install_command: installCmd,
@@ -931,6 +987,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: hostBootstrapTokens.id,
       label: hostBootstrapTokens.label,
       region: hostBootstrapTokens.region,
+      pool: hostBootstrapTokens.pool,
       createdBy: hostBootstrapTokens.createdBy,
       expiresAt: hostBootstrapTokens.expiresAt,
       usedAt: hostBootstrapTokens.usedAt,

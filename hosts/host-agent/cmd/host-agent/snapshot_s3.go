@@ -48,6 +48,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
@@ -184,8 +185,34 @@ var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 
 // optionalSidecarFileNames travel with the sidecar when present. vol-meta.json
 // names the volume mounts a memory resume must reopen (vol_attach.go); the
-// volume overlays themselves never travel.
-var optionalSidecarFileNames = []string{volMetaFile}
+// volume overlays themselves never travel. vol-shares.json names the node
+// shares the guest has mounted (vol_share.go): without it a cross-host resume
+// could not tell that a share the image holds is no longer served (VolCapability 11).
+var optionalSidecarFileNames = []string{volMetaFile, volShareSnapFile}
+
+// hotSidecarFileName is Cloud Hypervisor's wake-up page list (patch 0008): the
+// guest-physical pages its last on-demand restore served first, written beside
+// memory-ranges by the next snapshot (at most 65,536 pages, 512 KiB). A local
+// resume has it; a resume through CAS lost it, because the sidecar did not
+// carry it, so every remote restore warmed every data byte of the image (2.4 GB
+// for an 8 GiB guest on the bench twin) and CH had no wake-up set to replay.
+const hotSidecarFileName = "memory-hot"
+
+// sidecarCarriesHotPages reports whether the uploader packs memory-hot into the
+// sidecar. Readers accept it unconditionally; the writer waits for
+// PT_SIDECAR_MEMORY_HOT=1 because an older host refuses a sidecar with an entry
+// it does not know, so the flag goes on only once every host runs this reader.
+func sidecarCarriesHotPages() bool { return os.Getenv("PT_SIDECAR_MEMORY_HOT") == "1" }
+
+// sidecarNames lists the stop-snap files the uploader packs, in order: the
+// required trio, then the optional ones, then memory-hot when enabled.
+func sidecarNames() []string {
+	names := append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...)
+	if sidecarCarriesHotPages() {
+		names = append(names, hotSidecarFileName)
+	}
+	return names
+}
 
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever
@@ -193,12 +220,12 @@ var optionalSidecarFileNames = []string{volMetaFile}
 // fallback. Idempotent: re-running on a sandbox whose stop-snap matches
 // what's already in S3 is essentially free (HEAD-hit on every chunk).
 //
-// Concurrency: the rootfs + memory uploads run sequentially here, not
-// in parallel. Reason: ChunkAndUpload already saturates the configured
-// parallelism (default 16) within its own dispatch, and the two files
-// share the same S3 endpoint. Parallelizing across files would dilute
-// per-file parallelism without raising aggregate throughput, and would
-// make error attribution harder.
+// Concurrency: the rootfs and memory uploads run at once. Each is latency
+// bound, not bandwidth bound: a stop's upload is mostly existence checks of
+// chunks S3 already holds (a 1 GiB guest's rootfs: 2048 chunks, about 1,900 of
+// them already there, 1.5 s, then its memory 0.8 s, measured on Development).
+// Run one after the other, they were most of a node-share move's 3–6 s
+// (docs/internal/volume-node-share.md, P7). Each keeps its own error.
 func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, error) {
 	refs := SnapRefs{}
 	if s3Client == nil {
@@ -222,41 +249,68 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	// Skipped silently if the file doesn't exist (some lifecycle paths
 	// strip rootfs eagerly, e.g. archive). Skipped quietly if the file
 	// is zero-size — CAS rejects empty inputs.
-	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
-	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
-		mkey := generationPrefix + "/rootfs.manifest"
-		m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
-			ManifestKey:               mkey,
-			ProducerEncodedChunkCache: regionalProducerCache(),
-			Class:                     chunkclass.SnapRootfs,
-		})
-		if uerr != nil {
-			return refs, fmt.Errorf("rootfs cas upload: %w", uerr)
-		}
-		refs.RootfsManifestKey = mkey
-		refs.RootfsSizeBytes = m.TotalSize
-		rootManifest = m
-	}
-
 	// 2. Per-sandbox stop-snap/memory-ranges → CAS at vms/<sbxID>/memory.manifest.
 	// Only present after pauseAndSave. The dump is exactly RAM-size bytes
 	// (sparse on disk doesn't carry over — ch-remote snapshot writes a
 	// dense file). Zero-page chunks collapse to one S3 object thanks to
-	// content-addressing.
+	// content-addressing. Both run at once (see above).
+	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
 	memPath := filepath.Join(jailDir, "stop-snap", "memory-ranges")
+	// The staged clone (stageSnapUnderFence) is deleted after this upload, so
+	// its page cache is only a second copy of the live image: drop it as read.
+	dropClone := filepath.Clean(jailDir) == filepath.Clean(snapUploadStagingDir(sandboxID))
+	var rootErr, memErr error
+	var wg sync.WaitGroup
+	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
+		mkey := generationPrefix + "/rootfs.manifest"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
+				ManifestKey:               mkey,
+				ProducerEncodedChunkCache: regionalProducerCache(),
+				Class:                     chunkclass.SnapRootfs,
+				DropReadCache:             dropClone,
+			})
+			if uerr != nil {
+				rootErr = fmt.Errorf("rootfs cas upload: %w", uerr)
+				return
+			}
+			rootManifest = m
+		}()
+	}
 	if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
 		mkey := generationPrefix + "/memory.manifest"
-		m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
-			ManifestKey:               mkey,
-			ProducerEncodedChunkCache: regionalProducerCache(),
-			Class:                     chunkclass.SnapMem,
-		})
-		if uerr != nil {
-			return refs, fmt.Errorf("memory cas upload: %w", uerr)
-		}
-		refs.MemManifestKey = mkey
-		refs.MemSizeBytes = m.TotalSize
-		memManifest = m
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
+				ManifestKey:               mkey,
+				ProducerEncodedChunkCache: regionalProducerCache(),
+				Class:                     chunkclass.SnapMem,
+				DropReadCache:             dropClone,
+			})
+			if uerr != nil {
+				memErr = fmt.Errorf("memory cas upload: %w", uerr)
+				return
+			}
+			memManifest = m
+		}()
+	}
+	wg.Wait()
+	if rootErr != nil {
+		return refs, rootErr
+	}
+	if rootManifest != nil {
+		refs.RootfsManifestKey = generationPrefix + "/rootfs.manifest"
+		refs.RootfsSizeBytes = rootManifest.TotalSize
+	}
+	if memErr != nil {
+		return refs, memErr
+	}
+	if memManifest != nil {
+		refs.MemManifestKey = generationPrefix + "/memory.manifest"
+		refs.MemSizeBytes = memManifest.TotalSize
 	}
 
 	// 3. Sidecar files → one in-memory tar, single S3 PUT.
@@ -266,7 +320,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	sidecarBuf := &bytes.Buffer{}
 	tw := tar.NewWriter(sidecarBuf)
 	var nIncluded int
-	for i, name := range append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...) {
+	for i, name := range sidecarNames() {
 		optional := i >= len(sidecarFileNames)
 		p := filepath.Join(jailDir, "stop-snap", name)
 		data, rerr := os.ReadFile(p)
@@ -411,7 +465,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if !refs.HasRootfs() && !refs.HasMemory() {
 		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
 	}
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return fmt.Errorf("mkdir jail: %w", err)
 	}
 	var observed localStopSnapshotObservation
@@ -525,6 +579,13 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		pending++
 		go func() {
 			phaseAt := time.Now()
+			// Same host, evicted stop-snap: the disk is still in the jail
+			// (stopsnap_rootfs_reuse.go). Only memory goes through CAS then.
+			if ok, took := reuseEvictedRootfsTimed(sandboxID, jailDir, refs, filepath.Join(candidateDir, "rootfs.ext4"), rootfsManifestSHA, background); ok {
+				rootfsStats = cas.MaterializeStats{Outcome: "local_reflink", WallMS: took.Milliseconds()}
+				errs <- ferr{name: "rootfs", materializeMS: time.Since(phaseAt).Milliseconds()}
+				return
+			}
 			err := casMat.MaterializeWith(snapshotLabels(ctx, chunkclass.SnapRootfs, refs), cas.MaterializeRequest{
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
@@ -560,7 +621,22 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				// Runs inside this goroutine so it overlaps with the rootfs
 				// materialize alongside it.
 				prefaultAt := time.Now()
-				warmOneSnapshot(snapDir)
+				if !background && fetchedHotPlan(snapDir) {
+					// A foreground fetch is followed at once by the resume, and
+					// this warm is on its critical path: the memory side
+					// (materialize + full warm, ~357 + ~390 ms on the bench
+					// twin) outlasted the rootfs materialize (~550 ms) beside
+					// it. With the guest's wake-up pages in hand (memory-hot,
+					// PT_RESUME_SYNC_WARM_HOT) the resume's own sync warm reads
+					// only those (≤256 MiB instead of every data byte), so run
+					// that one here; the resume then finds them resident.
+					// Without memory-hot keep the full sequential read: the
+					// parallel data warm only moved the time into the rootfs
+					// materialize it shares the disk with (twin ABBA, 2026-11-02).
+					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+				} else {
+					warmOneSnapshot(snapDir)
+				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
 			errs <- ferr{name: "memory", err: err, materializeMS: materializeMS, prefaultMS: prefaultMS}
@@ -624,6 +700,9 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		return fmt.Errorf("finalize restored snapshot publication: %w", err)
 	}
+	// The record described the rootfs the publication just replaced; the live
+	// stop-snap carries the identity again.
+	_ = os.Remove(evictedStopCapturePath(jailDir))
 
 	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),
@@ -793,6 +872,7 @@ func untarBytesInto(body []byte, destDir string) error {
 	for _, name := range optionalSidecarFileNames {
 		allowed[name] = struct{}{}
 	}
+	allowed[hotSidecarFileName] = struct{}{} // accepted whether or not this host writes it
 	seen := make(map[string]struct{}, len(sidecarFileNames))
 	for {
 		hdr, err := tr.Next()

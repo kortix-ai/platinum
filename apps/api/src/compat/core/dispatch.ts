@@ -20,13 +20,22 @@ import { isOverLimit } from '../../spendLimits';
 import { isOrgTombstoned } from '../../orgTombstone';
 import { isUserOverLimit } from '../../userSpendLimits';
 import { spendReducingWrite } from '../../spendGatePolicy';
-import { scopeAllows } from '../../scopes';
+import { scopeAllows, suspiciousScopePath } from '../../scopes';
+import { confinementRoots, inScope, sandboxIdFromPath } from '../../sandboxScope';
 import type { AuthCtx } from './types';
+import { apiOnError } from '../../apiOnError';
 
 type Vars = { auth: AuthCtx };
 type Env = { Bindings: { __auth: AuthCtx }; Variables: Vars };
 
 const dispatcher = new Hono<Env>();
+
+// The native route throws for a caller mistake (a zod .parse(), a bad JSON
+// body) and relies on the request boundary to turn that into a 400. This app
+// is called in-process, so the main app.onError never sees its errors: without
+// the same mapping here, a Daytona/E2B caller got Hono's default 500 text for
+// input native answers 400 to (giga C3: preview-url port 0 or 70000).
+dispatcher.onError(apiOnError);
 
 // 1) Inject the pre-resolved auth so downstream handlers/guards see it exactly
 //    as authMiddleware would have set it.
@@ -60,6 +69,40 @@ dispatcher.use('*', async (c, next) => {
     code: 'insufficient_scope',
     required: `sandboxes:${action}`,
   }, 403);
+});
+
+// 1c) Object-level confinement for `sandbox:<id>` keys — the SECOND of the two
+//     gates (scopes.ts). The guard above only answers "may this key touch the
+//     sandboxes route group", which a `sandbox:<id>` key always may; on /v1 the
+//     scope middleware (server.ts) then confines it to its own sandbox and that
+//     sandbox's children by row. This plane is mounted outside /v1, so without
+//     the same check here a key handed to code inside sandbox A could exec,
+//     read and write files, and drive the lifecycle of every other sandbox in
+//     its org (security review H1; reproduced on Dev 2026-10-22: Daytona
+//     /toolbox/<B>/process/execute answered 200 to a key whose native
+//     /v1/sandboxes/<B>/exec is 403).
+//
+//     Graded on the request URL — i.e. AFTER dot segments are resolved — so a
+//     path composed from a guest-reported value is judged on the sandbox it
+//     actually reaches, not the one it started from. Collection routes (list,
+//     create) carry no id and are confined inside sandboxes.ts, as on /v1.
+//     Same refusal, same codes, same order as the native middleware.
+dispatcher.use('*', async (c, next) => {
+  const roots = confinementRoots(c.get('auth'));
+  if (!roots.length) return next();
+  // Re-rooted so the native parsers read it exactly as they read a /v1 path.
+  const path = '/v1/sandboxes' + new URL(c.req.url).pathname;
+  if (suspiciousScopePath(path)) {
+    return c.json({ error: 'request path must not contain percent-encoding or dot segments', code: 'bad_request' }, 400);
+  }
+  const target = sandboxIdFromPath(path);
+  if (target && !(await inScope(target, roots))) {
+    return c.json({
+      error: `this API key is scoped to sandbox ${roots.join(', ')} and its children`,
+      code: 'sandbox_out_of_scope',
+    }, 403);
+  }
+  return next();
 });
 
 // 2) Soft-delete + spend-limit gate — mirrors server.ts. Spend-INCREASING

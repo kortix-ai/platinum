@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""pr_report.py — one sticky comment per PR: every CI job with the tests it really ran, the
+feature evidence (evidence/README.md) and the pre-prod gate, in one place.
+
+  python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2487              print the report
+  python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2487 --post       create or update the comment
+  python3 evidence/pr_report.py ... --run 41482555948                           a specific Tests run
+
+Test counts come from each job's own log: bun (`N pass` / `N fail` / `N skip`), Python
+unittest (`Ran N tests in` + OK/FAILED), pytest (`N passed, M skipped`), shell suites
+(`N passed, M failed`) and Go's -json events. A job whose log has none of them says so; it is
+never counted as tests that passed. Token: GH_TOKEN or GITHUB_TOKEN, else `gh auth token`.
+Standard library only: CI runners need nothing installed.
+"""
+import argparse, base64, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check  # noqa: E402
+
+MARKER = "<!-- platinum-pr-report -->"
+API = "https://api.github.com"
+TESTS_WORKFLOW = "tests.yml"
+
+# ── log parsing ───────────────────────────────────────────────────────────────
+TS = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
+BUN = re.compile(r"^\s*(\d+) (pass|fail|skip|todo)$")
+UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in [\d.]+s$")
+UNITTEST_END = re.compile(r"^(OK|FAILED)(?: \((.*)\))?$")
+PYTEST = re.compile(r"^=+ (.*?) in [\d.]+s(?: \([^)]*\))? =+$")
+SHELL = re.compile(r"(?:^|: )(\d+) passed, (\d+) failed(?:, (\d+) skipped)?\s*$")
+# tests.yml infra-sh's own tally counts suite FILES, each of which printed its cases above.
+SHELL_SUITES = re.compile(r"^infra shell suites: (\d+) passed, (\d+) failed")
+GO_PKG = re.compile(r"^(ok|FAIL)\s+(\S+)\s+(?:[\d.]+s|\(cached\))")
+EVIDENCE = re.compile(r"^evidence: (\d+) file\(s\), (\d+) problem\(s\)$")
+
+
+def parse_log(text):
+    """{'pass', 'fail', 'skip', 'notes'} summed over every test runner the log shows."""
+    out = {"pass": 0, "fail": 0, "skip": 0, "notes": []}
+    seen = False
+    ran = None
+    go_tests = {"pass": 0, "fail": 0, "skip": 0}
+    go_pkgs = {"ok": 0, "FAIL": 0}
+    go_json_pkgs = {"pass": 0, "fail": 0, "skip": 0}
+    evidence_note = None
+    for raw in text.splitlines():
+        line = TS.sub("", raw).rstrip()
+        j = line.find('{"') if '"Action":' in line else -1   # a go test -json event, any key order
+        if j >= 0:
+            try:
+                e = json.loads(line[j:])
+            except ValueError:
+                e = None
+            if isinstance(e, dict) and e.get("Action") in ("pass", "fail", "skip"):
+                (go_tests if e.get("Test") else go_json_pkgs)[e["Action"]] += 1
+            continue
+        if '"kind":"native-http-calibration"' in line:
+            v = re.search(r'"verdict":"(\w+)"', line)
+            out["notes"].append(f"runtime calibration {v.group(1) if v else '?'}")
+            seen = True
+            continue
+        m = BUN.match(line)
+        if m:
+            n, kind = int(m.group(1)), m.group(2)
+            out["skip" if kind in ("skip", "todo") else kind] += n
+            seen = True
+            continue
+        m = UNITTEST_RAN.match(line)
+        if m:
+            ran = int(m.group(1))
+            continue
+        m = UNITTEST_END.match(line)
+        if m and ran is not None:
+            extra = dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", m.group(2) or ""))
+            bad = extra.get("failures", 0) + extra.get("errors", 0)
+            skipped = extra.get("skipped", 0) + extra.get("expected failures", 0)
+            out["pass"] += ran - bad - skipped
+            out["fail"] += bad
+            out["skip"] += skipped
+            ran, seen = None, True
+            continue
+        m = PYTEST.match(line)
+        if m and re.search(r"\d+ (passed|failed)", m.group(1)):
+            for n, kind in re.findall(r"(\d+) (passed|failed|skipped|errors?)", m.group(1)):
+                out[{"passed": "pass", "failed": "fail", "skipped": "skip"}.get(kind, "fail")] += int(n)
+            seen = True
+            continue
+        m = SHELL_SUITES.match(line)
+        if m:
+            out["notes"].append(f"{m.group(1)} shell suites ok" + (f", {m.group(2)} failed" if int(m.group(2)) else ""))
+            out["fail"] += int(m.group(2))
+            seen = True
+            continue
+        m = SHELL.search(line)
+        if m:
+            out["pass"] += int(m.group(1)); out["fail"] += int(m.group(2)); out["skip"] += int(m.group(3) or 0)
+            seen = True
+            continue
+        m = GO_PKG.match(line)
+        if m:
+            go_pkgs[m.group(1)] += 1
+            continue
+        m = EVIDENCE.match(line)
+        if m:
+            # The validator's own CLI tests print this too: the job's last line is check.py's.
+            evidence_note = f"{m.group(1)} evidence file(s), {m.group(2)} problem(s)"
+            seen = True
+    if any(go_tests.values()):
+        for k in go_tests:
+            out[k] += go_tests[k]
+        seen = True
+    elif go_pkgs["ok"] or go_pkgs["FAIL"]:
+        out["notes"].append(f"{go_pkgs['ok']} Go package(s) ok" + (f", {go_pkgs['FAIL']} FAIL" if go_pkgs["FAIL"] else ""))
+        out["fail"] += go_pkgs["FAIL"]
+        seen = True
+    elif any(go_json_pkgs.values()):
+        out["notes"].append("no Go tests in the package" if not go_json_pkgs["pass"] and not go_json_pkgs["fail"]
+                            else f"{go_json_pkgs['pass']} Go package(s) pass, {go_json_pkgs['fail']} fail")
+        out["fail"] += go_json_pkgs["fail"]
+        seen = True
+    if evidence_note:
+        out["notes"].append(evidence_note)
+    if not seen:
+        out["notes"].append("no test summary in the log")
+    return out
+
+
+# ── GitHub ────────────────────────────────────────────────────────────────────
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def _token():
+    t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if t:
+        return t
+    try:
+        return subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class GitHub:
+    def __init__(self, repo, token=None):
+        self.repo, self.token = repo, token if token is not None else _token()
+
+    def _req(self, method, path, body=None, raw=False):
+        url = path if path.startswith("http") else f"{API}{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"Accept": "application/vnd.github+json", "User-Agent": "platinum-pr-report", "X-GitHub-Api-Version": "2022-11-28"}
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        if data:
+            h["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=h)
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            with opener.open(req, timeout=60) as r:
+                payload = r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                # Job logs redirect to signed blob storage: fetch it without our token.
+                with urllib.request.urlopen(e.headers["Location"], timeout=120) as r:
+                    payload = r.read()
+            else:
+                raise RuntimeError(f"GitHub {method} {path}: HTTP {e.code} {e.read()[:200]!r}") from None
+        return payload.decode("utf-8", "replace") if raw else json.loads(payload or b"null")
+
+    def pr(self, n):
+        return self._req("GET", f"/repos/{self.repo}/pulls/{n}")
+
+    def tests_run(self, sha, run_id=None):
+        """The given run, else the newest completed Tests run for this head that ran any job."""
+        if run_id:
+            return self._req("GET", f"/repos/{self.repo}/actions/runs/{run_id}")
+        runs = self._req("GET", f"/repos/{self.repo}/actions/workflows/{TESTS_WORKFLOW}/runs?head_sha={sha}&per_page=20")["workflow_runs"]
+        for r in runs:
+            if r["status"] == "completed" and r["conclusion"] not in ("skipped", "cancelled"):
+                return r
+        return runs[0] if runs else None
+
+    def jobs(self, run_id):
+        out, page = [], 1
+        while True:
+            got = self._req("GET", f"/repos/{self.repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}")["jobs"]
+            out += got
+            if len(got) < 100:
+                return out
+            page += 1
+
+    def job_log(self, job_id):
+        return self._req("GET", f"/repos/{self.repo}/actions/jobs/{job_id}/logs", raw=True)
+
+    def evidence(self, pr_number, ref):
+        """[(path, document)] for evidence/<pr>-*.json at the PR head."""
+        try:
+            listing = self._req("GET", f"/repos/{self.repo}/contents/evidence?ref={urllib.parse.quote(ref)}")
+        except RuntimeError:
+            return []
+        out = []
+        for f in listing:
+            if re.match(rf"^{pr_number}-[a-z0-9-]+\.json$", f["name"]):
+                blob = self._req("GET", f"/repos/{self.repo}/contents/{f['path']}?ref={urllib.parse.quote(ref)}")
+                try:
+                    out.append((f["path"], json.loads(base64.b64decode(blob["content"]))))
+                except ValueError as e:
+                    out.append((f["path"], {"$invalid": str(e)}))
+        return out
+
+    def upsert_comment(self, pr_number, body):
+        page = 1
+        while True:
+            cs = self._req("GET", f"/repos/{self.repo}/issues/{pr_number}/comments?per_page=100&page={page}")
+            for c in cs:
+                if MARKER in (c.get("body") or ""):
+                    self._req("PATCH", f"/repos/{self.repo}/issues/comments/{c['id']}", {"body": body})
+                    return c["html_url"], "updated"
+            if len(cs) < 100:
+                break
+            page += 1
+        c = self._req("POST", f"/repos/{self.repo}/issues/{pr_number}/comments", {"body": body})
+        return c["html_url"], "created"
+
+
+# ── charts ────────────────────────────────────────────────────────────────────
+# The Benchmaxxer's own look (verify/giga/pr_benchmark_github.py mermaid_xy_chart): GitHub draws
+# a mermaid xychart inline, so a report needs no image host. Bars are the candidate, a line the
+# reference.
+def _chart_theme(colors):
+    axis = {k: v for k, v in (("xAxisLabelColor", "#cccccc"), ("xAxisTitleColor", "#cccccc"), ("xAxisTickColor", "#707070"),
+                              ("xAxisLineColor", "#707070"), ("yAxisLabelColor", "#cccccc"), ("yAxisTitleColor", "#cccccc"),
+                              ("yAxisTickColor", "#707070"), ("yAxisLineColor", "#707070"))}
+    return {"theme": "base", "themeVariables": {"background": "#080808", "primaryTextColor": "#e8e8e8", "fontFamily": "monospace",
+            "fontSize": "13px", "xyChart": {"backgroundColor": "#080808", "titleColor": "#e8e8e8", **axis, "plotColorPalette": colors}},
+            "xyChart": {"width": 640, "height": 280, "showTitle": True}}
+
+
+def chart(title, labels, bars, line=None, y="", colors="#f4a261, #af8de8"):
+    """A mermaid xychart block, or '' when there is nothing to draw."""
+    vals = [v for v in list(bars) + list(line or []) if isinstance(v, (int, float))]
+    if not labels or not vals:
+        return ""
+    clean = lambda t: str(t).replace('"', "'")
+    num = lambda v: str(round(v, 2) if isinstance(v, float) else v) if isinstance(v, (int, float)) else "0"
+    top = max(vals) * 1.15 or 1
+    out = ["```mermaid", "%%{init: " + json.dumps(_chart_theme(colors), separators=(",", ":")) + "}%%", "xychart-beta",
+           f'  title "{clean(title)}"', "  x-axis [" + ", ".join('"' + clean(l) + '"' for l in labels) + "]",
+           f'  y-axis "{clean(y)}" 0 --> {num(round(top, 1))}', "  bar [" + ", ".join(num(v) for v in bars) + "]"]
+    if line:
+        out.append("  line [" + ", ".join(num(v) for v in line) + "]")
+    out.append("```")
+    return "\n".join(out)
+
+
+def _short(job_name):
+    return re.sub(r"^go \(hosts/(.*)\)$", r"go \1", job_name)
+
+
+# ── report ────────────────────────────────────────────────────────────────────
+ICON = {"success": "✅", "failure": "❌", "cancelled": "⚠️", "skipped": "⏭️", "timed_out": "❌", None: "⏳"}
+
+
+def _dur(a, b):
+    if not a or not b:
+        return ""
+    t = lambda s: time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+    s = int(t(b) - t(a))
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _n(v):
+    if v is None:
+        return "—"
+    if isinstance(v, float) and not v.is_integer():
+        return f"{v:,.2f}".rstrip("0").rstrip(".")
+    return f"{int(v):,}"
+
+
+def _cell(s, limit=160):
+    s = " ".join(str(s).split())
+    s = s if len(s) <= limit else s[: limit - 1] + "…"
+    return s.replace("|", "\\|")
+
+
+def summarize_jobs(jobs):
+    ran = [j for j in jobs if j.get("conclusion") != "skipped"]
+    t = {"pass": 0, "fail": 0, "skip": 0}
+    for j in ran:
+        for k in t:
+            t[k] += (j.get("tests") or {}).get(k, 0)
+    return {
+        "total": len(jobs), "ran": len(ran),
+        "ok": sum(1 for j in ran if j.get("conclusion") == "success"),
+        "failed": [j["name"] for j in ran if j.get("conclusion") in ("failure", "timed_out")],
+        "pending": [j["name"] for j in jobs if j.get("status") != "completed"],
+        "tests": t,
+    }
+
+
+def render(pr, run, jobs, evidence, generated=None):
+    """The comment, Markdown. `evidence` is [(path, doc, problems)]."""
+    s = summarize_jobs(jobs)
+    docs = [(p, d, probs) for p, d, probs in evidence]
+    gates = [e for _, d, _ in docs for e in (d.get("eval") or []) if isinstance(e, dict) and e.get("kind") == "preprod-gate"]
+    feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
+    ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
+    gate_ok = all(g.get("verdict") == "PASS" for g in gates)
+    if s["pending"]:
+        head, icon = f"CI running · {s['ok']}/{s['ran']} jobs done", "⏳"
+    elif s["failed"] or not ev_ok or not gate_ok:
+        bits = ([f"{len(s['failed'])} CI job(s) failing"] if s["failed"] else []) + \
+               (["evidence missing or invalid"] if not ev_ok else []) + (["pre-prod gate not PASS"] if not gate_ok else [])
+        head, icon = " · ".join(bits), "❌"
+    else:
+        head, icon = f"all {s['ran']} CI jobs pass · {_n(s['tests']['pass'])} tests", "✅"
+    sha = (run or {}).get("head_sha") or pr["head"]["sha"]
+    L = [MARKER, f"## {icon} PR report · {head}", ""]
+    run_link = f"[Tests run {run['id']}]({run['html_url']})" if run else "no Tests run yet"
+    L.append(f"`{sha[:9]}` · {run_link} · updated {generated or time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
+    L.append("")
+    # Verdict table.
+    tt = s["tests"]
+    L += ["| | Verdict | |", "|---|---|---|"]
+    L.append(f"| **CI** | {'✅' if not s['failed'] and not s['pending'] else ('⏳' if s['pending'] else '❌')} {s['ok']}/{s['ran']} jobs pass"
+             f"{f' ({s['total'] - s['ran']} skipped)' if s['total'] > s['ran'] else ''} | {_n(tt['pass'])} tests pass, {_n(tt['fail'])} fail, {_n(tt['skip'])} skipped |")
+    if docs:
+        for p, d, probs in docs:
+            tests = d.get("tests") or []
+            disc = sum(1 for t in tests if isinstance(t, dict) and t.get("fails_without_change"))
+            L.append(f"| **Evidence** | {'✅ valid' if not probs else f'❌ {len(probs)} problem(s)'} | `{p}`: {len(d.get('metrics') or [])} metric(s),"
+                     f" {len(tests)} test(s) ({disc} fail without the change), {len(d.get('eval') or [])} eval(s) |")
+    else:
+        L.append(f"| **Evidence** | {'❌ missing' if feature else '— not a feature PR'} | {'label `feature` requires evidence/<pr>-<feature>.json' if feature else 'no `feature` label'} |")
+    for g in gates:
+        t = g.get("tests") or {}
+        lat = g.get("latency_p50_ms") or {}
+        steady = sum(1 for r in lat.values() if isinstance(r, dict) and r.get("state") in ("steady", "improved"))
+        L.append(f"| **Pre-prod gate** | {'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} | {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic tests,"
+                 f" {_n(t.get('not_run'))} not run · latency {steady}/{len(lat)} steps steady · run `{g.get('run_id')}` |")
+    if not gates:
+        L.append("| **Pre-prod gate** | — not run | runtime changes: `research_notes/autoeng-loop/preprod/preprod-gate.sh <sha>` (bench/main) |")
+    L.append("")
+    # Claim.
+    for p, d, probs in docs:
+        if d.get("claim"):
+            L += [f"> **{_cell(d.get('feature', ''), 64)}**: {_cell(d['claim'], 240)}", ""]
+        if probs:
+            L += ["**Evidence problems** (`python3 evidence/check.py --pr {} --git`):".format(pr["number"]), ""]
+            L += [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    # The panel: what ran, drawn like the Benchmaxxer's.
+    counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
+    charts = [chart(f"Tests each CI job ran: {_n(tt['pass'])} pass, {_n(tt['fail'])} fail", [_short(j["name"]) for j in counted],
+                    [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
+    for g in gates:
+        tiers = (g.get("tests") or {}).get("tiers") or {}
+        charts.append(chart(f"Pre-prod gate: {_n((g.get('tests') or {}).get('pass'))}/{_n((g.get('tests') or {}).get('total'))} dynamic tests by tier (line = checks)",
+                            list(tiers), [v.get("pass", 0) for v in tiers.values()], [v.get("checks", 0) for v in tiers.values()], y="checks"))
+        lat = g.get("latency_p50_ms") or {}
+        charts.append(chart("Pre-prod gate latency p50 (bars = candidate, line = reference)", list(lat),
+                            [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+    charts = [c for c in charts if c]
+    if charts:
+        L += ["### Panel", ""] + [x for c in charts for x in (c, "")]
+    # CI jobs.
+    L += [f"<details><summary><b>CI jobs</b>: {s['ok']}/{s['ran']} pass · {_n(tt['pass'])} tests</summary>", "",
+          "| Job | Result | Tests | Time |", "|---|---|---|---:|"]
+    for j in sorted(jobs, key=lambda j: (j.get("conclusion") == "skipped", j["name"])):
+        t = j.get("tests") or {}
+        counts = ", ".join(x for x in [f"{_n(t.get('pass'))} pass" if t.get("pass") else "",
+                                       f"**{_n(t.get('fail'))} fail**" if t.get("fail") else "",
+                                       f"{_n(t.get('skip'))} skip" if t.get("skip") else ""] if x)
+        notes = "; ".join(t.get("notes") or [])
+        cell = " · ".join(x for x in [counts, notes] if x) or ("—" if j.get("conclusion") == "skipped" else "")
+        L.append(f"| [{_cell(j['name'], 60)}]({j.get('html_url', '')}) | {ICON.get(j.get('conclusion'), '⏳')} {j.get('conclusion') or j.get('status')}"
+                 f" | {_cell(cell, 200)} | {_dur(j.get('started_at'), j.get('completed_at'))} |")
+    L += ["", "</details>", ""]
+    # Evidence detail.
+    for p, d, _ in docs:
+        ms = [m for m in d.get("metrics") or [] if isinstance(m, dict)]
+        if ms:
+            L += ["### Metrics", "", "| Metric | Before | After | Unit | n | Where | Source |", "|---|---:|---:|---|---:|---|---|"]
+            for m in ms:
+                n = m.get("n", f"{m.get('n_before', '—')} / {m.get('n_after', '—')}")
+                where = m.get("where") or " → ".join(x for x in [m.get("where_before"), m.get("where_after")] if x)
+                L.append(f"| {_cell(m.get('name'), 90)} | {_n(m.get('before'))} | {_n(m.get('after'))} | {_cell(m.get('unit', ''), 16)} | {_n(n) if isinstance(n, int) else n}"
+                         f" | {where} | <sub>{_cell(m.get('source'), 140)}</sub> |")
+            L.append("")
+        ts = [t for t in d.get("tests") or [] if isinstance(t, dict)]
+        if ts:
+            L += ["### Tests that prove it", ""]
+            for t in ts:
+                if t.get("fails_without_change"):
+                    L.append(f"- ✅ `{_cell(t.get('id'), 140)}`  \n  without the change: _{_cell(t.get('without_change'), 200)}_")
+            rest = [t for t in ts if not t.get("fails_without_change")]
+            if rest:
+                L.append(f"- ✅ also passing: " + "; ".join(f"`{_cell(t.get('id'), 90)}`" for t in rest))
+            L.append("")
+        for g in [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") == "preprod-gate"]:
+            t = g.get("tests") or {}
+            L += [f"### Pre-prod gate (load lane): {g.get('verdict')}", "",
+                  f"run `{g.get('run_id')}` against `{g.get('reference')}` · giga `{g.get('giga')}` · commit `{str(g.get('commit'))[:12]}`", "",
+                  "| Tier | Checks | Pass | Fail | Skip |", "|---|---:|---:|---:|---:|"]
+            for tier, v in (t.get("tiers") or {}).items():
+                L.append(f"| {tier} | {_n(v.get('checks'))} | {_n(v.get('pass'))} | {_n(v.get('fail'))} | {_n(v.get('skip'))} |")
+            L += ["", "| Step (p50) | Candidate | Reference | State |", "|---|---:|---:|---|"]
+            for k, r in (g.get("latency_p50_ms") or {}).items():
+                L.append(f"| {k} | {_n(r.get('candidate'))} ms | {_n(r.get('reference'))} ms | {r.get('state')} |")
+            L.append("")
+        other = [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") != "preprod-gate"]
+        if other:
+            L += ["### Evals", ""] + [f"- {ICON.get('success' if e.get('result') == 'pass' else 'failure')} **{e.get('kind')}** `{str(e.get('commit'))[:12]}`: {_cell(e.get('detail'), 200)}" for e in other] + [""]
+        gaps = [g for g in d.get("not_measured") or [] if isinstance(g, dict)]
+        if gaps:
+            L += ["### Not measured yet", ""] + [f"- **{_cell(g.get('what'), 120)}**: {_cell(g.get('why'), 200)}" for g in gaps] + [""]
+        if d.get("rollback"):
+            L += [f"**Rollback:** {_cell(d['rollback'], 240)}", ""]
+    L.append(f"<sub>evidence/pr_report.py · rules: AGENTS.md \"Feature evidence\", evidence/README.md · refreshed after every Tests run</sub>")
+    return "\n".join(L) + "\n"
+
+
+def build(gh, pr_number, run_id=None, fetch_logs=True):
+    pr = gh.pr(pr_number)
+    sha = pr["head"]["sha"]
+    run = gh.tests_run(sha, run_id)
+    jobs = gh.jobs(run["id"]) if run else []
+    for j in jobs:
+        if fetch_logs and j.get("status") == "completed" and j.get("conclusion") not in ("skipped", "cancelled"):
+            try:
+                j["tests"] = parse_log(gh.job_log(j["id"]))
+            except RuntimeError as e:
+                j["tests"] = {"pass": 0, "fail": 0, "skip": 0, "notes": [f"log unavailable ({str(e)[:60]})"]}
+    evidence = [(p, d, check.check_doc(d, p)) for p, d in gh.evidence(pr_number, sha)]
+    return pr, run, jobs, evidence
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--pr", type=int, required=True)
+    ap.add_argument("--run", type=int, help="a Tests run id (default: the newest completed one for the PR head)")
+    ap.add_argument("--post", action="store_true", help="create or update the PR's report comment")
+    ap.add_argument("--out", help="also write the Markdown here (e.g. $GITHUB_STEP_SUMMARY)")
+    a = ap.parse_args(argv)
+    gh = GitHub(a.repo)
+    pr, run, jobs, evidence = build(gh, a.pr, a.run)
+    body = render(pr, run, jobs, evidence)
+    if a.out:
+        with open(a.out, "a") as f:
+            f.write(body)
+    if not a.post:
+        print(body)
+        return 0
+    if jobs and all(j.get("conclusion") == "skipped" for j in jobs):
+        # A run that admitted nothing (no ready-for-test label, a label event) must not
+        # overwrite the report of the run that did.
+        print(f"pr-report: run {run['id']} skipped every job; the comment is left as it is")
+        return 0
+    url, how = gh.upsert_comment(a.pr, body)
+    print(f"pr-report: {how} {url}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

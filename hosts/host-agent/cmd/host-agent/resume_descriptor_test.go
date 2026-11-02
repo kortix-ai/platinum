@@ -710,3 +710,50 @@ func TestDownloadRejectsDescriptorAndSidecarIdentityMismatchWithoutTouchingLiveG
 		})
 	}
 }
+
+func TestSidecarCarriesMemoryHotOnlyWhenEnabledAndAlwaysAcceptsIt(t *testing.T) {
+	has := func() bool {
+		for _, n := range sidecarNames() {
+			if n == hotSidecarFileName {
+				return true
+			}
+		}
+		return false
+	}
+	t.Setenv("PT_SIDECAR_MEMORY_HOT", "")
+	if has() {
+		t.Fatal("memory-hot packed without PT_SIDECAR_MEMORY_HOT=1: an older host would refuse the sidecar")
+	}
+	t.Setenv("PT_SIDECAR_MEMORY_HOT", "1")
+	if !has() {
+		t.Fatal("PT_SIDECAR_MEMORY_HOT=1 did not pack memory-hot")
+	}
+	names := sidecarNames()
+	for i, want := range sidecarFileNames {
+		if names[i] != want {
+			t.Fatalf("required sidecar files moved: %v", names)
+		}
+	}
+
+	hot := append([]byte("PTHOT001"), make([]byte, 8+2*8)...)
+	hot[8] = 2
+	entries := []struct {
+		name     string
+		typeflag byte
+		body     string
+	}{
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
+		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
+		{hotSidecarFileName, tar.TypeReg, string(hot)},
+	}
+	t.Setenv("PT_SIDECAR_MEMORY_HOT", "")
+	dst := t.TempDir()
+	if err := untarBytesInto(tarBody(t, entries), dst); err != nil {
+		t.Fatalf("a sidecar carrying memory-hot was refused by a host that does not write it: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, hotSidecarFileName))
+	if err != nil || string(got) != string(hot) {
+		t.Fatalf("memory-hot after the sidecar: %v %q", err, got)
+	}
+}

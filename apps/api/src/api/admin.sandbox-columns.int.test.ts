@@ -124,3 +124,18 @@ dbTest('every non-secret sandbox column survives — no silent drift', async () 
   expect(missing).toEqual([]);
   expect(served.has('envVars')).toBe(false);
 });
+
+
+dbTest('host and template views omit unrelated inventory without losing their selected data', async () => {
+  const full = await (await app.request('/a/overview.json')).json() as any;
+  const hosts = await (await app.request('/a/overview.json?view=hosts')).json() as any;
+  const templates = await (await app.request('/a/overview.json?view=templates')).json() as any;
+  expect(hosts.hosts.find((h: any) => h.id === HOST)).toEqual(full.hosts.find((h: any) => h.id === HOST));
+  expect(hosts.sandboxes).toEqual([]);
+  expect(hosts.templates).toEqual([]);
+  expect(hosts.commands).toEqual([]);
+  expect(templates.templates.find((t: any) => t.id === TPL)).toEqual(full.templates.find((t: any) => t.id === TPL));
+  expect(templates.hosts).toEqual([]);
+  expect(templates.sandboxes).toEqual([]);
+  expect(templates.commands).toEqual([]);
+});

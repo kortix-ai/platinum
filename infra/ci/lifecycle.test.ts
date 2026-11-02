@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { matchesResult, parseResults, serialWorkflow, runUnit, type RunInput } from './run.ts';
+import { contextStatus, matchesResult, parseResults, serialWorkflow, runUnit, type RunInput } from './run.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -20,7 +20,11 @@ test('lost create response recovers the SAME idempotency key across restart, the
       expect(j.pending()).toHaveLength(1); // journal is durable before the API writes
       keys.push((init!.headers as Record<string, string>)['idempotency-key']);
       if (++attempts === 1) throw new Error('socket closed after commit');
-      return json({ id: 'sbx_recovered', api_url: 'https://region.invalid' });
+      // The owning region is a name under the API's domain, as in production
+      // (api.platinum.dev -> us-east.api.platinum.dev). The SDK no longer pins
+      // a bearer to an unrelated host such as the old `region.invalid`
+      // (security review 2026-10-22, packages/sdk-ts/src/origin.ts).
+      return json({ id: 'sbx_recovered', api_url: 'https://us-east.api.invalid' });
     }
     if (init!.method === 'GET') return json({ rows: [], has_more: false });
     deleted.push(String(url)); return json({ state: 'stopping' });
@@ -30,7 +34,7 @@ test('lost create response recovers the SAME idempotency key across restart, the
   const restarted = new SandboxJournal(j.dir);
   expect(await restarted.recover(pt)).toBe(1);
   expect(keys).toEqual([lease.key, lease.key]);
-  expect(deleted).toEqual(['https://region.invalid/v1/sandboxes/sbx_recovered']);
+  expect(deleted).toEqual(['https://us-east.api.invalid/v1/sandboxes/sbx_recovered']);
   expect(restarted.pending()).toEqual([]);
 });
 
@@ -68,7 +72,10 @@ test('a stale create key is already deleted; unrelated create 404 is not cleanup
   expect(j.pending()).toHaveLength(1);
   stale = true;
   expect(await j.recover(pt)).toBe(1); expect(j.pending()).toEqual([]);
-});
+  // The SDK retries the lost create with its real backoff before the 404 lands:
+  // ~2 s idle, 8.6 s on a loaded controller guest (main 9b1cf04c, 2026-10-16
+  // 00:21), past bun's 5 s default, which failed the deploy gate.
+}, 30_000);
 
 test('definite no-capacity refusal never creates a sandbox just to clean it up', async () => {
   const j = journal(); let calls = 0;
@@ -236,4 +243,17 @@ test('the real clone shell clears all temporary Git auth configuration before ch
   const result = Bun.spawnSync(['bash', '-c', script]);
   expect(result.stderr.toString()).toBe(''); expect(result.exitCode).toBe(0);
   expect(result.stdout.toString()).toContain('fixture');
+});
+
+test('a job its if left out of a passing run reports a skip, not an error', () => {
+  const job = (result: string) => ({ job: 'x', name: 'Quality/x', matrix: {}, result });
+  // api-coverage on a push: no result, and the rest of the run passed.
+  expect(contextStatus({ ok: true }, 'api-coverage', [], 12).state).toBe('success');
+  expect(contextStatus({ ok: true }, 'api-coverage', [], 12).desc).toStartWith('skipped');
+  // No result because the run broke is still an error.
+  expect(contextStatus({ ok: false, error: 'act exited 1' }, 'api-coverage', [], 12).state).toBe('error');
+  expect(contextStatus({ ok: true, cancelled: true }, 'x', [job('success')], 1).state).toBe('error');
+  expect(contextStatus({ ok: true }, 'x', [job('failure'), job('success')], 1).state).toBe('failure');
+  expect(contextStatus({ ok: true }, 'x', [job('skipped')], 1).state).toBe('success');
+  expect(contextStatus({ ok: false }, '*', [], 1).state).toBe('failure');
 });

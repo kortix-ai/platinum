@@ -392,6 +392,10 @@ type volLogEntry struct {
 	Size    int64          `json:"size"`
 	MountID string         `json:"mountId"`
 	Commit  vold.CommitRef `json:"commit"`
+	// CommitSubPath: the writer is a sub_path mount, whose commit is indexed
+	// from that subdir down. Path and SrcPath are volume-absolute; look them
+	// up in the commit through commitPath.
+	CommitSubPath string `json:"commitSubPath,omitempty"`
 	// mv: where the file was, and its version there.
 	SrcPath    string `json:"srcPath,omitempty"`
 	SrcBaseVid string `json:"srcBaseVid,omitempty"`
@@ -408,6 +412,37 @@ type volLogEntry struct {
 	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
 	Holes   bool   `json:"holes,omitempty"`
 	Data    []byte `json:"data,omitempty"`
+	// StreamVid: a commit's entry that is a stream row of this version again
+	// (the sequencer stream, vol_seq.go): a mount holding that version
+	// exactly holds this one, and only relabels its copy.
+	StreamVid string `json:"streamVid,omitempty"`
+}
+
+// commitPath is where the writer's commit holds the log path p. A sub_path
+// writer's commit is rooted at its subdir: the subdir is cut off, so a path
+// is never looked up as it is in an index where a nested folder of the same
+// name could hold the same vid. ok is false for a path outside the subdir.
+func (e volLogEntry) commitPath(p string) (string, bool) {
+	if e.CommitSubPath == "" {
+		return p, true
+	}
+	rest, ok := strings.CutPrefix(p, e.CommitSubPath+"/")
+	return rest, ok && rest != ""
+}
+
+// volLogWriterEntry is the entry's version in its writer's commit index
+// (idx), found at commitPath; nil when the commit holds something else
+// there, or nothing.
+func volLogWriterEntry(ctx context.Context, idx *volimg.Index, e volLogEntry) *volimg.Entry {
+	at, under := e.commitPath(e.Path)
+	if !under {
+		return nil
+	}
+	we, ok, err := idx.Lookup(ctx, at)
+	if err != nil || !ok || volimg.VidString(we.Vid) != e.Vid {
+		return nil
+	}
+	return we
 }
 
 // inlineEntry is the writer's version an inline entry describes, as the
@@ -452,7 +487,7 @@ type volLogPage struct {
 func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPage, error) {
 	var out volLogPage
 	p := volPath("mounts/%s/log", url.PathEscape(mountID)) + fmt.Sprintf("?after=%d&limit=%d", after, volLogPageSize)
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, volLogReadTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+p, nil)
 	if err != nil {
@@ -464,14 +499,22 @@ func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPag
 		return out, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
 		return out, &httpStatusError{status: resp.StatusCode, body: string(b)}
+	}
+	if err != nil {
+		// A body cut off by the read's deadline is a read that timed out,
+		// not a malformed page.
+		return out, fmt.Errorf("read log page: %w", err)
 	}
 	return out, json.Unmarshal(b, &out)
 }
 
 const volLogPageSize = 500
+
+// volLogReadTimeout bounds one page read of the log (a variable for tests).
+var volLogReadTimeout = 15 * time.Second
 
 // volLogRunFor: a log-apply run starts no new round after this.
 const volLogRunFor = 30 * time.Second
@@ -586,6 +629,21 @@ func volLogRestore(mi vold.MountInfo) {
 
 // volLogNote records what the log did at paths of a mount.
 func volLogNote(mountID string, recs map[string]volLogRec) {
+	if len(recs) == 0 {
+		return
+	}
+	for p, r := range recs {
+		if r.op == "del" {
+			volSeqHostGone(mountID, p, r.vid)
+		} else {
+			volSeqHostNoted(mountID, p, r.vid)
+		}
+	}
+	volLogNoteRecs(mountID, recs)
+}
+
+// volLogNoteRecs keeps the records (volLogNote without telling the stream).
+func volLogNoteRecs(mountID string, recs map[string]volLogRec) {
 	if len(recs) == 0 {
 		return
 	}

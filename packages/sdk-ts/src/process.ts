@@ -890,10 +890,17 @@ export class ProcessHandle {
       if (!reader) throw new PlatinumError(0, undefined, 'process.stream: response has no body stream', 'no_stream');
       const decoder = new TextDecoder();
       let buf = '';
+      let skipLF = false;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return;
-        buf += decoder.decode(value, { stream: true });
+        const text = decoder.decode(value, { stream: true });
+        if (!text) continue;
+        // SSE accepts CR, LF and CRLF line endings. Normalize before looking
+        // for blank lines, remembering a final CR so a CRLF split between
+        // reads is one newline rather than an extra (premature) frame.
+        buf += (skipLF && text.startsWith('\n') ? text.slice(1) : text).replace(/\r\n?/g, '\n');
+        skipLF = text.endsWith('\r');
         let idx: number;
         while ((idx = buf.indexOf('\n\n')) !== -1) {
           const chunk = buf.slice(0, idx);

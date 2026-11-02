@@ -24,6 +24,11 @@ const VM = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, 
 // "failed at the guest" stay distinguishable.
 await pg`UPDATE sandboxes SET runtime='cell',    internal_ip='10.42.9.9' WHERE id=${CELL}`;
 await pg`UPDATE sandboxes SET runtime='microvm', internal_ip='10.42.9.9' WHERE id=${VM}`;
+const STOPPED = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
+// The fixture host has no agent, so the server's own background loops may mark
+// these "running" rows dead mid-run. /terminal now checks the state BEFORE the
+// upgrade, so re-assert it right before any probe that is about the gates.
+const keepRunning = () => pg`UPDATE sandboxes SET state='running' WHERE id IN (${CELL}, ${VM})`;
 
 // Credentials for the guards that exist ONLY because this path skips Hono.
 // Each is a real api_keys row: prefix is the public half, hash is sha256 of the
@@ -76,18 +81,23 @@ async function probe(id: string, label: string) {
   console.log(`PROBE ${JSON.stringify({ label, ...out })}`);
 }
 
-await probe(CELL, 'cell');
+await keepRunning();
+await probe(CELL, 'cell-ws');
+await keepRunning();
 await probe(VM, 'microvm');
 
 // The three guards that refuse BEFORE the upgrade: their answer is an HTTP
 // status, so drive them with a real upgrade request and read it directly.
-async function httpProbe(token: string, id: string, label: string) {
+async function httpProbe(token: string, id: string, label: string, upgrade = true) {
+  await keepRunning();
   const res = await fetch(`http://127.0.0.1:${srv.port}/v1/sandboxes/${id}/terminal`, {
     signal: AbortSignal.timeout(8000),
     headers: {
       authorization: `Bearer ${token}`,
-      connection: 'Upgrade', upgrade: 'websocket',
-      'sec-websocket-version': '13', 'sec-websocket-key': btoa('0123456789abcdef'),
+      ...(upgrade ? {
+        connection: 'Upgrade', upgrade: 'websocket',
+        'sec-websocket-version': '13', 'sec-websocket-key': btoa('0123456789abcdef'),
+      } : {}),
     },
   });
   // On 101 the socket is switching protocols: reading the body waits for an
@@ -102,26 +112,16 @@ await httpProbe(K.readOnly, VM, 'read-only-scope');
 await httpProbe(K.otherSbx, VM, 'object-confined');
 await httpProbe(K.writeOk, VM, 'write-scope-allowed');
 
-// Ownership is checked inside websocket.open, so it needs a real socket.
-async function wsProbeAs(token: string, id: string, label: string) {
-  const url = `ws://127.0.0.1:${srv.port}/v1/sandboxes/${id}/terminal?token=${encodeURIComponent(token)}`;
-  const out = await new Promise<{ code: number; reason: string }>((resolve) => {
-    const ws = new WebSocket(url);
-    let settled = false;
-    const done = (v: { code: number; reason: string }) => {
-      if (settled) return; settled = true; try { ws.close(); } catch {} resolve(v);
-    };
-    ws.onclose = (e: any) => done({ code: e.code, reason: e.reason ?? '' });
-    ws.onerror = () => {};
-    setTimeout(() => done({ code: -2, reason: 'timeout' }), 6000);
-  });
-  console.log(`PROBE ${JSON.stringify({ label, ...out, shell: false })}`);
-}
-
-await wsProbeAs(K.otherOrg, VM, 'cross-org');
+// Ownership, runtime and state are refused before the upgrade too, so they
+// answer with an HTTP status as well — never a 101 and a close frame.
+await httpProbe(K.writeOk, CELL, 'cell');
+await httpProbe(K.otherOrg, VM, 'cross-org');
+await httpProbe(K.writeOk, 'sbx_00000000000000000000000000', 'unknown-sandbox');
+await httpProbe(K.writeOk, STOPPED, 'stopped');
+await httpProbe(K.writeOk, VM, 'no-upgrade-header', false);
 
 await pg`DELETE FROM api_keys WHERE org_id IN (${ORG}, ${OTHER_ORG})`;
-await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${CELL}, ${VM})`;
+await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${CELL}, ${VM}, ${STOPPED})`;
 await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;
 await pg`DELETE FROM templates WHERE id = ${TPL}`;
 await pg`DELETE FROM hosts WHERE id = ${HOST}`;

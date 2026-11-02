@@ -76,6 +76,7 @@ mock.module('./commandWake', () => ({
     state.events.push('wake');
     state.wakes.push(hostId);
   },
+  waitingHostIds: () => [],
 }));
 
 mock.module('./regionSql', () => ({ regionScope: () => sql`true` }));
