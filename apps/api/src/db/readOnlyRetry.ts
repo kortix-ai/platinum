@@ -117,6 +117,88 @@ export const unsentRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
 const connectBackoff = () =>
   CONNECT_BACKOFF_MS[0] + Math.random() * (CONNECT_BACKOFF_MS[1] - CONNECT_BACKOFF_MS[0]);
 
+// HEDGE: a pure read with no answer after HEDGE_MS is sent ONCE more, and the
+// first answer wins.
+//
+// Prod 2026-11-02: 32 clusters in one day of 3+ GET /v1/sandboxes/:id answering
+// after 5-54 s in the same second, while [pool:req] SATURATED fired 0 times.
+// Not a saturated pool: ONE connection gone silent (postgres.js queues queries
+// per connection), every request routed to it waiting until the kernel's
+// retransmits met a reset (15:59:24: 54 s, then read ECONNRESET). Neither
+// statement_timeout (the server never got the query) nor TCP keepalive (the
+// socket is busy, not idle) ends that wait. A second send goes to another
+// connection — the stuck one is busy — so the answer comes in about HEDGE_MS.
+//
+// Only a pure read (re-running it changes nothing), only a top-level statement
+// (never inside a transaction, never a stream), once per query. Bounded so it
+// can never double a slow database: at most HEDGE_MAX_IN_FLIGHT at once and
+// HEDGE_PER_MINUTE a minute; past either the read just waits, as before. The
+// loser's late answer or error is swallowed and counted.
+export const HEDGE_MS = 5_000;
+export const HEDGE_MAX_IN_FLIGHT = 4;
+export const HEDGE_PER_MINUTE = 30;
+export const hedgeStats = { fired: 0, won: 0, skipped: 0 };
+let hedge = { ms: HEDGE_MS, maxInFlight: HEDGE_MAX_IN_FLIGHT, perMinute: HEDGE_PER_MINUTE };
+let hedgesInFlight = 0;
+let hedgeWindow = { start: 0, count: 0 };
+/** Tests only: shorter waits and smaller caps. */
+export function _setHedgeForTests(o: Partial<typeof hedge> | null): void {
+  hedge = o ? { ...hedge, ...o } : { ms: HEDGE_MS, maxInFlight: HEDGE_MAX_IN_FLIGHT, perMinute: HEDGE_PER_MINUTE };
+  hedgesInFlight = 0;
+  hedgeWindow = { start: 0, count: 0 };
+  hedgeStats.fired = hedgeStats.won = hedgeStats.skipped = 0;
+}
+
+function hedgeAllowed(now: number): boolean {
+  if (now - hedgeWindow.start >= 60_000) hedgeWindow = { start: now, count: 0 };
+  return hedgesInFlight < hedge.maxInFlight && hedgeWindow.count < hedge.perMinute;
+}
+
+// `pure` is asked only when the timer fires: rendering the statement's text on
+// the happy path is the cost the lazy label above exists to avoid.
+function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => boolean): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t0 = Date.now();
+    let settled = false;
+    let second: Promise<T> | null = null;
+    let firstError: unknown = undefined;
+    let firstFailed = false;
+    let secondFailed = false;
+    const win = (v: T, byHedge: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (byHedge) {
+        hedgeStats.won++;
+        console.warn(`[db.hedge] ${label(what)} had no answer in ${hedge.ms}ms; the re-sent read answered after ` +
+          `${Date.now() - t0}ms (fired=${hedgeStats.fired}, won=${hedgeStats.won}, skipped=${hedgeStats.skipped})`);
+      }
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      if (!pure()) return;
+      const now = Date.now();
+      if (!hedgeAllowed(now)) { hedgeStats.skipped++; return; }
+      hedgesInFlight++; hedgeWindow.count++; hedgeStats.fired++;
+      second = attempt();
+      second.then((v) => win(v, true), (e) => {
+        secondFailed = true;
+        // Both failed: the first's error is the one the caller would have seen.
+        if (!settled && firstFailed) { settled = true; reject(firstError ?? e); }
+      }).finally(() => { hedgesInFlight--; });
+    }, hedge.ms);
+    (timer as any).unref?.();
+    attempt().then((v) => win(v, false), (e) => {
+      if (settled) return;
+      if (second && !secondFailed) { firstFailed = true; firstError = e; return; }   // the re-sent read may still answer
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+
 // A statement whose re-run changes nothing. Locking reads, sequence calls,
 // advisory locks, NOTIFY and SELECT INTO are excluded.
 export function isPureRead(text: string): boolean {
@@ -316,7 +398,9 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
   q.start = () => {
     if (started) return;
     started = true;
-    retrying(() => build(), what, text && (() => isPureRead(text()))).then(resolve, reject);
+    const pure = text && (() => isPureRead(text()));
+    const attempt = () => retrying(() => build(), what, pure);
+    (pure ? hedged(attempt, what, pure) : attempt()).then(resolve, reject);
   };
   for (const m of REPLAYABLE) q[m] = () => (chain.push(m), q);
   for (const m of STREAMING) q[m] = (...a: any[]) => (live ??= build())[m](...a);

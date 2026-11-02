@@ -6,7 +6,10 @@
 // cannot be re-executed), which is why the retry must rebuild per attempt.
 
 import { test, expect, describe, beforeEach } from 'bun:test';
-import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS, DROP_ATTEMPTS, droppedReadRetryStats, isPureRead } from './readOnlyRetry';
+import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS, DROP_ATTEMPTS, droppedReadRetryStats, isPureRead, hedgeStats, _setHedgeForTests } from './readOnlyRetry';
+
+/** A plan entry that answers `value` after `ms` (Infinity: never — a query on a silent connection). */
+class Later { constructor(public ms: number, public value: unknown) {} }
 
 /** SQLSTATE 25006 exactly as postgres.js surfaces it — verified against a real
  *  PostgreSQL 16: PostgresError, code is the STRING '25006', message from
@@ -34,6 +37,11 @@ function fakeClient(plan: unknown[]) {
         // LAZY: work happens here, not at construction.
         calls.executed++;
         const next = plan.shift();
+        if (next instanceof Later) {
+          return new Promise((r, j) => {
+            if (Number.isFinite(next.ms)) setTimeout(() => (next.value instanceof Error ? j(next.value) : r({ value: next.value, mode })), next.ms);
+          }).then(res, rej);
+        }
         return next instanceof Error
           ? Promise.resolve().then(() => { throw next; }).then(res, rej)
           : Promise.resolve({ value: next, mode }).then(res, rej);
@@ -426,4 +434,71 @@ describe('a dropped connection under a READ ONLY transaction', () => {
     expect((calls as any).statements).toEqual([SET_RO, 'select ?']);
   });
 
+});
+
+describe('a pure read stuck on a silent connection is re-sent once', () => {
+  const quiet = async (f: () => any): Promise<any> => {
+    const warn = console.warn; console.warn = () => {};
+    try { return await f(); } finally { console.warn = warn; }
+  };
+  const settle = (p: Promise<any>, ms: number) => Promise.race([p.then((v) => ({ v }), (e) => ({ e })), Bun.sleep(ms).then(() => 'pending' as const)]);
+  beforeEach(() => _setHedgeForTests({ ms: 30, maxInFlight: 4, perMinute: 30 }));
+
+  test('the first send never answers: the re-sent read answers after the hedge delay', async () => {
+    const { sql, calls } = wrap([new Later(Infinity, 'never'), 'rows']);
+    const t0 = Date.now();
+    const out = await quiet(() => sql`SELECT * FROM sandboxes WHERE id = ${'sbx_1'}`);
+    expect(out.value).toBe('rows');
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(25);
+    expect(calls.executed).toBe(2);
+    expect([hedgeStats.fired, hedgeStats.won]).toEqual([1, 1]);
+  });
+
+  test('a read that answers in time is sent once', async () => {
+    const { sql, calls } = wrap([new Later(5, 'fast')]);
+    expect((await sql`SELECT 1`).value).toBe('fast');
+    await Bun.sleep(60);
+    expect(calls.executed).toBe(1);
+    expect(hedgeStats.fired).toBe(0);
+  });
+
+  test('a write is never re-sent, however long it waits', async () => {
+    const { sql, calls } = wrap([new Later(Infinity, 'never'), 'ok']);
+    expect(await settle(sql`UPDATE sandboxes SET name = ${'x'} WHERE id = ${'sbx_1'}`, 150)).toBe('pending');
+    expect(calls.executed).toBe(1);
+    expect(hedgeStats.fired).toBe(0);
+  });
+
+  test('a locking read is not a pure read and is never re-sent', async () => {
+    const { sql, calls } = wrap([new Later(Infinity, 'never'), 'ok']);
+    expect(await settle(sql`SELECT * FROM sandboxes WHERE id = ${'sbx_1'} FOR UPDATE`, 150)).toBe('pending');
+    expect(calls.executed).toBe(1);
+  });
+
+  test('the cap: past maxInFlight a stuck read waits as before', async () => {
+    _setHedgeForTests({ ms: 30, maxInFlight: 1, perMinute: 30 });
+    const a = wrap([new Later(Infinity, 'never'), new Later(Infinity, 'never too')]);
+    const b = wrap([new Later(Infinity, 'never'), 'rows']);
+    const pa = a.sql`SELECT 1`;
+    const pb = b.sql`SELECT 2`;
+    expect(await settle(pa, 80)).toBe('pending');      // a's hedge is the one in flight, and hangs too
+    expect(await settle(pb, 80)).toBe('pending');      // b was not allowed one
+    expect([hedgeStats.fired, hedgeStats.skipped]).toEqual([1, 1]);
+    expect(b.calls.executed).toBe(1);
+  });
+
+  test('the first send fails after the hedge started: the re-sent read still answers', async () => {
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    // attempt 1: fails at 60 ms (DROP retry would re-run it too), the hedge (attempt 2) answers at 40 ms.
+    const { sql } = wrap([new Later(60, reset), new Later(10, 'rows'), 'later']);
+    expect((await quiet(() => sql`SELECT 3`)).value).toBe('rows');
+  });
+
+  test('both sends fail: the caller sees the error, nothing hangs', async () => {
+    const dup = Object.assign(new Error('relation "nope" does not exist'), { code: '42P01' });
+    const { sql } = wrap([new Later(50, dup), new Later(10, dup)]);
+    const r = await settle(sql`SELECT * FROM nope`, 500);
+    expect(r).not.toBe('pending');
+    expect((r as any).e.code).toBe('42P01');
+  });
 });
