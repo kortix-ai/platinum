@@ -150,6 +150,15 @@ export type SubmitArgs = {
    */
   foreignOnly?: boolean;
   /**
+   * With foreignOnly: the commit holds no copy, only the mount's own folders'
+   * times (a drive mount's commit taken while a sync's copies were staged,
+   * or after a temp file was made and removed). Settled like a foreign-only
+   * commit as a side commit, but taken onto the head when its base is the
+   * head and nothing is queued: there it is the mount's own change, and a
+   * side commit would leave the mount's base behind the head for good.
+   */
+  foldersOnly?: boolean;
+  /**
    * The commit's file index is its base's: every path is as the base has it,
    * and what moved is filesystem metadata alone (a mount or an unmount
    * rewrites ext4's superblock and journal). A merge of it would change
@@ -616,6 +625,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   let clamped: { declared: string; used: string } | null = null;
   let droppedCopies = 0;
   let foreignOnly = false;
+  let foldersOnly = false;
   let unchanged = false;
   let queuedUnsettled = false; // the side commit's job was queued to run
   // A fast commit whose file index is the head's it replaced: the head it
@@ -668,7 +678,11 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     ]);
     if (authorize) args = { ...argsIn, ...authorize.decide(auth as any[]), authorize: undefined };
     subPath = args.subPath ?? '';
-    foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    // A sole writer (a root disk, an exclusive mount) is never merged: its
+    // commit only moves the head forward, so foreign-only means nothing for it.
+    const sole = !!root && !!args.mountId && root.id === args.mountId;
+    foreignOnly = args.foreignOnly === true && !sole && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    foldersOnly = foreignOnly && args.foldersOnly === true;
     // A commit that carries removed copies has a change its image cannot show.
     unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
@@ -693,10 +707,12 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     checkRootWriter(root, vol, args);
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the
-    // writer was mounted (the create refuses that, so this is a race) or a
-    // foreign-only commit would make one; the commit is refused and retried
-    // (5xx: vold keeps the writes and tries again), never queued.
-    if (root?.exclusive && (busy || args.foreignOnly === true)) {
+    // writer was mounted (the create refuses that, so this is a race) would
+    // make one; the commit is refused and retried (5xx: vold keeps the writes
+    // and tries again), never queued. Its foreign-only flag is ignored above:
+    // a root disk of a drive-mode volume reported one (its own folders'
+    // times), and the side commit it made fenced every later commit.
+    if (root?.exclusive && busy) {
       throw new VolConflict(503, 'merge_pending', 'this volume has one writer and a merge is still queued on it; the commit is retried', { retryable: true, retry_after: 5 });
     }
     if (args.requireActiveIntent && args.intentId) {
@@ -726,7 +742,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // A commit naming copies its mount removed carries a change its image
     // cannot show: it is never foreign-only.
     const carries = removed.length > 0;
-    foreignOnly = args.foreignOnly === true && !carries;
+    foreignOnly = foreignOnly && !carries;
+    foldersOnly = foldersOnly && !carries;
     if (args.requireHead && (vol.headCommitId !== args.baseCommitId || busy || subPath !== '')) {
       throw new VolConflict(409, 'head_moved', 'the volume head moved past this commit\'s base', { head_commit_id: vol.headCommitId });
     }
@@ -772,7 +789,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // server runs them in that order.
     const writes: Array<PromiseLike<unknown>> = [];
     let out: SubmitResult;
-    if (vol.headCommitId === baseId && !busy && subPath === '' && !foreignOnly) {
+    if (vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly)) {
       const seq = Number(vol.commitSeq) + 1;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
