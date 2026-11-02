@@ -376,6 +376,15 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Minute)
 	defer cancel()
 	t0 := time.Now()
+	// The commit's index.bin is named by the commit alone: one the control
+	// plane already took (this job's earlier process reported it before a
+	// restart or host roll, or another host's volume.index did) is never
+	// written over by these bytes, which a build of other folder vids or
+	// another base makes different. Asked first, so an indexed commit costs
+	// no build.
+	if done, err := d.endIfIndexed(ctx, j, ""); done || err != nil {
+		return err
+	}
 	img, _, err := d.loadImage(ctx, j.Org, j.VolumeID, j.Ref)
 	if err != nil {
 		return fmt.Errorf("load image: %w", err)
@@ -408,19 +417,6 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		return fmt.Errorf("index: %w", err)
 	}
 	indexSha := sum(idx.Root).String()
-	// The commit's index.bin is named by the commit alone: one the control
-	// plane already took (this job's earlier process reported it, or another
-	// host's volume.index did) is never written over by these bytes, which a
-	// build of other folder vids or another base makes different.
-	if rec, err := d.indexedAlready(ctx, j); err != nil {
-		return err
-	} else if rec != nil {
-		if rec.IndexSha != indexSha {
-			log.Printf("[vold] late index %s of %s: already indexed as %s; this build's %s is dropped", j.Ref.CommitID, j.VolumeID, rec.IndexSha, indexSha)
-		}
-		d.finishIndexed(j, *rec)
-		return nil
-	}
 	if !idx.RootStored {
 		objs := make([]MetaObject, 0, len(idx.Pages))
 		for _, p := range idx.Pages {
@@ -429,6 +425,11 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		idx.Pages = nil
 		if err := d.uploadMeta(ctx, j.Org, j.VolumeID, j.Ref.CommitID, objs); err != nil {
 			return fmt.Errorf("store index pages: %w", err)
+		}
+		// Looked up again right before the root goes over the commit's
+		// key: another host may have indexed it while this one built.
+		if done, err := d.endIfIndexed(ctx, j, indexSha); done || err != nil {
+			return err
 		}
 		// The root after its pages: the control plane takes the report only
 		// of the index.bin stored (hostCommitIndexed).
@@ -466,6 +467,20 @@ func (d *Daemon) finishIndexed(j *indexJob, ref CommitRef) {
 	d.noteIndexed(j.VolumeID, ref)
 }
 
+// endIfIndexed ends j on the commit's recorded index when the control plane
+// already has one (done). built is this job's index sha, if built yet.
+func (d *Daemon) endIfIndexed(ctx context.Context, j *indexJob, built string) (bool, error) {
+	rec, err := d.indexedAlready(ctx, j)
+	if err != nil || rec == nil {
+		return false, err
+	}
+	if built != "" && rec.IndexSha != built {
+		log.Printf("[vold] late index %s of %s: already indexed as %s; this build's %s is dropped", j.Ref.CommitID, j.VolumeID, rec.IndexSha, built)
+	}
+	d.finishIndexed(j, *rec)
+	return true, nil
+}
+
 // indexedAlready is the commit's recorded ref when the control plane already
 // has an index for it, else nil. A control plane that cannot say (no lookup,
 // or a refusal) is nil too: the report decides as before.
@@ -476,7 +491,7 @@ func (d *Daemon) indexedAlready(ctx context.Context, j *indexJob) (*CommitRef, e
 	}
 	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	ref, err := lc.LookupCommit(lctx, j.VolumeID, j.MountID, j.Ref.CommitID)
+	ref, err := lc.LookupCommit(lctx, j.VolumeID, j.MountID, j.Ref.CommitID, false)
 	if err == nil {
 		if ref != nil && ref.IndexSha != "" {
 			return ref, nil

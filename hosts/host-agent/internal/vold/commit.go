@@ -1206,7 +1206,7 @@ func (m *Mount) lookupLanded(ctx context.Context, st mountState, commitID string
 	}
 	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ref, err := lc.LookupCommit(lctx, st.VolumeID, st.MountID, commitID)
+	ref, err := lc.LookupCommit(lctx, st.VolumeID, st.MountID, commitID, false)
 	if err == nil {
 		return ref, nil
 	}
@@ -1228,9 +1228,9 @@ func cpCannotLookUp(err error) bool {
 }
 
 // refreshBaseIndex takes the base commit's recorded index sha when the one
-// the mount holds no longer loads: the control plane repaired the commit's
-// row to the index.bin it stores (vol/indexRepair.ts), and every try would
-// otherwise fail on the base index. Only the index sha of the same image is
+// the mount holds no longer loads: the lookup (verify) has the control plane
+// repair the commit's row to the index.bin it stores first
+// (vol/indexRepair.ts), and every try would otherwise fail on the base index. Only the index sha of the same image is
 // taken; the next try deltas from it.
 func (m *Mount) refreshBaseIndex(ctx context.Context, st mountState, idxErr error) {
 	if idxErr == nil || st.BaseRef.IndexSha == "" || st.BaseRef.CommitID == "" || !strings.Contains(idxErr.Error(), "index.bin sha mismatch") {
@@ -1242,7 +1242,7 @@ func (m *Mount) refreshBaseIndex(ctx context.Context, st mountState, idxErr erro
 	}
 	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	ref, err := lc.LookupCommit(lctx, st.VolumeID, st.MountID, st.BaseRef.CommitID)
+	ref, err := lc.LookupCommit(lctx, st.VolumeID, st.MountID, st.BaseRef.CommitID, true)
 	if err != nil || ref == nil || ref.ImageSha != st.BaseRef.ImageSha || ref.IndexSha == "" || ref.IndexSha == st.BaseRef.IndexSha {
 		return
 	}
@@ -1853,11 +1853,19 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	imageSha := sum(imgJSON).String()
 	tCompose := time.Since(t0)
 	// The commit landed already, of this image: it keeps the index it was
-	// recorded with (lookupLanded). Another image (a retry over another
-	// base) is tried as before.
+	// recorded with (lookupLanded). Of another image it writes nothing: its
+	// image.json and index.bin, at the commit's own keys, would go over the
+	// recorded ones, and the control plane answers the submit from the row
+	// (it never compares the image), so every load of the commit failed.
+	// The try fails before any of its commit files is stored, and alerts.
 	keepRecorded := recorded != nil && recorded.ImageSha == imageSha
 	if recorded != nil && !keepRecorded {
-		log.Printf("[vold] %s commit %s: recorded with image %s, this try composed %s", m.key(), e.commitID, recorded.ImageSha, imageSha)
+		upCancel()
+		wg.Wait()
+		err := fmt.Errorf("commit %s was recorded with image %s, this try composed %s: its files are not written over the recorded ones",
+			e.commitID, recorded.ImageSha, imageSha)
+		m.d.alert("vold.commit_recorded_other_image", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "commitId": e.commitID})
+		return failIntent(err)
 	}
 	// The hint for the next mounts of this commit (boottrace.go): stored
 	// while the blocks upload, so that it is usually there when the commit

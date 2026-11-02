@@ -201,3 +201,56 @@ dbTest('a merge failed on a mismatched index repairs it and goes back uncharged'
   expect(j!.state).not.toBe('failed');
   expect(j!.attempts).toBe(2);
 });
+
+dbTest('a host\'s flush report never drops the held image.json for other bytes stored', async () => {
+  const { hostReportedMetaFlushed } = await import('./meta');
+  const oldRoot = root(pageOf('old'));
+  const v = await volume({ recorded: oldRoot, stored: oldRoot, flushed: false });
+  await pg`INSERT INTO volume_commit_meta (commit_id, volume_id, org_id, kind, sha, body)
+           VALUES (${v.c}, ${v.id}, ${orgId}, 'image', ${sha(image)}, ${Buffer.from(image)})`;
+  store.set(`${dir(v.id, v.c)}image.json`, new TextEncoder().encode('{"v":1,"another":"image"}'));
+  expect(await hostReportedMetaFlushed({ id: v.c, volumeId: v.id, orgId })).toBe(false);
+  store.set(`${dir(v.id, v.c)}image.json`, image);
+  expect(await hostReportedMetaFlushed({ id: v.c, volumeId: v.id, orgId })).toBe(true);
+});
+
+dbTest('a lookup with verify repairs the commit first and answers the repaired index', async () => {
+  const { hostLookupCommit } = await import('./hostApi');
+  const oldRoot = root(pageOf('old'));
+  const newRoot = root(pageOf('verify'));
+  const v = await volume({ recorded: oldRoot, stored: newRoot, pages: [pageOf('verify')] });
+  const plain = await hostLookupCommit(hostId, v.c, { volumeId: v.id });
+  expect((plain.body as any).commit.indexSha).toBe(sha(oldRoot));
+  const r = await hostLookupCommit(hostId, v.c, { volumeId: v.id, verify: true });
+  expect((r.body as any).commit.indexSha).toBe(sha(newRoot));
+  expect((await indexOf(v.c)).index_sha).toBe(sha(newRoot));
+});
+
+dbTest('a late index report that lost the row to another is told so (index_settled)', async () => {
+  const { hostCommitIndexed } = await import('./hostApi');
+  const mine = root(pageOf('mine'));
+  const theirs = root(pageOf('theirs'));
+  const v = await volume({ recorded: null, stored: mine });
+  // Another report takes the row between this one's check and its update.
+  const { db } = await import('../db/client');
+  const { volumeCommits } = await import('../db/schema');
+  const { eq } = await import('drizzle-orm');
+  const orig = db.update.bind(db);
+  let raced = false;
+  (db as any).update = (t: any) => {
+    if (t === volumeCommits && !raced) {
+      raced = true;
+      return { set: () => ({ where: () => ({ returning: async () => {
+        await orig(volumeCommits).set({ indexSha: sha(theirs) }).where(eq(volumeCommits.id, v.c));
+        return [];
+      } }) }) };
+    }
+    return orig(t);
+  };
+  try {
+    const r = await hostCommitIndexed(hostId, v.c, { volumeId: v.id, indexSha: sha(mine), logicalBytes: 1, fileCount: 1 });
+    expect([r.status, (r.body as any).code]).toEqual([409, 'index_settled']);
+  } finally {
+    (db as any).update = orig;
+  }
+});

@@ -14,6 +14,17 @@
 // the row's image), the root parses, and every page it names is stored. A
 // commit whose index the control plane still holds inline is flushed instead:
 // those are the recorded bytes. Anything else is left as it is.
+//
+// The root names no image, so "of the same image" rests on image.json and on
+// this: nothing stores an index.bin of another image under a recorded commit.
+// Its writers are a commit's own tries (a retry of a recorded commit writes
+// no commit file at all unless it composed the recorded image: vold
+// commitEpochFinish, keepRecorded), the late index (built from the recorded
+// ref's image, and ended without a write once the row has an index:
+// asyncindex.go endIfIndexed), the host's flush of a try's inline metadata
+// (saved only by a try that passed the same check), and this control plane's
+// own flush (the held bytes, verified against the row). The gateway's commits
+// and the fork, restore and seed copies each write a new commit id's files.
 import { createHash } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';

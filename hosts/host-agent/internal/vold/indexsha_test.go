@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -13,8 +15,10 @@ import (
 // buildIndex is a file index whose bytes depend on the build's folder-vid
 // policy, as two host-agent builds of the same image differ.
 type buildIndex struct {
-	mu     sync.Mutex
-	policy string
+	mu      sync.Mutex
+	policy  string
+	builds  int
+	onBuild func(IndexReq) // called as a build starts, when set
 }
 
 func (x *buildIndex) set(p string) {
@@ -25,8 +29,12 @@ func (x *buildIndex) set(p string) {
 
 func (x *buildIndex) Build(_ context.Context, r IndexReq) (IndexResult, error) {
 	x.mu.Lock()
-	p := x.policy
+	p, hook := x.policy, x.onBuild
+	x.builds++
 	x.mu.Unlock()
+	if hook != nil {
+		hook(r)
+	}
 	page := []byte("PTVP page of " + r.CommitID + " vids=" + p)
 	return IndexResult{Root: []byte("PTVI root of " + r.CommitID + " vids=" + p), Pages: [][]byte{page}, FileCount: 3, LogicalBytes: 12}, nil
 }
@@ -73,7 +81,7 @@ func (c *recordingCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitResp
 	return resp, err
 }
 
-func (c *recordingCP) LookupCommit(_ context.Context, _, _, commitID string) (*CommitRef, error) {
+func (c *recordingCP) LookupCommit(_ context.Context, _, _, commitID string, _ bool) (*CommitRef, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lookups++
@@ -353,4 +361,137 @@ func (x *baseLoadingIndex) Build(ctx context.Context, r IndexReq) (IndexResult, 
 		}
 	}
 	return x.inner.Build(ctx, r)
+}
+
+// A retry that composes another image than the one recorded (a try over
+// another base) writes none of the commit's files: image.json and index.bin
+// stay the recorded ones, nothing is submitted, and the try fails.
+func TestRetryOfAnotherImageWritesNoCommitFile(t *testing.T) {
+	for _, inline := range []bool{false, true} {
+		name := "s3"
+		if inline {
+			name = "inline"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m, cp, idx, objs := newHandoffMount(t, inline)
+			var alerts []string
+			m.d.cfg.Alert = func(err error, tags map[string]string) { alerts = append(alerts, tags["where"]) }
+			if err := m.writeAt(ctx, bytes.Repeat([]byte{'a'}, 4096), BlockSize); err != nil {
+				t.Fatal(err)
+			}
+			e := takeEpoch(t, m)
+			cp.loseNext = true
+			if _, err := m.commitEpoch(ctx, e); err == nil {
+				t.Fatal("the try whose answer was lost succeeded")
+			}
+			if inline {
+				m.d.dropMetaPending(e.commitID)
+			}
+			// What the row recorded: another image of the same commit id.
+			other := sum([]byte("another image")).String()
+			cp.mu.Lock()
+			row := cp.rows[e.commitID]
+			row.ImageSha = other
+			cp.rows[e.commitID] = row
+			cp.mu.Unlock()
+			objs.mu.Lock()
+			before := map[string]string{}
+			for _, f := range []string{"image.json", "index.bin"} {
+				if b, ok := objs.m[e.commitID+"/"+f]; ok {
+					before[f] = sum(b).String()
+				}
+			}
+			puts := objs.puts
+			objs.mu.Unlock()
+			subs := len(cp.subs)
+
+			idx.set("new")
+			e.dropIndex()
+			if _, err := m.commitEpoch(ctx, e); err == nil || !strings.Contains(err.Error(), "recorded with image") {
+				t.Fatalf("commit: %v, want the recorded image refused", err)
+			}
+			objs.mu.Lock()
+			for _, f := range []string{"image.json", "index.bin"} {
+				got := ""
+				if b, ok := objs.m[e.commitID+"/"+f]; ok {
+					got = sum(b).String()
+				}
+				if got != before[f] {
+					t.Errorf("%s went from %q to %q", f, before[f], got)
+				}
+			}
+			if objs.puts != puts {
+				t.Errorf("%d metadata objects stored by the refused try", objs.puts-puts)
+			}
+			objs.mu.Unlock()
+			if len(cp.subs) != subs {
+				t.Errorf("the refused try submitted")
+			}
+			if _, err := os.Stat(m.d.metaPendingPath(e.commitID)); err == nil {
+				t.Errorf("the refused try left inline metadata to flush")
+			}
+			if len(alerts) == 0 || alerts[0] != "vold.commit_recorded_other_image" {
+				t.Errorf("alerts %v", alerts)
+			}
+		})
+	}
+}
+
+// A late index the control plane took while this job built (another host's
+// volume.index) is not written over: the job looks again before the root.
+func TestLateIndexIndexedWhileBuildingKeepsTheRecordedIndex(t *testing.T) {
+	ctx := context.Background()
+	m, cp, idx, objs := newHandoffMount(t, false)
+	m.st.Policy.AsyncIndex = true
+	m.d.idxManual = true
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'a'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.CommitID
+	other := []byte("PTVI root of " + id + " vids=other host")
+	idx.mu.Lock()
+	idx.onBuild = func(IndexReq) {
+		_ = objs.PutCommitFile(ctx, "org", "vol_fast", id, "index.bin", other)
+		_ = cp.CommitIndexed(ctx, id, IndexReport{VolumeID: "vol_fast", IndexSha: sum(other).String()})
+	}
+	idx.mu.Unlock()
+	drainIndex(t, m.d)
+	loadsAt(t, objs, cp, id)
+	if cp.row(id).IndexSha != sum(other).String() {
+		t.Fatalf("row %s, want the other host's", cp.row(id).IndexSha)
+	}
+}
+
+// A late index already taken costs no build.
+func TestLateIndexOfAnIndexedCommitBuildsNothing(t *testing.T) {
+	ctx := context.Background()
+	m, cp, idx, objs := newHandoffMount(t, false)
+	m.st.Policy.AsyncIndex = true
+	m.d.idxManual = true
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'a'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRoot := []byte("PTVI root of " + res.CommitID + " vids=old")
+	_ = objs.PutCommitFile(ctx, "org", "vol_fast", res.CommitID, "index.bin", oldRoot)
+	if err := cp.CommitIndexed(ctx, res.CommitID, IndexReport{VolumeID: "vol_fast", IndexSha: sum(oldRoot).String()}); err != nil {
+		t.Fatal(err)
+	}
+	idx.mu.Lock()
+	n := idx.builds
+	idx.mu.Unlock()
+	drainIndex(t, m.d)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.builds != n {
+		t.Fatalf("%d builds for a commit already indexed", idx.builds-n)
+	}
 }

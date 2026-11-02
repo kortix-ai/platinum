@@ -542,7 +542,7 @@ export async function hostMetaFlushed(hostId: string, commitId: string): Promise
   } catch (e) { return fail(e); }
 }
 
-const LookupBody = z.object({ volumeId: z.string().min(1).max(64), mountId: z.string().max(64).optional() });
+const LookupBody = z.object({ volumeId: z.string().min(1).max(64), mountId: z.string().max(64).optional(), verify: z.boolean().optional() });
 
 /**
  * POST /vol/commits/:id/lookup: what the control plane recorded for a commit
@@ -551,8 +551,9 @@ const LookupBody = z.object({ volumeId: z.string().min(1).max(64), mountId: z.st
  * the commit's index.bin, whose key is the commit's alone: a retry by another
  * build indexes the same image into other bytes, and stored over the
  * recorded index it failed every load of the commit (vold lookupLanded).
- * Asked also before a late index is stored, and for a base whose index no
- * longer loads (repaired: vol/indexRepair.ts).
+ * Asked also before a late index is stored, and with verify for a base whose
+ * index no longer loads: the commit is repaired first (vol/indexRepair.ts),
+ * so a single writer's or a reopened mount's base heals without a merge.
  */
 export async function hostLookupCommit(hostId: string, commitId: string, raw: unknown): Promise<HostReply> {
   try {
@@ -569,8 +570,12 @@ export async function hostLookupCommit(hostId: string, commitId: string, raw: un
       const held = await authority(hostId, b.volumeId, b.mountId || null).catch(() => null);
       if (!held && !(await commitAuthority(hostId, commitId)).ok) return deny('this host is not on the volume\'s object store');
     }
-    const c = await commitById(commitId);
+    let c = await commitById(commitId);
     if (!c || c.volumeId !== b.volumeId) return notFound;
+    if (b.verify) {
+      const { repairIndexSha } = await import('./indexRepair');
+      if (['repaired', 'flushed'].includes(await repairIndexSha(c.id).catch(() => 'skipped'))) c = (await commitById(commitId)) ?? c;
+    }
     return ok({ commit: { ...refOf(c), subPath: c.subPath ?? '' } });
   } catch (e) { return fail(e); }
 }
@@ -624,7 +629,11 @@ export async function hostCommitIndexed(hostId: string, commitId: string, raw: u
     const stats = { ...(commit.stats as Record<string, unknown> ?? {}), changed_paths: b.changedPaths, deleted_paths: b.deletedPaths, index_late: true };
     const [row] = await db.update(volumeCommits).set({ indexSha: b.indexSha, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats })
       .where(and(eq(volumeCommits.id, commitId), isNull(volumeCommits.indexSha))).returning();
-    if (!row) return ok({ indexed: true }); // a concurrent report took it
+    if (!row) {
+      // A concurrent report took the row: this one is answered by what it took.
+      const now = await commitById(commitId);
+      return now?.indexSha === b.indexSha ? ok({ indexed: true }) : { status: 409, body: { error: 'the commit already has an index', code: 'index_settled' } };
+    }
     // The head's usage follows its newest indexed commit.
     await db.update(volumes).set({ logicalBytes: b.logicalBytes, fileCount: b.fileCount })
       .where(and(eq(volumes.id, row.volumeId), eq(volumes.headCommitId, row.id)));
