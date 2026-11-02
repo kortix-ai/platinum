@@ -190,6 +190,7 @@ dbTest('an rmdir racing another writer\'s create beneath it: at most one is serv
     const rs = await rows(v.id);
     const rmRow = rs.find((x: any) => x.op === 'rmdir');
     const fRow = rs.find((x: any) => x.path === 'd/f');
+    if (!rmRow || !fRow) throw new Error(`rows missing: ${JSON.stringify(rs)}`);
     if (!rmRow.contested && !fRow.contested) bad++;
   }
   expect(bad).toBe(0);
