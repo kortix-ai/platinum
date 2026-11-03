@@ -233,24 +233,67 @@ export async function mountImagePins(volumeId: string, now = Date.now()): Promis
 /** Ids one retention UPDATE names: a busy volume holds tens of thousands of commits, and a statement binds at most 65,535 parameters. */
 const RETENTION_UPDATE_BATCH = 5000;
 
+/**
+ * The statement timeout of a volume's retention read (milliseconds), in place
+ * of the server's 30 s. The read takes every unpurged commit of the volume:
+ * on prod 2026-11-03, 145,497 for the largest (7,124 of them unexpired, the
+ * rest waiting out the 48 h trash window), 5.0 s cold with nothing else
+ * running (read-only EXPLAIN ANALYZE: 12,839 buffers from disk, 10,768 heap
+ * fetches for pages the last pass's expires and purges had touched). Inside
+ * an hourly pass it took 25-35 s, so on five passes in a row (08:32-12:50) it
+ * hit the 30 s timeout, the volume was skipped, and its expiry backlog grew
+ * by an hour each time (47,266 commits expired at once at 10:41).
+ */
+export const RETENTION_READ_TIMEOUT_MS = 90_000;
+
 /** ONE volume's retention: expire what fell out of it, revive what a new pin holds. Returns how many it expired. */
 export async function retainVolume(volumeId: string, now: number, opts: { keepLast: number; days: number }): Promise<number> {
-  // volume_commits_retention_idx covers this read (index-only).
-  const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
-    createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
-    .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
-  const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
-    await pinnedCommitIds(volumeId), now, opts);
-  const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
-  const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
-  for (let i = 0; i < toExpire.length; i += RETENTION_UPDATE_BATCH) {
-    await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
+  // Which statement failed and how long in, on the error: runRetention names
+  // both, as a skipped volume's warn line used to name neither.
+  let step = 'read';
+  const t0 = Date.now();
+  try {
+    // volume_commits_retention_idx covers this read (index-only). Its own
+    // transaction: the SET LOCAL is sent first and the read pipelined behind
+    // it, so it costs no round trip of its own. Never a top-level read either,
+    // which the hedge (db/readOnlyRetry.ts) re-sent at 5 s, so the slowest
+    // volume's read ran twice, each copy slowing the other.
+    const rows = await db.transaction(async (tx) => {
+      const set = tx.execute(sql`SET LOCAL statement_timeout = ${sql.raw(String(RETENTION_READ_TIMEOUT_MS))}`).then(() => undefined);
+      const read = tx.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
+        createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
+        .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
+      return (await Promise.all([set, read]))[1];
+    });
+    step = 'pins';
+    const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
+      await pinnedCommitIds(volumeId), now, opts);
+    const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
+    const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
+    step = 'expire';
+    for (let i = 0; i < toExpire.length; i += RETENTION_UPDATE_BATCH) {
+      await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
+    }
+    step = 'revive';
+    for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
+      await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
+    }
+    return toExpire.length;
+  } catch (e) {
+    if (e && typeof e === 'object') Object.assign(e, { retentionStep: step, retentionMs: Date.now() - t0 });
+    throw e;
   }
-  for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
-    await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
-  }
-  return toExpire.length;
 }
+
+/** One skipped volume, for the pass's warn line: which, at which step, how long in, and why. */
+export function retentionFailureLine(volumeId: string, e: any): string {
+  const at = typeof e?.retentionStep === 'string' ? ` at ${e.retentionStep}` : '';
+  const ms = Number.isFinite(e?.retentionMs) ? ` after ${e.retentionMs} ms` : '';
+  return `${volumeId}${at}${ms}: ${e?.message ?? String(e)}`;
+}
+
+/** How many skipped volumes the warn line names; the count covers the rest. */
+const RETENTION_FAILURES_NAMED = 3;
 
 /** Expire what fell out of retention, revive what a new pin holds, purge what expired 48 h ago. */
 export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
@@ -260,7 +303,7 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   const vols = await db.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
   let expired = 0;
   const failed: string[] = [];
-  let firstError = '';
+  const named: string[] = [];
   // Volumes are independent; eight at a time keeps an hourly pass over
   // thousands of volumes to minutes without crowding the pool. A volume that
   // fails costs only itself: one that threw used to abort the whole pass
@@ -268,9 +311,15 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   // out on every attempt, so nothing anywhere was purged for 2.3 days.
   await eachLimit(vols, 8, async (v) => {
     try { expired += await retain(v.id, now, { keepLast, days }); }
-    catch (e: any) { failed.push(v.id); firstError ||= e?.message ?? String(e); }
+    catch (e: any) {
+      failed.push(v.id);
+      if (named.length < RETENTION_FAILURES_NAMED) named.push(retentionFailureLine(v.id, e));
+    }
   });
-  if (failed.length) console.warn(`[vol] retention: ${failed.length} of ${vols.length} volume(s) skipped this pass, first error: ${firstError}`);
+  if (failed.length) {
+    const more = failed.length > named.length ? `; ${failed.length - named.length} more` : '';
+    console.warn(`[vol] retention: ${failed.length} of ${vols.length} volume(s) skipped this pass: ${named.join('; ')}${more}`);
+  }
   // A failed volume may not have revived a commit a new pin holds, and the
   // purge does not look at pins: its expired commits wait for a pass that
   // gets through it.

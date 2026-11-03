@@ -396,20 +396,36 @@ const SUBIMAGE_HOST_SILENT_S = 90;
 export const subimageDerives = { enqueued: 0, coalesced: 0 };
 
 /**
- * The newest derived image of `subPath` at a head commit with
- * minSeq <= seq < beforeSeq (no upper bound when null), still retained, or
- * null. Marked used.
+ * subimageInRange's read. The head commits it may take are the volume's live
+ * head commits from minSeq on, which volume_commits_live_head_seq_idx holds
+ * by (volume_id, seq): the range is a few index entries. Without it the
+ * planner walked volume_commits_retention_idx, keyed by volume_id alone, over
+ * every unpurged commit of the volume and filtered seq there: prod 2026-11-03,
+ * 24,474 rows (2,717 heap fetches) to find 4, 1.4 s cold and 9-10 s in
+ * [db-blockers] under load, on every sub_path mount sync of the busiest
+ * volumes. The predicate here must keep implying the index's
+ * (on_head, expired_at IS NULL, purged_at IS NULL).
  */
-export async function subimageInRange(volumeId: string, subPath: string, minSeq: number, beforeSeq: number | null): Promise<{ ref: CommitRef; seq: number } | null> {
+export function subimageInRangeQuery(volumeId: string, subPath: string, minSeq: number, beforeSeq: number | null) {
   const below = beforeSeq == null ? sql.empty() : sql`AND c.seq < ${beforeSeq}`;
-  const [row] = await db.execute(sql`
+  return sql`
     SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes, c.seq
       FROM volume_subimages si JOIN volume_commits c ON c.id = si.commit_id
      WHERE si.volume_id = ${volumeId} AND si.sub_path = ${subPath}
        AND c.volume_id = ${volumeId} AND c.on_head AND c.seq >= ${minSeq} ${below}
        AND c.expired_at IS NULL AND c.purged_at IS NULL
      ORDER BY c.seq DESC LIMIT 1
-  `) as Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string; seq: number | string }>;
+  `;
+}
+
+/**
+ * The newest derived image of `subPath` at a head commit with
+ * minSeq <= seq < beforeSeq (no upper bound when null), still retained, or
+ * null. Marked used.
+ */
+export async function subimageInRange(volumeId: string, subPath: string, minSeq: number, beforeSeq: number | null): Promise<{ ref: CommitRef; seq: number } | null> {
+  const [row] = await db.execute(subimageInRangeQuery(volumeId, subPath, minSeq, beforeSeq)) as
+    Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string; seq: number | string }>;
   if (!row) return null;
   void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
     eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, row.commit_id), eq(volumeSubimages.subPath, subPath),
