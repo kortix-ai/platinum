@@ -1,0 +1,84 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "pool-burst-spill",
+ "pr": 2592,
+ "commit": "17118fbaeea8beba75f4e8fc19e9f6f95033708f",
+ "claim": "A burst on a dedicated pool spills its boots past 4 to a general host with headroom instead of stacking them on the pool's one host; strict-pool requests are untouched.",
+ "metrics": [
+  {
+   "name": "int: a burst of 6 boots on a one-host pool (fallback any), boots on the pool host",
+   "unit": "boots",
+   "before": 6,
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "src/scheduler.burstSpill.int.test.ts, real placement statement: main's scheduler places all 6 on the pool host; this commit 4 on the pool, 2 on general"
+  },
+  {
+   "name": "prod: VULCAN create exec p50 on the fast host vs general hosts",
+   "unit": "ms",
+   "before": 1840,
+   "after": null,
+   "n": 555,
+   "where": "prod",
+   "window": "2026-11-03T12:00Z/2026-11-03T15:00Z",
+   "source": "host_commands finished_at - picked_at, sandbox.create, org ...X1M9D9 (read-only): fast host 45.81.254.124 1,840 ms (n 555); general hosts 470-514 ms (n 46-198 each)"
+  },
+  {
+   "name": "prod: VULCAN creates that asked for fast with fallback any and stacked on the fast host, 2 h",
+   "unit": "creates",
+   "before": 398,
+   "after": null,
+   "n": 1796,
+   "where": "prod",
+   "window": "2026-11-03T16:25Z/2026-11-03T18:25Z",
+   "source": "sandboxes pool/pool_fallback/placed_pool (read-only): fast+none->fast 957 (untouched by design), fast+any->general 441, fast+any->fast 398 (what this moves when the host is busy)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scheduler.burstSpill.int.test.ts: the boots past the busy line go to a general host with room",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/scheduler.burstSpill.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's scheduler.ts: all 6 on the pool host (Expected 4 fast + 2 general); also 'the busy line counts only the last boot window' fails"
+  },
+  {
+   "id": "scheduler.burstSpill.int.test.ts: headroom line, off (0), pool_fallback none",
+   "kind": "integration",
+   "command": "same file",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass on both: they pin that a general host over 70%, the flag at 0 and a strict-pool request all keep every boot on the pool, as before"
+  },
+  {
+   "id": "42 scheduler, pool and create integration files",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file, throwaway Postgres 16 with both migration lanes",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "339 + reruns pass; scheduler.pools.int's tier-order cases now run with the spill off (they make many non-boot draws in a row)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "17118fbaeea8beba75f4e8fc19e9f6f95033708f",
+   "result": "pass",
+   "detail": "burstSpill 5/5 (the two spill cases fail on main); scheduler/pool/create integration pass; 43 unit files touching the scheduler and config registry 739/739; tsc clean",
+   "source": "cd apps/api && bun test per file; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then VULCAN create exec per host, the '[placement] burst spill' lines, and general hosts' allocation against the 70% line"
+  }
+ ],
+ "rollback": "Set placement.pool_burst_spill_boots to 0 (live, app_config), or revert the squash commit and promote it."
+}
