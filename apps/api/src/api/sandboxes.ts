@@ -115,6 +115,7 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
+import { startEnvPayload } from '../hostCommandEnv';
 import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -8074,7 +8075,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // its original host boots with that host's credential and 403s on every
       // storage request. Absent on an older agent, which ignores them.
       payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                 envVars: sbx.envVars ?? {},
+                 // A big env goes by reference: the poll reads it from the
+                 // sandbox row at delivery (hostCommandEnv.ts).
+                 ...startEnvPayload(sbx.envVars),
                  // The address the memory image carries. Lets the host refuse an
                  // occupied one before it fetches the snapshot from S3.
                  ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),

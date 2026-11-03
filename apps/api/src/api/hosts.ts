@@ -53,6 +53,7 @@ import {
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
+import { attachEnvByRef } from '../hostCommandEnv';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -2823,7 +2824,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Attach snapRefs to any sandbox.archive in the claim, so a host that can
     // verify them skips writing a tarball the CAS already holds. A command that
     // gets none behaves exactly as before. See attachArchiveRefs.
-    const claim = async () => attachArchiveRefs(await claimHostCommands(id, max));
+    // A start whose env went by reference gets it here, from the sandbox row
+    // (hostCommandEnv.ts); one the read cannot fill is held for redelivery.
+    const claim = async () => attachEnvByRef(await attachArchiveRefs(await claimHostCommands(id, max)));
 
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.
