@@ -95,8 +95,13 @@ export function sandboxNotificationVersion(sandboxId: string): number {
   return lastNotifyAt.get(sandboxId)?.version ?? 0;
 }
 
-/** What a committed sandbox transition can hand its waiters, so they need not re-read. */
-export type SandboxEventPayload = { state: string };
+/**
+ * What a committed sandbox transition can hand its waiters, so they need not re-read.
+ * `lastStart` / `lastStop`: the metadata.last_start / metadata.last_stop value the
+ * same UPDATE committed (startRestore.ts), present only when that write set it, so a
+ * waited /start or /stop answers its restore fields without reading them back.
+ */
+export type SandboxEventPayload = { state: string; lastStart?: unknown; lastStop?: unknown };
 /**
  * A sandbox row changed (state, host, ip). Called after the write COMMITS.
  * Pass the committed `state` when the caller has it (the RETURNING row of the

@@ -3559,6 +3559,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
     let appliedStateRow: { state: string } | undefined;
+    // The metadata.last_start / last_stop record the transition UPDATE wrote, handed
+    // to the waiters with the state (sandboxEvents.ts) so /start and /stop need not
+    // read it back. Reset with each `upd`, so a retried transaction carries its own.
+    let committedLastStart: unknown;
+    let committedLastStop: unknown;
     let lockedSandboxRow: LockedSandboxRow | undefined;
     // An archive the host completed WITHOUT a tarball supersedes whatever
     // tarball an earlier archive of this sandbox left behind. Captured inside
@@ -3811,6 +3816,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.sandboxStateUpdate && sandboxStateUpdateCausallyOwned) {
         const u = body.sandboxStateUpdate;
         const upd: any = { state: u.state };
+        committedLastStart = undefined;
+        committedLastStop = undefined;
         if (u.internalIp) upd.internalIp = u.internalIp;
         if (u.errorMessage) upd.errorMessage = u.errorMessage;
         // Recoverable resize failure. A failed sandbox.resize_boot would otherwise
@@ -3843,7 +3850,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const info = startRestoreFromResult(body.result);
           if (info) {
             startRestored = { sandboxId: u.sandboxId, info };
-            upd.metadata = sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + LAST_START_KEY + '}'}::text[], ${JSON.stringify(lastStartRecord(info, body.commandId))}::jsonb)`;
+            const rec = lastStartRecord(info, body.commandId);
+            committedLastStart = rec;
+            upd.metadata = sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + LAST_START_KEY + '}'}::text[], ${JSON.stringify(rec)}::jsonb)`;
           }
         }
         // What this stop saved, memory or the disk only, kept on the row in the
@@ -3864,9 +3873,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               : sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
           }
           const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
-          upd.metadata = stopMemorySaved === null
+          const stopRec = stopMemorySaved === null ? null : lastStopRecord(stopMemorySaved, body.commandId);
+          committedLastStop = stopRec;
+          upd.metadata = stopRec === null
             ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
-            : sql`jsonb_set(${meta}, ${'{' + LAST_STOP_KEY + '}'}::text[], ${JSON.stringify(lastStopRecord(stopMemorySaved, body.commandId))}::jsonb)`;
+            : sql`jsonb_set(${meta}, ${'{' + LAST_STOP_KEY + '}'}::text[], ${JSON.stringify(stopRec)}::jsonb)`;
         }
         // Running again ends the stop that record describes.
         if (u.state === 'running' && (lockedSandbox?.metadata as any)?.[LAST_STOP_KEY] !== undefined) {
@@ -4146,7 +4157,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
     notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
-    if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
+    if (changedSandboxId) {
+      notifySandbox(changedSandboxId, appliedStateRow && {
+        ...appliedStateRow,
+        ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}),
+        ...(committedLastStop !== undefined ? { lastStop: committedLastStop } : {}),
+      });
+    }
     // A cell that just came up (or went away) changes its host's peer group,
     // and the group is read from a 10 s fleet-wide cache. Left alone, a
     // restarted cell waits out the cache AND the next beat before its peers may

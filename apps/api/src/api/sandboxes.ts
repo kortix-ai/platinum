@@ -1442,9 +1442,10 @@ async function joinOrRefuseStart(c: any, id: string, waitSince: number): Promise
   if (!cur || cur.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (cur.state === 'running') return c.json({ id, state: 'running', host_id: cur.hostId });
   if (START_JOINABLE_STATES.includes(cur.state)) {
-    const finalState = await maybeWait(c, id, cur.state, undefined, { since: waitSince });
+    const seen: WaitSeen = {};
+    const finalState = await maybeWait(c, id, cur.state, undefined, { since: waitSince, seen });
     const inFlight = START_JOINABLE_STATES.includes(finalState);
-    return c.json({ id, state: finalState, host_id: cur.hostId, ...(await startRestoreFields(id, finalState, waitSince)) },
+    return c.json({ id, state: finalState, host_id: cur.hostId, ...(await startRestoreFields(id, finalState, waitSince, seen)) },
       inFlight ? 202 : 200, inFlight ? { 'Retry-After': '5' } : {});
   }
   if (cur.state === 'stopped' || cur.state === 'archived' || (cur.state === 'failed-start' && !!cur.startedAt)) return null;
@@ -2242,7 +2243,7 @@ export function normalizeWaitTarget(target: string | undefined): string | undefi
   return target === 'paused' ? 'stopped' : target;
 }
 
-async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<string> {
+async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: WaitOpts = {}): Promise<string> {
   const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
@@ -2252,8 +2253,10 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
 // The restore fields of this request's start once the box is running (startRestore.ts):
 // what the host restored, memory or disk only. Absent when the box is not running
 // yet, or when its host agent does not report it.
-async function startRestoreFields(id: string, state: string, since: number) {
+async function startRestoreFields(id: string, state: string, since: number, seen?: WaitSeen) {
   if (state !== 'running') return {};
+  // The record the completion committed with this state, handed over on its event.
+  if (seen?.state === state && 'lastStart' in seen) return restoreFieldsFromRecord(seen.lastStart, since);
   const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_START_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
   return restoreFieldsFromRecord(r?.record, since);
 }
@@ -2261,8 +2264,9 @@ async function startRestoreFields(id: string, state: string, since: number) {
 // memory_saved of this request's stop once the box is stopped (startRestore.ts):
 // false when the host could save only the disk. null when its host agent does
 // not report it. Absent while the box is still stopping.
-async function stopMemoryFields(id: string, state: string, commandId: string) {
+async function stopMemoryFields(id: string, state: string, commandId: string, seen?: WaitSeen) {
   if (state !== 'stopped') return {};
+  if (seen?.state === state && 'lastStop' in seen) return stopFieldsFromRecord(seen.lastStop, commandId);
   const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_STOP_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
   return stopFieldsFromRecord(r?.record, commandId);
 }
@@ -2294,7 +2298,16 @@ function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string)
   return !!target && state !== target && !TERMINAL_FAIL_STATES.has(state);
 }
 
-async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: { since?: number } = {}): Promise<string> {
+/**
+ * What a wait saw on the committed transition's event (sandboxEvents.ts): the state
+ * and, when that write set them, the metadata.last_start / last_stop record. The
+ * restore fields below use it only when its state is the wait's final state, and
+ * read the row otherwise (a backstop read, another control plane's completion).
+ */
+type WaitSeen = { state?: string; lastStart?: unknown; lastStop?: unknown };
+type WaitOpts = { since?: number; seen?: WaitSeen };
+
+async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: WaitOpts = {}): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   let state = currentState;
   let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
@@ -2305,7 +2318,15 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
   // backstop, falls through to a read, exactly as before.
   const sleep = async (): Promise<boolean> => {
     const ev = await waitForSandboxState(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
-    if (ev.woken && ev.payload?.state) { state = ev.payload.state; return true; }
+    if (ev.woken && ev.payload?.state) {
+      state = ev.payload.state;
+      if (opts.seen) {
+        opts.seen.state = state;
+        if ('lastStart' in ev.payload) opts.seen.lastStart = ev.payload.lastStart; else delete opts.seen.lastStart;
+        if ('lastStop' in ev.payload) opts.seen.lastStop = ev.payload.lastStop; else delete opts.seen.lastStop;
+      }
+      return true;
+    }
     return false;
   };
   while (Date.now() < deadline) {
@@ -2321,6 +2342,7 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!s) return state;
     state = s.state;
+    if (opts.seen) { delete opts.seen.state; delete opts.seen.lastStart; delete opts.seen.lastStop; }
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
     // A completion can commit/notify after this SELECT took its snapshot but
     // before it resolves. Re-read now rather than subscribing after the wake.
@@ -7203,8 +7225,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
-    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId)) }, ['stopping']);
+    const seen: WaitSeen = {};
+    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince, seen });
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId, seen)) }, ['stopping']);
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
@@ -8039,11 +8062,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // while the host resumes, and the answer still waits for it.
     const audited = audit(auth, 'sandbox.start', id, c);
     audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
-    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
+    const seen: WaitSeen = {};
+    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
     timing.mark('wait');
     await audited;
     timing.mark('audit');
-    const restore = await startRestoreFields(id, finalState, waitSince);
+    const restore = await startRestoreFields(id, finalState, waitSince, seen);
     timing.mark('restore_fields');
     console.log(`[start-timing] ${id} org=${sbx.orgId} host=${fresh!.hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
     return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...restore }, START_JOINABLE_STATES);
@@ -9080,8 +9104,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     await audit(auth, 'sandbox.pause', id, c);
     // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
     // once the host confirms. A paused sandbox IS a stopped one.
-    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, pauseCommandId)) }, ['stopping']);
+    const seen: WaitSeen = {};
+    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince, seen });
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, pauseCommandId, seen)) }, ['stopping']);
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -9691,8 +9716,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                  ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
-    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince)) }, START_JOINABLE_STATES);
+    const seen: WaitSeen = {};
+    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
+    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince, seen)) }, START_JOINABLE_STATES);
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to
