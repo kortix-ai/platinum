@@ -10,6 +10,16 @@ name: Promote → prod
 #
 # Fast-forward only: prod is always a strict subset of staging's history.
 # Rollback is a new revert promoted through all three lanes.
+#
+# Who may move prod. A workflow on prod runs with the Production secrets, so
+# whoever can put a commit on prod can read them. The push below therefore uses
+# PROMOTE_PROD_DEPLOY_KEY, a write deploy key stored ONLY in the Production
+# environment (whose branch policy admits only prod). A ruleset can then let
+# deploy keys alone update prod: no person, agent token or GITHUB_TOKEN can push
+# there, and only code already on prod can hold the key. Without the secret the
+# push falls back to GITHUB_TOKEN, which works only until that ruleset is on.
+# A deploy-key push fires push events, so deploy-cp.yml no longer listens for
+# pushes to prod; the explicit dispatch below stays the one Production deploy.
 
 on:
   workflow_dispatch:
@@ -50,17 +60,26 @@ jobs:
           ref: prod
       - name: Fast-forward prod → staging
         id: ff
+        env:
+          PROMOTE_PROD_DEPLOY_KEY: ${{ secrets.PROMOTE_PROD_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           echo "before=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin staging
+          git fetch origin staging main
           TARGET="${{ inputs.sha }}"
           [ -z "$TARGET" ] && TARGET="$(git rev-parse origin/staging)"
           echo "Promoting prod $(git rev-parse --short HEAD) → ${TARGET:0:9}"
           if ! git merge-base --is-ancestor "$TARGET" origin/staging; then
             echo "::error::${TARGET:0:9} is not on staging"
+            exit 1
+          fi
+          # staging has no update ruleset, so a commit pushed straight onto it
+          # could otherwise ride into prod. Only what landed on main through a
+          # pull request may reach prod.
+          if ! git merge-base --is-ancestor "$TARGET" origin/main; then
+            echo "::error::${TARGET:0:9} is on staging but not on main — only commits that landed on main through a pull request may reach prod"
             exit 1
           fi
           # Refuse anything that isn't a fast-forward: prod must stay an ancestor
@@ -70,7 +89,20 @@ jobs:
             exit 1
           fi
           git merge --ff-only "$TARGET"
-          git push origin HEAD:prod
+          if [ -z "${PROMOTE_PROD_DEPLOY_KEY:-}" ]; then
+            echo "::warning::PROMOTE_PROD_DEPLOY_KEY is not set in Production; pushing with GITHUB_TOKEN (refused once the prod update ruleset is on)"
+            git push origin HEAD:prod
+          else
+            keydir="$(mktemp -d)"
+            trap 'rm -rf "$keydir"' EXIT
+            printf '%s\n' "$PROMOTE_PROD_DEPLOY_KEY" > "$keydir/key"
+            chmod 600 "$keydir/key"
+            # github.com's published ed25519 host key (GET /meta .ssh_keys), pinned:
+            # never trust whatever answers on first use with a key that can move prod.
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keydir/known_hosts"
+            GIT_SSH_COMMAND="ssh -i $keydir/key -o IdentitiesOnly=yes -o IdentityAgent=none -o UserKnownHostsFile=$keydir/known_hosts -o StrictHostKeyChecking=yes" \
+              git push "git@github.com:${GITHUB_REPOSITORY}.git" HEAD:prod
+          fi
       - name: Deploy and verify prod on Platinum
         if: vars.PLATINUM_CI_URL != ''
         env:
