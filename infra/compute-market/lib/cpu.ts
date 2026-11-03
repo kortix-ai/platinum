@@ -98,8 +98,11 @@ export function hybridCpu(name: string, cores: number | null, threads: number | 
 // single-thread ratios, rounded to 0.05), not measured on our workload. Match
 // is first-wins, most specific first.
 const PERF: Array<[RegExp, number, string]> = [
-  [/epyc (turin )?9\d\d5|ryzen \d 9\d\d\d/, 1.25, 'Zen 5'],
-  [/epyc (genoa )?9\d\d4|ryzen \d 7\d\d\d/, 1.15, 'Zen 4'],
+  // Dense "c" parts first: more, smaller, lower-clocked cores per socket.
+  [/epyc (turin )?9(645|745|825|845|965)[fp]?\b/, 1.05, 'Zen 5c (dense Turin)'],
+  [/epyc (bergamo )?97\d4[fp]?\b/, 1.0, 'Zen 4c (Bergamo)'],
+  [/epyc (turin )?9\d\d5[fp]?\b|ryzen \d 9\d\d\d/, 1.25, 'Zen 5'],
+  [/epyc (genoa )?9\d\d4[fp]?\b|ryzen \d 7\d\d\d/, 1.15, 'Zen 4'],
   [/epyc 8\d\d4/, 1.0, 'Zen 4c (Siena)'],
   [/epyc 7\d\d3|ryzen \d 5\d\d\d/, 0.9, 'Zen 3'],
   [/epyc 7\d\d2|ryzen \d 3\d\d\d/, 0.8, 'Zen 2'],

@@ -148,6 +148,9 @@ test('per-core performance: the baseline core is 1.0, older cores are slower, ne
   expect(corePerf('AMD EPYC 8534P')?.factor).toBe(1.0);
   expect(corePerf('AMD EPYC 9454P')?.factor).toBeGreaterThan(1);
   expect(corePerf('AMD EPYC TURIN 9555')?.factor).toBeGreaterThan(1.15);
+  // Dense parts trade per-core speed for core count.
+  expect(corePerf('AMD EPYC TURIN 9965')?.factor).toBe(1.05);
+  expect(corePerf('AMD EPYC 9754')?.factor).toBe(1.0);
   expect(corePerf('Intel Xeon Silver 4214')?.factor).toBe(0.65);
   expect(corePerf('Intel Xeon E5-1650V3')?.factor).toBeLessThan(0.6);
   expect(corePerf('Some Unknown CPU 1')).toBeNull();
