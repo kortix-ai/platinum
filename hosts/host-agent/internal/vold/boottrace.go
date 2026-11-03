@@ -372,6 +372,13 @@ func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) b
 	return out
 }
 
+// carriedTrace is a commit a mount gave its trace, with that commit's
+// recent blocks.
+type carriedTrace struct {
+	ref    CommitRef
+	recent []int64
+}
+
 // bootTrace is a mount's recording (Mount.trace).
 type bootTrace struct {
 	// on: recording; set for a fresh mount, cleared once the window ends.
@@ -394,6 +401,16 @@ type bootTrace struct {
 	// cur is what the mount's commits carry: the inherited trace until the
 	// window ends, the merged one after.
 	cur atomic.Pointer[bootTraceDoc]
+	// carried: the newest commit given a trace while the window was open,
+	// and its recent blocks (nil: none). Such a commit holds the inherited
+	// trace, without what this mount read and how its prefetch did, and it
+	// is the commit the next mount opens: the window's end stores the
+	// merged trace for it too.
+	carried *carriedTrace
+	// storeMu orders the mount's trace stores. Each writes the trace that
+	// is current when it runs, so a carry that runs late never puts the
+	// inherited trace back over the merged one.
+	storeMu sync.Mutex
 	// timer ends the window traceWindow after start.
 	timer *time.Timer
 	// stop ends the mount's prefetch (on close).
@@ -510,7 +527,8 @@ func (m *Mount) noteTrace(blk int64) {
 }
 
 // endTrace ends the recording window (once) and stores, in the background,
-// what it recorded for the image the mount opened at.
+// what it recorded for the image the mount opened at and for the newest
+// commit the mount made while it recorded.
 func (m *Mount) endTrace() {
 	t := &m.trace
 	t.mu.Lock()
@@ -523,6 +541,8 @@ func (m *Mount) endTrace() {
 	}
 	read := t.order
 	t.order, t.seen = nil, nil
+	carried := t.carried
+	t.carried = nil
 	var merged bootTraceDoc
 	// A prefetch that ran but saw no read still records that it went unused.
 	record := len(read) > 0 || len(t.prefetched) > 0
@@ -547,7 +567,18 @@ func (m *Mount) endTrace() {
 		}
 		log.Printf("[vold] %s boot trace recorded: %d blocks read, %d kept (%d stable); prefetch used %d/%d, skip %d",
 			m.key(), len(read), len(merged.Entries), stable, merged.Used, merged.Fetched, merged.Skip)
+		t.storeMu.Lock()
+		defer t.storeMu.Unlock()
 		m.storeTrace(st, st.MountedCommit, merged)
+		// The mount's own commits made during the window (a writable
+		// mount's first writes, the filesystem's own among them) carried
+		// the inherited trace: the next mount opens the newest of them, and
+		// without this it would repeat a prefetch this one found unused.
+		if carried != nil && carried.ref.CommitID != st.MountedCommit.CommitID {
+			own := merged
+			own.Recent = carried.recent
+			m.storeTrace(st, carried.ref, own)
+		}
 	}()
 }
 
@@ -564,22 +595,32 @@ func (m *Mount) closeTrace() {
 
 // carryTrace gives a commit of the mount the mount's trace with recent as
 // its recent blocks, in the background. It is called while the commit's
-// blocks upload: a commit that never lands leaves a hint nothing reads.
+// blocks upload: a commit that never lands leaves a hint nothing reads. A
+// commit made while the window is open is noted, so that the window's end
+// gives it the merged trace.
 func (m *Mount) carryTrace(ref CommitRef, recent []int64) {
-	if !m.trace.carry.Load() {
+	t := &m.trace
+	if !t.carry.Load() || ref.CommitID == "" {
 		return
 	}
-	var doc bootTraceDoc
-	if p := m.trace.cur.Load(); p != nil {
-		doc = *p
+	t.mu.Lock()
+	if t.on.Load() {
+		t.carried = &carriedTrace{ref: ref, recent: recent}
 	}
-	doc.Recent = recent
-	if (len(doc.Entries) == 0 && len(doc.Recent) == 0) || ref.CommitID == "" {
-		return
-	}
-	m.trace.wg.Add(1)
+	t.wg.Add(1)
+	t.mu.Unlock()
 	go func() {
-		defer m.trace.wg.Done()
+		defer t.wg.Done()
+		t.storeMu.Lock()
+		defer t.storeMu.Unlock()
+		var doc bootTraceDoc
+		if p := t.cur.Load(); p != nil {
+			doc = *p
+		}
+		doc.Recent = recent
+		if len(doc.Entries) == 0 && len(doc.Recent) == 0 {
+			return
+		}
 		m.storeTrace(m.snapshotState(), ref, doc)
 	}()
 }

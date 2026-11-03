@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,4 +117,46 @@ func TestDemandReadsWinOverRecentPrefetch(t *testing.T) {
 	if m.d.l1.Has("org", m.ls.Load().base.Blocks[199].String()) {
 		t.Fatalf("the prefetch finished before the demand reads: the test proves nothing")
 	}
+}
+
+// A mount that commits while it records (a writable mount's first writes)
+// gives the newest such commit the merged trace when the window ends: the
+// next mount opens that commit, and must see that this prefetch went
+// unused, not repeat it.
+func TestBootTraceFeedbackReachesTheMountsOwnCommit(t *testing.T) {
+	st := newLatStore(0, 64)
+	m, objs, _ := traceMount(t, 32, st, st.putter())
+	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Recent: recentRange(20)}))
+	m.startBootTrace()
+	waitTrace(t, "the prefetch to be planned", func() bool {
+		m.trace.mu.Lock()
+		defer m.trace.mu.Unlock()
+		return len(m.trace.prefetched) > 0
+	})
+	readBlockOf(t, m, 3)
+	readBlockOf(t, m, 25)
+	own := CommitRef{CommitID: "vc_own", ImageSha: strings.Repeat("ab", 32)}
+	m.carryTrace(own, []int64{25})
+	m.endTrace()
+	m.trace.wg.Wait()
+	check := func(where string, got *bootTraceDoc) {
+		t.Helper()
+		if got == nil || got.Fetched != 20 || got.Used != 1 || got.Skip != 1 || !slices.Equal(got.Recent, []int64{25}) ||
+			!slices.Equal(got.Entries, []traceEntry{{Blk: 3, Seen: 1}, {Blk: 25, Seen: 1}}) {
+			t.Fatalf("%s: trace %+v, want 20 fetched, 1 used, skip 1, the reads, recent [25]", where, got)
+		}
+		if p := got.plan(); p != nil {
+			t.Fatalf("%s: the next mount prefetches %d blocks, want none", where, len(p))
+		}
+	}
+	raw, err := objs.get("vc_own/" + traceFile)
+	if err != nil {
+		t.Fatalf("the mount's commit has no trace: %v", err)
+	}
+	doc, err := decodeTrace(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("the commit's directory", doc)
+	check("the host", m.d.localTrace(own.ImageSha))
 }
