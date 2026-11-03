@@ -114,6 +114,7 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 // part — an OOM cascade is a worse availability outcome than a predictable 503.
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
+import { isTransientDbConnectionError } from '../dbErrors';
 import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -4360,7 +4361,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // how many requests hold a pooled connection at once, and that begins at
     // BEGIN. Deliberately inside the retry loop so a deferred-recompute retry
     // re-admits rather than holding its slot across the recompute.
-    await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
+    //
+    // A connection dropped before COMMIT was sent rolled the transaction back
+    // on the server, exactly as a deadlock does: re-run it, as withRetry does
+    // for 40P01. Prod 2026-11-03 18:07:30: a Kortix create lost its connection
+    // (the PlanetScale idle close, ~10 an hour) inside this transaction and
+    // answered 503 'database connection reset, retry' after 549 ms; 8 user
+    // creates in 6 h. A drop once the body has returned may have committed
+    // (only COMMIT's answer was lost), so that one still answers 503.
+    let spawnBodyDone = false;
+    const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
+      spawnBodyDone = false;
+      const r = await fn(...a);
+      spawnBodyDone = true;
+      return r;
+    };
+    await withSpawnSlot(() => withRetry(() => db.transaction(spawnBody(async (tx) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
       let tm = { prepared: preparedMounts, held: heldMounts };
@@ -4982,7 +4998,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
-    }), { alsoRetry: isVsockCidCollision }));
+    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && isTransientDbConnectionError(e)) }));
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.
