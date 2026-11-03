@@ -344,6 +344,26 @@ const SANDBOX_INVENTORY_COLUMNS = {
   createdAt: sqlExpr<string>`to_char(${sandboxes.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
 };
 
+/**
+ * One page of an org's sandbox list: the OFFSET walks only the ids (an
+ * index-only scan of sandboxes_org_created_idx), and the wide columns are read
+ * for the page's rows alone. A plain `SELECT <columns> ... OFFSET n` reads n
+ * heap rows to throw them away: prod 2026-11-03, one org with 51,940 live
+ * sandboxes paged its list and four requests in 20 min ran into the 30 s
+ * statement timeout (503); at offset 5,000 the wide read was 1,666-2,429 ms
+ * (3,915 buffers from disk), this shape 3.3 ms (5).
+ */
+export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+  const page = sqlExpr`(
+    SELECT id FROM sandboxes WHERE ${where}
+     ORDER BY created_at DESC, id DESC
+     LIMIT ${limit} OFFSET ${offset}
+  )`;
+  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+    .where(inArray(sandboxes.id, page))
+    .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
+}
+
 /** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
 export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
   const page = sqlExpr`(
@@ -5415,8 +5435,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
       const rows = await (!adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null'
         ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
-        : connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes).where(where)
-          .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset));
+        : sandboxPage(connection, where!, prefix, peers.length ? 0 : offset));
       const total = paginated
         ? (await connection.execute<{ count: number }>(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`))[0].count
         : 0;
