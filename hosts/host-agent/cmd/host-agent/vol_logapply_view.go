@@ -473,8 +473,10 @@ func volViewLogOwes(mountID string) bool {
 // the path is brought to head's state (settled: drop the record once the
 // catch-up lands); until then it waits. A catch-up that leaves records
 // waiting is followed by another (volSyncFollowUp), even without a head
-// move.
-func volViewOwed(ctx context.Context, mountID string, head *volimg.Index, changes []volimg.Change, now time.Time) (owed []volimg.Change, settled []string, waiting int, err error) {
+// move. settled holds each record as it was read: a batch that records the
+// path again while the catch-up stages (it yields its gate) made a new one,
+// which the catch-up's landing must not drop (volViewLogSettle).
+func volViewOwed(ctx context.Context, mountID string, head *volimg.Index, changes []volimg.Change, now time.Time) (owed []volimg.Change, settled map[string]volLogRec, waiting int, err error) {
 	volLogMu.Lock()
 	recs := make(map[string]volLogRec, len(volLogRecs[mountID]))
 	for p, r := range volLogRecs[mountID] {
@@ -511,7 +513,10 @@ func volViewOwed(ctx context.Context, mountID string, head *volimg.Index, change
 			waiting++
 			continue
 		}
-		settled = append(settled, p)
+		if settled == nil {
+			settled = map[string]volLogRec{}
+		}
+		settled[p] = r
 		// Head's state, whatever the view holds: a record says what a batch
 		// meant to do, not that it did (volViewLogRecord).
 		if inHead {
@@ -523,17 +528,37 @@ func volViewOwed(ctx context.Context, mountID string, head *volimg.Index, change
 	return owed, settled, waiting, nil
 }
 
-// volViewLogSettle drops the records a landed catch-up settled.
-func volViewLogSettle(mountID string, gen int, settled []string) {
+// volViewLogSettle drops the records a landed catch-up settled, each only
+// while it is still the record the catch-up read: one a change-log batch
+// made since is the debt of a change the catch-up never saw.
+func volViewLogSettle(mountID string, gen int, settled map[string]volLogRec) {
 	if len(settled) > 0 {
 		volLogMu.Lock()
-		for _, p := range settled {
-			delete(volLogRecs[mountID], p)
+		for p, r := range settled {
+			if cur, ok := volLogRecs[mountID][p]; ok && cur.op == r.op && cur.vid == r.vid && cur.at.Equal(r.at) {
+				delete(volLogRecs[mountID], p)
+			}
 		}
 		volLogMu.Unlock()
 	}
 	if err := volViewLogSave(mountID, gen); err != nil {
 		log.Printf("[host-agent] view %s: save log records: %v", mountID, err)
+	}
+}
+
+// volViewLogWroteSince is, for a view's catch-up, whether a change-log batch
+// changed a path since the catch-up began tracking it (at since): touched
+// says the batch looked at the path (volLogTrackExact), and a batch records
+// every put or removal before it makes it (volViewLogRecord), so a record
+// from since on is the mark of one. A path a batch looked at and left alone
+// has no such record: the catch-up still writes head's version there.
+func volViewLogWroteSince(mountID string, touched func(string) bool, since time.Time) func(string) bool {
+	return func(p string) bool {
+		if !touched(p) {
+			return false
+		}
+		r, ok := volLogRecFor(mountID, p)
+		return ok && !r.at.Before(since)
 	}
 }
 

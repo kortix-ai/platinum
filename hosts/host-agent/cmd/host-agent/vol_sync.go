@@ -1555,9 +1555,15 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// gate goes in between (a 20k-file catch-up held it for most of a
 	// minute). A file a batch wrote or removed meanwhile is the batch's: its
 	// rename below is dropped, and its record brings it to head once head
-	// has it (volViewOwed).
-	logWrote, untrack := volLogTrackExact(mountID)
+	// has it (volViewOwed). A batch reports every path it looks at, also
+	// the ones it then leaves alone (an entry over a version it cannot
+	// place, which this catch-up's own volViewAtHead made unknown to it):
+	// only a record made since tracking began says the batch changed the
+	// path. A rename dropped without one left the old version under a
+	// commit that names head's, with nothing owed: stale for good.
+	logTouched, untrack := volLogTrackExact(mountID)
 	defer untrack()
+	logWrote := volViewLogWroteSince(mountID, logTouched, time.Now())
 	slices.SortStableFunc(files, func(a, b *volimg.Entry) int { return cmp.Compare(a.MtimeNs, b.MtimeNs) })
 	for i, e := range files {
 		if i > 0 && i%volViewYieldEvery == 0 {
@@ -1587,15 +1593,24 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	steps.mark("stage")
 	kept := second[:0]
 	var dropped []volApplyOp
+	logOwns := map[string]bool{}
+	lookedAt := 0
 	for _, op := range second {
 		if op.Op == "rename" && logWrote(op.Path) {
 			dropped = append(dropped, volApplyOp{Op: "rm", Path: op.From})
+			logOwns[op.Path] = true
 			*applied--
 			continue
+		}
+		if op.Op == "rename" && logTouched(op.Path) {
+			lookedAt++
 		}
 		kept = append(kept, op)
 	}
 	second = kept
+	if lookedAt > 0 {
+		log.Printf("[host-agent] %s: sync %s: %d files a change-log batch looked at but left alone get head's version", sandboxID, mountID, lookedAt)
+	}
 	if len(dropped) > 0 {
 		_ = apply(dropped) // only temp files; a leftover is swept
 	}
@@ -1620,7 +1635,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	volViewLogSettle(mountID, mi.Generation, settled)
 	written := files[:0:0]
 	for _, e := range files {
-		if !logWrote(e.Path) {
+		if !logOwns[e.Path] {
 			written = append(written, e)
 		}
 	}
