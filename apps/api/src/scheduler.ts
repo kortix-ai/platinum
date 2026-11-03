@@ -644,6 +644,9 @@ async function tryAllocateOnAnyHost(
   preferRamLine: number | null = null,
   // A memory resume: the CPU features of the host its snapshot was taken on.
   memoryImageCpuFeatures: CpuFeatures | null = null,
+  // Skip hosts whose fresh heartbeat says their real CPU is at or above this %.
+  // null = no CPU gate. Only the spill tier of a dedicated pool passes one.
+  maxCpuUsedPct: number | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -707,6 +710,17 @@ async function tryAllocateOnAnyHost(
         -- can offer a different CPUID, and CH refuses a restore that needs a
         -- feature the host lacks (cpuFeatures.ts, rig 2026-11-02: RDSEED).
         AND ${cpuFeaturesGate(memoryImageCpuFeatures, sql`metadata`)}
+        -- Dedicated-pool spill (placement.dedicated_spill_cpu_pct): a host that is
+        -- busy right now by its own last heartbeat. A missing, malformed or stale
+        -- reading never excludes a host.
+        -- CASE, not AND: Postgres may evaluate AND's arms in any order, and the
+        -- casts must only see values the patterns accepted.
+        AND ${maxCpuUsedPct != null ? sql`NOT COALESCE(CASE
+          WHEN (metadata->>'cpu_used_pct') ~ '^[0-9]+([.][0-9]+)?$'
+           AND (metadata->>'cpu_used_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
+          THEN (metadata->>'cpu_used_pct')::float8 >= ${maxCpuUsedPct}::float8
+           AND (metadata->>'cpu_used_at')::timestamptz > now() - interval '30 seconds'
+          END, false)` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
         -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
         -- cpu_used_pct in its last heartbeat is treated as saturated.
@@ -1096,13 +1110,14 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
   // every other gate unchanged; the first tier with room wins. Locality and the
   // lottery rank WITHIN a tier, never across: a template-local general host
   // must not out-rank an empty fast host for a request that asked for fast.
-  const tiers = poolTiers(req);
+  const tiers = spillTiers(poolTiers(req), cfgNumber(K.DEDICATED_SPILL_CPU_PCT));
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
-    for (const pool of tiers) {
+    for (const { pool, maxCpuUsedPct } of tiers) {
       const r = await tryAllocateOnAnyHost(
         dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
         req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
         req.memoryImageCpuFeatures ?? null,
+        maxCpuUsedPct,
       );
       if (r) return { id: r.id, pool };
     }
@@ -1134,6 +1149,22 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
     if (!row) return null;
   }
   return row;
+}
+
+export type PlacementTier = { pool: string; maxCpuUsedPct: number | null };
+
+/**
+ * The placement attempts for a request's pool tiers under
+ * placement.dedicated_spill_cpu_pct. A dedicated pool that may fall back is
+ * tried first only on its hosts below the CPU line, then the fallback tiers,
+ * then the dedicated pool again without the line: busy dedicated hosts lose
+ * the creates the general fleet can take, and keep every create it cannot.
+ * A strict request (one tier), a general-only request, or spill 0 is unchanged.
+ */
+export function spillTiers(tiers: string[], spillPct: number): PlacementTier[] {
+  const plain = tiers.map((pool) => ({ pool, maxCpuUsedPct: null }));
+  if (!(spillPct > 0 && spillPct <= 100) || tiers.length < 2 || tiers[0] === GENERAL_POOL) return plain;
+  return [{ pool: tiers[0], maxCpuUsedPct: spillPct }, ...plain.slice(1), plain[0]];
 }
 
 export async function schedule(req: ScheduleRequest, tx?: DBOrTx): Promise<Placement | null> {
