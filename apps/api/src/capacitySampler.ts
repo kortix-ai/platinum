@@ -62,20 +62,29 @@ export async function backfillCapacitySamples(ex: Exec = db, days = 7): Promise<
   if (done.length) return 0;
   let inserted = 0;
   for (let d = days; d >= 1; d--) {
+    // Each compute segment expands into the 15-minute points inside its own
+    // interval (started_at <= ts < ended_at), so the cost is linear in segments.
+    // The first version joined every point to every segment of the day and hit
+    // prod's 30 s statement timeout (2026-11-03): eu-west got no history. This
+    // shape reads one day of prod segments in ~0.4 s.
     const r = await ex.execute(sql`
       WITH win AS (
         SELECT date_trunc('hour', now()) - make_interval(days => ${d}) AS lo,
                date_trunc('hour', now()) - make_interval(days => ${d - 1}) AS hi
-      ), pts AS (
-        SELECT generate_series(win.lo, win.hi - interval '1 second', interval '${sql.raw(BACKFILL_STEP)}') AS ts FROM win
+      ), seg AS (
+        SELECT g.org_id, g.sandbox_id, g.cpu, g.ram_mb, g.disk_gb,
+               greatest(g.started_at, win.lo) AS a, least(COALESCE(g.ended_at, now()), win.hi) AS b
+          FROM billing_usage_segments g, win
+         WHERE g.bill_state = 'compute'
+           AND g.started_at < win.hi
+           AND (g.ended_at > win.lo OR g.ended_at IS NULL)
       ), per_box AS (
-        SELECT p.ts, g.org_id, g.sandbox_id, max(g.cpu) AS cpu, max(g.ram_mb) AS ram_mb, max(g.disk_gb) AS disk_gb
-          FROM pts p
-          JOIN billing_usage_segments g
-            ON g.bill_state = 'compute' AND g.started_at <= p.ts AND COALESCE(g.ended_at, now()) > p.ts
-          , win
-         WHERE g.started_at < win.hi AND COALESCE(g.ended_at, now()) > win.lo
-         GROUP BY p.ts, g.org_id, g.sandbox_id
+        SELECT t.ts, s.org_id, s.sandbox_id, max(s.cpu) AS cpu, max(s.ram_mb) AS ram_mb, max(s.disk_gb) AS disk_gb
+          FROM seg s,
+               LATERAL generate_series(
+                 to_timestamp(ceil(extract(epoch FROM s.a) / 900) * 900),
+                 s.b - interval '1 microsecond', interval '${sql.raw(BACKFILL_STEP)}') AS t(ts)
+         GROUP BY t.ts, s.org_id, s.sandbox_id
       )
       INSERT INTO capacity_samples (ts, region, pool, org_id, sandboxes, cpu, ram_mb, disk_gb)
       SELECT b.ts, COALESCE(s.region, 'unknown'), COALESCE(s.placed_pool, 'general'), b.org_id,
