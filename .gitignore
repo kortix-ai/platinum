@@ -27,6 +27,8 @@
 !apps/api/.env.prod
 !.env.example
 !apps/api/.env.example
+# Vendor console logins (dotenvx ciphertext, never rendered onto a node): infra/vendors/README.md
+!infra/vendors/.env.vendors
 
 *.pem
 # Public certificates compiled into the guest kernel (infra/kernel/README.md); not a key.
