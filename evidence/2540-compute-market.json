@@ -1,0 +1,121 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "compute-market",
+  "pr": 2540,
+  "commit": "b90e21d6207972ae522407a21061f3afc7bd8d77",
+  "claim": "One command ranks 33,567 live bare-metal offers from 5 sources by euros per sellable slot; 3 beat the prod host's EUR 2.525/slot, the best by 29.6%.",
+  "metrics": [
+    {
+      "name": "offers fetched and scored in one deals run over 5 sources",
+      "unit": "offers",
+      "after": 33567,
+      "n": 1,
+      "where": "local",
+      "window": "2026-11-03T01:44Z",
+      "source": "SCW_SECRET_KEY=... bun infra/compute-market/cm.ts deals --top 10 --json: .sources, .errors = {}; per source: hetzner-auction 118, hetzner 147, scaleway 271, ovh-eu 26245, ovh-us 6786"
+    },
+    {
+      "name": "baseline cost per sellable slot: Scaleway EM-I520E-NVME, EPYC 8434P 48c (cpu_total 240), 384 GB, EUR 606/month",
+      "unit": "EUR/slot-month",
+      "after": 2.525,
+      "n": 1,
+      "where": "local",
+      "source": "bun infra/compute-market/cm.ts baseline: cpu slots 240, ram slots 245, disk slots 359, 240 slots"
+    },
+    {
+      "name": "best offer: OVH US eco 24sys052-us (2x Xeon 4214R 24c, 192 GB, EUR 204.17/month), 120 slots",
+      "unit": "EUR/slot-month",
+      "after": 1.779,
+      "n": 1,
+      "where": "local",
+      "window": "2026-11-03T01:44Z",
+      "source": "bun infra/compute-market/cm.ts deals --json: deals[0].score.adjEurPerSlot 1.779, beatsBaselinePct 29.6; Hillsboro + Vint Hill, 1H-low, setup EUR 111.45"
+    },
+    {
+      "name": "best EU offer: Scaleway EM-I620E-NVME monthly (EPYC 8534P 64c, 576 GB, EUR 679.99), 320 slots",
+      "unit": "EUR/slot-month",
+      "after": 2.302,
+      "n": 1,
+      "where": "local",
+      "window": "2026-11-03T01:44Z",
+      "source": "bun infra/compute-market/cm.ts deals --json: deals[1].score.adjEurPerSlot 2.302, beatsBaselinePct 8.8; fr-par-2 + nl-ams-1 stock low, fee EUR 679.99"
+    },
+    {
+      "name": "best Hetzner Server Auction offer vs baseline (Ryzen 7 3700X, 64 GB, 2 TB NVMe, EUR 116.70, 40 slots)",
+      "unit": "percent",
+      "after": -15.5,
+      "n": 118,
+      "where": "local",
+      "window": "2026-11-03T01:44Z",
+      "source": "bun infra/compute-market/cm.ts deals --source hetzner-auction --min-slots 1 --json: deals[0].score.beatsBaselinePct"
+    },
+    {
+      "name": "parser price vs the Hetzner configurator screen for AX162-3 in FSN1 (EUR 1,599.00/month, EUR 799.00 setup)",
+      "unit": "EUR",
+      "before": 1599.0,
+      "after": 1599.0,
+      "n": 1,
+      "where": "local",
+      "source": "before: agent-browser screenshot of https://www.hetzner.com/dedicated-rootserver/ax162/configurator/ (MY CONFIGURATION, per month); after: website-price-api ROBOT_1726 FSN1 1597.30 + IPv4 1.70 in parseTypes"
+    },
+    {
+      "name": "Robot webservice answer to the Robot login credentials (GET /order/server_market/product/0)",
+      "unit": "HTTP status",
+      "after": 401,
+      "n": 1,
+      "where": "local",
+      "source": "curl --netrc-file <(stdin) https://robot-ws.your-server.de/order/server_market/product/0: {\"error\":{\"status\":401,\"code\":\"UNAUTHORIZED\"}}"
+    }
+  ],
+  "tests": [
+    {
+      "id": "infra/compute-market/test/order.test.ts: an order without approval never sends test=false",
+      "kind": "unit",
+      "command": "cd infra/compute-market && bun test test/order.test.ts (8/8)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the approval check and the test=true override removed from sendOrder: 7 pass, 1 fail; 'Expected promise that rejects, Received promise that resolved'"
+    },
+    {
+      "id": "infra/compute-market/test/parse-score.test.ts: parsers for 5 sources on trimmed live fixtures, baseline 240 slots, ranking and penalties",
+      "kind": "unit",
+      "command": "cd infra/compute-market && bun test test (18/18, 85 expect calls)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "infra/compute-market does not exist on origin/main; no auction, OVH or Scaleway parser and no score"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b90e21d6207972ae522407a21061f3afc7bd8d77",
+      "result": "pass",
+      "detail": "Live run of deals over all 5 sources: 33,567 offers, 0 source errors, ranking in output/deals-final.json; plan against prod capacity-plan.json (read-only GET) returned eu-west/fast buy 2 and us-east/general buy 1; order printed the Robot request with test=true and refused --real without --approve (exit 1).",
+      "source": "bun infra/compute-market/cm.ts deals --json; bun infra/compute-market/cm.ts plan --api https://api.platinum.dev; bun infra/compute-market/cm.ts order hetzner-auction 3105608 --ssh-key aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99 (and again with --real)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a Robot test order (test=true) answered by Hetzner",
+      "why": "the Robot login gets 401 on the webservice; a webservice user must be created in Robot settings, which the brief reserves for Marko"
+    },
+    {
+      "what": "the Robot web order flow past the public pages",
+      "why": "Hetzner's Heray bot check held every request from this box (429 on robot.hetzner.com/order/marketConfirm)"
+    },
+    {
+      "what": "OVH and Scaleway order responses",
+      "why": "neither vendor has a test mode; OVH API keys do not exist; Scaleway orders bill at once, so both stay dry runs until an approved order"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "the change is an operator CLI and a skill under infra/ and skills/; it touches no runtime path of apps/api, hosts or the edge"
+    }
+  ],
+  "rollback": "Revert the PR on main. Nothing runs automatically: the CLI only runs when an operator calls it, and it changes no Platinum state.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2540",
+    "skills/compute-buying/SKILL.md",
+    "skills/compute-buying/references/data-sources.md"
+  ]
+}

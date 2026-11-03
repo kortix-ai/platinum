@@ -1,0 +1,374 @@
+{
+ "ROBOT_1724": {
+  "productId": "ROBOT_1724",
+  "locations": [
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "NBG1",
+    "prices": {
+     "hourly": {
+      "USD": "1.157200",
+      "EUR": "0.981300"
+     },
+     "setup": {
+      "USD": "359.00",
+      "EUR": "304.00"
+     },
+     "monthly": {
+      "USD": "722.10",
+      "EUR": "612.30"
+     }
+    }
+   },
+   {
+    "countryCode": "fi",
+    "active": true,
+    "datacenter": "HEL1",
+    "prices": {
+     "monthly": {
+      "EUR": "612.30",
+      "USD": "722.10"
+     },
+     "hourly": {
+      "EUR": "0.981300",
+      "USD": "1.157200"
+     },
+     "setup": {
+      "EUR": "304.00",
+      "USD": "359.00"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "FSN1",
+    "prices": {
+     "monthly": {
+      "EUR": "612.30",
+      "USD": "722.10"
+     },
+     "setup": {
+      "USD": "359.00",
+      "EUR": "304.00"
+     },
+     "hourly": {
+      "USD": "1.157200",
+      "EUR": "0.981300"
+     }
+    }
+   }
+  ]
+ },
+ "ROBOT_1725": {
+  "productId": "ROBOT_1725",
+  "locations": [
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "FSN1",
+    "prices": {
+     "setup": {
+      "EUR": "419.00",
+      "USD": "494.00"
+     },
+     "hourly": {
+      "EUR": "1.349800",
+      "USD": "1.589900"
+     },
+     "monthly": {
+      "EUR": "842.30",
+      "USD": "992.10"
+     }
+    }
+   },
+   {
+    "countryCode": "fi",
+    "active": true,
+    "datacenter": "HEL1",
+    "prices": {
+     "monthly": {
+      "USD": "992.10",
+      "EUR": "842.30"
+     },
+     "hourly": {
+      "USD": "1.589900",
+      "EUR": "1.349800"
+     },
+     "setup": {
+      "USD": "494.00",
+      "EUR": "419.00"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "NBG1",
+    "prices": {
+     "setup": {
+      "EUR": "419.00",
+      "USD": "494.00"
+     },
+     "hourly": {
+      "EUR": "1.349800",
+      "USD": "1.589900"
+     },
+     "monthly": {
+      "USD": "992.10",
+      "EUR": "842.30"
+     }
+    }
+   }
+  ]
+ },
+ "ROBOT_1766": {
+  "productId": "ROBOT_1766",
+  "locations": [
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "FSN1",
+    "prices": {
+     "hourly": {
+      "EUR": "1.758500",
+      "USD": "2.078700"
+     },
+     "monthly": {
+      "USD": "1297.10",
+      "EUR": "1097.30"
+     },
+     "setup": {
+      "USD": "649.00",
+      "EUR": "549.00"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "NBG1",
+    "prices": {
+     "monthly": {
+      "USD": "1297.10",
+      "EUR": "1097.30"
+     },
+     "setup": {
+      "USD": "649.00",
+      "EUR": "549.00"
+     },
+     "hourly": {
+      "EUR": "1.758500",
+      "USD": "2.078700"
+     }
+    }
+   },
+   {
+    "countryCode": "fi",
+    "active": true,
+    "datacenter": "HEL1",
+    "prices": {
+     "monthly": {
+      "EUR": "1097.30",
+      "USD": "1297.10"
+     },
+     "setup": {
+      "EUR": "549.00",
+      "USD": "649.00"
+     },
+     "hourly": {
+      "EUR": "1.758500",
+      "USD": "2.078700"
+     }
+    }
+   }
+  ]
+ },
+ "ROBOT_1726": {
+  "productId": "ROBOT_1726",
+  "locations": [
+   {
+    "countryCode": "fi",
+    "active": true,
+    "datacenter": "HEL1",
+    "prices": {
+     "monthly": {
+      "EUR": "1597.30",
+      "USD": "1897.10"
+     },
+     "setup": {
+      "EUR": "799.00",
+      "USD": "949.00"
+     },
+     "hourly": {
+      "USD": "3.040200",
+      "EUR": "2.559800"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "FSN1",
+    "prices": {
+     "monthly": {
+      "EUR": "1597.30",
+      "USD": "1897.10"
+     },
+     "setup": {
+      "USD": "949.00",
+      "EUR": "799.00"
+     },
+     "hourly": {
+      "USD": "3.040200",
+      "EUR": "2.559800"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "NBG1",
+    "prices": {
+     "hourly": {
+      "EUR": "2.559800",
+      "USD": "3.040200"
+     },
+     "setup": {
+      "USD": "949.00",
+      "EUR": "799.00"
+     },
+     "monthly": {
+      "EUR": "1597.30",
+      "USD": "1897.10"
+     }
+    }
+   }
+  ]
+ },
+ "ROBOT_1727": {
+  "productId": "ROBOT_1727",
+  "locations": [
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "FSN1",
+    "prices": {
+     "monthly": {
+      "USD": "372.10",
+      "EUR": "317.30"
+     },
+     "hourly": {
+      "USD": "0.596300",
+      "EUR": "0.508500"
+     },
+     "setup": {
+      "USD": "39.00",
+      "EUR": "39.00"
+     }
+    }
+   },
+   {
+    "countryCode": "fi",
+    "active": true,
+    "datacenter": "HEL1",
+    "prices": {
+     "hourly": {
+      "USD": "0.596300",
+      "EUR": "0.508500"
+     },
+     "setup": {
+      "USD": "39.00",
+      "EUR": "39.00"
+     },
+     "monthly": {
+      "USD": "372.10",
+      "EUR": "317.30"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "NBG1",
+    "prices": {
+     "hourly": {
+      "EUR": "0.508500",
+      "USD": "0.596300"
+     },
+     "setup": {
+      "EUR": "39.00",
+      "USD": "39.00"
+     },
+     "monthly": {
+      "EUR": "317.30",
+      "USD": "372.10"
+     }
+    }
+   }
+  ]
+ },
+ "ROBOT_1757": {
+  "productId": "ROBOT_1757",
+  "locations": [
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "NBG1",
+    "prices": {
+     "hourly": {
+      "EUR": "0.508500",
+      "USD": "0.596300"
+     },
+     "monthly": {
+      "EUR": "317.30",
+      "USD": "372.10"
+     },
+     "setup": {
+      "EUR": "39.00",
+      "USD": "39.00"
+     }
+    }
+   },
+   {
+    "countryCode": "de",
+    "active": true,
+    "datacenter": "FSN1",
+    "prices": {
+     "monthly": {
+      "EUR": "317.30",
+      "USD": "372.10"
+     },
+     "setup": {
+      "USD": "39.00",
+      "EUR": "39.00"
+     },
+     "hourly": {
+      "USD": "0.596300",
+      "EUR": "0.508500"
+     }
+    }
+   },
+   {
+    "countryCode": "fi",
+    "active": true,
+    "datacenter": "HEL1",
+    "prices": {
+     "hourly": {
+      "EUR": "0.508500",
+      "USD": "0.596300"
+     },
+     "setup": {
+      "EUR": "39.00",
+      "USD": "39.00"
+     },
+     "monthly": {
+      "EUR": "317.30",
+      "USD": "372.10"
+     }
+    }
+   }
+  ]
+ }
+}

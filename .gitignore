@@ -114,3 +114,6 @@ verify/bench/results/
 # The patched Cloud Hypervisor built by infra/ch/build-patched-ch.sh. Ignored so the
 # deploy-hosts roll does not see a dirty tree and refuse its own host-agent (2026-10-18).
 infra/ch/cloud-hypervisor
+
+# Local evidence (raw HARs, live feeds, recordings). Never commit: it can hold cookies and account data.
+/output/
