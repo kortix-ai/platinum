@@ -790,6 +790,14 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
   )`;
   const residency = residencySql(sql`t`);
   const rows = (await db.execute(sql`
+    -- Only the ops whose payload names a template: the template.* family and
+    -- the gateway's mkrootfs. Reading payload->>'templateId' detoasts the
+    -- whole payload, and the window holds every command: PROD 2026-11-03 a
+    -- sandbox.start payload averaged 103 KB and a create's 16 KB, so this CTE
+    -- read 3,832 commands, 12,450 buffers, 4.1 s on every 10 s pass (read-only
+    -- EXPLAIN ANALYZE; pg_stat_activity caught it 2.8-6.2 s, back to back,
+    -- on the request pool). Filtered by op, 41 rows and 3.9 ms. A create's
+    -- template and host come from sandboxes instead (see touched).
     WITH recent_cmds AS MATERIALIZED (
       SELECT c.host_id, c.op, c.status, c.created_at,
              c.payload->>'templateId' AS template_id,
@@ -797,6 +805,7 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
              (c.status = 'failed' AND c.error_message ILIKE '%unknown op%') AS unknown_op
         FROM ${hostCommands} c
        WHERE c.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
+         AND (c.op LIKE 'template.%' OR c.op = 'volume.gateway.mkrootfs')
     ),
     ready_hosts AS MATERIALIZED (
       SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
@@ -878,9 +887,17 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
     -- a create, an earlier materialize. Once per (host, template) per window,
     -- and the builder's own new rootfs is never touched.
     touched AS MATERIALIZED (
-      SELECT DISTINCT r.host_id, r.template_id
+      SELECT r.host_id, r.template_id
         FROM recent_cmds r
        WHERE r.template_id IN (SELECT id FROM fresh)
+      UNION
+      -- A create: the sandbox row carries its template and host, found per
+      -- fresh template through sandboxes_template_created_idx.
+      SELECT s.host_id, s.template_id
+        FROM ${sandboxes} s
+       WHERE s.template_id IN (SELECT id FROM fresh)
+         AND s.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
+         AND s.host_id IS NOT NULL
     )
     SELECT rh.id AS host_id, f.id AS template_id, f.rootfs_path,
            f.manifest_s3_key, f.manifest_s3_bucket, f.total_size_bytes, f.dir, f.created_at
