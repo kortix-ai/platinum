@@ -73,6 +73,11 @@ var (
 	// volSyncHeadAt is, per mount, when the newest sync that left the mount
 	// at head started: everything the log did before then is in its commit.
 	volSyncHeadAt = map[string]time.Time{}
+	// volSyncAppliedHeads is, per mount, the head its newest sync applied.
+	volSyncAppliedHeads = map[string]string{}
+	// volLogSettleSlots bounds the settle syncs running at once: a restart
+	// owes one to every mount the log applied to lately.
+	volLogSettleSlots = make(chan struct{}, 4)
 )
 
 // volLogRunOwesSettle: a run with these counts changed the guest (applied)
@@ -92,6 +97,7 @@ func volLogSettle(sandboxID, mountID string, on bool) {
 			delete(volLogSettles, mountID)
 		}
 		delete(volSyncHeadAt, mountID)
+		delete(volSyncAppliedHeads, mountID)
 		volLogSettleMu.Unlock()
 		return
 	}
@@ -130,16 +136,26 @@ func volSyncAtHead(mountID string, start time.Time) {
 	}
 }
 
-// volLogDropSuperseded forgets the change-log entries a mount's runs read and
-// put off (volLogPending) that were appended before start, once a sync that
-// started at start applied its head (at head, or behind only on paths the log
-// or the guest holds newer). Each is in that head, or on its
-// way there through a merge whose head move syncs the mount again; applied
-// later, by a run that caught up minutes after, it only put back what the
-// writer had since changed (a file it moved or removed). It returns how many
-// it dropped.
-func volLogDropSuperseded(mountID string, start time.Time) int {
-	cut := start.UnixMilli()
+// volLogReadMark is how far the mount's runs have read the log (its cursor):
+// every entry they put off has a seq at or below it.
+func volLogReadMark(mountID string) int64 {
+	volLogMu.Lock()
+	defer volLogMu.Unlock()
+	return volLogCursors[mountID]
+}
+
+// volLogDropSuperseded forgets the change-log entries a mount's runs put off
+// (volLogPending) that they had read by mark (volLogReadMark when a sync
+// started), once that sync applied its head: at head, or behind only on paths
+// the log or the guest holds newer. Each is in that head, or on its way there
+// through a merge whose head move syncs the mount again; applied later, by a
+// run that caught up minutes after, it only put back what the writer had
+// since changed (a file it moved or removed). Seqs, not clocks: the log's
+// append times are the control plane's. It returns how many it dropped.
+func volLogDropSuperseded(mountID string, mark int64) int {
+	if mark <= 0 {
+		return 0
+	}
 	volLogMu.Lock()
 	defer volLogMu.Unlock()
 	pend := volLogPending[mountID]
@@ -148,7 +164,7 @@ func volLogDropSuperseded(mountID string, start time.Time) int {
 	}
 	kept := pend[:0]
 	for _, e := range pend {
-		if e.At > 0 && e.At < cut {
+		if e.last > 0 && e.last <= mark {
 			continue
 		}
 		kept = append(kept, e)
@@ -162,6 +178,35 @@ func volLogDropSuperseded(mountID string, start time.Time) int {
 	}
 	return n
 }
+
+// volSyncApplied names, in a sync's result, the head it applied (all of it
+// but the paths the log or the guest holds newer). An earlier head's image
+// served while a sub_path head derives is not named.
+func volSyncApplied(out map[string]any, headCommitID string, earlierImage bool) {
+	if !earlierImage && headCommitID != "" {
+		out["appliedCommitId"] = headCommitID
+	}
+}
+
+// volSyncNoteApplied records the head a sync of the mount applied; the
+// mount's log reads name it (volLogAppliedHead), and the control plane serves
+// no row whose commit that head holds.
+func volSyncNoteApplied(mountID, commitID string) {
+	volLogSettleMu.Lock()
+	defer volLogSettleMu.Unlock()
+	volSyncAppliedHeads[mountID] = commitID
+}
+
+// volLogAppliedHead is the head the mount's newest sync applied ("" none in
+// this process).
+func volLogAppliedHead(mountID string) string {
+	volLogSettleMu.Lock()
+	defer volLogSettleMu.Unlock()
+	return volSyncAppliedHeads[mountID]
+}
+
+// volLogSettleForget drops what this file keeps for a mount that closed.
+func volLogSettleForget(mountID string) { volLogSettle("", mountID, false) }
 
 // volLogSettled: a sync that started after since left the mount at head.
 // Under volLogSettleMu.
@@ -185,7 +230,9 @@ func volLogSettleFire(mountID string, w uint64) {
 	run := volSyncRetryRun
 	volLogSettleMu.Unlock()
 
+	volLogSettleSlots <- struct{}{}
 	run(sandboxID, mountID)
+	<-volLogSettleSlots
 	ended := false
 	volLogSettleMu.Lock()
 	settled := volLogSettled(mountID, since)

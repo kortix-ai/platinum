@@ -133,14 +133,15 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	}()
 	var res map[string]any
 	for pass := 1; ; pass++ {
-		start := time.Now()
+		start, read := time.Now(), volLogReadMark(p.MountID)
 		res, err = volSync(ctx, p.SandboxID, p.MountID)
-		if err == nil && res["partial"] == nil && res["headCommitId"] == nil && (res["mountedCommitId"] != nil || res["behind"] != nil) {
+		if applied, _ := res["appliedCommitId"].(string); err == nil && applied != "" {
 			// Head's changes are in, but for paths the log or the guest holds
-			// newer (behind): what the log put off from before start is
+			// newer (behind): what the log read before the sync started is
 			// head's already, or comes with the next head move
 			// (vol_logsettle.go).
-			if n := volLogDropSuperseded(p.MountID, start); n > 0 {
+			volSyncNoteApplied(p.MountID, applied)
+			if n := volLogDropSuperseded(p.MountID, read); n > 0 {
 				log.Printf("[host-agent] %s: volume.sync %s: dropped %d change-log entries put off from before the sync", p.SandboxID, p.MountID, n)
 			}
 			if res["behind"] == nil {
@@ -707,6 +708,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		log.Printf("[host-agent] %s: volume.sync %s: head %s is still being derived; syncing to %s meanwhile", sandboxID, mountID, hr.HeadCommitID, h.CommitID)
 	}
 	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	steps.mark("head")
@@ -732,6 +734,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	changes = volDropDirTimes(changes)
 	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	var hImg *volimg.ImageMap
@@ -1208,11 +1211,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// (volSyncFollowUp); the minute reconcile backs that up.
 		delete(out, "mountedCommitId")
 		out["behind"], out["applied"], out["conflicts"] = behind, applied, conflicts
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: h.CommitID,
 		BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
 	out["applied"], out["conflicts"] = applied, conflicts
+	volSyncApplied(out, h.CommitID, hr.Behind)
 	return out, nil
 }
 
@@ -1348,6 +1353,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if atHead && !volViewLogOwes(mountID) {
 		report() // clears an error an earlier attempt left
 		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 
@@ -1395,6 +1401,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		volViewLogSettle(mountID, mi.Generation, settled)
 		report()
 		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	// From the first write on the view is part way to head until the last
@@ -1618,6 +1625,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	report()
 	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
+	volSyncApplied(out, h.CommitID, hr.Behind)
 	return out, nil
 }
 

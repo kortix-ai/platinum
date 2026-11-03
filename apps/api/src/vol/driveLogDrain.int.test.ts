@@ -98,6 +98,11 @@ dbTest('a receiver whose cursor stalled behind quiet rows gets a volume.logapply
   await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status)
            VALUES (${'cmd_drain_' + running.id}, ${host}, ${running.sbx}, 'volume.logapply', ${pg.json({ sandboxId: running.sbx, mountId: running.id })}, 'in_progress')`;
 
+  // Only its own rows past its mark (a lone writer): nothing to apply.
+  const vol3 = await volume();
+  const lone = await mount(vol3, 2);
+  await logRows(vol3, 1, 5, lone.id, age);
+
   // Only fresh rows past a mark: the fan-out of those appends is still on its way.
   const vol2 = await volume();
   await logRows(vol2, 1, 3, 'vm_writer', age);
@@ -108,7 +113,7 @@ dbTest('a receiver whose cursor stalled behind quiet rows gets a volume.logapply
 
   expect((await sent(stalled.id)).map((r: any) => r.payload)).toEqual([{ sandboxId: stalled.sbx, mountId: stalled.id, from: 5 }]);
   expect((await sent(view.id)).map((r: any) => r.payload)).toEqual([{ sandboxId: view.sbx, mountId: view.id, from: 7 }]);
-  for (const m of [caughtUp, neverHanded, subPath, oldView, fresh]) expect((await sent(m.id)).length).toBe(0);
+  for (const m of [caughtUp, neverHanded, subPath, oldView, fresh, lone]) expect((await sent(m.id)).length).toBe(0);
   expect((await sent(running.id)).length).toBe(1); // only its own, still running
 
   // Once one waits, the next reconcile sends no second.
@@ -116,7 +121,7 @@ dbTest('a receiver whose cursor stalled behind quiet rows gets a volume.logapply
   expect((await sent(stalled.id)).length).toBe(1);
 });
 
-dbTest('a log read skips the rows whose commits head held at the mount\'s synced commit or synced head, and still moves past them', async () => {
+dbTest('a log read skips the rows whose commits head held at the head the mount\'s sync applied, and still moves past them', async () => {
   const { hostReadDriveLog } = await import('./driveLog');
   const vol = await volume();
   const c1 = await commit(vol, { seq: 1, onHead: true }); // a fast commit
@@ -132,18 +137,23 @@ dbTest('a log read skips the rows whose commits head held at the mount\'s synced
   await pg`UPDATE volume_mounts SET mounted_commit_id = ${h2} WHERE id = ${atH2.id}`;
   const atC1 = await mount(vol, 0);
   await pg`UPDATE volume_mounts SET mounted_commit_id = ${c1} WHERE id = ${atC1.id}`;
-  const handed = await mount(vol, 0); // a sync was handed head 2 and has not reported yet
-  await pg`UPDATE volume_mounts SET mounted_commit_id = ${c1}, synced_head_seq = 2 WHERE id = ${handed.id}`;
+  const behind = await mount(vol, 0); // its last sync applied head 2 but came back behind
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${c1}, synced_head_seq = 2 WHERE id = ${behind.id}`;
   const unknown = await mount(vol, 0); // no mounted commit recorded: every row
 
-  const read = async (m: string) => {
-    const r = await hostReadDriveLog(host, m, { after: '0' });
+  const read = async (m: string, applied?: string) => {
+    const r = await hostReadDriveLog(host, m, { after: '0', applied });
     expect(r.status).toBe(200);
     return { seqs: (r.body.entries as any[]).map((e) => e.seq), last: r.body.last };
   };
   expect(await read(atH2.id)).toEqual({ seqs: [5, 6], last: 6 });
   expect(await read(atC1.id)).toEqual({ seqs: [3, 4, 5, 6], last: 6 });
-  expect(await read(handed.id)).toEqual({ seqs: [5, 6], last: 6 });
+  // A head read alone (synced_head_seq) is no bound: only a head a sync applied.
+  expect(await read(behind.id)).toEqual({ seqs: [3, 4, 5, 6], last: 6 });
+  expect(await read(behind.id, h2)).toEqual({ seqs: [5, 6], last: 6 });
+  // A named head that is not this volume's head commit counts for nothing.
+  expect(await read(behind.id, later)).toEqual({ seqs: [3, 4, 5, 6], last: 6 });
+  expect(await read(behind.id, 'not a commit')).toEqual({ seqs: [3, 4, 5, 6], last: 6 });
   expect(await read(unknown.id)).toEqual({ seqs: [1, 2, 3, 4, 5, 6], last: 6 });
   // The hand-over mark moves past the skipped rows too.
   expect(Number((await pg`SELECT drive_log_read_seq FROM volume_mounts WHERE id = ${atH2.id}`)[0].drive_log_read_seq)).toBe(6);

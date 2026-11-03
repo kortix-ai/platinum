@@ -182,18 +182,17 @@ func TestVolLogSettleStartup(t *testing.T) {
 	}
 }
 
-// A sync that reached head drops the entries a run put off that were appended
-// before the sync started (that head has them, or a merge brings them with a
-// head move), and keeps the newer ones and those of other mounts.
+// A sync that applied its head drops the entries a run put off that the
+// mount's runs had read when the sync started (by seq, never by clock), and
+// keeps those read since and those of other mounts.
 func TestVolLogDropSuperseded(t *testing.T) {
 	const mount, other = "vm_drop_superseded", "vm_drop_other"
-	start := time.Now()
-	eff := func(seq int64, at time.Time) *volLogEff {
-		return &volLogEff{volLogEntry: volLogEntry{Seq: seq, Path: "f", Op: "put", At: at.UnixMilli()}, first: seq, last: seq}
+	eff := func(first, last int64) *volLogEff {
+		return &volLogEff{volLogEntry: volLogEntry{Seq: last, Path: "f", Op: "put"}, first: first, last: last}
 	}
 	volLogMu.Lock()
-	volLogPending[mount] = []*volLogEff{eff(1, start.Add(-time.Minute)), eff(2, start.Add(time.Second)), eff(3, start.Add(-time.Second)), {volLogEntry: volLogEntry{Seq: 4}, first: 4, last: 4}}
-	volLogPending[other] = []*volLogEff{eff(5, start.Add(-time.Minute))}
+	volLogPending[mount] = []*volLogEff{eff(1, 3), eff(4, 12), eff(9, 10), eff(11, 11)}
+	volLogPending[other] = []*volLogEff{eff(1, 2)}
 	volLogMu.Unlock()
 	t.Cleanup(func() {
 		volLogMu.Lock()
@@ -201,20 +200,46 @@ func TestVolLogDropSuperseded(t *testing.T) {
 		delete(volLogPending, other)
 		volLogMu.Unlock()
 	})
-	if n := volLogDropSuperseded(mount, start); n != 2 {
-		t.Fatalf("dropped %d, want 2", n)
+	if n := volLogDropSuperseded(mount, 0); n != 0 {
+		t.Fatalf("dropped %d with no read mark", n)
+	}
+	if n := volLogDropSuperseded(mount, 11); n != 3 {
+		t.Fatalf("dropped %d, want 3", n)
 	}
 	volLogMu.Lock()
 	var left []int64
 	for _, e := range volLogPending[mount] {
-		left = append(left, e.Seq)
+		left = append(left, e.last)
 	}
 	nOther := len(volLogPending[other])
 	volLogMu.Unlock()
-	if len(left) != 2 || left[0] != 2 || left[1] != 4 || nOther != 1 {
-		t.Fatalf("left %v (other %d), want [2 4] (an entry with no append time stays) and the other mount's untouched", left, nOther)
+	if len(left) != 1 || left[0] != 12 || nOther != 1 {
+		t.Fatalf("left %v (other %d), want [12] (folded past the mark) and the other mount's untouched", left, nOther)
 	}
-	if n := volLogDropSuperseded("vm_none", start); n != 0 {
+	if n := volLogDropSuperseded("vm_none", 11); n != 0 {
 		t.Fatalf("dropped %d of a mount with nothing put off", n)
+	}
+}
+
+// The head a sync applied is what the mount's log reads name, until the
+// mount closes.
+func TestVolSyncAppliedHead(t *testing.T) {
+	const mount = "vm_applied_head"
+	out := map[string]any{}
+	volSyncApplied(out, "vc_earlier", true)
+	if out["appliedCommitId"] != nil {
+		t.Fatalf("an earlier head's image named as applied: %v", out)
+	}
+	volSyncApplied(out, "vc_head", false)
+	if out["appliedCommitId"] != "vc_head" {
+		t.Fatalf("out = %v", out)
+	}
+	volSyncNoteApplied(mount, "vc_head")
+	if h := volLogAppliedHead(mount); h != "vc_head" {
+		t.Fatalf("applied head %q", h)
+	}
+	volLogSettleForget(mount)
+	if h := volLogAppliedHead(mount); h != "" {
+		t.Fatalf("a closed mount still names %q", h)
 	}
 }
