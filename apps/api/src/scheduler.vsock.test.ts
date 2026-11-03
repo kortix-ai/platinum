@@ -86,7 +86,8 @@ test('the standalone write sites (restore, clone, fork) go through writeWithVsoc
 });
 
 test('the create transaction opts into vsock-collision retries', () => {
-  expect(SBX.includes('alsoRetry: isVsockCidCollision')).toBe(true);
+  // Also a dropped connection before COMMIT since #2591; the vsock collision stays first.
+  expect(SBX.includes('alsoRetry: (e) => isVsockCidCollision(e) ||')).toBe(true);
 });
 
 test('no raw allocVsockCid write site remains in the handlers', () => {
