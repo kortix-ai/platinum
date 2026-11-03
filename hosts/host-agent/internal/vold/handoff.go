@@ -16,33 +16,36 @@ import (
 // 2026-11-02, the retry's index bytes replaced the ones the control plane
 // had recorded, and every merge based on that commit failed with
 // "index.bin sha mismatch". So the submit is a point of no return: a try
-// that reached it is waited for, within handoffSubmitWait, and cancelled
+// that reached it is waited for, within handoffTotal, and cancelled
 // only past it (a control plane slow to answer). A retry that adopts the
 // commit's recorded index (#2522) is the backstop then, as for a process
 // that dies mid-submit.
 
 // HandoffDrain is how long a handoff lets the commit tries in flight finish
-// on their own. Past it, the ones not yet submitting are cancelled; the
-// submitting ones are waited for, up to handoffSubmitWait. Every try still
-// running after that is cancelled, submitting or not, with the daemon, and
-// handoffAbortWait bounds the wait for them. (Variables for tests.)
+// on their own. Past it, the ones not yet submitting are cut, and the
+// submitting ones are waited for until handoffTotal from the handoff's
+// start. Every try still running then is cancelled, submitting or not, with
+// the daemon, and handoffAbortWait bounds the wait for them. (Variables for
+// tests.)
 //
-// handoffSubmitWait covers a submit's answer (on jang over a day: p90
-// 11.7 s, p99 40 s). The rare slower one is cut and left to #2522's
-// adopting retry, so a roll, and the host's volume work that waits for the
-// next daemon, is not held for a submit's whole retry budget.
+// handoffTotal bounds the drain and the wait for submits together. The
+// host's volume work waits for the next daemon within a start's budget (60
+// s, cmd/host-agent volWaitStart), and a never-started sandbox whose start
+// ran out of it fails for good: the old daemon's exit, and the next one's
+// recovery (~100 ms), must fit well inside it. A submit cut past it (on
+// jang over a day: p90 11.7 s, p99 40 s) is left to the next daemon's
+// retry, which adopts the index the control plane recorded (#2522, and its
+// repair of a mismatched sha).
 var (
-	HandoffDrain      = 30 * time.Second
-	handoffSubmitWait = 45 * time.Second
-	handoffAbortWait  = 10 * time.Second
+	HandoffDrain     = 20 * time.Second
+	handoffTotal     = 40 * time.Second
+	handoffAbortWait = 5 * time.Second
 )
 
 // HandoffWait is how long a daemon asked to hand off may take to exit. The
 // host-agent starts no other daemon before it has exited, and treats one
 // still running past this as wedged.
-func HandoffWait() time.Duration {
-	return HandoffDrain + handoffSubmitWait + handoffAbortWait + 15*time.Second
-}
+func HandoffWait() time.Duration { return handoffTotal + handoffAbortWait + 10*time.Second }
 
 // errHandoffCut is the cause a handoff cancels a try with.
 var errHandoffCut = errors.New("vold: cut short by a handoff")
@@ -126,7 +129,7 @@ func (d *Daemon) cutTries() (cut, submitting int) {
 }
 
 // cancelTries cancels every try, submitting or not: the last resort, once
-// the submits had handoffSubmitWait. A flush's try runs on its RPC's
+// the handoff reached handoffTotal. A flush's try runs on its RPC's
 // context, which the daemon's cancel does not reach.
 func (d *Daemon) cancelTries() {
 	d.triesMu.Lock()
@@ -203,14 +206,19 @@ func (d *Daemon) Handoff(drain time.Duration) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	left := settle(t0.Add(drain))
+	end := t0.Add(handoffTotal)
+	drainEnd := t0.Add(drain)
+	if drainEnd.After(end) {
+		drainEnd = end
+	}
+	left := settle(drainEnd)
 	if left > 0 {
 		cut, sub := d.cutTries()
-		log.Printf("[vold] handoff: %d in flight after %s; cut %d tries before their submit, waiting for %d submitting", left, drain, cut, sub)
-		left = settle(time.Now().Add(handoffSubmitWait))
+		log.Printf("[vold] handoff: %d in flight after %s; cut %d tries before their submit, waiting for %d submitting", left, time.Since(t0).Round(time.Millisecond), cut, sub)
+		left = settle(end)
 	}
 	if left > 0 {
-		log.Printf("[vold] handoff: %d still in flight after %s more; cancelling them (a submit that landed is adopted by the next daemon's retry)", left, handoffSubmitWait)
+		log.Printf("[vold] handoff: %d still in flight after %s; cancelling them (a submit that landed is adopted by the next daemon's retry)", left, handoffTotal)
 		d.cancelTries()
 		d.cancel()
 		left = settle(time.Now().Add(handoffAbortWait))

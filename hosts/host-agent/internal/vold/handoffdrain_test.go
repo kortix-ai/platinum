@@ -454,9 +454,9 @@ func TestQuickHandoffSkipsTheDrain(t *testing.T) {
 // the handoff returns only once it has, so the process never exits with
 // the flush's requests in flight.
 func TestHandoffCutsAStopsFlushBeforeItsSubmit(t *testing.T) {
-	prevSub, prevAbort := handoffSubmitWait, handoffAbortWait
-	handoffSubmitWait, handoffAbortWait = 2*time.Second, time.Second
-	t.Cleanup(func() { handoffSubmitWait, handoffAbortWait = prevSub, prevAbort })
+	prevTotal, prevAbort := handoffTotal, handoffAbortWait
+	handoffTotal, handoffAbortWait = 2*time.Second, time.Second
+	t.Cleanup(func() { handoffTotal, handoffAbortWait = prevTotal, prevAbort })
 	m, cp, _ := newFastMount(t, 8*BlockSize, true)
 	m.d.mounts[m.key()] = m
 	st := &gateStore{memStore: m.d.cfg.Store.(*memStore), entered: make(chan struct{}), release: make(chan struct{})}
@@ -495,22 +495,27 @@ func TestHandoffCutsAStopsFlushBeforeItsSubmit(t *testing.T) {
 	}
 }
 
-// A submit not answered within handoffSubmitWait is cancelled after all: a
-// roll is not held for its whole retry budget. Its epoch stays frozen under
-// the id, and the next daemon's retry adopts what the control plane
-// recorded (#2522).
-func TestHandoffCancelsASubmitPastItsWait(t *testing.T) {
-	prev := handoffSubmitWait
-	handoffSubmitWait = 300 * time.Millisecond
-	t.Cleanup(func() { handoffSubmitWait = prev })
+// The whole handoff, drain and submits together, ends within handoffTotal
+// (plus the abort's wait), whatever drain it was asked for: the host's
+// volume work waits for the next daemon only within a start's budget. A
+// submit not answered by then is cancelled after all; its epoch stays
+// frozen under the id, and the next daemon's retry adopts what the control
+// plane recorded (#2522).
+func TestHandoffEndsWithinItsTotal(t *testing.T) {
+	prevTotal, prevAbort := handoffTotal, handoffAbortWait
+	handoffTotal, handoffAbortWait = 400*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { handoffTotal, handoffAbortWait = prevTotal, prevAbort })
+	if w := HandoffWait(); w > 60*time.Second {
+		t.Fatalf("HandoffWait %s", w)
+	}
 	m, cp, e, done := submitHeld(t, func(m *Mount, _ *epoch) error {
 		_, err := m.AwaitFlushed(context.Background())
 		return err
 	})
 	t0 := time.Now()
-	m.d.Handoff(20 * time.Millisecond)
-	if el := time.Since(t0); el > 5*time.Second {
-		t.Fatalf("handoff took %s with a submit that never answers", el)
+	m.d.Handoff(time.Minute) // a drain longer than the total
+	if el := time.Since(t0); el > handoffTotal+handoffAbortWait+300*time.Millisecond {
+		t.Fatalf("handoff took %s, past its total %s (+%s abort)", el, handoffTotal, handoffAbortWait)
 	}
 	select {
 	case err := <-done:
