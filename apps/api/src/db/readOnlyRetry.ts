@@ -250,7 +250,8 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
       // window" would then leave a silent socket alone by a fraction of a millisecond.
       await new Promise((r) => { const t = setTimeout(r, Math.ceil(hedge.ms - quietFor()) + 1); (t as any).unref?.(); });
     }
-    if (quietFor() < hedge.ms || !unanswered()) { silentStats.answered++; left('it answered'); return; }
+    if (!unanswered()) { silentStats.answered++; left('its first send ended (an answer, or an error that was retried)'); return; }
+    if (quietFor() < hedge.ms) { silentStats.answered++; left('bytes arrived on it'); return; }
     const rows: any = await Promise.race([
       // What it runs too, for the log: on prod the backend behind a hedge was mostly
       // `active` (4 of 6 checks in the first 8 minutes of 362909291), a read queued
@@ -269,7 +270,8 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
       left(`the server reports it ${state}${wait}${ran}: ${r0.q ?? '?'}`);
       return;
     }
-    if (quietFor() < hedge.ms || !unanswered()) { silentStats.answered++; left('it answered'); return; }
+    if (!unanswered()) { silentStats.answered++; left('its first send ended (an answer, or an error that was retried)'); return; }
+    if (quietFor() < hedge.ms) { silentStats.answered++; left('bytes arrived on it'); return; }
     if (conn.destroySilent()) {
       silentStats.recycled++;
       console.warn(`[db.silent] backend ${pid} is ${state ?? 'gone'} on the server, and its connection here received ` +
