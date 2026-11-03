@@ -279,10 +279,10 @@ def effect_chart(doc):
         top = max(pct)
         capped = top > RELATIVE_CAP
         return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
-                     [_words(m.get("name"), 24) for m in rel], [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
+                     _axis_labels([m.get("name") for m in rel], 24), [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
     group = group[:6]
     return chart(f"Effect: {feature} in {unit} (bars after, line before)",
-                 [_words(m.get("name"), 24) for m in group], [m["after"] for m in group], [m["before"] for m in group], y=unit)
+                 _axis_labels([m.get("name") for m in group], 24), [m["after"] for m in group], [m["before"] for m in group], y=unit)
 
 
 # A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
@@ -300,6 +300,27 @@ def tiers_chart(gate):
     note = ", ".join(x for x in [f"{lost} fail" if lost else "", f"{skipped} skip" if skipped else ""] if x)
     title = f"Pre-prod gate dynamic tests per tier ({_n(t.get('pass'))}/{_n(t.get('total'))} pass{'; ' + note if note else ''}; bars pass, line checks)"
     return chart(title, list(tiers), [int(v.get("pass") or 0) for v in tiers.values()], [int(v.get("checks") or 0) for v in tiers.values()], y="tests")
+
+
+def _axis_labels(names, limit):
+    """Axis labels for one chart's metrics: whole words up to `limit`, never two alike. Only when
+    two would read the same are the words every name starts with dropped (a shared
+    "cp-roundtrips", cut to `limit`, was all two of #2578's bars showed); a repeat left after
+    that gets #2, #3."""
+    plain = [_words(n or "", limit) for n in names]
+    if len(set(plain)) == len(plain):
+        return plain
+    toks = [" ".join(str(n or "").split()).split(" ") for n in names]
+    k = 0
+    if len(toks) > 1:
+        while all(len(t) > k + 1 for t in toks) and len({t[k] for t in toks}) == 1:
+            k += 1
+    out, seen = [], {}
+    for t in toks:
+        lab = _words(" ".join(t[k:]), limit)
+        seen[lab] = seen.get(lab, 0) + 1
+        out.append(lab if seen[lab] == 1 else f"{lab} #{seen[lab]}")
+    return out
 
 
 def _words(s, limit):

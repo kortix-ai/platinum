@@ -169,6 +169,23 @@ class RenderTests(unittest.TestCase):
         self.assertIn('x-axis ["reads answered in the…", "clients hung", "p50 with no fault"]', c)
         self.assertIn("  bar [363.1, 0.0, 100.0]\n  line [100, 100, 100]", c)
 
+    def test_axis_labels_drop_the_shared_lead_and_never_repeat(self):
+        # #2578: three metrics named "cp-roundtrips ..." drew as "cp-roundtrips…" twice.
+        d = {"feature": "f", "metrics": [
+            {"name": "cp-roundtrips create_mounts_opt (Kortix's shape): sequential DB round trips", "unit": "round trips", "before": 27, "after": 21},
+            {"name": "cp-roundtrips create_mounts (two plain mounts): sequential DB round trips", "unit": "round trips", "before": 21, "after": 18},
+            {"name": "cp-roundtrips create (no mounts) and start: sequential DB round trips", "unit": "round trips", "before": 8, "after": 8},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('x-axis ["create_mounts_opt…", "create_mounts (two…", "create (no mounts) and…"]', c)
+        # Labels already apart keep every word; names alike past the limit stay apart.
+        self.assertEqual(pr_report._axis_labels(["answers in the silent phase", "answers over 10 s"], 24), ["answers in the silent…", "answers over 10 s"])
+        self.assertEqual(pr_report._axis_labels(["same long words here a", "same long words here b"], 10), ["a", "b"])
+        self.assertEqual(pr_report._axis_labels(["x aaaaaaaaaaaa 1", "y aaaaaaaaaaaa 2"], 6), ["x…", "y…"])
+        self.assertEqual(pr_report._axis_labels(["aaaaaaaaaa 1", "aaaaaaaaaa 2"], 6), ["1", "2"])
+        self.assertEqual(pr_report._axis_labels(["zzzzzzzz 1 q", "zzzzzzzz 2 q", "zzzzzzzz 1 q"], 6), ["1 q", "2 q", "1 q #2"])
+        self.assertEqual(pr_report._axis_labels(["only one"], 24), ["only one"])
+
     def test_a_huge_ratio_is_capped_and_says_so(self):
         d = {"metrics": [{"name": "a", "unit": "x", "before": 1, "after": 50}, {"name": "b", "unit": "y", "before": 10, "after": 5}]}
         c = pr_report.effect_chart(d)
