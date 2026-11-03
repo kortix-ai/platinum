@@ -596,13 +596,14 @@ async function createOnce(label: string, t: Tenant): Promise<Result> {
 //
 // create_mounts_opt  the same two mounts as Kortix sends them: each asks for
 //   share "node" and is optional (required: false). Node share is off, as on
-//   prod, so both run private with share_fallback_reason flag_off.
+//   prod, so both run private with share_fallback_reason flag_off. Like
+//   Kortix's, the request carries an Idempotency-Key (a fresh one: no replay).
 async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<Result> {
   await resetHost();
   const [a, b] = [await mountedVolume(t), await mountedVolume(t)];
   const extra = opt ? { share: 'node', required: false } : {};
   const r = await traced(label, () => api.request('/v1/sandboxes', {
-    method: 'POST', headers: headers(t),
+    method: 'POST', headers: { ...headers(t), ...(opt ? { 'idempotency-key': `cprt-${label}-${Math.random().toString(36).slice(2)}` } : {}) },
     body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: { '/data': { volume: a, ...extra }, '/work': { volume: b, ...extra } } }),
   }));
   const id = r.body?.id;

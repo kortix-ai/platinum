@@ -3380,6 +3380,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ? c.json({ ...replay, wait_timed_out: true }, 202, { 'Retry-After': '5' })
         : c.json(replay, 200);
     };
+    // The template's read goes out beside the replay lookup below, not after
+    // it: a caller that sends an Idempotency-Key paid the two in a row, and its
+    // template is rarely in lookupTemplate's 5 s cache (prod 2026-11-03,
+    // Kortix's creates: p_body 41 ms then p_template 41 ms). Only the read is
+    // early: a replay still answers first, and the template is judged at its
+    // own place (p_template). Used there only when raw.template is still the
+    // name read here (a cell runtime, the default template or an image can
+    // change it on the way).
+    const tplEarlyKey = idemKey && typeof raw.template === 'string' && raw.template.trim() && !raw.image
+      && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
+    const tplEarly = tplEarlyKey ? lookupTemplate(tplEarlyKey, auth) : null;
+    tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
     if (idemKey) {
       // Optimisation for the sequential-retry case only (it avoids taking the
       // advisory lock at all). Racy by construction: correctness lives in the
@@ -3632,7 +3644,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
-    const tpl = await lookupTemplate(raw.template, auth);
+    const tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
       // sandbox row — so it was invisible to every dashboard and alert we have.
