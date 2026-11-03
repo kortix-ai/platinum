@@ -1,0 +1,50 @@
+// The indexes two background reads stand on (migrations/2026-11-03-sandboxes-deleted-id-index.sql,
+// 2026-11-03-audit-events-action-created-index.sql). On prod each read ran past 5 s on cold pages
+// on a request-pool connection, and every statement queued behind it waited (2026-11-03).
+//
+// The plans are asked with sequential scans off: the test tables are tiny, and the question is
+// whether an index answers the statement's own predicate, not which plan wins on ten rows.
+import { expect } from 'bun:test';
+import { dbTest, intPg } from '../test/integration';
+
+const pg = intPg();
+
+async function planOf(statement: string): Promise<string> {
+  const rows = await pg.begin(async (tx: any) => {
+    await tx.unsafe('SET LOCAL enable_seqscan = off');
+    return tx.unsafe(`EXPLAIN (FORMAT JSON) ${statement}`);
+  }) as Array<{ 'QUERY PLAN': unknown }>;
+  return JSON.stringify(rows[0]['QUERY PLAN']);
+}
+
+dbTest('the minute reaper finds deleted sandboxes in sandboxes_deleted_id_idx, not their heap rows', async () => {
+  // vol/gc.ts reapDeletedSandboxMounts, verbatim.
+  const plan = await planOf(`
+    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+      FROM sandboxes s
+     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`);
+  expect(plan).toContain('sandboxes_deleted_id_idx');
+});
+
+dbTest('a read of one audit action over the last hour reads that action only (audit_events_action_created_idx)', async () => {
+  // capacitySampler.ts loadCapacityPlans, verbatim; admin.ts capacity.json and billing.ts filter the same way.
+  const plan = await planOf(`
+    SELECT org_id, count(*)::int AS n FROM audit_events
+     WHERE action = 'sandbox.create.pool_exceeded' AND created_at > now() - interval '1 hour' AND org_id IS NOT NULL
+     GROUP BY org_id`);
+  expect(plan).toContain('audit_events_action_created_idx');
+  expect(plan).toMatch(/"Index Cond":"\(\(action = 'sandbox\.create\.pool_exceeded'::text\) AND/);
+});
+
+dbTest('the prewarm read of template commands reads those commands only (host_commands_template_ops_created_idx)', async () => {
+  // templatePrewarm.ts recent_cmds, verbatim (PUBLISH_WINDOW '2 hours').
+  const plan = await planOf(`
+    SELECT c.host_id, c.op, c.status, c.created_at, c.payload->>'templateId' AS template_id
+      FROM host_commands c
+     WHERE c.created_at > NOW() - INTERVAL '2 hours'
+       AND (c.op LIKE 'template.%' OR c.op = 'volume.gateway.mkrootfs')`);
+  expect(plan).toContain('host_commands_template_ops_created_idx');
+});
