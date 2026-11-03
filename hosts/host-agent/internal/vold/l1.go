@@ -49,6 +49,9 @@ type L1 struct {
 	extents func(f *os.File, off, n int64, max int) (int, error)
 
 	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
+	// Waiting: reads (ReadAt) waiting on a fetch now. A boot-trace
+	// prefetch's optional blocks wait for it to be zero.
+	Waiting atomic.Int64
 }
 
 type l1Entry struct {
@@ -315,7 +318,9 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 		l.drop(key)
 	}
 	l.Misses.Add(1)
+	l.Waiting.Add(1)
 	raw, err := l.Ensure(ctx, org, sha, fetch)
+	l.Waiting.Add(-1)
 	if err != nil {
 		return true, err
 	}

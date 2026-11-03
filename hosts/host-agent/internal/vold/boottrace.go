@@ -47,9 +47,11 @@ package vold
 // traceStableMounts of the last traceStableOf mounts read it: a startup set
 // read every time qualifies from the third mount on, a one-off read never
 // does. And the trace remembers how its last prefetch did: a prefetch fetches
-// its boot set (the stable blocks the last mount read too) and, of the rest,
-// at most twice what the last one saw read plus traceGrowBlocks in all, and
-// one whose blocks were hardly read (under 1 in traceSkipBelow) makes the
+// its boot set (the stable blocks the last mount read too), then other blocks
+// up to the larger of the boot set and what the last one saw read, plus
+// traceSlackBlocks (never more than twice what it read plus
+// traceGrowBlocks). The blocks past the boot set are fetched only while no
+// read on the host waits on a fetch. One whose blocks were hardly read (under 1 in traceSkipBelow) makes the
 // next mounts skip the prefetch (1, 2, 4 ... traceMaxSkip mounts), while
 // still recording. An unhelpful trace costs one mount's prefetch, not every
 // mount's, and a prefetch the guest uses is never skipped.
@@ -112,6 +114,12 @@ const (
 	// traceGrowBlocks: a prefetch takes at most twice the blocks the last
 	// prefetch saw read, plus these.
 	traceGrowBlocks = 64
+	// traceSlackBlocks: a prefetch takes at most the larger of its boot set
+	// and what the last prefetch saw read, plus these.
+	traceSlackBlocks = 32
+	// traceYieldFor bounds how long one prefetch's blocks past the boot set
+	// wait for the host's waiting reads to clear before it gives them up.
+	traceYieldFor = 10 * time.Second
 	// traceRecentFirst bounds the recent blocks of a prefetch that has no
 	// feedback yet (the trace was never prefetched): 1 GiB. Once a prefetch
 	// has run, the recent blocks share its limit with the traced ones.
@@ -128,6 +136,8 @@ const (
 	// rest of the prefetch's workers wait, polling every traceUploadPoll.
 	traceUploadWorkers = 4
 	traceUploadPoll    = 50 * time.Millisecond
+	// traceYieldPoll: how often a yielding prefetch block looks again.
+	traceYieldPoll = 2 * time.Millisecond
 	// tracePrefetchTimeout bounds one prefetch.
 	tracePrefetchTimeout = 2 * time.Minute
 )
@@ -153,6 +163,21 @@ func (e traceEntry) stable() bool {
 	return bits.OnesCount8(e.Seen&(1<<traceStableOf-1)) >= traceStableMounts
 }
 
+// isBoot reports whether the entry is of the boot set: stable, and read by
+// the latest recorded mount too.
+func (e traceEntry) isBoot() bool { return e.stable() && e.Seen&1 != 0 }
+
+// bootLen is how many of plan's blocks, its first, are the boot set.
+func (d *bootTraceDoc) bootLen() int {
+	n := 0
+	for _, e := range d.Entries {
+		if n < traceMaxBlocks && e.isBoot() {
+			n++
+		}
+	}
+	return n
+}
+
 // bootTraceDoc is a stored trace.
 type bootTraceDoc struct {
 	Entries []traceEntry
@@ -172,10 +197,6 @@ func (d *bootTraceDoc) plan() []int64 {
 	if d == nil || d.Skip > 0 {
 		return nil
 	}
-	limit := traceMaxBlocks
-	if d.Fetched > 0 {
-		limit = min(limit, 2*int(d.Used)+traceGrowBlocks)
-	}
 	var out []int64
 	in := map[int64]bool{}
 	// The boot set: stable blocks the last recorded mount read as well.
@@ -185,10 +206,15 @@ func (d *bootTraceDoc) plan() []int64 {
 		if len(out) == traceMaxBlocks {
 			break
 		}
-		if e.stable() && e.Seen&1 != 0 {
+		if e.isBoot() {
 			out = append(out, e.Blk)
 			in[e.Blk] = true
 		}
+	}
+	limit := traceMaxBlocks
+	if d.Fetched > 0 {
+		used := int(d.Used)
+		limit = min(limit, 2*used+traceGrowBlocks, max(len(out), used)+traceSlackBlocks)
 	}
 	limit = max(limit, len(out))
 	for _, e := range d.Entries {
@@ -482,15 +508,21 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	if doc == nil {
 		return
 	}
-	blks := doc.plan()
+	blks, boot := doc.plan(), 0
+	if len(blks) > 0 {
+		boot = min(doc.bootLen(), len(blks))
+	}
 	if nb := int64(len(m.ls.Load().base.Blocks)); len(blks) > 0 {
-		kept := blks[:0:0]
-		for _, b := range blks {
+		kept, kb := blks[:0:0], 0
+		for i, b := range blks {
 			if b < nb {
 				kept = append(kept, b)
+				if i < boot {
+					kb++
+				}
 			}
 		}
-		blks = kept
+		blks, boot = kept, kb
 	}
 	t := &m.trace
 	t.mu.Lock()
@@ -509,7 +541,7 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	}
 	ev0 := m.d.l1.Evictions.Load()
 	res, err := m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: ref, L2: st.Policy.L2,
-		Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks})
+		Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks, BootBlocks: boot})
 	if res.Joined {
 		return
 	}
