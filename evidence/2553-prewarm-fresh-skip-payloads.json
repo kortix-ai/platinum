@@ -1,0 +1,83 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "prewarm-fresh-skip-payloads",
+ "pr": 2553,
+ "commit": "12aa99f8a8cb12ee671d6d31b897018144978b31",
+ "claim": "The 10 s publish-prewarm pass stops detoasting every command payload of the last 2 h: its command read on prod goes from 12,450 buffers / 4.1 s to 3.9 ms.",
+ "metrics": [
+  {
+   "name": "prod: buffers for recent_cmds' read (every command of the last 2 h)",
+   "unit": "buffers",
+   "before": 12450,
+   "after": 4130,
+   "n": 3832,
+   "where": "prod",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp (regress/q-fresh.sql and q-fresh2.sql): all ops 3,832 rows, 4,055 hit + 8,395 read; filtered to template.* and volume.gateway.mkrootfs 41 rows, 4,130 hit + 0 read"
+  },
+  {
+   "name": "prod: recent_cmds read time",
+   "unit": "ms",
+   "before": 4099,
+   "after": 3.905,
+   "n": 3832,
+   "where": "prod",
+   "source": "same EXPLAIN ANALYZE runs; the sandboxes lookup that replaces the creates (sandboxes_template_created_idx per fresh template) read 387 buffers"
+  },
+  {
+   "name": "prod: pass duration seen in pg_stat_activity",
+   "unit": "ms",
+   "before": 6197,
+   "after": null,
+   "n": 12,
+   "where": "prod",
+   "window": "2026-11-03T08:43Z/2026-11-03T08:54Z",
+   "source": "read-only sampler (regress/q-locks.sql, \\watch 1): 12 runs of WITH recent_cmds AS MATERIALIZED, 2,833-6,197 ms, on application_name platinum-cp (the request pool)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/templatePrewarm.publish.int.test.ts: a host that created a sandbox of the fresh template in the window is left alone",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/templatePrewarm.publish.int.test.ts (Postgres 16): 14 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old templatePrewarm.ts: 13 pass, 1 fail, the host with the sandbox was queued as well (Received + 1)"
+  },
+  {
+   "id": "src/templatePrewarm.publish.int.test.ts: a sandbox of the template made before the window, or of another template, does not count",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/templatePrewarm.publish.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: the old pass never looked at sandboxes"
+  },
+  {
+   "id": "templatePrewarm.int + templatePrewarm.publish (unit)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/templatePrewarm.int.test.ts src/templatePrewarm.publish.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way (19 + 6): the prewarm behaviour the change keeps"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "12aa99f8a8cb12ee671d6d31b897018144978b31",
+   "result": "pass",
+   "detail": "templatePrewarm.publish.int 14/14, templatePrewarm.int 19/19, templatePrewarm.publish 6/6 on this head; the gate cannot exercise the change: publish prewarm is off on the lane (0 publish materializations in the four gate runs 07:25-10:24)",
+   "source": "cd apps/api && bun test src/templatePrewarm.publish.int.test.ts src/templatePrewarm.int.test.ts src/templatePrewarm.publish.test.ts; lane DB read-only: host_commands op = 'template.materialize' AND payload->>'reason' = 'publish' per gate window = 0, 0, 0, 0"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the change under the pre-prod gate",
+   "why": "publish prewarm is off on the lane (0 publish materializations in 4 runs), so the changed query never ran; both runs on this head failed one volume check each (stop/start pull race, then 409 volume_busy) and main without it passed between them"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then the sampler shows no recent_cmds run over 2 s on the request pool"
+  }
+ ],
+ "rollback": "Revert the commit on main."
+}
