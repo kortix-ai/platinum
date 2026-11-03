@@ -330,9 +330,18 @@ export async function pruneShippedSettlements(
   const batch = Math.max(1, Math.trunc(opts.batch ?? PRUNE_BATCH));
   let outbox = 0, claims = 0;
   for (let i = 0; i < (opts.maxBatches ?? PRUNE_MAX_BATCHES); i++) {
+    // Found by created_at, oldest first (billing_settlement_outbox_created_idx).
+    // A row ships after it is recorded, both stamped by the database clock, so
+    // shipped before the horizon implies created before it: the same rows.
+    // The old read filtered on shipped_at alone, which no index holds, and
+    // was a sequential scan of the whole table per batch. PROD 2026-11-03
+    // 07:02: 3.84M rows, 1.17 GB; two batches of 11-20 s each on the request
+    // pool, each re-sent by the hedge at 5 s, so four scans at once.
     const rows = await db.execute(sql`
       SELECT key FROM billing_settlement_outbox
-       WHERE shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       WHERE created_at < now() - make_interval(days => ${days})
+         AND shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       ORDER BY created_at
        LIMIT ${batch}`) as unknown as Array<{ key: string }>;
     if (!rows.length) break;
     const keys = sql.join(rows.map((r) => sql`${r.key}`), sql`, `);
