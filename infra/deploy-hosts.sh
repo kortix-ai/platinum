@@ -510,6 +510,10 @@ for H in "${HOSTS[@]}"; do
     # comm and cgroup are read without that lock. comm is 15 chars: 'cloud-hyperviso'.
     ch_pids() { for f in /proc/[0-9]*/comm; do c=\$(cat \"\$f\" 2>/dev/null) || continue; [ \"\$c\" = cloud-hyperviso ] || continue; p=\${f#/proc/}; echo \${p%/comm}; done; }
     live_vms() { for p in \$(ch_pids); do sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
+    # POST, how many ended by a stop/delete/archive/transfer command for that
+    # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
+    vm_lost() { lost=0; excused=0; lost_ids=''; for s in \$1; do printf '%s\n' \"\$2\" | grep -qxF \"\$s\" && continue; why=''; for op in stop delete archive transfer; do if printf '%s\n' \"\$3\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi; done; if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi; done; }
     restart_epoch=\$(date +%s)
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
@@ -632,15 +636,7 @@ for H in "${HOSTS[@]}"; do
     # start after the recovered line, and the settle is 30 s. One unexplained
     # exit is tolerated (a guest powering itself off); builders and forks are
     # not session VMs and are not counted.
-    lost=0; excused=0; lost_ids=\"\"
-    for s in \$pre_vms; do
-      printf '%s\n' \"\$post_vms\" | grep -qxF \"\$s\" && continue
-      why=\"\"
-      for op in stop delete archive transfer; do
-        if printf '%s\n' \"\$window_journal\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi
-      done
-      if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi
-    done
+    vm_lost \"\$pre_vms\" \"\$post_vms\" \"\$window_journal\"
     echo \"    vm gate: \$(printf '%s\n' \"\$pre_vms\" | grep -c . || true) session VM(s) before, \$(printf '%s\n' \"\$post_vms\" | grep -c . || true) after; \$excused ended by a stop/delete command, \$lost unexplained\"
     if [ \"\$lost\" -gt 1 ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
@@ -651,6 +647,7 @@ for H in "${HOSTS[@]}"; do
       promote_out=\$(sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh)
       printf '%s\n' \"\$promote_out\"
       carrier_pre_ch=\$post_ch
+      carrier_pre_vms=\$post_vms
       if printf '%s\n' \"\$promote_out\" | grep -q 'already enforcing'; then
         # Nothing changed, so nothing to restart for. Every agent restart takes
         # the cell S3 gateway down with it (it lives in the agent process) and a
@@ -697,9 +694,16 @@ for H in "${HOSTS[@]}"; do
           | grep 'l2iso:' | tail -20 || true
         echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s); not dropping:\$carrier_missing\"; exit 19
       fi
-      carrier_min_ch=\$((carrier_pre_ch - 1))
-      if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
-        echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch\"; exit 20
+      # By SANDBOX ID, like the first restart's gate above: a VM the carrier
+      # restart's window saw stopped or deleted by a command is excused. The
+      # count-only check failed a healthy dev roll on exactly that: 2026-11-03,
+      # 51.159.110.159, 10 VMs to 7 while dev deleted a sandbox every ~2 s.
+      carrier_post_vms=\$(live_vms)
+      carrier_journal=\$(journalctl -u platinum-host-agent --since \"@\$((carrier_restart_epoch - 10))\" --no-pager 2>/dev/null)
+      vm_lost \"\$carrier_pre_vms\" \"\$carrier_post_vms\" \"\$carrier_journal\"
+      echo \"    carrier vm gate: \$carrier_pre_ch→\$carrier_post_ch; \$excused ended by a stop/delete command, \$lost unexplained\"
+      if [ \"\$lost\" -gt 1 ]; then
+        echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch — restart KILLED VMs:\$lost_ids\"; exit 20
       fi
       # Wait through one regular heartbeat after the synchronous startup beat.
       # The nft read-back above proves kernel state. This line proves the host
