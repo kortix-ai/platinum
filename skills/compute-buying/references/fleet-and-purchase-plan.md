@@ -44,6 +44,28 @@ Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatab
 - **Before buying:** `sharingan-research` is already an EM-I620E in the fleet's own zone (`nl-ams-2`). If its owner no longer needs it, moving it into the prod project (or reinstalling it as a Platinum host) gives the planned capacity with no purchase and no stock risk. Ask its owner first; do not touch it.
 - Load-test and bench boxes (`pt-load-h3/h4`, `pt-bench-epyc8`, ~EUR 2,070/month hourly) are worth a check with their owners.
 
+### Idle / waste audit (2026-11-03 02:30 UTC)
+
+Usage evidence per Scaleway server (prod/dev host tables via DB and admin API, cache-node heartbeats, open ports, `x-pt-edge-verdict` header = a Platinum host edge, GitHub environment vars and last deployments, repo references). Nothing was changed or deleted.
+
+| Server(s) | What it is | Evidence of use | Est. cost | Verdict |
+|---|---|---|---|---|
+| `node-1/2-replacement/4/5/6` (prod) | eu-west general hosts | 17-33 running sandboxes each, 8k-22k creates/7d | ~2,850/mo | in use |
+| `L2-Cache-01/02` (prod) | L2 cache nodes | heartbeats 2-4 s | ~300/mo | in use |
+| Redfox `rfc-i22` | `fast` pool, VULCAN CI | 18k creates/7d, 52-77% CPU | unknown | in use |
+| `em-hungry-lewin`, `platinum-dev-marko-…`, `platinum-dev-h3-…` | Platinum Development hosts | 190-430 creates/hour on dev | ~320/mo | in use |
+| `pt-bench-epyc8` + `pt-bench-cp` | giga bench lane twin + CP | CP up; owner budget ~300/mo | ~270/mo + CP | keep (budgeted) |
+| **`agent1-host`, `agent1-host-2` + `agent1-cp`** | "Agent-1" Platinum environment | **last GitHub deployment 2026-08-13**; no repo references | ~460/mo hourly + CP | **likely abandoned: confirm owner, then delete** |
+| **`pt-load-h3`, `pt-load-h4` + `pt-load-cp`** | giga load lane (`research_notes/autoeng-loop/load-lane.md`: "check before keeping it past the load campaign") | edge up, CP up; lane doc budget ~572/mo, actual 2× EM-I420E hourly | ~1,800/mo hourly + CP | **ask whether the load campaign is over** |
+| **`sharingan-research` (EM-I620E, `nl-ams-2`)** | unknown, `platinum-dev` project | no open ports, no repo references, created 2026-10-28 | ~1,360/mo hourly | **ask owner; if done, reuse as a prod host instead of buying** |
+| **`sharingan-arena` (EM-I420E, `nl-ams-1`)** | unknown (Caddy on 80/443) | no repo references | ~900/mo hourly | **ask owner** |
+| `allen-metal`, `em-trusting-jang` | Allen's projects, Platinum edge | no registration in prod/dev/staging | ~270/mo | ask Allen |
+| `ganymede` (EM-A116X) | unknown | SSH only, created 2026-05-07 | ~28/mo | ask |
+| Instances: `scw-clever-torvalds` (BASIC3, 2026-05-13, default name), `kev-serve-par1` (L4 GPU, stopped: volumes still bill), `self-host-tester-box`, `mc-relay-ams1`, `platinum-ci-controller`, `vulcan-app`, `kdrive-1`, `platinum-cp`, `platinum-staging-cp` | various | instance price API returned 0, not priced | — | `scw-clever-torvalds` and stopped `kev-serve-par1` are cleanup candidates; the rest are named services |
+
+- Staging (`platinum-staging-cp`) has **zero hosts** registered; promotions still pass because staging smoke does not need placement.
+- Candidate savings if the bold rows are confirmed idle: ~EUR 4,500/month (Agent-1 ~460, load lane ~1,800, sharingan ×2 ~2,260), plus their CP instances.
+
 ## Later buys
 
 - **us-east second host:** us-east is one host (no failover); the plan says buy 1. Demand is small (7-day peak ~85 GB), so a small box covers it. Best US value on 2026-11-03: OVH US `24sys052-us` (2× Xeon Silver 4214, 192 GB, EUR 204/month) but it is 2019 Cascade Lake at ~0.65 of our per-core speed; prefer a Zen 3+ part if one is in stock.
