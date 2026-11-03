@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { dbGlobal } from '../db/global';
@@ -696,8 +696,13 @@ export async function prepareOne(
   // re-read the volume whether or not there was anything to wait for. A
   // departing writer can land between the read above and the check, which
   // then finds nothing in flight while `vol` still holds the older head.
-  await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
-  vol = (await resolveVolume(orgId, s.volume)) ?? vol;
+  //
+  // The check and the row are one statement (departingAndVolume): a writer
+  // that landed before it is in the row's head, one that had not is waited
+  // for and the row is read again after. One round trip where it was two.
+  const seen = await departingAndVolume(orgId, vol.id, s.subdir ?? '');
+  const waited = await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true, ...(seen ? { first: seen.departing } : {}) });
+  vol = (!waited && seen ? seen.vol : await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
   if (!vol.headCommitId) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`), 'volume_head_missing');
   // Without a subdir the head is the one just read: its commit row goes out
@@ -1069,6 +1074,21 @@ const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
  * - `among`: only these, so a wait follows the departures it started with.
  */
 async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
+  const c = departingColumns(volumeId, opts);
+  const [r] = await db.execute(sql`SELECT ${c.mounts} AS mounts, ${c.stuck} AS stuck, ${c.replicas} AS replicas, ${c.merges} AS merges`) as any[];
+  return departingOf(r);
+}
+
+/** departingWriterIds' four answers from one row (its own read, or departingAndVolume's). */
+function departingOf(r: any): Departing {
+  return {
+    mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])],
+    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[],
+  };
+}
+
+/** departingWriterIds' four scalar subqueries, each an id array. */
+function departingColumns(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): { mounts: SQL; stuck: SQL; replicas: SQL; merges: SQL } {
   const sub = opts.subdir ?? '';
   const overlaps = (col: ReturnType<typeof sql.raw>) => sql`(${sub}::text = '' OR ${col} = '' OR ${col} = ${sub}::text
     OR starts_with(${col}, ${sub}::text || '/') OR starts_with(${sub}::text, ${col} || '/'))`;
@@ -1109,20 +1129,19 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
                     AND hc.status IN ('pending', 'in_progress')
                     AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
   const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
-  const [r] = await db.execute(sql`
-    SELECT
-      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+  return {
+    mounts: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
          JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND NOT COALESCE(${stuck}, false)) AS mounts,
-      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+        WHERE ${departing} AND NOT COALESCE(${stuck}, false))`,
+    stuck: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
          JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND COALESCE(${stuck}, false)) AS stuck,
-      -- A node replica closing (its last attachment left): its final commit
-      -- is a whole-volume writer's last data.
-      (SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
+        WHERE ${departing} AND COALESCE(${stuck}, false))`,
+    // A node replica closing (its last attachment left): its final commit
+    // is a whole-volume writer's last data.
+    replicas: sql`(SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
         WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND r.state = 'closing'
-          AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas}) AS replicas,
-      (SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
+          AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas})`,
+    merges: sql`(SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
          JOIN volume_commits c ON c.id = j.side_commit_id
          LEFT JOIN volume_mounts m ON m.id = c.mount_id
          LEFT JOIN sandboxes s ON s.id = m.sandbox_id
@@ -1132,11 +1151,34 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
             AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
           -- A live replica's merge is a live writer's, not a departing one's.
           AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
-            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open'))) AS merges
-  `) as any[];
+            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open')))`,
+  };
+}
+
+/**
+ * The writers leaving a volume and the volume's row, in ONE statement: one
+ * snapshot. A writer that landed before it shows in the row's head; one that
+ * had not is listed as departing, and the caller waits and reads the row
+ * again. prepareOne read the two one after the other, the row only so that it
+ * came after the check: two round trips in every create with a mount (prod
+ * 2026-11-03, pm_departing p50 51 ms on VULCAN's, 53 ms on Kortix's).
+ * The row is the live one of this org with this id (resolveVolume's filter);
+ * null when there is none (deleted since): the caller then takes the old path.
+ */
+async function departingAndVolume(orgId: string, volumeId: string, subdir: string): Promise<{ departing: Departing; vol: VolumeRecord } | null> {
+  const c = departingColumns(volumeId, { subdir });
+  const [r] = await db.select({
+    ...getTableColumns(volumes),
+    departingMounts$: sql<string[]>`${c.mounts}`, departingStuck$: sql<string[]>`${c.stuck}`,
+    departingReplicas$: sql<string[]>`${c.replicas}`, departingMerges$: sql<string[]>`${c.merges}`,
+  }).from(volumes).where(and(
+    eq(volumes.id, volumeId), eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
+  )).limit(1);
+  if (!r) return null;
+  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, ...vol } = r;
   return {
-    mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])],
-    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[],
+    departing: departingOf({ mounts: departingMounts$, stuck: departingStuck$, replicas: departingReplicas$, merges: departingMerges$ }),
+    vol: vol as VolumeRecord,
   };
 }
 
@@ -1162,8 +1204,8 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
  * bound (p90 11 s, max 17 s). `subdir` narrows the set to writers that can
  * change that folder.
  */
-export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = '', opts: { refuse?: boolean } = {}): Promise<boolean> {
-  const first = await departingWriterIds(vol.id, { subdir });
+export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = '', opts: { refuse?: boolean; first?: Departing } = {}): Promise<boolean> {
+  const first = opts.first ?? await departingWriterIds(vol.id, { subdir });
   if (first.stuck?.length) {
     departingWaits.stuck++;
     console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stuck.length} departing mount(s) whose save failed for good: ${first.stuck.join(',')}`);
