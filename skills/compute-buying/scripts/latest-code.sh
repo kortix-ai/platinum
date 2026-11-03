@@ -8,7 +8,8 @@
 # Exit 0 + the code on stdout; exit 3 when no mail or no code matches.
 set -euo pipefail
 QUERY="${1:?usage: latest-code.sh '<gmail query, e.g. from:hetzner newer_than:1h>'}"
-export KORTIX_PROJECT_ID="${KORTIX_PROJECT_ID:-fda4e35e-046d-4659-9a33-4bf99ff50592}"  # Kortix Company
+: "${KORTIX_PROJECT_ID:?set KORTIX_PROJECT_ID to the Kortix Company project id (kortix projects list)}"
+export KORTIX_PROJECT_ID
 ARGS=$(python3 -I -c 'import json,sys; print(json.dumps({"query": sys.argv[1], "max_results": 5, "verbose": True, "include_payload": True}))' "$QUERY")
 kortix connectors call gmail fetch_emails "$ARGS" --account "Agent@kortix.ai" --json 2>/dev/null | python3 -I -c '
 import json, re, sys
