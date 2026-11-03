@@ -626,10 +626,41 @@ func TestFreePageReportingIsOptInAndRootOnly(t *testing.T) {
 	if a := freePageReportingArgs("sbx_fpr", 0, true); strings.Join(a, " ") != "--balloon size=0,deflate_on_oom=on,free_page_reporting=on" {
 		t.Fatalf("got %v", a)
 	}
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS", "")
 	for name, a := range map[string][]string{
 		"a disk box (memory snapshots)": freePageReportingArgs("sbx_fpr", 0, false),
 		"gpu":                           freePageReportingArgs("sbx_fpr", 1, true),
 		"boot test":                     freePageReportingArgs("boottest-x", 0, true),
+	} {
+		if a != nil {
+			t.Errorf("%s got a balloon: %v", name, a)
+		}
+	}
+}
+
+// A box whose stop is a memory snapshot gets the balloon only with the second
+// flag, so its freed RAM leaves the stop image; builders, boot tests and GPU
+// boxes never do, and the second flag alone does nothing.
+func TestFreePageReportingForMemorySnapshotBootsNeedsItsOwnFlag(t *testing.T) {
+	want := "--balloon size=0,deflate_on_oom=on,free_page_reporting=on"
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", "")
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS", "1")
+	if a := freePageReportingArgs("sbx_fprs", 0, false); a != nil {
+		t.Fatalf("the snapshot flag alone must not add a balloon, got %v", a)
+	}
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", "1")
+	if a := freePageReportingArgs("sbx_fprs", 0, false); strings.Join(a, " ") != want {
+		t.Fatalf("memory-snapshot boot with both flags: got %v", a)
+	}
+	if a := freePageReportingArgs("sbx_fprs", 0, true); strings.Join(a, " ") != want {
+		t.Fatalf("root-volume boot: got %v", a)
+	}
+	noteLiveResizeOptOut("sbx_fprs_builder", true)
+	defer noteLiveResizeOptOut("sbx_fprs_builder", false)
+	for name, a := range map[string][]string{
+		"warm-pool builder": freePageReportingArgs("sbx_fprs_builder", 0, false),
+		"gpu":               freePageReportingArgs("sbx_fprs", 1, false),
+		"boot test":         freePageReportingArgs("boottest-y", 0, false),
 	} {
 		if a != nil {
 			t.Errorf("%s got a balloon: %v", name, a)

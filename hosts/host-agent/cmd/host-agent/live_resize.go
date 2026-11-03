@@ -927,21 +927,48 @@ func liveResizeShrinkSettle(fromMb, toMb int) time.Duration {
 // PUNCH_HOLE, then MADV_DONTNEED). Memory a guest used once and freed goes
 // back to the host instead of staying resident until the VM stops.
 //
-// Only root-volume boots, which never become a memory snapshot (their stop is
-// a disk commit): a balloon device in a stop snapshot would be restored
-// through the UFFD on-demand path, which no one has tried with one. Not for
-// warm-pool builders, template boot tests or GPU boxes, as for live resize.
+// Root-volume boots (their stop is a disk commit) get it with the flag alone.
+// A boot that becomes a memory snapshot also needs
+// PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS: without the balloon its stop image is
+// every page the guest EVER touched, not what it holds now. Prod 2026-11-03,
+// one tenant's 12 GiB boxes on .126: a box that touches ~10 GB in one 30-min
+// session (1-2 GB images before) writes 11-12 GB on every stop after, forever:
+// stop p50 3.0 s -> 6.2 s, snapshot write 0.9 -> 4.4 s, and 12 GB to S3 and back
+// per cycle. 96% of those pages are not zero, so only the guest can say which
+// are free.
+//
+// On a UFFD (on-demand) restore the balloon is safe: a page CH punches after the
+// handler served it faults again and is installed again from the snapshot
+// (UFFDIO_COPY, the page is absent), and the guest does not read a free page's
+// contents; once prefault is done the ranges are unregistered (CH patch 0005)
+// and a punched page reads back as zero. Lane, PR #1673 (8 GiB box, 5 GiB anon
+// freed): image 5,602 -> 608 MiB, stop 3.9 -> 0.66 s, remote resume 1.9 -> 0.84
+// s, 16/16 resumes with the same RAM hash. Live page cache is NOT freed, so it
+// still rides in the image.
+//
+// Not for warm-pool builders, template boot tests or GPU boxes, as for live
+// resize.
 func freePageReportingArgs(sandboxID string, gpus int, rootVol bool) []string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("PT_GUEST_FREE_PAGE_REPORTING"))) {
-	case "1", "on", "true":
-	default:
+	if !envFlagOn("PT_GUEST_FREE_PAGE_REPORTING") {
 		return nil
 	}
-	if !rootVol || gpus > 0 || strings.HasPrefix(sandboxID, "boottest-") {
+	if !rootVol && !envFlagOn("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS") {
+		return nil
+	}
+	if gpus > 0 || strings.HasPrefix(sandboxID, "boottest-") {
 		return nil
 	}
 	if _, out := liveResizeOptOut.Load(sandboxID); out {
 		return nil
 	}
 	return []string{"--balloon", "size=0,deflate_on_oom=on,free_page_reporting=on"}
+}
+
+// envFlagOn reads a boolean host.env flag: 1, on or true.
+func envFlagOn(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "on", "true":
+		return true
+	}
+	return false
 }
