@@ -206,6 +206,11 @@ func volLogFolderOf(ctx context.Context, copied map[string]vold.AdoptEntry, mIdx
 		return volNSFolder{}
 	}
 	var f volNSFolder
+	// A record names its folder by inode number only: one the guest
+	// removed and made again under the same number while the record lives
+	// still reads as the log's. The inode generation would tell them apart,
+	// but only the index has it (pt-volfs reads it from the image); the
+	// guest's stat does not report it.
 	if r, ok := copied[p]; ok && r.Dir && !r.Gone && r.Ino == local.ino {
 		f = volNSFolder{vid: r.Vid, known: true, logMade: true}
 	}
