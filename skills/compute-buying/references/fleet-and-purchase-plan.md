@@ -54,7 +54,7 @@ Usage evidence per Scaleway server (prod/dev host tables via DB and admin API, c
 | `node-1/2-replacement/4/5/6` (prod) | eu-west general hosts | 17-33 running sandboxes each, 8k-22k creates/7d | ~2,850/mo | in use |
 | `L2-Cache-01/02` (prod) | L2 cache nodes | heartbeats 2-4 s | ~300/mo | in use |
 | Redfox `rfc-i22` | `fast` pool, VULCAN CI | 18k creates/7d, 52-77% CPU | unknown | in use |
-| `em-hungry-lewin`, `platinum-dev-marko-…`, `platinum-dev-h3-…` | Platinum Development hosts | 190-430 creates/hour on dev | ~320/mo | in use |
+| `platinum-dev-h1`, `platinum-dev-h2`, `platinum-dev-h3` | Platinum Development hosts | 190-430 creates/hour on dev | ~320/mo | in use |
 | `pt-bench-epyc8` + `pt-bench-cp` | giga bench lane twin + CP | CP up; owner budget ~300/mo | ~270/mo + CP | keep (budgeted) |
 | **`agent1-host`, `agent1-host-2` + `agent1-cp`** | "Agent-1" Platinum environment | **last GitHub deployment 2026-08-13**; no repo references | ~460/mo hourly + CP | **likely abandoned: confirm owner, then delete** |
 | **`pt-load-h3`, `pt-load-h4` + `pt-load-cp`** | giga load lane (`research_notes/autoeng-loop/load-lane.md`: "check before keeping it past the load campaign") | edge up, CP up; lane doc budget ~572/mo, actual 2× EM-I420E hourly | ~1,800/mo hourly + CP | **ask whether the load campaign is over** |
@@ -68,6 +68,17 @@ Usage evidence per Scaleway server (prod/dev host tables via DB and admin API, c
 - **Not deleted: `agent1-host-2`** (EM-B130E-NVMe-64G, fr-par-2, ~EUR 230/month hourly). The API refused: "Server is protected" (deletion protection on, set by someone on purpose). It is now a lone host with no control plane. Remove the protection in the console and delete it only after its owner confirms.
 - **Deleted 2026-11-03 14:10 UTC:** VM `kev-serve-par1` (L4-1-24G GPU, fr-par-1, JevCraft, stopped since 2026-10-10; the work runs on Modal) with its 100 GB SBS volume and flexible IP `78.232.55.207`. Each lookup now answers 404.
 - **Keep `scw-clever-torvalds`** (BASIC3-X4C-8G, fr-par-2, `151.115.144.133`): it is the Platinum **dev control plane** (`Development` CP_HOSTS `dev-cp`, `/health` ok). The default name hides that; it is not idle.
+- **Renamed 2026-11-03 14:13 UTC** (Scaleway names only; IPs, ids and OS hostnames unchanged):
+
+  | Old name | New name | What it is |
+  |---|---|---|
+  | `scw-clever-torvalds` | `platinum-dev-cp` | Platinum dev control plane, `151.115.144.133` |
+  | `em-hungry-lewin` | `platinum-dev-h1` | dev sandbox host, `62.210.94.136` |
+  | `platinum-dev-marko-20260725` | `platinum-dev-h2` | dev sandbox host, `51.159.221.6` |
+  | `platinum-dev-h3-20261017` | `platinum-dev-h3` | dev sandbox host, `51.159.110.159` |
+  | `platinum-cp` | `platinum-prod-cp-eu` | Platinum prod EU control plane, `51.158.243.127` |
+
+  Prod hosts keep `node-N` and `L2-Cache-0N`: code comments and incident notes use those names. Naming rule for new servers: `platinum-<env>-<role><n>` (`h` = sandbox host, `cp` = control plane), tags `platinum`, `<env>`, `<role>`.
 - The GitHub environment `Agent-1` (CP_HOSTS, HOSTS) still exists and points at the deleted machines; delete it with the environment owner's OK.
 - Staging (`platinum-staging-cp`) has **zero hosts** registered; promotions still pass because staging smoke does not need placement.
 - Candidate savings if the bold rows are confirmed idle: ~EUR 4,500/month (Agent-1 ~460, load lane ~1,800, sharingan ×2 ~2,260), plus their CP instances.
