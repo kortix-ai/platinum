@@ -8,7 +8,7 @@ import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFrom
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince, sandboxNotificationVersion } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
@@ -1499,6 +1499,45 @@ async function dropStartClaim(id: string, claim: StartClaim, to: string = 'stopp
     RETURNING id`) as unknown as unknown[];
   invalidateSbx(id);
   return dropped.length > 0;
+}
+
+/**
+ * The claim a /start holds while none of its own host commands is queued yet:
+ * from the claim to the first enqueue (unarchive, fetch_snap or the start
+ * itself), and again from the re-claim to the start's enqueue. Keyed by the
+ * request.
+ *
+ * A /start that THREW in that window left its claim standing: the row sat in
+ * 'starting' with nothing queued until the reconciler reset it, and a client
+ * retrying the 503 meanwhile joined a start that would never come. Prod
+ * 2026-11-03 17:00:55: a dropped database connection (the PlanetScale idle
+ * close, ~10 an hour) answered a Kortix /start 503 after its claim; the box
+ * stayed 'starting' for 1 min 43 s ("starting w/ no start cmd").
+ *
+ * startClaimGuard releases it, back to the state the claim came from (an
+ * archived box's claim is 'unarchiving'), and only while its token stands.
+ */
+const openStartClaims = new WeakMap<object, { id: string; claim: StartClaim }>();
+const holdStartClaim = (c: object, id: string, claim: StartClaim) => { openStartClaims.set(c, { id, claim }); };
+const handOffStartClaim = (c: object) => { openStartClaims.delete(c); };
+
+type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start'>;
+function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): (c: StartRouteContext) => Promise<Response> {
+  return async (c: StartRouteContext) => {
+    try {
+      return await handler(c);
+    } catch (e: any) {
+      const open = openStartClaims.get(c);
+      if (open) {
+        openStartClaims.delete(c);
+        const to = open.claim.state === 'unarchiving' ? 'archived' : 'stopped';
+        const released = await dropStartClaim(open.id, open.claim, to).catch(() => false);
+        console.warn(`[start] ${open.id}: the request failed before its start was queued (${String(e?.code ?? e?.message ?? e).slice(0, 60)}); `
+          + (released ? `claim released -> ${to}` : 'claim already moved on'));
+      }
+      throw e;
+    }
+  };
 }
 
 /**
@@ -7250,7 +7289,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince, seen });
     return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId, seen)) }, ['stopping']);
   })
-  .post('/:id/start', async (c) => {
+  .post('/:id/start', startClaimGuard(async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [start-timing] line per start that reaches its enqueue; see createPhaseClock.ts.
@@ -7339,6 +7378,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token };
+    holdStartClaim(c, id, claim);
     // The org pool check below reads the org's running sum, which counts this box
     // from the claim above on. Nothing between here and the check changes it
     // unless the start waits inline (an unarchive or an S3 fetch), so its round
@@ -7415,6 +7455,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox whose root disk is a volume keeps nothing on its last host:
     // its start is a cold boot of the volume's head, placed like a create.
     if (rootSandbox) {
+      handOffStartClaim(c); // startRootVolumeSandbox owns the claim from here
       return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
     }
 
@@ -7523,6 +7564,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         await tx.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
       });
       claim = { ...claim, state: 'unarchiving' };
+      holdStartClaim(c, id, claim);
       invalidateSbx(id);
       // Computed once: the mapper returns null unless the refs are complete AND
       // current, so a row that fails either gate falls through to the tarball.
@@ -7536,6 +7578,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
           ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
       });
+      handOffStartClaim(c); // queued: the unarchive and its finisher own the claim
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
@@ -7844,6 +7887,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               },
             },
           });
+          handOffStartClaim(c); // queued: the fetch and startWhenRelocated own the claim
           const fetched = await waitForCommand(fetchCmd, relocationInlineWaitMs());
           if (fetched === null) {
             // Still running: keep the claim and the target booking and let
@@ -8073,9 +8117,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
     claim = { state: 'starting', token: (stillOurs as any[])[0].claim_token };
+    holdStartClaim(c, id, claim);
     invalidateSbx(id);
     try {
       await startCommand.insert();
+      handOffStartClaim(c); // queued: the host's report moves the row from here
       timing.mark('enqueue');
     } catch (e: any) {
       // Both branches own exactly one reservation here: schedule() for a move,
@@ -8099,7 +8145,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     timing.mark('restore_fields');
     console.log(`[start-timing] ${id} org=${sbx.orgId} host=${fresh!.hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
     return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...restore }, START_JOINABLE_STATES);
-  })
+  }))
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
   // cold-boot it at the new size. This is deliberately a SEPARATE path from
