@@ -50,7 +50,7 @@
    "command": "cd apps/api && bash scripts/cp-roundtrips.sh (Postgres 16 in docker, real routes in process, a fake host)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "on main's sources create_mounts_opt_db_rt=27 (this change: 22); the scenario checks 201, both rows required=false with share_requested node / share_effective private / flag_off, one sandbox.create with both mounts, and the host's report"
+   "without_change": "on main's sources create_mounts_opt_db_rt=27 (this change: 21); the scenario checks 201, both rows required=false with share_requested node / share_effective private / flag_off, one sandbox.create with both mounts, and the host's report"
   },
   {
    "id": "sandboxes.create-node-fallback.int: share_fallback refuse on an optional node mount while node share is off",
