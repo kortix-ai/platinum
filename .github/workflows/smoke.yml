@@ -151,7 +151,11 @@ jobs:
           [ "$ok" = 1 ] || {
             echo "::error::$base/status.json has no performance section with create/resume/stop"; exit 1;
           }
-          code=$(curl -sS -m 10 -o /tmp/status.html -w '%{http_code}' "$base/status") || code=000
+          # 000 (no answer at all) is tried up to three times, as in the public smoke:
+          # staging deploy 41578229353 attempt 1 timed out here with 0 bytes on a Vulcan runner.
+          code=000; for i in 1 2 3; do
+            code=$(curl -sS -m 10 -o /tmp/status.html -w '%{http_code}' "$base/status") || code=000
+            [ "$code" != 000 ] && break; sleep 3; done
           [ "$code" = 200 ] && grep -qF 'Performance · last 7 days' /tmp/status.html || {
             echo "::error::$base/status did not render the performance section (status=$code)"; exit 1;
           }
