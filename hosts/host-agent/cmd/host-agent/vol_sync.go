@@ -2349,7 +2349,10 @@ func volLogRemadeFolders(changes []volimg.Change, logApplied []vold.AdoptEntry) 
 		if ch.Del || ch.B == nil || ch.M == nil || ch.B.Type != volimg.TypeDir || ch.M.Type != volimg.TypeDir {
 			continue
 		}
-		if v, ok := removed[ch.Path]; ok && volLogVidNewer(volimg.VidString(ch.M.Vid), v) {
+		// The removal must cover the commit's folder: one newer than it (a
+		// sync made head's folder since, and the mount committed it) was not
+		// what the log removed, and its absence is the guest's own rmdir.
+		if v, ok := removed[ch.Path]; ok && volLogVidNewer(volimg.VidString(ch.M.Vid), v) && !volLogVidNewer(volimg.VidString(ch.B.Vid), v) {
 			out[ch.Path] = true
 		}
 	}

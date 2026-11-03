@@ -418,3 +418,29 @@ func TestVolSyncMakesAFolderTheLogRemovedAndItsWriterMadeAgain(t *testing.T) {
 		t.Fatalf("remade %v with no log records", got)
 	}
 }
+
+// The log removes a folder at v1, a sync makes head's v2 and the mount
+// commits it (its commit holds v2), and the user then removes it. The log's
+// record of the v1 removal still lives: the next sync must not make the
+// folder again over the user's rmdir.
+func TestVolSyncKeepsTheUsersRemovalOfAFolderTheLogRemovedEarlier(t *testing.T) {
+	v1, v2, v3 := vidAt(1_000, 'a'), vidAt(2_000, 'b'), vidAt(3_000, 'c')
+	dir := func(vid string) *volimg.Entry {
+		v, err := volimg.ParseULID(vid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755, Vid: v}
+	}
+	changes := []volimg.Change{{Path: "w/d", B: dir(v2), M: dir(v3)}}
+	logApplied := []vold.AdoptEntry{{Path: "w/d", Vid: v1, Gone: true, LogAt: 1}}
+	if remade := volLogRemadeFolders(changes, logApplied); len(remade) != 0 {
+		t.Fatalf("remade %v over the user's removal of the committed folder", remade)
+	}
+	if kept := volDropDirTimes(slices.Clone(changes), nil); len(kept) != 0 {
+		t.Fatalf("applies %v", kept)
+	}
+	if gone := volGoneDirs(changes, map[string]volLocal{}); !gone["w/d"] {
+		t.Fatalf("the user's removal does not stay: %v", gone)
+	}
+}
