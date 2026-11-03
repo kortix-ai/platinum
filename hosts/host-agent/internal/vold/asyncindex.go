@@ -17,7 +17,9 @@ package vold
 //     on. The job retries with a backoff (30 s doubling to 15 min) and alerts
 //     vold.index_failed at most once an hour per volume. A built index
 //     whose report meets a transient control plane answer resends it in
-//     place first (reportIndex), so a 503 neither alerts nor rebuilds it.
+//     place first (reportIndex), so a 503 neither alerts nor rebuilds it;
+//     so does the commit lookup around the build (indexedAlready) on a
+//     timeout or a 5xx.
 //   - Order per volume: a commit's index is a delta from its parent's, so
 //     jobs run oldest first. A job whose parent's index is not known (the
 //     parent's own job failed or was folded, or a restart lost the chain)
@@ -509,14 +511,25 @@ func (d *Daemon) endIfIndexed(ctx context.Context, j *indexJob, built string) (b
 // indexedAlready is the commit's recorded ref when the control plane already
 // has an index for it, else nil. A control plane that cannot say (no lookup,
 // or a refusal) is nil too: the report decides as before.
+//
+// The lookup is a read, sent again in place (indexCPResend) while it gets no
+// answer or a 5xx: one control plane stall past indexLookupTimeout (a
+// database pool queued behind a reset, a blue-green swap) failed the job,
+// alerted vold.index_failed, and, asked after the build, threw the built
+// index away for the job's backoff.
 func (d *Daemon) indexedAlready(ctx context.Context, j *indexJob) (*CommitRef, error) {
 	lc, ok := d.cfg.CP.(CommitLookupCP)
 	if !ok {
 		return nil, nil
 	}
-	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	ref, err := lc.LookupCommit(lctx, j.VolumeID, j.MountID, j.Ref.CommitID, false)
+	var ref *CommitRef
+	err := d.indexCPResend(ctx, j, "look up", lookupRetryable(ctx), func() error {
+		lctx, cancel := context.WithTimeout(ctx, indexLookupTimeout)
+		defer cancel()
+		var err error
+		ref, err = lc.LookupCommit(lctx, j.VolumeID, j.MountID, j.Ref.CommitID, false)
+		return err
+	})
 	if err == nil {
 		if ref != nil && ref.IndexSha != "" {
 			return ref, nil
@@ -529,15 +542,29 @@ func (d *Daemon) indexedAlready(ctx context.Context, j *indexJob) (*CommitRef, e
 	return nil, fmt.Errorf("look up commit: %w", err)
 }
 
-// indexReportBudget bounds how long one job resends its report through a
-// control plane that answers transiently (a variable for tests).
-var indexReportBudget = 3 * time.Minute
+// lookupRetryable: what a late index's lookup sends again. Beyond
+// cpTransient, a 500 (a read has nothing to undo) and the attempt's own
+// timeout as a bare context error while ctx itself is live.
+func lookupRetryable(ctx context.Context) func(error) bool {
+	return func(err error) bool {
+		if cpTransient(err) || httpStatus(err) >= 500 {
+			return true
+		}
+		return ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
+	}
+}
+
+// indexLookupTimeout bounds one lookup of a late index; indexCPBudget bounds
+// how long one job resends its lookup or report through a control plane that
+// answers transiently. (Variables for tests.)
+var (
+	indexLookupTimeout = 15 * time.Second
+	indexCPBudget      = 3 * time.Minute
+)
 
 // reportIndex sends a built index's report, and sends it again in place
 // while the answer is transient (cpTransient: no answer, 429, 502, 503 or
-// 504), at the commit retries' waits (cpRetryFirst doubling to cpRetryMax,
-// jittered, the control plane's retry_after a floor) for indexReportBudget
-// at most and never past ctx. By then the index is built and stored: failing
+// 504; see indexCPResend). By then the index is built and stored: failing
 // the job over one 503 of a control plane whose database connection reset
 // alerted and built the whole index again at the job's backoff. The report
 // is idempotent on the commit (the same index sha answers as it did). Any
@@ -546,17 +573,28 @@ var indexReportBudget = 3 * time.Minute
 // plane outage, other volumes' jobs (an explicit one too) start when a
 // report lands or gives up, and would meet the same answer before then.
 func (d *Daemon) reportIndex(ctx context.Context, cp IndexCP, j *indexJob, rep IndexReport) error {
-	err := cp.CommitIndexed(ctx, j.Ref.CommitID, rep)
-	if err == nil || !cpTransient(err) {
+	return d.indexCPResend(ctx, j, "report", cpTransient, func() error {
+		return cp.CommitIndexed(ctx, j.Ref.CommitID, rep)
+	})
+}
+
+// indexCPResend runs call, and runs it again while retry says its error may
+// pass, at the commit retries' waits (cpRetryFirst doubling to cpRetryMax,
+// jittered, the control plane's retry_after a floor) for indexCPBudget at
+// most and never past ctx. Each resend logs; only the final error returns
+// (for finish to alert on).
+func (d *Daemon) indexCPResend(ctx context.Context, j *indexJob, what string, retry func(error) bool, call func() error) error {
+	err := call()
+	if err == nil || !retry(err) {
 		return err
 	}
 	first := time.Now()
-	end := first.Add(indexReportBudget)
+	end := first.Add(indexCPBudget)
 	if dl, ok := ctx.Deadline(); ok {
 		end = minTime(end, dl)
 	}
 	wait, retries := cpRetryFirst, 0
-	for err != nil && cpTransient(err) && ctx.Err() == nil {
+	for err != nil && retry(err) && ctx.Err() == nil {
 		pause := wait/2 + rand.N(wait/2+1)
 		if a := cpRetryAfter(err); a > 0 {
 			pause = max(pause, a+rand.N(a/4+1))
@@ -564,11 +602,11 @@ func (d *Daemon) reportIndex(ctx context.Context, cp IndexCP, j *indexJob, rep I
 		pause = min(pause, cpRetryMax)
 		wait = min(2*wait, cpRetryMax)
 		if time.Now().Add(pause).After(end) {
-			log.Printf("[vold] late index %s of %s: report: %v; giving up after %d retries in %s", j.Ref.CommitID, j.VolumeID, err, retries, time.Since(first).Round(time.Millisecond))
+			log.Printf("[vold] late index %s of %s: %s: %v; giving up after %d retries in %s", j.Ref.CommitID, j.VolumeID, what, err, retries, time.Since(first).Round(time.Millisecond))
 			return err
 		}
 		retries++
-		log.Printf("[vold] late index %s of %s: report: %v; retry %d in %s", j.Ref.CommitID, j.VolumeID, err, retries, pause.Round(time.Millisecond))
+		log.Printf("[vold] late index %s of %s: %s: %v; retry %d in %s", j.Ref.CommitID, j.VolumeID, what, err, retries, pause.Round(time.Millisecond))
 		t := time.NewTimer(pause)
 		select {
 		case <-ctx.Done():
@@ -576,10 +614,10 @@ func (d *Daemon) reportIndex(ctx context.Context, cp IndexCP, j *indexJob, rep I
 			return err
 		case <-t.C:
 		}
-		err = cp.CommitIndexed(ctx, j.Ref.CommitID, rep)
+		err = call()
 	}
 	if err == nil {
-		log.Printf("[vold] late index %s of %s: the control plane took the report after %d retries in %s", j.Ref.CommitID, j.VolumeID, retries, time.Since(first).Round(time.Millisecond))
+		log.Printf("[vold] late index %s of %s: the control plane answered the %s after %d retries in %s", j.Ref.CommitID, j.VolumeID, what, retries, time.Since(first).Round(time.Millisecond))
 	}
 	return err
 }
