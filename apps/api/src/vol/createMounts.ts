@@ -39,7 +39,8 @@ export const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
 export const volumeLocked = (): VolConflict =>
   new VolConflict(503, VOLUME_LOCKED, 'a volume this sandbox mounts is locked by another operation; retry shortly', { retry_after: 2 });
 
-export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[] };
+/** ms: where the mount pass spent its time, for [create-timing] (wm_insert, wm_writer); the rest is lock_timeout and savepoint round trips. */
+export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number } };
 
 export async function writeCreateMounts(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId: string | null | undefined,
@@ -57,15 +58,23 @@ export async function writeCreateMounts(
     // Sent with the next statements, answered with them: one connection runs them in order.
     startQuery(tx.execute(sql`SELECT set_config('lock_timeout', ${prior}, true)`)).catch(() => {});
   };
+  // Prod 2026-11-03: one tenant's creates spent 116-160 ms here (w_mount_rows)
+  // where the round trips account for ~60; the two parts say which one holds
+  // the rest.
+  const ms = { insert: 0, writer: 0 };
   const pass = async (mounts: PreparedMount[], heldRows: HeldMount[], tx2: Tx) => {
+    const t0 = performance.now();
     await insertMountRows(tx2, sandboxId, orgId, hostId, mounts, templateId, heldRows);
+    const t1 = performance.now();
     await assertSingleWriter(tx2, mounts, sandboxId);
+    ms.insert += t1 - t0;
+    ms.writer += performance.now() - t1;
   };
   const optional = prepared.filter((p) => p.optional);
   if (!optional.length) {
     try { await pass(prepared, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
     await restore();
-    return { prepared, held };
+    return { prepared, held, ms };
   }
 
   // The pass in a savepoint, so a lock timeout leaves the transaction usable
@@ -78,7 +87,7 @@ export async function writeCreateMounts(
   try {
     await tx.transaction((sp: Tx) => pass(prepared, held, sp));
     await restore();
-    return { prepared, held };
+    return { prepared, held, ms };
   } catch (e) {
     if (!isLockTimeout(e)) throw e;
   }
@@ -137,6 +146,6 @@ export async function writeCreateMounts(
     }
   }
   await restore();
-  return { prepared: keep, held: [...held, ...rowed] };
+  return { prepared: keep, held: [...held, ...rowed], ms };
 }
 

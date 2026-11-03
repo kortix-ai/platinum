@@ -4380,7 +4380,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     await withSpawnSlot(() => withRetry(() => db.transaction(spawnBody(async (tx) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
-      let tm = { prepared: preparedMounts, held: heldMounts };
+      let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
@@ -4909,6 +4909,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
         tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
+        if (tm.ms) { timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer); }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
       }
