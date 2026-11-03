@@ -244,8 +244,12 @@ dbTest('a fast commit that leaves every file as head had it marks the other moun
   const others = [await wholeMount(f.vol, f.head), await wholeMount(f.vol, f.head), f.kids['children/a']!];
   // The parent at head commits an image whose index is head's (its mount and
   // unmount moved ext4's own blocks, no file).
+  // The image must differ from head's or submitCommit rightly answers 'noop'.
+  // commit() names head's image sha(<last character of its id>), an uppercase
+  // letter or a digit, so a digit here matched one head in 32 (Dev deploy
+  // 41591538977: Expected "fast", Received "noop"). A lowercase letter cannot.
   const same = newCommitId();
-  const r = await submitCommit({ volumeId: f.vol, commitId: same, baseCommitId: f.head, mountId: f.parent, hostId, imageSha: sha('8'), indexSha: sha('e'),
+  const r = await submitCommit({ volumeId: f.vol, commitId: same, baseCommitId: f.head, mountId: f.parent, hostId, imageSha: sha('b'), indexSha: sha('e'),
     sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
   expect(r.outcome).toBe('fast');
   await until(() => currentAt(f.vol, others, same));
