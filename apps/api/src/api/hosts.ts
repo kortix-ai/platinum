@@ -16,6 +16,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
@@ -3427,11 +3428,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
             snapRefsCaptureToken: sandboxes.snapRefsCaptureToken,
           }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1).for('update');
-          const [latestStart] = await tx.select({ id: hostCommands.id }).from(hostCommands)
-            .where(and(
-              eq(hostCommands.sandboxId, origCmd.sandboxId),
-              eq(hostCommands.op, 'sandbox.start'),
-            )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
+          const [latestStart] = await newestLifecycleCommand(tx, origCmd.sandboxId, 'sandbox.start');
           if (!owner || owner.deletedAt || owner.hostId !== hostId || owner.state !== 'starting' ||
               latestStart?.id !== body.commandId ||
               !snapshotStartRefsUnchanged(snapshotStartRetryRefs, owner) ||
@@ -3705,11 +3702,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // report would strand a running guest in 'starting' with no address.
         // What the host resumed is checked below and made loud instead.
         if (origCmd?.op === 'sandbox.start') {
-          const [latestStart] = await tx.select({ id: hostCommands.id }).from(hostCommands)
-            .where(and(
-              eq(hostCommands.sandboxId, body.sandboxStateUpdate.sandboxId),
-              eq(hostCommands.op, 'sandbox.start'),
-            )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
+          const [latestStart] = await newestLifecycleCommand(tx, body.sandboxStateUpdate.sandboxId, 'sandbox.start');
           // A failed-start stamped AFTER this start was issued is a control-plane
           // verdict on it, and a 'done' + running from the host disproves that
           // verdict: the VM is up. Refusing the report left the row failed-start,
@@ -3734,9 +3727,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             || lockedSandbox?.state === 'stopping'
             || lockedSandbox?.state === 'migrating');
         if (origCmd?.op === 'sandbox.archive' && sandboxStateUpdateCausallyOwned) {
-          const [latestArchive] = await tx.select({ id: hostCommands.id }).from(hostCommands)
-            .where(and(eq(hostCommands.sandboxId, origCmd.sandboxId!), eq(hostCommands.op, 'sandbox.archive')))
-            .orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
+          const [latestArchive] = await newestLifecycleCommand(tx, origCmd.sandboxId!, 'sandbox.archive');
           // A previous archive may finish after a resume or a newer archive
           // claim. Finalize its command, but never overwrite the current state
           // or archive pointers with that older capture.
