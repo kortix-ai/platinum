@@ -1388,25 +1388,39 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // The writer invariants. Before the cutover a breach is caught by the
     // pre-flight and the raw rows are still authoritative; after it, the
     // segments ARE the record, and nothing else looks at these again.
+    //
+    // One open segment per (sandbox, bill_state): billing_usage_segments_open_res_uniq
+    // (0074) refuses a second while it is valid, so only a missing or invalid
+    // index is read as "count them". Counting every run re-read all open
+    // segments (never all-visible, so heap fetches for each): prod 2026-11-03,
+    // 67,216 rows, 19,930 buffers (10,484 from disk), 2.3 s of this check's
+    // 3.0 s, every 2 minutes (alert-cron.segment-invariants.int.test.ts).
     ['segmentInvariantBreaches', sql`
       WITH b AS (
         SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
           FROM app_config WHERE key = 'billing.compact_read_from'
       )
       SELECT COALESCE((SELECT
-          (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
-             WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
+          (SELECT CASE
+             WHEN EXISTS (SELECT 1 FROM pg_index i
+                           WHERE i.indexrelid = to_regclass('billing_usage_segments_open_res_uniq')
+                             AND i.indisunique AND i.indisvalid AND i.indisready
+                             AND pg_get_indexdef(i.indexrelid) LIKE '%(sandbox_id, bill_state) WHERE (ended_at IS NULL)')
+             THEN 0
+             ELSE (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
+                    WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
+           END)
         + (SELECT count(*) FROM billing_usage_segments
             WHERE ended_at IS NOT NULL AND ended_at <> settled_through
               AND ended_at > now() - interval '1 hour')
-        + (SELECT count(*) FROM billing_usage_segments
-            WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at))
-              AND (ended_at IS NULL OR ended_at > now() - interval '1 hour'))
-        + (SELECT count(*) FROM billing_usage_segments
-            WHERE close_reason IS DISTINCT FROM 'cap'
-              AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
-                  > settle_count
-              AND (ended_at IS NULL OR ended_at > now() - interval '1 hour'))
+        -- Two invariants over the same rows (open, or closed in the last hour):
+        -- one read of them, not two (each was ~13k buffers on prod).
+        + (SELECT count(*) FILTER (WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))
+                + count(*) FILTER (WHERE close_reason IS DISTINCT FROM 'cap'
+                                     AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
+                                         > settle_count)
+             FROM billing_usage_segments
+            WHERE ended_at IS NULL OR ended_at > now() - interval '1 hour')
         FROM b), 0)::int AS n`],
     // THE ONE CHECK HERE THAT IS NOT AN INFERENCE, and the only one that can see
     // an 'accumulators'-mode offender at all: that build writes no raw row and no
