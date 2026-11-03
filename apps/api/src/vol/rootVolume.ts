@@ -265,8 +265,22 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     return p;
   };
   // One lock order for every create: by volume id, each volume once.
+  //
+  // SHARED for a volume this create mounts only shared, EXCLUSIVE for one it
+  // mounts as its root or exclusively. A delete (service.ts deleteVolumeRow)
+  // and a root or exclusive mount still exclude every other holder, so each
+  // check below still reads under a lock that orders it against them; two
+  // shared mounts of one volume have nothing to check against each other.
+  // Exclusive for all, every create and attach of a shared drive queued behind
+  // the last one's whole transaction: prod 2026-11-03, one tenant's 'Company'
+  // drive (1,349 live mounts) took ~350 of these an hour (161 attaches at 717
+  // ms p50, 145 detaches, 42 creates at 2.0 s), and the creates' w_mount_rows
+  // was 116-160 ms for 3 round trips.
   const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
-  const locks = ids.map((id) => send(tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`)));
+  const exclusiveIds = new Set(prepared.filter((p) => p.exclusive || p.mountPath === ROOT_MOUNT_PATH).map((p) => p.vol.id));
+  const locks = ids.map((id) => send(tx.execute(exclusiveIds.has(id)
+    ? sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`
+    : sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${id}`}))`)));
   // The volume row of every single-writer mount (exclusive or root), held to
   // the end of the create: the lock a commit moves head under (commits.ts
   // submitCommit, FOR NO KEY UPDATE, which the mount rows' FK KEY SHARE does
@@ -356,7 +370,10 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
  * mount of it is allowed).
  */
 export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+  // Shared: an attach is never exclusive (only a create makes one), so it need
+  // only exclude a delete and a create's exclusive or root mount, which take
+  // this lock exclusively (assertSingleWriter).
+  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${vol.id}`}))`);
   await assertVolumeLive(tx, vol);
   const rows = await tx.execute(sql`
     SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1

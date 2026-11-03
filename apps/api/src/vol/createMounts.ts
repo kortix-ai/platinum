@@ -96,7 +96,10 @@ export async function writeCreateMounts(
     // advisory lock, the volume row (a held FOR UPDATE blocks the mount row's foreign key and the
     // ownership update), and the replica lock a node-share mount takes.
     const take = async (t: Tx) => {
-      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
+      // The same mode the pass takes (rootVolume.ts assertSingleWriter): shared unless root or exclusive.
+      await t.execute(soleVols.has(id)
+        ? sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`
+        : sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${id}`}))`);
       // The lock the mount row's foreign key and the ownership update wait on. A shared mount only
       // needs FOR KEY SHARE (conflicts with a delete or FOR UPDATE, not with a commit's NO KEY
       // UPDATE); a root or exclusive mount takes the row for the create, as assertSingleWriter does.
