@@ -1,0 +1,936 @@
+{
+ "offers": [
+  {
+   "id": "7b3dae29-0658-4351-b8a7-7b97aef6efc2",
+   "name": "EM-A116X-SSD",
+   "stock": "available",
+   "bandwidth": 500000000,
+   "max_bandwidth": 1000000000,
+   "commercial_range": "aluminium",
+   "disks": [
+    {
+     "capacity": 1024209543168,
+     "type": "SSD"
+    },
+    {
+     "capacity": 1024209543168,
+     "type": "SSD"
+    }
+   ],
+   "enable": true,
+   "cpus": [
+    {
+     "name": "Intel Xeon E3 1220 or equivalent",
+     "core_count": 4,
+     "thread_count": 4,
+     "frequency": 3100,
+     "benchmark": "3895"
+    }
+   ],
+   "memories": [
+    {
+     "capacity": 32000000000,
+     "type": "DDR3",
+     "frequency": 1600,
+     "is_ecc": true,
+     "ecc_type": "standard"
+    }
+   ],
+   "quota_name": "EM_A116X_SSD",
+   "price_per_hour": null,
+   "price_per_month": {
+    "currency_code": "EUR",
+    "units": 27,
+    "nanos": 990000000
+   },
+   "persistent_memories": [],
+   "raid_controllers": [],
+   "incompatible_os_ids": [
+    "3422ae02-d6d7-4980-8a00-eb38c262fb41",
+    "585a46f8-8601-40db-b562-1a8ce50a4781",
+    "a5c00c1b-95b1-4c08-8a33-79cc079f9dac",
+    "f1c04456-9420-4de5-95d1-4f3f639c67e0",
+    "4aff4d9d-b1f4-44b0-ab6f-e4711ac11711",
+    "7c70ff80-dbfa-4e07-be73-1de0e60fe175",
+    "bc7e4ca2-bf32-407f-a04b-72ad6455beb2",
+    "1c376d8a-f237-438d-9cd9-47902050ffd3",
+    "b4816d13-8585-4005-a7c7-54a031dd933b",
+    "a5cec64e-d7b0-4c6e-a819-60139d30a76c",
+    "847bb37a-dc13-4536-9f07-023d38dba98d",
+    "69e740ab-9f0e-4107-8516-16470000729c",
+    "fd771862-4b75-46a7-ab42-73c46c0ac2db",
+    "6aa3f876-1c83-4434-8cc4-a2dbc94216db",
+    "2e06fa49-4677-4bd7-8bf5-b1c490d8a966",
+    "58bf948f-8b9b-45c2-9ad6-582c26133f9e",
+    "bf705b90-1548-4368-98ca-d17dbd8dd860",
+    "93fb3e11-e02e-47d9-aa3a-f77a2f7a7129",
+    "9099f9bb-9a1c-4edb-a000-980f01abaa3c",
+    "fa29896b-6b49-468d-a787-966559a55c12",
+    "7e865c16-1a63-4dc7-8181-dabc020fc21b",
+    "7fb86682-316e-4f6e-a845-de9b230cdd29",
+    "bd17a2bb-e686-486a-aacf-44fa8ce6e553",
+    "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a"
+   ],
+   "subscription_period": "monthly",
+   "operation_path": "",
+   "fee": {
+    "currency_code": "EUR",
+    "units": 27,
+    "nanos": 990000000
+   },
+   "options": [
+    {
+     "id": "cd4158d7-2d65-49be-8803-c4b8ab6f760c",
+     "name": "Private Network",
+     "price": {
+      "currency_code": "EUR",
+      "units": 9,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "private_network": {
+      "bandwidth_in_bps": 1000000000
+     }
+    },
+    {
+     "id": "83a8fb91-47b4-4c20-82f9-84c31d79bfd8",
+     "name": "Windows 2022 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 25,
+      "nanos": 200000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "bf705b90-1548-4368-98ca-d17dbd8dd860",
+     "license": {
+      "os_id": "bf705b90-1548-4368-98ca-d17dbd8dd860"
+     }
+    },
+    {
+     "id": "931df052-d713-4674-8b58-96a63244c8e2",
+     "name": "Remote Access",
+     "price": {
+      "currency_code": "EUR",
+      "units": 0,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "hourly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "remote_access": {}
+    },
+    {
+     "id": "9ce714f1-ed03-4e3b-8c69-d46957ab0ebb",
+     "name": "Public Bandwidth 1Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 9,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 1000000000
+     }
+    },
+    {
+     "id": "f42a040b-6c91-4b11-beb0-b0b21e641fda",
+     "name": "Windows 2019 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 25,
+      "nanos": 200000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "7c70ff80-dbfa-4e07-be73-1de0e60fe175",
+     "license": {
+      "os_id": "7c70ff80-dbfa-4e07-be73-1de0e60fe175"
+     }
+    },
+    {
+     "id": "c498071f-4f8d-49f3-bc52-afc219a48fe0",
+     "name": "Windows 2022 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 168,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "3422ae02-d6d7-4980-8a00-eb38c262fb41",
+     "license": {
+      "os_id": "3422ae02-d6d7-4980-8a00-eb38c262fb41"
+     }
+    },
+    {
+     "id": "f74a6322-070e-41dd-a13f-8165ea63aca8",
+     "name": "Windows 2019 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 168,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a",
+     "license": {
+      "os_id": "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a"
+     }
+    }
+   ],
+   "private_bandwidth": 1000000000,
+   "shared_bandwidth": true,
+   "tags": [
+    "install-system-v2",
+    "cloud-init"
+   ],
+   "gpus": [],
+   "monthly_offer_id": null,
+   "dual_attach": false,
+   "commitments_available": [],
+   "zone": "fr-par-2"
+  },
+  {
+   "id": "5d7ced21-ce80-4bf8-ba7a-57195d56e2e8",
+   "name": "EM-I520E-NVME",
+   "stock": "empty",
+   "bandwidth": 1000000000,
+   "max_bandwidth": 25000000000,
+   "commercial_range": "iridium",
+   "disks": [
+    {
+     "capacity": 3840000000000,
+     "type": "NVMe"
+    },
+    {
+     "capacity": 3840000000000,
+     "type": "NVMe"
+    }
+   ],
+   "enable": true,
+   "cpus": [
+    {
+     "name": "AMD EPYC 8434P",
+     "core_count": 48,
+     "thread_count": 96,
+     "frequency": 2500,
+     "benchmark": "66490"
+    }
+   ],
+   "memories": [
+    {
+     "capacity": 384000000000,
+     "type": "DDR5",
+     "frequency": 3200,
+     "is_ecc": true,
+     "ecc_type": "standard"
+    }
+   ],
+   "quota_name": "EM_I520E_NVMe",
+   "price_per_hour": null,
+   "price_per_month": {
+    "currency_code": "EUR",
+    "units": 569,
+    "nanos": 990000000
+   },
+   "persistent_memories": [],
+   "raid_controllers": [],
+   "incompatible_os_ids": [
+    "3bc196f5-4b7d-4f60-9dc5-86d4bcf36e1a",
+    "93fb3e11-e02e-47d9-aa3a-f77a2f7a7129",
+    "b4816d13-8585-4005-a7c7-54a031dd933b",
+    "39176c6e-509d-4e6c-8e42-417d103f4579",
+    "87a6472b-1bb4-4618-bb91-936d7de1966d",
+    "d859aa89-8b4a-4551-af42-ff7c0c27260a",
+    "7c70ff80-dbfa-4e07-be73-1de0e60fe175",
+    "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a",
+    "847bb37a-dc13-4536-9f07-023d38dba98d",
+    "6aa3f876-1c83-4434-8cc4-a2dbc94216db",
+    "fa29896b-6b49-468d-a787-966559a55c12",
+    "bd17a2bb-e686-486a-aacf-44fa8ce6e553",
+    "4aff4d9d-b1f4-44b0-ab6f-e4711ac11711",
+    "0058e276-66ef-4883-ad83-0e48536f635c",
+    "8a83777f-6dc1-476a-8d0c-d8b7594ecb6f",
+    "f2aeab5d-6015-4b7c-b4ed-d76e89093621",
+    "1c376d8a-f237-438d-9cd9-47902050ffd3",
+    "69e740ab-9f0e-4107-8516-16470000729c",
+    "ac5cc157-caee-406a-ae0a-a28d7c30389a",
+    "c2f3e970-63f0-4f48-aa84-3455e4e13802",
+    "5a7210ac-9d87-4f4a-b596-cc7f43a89b21",
+    "585a46f8-8601-40db-b562-1a8ce50a4781",
+    "d17d6872-0412-45d9-a198-af82c34d3c5c",
+    "86fd5e3a-b023-4fa8-a3ae-1a194d8cd68c",
+    "fd771862-4b75-46a7-ab42-73c46c0ac2db",
+    "2e06fa49-4677-4bd7-8bf5-b1c490d8a966",
+    "5dfefb70-053e-4ba8-9d76-537b230db94e",
+    "9099f9bb-9a1c-4edb-a000-980f01abaa3c"
+   ],
+   "subscription_period": "monthly",
+   "operation_path": "",
+   "fee": {
+    "currency_code": "EUR",
+    "units": 569,
+    "nanos": 990000000
+   },
+   "options": [
+    {
+     "id": "e0063872-115b-413e-bbf9-fff7eeca1065",
+     "name": "Public Bandwidth 5Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 249,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 5000000000
+     }
+    },
+    {
+     "id": "b92d36c0-9754-4678-9efd-096e4244e798",
+     "name": "Public Bandwidth 2Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 99,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 2000000000
+     }
+    },
+    {
+     "id": "31f78309-e6e0-4005-99b3-b3de3958ca7d",
+     "name": "HDS",
+     "price": {
+      "currency_code": "EUR",
+      "units": 15,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "certification": {}
+    },
+    {
+     "id": "cd4158d7-2d65-49be-8803-c4b8ab6f760c",
+     "name": "Private Network",
+     "price": {
+      "currency_code": "EUR",
+      "units": 29,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "private_network": {
+      "bandwidth_in_bps": 25000000000
+     }
+    },
+    {
+     "id": "c498071f-4f8d-49f3-bc52-afc219a48fe0",
+     "name": "Windows 2022 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 1008,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "3422ae02-d6d7-4980-8a00-eb38c262fb41",
+     "license": {
+      "os_id": "3422ae02-d6d7-4980-8a00-eb38c262fb41"
+     }
+    },
+    {
+     "id": "a905e3e8-690a-4822-9c90-21418a44aa76",
+     "name": "Public Bandwidth 3Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 149,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 3000000000
+     }
+    },
+    {
+     "id": "83a8fb91-47b4-4c20-82f9-84c31d79bfd8",
+     "name": "Windows 2022 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 151,
+      "nanos": 200000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "bf705b90-1548-4368-98ca-d17dbd8dd860",
+     "license": {
+      "os_id": "bf705b90-1548-4368-98ca-d17dbd8dd860"
+     }
+    },
+    {
+     "id": "b0a352ae-8aa0-4397-b702-ecfe9563b47b",
+     "name": "Public Bandwidth 20Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 699,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 20000000000
+     }
+    },
+    {
+     "id": "9e3498b1-45ef-4c55-b699-efd66d658cca",
+     "name": "Windows 2025 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 1008,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "bc7e4ca2-bf32-407f-a04b-72ad6455beb2",
+     "license": {
+      "os_id": "bc7e4ca2-bf32-407f-a04b-72ad6455beb2"
+     }
+    },
+    {
+     "id": "31f5cddb-8217-4eb0-ac6a-96dbcb080b88",
+     "name": "Public Bandwidth 10Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 449,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 10000000000
+     }
+    },
+    {
+     "id": "b37af8cf-8b18-4349-a063-64e9c3d50124",
+     "name": "Public Bandwidth 4Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 199,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 4000000000
+     }
+    },
+    {
+     "id": "4b5723e9-5dcc-42e9-afbb-7ee556027051",
+     "name": "Windows 2025 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 151,
+      "nanos": 200000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "a5cec64e-d7b0-4c6e-a819-60139d30a76c",
+     "license": {
+      "os_id": "a5cec64e-d7b0-4c6e-a819-60139d30a76c"
+     }
+    },
+    {
+     "id": "f42a040b-6c91-4b11-beb0-b0b21e641fda",
+     "name": "Windows 2019 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 151,
+      "nanos": 200000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "7c70ff80-dbfa-4e07-be73-1de0e60fe175",
+     "license": {
+      "os_id": "7c70ff80-dbfa-4e07-be73-1de0e60fe175"
+     }
+    },
+    {
+     "id": "f74a6322-070e-41dd-a13f-8165ea63aca8",
+     "name": "Windows 2019 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 1008,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a",
+     "license": {
+      "os_id": "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a"
+     }
+    },
+    {
+     "id": "4ce8bd16-0c16-479d-83bb-492b5f9072fa",
+     "name": "Public Bandwidth 15Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 599,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 15000000000
+     }
+    },
+    {
+     "id": "ad1b86f2-4ae4-49f9-a826-a782e8d492f3",
+     "name": "Public Bandwidth 25Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 749,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 25000000000
+     }
+    },
+    {
+     "id": "931df052-d713-4674-8b58-96a63244c8e2",
+     "name": "Remote Access",
+     "price": {
+      "currency_code": "EUR",
+      "units": 0,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "hourly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "remote_access": {}
+    }
+   ],
+   "private_bandwidth": 25000000000,
+   "shared_bandwidth": true,
+   "tags": [
+    "new",
+    "install-system-v2",
+    "cloud-init"
+   ],
+   "gpus": [],
+   "monthly_offer_id": null,
+   "dual_attach": false,
+   "commitments_available": [],
+   "zone": "fr-par-2"
+  },
+  {
+   "id": "cda8bdd6-40bc-4352-a1c4-e78941d9243f",
+   "name": "EM-I620E-NVME",
+   "stock": "low",
+   "bandwidth": 1000000000,
+   "max_bandwidth": 25000000000,
+   "commercial_range": "iridium",
+   "disks": [
+    {
+     "capacity": 3840000000000,
+     "type": "NVMe"
+    },
+    {
+     "capacity": 3840000000000,
+     "type": "NVMe"
+    }
+   ],
+   "enable": true,
+   "cpus": [
+    {
+     "name": "AMD EPYC 8534P",
+     "core_count": 64,
+     "thread_count": 128,
+     "frequency": 2300,
+     "benchmark": "71900"
+    }
+   ],
+   "memories": [
+    {
+     "capacity": 576000000000,
+     "type": "DDR5",
+     "frequency": 3200,
+     "is_ecc": true,
+     "ecc_type": "standard"
+    }
+   ],
+   "quota_name": "EM_I620E_NVMe",
+   "price_per_hour": null,
+   "price_per_month": {
+    "currency_code": "EUR",
+    "units": 679,
+    "nanos": 990000000
+   },
+   "persistent_memories": [],
+   "raid_controllers": [],
+   "incompatible_os_ids": [
+    "d17d6872-0412-45d9-a198-af82c34d3c5c",
+    "8a83777f-6dc1-476a-8d0c-d8b7594ecb6f",
+    "fd771862-4b75-46a7-ab42-73c46c0ac2db",
+    "6aa3f876-1c83-4434-8cc4-a2dbc94216db",
+    "ac5cc157-caee-406a-ae0a-a28d7c30389a",
+    "c2f3e970-63f0-4f48-aa84-3455e4e13802",
+    "4aff4d9d-b1f4-44b0-ab6f-e4711ac11711",
+    "39176c6e-509d-4e6c-8e42-417d103f4579",
+    "7c70ff80-dbfa-4e07-be73-1de0e60fe175",
+    "847bb37a-dc13-4536-9f07-023d38dba98d",
+    "2e06fa49-4677-4bd7-8bf5-b1c490d8a966",
+    "fa29896b-6b49-468d-a787-966559a55c12",
+    "bd17a2bb-e686-486a-aacf-44fa8ce6e553",
+    "b4816d13-8585-4005-a7c7-54a031dd933b",
+    "0058e276-66ef-4883-ad83-0e48536f635c",
+    "5a7210ac-9d87-4f4a-b596-cc7f43a89b21",
+    "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a",
+    "1c376d8a-f237-438d-9cd9-47902050ffd3",
+    "93fb3e11-e02e-47d9-aa3a-f77a2f7a7129",
+    "d859aa89-8b4a-4551-af42-ff7c0c27260a",
+    "9099f9bb-9a1c-4edb-a000-980f01abaa3c",
+    "585a46f8-8601-40db-b562-1a8ce50a4781",
+    "86fd5e3a-b023-4fa8-a3ae-1a194d8cd68c",
+    "f2aeab5d-6015-4b7c-b4ed-d76e89093621",
+    "69e740ab-9f0e-4107-8516-16470000729c",
+    "5dfefb70-053e-4ba8-9d76-537b230db94e",
+    "3bc196f5-4b7d-4f60-9dc5-86d4bcf36e1a",
+    "87a6472b-1bb4-4618-bb91-936d7de1966d"
+   ],
+   "subscription_period": "monthly",
+   "operation_path": "",
+   "fee": {
+    "currency_code": "EUR",
+    "units": 679,
+    "nanos": 990000000
+   },
+   "options": [
+    {
+     "id": "b92d36c0-9754-4678-9efd-096e4244e798",
+     "name": "Public Bandwidth 2Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 99,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 2000000000
+     }
+    },
+    {
+     "id": "b37af8cf-8b18-4349-a063-64e9c3d50124",
+     "name": "Public Bandwidth 4Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 199,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 4000000000
+     }
+    },
+    {
+     "id": "cd4158d7-2d65-49be-8803-c4b8ab6f760c",
+     "name": "Private Network",
+     "price": {
+      "currency_code": "EUR",
+      "units": 29,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "private_network": {
+      "bandwidth_in_bps": 25000000000
+     }
+    },
+    {
+     "id": "a905e3e8-690a-4822-9c90-21418a44aa76",
+     "name": "Public Bandwidth 3Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 149,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 3000000000
+     }
+    },
+    {
+     "id": "f74a6322-070e-41dd-a13f-8165ea63aca8",
+     "name": "Windows 2019 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 1344,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a",
+     "license": {
+      "os_id": "e04414b9-16d4-4ffb-8ba1-6b80704c7d2a"
+     }
+    },
+    {
+     "id": "e0063872-115b-413e-bbf9-fff7eeca1065",
+     "name": "Public Bandwidth 5Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 249,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 5000000000
+     }
+    },
+    {
+     "id": "31f5cddb-8217-4eb0-ac6a-96dbcb080b88",
+     "name": "Public Bandwidth 10Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 449,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 10000000000
+     }
+    },
+    {
+     "id": "31f78309-e6e0-4005-99b3-b3de3958ca7d",
+     "name": "HDS",
+     "price": {
+      "currency_code": "EUR",
+      "units": 15,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "certification": {}
+    },
+    {
+     "id": "83a8fb91-47b4-4c20-82f9-84c31d79bfd8",
+     "name": "Windows 2022 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 201,
+      "nanos": 600000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "bf705b90-1548-4368-98ca-d17dbd8dd860",
+     "license": {
+      "os_id": "bf705b90-1548-4368-98ca-d17dbd8dd860"
+     }
+    },
+    {
+     "id": "4b5723e9-5dcc-42e9-afbb-7ee556027051",
+     "name": "Windows 2025 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 201,
+      "nanos": 600000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "a5cec64e-d7b0-4c6e-a819-60139d30a76c",
+     "license": {
+      "os_id": "a5cec64e-d7b0-4c6e-a819-60139d30a76c"
+     }
+    },
+    {
+     "id": "9e3498b1-45ef-4c55-b699-efd66d658cca",
+     "name": "Windows 2025 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 1344,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "bc7e4ca2-bf32-407f-a04b-72ad6455beb2",
+     "license": {
+      "os_id": "bc7e4ca2-bf32-407f-a04b-72ad6455beb2"
+     }
+    },
+    {
+     "id": "b0a352ae-8aa0-4397-b702-ecfe9563b47b",
+     "name": "Public Bandwidth 20Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 699,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 20000000000
+     }
+    },
+    {
+     "id": "4ce8bd16-0c16-479d-83bb-492b5f9072fa",
+     "name": "Public Bandwidth 15Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 599,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 15000000000
+     }
+    },
+    {
+     "id": "c498071f-4f8d-49f3-bc52-afc219a48fe0",
+     "name": "Windows 2022 datacenter",
+     "price": {
+      "currency_code": "EUR",
+      "units": 1344,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "3422ae02-d6d7-4980-8a00-eb38c262fb41",
+     "license": {
+      "os_id": "3422ae02-d6d7-4980-8a00-eb38c262fb41"
+     }
+    },
+    {
+     "id": "931df052-d713-4674-8b58-96a63244c8e2",
+     "name": "Remote Access",
+     "price": {
+      "currency_code": "EUR",
+      "units": 0,
+      "nanos": 0
+     },
+     "enabled": false,
+     "subscription_period": "hourly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "remote_access": {}
+    },
+    {
+     "id": "ad1b86f2-4ae4-49f9-a826-a782e8d492f3",
+     "name": "Public Bandwidth 25Gbps",
+     "price": {
+      "currency_code": "EUR",
+      "units": 749,
+      "nanos": 990000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": true,
+     "os_id": "00000000-0000-0000-0000-000000000000",
+     "public_bandwidth": {
+      "bandwidth_in_bps": 25000000000
+     }
+    },
+    {
+     "id": "f42a040b-6c91-4b11-beb0-b0b21e641fda",
+     "name": "Windows 2019 standard",
+     "price": {
+      "currency_code": "EUR",
+      "units": 201,
+      "nanos": 600000000
+     },
+     "enabled": false,
+     "subscription_period": "monthly",
+     "manageable": false,
+     "os_id": "7c70ff80-dbfa-4e07-be73-1de0e60fe175",
+     "license": {
+      "os_id": "7c70ff80-dbfa-4e07-be73-1de0e60fe175"
+     }
+    }
+   ],
+   "private_bandwidth": 25000000000,
+   "shared_bandwidth": true,
+   "tags": [
+    "new",
+    "install-system-v2",
+    "cloud-init"
+   ],
+   "gpus": [],
+   "monthly_offer_id": null,
+   "dual_attach": false,
+   "commitments_available": [],
+   "zone": "fr-par-2"
+  }
+ ]
+}

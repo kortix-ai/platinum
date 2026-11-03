@@ -86,6 +86,8 @@ jobs:
           echo "test-guards: clean"
       - name: CI runner lifecycle
         run: bun test infra/ci
+      - name: compute-market parsers, score and order approval gate
+        run: bun test infra/compute-market/test
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
       - name: Feature evidence (evidence/README.md)

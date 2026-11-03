@@ -18,6 +18,6 @@
 # Env in:  HCLOUD_TOKEN, PROVIDER_SKU (e.g. GEX44), PROVIDER_REGION, AEC_*
 # Stdout (last line): {"instance_id":"...","public_ip":"...","region":"...","provider":"hetzner"}
 set -euo pipefail
-echo 'hetzner provisioner not yet implemented — order via Robot UI + run infra/scripts/host-install.sh manually' >&2
-echo 'see https://docs.hetzner.com/robot/ for the order flow' >&2
+echo 'hetzner provisioner not implemented: find and order with infra/compute-market (skills/compute-buying/SKILL.md),' >&2
+echo 'then follow `bun infra/compute-market/cm.ts onboard-hint hetzner-auction <id>` to install the host' >&2
 exit 2
