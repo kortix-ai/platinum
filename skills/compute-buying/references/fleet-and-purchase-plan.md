@@ -27,8 +27,22 @@ Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatab
 
 - **Buy in `nl-ams-2` whenever EM-I620E-NVMe is in stock there** ("if it's available there feel free go buy there more"); that is the fleet's own zone. On 2026-11-03 02:10 UTC it was sold out in `nl-ams-2`, low in `nl-ams-1` and `fr-par-2`.
 - Check stock: `GET https://api.scaleway.com/baremetal/v1/zones/nl-ams-2/offers?subscription_period=monthly` (any valid `X-Auth-Token`), field `stock` on `EM-I620E-NVME` (`empty` / `low` / `available`).
-- **Blocked on a prod Scaleway API key.** The only stored key is project `platinum-dev`. Until a prod-project key exists (store with `dotenvx set`, Armor team `kortix`), an agent cannot place the order: a human orders in the console.
+- **The stored key can order into prod (corrected 2026-11-03).** `SCW_*` in `apps/api/.env.staging` / `.env.dev` is a USER key whose *default* project is `platinum-dev`, but its IAM scope covers 7 projects, including the prod project (the one holding `node-1`…`node-6` and `L2-Cache-01/02` in `nl-ams-2`). A create in the prod project with an invalid offer id answered `404 Offer not found`, not `403`: the permission check passed, nothing was created. Read the prod project id from `GET /baremetal/v1/zones/nl-ams-2/servers` (the project of `node-1`); never hard-code it. Lesson: test a key's reach, do not infer it from its default project.
 - How many: 1 now; the second when the capacity plan's eu-west buy count says so.
+
+### Everything the Scaleway key sees (2026-11-03, list prices, billing mode from the offer catalog)
+
+| Project | Servers | ~EUR/month |
+|---|---|---|
+| prod (`fb547a3d…`) | 5× EM-I520E (`node-*`, monthly, EUR 570 each) + 2× EM-B320E L2 caches (EUR 150 each), all `nl-ams-2` | ~3,150 |
+| `platinum-dev` (`98514f7c…`) | **EM-I620E `sharingan-research` in `nl-ams-2`, HOURLY (~1,360)**, EM-I420E `sharingan-arena` `nl-ams-1` hourly (~900), 3 small dev boxes | ~2,580 |
+| `7ac92d5e…` | EM-I120E `pt-bench-epyc8` + 2× EM-I420E `pt-load-h3/h4` (load tests, 2026-10-27), all hourly, `fr-par-1` | ~2,070 |
+| `1adcaad3…` / `6a1011c6…` / `60c11c5f…` | personal/agent boxes (`allen-metal`, `em-trusting-jang`, `agent1-host`×2, `ganymede`) | ~760 |
+
+- Total ~EUR 8,560/month; prod is ~37% of it.
+- Hourly billing on big boxes costs ~2× monthly (EM-I620E hourly ~EUR 1,360 vs EUR 680 monthly).
+- **Before buying:** `sharingan-research` is already an EM-I620E in the fleet's own zone (`nl-ams-2`). If its owner no longer needs it, moving it into the prod project (or reinstalling it as a Platinum host) gives the planned capacity with no purchase and no stock risk. Ask its owner first; do not touch it.
+- Load-test and bench boxes (`pt-load-h3/h4`, `pt-bench-epyc8`, ~EUR 2,070/month hourly) are worth a check with their owners.
 
 ## Later buys
 
@@ -46,7 +60,7 @@ Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatab
 ## Open items
 
 1. Scaleway invoice: recorded EUR 0.83/h does not match list (EUR 569.99/month = 0.78/h, or 1.562/h hourly). Record the real price per host (`hosts.price_per_hour_cents`, `provider`, `provider_sku` are blank on most hosts).
-2. Prod Scaleway API key: not stored. Needed for `cm.ts order scaleway` against prod.
+2. Prod Scaleway access: the stored user key reaches the prod project (see above). A dedicated IAM application key scoped to the prod project (Elastic Metal only) would be cleaner than a personal user key.
 3. Hetzner: no GDPR data processing agreement signed; Robot showed a password change on 2026-11-03 02:13 CET to confirm; Robot webservice user (`HETZNER_ROBOT_WS_USER/PASSWORD`) needed for test orders.
 4. OVH EU/US: API application keys needed for `order` (console logins are in `infra/vendors/.env.vendors`).
 5. Redfox `fast` host: price and account owner unknown; `family` blank in `hosts`; 7 `failed-start` rows from 2026-10-20 to clean up; `ptxp/CONTEXT.md` says it "cannot be rolled", which is stale (it runs the current build).
