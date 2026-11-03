@@ -913,7 +913,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				return false, true // changed here since the commit: the user's newer work stays
 			}
 			if volSyncFolderMadeAgain(ch.B, l) {
-				// The guest's, not the one head removed.
+				// The guest's, not the one head removed. Under the same
+				// number, it may also be that folder changed since the commit
+				// (a log run emptied it while the sync waited): behind, so
+				// the next sync's commit says which.
+				if l.ino == ch.B.Ino {
+					behind++
+				}
 				return false, true
 			}
 			return true, false
