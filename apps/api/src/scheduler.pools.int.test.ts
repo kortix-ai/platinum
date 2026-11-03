@@ -29,6 +29,7 @@ import { placementExclusions, reserveCapacity, schedule } from './scheduler';
 import { scheduleAvoidingGuestIp } from './guestIpPlacement';
 import { poolPlacementForSandbox } from './hostPools';
 import { db } from './db/client';
+import { K, setConfig } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const hostIds: string[] = [];
@@ -68,14 +69,23 @@ async function host(opts: { pool?: string; region?: string; full?: boolean; ramM
 const resetAlloc = (id: string) =>
   pg!`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ${id}`;
 
+// These cases are about tier order: many draws in a row, none of them a real
+// boot. With the burst spill on, the fifth draw within 1.5 s would leave the
+// pool for general by design (scheduler.burstSpill.int.test.ts covers that),
+// so it is off here and restored after.
+let spillBefore: unknown = undefined;
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(6);
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg, { state: 'ready' });
+  spillBefore = (await pg`SELECT value FROM app_config WHERE key = ${K.POOL_BURST_SPILL_BOOTS}`)[0]?.value;
+  await setConfig(K.POOL_BURST_SPILL_BOOTS, 0, 'scheduler.pools.int');
 });
 afterAll(async () => {
   if (!pg) return;
+  if (spillBefore === undefined) await pg`DELETE FROM app_config WHERE key = ${K.POOL_BURST_SPILL_BOOTS}`.catch(() => {});
+  else await pg`UPDATE app_config SET value = ${pg.json(spillBefore as any)} WHERE key = ${K.POOL_BURST_SPILL_BOOTS}`.catch(() => {});
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
