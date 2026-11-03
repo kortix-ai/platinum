@@ -20,7 +20,7 @@ export function noteUpstreamUse(upstream: string): void {
 
 // The cheapest authenticated GET each upstream answers.
 const WARM_PATH: Record<UpstreamName, string> = {
-  morph: '/models', zen: '/models', openrouter: '/key', groq: '/models', inworld: '/tts/v1/voices',
+  morph: '/models', zen: '/models', openrouter: '/key', groq: '/models', inworld: '/tts/v1/voices', google: '/models',
 };
 
 function targets(): Array<{ upstream: string; url: string; auth: string }> {

@@ -373,7 +373,7 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 /** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
 // Upstream names that must never reach a caller. Platinum Inference is the
 // provider; which vendor served a request is internal (logged, never returned).
-const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio)\b/gi;
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api)\b/gi;
 export const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
 
 /**

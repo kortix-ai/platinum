@@ -24,7 +24,7 @@ import { createHmac } from 'node:crypto';
 /** µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served from its cache. */
 export type TokenPrice = { input: number; cachedInput: number; output: number };
 
-export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld';
+export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google';
 
 /**
  * Our own inference (a GPU box serving an OpenAI-compatible API), configured,
@@ -42,6 +42,8 @@ export type ChainStep =
   | { upstream: 'morph'; model: string; cost: TokenPrice }
   /** Groq direct (OpenAI-compatible). `cost` is Groq's list price; it bills from this table. */
   | { upstream: 'groq'; model: string; cost: TokenPrice }
+  /** Google's Gemini API through its OpenAI-compatible endpoint. `cost` is Google's list price. */
+  | { upstream: 'google'; model: string; cost: TokenPrice }
   /** OpenCode Zen. Serves the public id unchanged; reports no cost. */
   | { upstream: 'zen'; cost: TokenPrice }
   /** OpenRouter, confined to `pool`. Reports its own `usage.cost`. */
@@ -174,9 +176,10 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     private: true,
     zdr: false,
   },
-  // Reads a shared screen. Google's endpoints only, zero retention by the
-  // pool's zdr filter. Private, so only the orgs that chose this host send it
-  // data; no other customer's data reaches it.
+  // Reads a shared screen. Google's own Gemini API first (it read a slide's
+  // churn figure in 0.86-1.13 s, 2026-11-03), then Google's endpoints through
+  // OpenRouter, zero retention by the pool's zdr filter. Private, so only the
+  // orgs that chose this host send it data; no other customer's data reaches it.
   {
     id: 'gemini-3.5-flash-lite',
     name: 'Gemini 3.5 Flash-Lite',
@@ -185,7 +188,7 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     vision: true,
     reasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     price: price(0.3, 0.03, 2.5),
-    chain: [{
+    chain: [{ upstream: 'google', model: 'gemini-3.5-flash-lite', cost: price(0.3, 0.03, 2.5) }, {
       upstream: 'openrouter',
       model: 'google/gemini-3.5-flash-lite',
       pool: [{ tag: 'google-vertex' }, { tag: 'google-ai-studio' }],
@@ -239,6 +242,7 @@ const UPSTREAM_DEFAULT_URL: Record<UpstreamName, string> = {
   groq: 'https://api.groq.com/openai/v1',
   // Inworld's key is its Basic credential (inferenceAudio speech), not a bearer token.
   inworld: 'https://api.inworld.ai',
+  google: 'https://generativelanguage.googleapis.com/v1beta/openai',
 };
 
 /** The Authorization header an upstream takes: Inworld's key is its Basic credential, every other a bearer token. */
@@ -436,6 +440,12 @@ export function upstreamRequest(
       const out: Record<string, unknown> = { ...body, model: step.model };
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
       return { upstream: 'groq', step, url, headers, body: out };
+    }
+    case 'google': {
+      // OpenAI fields only: Gemini's OpenAI-compatible endpoint refuses others with 400.
+      const out: Record<string, unknown> = { ...body, model: step.model };
+      for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
+      return { upstream: 'google', step, url, headers, body: out };
     }
     case 'zen':
       return {
