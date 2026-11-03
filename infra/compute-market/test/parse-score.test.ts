@@ -139,3 +139,26 @@ describe('ranking', () => {
     expect(DEFAULT_PARAMS.vcpuPerCore).toBe(5);
   });
 });
+
+// CPU quality: Marko, 2026-11-03: "consider CPU quality, ram, NVME etc."
+import { corePerf } from '../lib/cpu';
+
+test('per-core performance: the baseline core is 1.0, older cores are slower, newer ones faster', () => {
+  expect(corePerf('AMD EPYC 8434P')?.factor).toBe(1.0);
+  expect(corePerf('AMD EPYC 8534P')?.factor).toBe(1.0);
+  expect(corePerf('AMD EPYC 9454P')?.factor).toBeGreaterThan(1);
+  expect(corePerf('AMD EPYC TURIN 9555')?.factor).toBeGreaterThan(1.15);
+  expect(corePerf('Intel Xeon Silver 4214')?.factor).toBe(0.65);
+  expect(corePerf('Intel Xeon E5-1650V3')?.factor).toBeLessThan(0.6);
+  expect(corePerf('Some Unknown CPU 1')).toBeNull();
+});
+
+test('a cheap offer on slow cores and slow DDR4 loses its lead over a modern box', () => {
+  const base = { source: 'ovh-us', name: 'x', ecc: true, setupEur: 0, orderable: true, location: 'hil', stock: '1H' } as any;
+  const silver = scoreOffer({ ...base, id: 'eco:24sys052-us.ram-192g-ecc-2400.softraid-2x1920nvme@hil', cpu: { model: 'Intel Xeon Silver 4214', sockets: 2, cores: 24, threads: 48 }, ramGb: 192, disks: [{ kind: 'nvme', count: 2, gb: 1920 }], priceMonthlyEur: 204.17 });
+  const siena = scoreOffer({ ...base, id: 'EM-I620E-NVME', cpu: { model: 'AMD EPYC 8534P', sockets: 1, cores: 64, threads: 128 }, ramGb: 576, disks: [{ kind: 'nvme', count: 2, gb: 3840 }], priceMonthlyEur: 679.99 });
+  expect(silver.penalties.some((p) => p.startsWith('slower cores'))).toBe(true);
+  expect(silver.penalties.some((p) => p.startsWith('slow DDR4'))).toBe(true);
+  expect(siena.penalties).toEqual([]);
+  expect(siena.adjEurPerSlot!).toBeLessThan(silver.adjEurPerSlot!);
+});

@@ -89,3 +89,36 @@ export function hybridCpu(name: string, cores: number | null, threads: number | 
   if (!/intel/i.test(name) || !cores || !threads) return false;
   return threads < cores * 2;
 }
+
+// PER-CORE PERFORMANCE relative to the baseline core (AMD EPYC 8434P, Zen 4c
+// "Siena", 2.5-3.1 GHz) = 1.0. Platinum sells 5 vCPU per physical core on every
+// host, so a slower core means every vCPU sold on it does less work: the
+// customer gets a worse sandbox for the same slot. ESTIMATES by
+// microarchitecture and clock class (public SPECrate-per-core and PassMark
+// single-thread ratios, rounded to 0.05), not measured on our workload. Match
+// is first-wins, most specific first.
+const PERF: Array<[RegExp, number, string]> = [
+  [/epyc (turin )?9\d\d5|ryzen \d 9\d\d\d/, 1.25, 'Zen 5'],
+  [/epyc (genoa )?9\d\d4|ryzen \d 7\d\d\d/, 1.15, 'Zen 4'],
+  [/epyc 8\d\d4/, 1.0, 'Zen 4c (Siena)'],
+  [/epyc 7\d\d3|ryzen \d 5\d\d\d/, 0.9, 'Zen 3'],
+  [/epyc 7\d\d2|ryzen \d 3\d\d\d/, 0.8, 'Zen 2'],
+  [/epyc 7\d\d1|ryzen \d( pro)? [12]\d\d\d/, 0.65, 'Zen 1'],
+  [/xeon 6\d{3}[pe]|xeon (gold|platinum) 6\d{3}p/, 1.1, 'Xeon 6 (Granite Rapids)'],
+  [/core ultra/, 1.1, 'Arrow Lake (P-cores)'],
+  [/xeon (silver|gold|platinum) \d5\d\d|xeon (silver|gold|platinum) \d4\d\d/, 0.95, 'Sapphire/Emerald Rapids'],
+  [/xeon (silver|gold|platinum) \d3\d\d/, 0.85, 'Ice Lake'],
+  [/xeon silver \d2\d\d/, 0.65, 'Cascade Lake Silver (2.1-2.4 GHz)'],
+  [/xeon (gold|platinum) \d2\d\d|xeon w-22\d\d/, 0.7, 'Cascade Lake'],
+  [/core i\d-1[234]\d{3}/, 0.95, 'Alder/Raptor Lake'],
+  [/xeon e-2[23]\d\d|core i\d-[6-9]\d{3}|xeon w-21\d\d|xeon (silver|gold|platinum) \d1\d\d/, 0.65, 'Skylake family'],
+  [/xeon e5-\d+v4|xeon e5-\d+ v4/, 0.55, 'Broadwell'],
+  [/xeon e[35]-|core i\d-[2-5]\d{3}/, 0.5, 'Haswell or older'],
+];
+
+/** Estimated per-core performance vs the baseline core, or null when unknown. */
+export function corePerf(name: string): { factor: number; family: string } | null {
+  const n = norm(name);
+  for (const [re, factor, family] of PERF) if (re.test(n)) return { factor, family };
+  return null;
+}

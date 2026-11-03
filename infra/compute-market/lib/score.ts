@@ -15,13 +15,15 @@
 //
 //   €/slot     = (monthly + setup / amortizeMonths) / slots × penalty
 //   penalty    = product of: SATA SSD only ×1.25, old CPU ×1.5, no ECC ×1.10,
-//                Intel hybrid (E-cores) ×1.10.
+//                Intel hybrid (E-cores) ×1.10, slow cores ×(1 / per-core perf)
+//                when slower than the baseline core (cpu.ts corePerf, an
+//                estimate), slow DDR4 (2133/2400) ×1.05.
 //
 // Baseline: the prod eu-west host, Scaleway EM-I520E-NVME (EPYC 8434P 48c/96t,
 // 384 GB, 2 × 3.84 TB NVMe), €606/month. Its setup fee is sunk, so the
 // baseline carries none; every offer carries its own amortized setup.
 
-import { hybridCpu, oldCpu } from './cpu';
+import { corePerf, hybridCpu, oldCpu } from './cpu';
 import { sumDisk, type Offer } from './types';
 
 export type ScoreParams = {
@@ -95,6 +97,12 @@ export function scoreOffer(o: Offer, p: ScoreParams = DEFAULT_PARAMS): Score {
   if (old) add(1.5, `old CPU: ${old}`);
   if (o.ecc === false) add(1.1, 'no ECC');
   if (hybridCpu(o.cpu.model, o.cpu.cores, o.cpu.threads)) add(1.1, 'Intel hybrid (E-cores)');
+  // CPU quality: a vCPU on a slower core does less work for the same slot.
+  // Faster cores earn no discount: we sell the same 5 vCPU per core either way.
+  const perf = corePerf(o.cpu.model);
+  if (perf && perf.factor < 1) add(Math.round((1 / perf.factor) * 100) / 100, `slower cores: ${perf.family} ≈${perf.factor} of baseline`);
+  // OVH ids carry the RAM speed ("ram-192g-ecc-2400"); other vendors do not say.
+  if (/ram-\d+g-[a-z-]*(2133|2400)\b/i.test(o.id)) add(1.05, 'slow DDR4 (2133/2400)');
 
   let disqualified: string | null = null;
   if (o.cpu.cores == null) disqualified = `unknown CPU core count: ${o.cpu.model}`;
