@@ -41,6 +41,7 @@ Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatab
 
 - Total ~EUR 8,560/month; prod is ~37% of it.
 - Hourly billing on big boxes costs ~2× monthly (EM-I620E hourly ~EUR 1,360 vs EUR 680 monthly).
+- **Hourly → monthly:** Scaleway lets an Elastic Metal server switch from hourly to monthly billing once, in the console (state `migrating` for a few minutes). It is one-way, and a commitment fee is due at once, redeemable after 12 months as a voucher (https://www.scaleway.com/en/docs/elastic-metal/how-to/change-billing-period). So an hourly box is not stuck at ~2× price: switched, it costs the same as a new monthly one.
 - **Before buying:** `sharingan-research` is already an EM-I620E in the fleet's own zone (`nl-ams-2`). If its owner no longer needs it, moving it into the prod project (or reinstalling it as a Platinum host) gives the planned capacity with no purchase and no stock risk. Ask its owner first; do not touch it.
 - Load-test and bench boxes (`pt-load-h3/h4`, `pt-bench-epyc8`, ~EUR 2,070/month hourly) are worth a check with their owners.
 
