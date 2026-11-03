@@ -1652,6 +1652,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // reclaims its cache and the disk walks to the pressure valve. cas.gc runs
     // on every template delete, so a healthy host has successes in any 12 h
     // that has failures; three failures and no success is not one stall.
+    // host_commands_cas_gc_finished_idx (partial on cas.gc, finished_at INCLUDE
+    // host_id, status) answers this index-only. Without it the 12 h window was a
+    // walk of every finished command, 19.8 s on prod 2026-11-03: read only those
+    // columns (alert-cron.casgc-index.test.ts).
     ['casGcStuckHosts', sql`SELECT count(*)::int AS n FROM (
         SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
          WHERE c.op = 'cas.gc' AND h.state = 'ready'
