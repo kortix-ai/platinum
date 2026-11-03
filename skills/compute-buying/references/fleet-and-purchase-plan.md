@@ -66,6 +66,8 @@ Usage evidence per Scaleway server (prod/dev host tables via DB and admin API, c
 
 - **Deleted 2026-11-03 13:35 UTC (Marko approved "Agent-1 env"):** Elastic Metal `agent1-host` (EM-B130E-NVMe-64G, fr-par-2), VM `agent1-cp` (STANDARD3-X4C-16G) with its SBS volume and flexible IP `51.159.141.137`. All via the Scaleway API; each lookup now answers 404.
 - **Not deleted: `agent1-host-2`** (EM-B130E-NVMe-64G, fr-par-2, ~EUR 230/month hourly). The API refused: "Server is protected" (deletion protection on, set by someone on purpose). It is now a lone host with no control plane. Remove the protection in the console and delete it only after its owner confirms.
+- **Deleted 2026-11-03 14:10 UTC:** VM `kev-serve-par1` (L4-1-24G GPU, fr-par-1, JevCraft, stopped since 2026-10-10; the work runs on Modal) with its 100 GB SBS volume and flexible IP `78.232.55.207`. Each lookup now answers 404.
+- **Keep `scw-clever-torvalds`** (BASIC3-X4C-8G, fr-par-2, `151.115.144.133`): it is the Platinum **dev control plane** (`Development` CP_HOSTS `dev-cp`, `/health` ok). The default name hides that; it is not idle.
 - The GitHub environment `Agent-1` (CP_HOSTS, HOSTS) still exists and points at the deleted machines; delete it with the environment owner's OK.
 - Staging (`platinum-staging-cp`) has **zero hosts** registered; promotions still pass because staging smoke does not need placement.
 - Candidate savings if the bold rows are confirmed idle: ~EUR 4,500/month (Agent-1 ~460, load lane ~1,800, sharingan ×2 ~2,260), plus their CP instances.
