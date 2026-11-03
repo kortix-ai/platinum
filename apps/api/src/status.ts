@@ -271,43 +271,98 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)) };
 }
 
-// Stale-while-revalidate, single-flight. A failing or slow query can never take
-// the status page down with it: the first-ever load waits at most 2 s, after
-// that the page always answers from the last good result.
+// ── Serving: a per-process cache, refreshed off the request path ───────────
+// The page is three parts, each loaded single-flight and kept until a newer
+// load lands: the live components with their 90-day uptime (15 s), and the
+// performance and volumes sections (10 min). A request answers from what is
+// cached and starts a refresh of anything stale; it waits, at most
+// STATUS_WAIT_MS, only for a part it has nothing to show for, or a live part
+// older than LIVE_MAX_STALE_MS (a page nobody opened for a while).
+//
+// The live part used to be recomputed on the request whenever the 15 s cache
+// lapsed: seven queries in four rounds, three of them 90-day aggregates,
+// sharing the pool with the API, with no single-flight, so every request that
+// arrived meanwhile ran them all again. Any slowness in the database landed on
+// the request in full (9 to 18 s on prod, a 10 s smoke check timed out).
+//
+// A live part whose refresh fails is served until it is LIVE_MAX_STALE_MS old;
+// after that the page says it cannot compute status, as a failing query did.
+const LIVE_CACHE_MS = 15_000;
+const LIVE_MAX_STALE_MS = 60_000;
 const PERF_CACHE_MS = 10 * 60_000;
-function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
-  let last: { at: number; data: T } | null = null;
-  let inflight: Promise<void> | null = null;
-  return async () => {
-    if (!last || Date.now() - last.at > PERF_CACHE_MS) {
-      inflight ??= load()
-        .then((data) => { last = { at: Date.now(), data }; })
-        .catch((e: any) => console.warn(`[status] ${name} err: ${e?.message ?? e}`))
-        .finally(() => { inflight = null; });
-      if (!last) await Promise.race([inflight, Bun.sleep(2_000)]);
-    }
-    return last?.data ?? null;
-  };
-}
-const getPerformance = staleWhileRevalidate('performance', () => queryPerformance());
-const getVolumes = staleWhileRevalidate('volumes', () => queryVolumes());
+const STATUS_WAIT_MS = 800;
 
-// Full payload (live components + per-component 90-day uptime), cached 15s so a
-// traffic spike during an incident can't hammer the DB.
-let cache: { at: number; data: any } | null = null;
-const CACHE_MS = 15_000;
-export async function getStatus(): Promise<any> {
-  if (cache && Date.now() - cache.at < CACHE_MS) return cache.data;
-  const components = await computeComponents();
-  const withUptime = await Promise.all(components.map(async (c) => ({ ...c, ...(await getUptime(c.key)) })));
-  const [performance, volumes] = await Promise.all([getPerformance(), getVolumes()]);
-  const data = {
-    updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
-    performance, volumes,
+// Thrown when a process has nothing to show yet: its first load is still
+// running. warmStatus() at boot makes this the rare case.
+export class StatusNotReady extends Error {}
+
+type Live = { overall: Level; components: any[] };
+
+function cachedPart<T>(name: string, ttlMs: number, load: () => Promise<T>) {
+  let last: { at: number; data: T } | null = null;
+  let failure: string | null = null; // the last load failed, after `last` was taken
+  let inflight: Promise<void> | null = null;
+  return {
+    get last() { return last; },
+    get failure() { return failure; },
+    // Starts a load if the value is missing or older than ttlMs. Returns the
+    // in-flight load, or null when the value is fresh.
+    refresh(): Promise<void> | null {
+      if (last && Date.now() - last.at < ttlMs) return null;
+      return (inflight ??= load()
+        .then((data) => { last = { at: Date.now(), data }; failure = null; })
+        .catch((e: any) => {
+          failure = String(e?.message ?? e);
+          console.warn(`[status] ${name} err: ${failure}`);
+        })
+        .finally(() => { inflight = null; }));
+    },
   };
-  cache = { at: Date.now(), data };
-  return data;
 }
+
+export type StatusLoaders = {
+  live: () => Promise<Live>;
+  performance: () => Promise<Performance>;
+  volumes: () => Promise<Volumes>;
+};
+
+export function makeStatus(loaders: StatusLoaders, waitMs = STATUS_WAIT_MS) {
+  const live = cachedPart('live', LIVE_CACHE_MS, loaders.live);
+  const perf = cachedPart('performance', PERF_CACHE_MS, loaders.performance);
+  const vols = cachedPart('volumes', PERF_CACHE_MS, loaders.volumes);
+  const warm = () => { live.refresh(); perf.refresh(); vols.refresh(); };
+  const get = async (): Promise<any> => {
+    const l = live.refresh(), p = perf.refresh(), v = vols.refresh();
+    const liveOld = !live.last || Date.now() - live.last.at > LIVE_MAX_STALE_MS;
+    const waits = [liveOld ? l : null, perf.last ? null : p, vols.last ? null : v].filter((w): w is Promise<void> => w != null);
+    if (waits.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(waits), new Promise((r) => { timer = setTimeout(r, waitMs); })]);
+      clearTimeout(timer);
+    }
+    const cur = live.last, failed = live.failure;
+    if (failed && (!cur || Date.now() - cur.at > LIVE_MAX_STALE_MS)) throw new Error(failed);
+    if (!cur) throw new StatusNotReady('status is still being computed');
+    return {
+      updated_at: new Date(cur.at).toISOString(), overall: cur.data.overall, components: cur.data.components,
+      performance: perf.last?.data ?? null, volumes: vols.last?.data ?? null,
+    };
+  };
+  return { get, warm };
+}
+
+const status = makeStatus({
+  live: async () => {
+    const components = await computeComponents();
+    const withUptime = await Promise.all(components.map(async (c) => ({ ...c, ...(await getUptime(c.key)) })));
+    return { overall: overall(components), components: withUptime };
+  },
+  performance: () => queryPerformance(),
+  volumes: () => queryVolumes(),
+});
+export const getStatus = status.get;
+// Called at boot, so the first request after a deploy finds the page computed.
+export const warmStatus = status.warm;
 
 // Server-rendered status page. Self-contained (inline CSS, no JS dependency,
 // meta-refresh) so it renders instantly and survives degraded conditions. If

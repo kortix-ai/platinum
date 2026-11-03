@@ -94,7 +94,7 @@ import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, StatusNotReady, warmStatus } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -1310,18 +1310,25 @@ app.get('/health/deep', async (c) => {
 
 // Public status page — no auth. /status renders HTML (server-side, survives
 // degraded conditions); /status.json is the machine-readable feed. Both are
-// computed from live fleet signals (see status.ts), cached 15s.
+// computed from live fleet signals (see status.ts) off the request path, so
+// they answer within a second however slow the database is.
 app.get('/status', async (c) => {
   try {
     return c.html(renderStatusHtml(await getStatus()));
   } catch (e: any) {
+    if (e instanceof StatusNotReady) {
+      return c.html(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5><title>Platinum · Status</title><body style="background:#09090b;color:#a1a1aa;font:14px ui-monospace,monospace;padding:48px">Status is starting up. This page refreshes in a few seconds.</body>`, 503, { 'retry-after': '5' });
+    }
     // The status page failing is itself an API-degraded signal — say so plainly.
     return c.html(`<!doctype html><meta charset=utf-8><title>Platinum · Status</title><body style="background:#09090b;color:#f87171;font:14px ui-monospace,monospace;padding:48px"><b>Status unavailable</b> — the control plane could not compute status (${String(e?.message ?? e).slice(0, 200)}). The API is degraded.</body>`, 503);
   }
 });
 app.get('/status.json', async (c) => {
   try { return c.json(await getStatus()); }
-  catch (e: any) { return c.json({ overall: 'major_outage', error: String(e?.message ?? e) }, 503); }
+  catch (e: any) {
+    if (e instanceof StatusNotReady) return c.json({ error: String(e.message) }, 503, { 'retry-after': '5' });
+    return c.json({ overall: 'major_outage', error: String(e?.message ?? e) }, 503);
+  }
 });
 
 // Snapshot-signing public key — clients/auditors can fetch the active kid +
@@ -3085,6 +3092,9 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+// The public status page is computed off the request path (status.ts); start it
+// now, after config, so the first request after a deploy finds it ready.
+if (import.meta.main) warmStatus();
 // Warm on open (db/warmOnOpen.ts): the request pool starts cold and follows
 // app_config on the config refresh beat, so limits.db_warm_on_open=0 stops it
 // without a deploy, and a process that never runs this never warms.

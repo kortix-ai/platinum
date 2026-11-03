@@ -133,8 +133,8 @@ jobs:
       - name: 'Public smoke: status page and its performance section'
         run: |
           # The first /status after a deploy may answer before the performance
-          # query lands (2 s first-load bound) and cache that for 15 s; 45 s of
-          # retries covers both. Each metric is checked by key, not by value: a
+          # query lands (it waits at most 0.8 s for it); 45 s of retries covers
+          # that. Each metric is checked by key, not by value: a
           # quiet lane legitimately has no samples.
           base="${{ steps.target.outputs.base }}"
           ok=0

@@ -1,8 +1,8 @@
 // Boundary tests for the status SLI mappers — the property that makes the page
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
-import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
+import { test, expect, setSystemTime } from 'bun:test';
+import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, makeStatus, StatusNotReady, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -132,4 +132,65 @@ test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; 
   expect(html).toContain('<b>—</b><small> median</small>');
   expect(html).toContain('<span class=n>Dedup ratio</span><span class=u><b>0.39×</b><small> files ÷ stored, now</small>');
   expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
+});
+
+// ── serving: the page answers from cache however slow the queries are ───────
+const never = () => new Promise<never>(() => {});
+const liveData = { overall: 'operational' as Level, components: [{ key: 'api', name: 'Control plane API', status: 'operational', detail: 'operational', uptime_pct: 100, days: [] }] };
+const timed = async <T>(f: () => Promise<T>) => { const t0 = performance.now(); const r = await f(); return { r, ms: performance.now() - t0 }; };
+
+test('status: a slow refresh never holds the page; stale data is served with the performance section', async () => {
+  let slow = false;
+  const perf = buildPerformance([row('create', 100, 1), row('create', null, 1)], 100);
+  const s = makeStatus({
+    live: () => (slow ? never() : Promise.resolve(liveData)),
+    performance: () => (slow ? never() : Promise.resolve(perf)),
+    volumes: () => (slow ? never() : Promise.resolve({ ...perf, dedup_ratio: null })),
+  }, 200);
+  const first = await s.get();
+  slow = true;
+  try {
+    setSystemTime(new Date(Date.now() + 30_000));      // live stale, refresh hangs: answered at once
+    const a = await timed(() => s.get());
+    expect(a.ms).toBeLessThan(50);
+    expect(a.r.updated_at).toBe(first.updated_at);
+    expect(renderStatusHtml(a.r)).toContain('Performance · last 7 days');
+    setSystemTime(new Date(Date.now() + 40_000));      // older than a minute: a bounded wait, then the same page
+    const b = await timed(() => s.get());
+    expect(b.ms).toBeLessThan(400);
+    expect(renderStatusHtml(b.r)).toContain('<b>1.0s</b><small> median</small>');
+  } finally { setSystemTime(); }
+});
+
+test('status: a cold process answers within the bound, then serves what lands', async () => {
+  let land!: () => void;
+  const gate = new Promise<void>((r) => { land = r; });
+  const perf = buildPerformance([], 0);
+  const s = makeStatus({
+    live: () => gate.then(() => liveData), performance: () => gate.then(() => perf), volumes: () => gate.then(() => ({ ...perf, dedup_ratio: null })),
+  }, 200);
+  const t0 = performance.now();
+  await expect(s.get()).rejects.toBeInstanceOf(StatusNotReady);
+  expect(performance.now() - t0).toBeLessThan(400);
+  land();
+  await Bun.sleep(0);
+  expect(renderStatusHtml(await s.get())).toContain('Performance · last 7 days');
+});
+
+test('status: a failing refresh does not keep a stale page up past a minute', async () => {
+  let fail = false;
+  const perf = buildPerformance([], 0);
+  const s = makeStatus({
+    live: () => (fail ? Promise.reject(new Error('db down')) : Promise.resolve(liveData)),
+    performance: () => Promise.resolve(perf), volumes: () => Promise.resolve({ ...perf, dedup_ratio: null }),
+  }, 200);
+  await s.get();
+  fail = true;
+  try {
+    setSystemTime(new Date(Date.now() + 20_000));
+    expect((await s.get()).overall).toBe('operational');  // refresh fails in the background; still fresh enough
+    await Bun.sleep(0);
+    setSystemTime(new Date(Date.now() + 45_000));
+    await expect(s.get()).rejects.toThrow('db down');
+  } finally { setSystemTime(); }
 });
