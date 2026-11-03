@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "private-inference",
+  "pr": 2590,
+  "commit": "d675c171ecc6deab5d464362c5e9aaa1dd732c4f",
+  "claim": "Private models served only to granted orgs: Groq chat at 96-165 ms first token, Whisper at 218 ms, Inworld speech at 140-188 ms first audio.",
+  "metrics": [
+    {
+      "name": "deepseek-v4.1-flash time to first token: the fastest public model, the only fast option before",
+      "unit": "ms",
+      "before": 716,
+      "n": 5,
+      "where": "prod",
+      "source": "streamed POST https://api.platinum.dev/v1/inference/chat/completions {model, stream, max_tokens 8, reasoning_effort none, 'Say ok.'} from a client in Belgrade, 2026-11-03 18:2xZ, median of 453/541/821/965/716"
+    },
+    {
+      "name": "Groq qwen/qwen3.8-27b time to first token (upstream of private qwen3.8-27b)",
+      "unit": "ms",
+      "after": 165,
+      "n": 10,
+      "where": "bench",
+      "source": "bun --env-file=/workspace/secrets/relay.env upstream-latency.ts 10 on sbx_01M6DVGHHM7SGB23SC7040SWRK (eu-west), 2026-11-03T18:07Z: serial, one warm-up each; chat streamed 'Say ok.' to the first content delta, speech to the first audioContent line, transcription a 2 s 16 kHz WAV to the full verbose_json"
+    },
+    {
+      "name": "Groq openai/gpt-oss-20b time to first token (upstream of private gpt-oss-20b)",
+      "unit": "ms",
+      "after": 96,
+      "n": 10,
+      "where": "bench",
+      "source": "bun --env-file=/workspace/secrets/relay.env upstream-latency.ts 10 on sbx_01M6DVGHHM7SGB23SC7040SWRK (eu-west), 2026-11-03T18:07Z: serial, one warm-up each; chat streamed 'Say ok.' to the first content delta, speech to the first audioContent line, transcription a 2 s 16 kHz WAV to the full verbose_json"
+    },
+    {
+      "name": "Groq whisper-large-v3-turbo transcription of a 2 s clip, request to full answer",
+      "unit": "ms",
+      "after": 218,
+      "n": 10,
+      "where": "bench",
+      "source": "bun --env-file=/workspace/secrets/relay.env upstream-latency.ts 10 on sbx_01M6DVGHHM7SGB23SC7040SWRK (eu-west), 2026-11-03T18:07Z: serial, one warm-up each; chat streamed 'Say ok.' to the first content delta, speech to the first audioContent line, transcription a 2 s 16 kHz WAV to the full verbose_json"
+    },
+    {
+      "name": "Inworld inworld-tts-2 time to first audio for a 37-character sentence",
+      "unit": "ms",
+      "after": 188,
+      "n": 10,
+      "where": "bench",
+      "source": "bun --env-file=/workspace/secrets/relay.env upstream-latency.ts 10 on sbx_01M6DVGHHM7SGB23SC7040SWRK (eu-west), 2026-11-03T18:07Z: serial, one warm-up each; chat streamed 'Say ok.' to the first content delta, speech to the first audioContent line, transcription a 2 s 16 kHz WAV to the full verbose_json"
+    },
+    {
+      "name": "Inworld inworld-tts-2-flash time to first audio for a 37-character sentence",
+      "unit": "ms",
+      "after": 140,
+      "n": 10,
+      "where": "bench",
+      "source": "bun --env-file=/workspace/secrets/relay.env upstream-latency.ts 10 on sbx_01M6DVGHHM7SGB23SC7040SWRK (eu-west), 2026-11-03T18:07Z: serial, one warm-up each; chat streamed 'Say ok.' to the first content delta, speech to the first audioContent line, transcription a 2 s 16 kHz WAV to the full verbose_json"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/inference.private.test.ts: an org without the grant does not see the private models and gets 404 for each, with no upstream call",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.private.test.ts (bun 1.4.4, Platinum box sbx_01M6H93FDBPZK8B3WPP24X7YCZ)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the two orgMayUseInferenceModel checks replaced by true: /models for org_plain listed qwen3.8-27b, gpt-oss-20b, gemini-3.5-flash-lite (expect not.toContain failed); 8 pass, 1 fail"
+    },
+    {
+      "id": "apps/api/src/inferenceWarm.test.ts: Inworld is warmed on its voice list with its Basic credential, Groq on /models with a bearer",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/inferenceWarm.test.ts (bun 1.4.4, Platinum box)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's inferenceWarm.ts: expect(warmed).toContain('inworld') failed; 2 pass, 1 fail"
+    },
+    {
+      "id": "apps/api/src/api/inference.private.test.ts: transcription (verbose_json upstream, whole seconds billed, at least 10), speech (Inworld lines of base64 to raw PCM, per-character price), voices, vendor names scrubbed, grant parsing and validation",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.private.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api inference.router, inference.models, inference.breaker, inference.capacity, openapi/generate, config.validate, config.validation-boundary, configWriters.lint, billingMeter, ptxpAdmin.openapi, scopes suites",
+      "kind": "unit",
+      "command": "bun test src/api/inference.router.test.ts (and each suite named in id, one process per file) in apps/api on the Platinum box: 167 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "d675c171ecc6deab5d464362c5e9aaa1dd732c4f",
+      "result": "pass",
+      "detail": "13 suites (176 tests) pass and tsc --noEmit -p apps/api is clean on the PR's feature commit, run on a Platinum box (4 vCPU, eu-west), not a workstation",
+      "source": "scratch pt-box-test.sh: git archive of the commit (apps/api, apps/edge, tests, packages/sdk-ts, packages/mcp) to sbx_01M6H93FDBPZK8B3WPP24X7YCZ, bun install --frozen-lockfile, bun test per file, bunx tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev: the private models and audio routes through api-dev.platinum.dev for a granted org",
+      "why": "main deploys Development, so this follows the merge; it is added to this file in a follow-up commit with the measured latency through Platinum"
+    },
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "the gate runs from research_notes/autoeng-loop/preprod on bench/main, which this checkout does not carry; the live-dev check above is the minimum the runbook sets until the gate is mandatory"
+    }
+  ],
+  "rollback": "git revert the PR's merge commit (no migration, no config change); a grant is removed with PATCH /internal/admin/org-overrides/:orgId {\"unset\": [\"inferenceModels\"]}",
+  "links": [
+    "docs/internal/inference-router.md",
+    "apps/api/src/api/inference.private.test.ts"
+  ]
+}
