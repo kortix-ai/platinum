@@ -618,6 +618,43 @@ function volGate(v: VolRequirement) {
     : sql`(${hosts.volV} >= ${v.minVolV}${chunk})`;
 }
 
+// BURST SPILL OFF A BUSY DEDICATED POOL (placement.pool_burst_spill_boots).
+//
+// A dedicated pool is tried before general, and its host was skipped only when
+// full. Prod 2026-11-03: the one-host fast pool took VULCAN's CI bursts of
+// 13-25 creates at once on 16 cores; guest ready rose from ~0.42 s (one boot)
+// to ~1.4 s (13+ at once), and VULCAN's create exec was 1.84 s p50 there
+// against 0.47-0.51 s on general hosts with 50-75% of their CPU free. The
+// boots of a burst are placed before any of its rows commit, so the database
+// cannot see them in time: this control plane counts its own placements per
+// host over the last BURST_BOOT_WINDOW_MS (about one boot).
+export const BURST_BOOT_WINDOW_MS = 1500;
+const recentBoots = new Map<string, number[]>();
+
+/** Record a boot placed on `hostId` (every successful reserveHost). */
+export function noteBootPlaced(hostId: string, now = Date.now()): void {
+  const kept = (recentBoots.get(hostId) ?? []).filter((t) => now - t < BURST_BOOT_WINDOW_MS);
+  kept.push(now);
+  recentBoots.set(hostId, kept);
+}
+
+/** Boots this control plane placed on `hostId` in the last BURST_BOOT_WINDOW_MS. */
+export function recentBootCount(hostId: string, now = Date.now()): number {
+  const kept = (recentBoots.get(hostId) ?? []).filter((t) => now - t < BURST_BOOT_WINDOW_MS);
+  if (kept.length) recentBoots.set(hostId, kept); else recentBoots.delete(hostId);
+  return kept.length;
+}
+
+/** Hosts at or over `at` recent boots (none when `at` is 0 = off). */
+export function burstBusyHosts(at: number, now = Date.now()): string[] {
+  if (!(at > 0)) return [];
+  return [...recentBoots.keys()].filter((h) => recentBootCount(h, now) >= at);
+}
+
+export function __resetRecentBootsForTest(): void { recentBoots.clear(); }
+
+let lastSpillLogAt = 0;
+
 async function tryAllocateOnAnyHost(
   dbOrTx: DBOrTx,
   req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
@@ -644,6 +681,9 @@ async function tryAllocateOnAnyHost(
   preferRamLine: number | null = null,
   // A memory resume: the CPU features of the host its snapshot was taken on.
   memoryImageCpuFeatures: CpuFeatures | null = null,
+  // A burst spill (placement.pool_burst_spill_boots): only hosts whose CPU and
+  // RAM allocation stay at or under this fraction of allocatable after it.
+  maxAllocFraction: number | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -664,6 +704,8 @@ async function tryAllocateOnAnyHost(
         -- its virtio-fs page cache, so the real slice footprint runs above the
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
         AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
+        ${maxAllocFraction == null ? sql`` : sql`AND cpu_allocated + ${req.cpu} <= cpu_total * ${cpuAllocRatio()}::float8 * ${maxAllocFraction}::float8
+        AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${ramAllocRatioSql()} * ${maxAllocFraction}::float8`}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -1097,13 +1139,33 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
   // lottery rank WITHIN a tier, never across: a template-local general host
   // must not out-rank an empty fast host for a request that asked for fast.
   const tiers = poolTiers(req);
+  const attempt = (pool: string, excluded: string[] | null, maxAllocFraction: number | null) => tryAllocateOnAnyHost(
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, excluded, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
+    req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
+    req.memoryImageCpuFeatures ?? null,
+    maxAllocFraction,
+  );
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
+    // A burst on a dedicated pool (see BURST_BOOT_WINDOW_MS): pass over its
+    // busy hosts first, then a general host with headroom, and only then
+    // place exactly as before. Only for a request whose fallback reaches
+    // general (tiers = [pool, general]) and never for a pinned placement.
+    const busy = tiers.length > 1 && tiers[0] !== GENERAL_POOL && tiers.includes(GENERAL_POOL) && requiredVsockCid == null
+      ? burstBusyHosts(cfgNumber(K.POOL_BURST_SPILL_BOOTS)) : [];
+    if (busy.length) {
+      const named = await attempt(tiers[0], [...(exclude ?? []), ...busy], null);
+      if (named) return { id: named.id, pool: tiers[0] };
+      const spilled = await attempt(GENERAL_POOL, exclude, cfgNumber(K.POOL_BURST_SPILL_MAX_ALLOC_PCT) / 100);
+      if (spilled) {
+        if (Date.now() - lastSpillLogAt > 10_000) {
+          lastSpillLogAt = Date.now();
+          console.log(`[placement] burst spill: pool ${tiers[0]} host(s) ${busy.join(',')} at >= ${cfgNumber(K.POOL_BURST_SPILL_BOOTS)} boots in ${BURST_BOOT_WINDOW_MS} ms; this boot on general ${spilled.id}`);
+        }
+        return { id: spilled.id, pool: GENERAL_POOL };
+      }
+    }
     for (const pool of tiers) {
-      const r = await tryAllocateOnAnyHost(
-        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
-        req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
-        req.memoryImageCpuFeatures ?? null,
-      );
+      const r = await attempt(pool, exclude, null);
       if (r) return { id: r.id, pool };
     }
     return undefined;
@@ -1133,6 +1195,7 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
     row = await tryTiers();
     if (!row) return null;
   }
+  noteBootPlaced(row.id);
   return row;
 }
 
