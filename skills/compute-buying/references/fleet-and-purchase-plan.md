@@ -23,6 +23,13 @@ Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatab
 - **Capacity effect:** eu-west general allocatable RAM 2,452 → 3,186 GB (+30%), vCPU 1,200 → 1,520. Against the plan's need with the new org caps (~1,900 GB worst-case peak × 1.25 + one host ≈ 2,865 GB): +11% margin. A second I620E (+37% total) waits for the capacity plan's buy alert.
 - **Steps when approved:** order in the Scaleway console (Elastic Metal → EM-I620E-NVMe → `nl-ams-1` → monthly → Ubuntu 24.04 → attach the prod Private Network), or `bun infra/compute-market/cm.ts order scaleway EM-I620E-NVME:monthly@nl-ams-1 --scw-project <prod project>` (dry run first; a real order needs `--real --approve <hash>`). Then `onboard-hint`: admin "add host · mint bootstrap token" → `infra/scripts/host-install.sh` → check the host registers in pool `general`, family `amd-siena-eu-west`, and the capacity plan's eu-west buy count drops.
 
+### Standing instruction (Marko, 2026-11-03)
+
+- **Buy in `nl-ams-2` whenever EM-I620E-NVMe is in stock there** ("if it's available there feel free go buy there more"); that is the fleet's own zone. On 2026-11-03 02:10 UTC it was sold out in `nl-ams-2`, low in `nl-ams-1` and `fr-par-2`.
+- Check stock: `GET https://api.scaleway.com/baremetal/v1/zones/nl-ams-2/offers?subscription_period=monthly` (any valid `X-Auth-Token`), field `stock` on `EM-I620E-NVME` (`empty` / `low` / `available`).
+- **Blocked on a prod Scaleway API key.** The only stored key is project `platinum-dev`. Until a prod-project key exists (store with `dotenvx set`, Armor team `kortix`), an agent cannot place the order: a human orders in the console.
+- How many: 1 now; the second when the capacity plan's eu-west buy count says so.
+
 ## Later buys
 
 - **us-east second host:** us-east is one host (no failover); the plan says buy 1. Demand is small (7-day peak ~85 GB), so a small box covers it. Best US value on 2026-11-03: OVH US `24sys052-us` (2× Xeon Silver 4214, 192 GB, EUR 204/month) but it is 2019 Cascade Lake at ~0.65 of our per-core speed; prefer a Zen 3+ part if one is in stock.
