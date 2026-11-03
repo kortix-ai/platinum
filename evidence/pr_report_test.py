@@ -80,6 +80,16 @@ class RenderTests(unittest.TestCase):
         return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
                                 generated="2026-11-02 17:00 UTC")
 
+    def test_a_cancelled_run_is_no_result_not_green(self):
+        # #2583: a push superseded the first Tests run; its 15 cancelled jobs read "✅ 0/15 CI jobs".
+        md = self.render([job("api-int", "cancelled", tests={}), job("api-unit", "cancelled", tests={}), job("edge", "skipped", tests={})])
+        head = md.splitlines()[1]
+        self.assertTrue(head.startswith("## ⚠️ 0/2 CI jobs passed, 2 jobs cancelled (superseded or stopped: no result)"), head)
+        self.assertNotIn("✅ 0", md)
+        # One cancelled beside a failure: the failure is the headline.
+        md = self.render([job("api-int", "failure"), job("api-unit", "cancelled", tests={})])
+        self.assertTrue(md.splitlines()[1].startswith("## ❌ 1 CI job failing: api-int"), md.splitlines()[1])
+
     def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))

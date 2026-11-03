@@ -372,6 +372,9 @@ def summarize_jobs(jobs):
         "total": len(jobs), "ran": len(ran),
         "ok": sum(1 for j in ran if j.get("conclusion") == "success"),
         "failed": [j["name"] for j in ran if j.get("conclusion") in ("failure", "timed_out")],
+        # A cancelled job (a newer push superseded its run, or someone stopped it) proved
+        # nothing: counted neither ok nor failed, 15 of them read "✅ 0/15 CI jobs" (#2583).
+        "cancelled": [j["name"] for j in ran if j.get("status") == "completed" and j.get("conclusion") == "cancelled"],
         "pending": [j["name"] for j in jobs if j.get("status") != "completed"],
         "tests": t,
     }
@@ -397,6 +400,9 @@ def render(pr, run, jobs, evidence, generated=None):
     gt = (f"gate {gates[0].get('verdict')}" if gates else "no gate run")
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
+    elif s["cancelled"] and not s["failed"]:
+        icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
+                            f" (superseded or stopped: no result) · {ev} · {gt}")
     else:
         icon = "✅" if not s["failed"] and ev_ok and gate_ok else "❌"
         head = f"{ci} · {ev} · {gt}"
@@ -408,7 +414,7 @@ def render(pr, run, jobs, evidence, generated=None):
         if d.get("claim"):
             L += [f"> {_cell(d['claim'], 240)}", ""]
     # One table: the three verdicts.
-    ci_cell = (f"{'✅' if not s['failed'] and not s['pending'] else ('⏳' if s['pending'] else '❌')} "
+    ci_cell = (f"{'⏳' if s['pending'] else ('❌' if s['failed'] else ('⚠️' if s['cancelled'] else '✅'))} "
                f"{_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip")
     if docs:
         p, d, probs = docs[0]
