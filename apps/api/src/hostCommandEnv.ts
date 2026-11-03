@@ -27,8 +27,25 @@ export const ENV_BY_REF_KEY = 'envVarsFromSandbox';
 
 /** The env part of a sandbox.start payload: the env itself, or a reference when it is big. */
 export function startEnvPayload(env: Record<string, string> | null | undefined): Record<string, unknown> {
+  return envPayload(env, cfgNumber(K.START_ENV_BY_REF_MIN_BYTES));
+}
+
+/**
+ * The env part of a sandbox.create / restore_clone payload. The spawn
+ * transaction inserts the sandbox row with this same env before it enqueues
+ * the command, and both commit together, so the poll that delivers the command
+ * reads exactly what the create stored. Prod 2026-11-03: the same tenant's
+ * creates wrote 117-204 KB of env into the command, and the spawn's `writes`
+ * phase (that INSERT) was 168-223 ms p50 against 1-15 ms for everyone else.
+ * A restore that falls back to a cold boot keeps the reference
+ * (restoreColdFallback.ts copies the shared fields as they are).
+ */
+export function createEnvPayload(env: Record<string, string> | null | undefined): Record<string, unknown> {
+  return envPayload(env, cfgNumber(K.CREATE_ENV_BY_REF_MIN_BYTES));
+}
+
+function envPayload(env: Record<string, string> | null | undefined, min: number): Record<string, unknown> {
   const e = env ?? {};
-  const min = cfgNumber(K.START_ENV_BY_REF_MIN_BYTES);
   if (min > 0 && Buffer.byteLength(JSON.stringify(e)) >= min) return { [ENV_BY_REF_KEY]: 1 };
   return { envVars: e };
 }

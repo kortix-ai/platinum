@@ -115,7 +115,7 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { startEnvPayload } from '../hostCommandEnv';
+import { createEnvPayload, startEnvPayload } from '../hostCommandEnv';
 import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -4937,7 +4937,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
-          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
+          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               // The cold-only fields of the create below, so a restore the host
@@ -4966,7 +4966,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // downgrading to open egress.
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-              envVars: body.envVars,
+              // A big env goes by reference: the poll reads it from the row
+              // this transaction inserted (hostCommandEnv.ts).
+              ...createEnvPayload(body.envVars),
               // Chunked-template materialization. When the template was
               // pushed to S3 as content-addressed chunks, send the manifest
               // key + expected size so host-agent fetches it on demand if

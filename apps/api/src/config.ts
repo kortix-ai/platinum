@@ -1017,6 +1017,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // high-volume org. The key keeps its historical name: it once applied only to
   // orgs with an unlimited pool, and there are none now (orgPoolLimits).
   'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create, for every org. OFF (default) = every non-admin create takes the lock — FAIL-SAFE. With the lock skipped, the two counts it protected are admitted before the create transaction instead, atomically, by one short statement (sandbox_spawn_admit_pool, spawnInflightGate.ts): the in-flight cap and the org\'s aggregate CPU/RAM/disk pool. Name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts. After enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  'create.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.create / restore_clone whose env JSON is at least this many bytes carries a reference instead of the env; the host command poll reads it from the sandbox row the spawn transaction inserted (hostCommandEnv.ts). One tenant\'s creates wrote 117-204 KB of env into the command (writes 168-223 ms p50, prod 2026-11-03). 0 = always copy the env (the old path).' },
   'start.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.start whose env JSON is at least this many bytes carries a reference instead of the env, and the host command poll reads the env from the sandbox row at delivery (hostCommandEnv.ts). Writing ~166 KB of env into every start command cost 121 ms p50 of the start (prod 2026-11-03); reading it back costs one round trip. 0 = always copy the env into the command (the old path).' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
@@ -1390,6 +1391,7 @@ export const K = {
   // effect to the sequential one — see the spawn handler in api/sandboxes.ts.
   COLLAPSE_SPAWN_TX: 'create.collapse_spawn_tx',
   START_ENV_BY_REF_MIN_BYTES: 'start.env_by_ref_min_bytes',
+  CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
 const REFRESH_MS = 20_000;
