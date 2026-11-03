@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e10483143 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..5f6c68896c654d8150f09f289032acb2535cb01b 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -87,6 +87,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -516,8 +516,14 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -551,6 +907,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,8 +905,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+     query = results = errorResponse = null
      result = new Result()
++    // Platinum: CommandComplete clears this, and a statement that failed after
++    // some of its rows never gets one (statement_timeout mid-result). Left set,
++    // the next statement's rows start at this index, behind empty slots.
++    rows = 0
      connectTimer.cancel()
  
 +    while (skipped && sent.length && sent.peek().grouped)
@@ -526,7 +532,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
      if (initial) {
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
-@@ -564,6 +923,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -564,6 +927,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -536,7 +542,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -605,6 +967,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -605,6 +971,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
        return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
  
@@ -548,7 +554,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
      if (query.options.simple)
        return BindComplete()
  
-@@ -810,11 +1177,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1181,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -571,7 +577,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
      }
    }
  
-@@ -855,6 +1230,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1234,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -592,7 +598,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1252,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1256,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -605,7 +611,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e
          final = callback
          stream = null
        }
-@@ -921,7 +1312,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1316,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
