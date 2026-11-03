@@ -951,7 +951,10 @@ func (cw *chunkWriter) prefetch() (stop func()) {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				if ctx.Err() != nil {
+				// fails too, not only ctx: the worker that trips the breaker
+				// cancels a moment after its Add, and in that moment the others
+				// would each start one more claim into a failing store.
+				if ctx.Err() != nil || fails.Load() >= claimFailMax {
 					continue
 				}
 				err := cw.claimPackCtx(ctx, p)
