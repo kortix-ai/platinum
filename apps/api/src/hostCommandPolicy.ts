@@ -1168,6 +1168,21 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   const replayP = withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
+  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
+  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
+  // and the row moves to that host. Only sandboxes with volume mounts can have
+  // one (root volumes), so every other boot pays nothing.
+  const scratchWanted = !!args.sandboxId && !!replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
+    && replay.payload !== null && typeof replay.payload === 'object' && !Array.isArray(replay.payload);
+  const scratchMove = () => import('./scratchDisk').then((m) => m.scratchForCommand(dbOrTx, args.sandboxId!, args.hostId));
+  // The spawn transaction (the one caller that passes replayKnown) sends the
+  // move with the reads below, not after them: it reads nothing they answer,
+  // and waited for alone it was a round trip in every create with a mount
+  // (cp-roundtrips create_mounts, prod 2026-11-03). Every failure there rolls
+  // the whole spawn back, the move with it. Any other caller keeps the move
+  // after the reads that can refuse the command.
+  const scratchEarly = scratchWanted && tx && args.replayKnown ? scratchMove() : null;
+  scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
@@ -1191,14 +1206,9 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
   }
-  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
-  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
-  // and the row moves to that host. Only sandboxes with volume mounts can have
-  // one (root volumes), so every other boot pays nothing. A caller's
-  // `scratch.from` (a fork's first boot) is kept.
-  if (args.sandboxId && replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
-      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
-    const scratch = await (await import('./scratchDisk')).scratchForCommand(dbOrTx, args.sandboxId, args.hostId);
+  // The scratch disk's size (above). A caller's `scratch.from` (a fork's first boot) is kept.
+  if (scratchWanted) {
+    const scratch = await (scratchEarly ?? scratchMove());
     if (scratch) {
       const given = (payload as Record<string, unknown>).scratch;
       const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
