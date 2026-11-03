@@ -126,6 +126,17 @@ const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 let clockShift = 0;
 const realNow = Date.now.bind(Date);
 Date.now = () => realNow() + clockShift;
+// `new Date()` reads the same moved clock. The API stamps records with it and
+// compares them with Date.now() (a start's metadata.last_start `at` against the
+// request's own start), which on one machine is one clock.
+const RealDate = Date;
+class ShiftedDate extends RealDate {
+  constructor(...args: unknown[]) {
+    // @ts-ignore: forwards whichever Date overload the caller used
+    if (args.length === 0) super(realNow() + clockShift); else super(...args);
+  }
+}
+(globalThis as any).Date = ShiftedDate;
 const jsNow = () => new Date(Date.now());
 
 // ── the hooks ────────────────────────────────────────────────────────────────
@@ -437,7 +448,10 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<bool
       const res = await hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          commandId: cmd.id, status: 'done', result: { ok: true },
+          // What a current agent reports for a start it resumed from memory
+          // (host-agent snapshotStartCompletionResult): the restore it did.
+          commandId: cmd.id, status: 'done',
+          result: cmd.op === 'sandbox.start' ? { ok: true, restore: 'memory', ramRestored: true } : { ok: true },
           sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
         }),
       });
@@ -528,6 +542,7 @@ async function startOnce(label: string, t: Tenant, id: string): Promise<Result> 
   const problems: string[] = [];
   if (r.status !== 200) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
   if (r.body?.state !== 'running') problems.push(`answered state ${r.body?.state}`);
+  if (r.body?.restore !== 'memory' || r.body?.ram_restored !== true) problems.push(`answered restore ${r.body?.restore}/${r.body?.ram_restored}, not memory/true`);
   if (row?.state !== 'running') problems.push(`row state ${row?.state}`);
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.start' || cmds[0].status !== 'done') problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status]))}`);
   else if (!cmds[0].payload?.snapRefs) problems.push('the start carried no snapRefs (not the resident start path)');
