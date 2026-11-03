@@ -154,6 +154,7 @@ with `KORTIX_PROJECT_ID` set to the Kortix Company project.
 
 ## References
 
+- `references/fleet-and-purchase-plan.md`: the prod fleet today, the next approved-in-principle buy (1× EM-I620E-NVMe in `nl-ams-1`), what not to buy and why, and the open items. Read it first.
 - `references/data-sources.md`: every endpoint and field the parsers rely on, and how each was found.
 - `references/existing-tools.md`: hctl, hzfind, the Apify actor and others; why this tool is self-built.
 - `scripts/scrub-har.py`: scrub a HAR before sharing it.

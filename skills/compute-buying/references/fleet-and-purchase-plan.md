@@ -1,0 +1,47 @@
+# Fleet and purchase plan (as of 2026-11-03)
+
+The current prod fleet, what to buy next and why, and every open item from the 2026-11-02/03 capacity work. Update this file when a host is bought, onboarded or retired.
+
+## Prod fleet today (7 hosts)
+
+| Region / pool | Hosts | Vendor, location | SKU / CPU | Per host | Cost per host |
+|---|---|---|---|---|---|
+| eu-west `general` | 5 | Scaleway Elastic Metal, **Amsterdam AMS-2 (`nl-ams-2`)**, IPs `51.158.248.121/.122/.124/.125/.126` | EM-I520E-NVMe, AMD EPYC 8434P 48c (Siena, family `amd-siena-eu-west`) | 240 vCPU, 384 GB, 2×3.84 TB NVMe | list EUR 569.99/month + 569.99 setup; one host records EUR 0.83/h (~606), the other four record nothing. Check the invoice. |
+| eu-west `fast` | 1 | Redfox Cloud (AS212853), `45.81.254.124`, hostname `rfc-i22` | AMD Ryzen 9 9950X 16c (Zen 5 desktop), custom 186 GB | 80 vCPU, 186 GB, 1.7 TB | not recorded; Redfox's public 9950X tops out at 128 GB (EUR 218.99). Custom build, probably on the VULCAN owner's account. |
+| us-east `general` | 1 | Hivelocity | 32 cores | 160 vCPU, 512 GB, 7.5 TB | not recorded |
+
+Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatable at the ratios), ~44 TB NVMe. The control plane (`pt-cp`, `51.158.243.127`) is in Amsterdam too.
+
+`eu-west` lists the datacenter codes `eu-west`, `fr-par`, `nl-ams` (`apps/api/src/regionsDefault.ts`); the prod cluster is `nl-ams` (Scaleway AMS-2). Paris (`fr-par`) was the old EU dev box.
+
+## Next buy: 1× Scaleway EM-I620E-NVMe in `nl-ams-1` (decided 2026-11-03, NOT ordered yet)
+
+- **What:** EM-I620E-NVMe, AMD EPYC 8534P 64c (Siena, same family as the fleet, so stopped sandboxes resume and migrate across), 576 GB DDR5, 2×3.84 TB NVMe. EUR 679.99/month + EUR 679.99 setup (one month), monthly billing, about EUR 22.40/day.
+- **Why this SKU:** EUR 2.12/slot against 2.37 for our EM-I520E (11% cheaper per slot, 20% cheaper per GB RAM); EM-I520E is out of stock in every zone on 2026-11-03.
+- **Why `nl-ams-1`:** the fleet is in `nl-ams-2`, where EM-I620E is out of stock. `nl-ams-1` is the same Amsterdam region (regional Private Network, ~1 ms). Stock on 2026-11-03: `nl-ams-1` low, `fr-par-2` low, every other zone empty.
+- **Account:** the Scaleway project that owns the 5 prod hosts. The SCW key in `apps/api/.env.dev`/`.env.staging` belongs to project `platinum-dev`; never order prod hardware with it.
+- **Capacity effect:** eu-west general allocatable RAM 2,452 → 3,186 GB (+30%), vCPU 1,200 → 1,520. Against the plan's need with the new org caps (~1,900 GB worst-case peak × 1.25 + one host ≈ 2,865 GB): +11% margin. A second I620E (+37% total) waits for the capacity plan's buy alert.
+- **Steps when approved:** order in the Scaleway console (Elastic Metal → EM-I620E-NVMe → `nl-ams-1` → monthly → Ubuntu 24.04 → attach the prod Private Network), or `bun infra/compute-market/cm.ts order scaleway EM-I620E-NVME:monthly@nl-ams-1 --scw-project <prod project>` (dry run first; a real order needs `--real --approve <hash>`). Then `onboard-hint`: admin "add host · mint bootstrap token" → `infra/scripts/host-install.sh` → check the host registers in pool `general`, family `amd-siena-eu-west`, and the capacity plan's eu-west buy count drops.
+
+## Later buys
+
+- **us-east second host:** us-east is one host (no failover); the plan says buy 1. Demand is small (7-day peak ~85 GB), so a small box covers it. Best US value on 2026-11-03: OVH US `24sys052-us` (2× Xeon Silver 4214, 192 GB, EUR 204/month) but it is 2019 Cascade Lake at ~0.65 of our per-core speed; prefer a Zen 3+ part if one is in stock.
+- **Premium "fast" tier (optional):** OVH SCALE-a6 (EPYC 9655, Zen 5, 96c, 512 GB, EUR 2,016/month) or SCALE-a7 in Vint Hill. ~1.35-1.5× the cost per compute of EM-I620E and a different CPU family, so only as a separate pool priced higher.
+- **Watchlist (better than the baseline, out of stock):** OVH RISE-9 (EUR 1.82/slot), Hetzner AX162-2-LTD (EUR 1.97/slot). `cm.ts watch` alerts when either returns.
+
+## What not to buy, and why
+
+- **Hetzner standard dedicated:** EUR 3.06-6.66/slot (RAM above 128 GB costs ~EUR 2.40/GB-month). AX162-3 = EUR 1,599 + 799 setup = EUR 6.66/slot, 181% above baseline. Different CPU family (Genoa/Turin).
+- **Hetzner Server Auction:** no box beats the baseline. The cheap 256 GB boxes are 6-core E5-1650V3 (2014): CPU-bound at ~30 slots, EUR 4.39-11/slot.
+- **Hetzner Cloud VMs (CCX/CPX/CX):** ~3.5-4× bare metal per GB RAM (CCX63: 48 threads, 192 GB, EUR 853.99/month), and Hetzner Cloud reportedly exposes no nested KVM, which Platinum's microVMs need. Unverified with Hetzner; a CCX13 `/dev/kvm` check settles it.
+- Full comparison: `research/hosting/hetzner-dedicated-evaluation-2026-11.md` and `cm.ts deals`.
+
+## Open items
+
+1. Scaleway invoice: recorded EUR 0.83/h does not match list (EUR 569.99/month = 0.78/h, or 1.562/h hourly). Record the real price per host (`hosts.price_per_hour_cents`, `provider`, `provider_sku` are blank on most hosts).
+2. Prod Scaleway API key: not stored. Needed for `cm.ts order scaleway` against prod.
+3. Hetzner: no GDPR data processing agreement signed; Robot showed a password change on 2026-11-03 02:13 CET to confirm; Robot webservice user (`HETZNER_ROBOT_WS_USER/PASSWORD`) needed for test orders.
+4. OVH EU/US: API application keys needed for `order` (console logins are in `infra/vendors/.env.vendors`).
+5. Redfox `fast` host: price and account owner unknown; `family` blank in `hosts`; 7 `failed-start` rows from 2026-10-20 to clean up; `ptxp/CONTEXT.md` says it "cannot be rolled", which is stale (it runs the current build).
+6. `cm.ts order scaleway` builds the create call only (offer, name, project, tags). It does not yet send the OS install (Ubuntu 24.04, SSH key ids) or attach the prod Private Network; the dry run on 2026-11-03 (`EM-I620E-NVME:monthly@nl-ams-1`) showed it. Use the console path, or add both before the first CLI order.
+7. Abuse controls before any Hetzner host: their terms ban scanning other networks; Platinum's egress guard counts packets only by default.
