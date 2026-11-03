@@ -108,6 +108,75 @@
  ],
  "eval": [
   {
+   "kind": "preprod-gate",
+   "commit": "f3b2862b7ccf937b83d0ded763c5ac19418a5d70",
+   "run_id": "f3b2862b7ccf-20261103T061304Z",
+   "verdict": "PASS",
+   "reference": "a355e059b989-20261103T043504Z",
+   "giga": "5a7f32487f34",
+   "tests": {
+    "pass": 213,
+    "fail": 0,
+    "not_run": 0,
+    "skipped": 1,
+    "total": 214,
+    "tiers": {
+     "light": {
+      "checks": 142,
+      "pass": 142,
+      "fail": 0,
+      "skip": 0
+     },
+     "heavy": {
+      "checks": 68,
+      "pass": 67,
+      "fail": 0,
+      "skip": 1
+     },
+     "destructive": {
+      "checks": 4,
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+     }
+    }
+   },
+   "latency_p50_ms": {
+    "client.create": {
+     "candidate": 1168,
+     "reference": 1179,
+     "state": "steady"
+    },
+    "client.start": {
+     "candidate": 114,
+     "reference": 117,
+     "state": "steady"
+    },
+    "client.stop": {
+     "candidate": 394,
+     "reference": 361,
+     "state": "steady"
+    },
+    "host.create": {
+     "candidate": 1157,
+     "reference": 1169,
+     "state": "steady"
+    },
+    "host.start": {
+     "candidate": 99,
+     "reference": 102,
+     "state": "steady"
+    },
+    "boot.waitGuestReady": {
+     "candidate": 1102,
+     "reference": 1108,
+     "state": "steady"
+    }
+   },
+   "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against a355e059b989-20261103T043504Z",
+   "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh f3b2862b7ccf937b83d0ded763c5ac19418a5d70 (bench CP: /var/lib/giga/preprod/f3b2862b7ccf-20261103T061304Z/metrics.json)"
+  },
+  {
    "kind": "ci",
    "commit": "f3b2862b7ccf937b83d0ded763c5ac19418a5d70",
    "result": "pass",
@@ -116,10 +185,6 @@
   }
  ],
  "not_measured": [
-  {
-   "what": "the pre-prod gate on this head",
-   "why": "running on the lane now (preprod-gate.sh --no-reference); its block goes here when it ends"
-  },
   {
    "what": "prod effect",
    "why": "needs merge, the hand-lane migrations at deploy, and promotion; then: 0 'internal-costs err' lines, the cursor within one cycle of now, and the prewarm query's buffers in a read-only EXPLAIN"
