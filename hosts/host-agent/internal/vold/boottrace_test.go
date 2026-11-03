@@ -125,10 +125,10 @@ func TestBootTracePrefetchesOnlyWhatRepeats(t *testing.T) {
 	}
 }
 
-// A prefetch whose blocks were read less than half the time costs one
-// mount: the next skips (1, then 2, 4 ... mounts on repeat), a good one
-// resets the backoff, and a prefetch takes at most twice what the last one
-// saw read, plus traceGrowBlocks.
+// A prefetch whose blocks were hardly read costs one mount: the next skips
+// (1, then 2, 4 ... mounts on repeat), a used one resets the backoff, and
+// past its boot set a prefetch takes at most twice what the last one saw
+// read, plus traceGrowBlocks.
 func TestBootTracePoorPrefetchBacksOff(t *testing.T) {
 	var entries []traceEntry
 	for i := range 400 {
@@ -139,7 +139,7 @@ func TestBootTracePoorPrefetchBacksOff(t *testing.T) {
 	if len(plan) != 400 {
 		t.Fatalf("plan %d blocks, want 400", len(plan))
 	}
-	// The guest reads 20 of the 400: poor.
+	// The guest reads 20 of the 400: under 1 in traceSkipBelow, poor.
 	next := mergeTrace(plan[:20], doc, plan, 1<<20)
 	if next.Skip != 1 || next.Backoff != 1 || next.Fetched != 400 || next.Used != 20 {
 		t.Fatalf("after a poor prefetch: %+v", next)
@@ -159,7 +159,12 @@ func TestBootTracePoorPrefetchBacksOff(t *testing.T) {
 	if poor.Skip != 2 || poor.Backoff != 2 {
 		t.Fatalf("a second poor prefetch: skip %d backoff %d, want 2 2", poor.Skip, poor.Backoff)
 	}
-	capped := &bootTraceDoc{Entries: entries, Fetched: 100, Used: 60}
+	// Stable but not read by the last mount: not the boot set, so capped.
+	older := make([]traceEntry, len(entries))
+	for i, e := range entries {
+		older[i] = traceEntry{Blk: e.Blk, Seen: 0b110}
+	}
+	capped := &bootTraceDoc{Entries: older, Fetched: 100, Used: 60}
 	if p := capped.plan(); len(p) != 2*60+traceGrowBlocks {
 		t.Fatalf("capped plan %d, want %d", len(p), 2*60+traceGrowBlocks)
 	}

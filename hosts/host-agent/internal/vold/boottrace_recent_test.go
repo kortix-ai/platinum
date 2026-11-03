@@ -160,3 +160,46 @@ func TestBootTraceFeedbackReachesTheMountsOwnCommit(t *testing.T) {
 	check("the commit's directory", doc)
 	check("the host", m.d.localTrace(own.ImageSha))
 }
+
+// A guest that reads the same boot set on every mount, plus one-off reads
+// and never the writer's recent blocks, gets a prefetch on every mount once
+// the set is stable: the boot set first and whole, the unread rest held to
+// the usage limit, never a skip that drops a prefetch it uses.
+func TestBootTraceUsedBootSetPlansEveryMount(t *testing.T) {
+	var boot []int64
+	for b := int64(5000); b < 5040; b++ {
+		boot = append(boot, b)
+	}
+	doc := &bootTraceDoc{Recent: recentRange(3000)}
+	for mount := 1; mount <= 12; mount++ {
+		plan := doc.plan()
+		switch {
+		case mount == 1:
+			if len(plan) != traceRecentFirst {
+				t.Fatalf("mount 1 plans %d, want the first recent %d", len(plan), traceRecentFirst)
+			}
+		case mount == 2:
+			if plan != nil {
+				t.Fatalf("mount 2 plans %d after an unread 1 GiB prefetch, want a skip", len(plan))
+			}
+		case mount >= 3:
+			if len(plan) < len(boot) || !slices.Equal(plan[:len(boot)], boot) {
+				t.Fatalf("mount %d plans %v..., want the boot set first", mount, plan[:min(len(plan), 4)])
+			}
+			if lim := max(len(boot), 2*int(doc.Used)+traceGrowBlocks); len(plan) > lim {
+				t.Fatalf("mount %d plans %d, over the usage limit %d", mount, len(plan), lim)
+			}
+		}
+		read := append(slices.Clone(boot), 9000+int64(mount)*7, 9500+int64(mount)*13)
+		var pf []int64
+		if len(plan) > 0 {
+			pf = plan
+		}
+		next := mergeTrace(read, doc, pf, 1<<20)
+		next.Recent = doc.Recent
+		if mount >= 3 && next.Skip != 0 {
+			t.Fatalf("mount %d: a prefetch whose boot set was read (%d/%d) makes the next skip", mount, next.Used, next.Fetched)
+		}
+		doc = &next
+	}
+}

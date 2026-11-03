@@ -47,10 +47,12 @@ package vold
 // traceStableMounts of the last traceStableOf mounts read it: a startup set
 // read every time qualifies from the third mount on, a one-off read never
 // does. And the trace remembers how its last prefetch did: a prefetch fetches
-// at most twice what the last one saw read, plus traceGrowBlocks, and one
-// whose blocks were read less than half the time makes the next mounts skip
-// the prefetch (1, 2, 4 ... traceMaxSkip mounts), while still recording. An
-// unhelpful trace costs one mount's prefetch, not every mount's.
+// its boot set (the stable blocks the last mount read too) and, of the rest,
+// at most twice what the last one saw read plus traceGrowBlocks in all, and
+// one whose blocks were hardly read (under 1 in traceSkipBelow) makes the
+// next mounts skip the prefetch (1, 2, 4 ... traceMaxSkip mounts), while
+// still recording. An unhelpful trace costs one mount's prefetch, not every
+// mount's, and a prefetch the guest uses is never skipped.
 //
 // What was just written is prefetched too. A checkpoint handoff is a
 // writer saving a large file and a new sandbox, on any host, opening the
@@ -114,6 +116,10 @@ const (
 	// feedback yet (the trace was never prefetched): 1 GiB. Once a prefetch
 	// has run, the recent blocks share its limit with the traced ones.
 	traceRecentFirst = 1024
+	// traceSkipBelow: a prefetch whose guest read fewer than 1 in this many
+	// of its blocks makes the next mounts skip theirs. One read better than
+	// that is never skipped; the usage limit shrinks what it left unread.
+	traceSkipBelow = 8
 	// traceMaxSkip bounds the mounts a poor prefetch makes skip theirs.
 	traceMaxSkip = 16
 	// traceLocalKeep bounds the traces kept in the data dir.
@@ -172,11 +178,24 @@ func (d *bootTraceDoc) plan() []int64 {
 	}
 	var out []int64
 	in := map[int64]bool{}
+	// The boot set: stable blocks the last recorded mount read as well.
+	// Every mount reads them, so they are prefetched whatever the limit;
+	// the limit shrinks only the rest.
 	for _, e := range d.Entries {
-		if len(out) == limit {
+		if len(out) == traceMaxBlocks {
 			break
 		}
-		if e.stable() {
+		if e.stable() && e.Seen&1 != 0 {
+			out = append(out, e.Blk)
+			in[e.Blk] = true
+		}
+	}
+	limit = max(limit, len(out))
+	for _, e := range d.Entries {
+		if len(out) >= limit {
+			break
+		}
+		if e.stable() && !in[e.Blk] {
 			out = append(out, e.Blk)
 			in[e.Blk] = true
 		}
@@ -313,8 +332,8 @@ func decodeTrace(b []byte) (*bootTraceDoc, error) {
 // it read; a block none of the last traceStableOf mounts read, or past the
 // image's nb blocks, is dropped; at most traceMaxBlocks, stable blocks
 // first. Its prefetch record: prefetched are the blocks this mount's
-// prefetch took (nil: none ran), and a prefetch whose blocks were read less
-// than half the time makes the next mounts skip theirs.
+// prefetch took (nil: none ran), and a prefetch whose blocks were hardly
+// read (under 1 in traceSkipBelow) makes the next mounts skip theirs.
 func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) bootTraceDoc {
 	if inh == nil {
 		inh = &bootTraceDoc{}
@@ -359,7 +378,7 @@ func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) b
 			}
 		}
 		out.Fetched, out.Used = uint32(len(prefetched)), uint32(used)
-		if 2*used < len(prefetched) {
+		if traceSkipBelow*used < len(prefetched) {
 			out.Backoff = min(max(1, 2*inh.Backoff), traceMaxSkip)
 			out.Skip = out.Backoff
 		}
