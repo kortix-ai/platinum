@@ -17,6 +17,7 @@ import argparse, base64, json, os, re, subprocess, sys, time, urllib.error, urll
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import check  # noqa: E402
+from gate_eval import gate_eval  # noqa: E402
 
 MARKER = "<!-- platinum-pr-report -->"
 API = "https://api.github.com"
@@ -209,6 +210,11 @@ class GitHub:
                     out.append((f["path"], {"$invalid": str(e)}))
         return out
 
+    def contains(self, head, base):
+        """Whether commit `head` contains `base` (base is head or an ancestor of it)."""
+        c = self._req("GET", f"/repos/{self.repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}")
+        return c.get("status") in ("ahead", "identical")
+
     def upsert_comment(self, pr_number, body):
         page = 1
         while True:
@@ -384,20 +390,23 @@ def _pl(n, word, plural=None):
     return f"{_n(n)} {word if n == 1 else (plural or word + 's')}"
 
 
-def render(pr, run, jobs, evidence, generated=None):
+def render(pr, run, jobs, evidence, generated=None, release_gates=()):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
     s = summarize_jobs(jobs)
     tt = s["tests"]
     docs = list(evidence)
     gates = [e for _, d, _ in docs for e in (d.get("eval") or []) if isinstance(e, dict) and e.get("kind") == "preprod-gate"]
+    # A release gate that carried this PR (--gate): the dynamic tests and latency of the build the
+    # PR shipped in, when its own head was not gated.
+    gates += [dict(g, release=True) for g in release_gates]
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
     ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
     gate_ok = all(g.get("verdict") == "PASS" for g in gates)
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
     ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
-    gt = (f"gate {gates[0].get('verdict')}" if gates else "no gate run")
+    gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
     elif s["cancelled"] and not s["failed"]:
@@ -426,7 +435,8 @@ def render(pr, run, jobs, evidence, generated=None):
     if gates:
         g = gates[0]; t = g.get("tests") or {}; lat = g.get("latency_p50_ms") or {}
         steady = sum(1 for r in lat.values() if isinstance(r, dict) and r.get("state") in ("steady", "improved"))
-        gate_cell = f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · latency {steady}/{len(lat)} steady"
+        gate_cell = (f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · latency {steady}/{len(lat)} steady"
+                     + (f" · release `{str(g.get('commit'))[:9]}` carrying this PR" if g.get('release') else ""))
     else:
         gate_cell = "— not run"
     L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
@@ -480,11 +490,32 @@ def render(pr, run, jobs, evidence, generated=None):
     return "\n".join(L) + "\n"
 
 
+def pick_run(gh, sha, run_id=None, look=4):
+    """The Tests run to report: the given one, else of this head's newest completed runs (up to
+    `look`) the one that ran the most jobs. A label event starts a second run on the same head in
+    the same second that runs one job and skips the rest (#2601: 1 job vs 15); newest-first alone
+    reported that one as "1/1 CI jobs · 0 tests"."""
+    if run_id:
+        run = gh.tests_run(sha, run_id)
+        return run, gh.jobs(run["id"]) if run else []
+    runs = gh._req("GET", f"/repos/{gh.repo}/actions/workflows/{TESTS_WORKFLOW}/runs?head_sha={sha}&per_page=20")["workflow_runs"]
+    done = [r for r in runs if r["status"] == "completed" and r["conclusion"] not in ("skipped", "cancelled")][:look]
+    if not done:
+        run = runs[0] if runs else None
+        return run, gh.jobs(run["id"]) if run else []
+    best = None
+    for r in done:
+        jobs = gh.jobs(r["id"])
+        ran = sum(1 for j in jobs if j.get("conclusion") not in ("skipped", None))
+        if best is None or ran > best[2]:
+            best = (r, jobs, ran)
+    return best[0], best[1]
+
+
 def build(gh, pr_number, run_id=None, fetch_logs=True):
     pr = gh.pr(pr_number)
     sha = pr["head"]["sha"]
-    run = gh.tests_run(sha, run_id)
-    jobs = gh.jobs(run["id"]) if run else []
+    run, jobs = pick_run(gh, sha, run_id)
     for j in jobs:
         if fetch_logs and j.get("status") == "completed" and j.get("conclusion") not in ("skipped", "cancelled"):
             try:
@@ -502,10 +533,21 @@ def main(argv=None):
     ap.add_argument("--run", type=int, help="a Tests run id (default: the newest completed one for the PR head)")
     ap.add_argument("--post", action="store_true", help="create or update the PR's report comment")
     ap.add_argument("--out", help="also write the Markdown here (e.g. $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--gate", action="append", default=[], metavar="METRICS_JSON",
+                    help="a pre-prod gate run (its metrics.json) of a build that carries this PR: shown as the PR's "
+                         "dynamic tests when its own head was not gated; refused unless the build contains the PR")
     a = ap.parse_args(argv)
     gh = GitHub(a.repo)
     pr, run, jobs, evidence = build(gh, a.pr, a.run)
-    body = render(pr, run, jobs, evidence)
+    release_gates = []
+    for path in a.gate:
+        with open(path) as f:
+            g = gate_eval(json.load(f))
+        mine = pr.get("merge_commit_sha") if pr.get("merged_at") else pr["head"]["sha"]
+        if not g.get("commit") or not gh.contains(g["commit"], mine):
+            sys.exit(f"pr-report: gate {path} ({str(g.get('commit'))[:9]}) does not contain PR #{a.pr} ({mine[:9]})")
+        release_gates.append(g)
+    body = render(pr, run, jobs, evidence, release_gates=release_gates)
     if a.out:
         with open(a.out, "a") as f:
             f.write(body)
