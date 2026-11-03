@@ -180,7 +180,13 @@ async function getUptime(component: string, days = 90): Promise<{ uptime_pct: nu
 // command must not move the number. No counts: volume is inventory.
 // "with volume": the same create or resume when a data volume (not a root
 // disk) was mounted while it ran, so the two lines side by side show what a
-// mount costs. One host_commands scan feeds both (the CTE); a second scan
+// mount costs.
+// The shared (general) fleet only: a dedicated pool is one tenant's own
+// hosts, and its boots are paced by that tenant's own bursts. Prod 2026-11-03:
+// one org's CI put 2,279 creates in 3 h on its one-host 16-core pool (13-25 at
+// once, ~1.8 s each) and moved the page's create median 0.54 -> 1.29 s, while
+// creates on the general fleet were 0.53 -> 0.56 s. The admin Metrics tab
+// leaves dedicated pools out for the same reason (#2038). One host_commands scan feeds both (the CTE); a second scan
 // would double the ~1.9 s this query takes on prod.
 const PERF_BUCKET_S = 3 * 3600;
 const PERF_BUCKETS = (7 * 86_400) / PERF_BUCKET_S; // 56 × 3 h, all inside the 7-day purge window
@@ -228,6 +234,7 @@ export async function queryPerformance(nowMs = Date.now()): Promise<Performance>
        WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
          AND hc.status = 'done' AND hc.finished_at IS NOT NULL
          AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
+         AND hc.host_id IN (SELECT id FROM hosts WHERE COALESCE(pool, 'general') = 'general')
          AND hc.sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal'))
     SELECT metric, floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - created_at)) AS median
