@@ -139,6 +139,9 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 			// At head, with everything the change log did before start in
 			// the commit it diffed (vol_logsettle.go).
 			volSyncAtHead(p.MountID, start)
+			if n := volLogDropSuperseded(p.MountID, start); n > 0 {
+				log.Printf("[host-agent] %s: volume.sync %s at head: dropped %d change-log entries it put off from before the sync", p.SandboxID, p.MountID, n)
+			}
 		}
 		volSyncMu.Lock()
 		again := run.again && !run.ended && !run.cut && pass < volSyncMaxPasses

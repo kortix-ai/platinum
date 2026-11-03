@@ -130,6 +130,38 @@ func volSyncAtHead(mountID string, start time.Time) {
 	}
 }
 
+// volLogDropSuperseded forgets the change-log entries a mount's runs read and
+// put off (volLogPending) that were appended before start, once a sync that
+// started at start left the mount at head. Each is in that head, or on its
+// way there through a merge whose head move syncs the mount again; applied
+// later, by a run that caught up minutes after, it only put back what the
+// writer had since changed (a file it moved or removed). It returns how many
+// it dropped.
+func volLogDropSuperseded(mountID string, start time.Time) int {
+	cut := start.UnixMilli()
+	volLogMu.Lock()
+	defer volLogMu.Unlock()
+	pend := volLogPending[mountID]
+	if len(pend) == 0 {
+		return 0
+	}
+	kept := pend[:0]
+	for _, e := range pend {
+		if e.At > 0 && e.At < cut {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	n := len(pend) - len(kept)
+	clear(pend[len(kept):])
+	if len(kept) == 0 {
+		delete(volLogPending, mountID)
+	} else {
+		volLogPending[mountID] = kept
+	}
+	return n
+}
+
 // volLogSettled: a sync that started after since left the mount at head.
 // Under volLogSettleMu.
 func volLogSettled(mountID string, since time.Time) bool {

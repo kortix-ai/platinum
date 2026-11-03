@@ -181,3 +181,40 @@ func TestVolLogSettleStartup(t *testing.T) {
 		t.Fatalf("%d settle syncs after a restart, want 1 (the mount the log applied to lately)", got)
 	}
 }
+
+// A sync that reached head drops the entries a run put off that were appended
+// before the sync started (that head has them, or a merge brings them with a
+// head move), and keeps the newer ones and those of other mounts.
+func TestVolLogDropSuperseded(t *testing.T) {
+	const mount, other = "vm_drop_superseded", "vm_drop_other"
+	start := time.Now()
+	eff := func(seq int64, at time.Time) *volLogEff {
+		return &volLogEff{volLogEntry: volLogEntry{Seq: seq, Path: "f", Op: "put", At: at.UnixMilli()}, first: seq, last: seq}
+	}
+	volLogMu.Lock()
+	volLogPending[mount] = []*volLogEff{eff(1, start.Add(-time.Minute)), eff(2, start.Add(time.Second)), eff(3, start.Add(-time.Second)), {volLogEntry: volLogEntry{Seq: 4}, first: 4, last: 4}}
+	volLogPending[other] = []*volLogEff{eff(5, start.Add(-time.Minute))}
+	volLogMu.Unlock()
+	t.Cleanup(func() {
+		volLogMu.Lock()
+		delete(volLogPending, mount)
+		delete(volLogPending, other)
+		volLogMu.Unlock()
+	})
+	if n := volLogDropSuperseded(mount, start); n != 2 {
+		t.Fatalf("dropped %d, want 2", n)
+	}
+	volLogMu.Lock()
+	var left []int64
+	for _, e := range volLogPending[mount] {
+		left = append(left, e.Seq)
+	}
+	nOther := len(volLogPending[other])
+	volLogMu.Unlock()
+	if len(left) != 2 || left[0] != 2 || left[1] != 4 || nOther != 1 {
+		t.Fatalf("left %v (other %d), want [2 4] (an entry with no append time stays) and the other mount's untouched", left, nOther)
+	}
+	if n := volLogDropSuperseded("vm_none", start); n != 0 {
+		t.Fatalf("dropped %d of a mount with nothing put off", n)
+	}
+}
