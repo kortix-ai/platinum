@@ -1221,6 +1221,9 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // so the row lands seconds after the ledger row, not in the same instant.
     // If the audit write is ever LOST the deletion reads as platform-caused and
     // pages — the correct direction to fail for a data-loss alert.
+    // sbx_del_backup_deleted_idx (deleted_at, partial on had_backup) answers
+    // the hour for this and destroyedDetail; without it each was a seq scan of
+    // the whole ledger every run (alert-cron.deletions-index.test.ts).
     ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions d
         WHERE had_backup
           AND deleted_at > now() - make_interval(mins => 60)
