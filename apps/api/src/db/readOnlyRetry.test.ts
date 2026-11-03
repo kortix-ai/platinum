@@ -550,6 +550,17 @@ describe('a hedge that wins ends the first send\'s connection when the server sa
     expect(c.destroyed).toBe(1);
   });
 
+  test('active on the server: the left-alone line names what it waits on and runs', async () => {
+    const c = conn(0);
+    const lines: string[] = [];
+    const warn = console.warn; console.warn = (...a: unknown[]) => { lines.push(a.join(' ')); };
+    try {
+      await recycleSilent(checker([{ state: 'active', wait_event_type: 'Lock', wait_event: 'transactionid', ms: 7210, q: 'UPDATE sandboxes SET state = $1 WHERE id = $2' }]), stuck(c), performance.now());
+    } finally { console.warn = warn; }
+    expect(c.destroyed).toBe(0);
+    expect(lines.join('\n')).toContain('the server reports it active, waiting on Lock/transactionid, 7210ms into: UPDATE sandboxes SET state = $1 WHERE id = $2');
+  });
+
   test('active on the server (a slow statement ahead): left alone', async () => {
     const c = conn(0);
     await recycleSilent(checker([{ state: 'active' }]), stuck(c), performance.now());
