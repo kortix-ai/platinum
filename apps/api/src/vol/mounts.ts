@@ -24,7 +24,7 @@ import { hostVolV } from './fastack';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
-import { parseShare, parseShareFallback, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
+import { enforceShareFallback, parseShare, parseShareFallback, platformOffShareColumns, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
@@ -1367,8 +1367,15 @@ export async function insertMountRows(
     let share: Partial<ShareColumns> = {};
     if (p.share && p.optional) {
       // share_fallback "refuse" can refuse an optional node request here.
-      // Held, not thrown: in a savepoint, so nothing it wrote stays.
-      try { share = await tx.transaction((sp: Tx) => nodeShareColumns(orgId, p.share, shareCtx, sp)); }
+      // Held, not thrown: in a savepoint, so nothing it wrote stays. While
+      // node share is off for the org nothing here sends a statement, so
+      // there is nothing to undo and no savepoint (platformOffShareColumns).
+      const off = platformOffShareColumns(orgId, p.share);
+      try {
+        share = off
+          ? await enforceShareFallback(off, p.shareFallback, p.vol, tx)
+          : await tx.transaction((sp: Tx) => nodeShareColumns(orgId, p.share, shareCtx, sp));
+      }
       catch (e) {
         // A lock timeout is the create's to judge (vol/createMounts.ts probes the volume's locks), not a hold of its own.
         if ((e as { code?: unknown } | null)?.code === '55P03') throw e;

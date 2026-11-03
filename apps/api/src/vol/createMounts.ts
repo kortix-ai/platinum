@@ -45,9 +45,15 @@ export async function writeCreateMounts(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId: string | null | undefined,
   held: HeldMount[], mayCreateSubdirs: boolean,
 ): Promise<CreateMounts> {
-  // One round trip: the value to restore, and the new one.
-  const [{ v: prior }] = await tx.execute(sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`) as Array<{ v: string }>;
-  const restore = () => {
+  // The value to restore, and the new one: sent, not waited for. One
+  // connection runs a transaction's statements in the order they are sent, so
+  // the timeout is set before the pass's first statement, and the old value
+  // is in hand long before restore reads it. Waited for alone it was a round
+  // trip inside every create with a mount (prod 2026-11-03).
+  const priorRead = startQuery(tx.execute(sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`) as PromiseLike<Array<{ v: string }>>);
+  priorRead.catch(() => {}); // a failed set fails the pass's statements behind it: that error is the one reported
+  const restore = async () => {
+    const [{ v: prior }] = await priorRead;
     // Sent with the next statements, answered with them: one connection runs them in order.
     startQuery(tx.execute(sql`SELECT set_config('lock_timeout', ${prior}, true)`)).catch(() => {});
   };
@@ -58,15 +64,22 @@ export async function writeCreateMounts(
   const optional = prepared.filter((p) => p.optional);
   if (!optional.length) {
     try { await pass(prepared, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
-    restore();
+    await restore();
     return { prepared, held };
   }
 
+  // The pass in a savepoint, so a lock timeout leaves the transaction usable
+  // for the probe below. The savepoint is sent with the pass's statements, not
+  // waited for alone as tx.transaction() does (a round trip in every create
+  // with an optional mount, prod 2026-11-03); on any failure the pass is
+  // rolled back to it, as tx.transaction() did.
+  startQuery(tx.execute(sql`SAVEPOINT pt_create_mounts`)).catch(() => {});
   try {
-    await tx.transaction((sp: Tx) => pass(prepared, held, sp));
-    restore();
+    await pass(prepared, held, tx);
+    await restore();
     return { prepared, held };
   } catch (e) {
+    await tx.execute(sql`ROLLBACK TO SAVEPOINT pt_create_mounts`);
     if (!isLockTimeout(e)) throw e;
   }
 
@@ -120,7 +133,7 @@ export async function writeCreateMounts(
       rowed.push({ ...h, vol: null });
     }
   }
-  restore();
+  await restore();
   return { prepared: keep, held: [...held, ...rowed] };
 }
 

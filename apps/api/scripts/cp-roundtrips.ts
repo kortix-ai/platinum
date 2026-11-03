@@ -593,16 +593,21 @@ async function createOnce(label: string, t: Tenant): Promise<Result> {
 //   shape of a Kortix create, minus its sub_path images). Checked: 201, one
 //   sandbox.create whose payload carries both mounts, two volume_mounts rows on
 //   HOST, and the host's report.
-async function createMountsOnce(label: string, t: Tenant): Promise<Result> {
+//
+// create_mounts_opt  the same two mounts as Kortix sends them: each asks for
+//   share "node" and is optional (required: false). Node share is off, as on
+//   prod, so both run private with share_fallback_reason flag_off.
+async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<Result> {
   await resetHost();
   const [a, b] = [await mountedVolume(t), await mountedVolume(t)];
+  const extra = opt ? { share: 'node', required: false } : {};
   const r = await traced(label, () => api.request('/v1/sandboxes', {
     method: 'POST', headers: headers(t),
-    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: { '/data': { volume: a }, '/work': { volume: b } } }),
+    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: { '/data': { volume: a, ...extra }, '/work': { volume: b, ...extra } } }),
   }));
   const id = r.body?.id;
   const cmds = id ? await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
-  const rows = id ? await pg`SELECT volume_id, host_id FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL` as any[] : [];
+  const rows = id ? await pg`SELECT volume_id, host_id, required, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL` as any[] : [];
   const ran = id ? await hostCompletes(id) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   const problems: string[] = [];
@@ -610,14 +615,18 @@ async function createMountsOnce(label: string, t: Tenant): Promise<Result> {
   const mounts = cmds[0]?.payload?.volMounts;
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
   if (rows.length !== 2 || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
+  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
+    problems.push(`optional node-share rows ${JSON.stringify(rows)}`);
+  }
   if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
   fail(label, problems);
   return r;
 }
 
-type Kind = 'start' | 'create' | 'create_mounts';
+type Kind = 'start' | 'create' | 'create_mounts' | 'create_mounts_opt';
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
-  kind === 'start' ? startOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t) : createMountsOnce(label, t);
+  kind === 'start' ? startOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+    : createMountsOnce(label, t, kind === 'create_mounts_opt');
 
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
@@ -656,7 +665,7 @@ let exit = 0;
 try {
   const t0 = performance.now();
   const out: string[] = [];
-  for (const kind of ['start', 'create', 'create_mounts'] as const) {
+  for (const kind of ['start', 'create', 'create_mounts', 'create_mounts_opt'] as const) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));

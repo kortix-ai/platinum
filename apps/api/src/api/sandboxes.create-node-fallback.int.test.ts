@@ -130,3 +130,24 @@ dbTest('share_fallback "refuse" on a node mount that would run private: 409 shar
   const m = body.volume_mounts?.[0];
   expect([m?.share_effective, m?.share_fallback_reason, m?.durability]).toEqual(['private', 'flag_off', 'commit']);
 });
+
+// The same refusal on an OPTIONAL mount holds that mount and boots the rest.
+// While node share is off the refusal is decided with no statement and no
+// savepoint (vol/nodeShare.ts platformOffShareColumns): the create's
+// transaction must still be whole after it, and the other mount written.
+dbTest('share_fallback "refuse" on an optional node mount while node share is off: 201, that mount held, the other boots', async () => {
+  const res = await create({
+    '/req': { volume: VOL, read_only: true },
+    '/opt': { volume: VOL, read_only: true, share: 'node', share_fallback: 'refuse', required: false },
+  });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  const opt = body.volume_mounts.find((m: any) => m.mount_path === '/opt');
+  const req = body.volume_mounts.find((m: any) => m.mount_path === '/req');
+  expect(opt).toMatchObject({ required: false, code: 'share_unavailable' });
+  expect(req).toMatchObject({ required: true, code: null });
+  const rows = await pg!`SELECT mount_path, required FROM volume_mounts WHERE sandbox_id = ${body.id} AND unmounted_at IS NULL ORDER BY mount_path` as any[];
+  expect(rows.map((r) => r.mount_path)).toContain('/req');
+  const [cmd] = await pg!`SELECT payload FROM host_commands WHERE sandbox_id = ${body.id} AND op = 'sandbox.create'` as any[];
+  expect((cmd?.payload?.volMounts ?? []).map((m: any) => m.mountPath)).toEqual(['/req']);
+});
