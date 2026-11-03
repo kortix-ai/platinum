@@ -1,5 +1,6 @@
 // The indexes two background reads stand on (migrations/2026-11-03-sandboxes-deleted-id-index.sql,
-// 2026-11-03-audit-events-action-created-index.sql). On prod each read ran past 5 s on cold pages
+// 2026-11-03-audit-events-action-created-index.sql), and the per-host live counts
+// (2026-11-03-sandboxes-live-host-state-index.sql). On prod each read ran past 5 s on cold pages
 // on a request-pool connection, and every statement queued behind it waited (2026-11-03).
 //
 // The plans are asked with sequential scans off: the test tables are tiny, and the question is
@@ -47,4 +48,17 @@ dbTest('the prewarm read of template commands reads those commands only (host_co
      WHERE c.created_at > NOW() - INTERVAL '2 hours'
        AND (c.op LIKE 'template.%' OR c.op = 'volume.gateway.mkrootfs')`);
   expect(plan).toContain('host_commands_template_ops_created_idx');
+});
+
+dbTest('the live rows per host are indexed with their state (sandboxes_live_host_state_idx)', async () => {
+  // api/cluster.ts GET /hosts counts each host's live sandboxes, and the region roll
+  // planner its running ones, in correlated subqueries. Prod 2026-11-03: 14.5-35 s
+  // (a 503 at the statement timeout) reading ~11k heap rows per host on cold pages.
+  // Which index prod's planner picks is a question of prod's statistics (a near-empty
+  // test table makes every index cost the same); the evidence carries prod's plan.
+  const [idx] = await pg`SELECT indexdef, i.indisvalid FROM pg_indexes x
+                           JOIN pg_index i ON i.indexrelid = to_regclass(x.indexname)
+                          WHERE x.tablename = 'sandboxes' AND x.indexname = 'sandboxes_live_host_state_idx'`;
+  expect(idx?.indisvalid).toBe(true);
+  expect(idx?.indexdef).toContain('USING btree (host_id, state) WHERE (deleted_at IS NULL)');
 });
