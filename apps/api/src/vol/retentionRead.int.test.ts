@@ -78,10 +78,15 @@ dbTest('a slow retention read is waited for once, never re-sent by the hedge', a
     const t0 = Date.now();
     const run = retainVolume(volId, Date.now(), { keepLast: 50, days: 7 });
     await new Promise((r) => setTimeout(r, 600));
+    // Counted while the lock still holds the read: it is then the only
+    // statement in flight. After the COMMIT, retainVolume's pins read is a
+    // top-level read, and over CI's remote database one round trip can outlast
+    // this test's 50 ms hedge: that re-send is the hedge working, not this one.
+    const firedWhileHeld = hedgeStats.fired;
     await held`COMMIT`;
     expect(await run).toBe(0);
     expect(Date.now() - t0).toBeGreaterThanOrEqual(600);
-    expect(hedgeStats.fired).toBe(0);
+    expect(firedWhileHeld).toBe(0);
   } finally {
     await held`ROLLBACK`.catch(() => {});
     held.release();
