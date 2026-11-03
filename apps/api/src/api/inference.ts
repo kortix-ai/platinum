@@ -36,7 +36,7 @@ import { debitEnabledFor } from '../billingFinalize';
 import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
 import { creditGateBlockReason, liveFlags, type GateFlags } from '../billingGate';
-import { namedInferenceAllowed } from '../config';
+import { namedInferenceAllowed, orgMayUseInferenceModel } from '../config';
 import { noteUpstreamUse } from '../inferenceWarm';
 import { breakerAllows, breakerRecord, breakerRelease, breakerState } from '../inferenceBreaker';
 import { suspendedResponse } from '../orgSuspension';
@@ -48,7 +48,8 @@ import { recordInferenceRequest, type Attempt, type AttemptOutcome, type Inferen
 import {
   acquireSlot, routeOrder, selfSteps,
   costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
-  type InferenceModel, type TokenCounts, type UpstreamRequest,
+  AUDIO_MODELS, audioModel, upstreamAuth,
+  type AudioModel, type InferenceModel, type TokenCounts, type UpstreamRequest,
 } from '../inferenceModels';
 
 const upstreamBase = () => (process.env.PT_INFERENCE_UPSTREAM_URL ?? '').replace(/\/+$/, '');
@@ -372,7 +373,7 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 /** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
 // Upstream names that must never reach a caller. Platinum Inference is the
 // provider; which vendor served a request is internal (logged, never returned).
-const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform)\b/gi;
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio)\b/gi;
 export const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
 
 /**
@@ -828,7 +829,9 @@ export function __resetBoxModelsForTest(): void {
 /** OpenAI's model list: the named models, then whatever the GPU box serves. */
 async function listModels(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
-  const named = (auth.role === 'admin' || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
+  const admin = auth.role === 'admin';
+  const named = (admin || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
+    .filter((m) => admin || orgMayUseInferenceModel(auth.orgId, m))
     .filter((m) => selfSteps(m.id).length > 0 || m.chain.some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
     .map((m) => ({
       id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
@@ -836,14 +839,29 @@ async function listModels(c: any): Promise<Response> {
       modalities: { input: m.vision ? ['text', 'image'] : ['text'], output: ['text'] },
       capabilities: { tools: true, reasoning: m.reasoningEfforts.length > 0 },
       reasoning_efforts: m.reasoningEfforts,
-      // Every upstream in every chain is zero-data-retention (inferenceModels.ts):
-      // Morph and Zen by contract, OpenRouter by its ZDR-only pool.
-      zdr: true,
-      data_collection: 'deny',
+      // Every upstream in every public chain is zero-data-retention
+      // (inferenceModels.ts): Morph and Zen by contract, OpenRouter by its
+      // ZDR-only pool. A private model may name its upstream's own (`zdr: false`).
+      zdr: m.zdr !== false,
+      ...(m.zdr !== false ? { data_collection: 'deny' } : {}),
       // USD per 1M tokens.
       pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
+      ...(m.private ? { private: true } : {}),
     }));
-  return c.json({ object: 'list', data: [...boxModels(), ...named] });
+  // Audio models carry no token price, so a token-priced lineup reader (Kortix's
+  // managed models) skips them; their own unit is in `pricing`.
+  const audio = (admin || namedInferenceAllowed(auth.orgId) ? AUDIO_MODELS : [])
+    .filter((m) => admin || orgMayUseInferenceModel(auth.orgId, m))
+    .filter((m) => upstreamAccess(m.upstream))
+    .map((m) => ({
+      id: m.id, object: 'model', owned_by: 'platinum', name: m.name, private: true,
+      modalities: m.kind === 'transcription' ? { input: ['audio'], output: ['text'] } : { input: ['text'], output: ['audio'] },
+      // USD per hour of audio (at least min_seconds a request) or per 1M input characters.
+      pricing: m.kind === 'transcription'
+        ? { audio_hour: m.pricePerHour / 1e6, min_seconds: m.minSeconds }
+        : { characters_million: m.pricePerMillionChars / 1e6 },
+    }));
+  return c.json({ object: 'list', data: [...boxModels(), ...named, ...audio] });
 }
 
 type UsageTotals = { requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
@@ -875,6 +893,8 @@ export async function inferenceUsage(orgId: string, hours: number): Promise<{
     if (cls === 'input_tokens') { a.input_tokens += q; a.inRows += n; }
     else if (cls === 'cached_input_tokens') a.cached_input_tokens += q;
     else if (cls === 'output_tokens') { a.output_tokens += q; a.outRows += n; }
+    // An audio request writes one row (seconds or characters): it counts as one request.
+    else if (cls === 'audio_seconds' || cls === 'tts_mchars') { a.inRows += n; a.outRows += n; }
     a.cost_usd += micros / 1e6;
   };
   const done = ({ inRows, outRows, ...a }: Acc): UsageTotals => ({ ...a, requests: Math.max(inRows, outRows), cost_usd: Number(a.cost_usd.toFixed(9)) });
@@ -899,6 +919,201 @@ export async function inferenceUsage(orgId: string, hours: number): Promise<{
   return { hours, days: Math.round(hours / 24), bucket, totals: done(total), models, series };
 }
 
+// ── Audio: /audio/transcriptions, /audio/speech, /audio/voices ──
+// OpenAI-shaped, private models only (inferenceModels.ts AUDIO_MODELS). One
+// upstream each (Groq, Inworld): no chain to fail over to, so an upstream error
+// is the caller's answer, scrubbed of the vendor's name like every other.
+
+const modelNotFound = (id: string) =>
+  ({ error: { message: `The model ${id.slice(0, 64)} does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
+const badAudioRequest = (message: string) => ({ error: { message, type: 'invalid_request_error', code: 'invalid_request' } });
+const AUDIO_TIMEOUT_MS = 60_000;
+
+/** The audio model a request names, if this org may use it; else the refusal to send. */
+async function admitAudio<K extends AudioModel['kind']>(c: any, auth: AuthCtx, id: unknown, kind: K):
+  Promise<{ model: Extract<AudioModel, { kind: K }>; access: { url: string; key: string } } | Response> {
+  const model = audioModel(id, kind) as Extract<AudioModel, { kind: K }> | undefined;
+  if (!model || (auth.role !== 'admin' && !orgMayUseInferenceModel(auth.orgId, model))) {
+    return c.json(modelNotFound(typeof id === 'string' ? id : ''), 404);
+  }
+  if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
+    return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);
+  }
+  const blocked = await inferenceSpendGate(c, auth, true);
+  if (blocked) return blocked;
+  const access = upstreamAccess(model.upstream);
+  if (!access) return c.json({ error: { message: `${model.id} is not configured`, type: 'upstream_error', code: 'not_configured' } }, 503);
+  noteUpstreamUse(model.upstream);
+  return { model, access };
+}
+
+function meterAudio(auth: AuthCtx, model: AudioModel, quantity: number): void {
+  const line: MeterLine = model.kind === 'transcription'
+    ? { sizeClass: 'audio_seconds', quantity, unitPriceMicros: model.pricePerHour }
+    : { sizeClass: 'tts_mchars', quantity, unitPriceMicros: model.pricePerMillionChars };
+  void meterLines(auth.orgId, auth.userId ?? null, model.id, () => [line], { upstream: model.upstream }).catch((e) =>
+    console.error(`[inference] audio metering failed org=${auth.orgId} model=${model.id}: ${(e as Error)?.message ?? e}`));
+}
+
+/** USD a line costs, as `usage.cost` and x-platinum-cost report it. */
+const audioCostUsd = (model: AudioModel, quantity: number) =>
+  chargeMicros(quantity, model.kind === 'transcription' ? model.pricePerHour : model.pricePerMillionChars,
+    model.kind === 'transcription' ? 'audio_seconds' : 'tts_mchars') / 1e6;
+
+// Whisper on Groq. The upstream always answers verbose_json (its `duration` is
+// what is billed: whole seconds, at least the model's minimum, as Groq bills);
+// the caller gets the format it asked for, with `usage` on the JSON ones.
+async function transcription(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  let form: FormData;
+  try { form = await c.req.raw.formData(); }
+  catch { return c.json(badAudioRequest('expected a multipart/form-data body with `file` and `model`'), 400); }
+  const admitted = await admitAudio(c, auth, form.get('model'), 'transcription');
+  if (admitted instanceof Response) return admitted;
+  const { model, access } = admitted;
+  if (!(form.get('file') instanceof Blob)) return c.json(badAudioRequest('`file` is required'), 400);
+  const wanted = String(form.get('response_format') ?? 'json');
+  if (!['json', 'verbose_json', 'text'].includes(wanted)) return c.json(badAudioRequest('response_format must be json, verbose_json or text'), 400);
+  const out = new FormData();
+  form.forEach((v, k) => { if (k !== 'model' && k !== 'response_format') out.append(k, v); });
+  out.set('model', model.model);
+  out.set('response_format', 'verbose_json');
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/audio/transcriptions`, {
+      method: 'POST', headers: { authorization: upstreamAuth(model.upstream, access.key) }, body: out,
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
+    });
+  } catch {
+    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    const requestError = res.status >= 400 && res.status < 500 && res.status !== 429;
+    return new Response(errorBody(res.status, raw, requestError), { status: res.status, headers: { 'content-type': 'application/json' } });
+  }
+  let j: Record<string, any>;
+  try { j = JSON.parse(raw); } catch { return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } }); }
+  const seconds = Math.max(model.minSeconds, Math.ceil(Number(j.duration) || 0));
+  meterAudio(auth, model, seconds);
+  if (wanted === 'text') return new Response(String(j.text ?? ''), { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  const usage = { type: 'duration', seconds, cost: audioCostUsd(model, seconds) };
+  if (wanted === 'json') return c.json({ text: j.text ?? '', usage });
+  const { x_groq: _vendor, ...verbose } = j;
+  return c.json({ ...verbose, usage });
+}
+
+// Inworld TTS. Its stream is lines of JSON carrying base64 audio; the caller
+// gets the audio itself, streamed: raw 16-bit PCM (mono, `sample_rate`, default
+// 24000) or MP3. Billed per input character once the first audio has come.
+const SPEECH_FORMATS: Record<string, { encoding: string; type: string }> = {
+  pcm: { encoding: 'PCM', type: 'audio/pcm' },
+  mp3: { encoding: 'MP3', type: 'audio/mpeg' },
+};
+const SPEECH_MAX_CHARS = 4_096;
+
+async function speech(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  let body: Record<string, any>;
+  try { body = await c.req.json(); } catch { return c.json(badAudioRequest('expected a JSON body'), 400); }
+  const admitted = await admitAudio(c, auth, body?.model, 'speech');
+  if (admitted instanceof Response) return admitted;
+  const { model, access } = admitted;
+  const input = typeof body.input === 'string' ? body.input : '';
+  if (!input.trim() || input.length > SPEECH_MAX_CHARS) return c.json(badAudioRequest(`input must be 1-${SPEECH_MAX_CHARS} characters`), 400);
+  if (typeof body.voice !== 'string' || !body.voice.trim()) return c.json(badAudioRequest('voice is required'), 400);
+  const format = SPEECH_FORMATS[String(body.response_format ?? 'pcm')];
+  if (!format) return c.json(badAudioRequest('response_format must be pcm or mp3'), 400);
+  const rate = Number(body.sample_rate ?? 24_000);
+  if (!Number.isInteger(rate) || rate < 8_000 || rate > 48_000) return c.json(badAudioRequest('sample_rate must be 8000-48000'), 400);
+  const speed = body.speed === undefined ? 1 : Number(body.speed);
+  if (!(speed >= 0.5 && speed <= 1.5)) return c.json(badAudioRequest('speed must be 0.5-1.5'), 400);
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/tts/v1/voice:stream`, {
+      method: 'POST',
+      headers: { authorization: upstreamAuth(model.upstream, access.key), 'content-type': 'application/json' },
+      body: JSON.stringify({
+        text: input, voiceId: body.voice.trim(), modelId: model.model,
+        audioConfig: { audioEncoding: format.encoding, sampleRateHertz: rate, ...(speed !== 1 ? { speakingRate: speed } : {}) },
+      }),
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
+    });
+  } catch {
+    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
+  if (!res.ok || !res.body) {
+    const raw = await res.text().catch(() => '');
+    const requestError = res.status >= 400 && res.status < 500 && res.status !== 429;
+    return new Response(errorBody(res.status || 502, raw, requestError), { status: res.ok ? 502 : res.status, headers: { 'content-type': 'application/json' } });
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let metered = false;
+  const chunk = (line: string): Uint8Array | undefined => {
+    const m = JSON.parse(line) as { result?: { audioContent?: string }; error?: { message?: string } };
+    if (m.error) throw new Error(scrubUpstreamNames(m.error.message ?? 'speech failed'));
+    const b64 = m.result?.audioContent;
+    if (!b64) return undefined;
+    if (!metered) { metered = true; meterAudio(auth, model, input.length); }
+    return new Uint8Array(Buffer.from(b64, 'base64'));
+  };
+  const audio = new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      for (;;) {
+        const i = buf.indexOf('\n');
+        if (i >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          const bytes = line ? chunk(line) : undefined;
+          if (bytes?.length) return ctl.enqueue(bytes);
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) {
+          const bytes = buf.trim() ? chunk(buf.trim()) : undefined;
+          buf = '';
+          if (bytes?.length) ctl.enqueue(bytes);
+          return ctl.close();
+        }
+        buf += dec.decode(value, { stream: true });
+      }
+    },
+    cancel: () => void reader.cancel().catch(() => {}),
+  });
+  return new Response(audio, { headers: {
+    'content-type': format.type, 'x-platinum-cost': String(audioCostUsd(model, input.length)),
+    ...(format.encoding === 'PCM' ? { 'x-sample-rate': String(rate) } : {}),
+  } });
+}
+
+// The voices a speech model can take: id, name, a few words about it, languages.
+async function voices(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  const model = AUDIO_MODELS.find((m) => m.kind === 'speech' && (auth.role === 'admin' || orgMayUseInferenceModel(auth.orgId, m)));
+  if (!model) return c.json(modelNotFound('speech'), 404);
+  const access = upstreamAccess(model.upstream);
+  if (!access) return c.json({ error: { message: 'speech is not configured', type: 'upstream_error', code: 'not_configured' } }, 503);
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/tts/v1/voices`, {
+      headers: { authorization: upstreamAuth(model.upstream, access.key) },
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(10_000)]),
+    });
+  } catch {
+    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
+  if (!res.ok) return new Response(errorBody(res.status, ''), { status: res.status, headers: { 'content-type': 'application/json' } });
+  const j = (await res.json().catch(() => ({}))) as { voices?: Array<Record<string, any>> };
+  const data = (j.voices ?? []).filter((v) => typeof v?.voiceId === 'string').map((v) => ({
+    id: v.voiceId, name: typeof v.displayName === 'string' ? v.displayName : v.voiceId,
+    description: typeof v.description === 'string' ? v.description : '',
+    languages: Array.isArray(v.languages) ? v.languages : [], tags: Array.isArray(v.tags) ? v.tags : [],
+  }));
+  return c.json({ object: 'list', data });
+}
+
 export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/models', (c) => listModels(c))
   .get('/usage', async (c) => {
@@ -906,6 +1121,10 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const hours = Number(c.req.query('hours')) || (Number(c.req.query('days')) || 30) * 24;
     return c.json(await inferenceUsage(c.get('auth').orgId, Math.min(2160, Math.max(1, Math.floor(hours)))));
   })
+  // Before the catch-all: an audio request never reaches the GPU-box proxy.
+  .post('/audio/transcriptions', (c) => transcription(c))
+  .post('/audio/speech', (c) => speech(c))
+  .get('/audio/voices', (c) => voices(c))
   .all('/*', async (c) => {
     const auth = c.get('auth');
     if (c.req.method === 'POST' && c.req.path.endsWith('/chat/completions')) {
@@ -916,6 +1135,9 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       phases.parse = round1(performance.now() - tEntry);
       const tGate = performance.now();
       const model = inferenceModel(parsed?.model);
+      if (model && auth.role !== 'admin' && !orgMayUseInferenceModel(auth.orgId, model)) {
+        return c.json(modelNotFound(model.id), 404);
+      }
       if (model) {
         if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
           return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);

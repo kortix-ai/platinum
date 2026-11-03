@@ -181,6 +181,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'apps',
   // Named-model inference for one org while flags.inference_enabled is off.
   'inference',
+  // The private inference models one org may list and call (orgMayUseInferenceModel).
+  'inferenceModels',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
@@ -280,6 +282,9 @@ export function validateVolTransferOrgInflight(v: unknown): string | null {
   return null;
 }
 
+// A model id as /v1/inference names it ("qwen3.8-27b", "whisper-large-v3").
+const INFERENCE_MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+
 export function validateOrgOverrides(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT keyed by org id, got ${j(v)}`;
@@ -301,6 +306,12 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'inferenceModels') {
+        if (!Array.isArray(raw) || !raw.every((m) => typeof m === 'string' && INFERENCE_MODEL_ID.test(m))) {
+          return `${at}.inferenceModels must be an array of model ids, got ${j(raw)}`;
+        }
         continue;
       }
       const bad = checkLimitField(at, field, raw);
@@ -2367,6 +2378,28 @@ export function grantedPoolsFrom(map: unknown, orgId: string | null | undefined)
 export function orgGrantedPools(orgId: string | null | undefined): string[] {
   try { return grantedPoolsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
   catch { return []; }
+}
+
+/** The private inference models (inferenceModels.ts, `private: true`) this org
+ *  may list and call: limits.org_overrides[orgId].inferenceModels, e.g.
+ *  {"inferenceModels":["qwen3.8-27b","whisper-large-v3"]}.
+ *
+ *  Same opt-in posture as pools: a private model is served for the orgs it was
+ *  set up for, and a grant nobody wrote is no grant. Absent or malformed = none. */
+export function grantedInferenceModelsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.inferenceModels;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
+}
+
+export function orgGrantedInferenceModels(orgId: string | null | undefined): string[] {
+  try { return grantedInferenceModelsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** A public model is every org's (namedInferenceAllowed still applies); a private one needs the grant. */
+export function orgMayUseInferenceModel(orgId: string | null | undefined, model: { id: string; private?: boolean }): boolean {
+  return !model.private || orgGrantedInferenceModels(orgId).includes(model.id);
 }
 
 /** True when this org may ask for `pool`. No pool and 'general' need no grant. */

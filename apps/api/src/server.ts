@@ -2956,6 +2956,9 @@ const hiddenApiPrefixes = (): string[] => [
   PTXP_ADMIN_PATH,
   // PTXP agent links (api/ptxpAgentLink.ts): private beta, never in the public spec.
   '/v1/ptxp',
+  // Audio inference (api/inference.ts): private models only, granted per org,
+  // so never in the public spec, the docs or the SDKs.
+  '/v1/inference/audio',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
