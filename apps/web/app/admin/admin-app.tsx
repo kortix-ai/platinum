@@ -41,6 +41,7 @@ import {
 import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
 import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
 import { patchOrgOverride } from './org-override-client';
+import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 
 // Heavy tools are fetched only when their view or dialog is opened.
@@ -96,7 +97,7 @@ async function apiFetch(path, _token, opts = {}) {
     credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
   }).then((r) => {
-    if (r.status === 429 || r.status === 403 || r.status === 503) _apiBackoffUntil = Date.now() + 20_000;
+    if (tripsPanelBackoff(r.status, r.headers.get('content-type'))) _apiBackoffUntil = Date.now() + PANEL_BACKOFF_MS;
     return r;
   });
   // Only dedup idempotent GETs (mutations must always run).
