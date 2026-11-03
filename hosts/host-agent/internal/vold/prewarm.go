@@ -52,8 +52,9 @@ type PrewarmReq struct {
 	// mount's boot trace (boottrace.go). Never sent over the API.
 	Blocks []int64 `json:"-"`
 	// BootBlocks: how many of Blocks, the first, are the trace's boot set.
-	// The rest are fetched only while no read on the host waits on a fetch,
-	// so they never compete with what a guest is blocked on.
+	// The rest are fetched only while no read on the host waits on a fetch:
+	// the first one that finds a read waiting skips itself and all after
+	// it, so they never compete with what a guest is blocked on.
 	BootBlocks int `json:"-"`
 }
 
@@ -222,8 +223,8 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	type pickedBlock struct {
 		sha Sha
 		blk int64
-		// yield: fetched only while no read on the host waits on a fetch.
-		yield bool
+		// tail: past a boot trace's boot set (Blocks[BootBlocks:]).
+		tail bool
 	}
 	pick := func(blks []int64) []pickedBlock {
 		var out []pickedBlock
@@ -238,22 +239,10 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		}
 		return out
 	}
-	yieldUntil := time.Now().Add(traceYieldFor)
-	// yield waits while a read on the host waits on a fetch, up to
-	// traceYieldFor for the whole prewarm; past that it reports false and
-	// the block is skipped.
-	yield := func() bool {
-		for d.l1.Waiting.Load() > 0 {
-			if ctx.Err() != nil || time.Now().After(yieldUntil) {
-				return false
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(traceYieldPoll):
-			}
-		}
-		return true
-	}
+	// tailOff: a read on the host waited on a fetch when a tail block came
+	// up, so the rest of the tail is skipped. Nothing waits: the prewarm
+	// ends, and gives back its slot, as soon as the boot set is in.
+	var tailOff atomic.Bool
 	// run fetches order with prewarmParallel workers and returns once every
 	// block is local, failed or skipped. It reports whether all are local.
 	run := func(order []pickedBlock) bool {
@@ -284,7 +273,8 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 						done.Add(1)
 						continue
 					}
-					if order[i].yield && !yield() {
+					if order[i].tail && (tailOff.Load() || d.l1.Waiting.Load() > 0) {
+						tailOff.Store(true)
 						skip.Add(1)
 						continue
 					}

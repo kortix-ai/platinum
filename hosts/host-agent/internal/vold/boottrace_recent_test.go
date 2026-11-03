@@ -205,24 +205,3 @@ func TestBootTraceUsedBootSetPlansEveryMount(t *testing.T) {
 		doc = &next
 	}
 }
-
-// A prefetch fetches its boot set at once, and the blocks past it only while
-// no read on the host waits on a fetch.
-func TestBootTracePrefetchTailYieldsToWaitingReads(t *testing.T) {
-	st := newLatStore(0, 64)
-	m, objs, _ := traceMount(t, 32, st, st.putter())
-	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{
-		Entries: []traceEntry{{Blk: 1, Seen: 0b11}, {Blk: 2, Seen: 0b11}},
-		Fetched: 20, Used: 2, Recent: []int64{10, 11, 12},
-	}))
-	has := func(b int64) bool { return m.d.l1.Has("org", m.ls.Load().base.Blocks[b].String()) }
-	m.d.l1.Waiting.Store(1) // a guest read waiting on its fetch
-	m.startBootTrace()
-	waitTrace(t, "the boot set", func() bool { return has(1) && has(2) })
-	time.Sleep(50 * time.Millisecond)
-	if has(10) || has(11) || has(12) {
-		t.Fatalf("the prefetch fetched past its boot set while a read waited")
-	}
-	m.d.l1.Waiting.Store(0)
-	waitTrace(t, "the rest once no read waits", func() bool { return has(10) && has(11) && has(12) })
-}

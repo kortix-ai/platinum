@@ -51,7 +51,8 @@ package vold
 // up to the larger of the boot set and what the last one saw read, plus
 // traceSlackBlocks (never more than twice what it read plus
 // traceGrowBlocks). The blocks past the boot set are fetched only while no
-// read on the host waits on a fetch. One whose blocks were hardly read (under 1 in traceSkipBelow) makes the
+// read on the host waits on a fetch, and skipped from the first that finds
+// one waiting. One whose blocks were hardly read (under 1 in traceSkipBelow) makes the
 // next mounts skip the prefetch (1, 2, 4 ... traceMaxSkip mounts), while
 // still recording. An unhelpful trace costs one mount's prefetch, not every
 // mount's, and a prefetch the guest uses is never skipped.
@@ -117,9 +118,6 @@ const (
 	// traceSlackBlocks: a prefetch takes at most the larger of its boot set
 	// and what the last prefetch saw read, plus these.
 	traceSlackBlocks = 32
-	// traceYieldFor bounds how long one prefetch's blocks past the boot set
-	// wait for the host's waiting reads to clear before it gives them up.
-	traceYieldFor = 10 * time.Second
 	// traceRecentFirst bounds the recent blocks of a prefetch that has no
 	// feedback yet (the trace was never prefetched): 1 GiB. Once a prefetch
 	// has run, the recent blocks share its limit with the traced ones.
@@ -136,8 +134,6 @@ const (
 	// rest of the prefetch's workers wait, polling every traceUploadPoll.
 	traceUploadWorkers = 4
 	traceUploadPoll    = 50 * time.Millisecond
-	// traceYieldPoll: how often a yielding prefetch block looks again.
-	traceYieldPoll = 2 * time.Millisecond
 	// tracePrefetchTimeout bounds one prefetch.
 	tracePrefetchTimeout = 2 * time.Minute
 )
