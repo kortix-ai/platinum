@@ -69,17 +69,17 @@ export async function writeCreateMounts(
   }
 
   // The pass in a savepoint, so a lock timeout leaves the transaction usable
-  // for the probe below. The savepoint is sent with the pass's statements, not
-  // waited for alone as tx.transaction() does (a round trip in every create
-  // with an optional mount, prod 2026-11-03); on any failure the pass is
-  // rolled back to it, as tx.transaction() did.
-  startQuery(tx.execute(sql`SAVEPOINT pt_create_mounts`)).catch(() => {});
+  // for the probe below. It must be tx.transaction(), not a SAVEPOINT sent by
+  // hand: postgres.js keeps the first failed statement of a scope and throws
+  // it when the scope ends, even when the caller caught it, so a lock timeout
+  // in the spawn's own scope failed the create (optionalMounts.int, "a locked
+  // volume"). Its savepoint goes out right behind the lock_timeout set above
+  // and is answered with it: the two cost one round trip.
   try {
-    await pass(prepared, held, tx);
+    await tx.transaction((sp: Tx) => pass(prepared, held, sp));
     await restore();
     return { prepared, held };
   } catch (e) {
-    await tx.execute(sql`ROLLBACK TO SAVEPOINT pt_create_mounts`);
     if (!isLockTimeout(e)) throw e;
   }
 
