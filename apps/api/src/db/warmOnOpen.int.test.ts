@@ -350,10 +350,12 @@ run('an armed pool warms only while the live cap (limits.db_warm_on_open) is ope
 
 // Ranking (prod 2026-10-31: 296-322 statements eligible, the top 32 by use were
 // polls and heartbeats every connection prepares within seconds anyway).
-async function rtOfFirstRun(sql: ReturnType<typeof postgres>, q: () => Promise<unknown>) {
-  const t0 = performance.now();
-  await q();
-  return (performance.now() - t0) / DELAY_MS;
+/** What the warm-up prepared on this session, read from the server (max: 1, so it is the warmed one).
+ *  Deterministic where a round-trip count is not: CI 2026-11-03 measured a warmed first run at
+ *  1.66 round trips against a 1.6 bound (30 ms per round trip leaves ~18 ms for runner jitter). */
+async function preparedOn(sql: ReturnType<typeof postgres>, like: string): Promise<boolean> {
+  const [r] = await sql.unsafe(`select count(*)::int as n from pg_prepared_statements where statement like $1`, [`%${like}%`]) as any[];
+  return Number(r?.n ?? 0) > 0;
 }
 
 run('a statement used above warm_max_per_min is left to warm itself; one inside the band is warmed', async () => {
@@ -372,9 +374,9 @@ run('a statement used above warm_max_per_min is left to warm itself; one inside 
     expect(warms.length).toBe(1);
     expect(warms[0].eligible).toBe(1);
     expect(warms[0].sent).toBe(1);
-    // The band statement is prepared (one round trip); the hot one is not (describe first: two).
-    expect(await rtOfFirstRun(sql, () => sql`select id from warm_probe where v = ${'x'}`)).toBeLessThan(1.6);
-    expect(await rtOfFirstRun(sql, () => sql`select v from warm_probe where id = ${1}`)).toBeGreaterThan(1.8);
+    // The band statement is prepared on the new session; the hot one is not.
+    expect(await preparedOn(sql, 'select id from warm_probe where v = $1')).toBe(true);
+    expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
   } finally {
     await sql.end({ timeout: 2 });
   }
@@ -395,9 +397,9 @@ run('with a tight cap, a statement run inside a transaction is warmed before a b
     expect(warms.length).toBe(1);
     expect(warms[0].sent).toBe(1);
     expect(warms[0].eligible).toBe(2);
-    // Measured outside a transaction so BEGIN/COMMIT do not blur the count.
-    expect(await rtOfFirstRun(sql, () => sql`select id from warm_probe where v = ${'y'}`)).toBeLessThan(1.6);
-    expect(await rtOfFirstRun(sql, () => sql`select v from warm_probe where id = ${1}`)).toBeGreaterThan(1.8);
+    // The transaction's statement is prepared on the new session; the busier one is not.
+    expect(await preparedOn(sql, 'select id from warm_probe where v = $1')).toBe(true);
+    expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
   } finally {
     await sql.end({ timeout: 2 });
   }
