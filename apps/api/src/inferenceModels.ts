@@ -145,9 +145,11 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // ── Private: granted per org (the Kortix voice), absent for everyone else ──
   // A realtime voice makes several small calls per turn before its first word
   // (end of turn, routing, a quick answer), so time to first token is the
-  // product. Groq serves these at ~80 ms; the public models above answered at a
-  // 716 ms median (deepseek-v4.1-flash, n=5, prod, 2026-11-03). Groq's list
-  // prices (console.groq.com/docs/models, Groq's cache read is half of input).
+  // product. Groq's first token: 165 ms median for qwen/qwen3.8-27b and 96 ms
+  // for openai/gpt-oss-20b (n=10 each, from a Platinum box in eu-west,
+  // 2026-11-03); the fastest public model above, deepseek-v4.1-flash: 716 ms
+  // (n=5, prod, from a client in Belgrade, same day). Groq's list prices
+  // (console.groq.com/docs/models; Groq's cache read is half of input).
   {
     id: 'qwen3.8-27b',
     name: 'Qwen3.8 27B',
