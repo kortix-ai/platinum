@@ -78,7 +78,12 @@ const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_pro
 const ANALYTICS_TTL_MS = 60_000;
 // Display-only fleet counts/history may lag by ten seconds. Live host health,
 // placement limits and regional authentication are always evaluated per request.
-const CAPACITY_HISTORY_TTL_MS = 10_000;
+const CAPACITY_HISTORY_TTL_MS = 60_000;
+/** Past the TTL, serve the last value and refresh in the background for this long (analyticsCache.ts). */
+const CAPACITY_HISTORY_STALE_MS = 30 * 60_000;
+/** top-orgs.json scans every sandbox twice (prod 2026-11-03: past the 30 s statement timeout). */
+const TOP_ORGS_TTL_MS = 5 * 60_000;
+const TOP_ORGS_STALE_MS = 60 * 60_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -1547,7 +1552,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          GROUP BY state
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
       cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
@@ -1559,7 +1564,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND created_at > NOW() - INTERVAL '1 hour'
          ORDER BY created_at DESC, id DESC
          LIMIT 51
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
       cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
@@ -1569,7 +1574,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND created_at > NOW() - INTERVAL '24 hours'
          GROUP BY 1
          ORDER BY 1
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Warm-pool fill rate.
       db.execute(sql`
         SELECT count(*)::int AS n
@@ -1749,7 +1754,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so
   // summing them must never be presented as physically reclaimable disk.
   .get('/top-orgs.json', async (c) => {
-    const rows = await db.execute(sql`
+    const rows = await cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => db.execute(sql`
       WITH sandbox_activity AS (
         SELECT s.org_id,
                COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')      ::int AS running,
@@ -1862,7 +1867,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN region_breakdown r ON r.org_id = COALESCE(s.org_id, t.org_id)
        ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
        LIMIT 100
-    `);
+    `), { staleMs: TOP_ORGS_STALE_MS });
     // Fold the raw per-datacenter running counts up to the public region a user
     // sees (sandboxes.region stores a DC code like nl-ams; publicRegionForDatacenter
     // maps it to eu-west). Summing per public region keeps the strip honest when a

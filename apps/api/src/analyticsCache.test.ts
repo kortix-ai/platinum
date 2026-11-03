@@ -96,3 +96,56 @@ test('a ttl of 0 disables caching without breaking single-flight', async () => {
   await cachedAnalytics('k', 0, fn);
   expect(calls).toBe(2);
 });
+
+// STALE-WHILE-REVALIDATE. Prod 2026-11-03: capacity.json's 13.9 s count sat
+// behind a 10 s TTL, so the first poll after every expiry waited it on the
+// request, and the admin panel stalled the request pool. Within staleMs a
+// caller never waits on a recomputation it does not need to see this instant.
+test('past the TTL but within staleMs: the last value answers at once and one refresh runs behind it', async () => {
+  let calls = 0;
+  let release: () => void = () => {};
+  const fn = async () => {
+    calls++;
+    if (calls > 1) await new Promise<void>((r) => { release = r; });
+    return calls;
+  };
+  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);
+  await sleep(35);
+  const t0 = performance.now();
+  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);   // stale, not blocked
+  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);   // still one refresh
+  expect(performance.now() - t0).toBeLessThan(15);
+  expect(calls).toBe(2);
+  release();
+  await sleep(5);
+  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(2);  // the refresh landed
+  expect(calls).toBe(2);
+});
+
+test('a background refresh that fails keeps the stale value and never throws to the caller', async () => {
+  let calls = 0;
+  const fn = async () => { calls++; if (calls > 1) throw new Error('db down'); return 'old'; };
+  const warn = console.warn; const lines: string[] = []; console.warn = (...a: unknown[]) => { lines.push(a.join(' ')); };
+  try {
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe('old');
+    await sleep(35);
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe('old');
+    await sleep(5);
+    expect(lines.join('\n')).toContain('background refresh of k failed: db down');
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe('old');   // a failure is not cached
+    expect(calls).toBe(3);
+  } finally { console.warn = warn; }
+});
+
+test('past staleMs, or with no staleMs, the caller waits for a fresh value as before', async () => {
+  let calls = 0;
+  const fn = async () => { calls++; return calls; };
+  expect(await cachedAnalytics('a', 10, fn, { staleMs: 20 })).toBe(1);
+  await sleep(35);
+  expect(await cachedAnalytics('a', 10, fn, { staleMs: 20 })).toBe(2);   // too old to serve
+  let n = 0;
+  const g = async () => { n++; return n; };
+  expect(await cachedAnalytics('b', 10, g)).toBe(1);
+  await sleep(25);
+  expect(await cachedAnalytics('b', 10, g)).toBe(2);                     // no staleMs: blocking refresh
+});
