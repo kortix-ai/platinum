@@ -37,7 +37,7 @@ import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
-import { rollupHostCommandCosts } from './internalCosts';
+import { catchUpHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
@@ -193,7 +193,10 @@ export function startBillingSampler(): void {
       // every billing mode.
       if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
         lastInternalCostsAt = Date.now();
-        try { await rollupHostCommandCosts(); } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
+        try {
+          const r = await catchUpHostCommandCosts();
+          if (r.behind) console.log(`[billing] internal-costs behind: through=${r.through} after ${r.steps} steps (${r.commands} commands)`);
+        } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
