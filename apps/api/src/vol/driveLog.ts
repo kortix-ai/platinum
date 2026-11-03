@@ -1136,12 +1136,15 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   // A stream row (no commit) is served only while it carries what a receiver
   // applies it from: there is no commit to read a compacted one from.
   // A row whose commit head held when this mount's sync last brought it to
-  // head is past: the sync applied that change or a newer one. Served to a
-  // receiver whose cursor fell behind (a run deferred, failed or restarted),
-  // it put back a file the writer had since moved or removed, on a mount
-  // the control plane held at head.
-  const mounted = 'mountedCommitId' in row.m ? (row.m.mountedCommitId as string | null) : null;
-  const past = mounted && row.m.subPath === '' ? await commitsHeadHeld(volumeId, mounted, page.filter((r) => r.mountId !== mountId).map((r) => r.commitId)) : null;
+  // head, or was last handed a head to sync to, is past: that sync applied
+  // the change or a newer one, or the mount is behind that head and its
+  // next sync does. Served to a receiver whose cursor fell behind (a run
+  // deferred, failed or restarted), it put back a file the writer had since
+  // moved or removed, on a mount the control plane held at head.
+  const m = row.m as { subPath: string; mountedCommitId?: string | null; syncedHeadSeq?: number | null };
+  const past = m.subPath === '' && (m.mountedCommitId || m.syncedHeadSeq != null)
+    ? await commitsHeadHeld(volumeId, m.mountedCommitId ?? null, m.syncedHeadSeq ?? null, page.filter((r) => r.mountId !== mountId).map((r) => r.commitId))
+    : null;
   const served = (r: Row) => !r.contested && r.mountId !== mountId && (rerooted || !r.commitSubPath || rowSelfContained(r))
     && (r.commitId !== '' || rowSelfContained(r)) && !past?.has(r.commitId);
   let data = 0;
@@ -1166,20 +1169,24 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
 }
 
 /**
- * Of `ids` (log rows' commits), those already in head as of `mountedCommitId`:
- * on head at or before its seq, or merged by a job whose result is. Stream
- * rows (no commit) and commits still on their way are never in it.
+ * Of `ids` (log rows' commits), those head already held at the later of
+ * `mountedCommitId` and head seq `syncedSeq`: on head at or before it, or
+ * merged by a job whose result is. Stream rows (no commit) and commits still
+ * on their way are never in it.
  */
-export async function commitsHeadHeld(volumeId: string, mountedCommitId: string, ids: string[]): Promise<Set<string>> {
+export async function commitsHeadHeld(volumeId: string, mountedCommitId: string | null, syncedSeq: number | null, ids: string[]): Promise<Set<string>> {
   const want = [...new Set(ids.filter((id) => id !== ''))];
   if (!want.length) return new Set();
   const rows = await db.execute(sql`
+    WITH b AS (
+      SELECT GREATEST(COALESCE(${syncedSeq}::bigint, -1),
+                      COALESCE((SELECT seq FROM volume_commits WHERE id = ${mountedCommitId} AND volume_id = ${volumeId} AND on_head), -1)) AS seq)
     SELECT c.id FROM volume_commits c
       LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
       LEFT JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
-      JOIN volume_commits mc ON mc.id = ${mountedCommitId} AND mc.volume_id = ${volumeId} AND mc.on_head
+      CROSS JOIN b
      WHERE c.volume_id = ${volumeId} AND c.id = ANY(${sql.param(want)}::text[])
-       AND COALESCE(CASE WHEN c.on_head THEN c.seq END, r.seq) <= mc.seq
+       AND COALESCE(CASE WHEN c.on_head THEN c.seq END, r.seq) <= b.seq
   `) as Array<{ id: string }>;
   return new Set(rows.map((r) => r.id));
 }

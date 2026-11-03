@@ -116,7 +116,7 @@ dbTest('a receiver whose cursor stalled behind quiet rows gets a volume.logapply
   expect((await sent(stalled.id)).length).toBe(1);
 });
 
-dbTest('a log read skips the rows whose commits head held at the mount\'s synced commit, and still moves past them', async () => {
+dbTest('a log read skips the rows whose commits head held at the mount\'s synced commit or synced head, and still moves past them', async () => {
   const { hostReadDriveLog } = await import('./driveLog');
   const vol = await volume();
   const c1 = await commit(vol, { seq: 1, onHead: true }); // a fast commit
@@ -132,6 +132,8 @@ dbTest('a log read skips the rows whose commits head held at the mount\'s synced
   await pg`UPDATE volume_mounts SET mounted_commit_id = ${h2} WHERE id = ${atH2.id}`;
   const atC1 = await mount(vol, 0);
   await pg`UPDATE volume_mounts SET mounted_commit_id = ${c1} WHERE id = ${atC1.id}`;
+  const handed = await mount(vol, 0); // a sync was handed head 2 and has not reported yet
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${c1}, synced_head_seq = 2 WHERE id = ${handed.id}`;
   const unknown = await mount(vol, 0); // no mounted commit recorded: every row
 
   const read = async (m: string) => {
@@ -141,6 +143,7 @@ dbTest('a log read skips the rows whose commits head held at the mount\'s synced
   };
   expect(await read(atH2.id)).toEqual({ seqs: [5, 6], last: 6 });
   expect(await read(atC1.id)).toEqual({ seqs: [3, 4, 5, 6], last: 6 });
+  expect(await read(handed.id)).toEqual({ seqs: [5, 6], last: 6 });
   expect(await read(unknown.id)).toEqual({ seqs: [1, 2, 3, 4, 5, 6], last: 6 });
   // The hand-over mark moves past the skipped rows too.
   expect(Number((await pg`SELECT drive_log_read_seq FROM volume_mounts WHERE id = ${atH2.id}`)[0].drive_log_read_seq)).toBe(6);
