@@ -3041,7 +3041,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/vol/mounts/:mountId/log', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostReadDriveLog(id, c.req.param('mountId'), { after: c.req.query('after'), limit: c.req.query('limit') });
+    const r = await hostReadDriveLog(id, c.req.param('mountId'), { after: c.req.query('after'), limit: c.req.query('limit'), applied: c.req.query('applied') });
     return c.json(r.body, r.status as any);
   })
   // The in-guest `pt-vol wait` (vol/handoff.ts).

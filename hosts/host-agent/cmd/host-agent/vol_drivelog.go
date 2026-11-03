@@ -487,6 +487,11 @@ type volLogPage struct {
 func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPage, error) {
 	var out volLogPage
 	p := volPath("mounts/%s/log", url.PathEscape(mountID)) + fmt.Sprintf("?after=%d&limit=%d", after, volLogPageSize)
+	if h := volLogAppliedHead(mountID); h != "" {
+		// The head this mount's newest sync applied: the control plane
+		// serves no row whose commit it holds (vol_logsettle.go).
+		p += "&applied=" + url.QueryEscape(h)
+	}
 	cctx, cancel := context.WithTimeout(ctx, volLogReadTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+p, nil)

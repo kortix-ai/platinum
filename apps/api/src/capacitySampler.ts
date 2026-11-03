@@ -94,6 +94,24 @@ export async function backfillCapacitySamples(ex: Exec = db, days = 7): Promise<
   return inserted;
 }
 
+/**
+ * A backfill that failed is not tried again: it would run every planner tick,
+ * forever, because the marker is only written on success. Prod 2026-11-03: a day
+ * of billing_usage_segments (7.9 GB, ~82k segments ending per hour) outlasts the
+ * role's 30 s statement_timeout, and neither the started_at nor the ended_at index
+ * narrows an overlap with a day a week ago, so each try walked the table until it
+ * was cancelled. The samples build up on their own; the plan's window fills in days.
+ */
+async function recordBackfillGaveUp(ex: Exec, e: any): Promise<void> {
+  const error = String(e?.message ?? e).slice(0, 200);
+  console.error(`[capacity] backfill failed, not retried: ${error}; samples accumulate from now on`);
+  await ex.execute(sql`
+    INSERT INTO region_state (key, value, updated_by)
+    VALUES (${BACKFILL_STATE_KEY}, ${JSON.stringify({ at: new Date().toISOString(), failed: true, error })}::jsonb, 'capacity-sampler')
+    ON CONFLICT (key) DO NOTHING
+  `);
+}
+
 /** The capacity plan of every region whose hosts or samples live in this database. */
 export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promise<CapacityPlan[]> {
   const days = DEFAULT_PLAN_PARAMS.windowDays;
@@ -153,7 +171,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
 export async function capacityPlannerTick(ex: Exec = db): Promise<CapacityPlan[] | null> {
   try {
     await sampleCapacity(ex);
-    await backfillCapacitySamples(ex).catch((e) => console.error(`[capacity] backfill failed: ${e?.message ?? e}`));
+    await backfillCapacitySamples(ex).catch((e) => recordBackfillGaveUp(ex, e));
     const plans = await loadCapacityPlans(ex);
     await ex.execute(sql`
       INSERT INTO region_state (key, value, updated_by, updated_at)

@@ -10,6 +10,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
+import { db } from './db/client';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { adminRoute } from './api/admin';
 import { cfgJson, K, patchOrgOverride, setConfig } from './config';
@@ -67,6 +68,26 @@ dbTest('the sampler records allocated use per org and pool; stopped boxes do not
   ]);
   await sampleCapacity();
   expect(Number((await pg!`SELECT count(*)::int AS n FROM capacity_samples WHERE org_id = ${ORG_A}`)[0].n)).toBe(1);
+});
+
+dbTest('a backfill that fails is recorded and not tried again on the next tick', async () => {
+  await pg!`DELETE FROM region_state WHERE key = 'capacity.backfilled_at'`;
+  const real = db.execute.bind(db);
+  let tries = 0;
+  const failing = { execute: (q: any) => {
+    const text = JSON.stringify(q?.queryChunks ?? q);
+    if (text.includes('billing_usage_segments')) { tries++; throw new Error('canceling statement due to statement timeout'); }
+    return real(q);
+  } } as any;
+  const err = console.error; console.error = () => {};
+  try {
+    await capacityPlannerTick(failing);
+    await capacityPlannerTick(failing);
+  } finally { console.error = err; }
+  expect(tries).toBe(1);
+  const [marker] = await pg!`SELECT value FROM region_state WHERE key = 'capacity.backfilled_at'`;
+  expect(marker!.value.failed).toBe(true);
+  expect(marker!.value.error).toContain('statement timeout');
 });
 
 dbTest('the backfill rebuilds past use from compute segments, once, counting an overlapped box once', async () => {

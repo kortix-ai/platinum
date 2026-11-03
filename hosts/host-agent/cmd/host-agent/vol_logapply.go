@@ -143,11 +143,15 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		if handoff || late && !deferred && !gone {
 			go func() { _, _ = volCmdLogApply(context.Background(), p.plain()) }()
 		}
+		// A run that changed the guest, or left entries to the merge, owes
+		// the mount a sync once its log goes quiet (vol_logsettle.go). A
+		// node replica's catch-ups are the control plane's.
 		switch {
 		case gone:
-			volLogMergeSync(p.SandboxID, p.MountID, false)
-		case total["kept"]+total["skipped"]-total["notLive"] > 0 || total["dropped"] > 0:
-			volLogMergeSync(p.SandboxID, p.MountID, true)
+			volLogSettle(p.SandboxID, p.MountID, false)
+		case p.replica():
+		case volLogRunOwesSettle(total):
+			volLogSettle(p.SandboxID, p.MountID, true)
 		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -1490,51 +1494,4 @@ func (g volGuestFS) stageFiles(ctx context.Context, abs []string, items []volSta
 		return nil, fmt.Errorf("guest stage_files: %d answers for %d files", len(r.Results), len(items))
 	}
 	return r.Results, nil
-}
-
-// volLogMergeSyncAfter is how long the log of a mount stays quiet, after a
-// run that left entries to the merge, before the mount is synced (a
-// variable for tests).
-var volLogMergeSyncAfter = 10 * time.Second
-
-var (
-	volLogMergeMu    sync.Mutex
-	volLogMergeSyncs = map[string]*time.Timer{}
-)
-
-// volLogMergeSync syncs the mount once its log has been quiet for
-// volLogMergeSyncAfter after a run that left entries to the merge: kept (the
-// guest held a version the entry's chain did not start from), skipped (two
-// writers, or a version it could not read) or dropped (past what a mount
-// keeps). Each such run starts the wait again; on (false) a mount that
-// ended, the wait is dropped.
-//
-// What the log leaves undone is the sync's to settle, and a sync runs only
-// when head moves: once the writers go quiet, a copy the log placed after
-// the mount's last sync, whose removal (or newer version) the log then did
-// not apply, stayed for good, with the mount at head. The sync commits first,
-// so its diff of that commit against head holds the copy, and it removes or
-// replaces it exactly as it would any other mount's change: only while the
-// guest still holds the copy as committed, never a file the guest wrote.
-func volLogMergeSync(sandboxID, mountID string, on bool) {
-	volLogMergeMu.Lock()
-	defer volLogMergeMu.Unlock()
-	if t := volLogMergeSyncs[mountID]; t != nil {
-		t.Stop()
-		delete(volLogMergeSyncs, mountID)
-	}
-	if !on {
-		return
-	}
-	run := volSyncRetryRun // read here, not when the timer fires
-	var t *time.Timer
-	t = time.AfterFunc(volLogMergeSyncAfter, func() {
-		volLogMergeMu.Lock()
-		if volLogMergeSyncs[mountID] == t {
-			delete(volLogMergeSyncs, mountID)
-		}
-		volLogMergeMu.Unlock()
-		run(sandboxID, mountID)
-	})
-	volLogMergeSyncs[mountID] = t
 }
