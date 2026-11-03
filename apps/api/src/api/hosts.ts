@@ -558,6 +558,13 @@ const HeartbeatBody = z.object({
   // CH's --restore requires to match (family/microarch alone is too coarse:
   // same-microarch SKUs with different clocks die at resume on SetTscKhz).
   cpuModel: z.string().max(128).optional(),
+  // The CPUID registers cloud-hypervisor compares at restore, as this host's
+  // KVM offers them, and the kernel that decides that (cpuFeatures.ts). Stamped
+  // into hosts.metadata; a memory resume is held to hosts that cover its source.
+  // Lenient: a malformed value is dropped, never fails the beat.
+  cpuFeatures: z.record(z.string().max(32), z.number().int().min(0).max(0xffff_ffff))
+    .refine((v) => Object.keys(v).length <= 64).optional().catch(undefined),
+  kernelRelease: z.string().max(128).optional().catch(undefined),
   // Org-secret DELIVERY wire version this agent implements AND has running.
   // The agent reports 0 until hydrateSecretLeases has cleared boot hardening
   // and loaded a sealing identity, because until then it cannot arm anything.
@@ -1913,7 +1920,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1955,6 +1962,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         md.peeringAt = new Date().toISOString();
       }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
+      if (body.cpuFeatures  !== undefined) md.cpuFeatures  = body.cpuFeatures;
+      if (body.kernelRelease !== undefined) md.kernelRelease = body.kernelRelease;
       // Per-VM cgroup isolation. Recorded always; enforced only when
       // PT_REQUIRE_CGROUP_ISOLATION=1 (default off: report first, flip the CP
       // env var after a day of fleet data — flipping back needs no host touch).
@@ -3280,6 +3289,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           context: { synthetic: true },
         });
         console.warn(`[hosts] synthetic CH-death applied: ${u.sandboxId} → failed-start (host=${hostId})`);
+        // A CH that died while it restored a relocated memory resume (the rig
+        // case: CpuidCheckCompatibility, then SIGSYS on the way out). This report
+        // lands before the start's own failure, which then reads as stale, so
+        // the box goes back to the host that kept its copy here
+        // (relocationOrigin.ts).
+        if (dead.prev_state !== 'running') {
+          const { returnToRelocationOrigin } = await import('../relocationOrigin');
+          await returnToRelocationOrigin(u.sandboxId, hostId, u.errorMessage ?? 'host-agent: CH process exited')
+            .catch((e: any) => console.warn(`[hosts] relocation origin of ${u.sandboxId}: ${e?.message ?? e}`));
+        }
       }
       return c.json({ ok: true, synthetic: true, applied: !!dead });
     }
@@ -3534,6 +3553,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
+    // A relocation origin this completion's running transition released (relocationOrigin.ts).
+    let releasedOrigin: { sandboxId: string; origin: string; token: string } | null = null;
     let sandboxStateUpdateCausallyOwned = false;
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
@@ -3831,6 +3852,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // reads as unknown: never as disk-only, and never as an earlier stop's.
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop') {
           stopMemorySaved = stopMemorySavedFromResult(body.result);
+          // The CPU this stop's memory image was taken on: what a memory resume
+          // elsewhere is placed by (cpuFeatures.ts), whatever this host reports
+          // after a later kernel upgrade. Only a stop that captured (its token
+          // is the new stop epoch); an "already stopped" reply leaves the record
+          // of the capture it describes, and a disk-only stop has no image.
+          if (u.snapCaptureToken) {
+            upd.stopCpuFeatures = stopMemorySaved === false ? null
+              : sql`(SELECT metadata->'cpuFeatures' FROM ${hosts} WHERE id = ${hostId})`;
+            upd.stopKernelRelease = stopMemorySaved === false ? null
+              : sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
+          }
           const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
           upd.metadata = stopMemorySaved === null
             ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
@@ -3846,6 +3878,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // upload for that stop lands later. A crash converged to stopped /
         // failed-start then falls back to the stopped_at time fence, as before.
         if (u.state === 'running') upd.snapRefsCaptureToken = sql`'ran:' || ${sandboxes.snapCaptureToken}`;
+        // ...and the record of the CPU that stop's image needs goes with it: a
+        // box that runs again (a cold restore elsewhere included) has no image
+        // until its next stop records one. Kept, it judged the next start by an
+        // image already used and forced a relocation with no refs to move it.
+        if (u.state === 'running') { upd.stopCpuFeatures = null; upd.stopKernelRelease = null; }
+        // Running anywhere, by any op (a start, a resize boot, a restore), ends a
+        // relocation's claim on the host it left: that copy is released after
+        // the commit (relocationOrigin.ts). So does the box going away.
+        if (u.state === 'running' && lockedSandbox?.relocationOriginHostId) {
+          upd.relocationOriginHostId = null;
+          if (lockedSandbox.relocationOriginHostId !== hostId) {
+            releasedOrigin = { sandboxId: u.sandboxId, origin: lockedSandbox.relocationOriginHostId, token: lockedSandbox.snapCaptureToken ?? '' };
+          }
+        }
+        if ((u.state === 'deleted' || u.state === 'archived') && lockedSandbox?.relocationOriginHostId) upd.relocationOriginHostId = null;
         // error_message describes the latest failed transition, not permanent
         // sandbox identity. In particular /start uses a preserved duplicate-IP
         // refusal to avoid the same host on the next retry; once a start works,
@@ -4275,6 +4322,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
         context: { op: origCmd?.op, commandId: origCmd?.id, templateId: fs?.templateId ?? null, errorMessage: body.sandboxStateUpdate.errorMessage },
       });
+    }
+
+    // A memory resume re-placed from another host (relocationOrigin.ts): running
+    // here releases the copy the origin kept; failing here puts the box back on
+    // the origin, stopped, with its memory image.
+    // (Assigned inside the transaction callback, which narrowing cannot see.)
+    const released = releasedOrigin as { sandboxId: string; origin: string; token: string } | null;
+    if (released) {
+      const { cleanupOriginCopy } = await import('../relocationOrigin');
+      await cleanupOriginCopy(released.sandboxId, hostId, released.origin, released.token);
+    }
+    if (origCmd?.op === 'sandbox.start' && origCmd.sandboxId && sandboxStateUpdateCausallyOwned
+        && body.sandboxStateUpdate?.sandboxId === origCmd.sandboxId && body.sandboxStateUpdate.state === 'failed-start') {
+      const { returnToRelocationOrigin } = await import('../relocationOrigin');
+      await returnToRelocationOrigin(origCmd.sandboxId, hostId,
+        body.sandboxStateUpdate.errorMessage ?? body.errorMessage ?? null)
+        .catch((e: any) => console.warn(`[hosts] relocation origin of ${origCmd.sandboxId}: ${e?.message ?? e}`));
     }
 
     // Audit + webhook fire AFTER tx commits — they're best-effort side
@@ -5941,6 +6005,12 @@ export async function keepableJailDirs(dirs: string[], id: string): Promise<Set<
                -- migrateSandbox; without this clause the target's heartbeat
                -- reaps the half-rsynced jaildir mid-transfer.
                OR state = 'migrating'
+               -- A memory resume re-placed onto another host: the host it left
+               -- keeps its copy until the new host reports it running, so a
+               -- restore that fails there can come back here
+               -- (relocationOrigin.ts). Without this the first beat after the
+               -- host_id flip deleted it (rig 2026-11-02).
+               OR (relocation_origin_host_id = ${id} AND state NOT IN ('deleted', 'archived'))
              )
            UNION
           SELECT id FROM ${sandboxes}

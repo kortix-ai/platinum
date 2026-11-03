@@ -29,6 +29,7 @@ import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
+import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
@@ -1477,6 +1478,32 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         price_per_hour_usd: Number(h.price_per_hour_cents) / 100,
         lifetime_cost_usd: Number(h.lifetime_cost_cents) / 100,
       })),
+    });
+  })
+
+  // Capacity PLAN — the demand side next to /capacity.json's supply side: every
+  // active org's tier, cap and 7-day use, the sum of the caps sold against the
+  // hosts that exist, and how many hosts of which shape to buy (capacityPlan.ts).
+  // Computed live from this region's capacity_samples; ?regions=all asks every
+  // region, because org pools are enforced and planned per region.
+  .get('/capacity-plan.json', async (c) => {
+    const [plans, peers] = await Promise.all([
+      loadCapacityPlans(db),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, (body: any) => {
+            if (!Array.isArray(body?.plans) || !body.plans.every((p: any) => p && typeof p.region === 'string' && Array.isArray(p.pools) && Array.isArray(p.orgs))) {
+              throw new Error('invalid regional capacity plan');
+            }
+            return body.plans;
+          })
+        : Promise.resolve([]),
+    ]);
+    const seen = new Set(plans.map((p) => p.region));
+    const merged = [...plans];
+    for (const r of peers) if (r.ok) for (const p of r.rows as any[]) if (!seen.has(p.region)) { seen.add(p.region); merged.push(p); }
+    return c.json({
+      plans: merged,
+      unavailableRegions: peers.filter((r) => !r.ok).map((r) => ({ region: r.region, error: r.error ?? 'unknown' })),
     });
   })
 

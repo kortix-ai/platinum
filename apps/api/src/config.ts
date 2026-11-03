@@ -574,6 +574,12 @@ export function projectedPolicyValue(key: string): PolicyValue | undefined {
  */
 export const BILLING_POLICY_VERSION = 1;
 
+/** A positive integer from the environment, else `d`. An org pool default of 0 would read as no cap. */
+function positiveIntEnv(name: string, d: number): number {
+  const n = parseInt(process.env[name] ?? '', 10);
+  return Number.isSafeInteger(n) && n > 0 ? n : d;
+}
+
 export const REGISTRY: Record<string, CfgDef> = {
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
@@ -947,14 +953,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   // the default free-tier allowance. Kept at 5 to match the intent already
   // written there; raise per deployment rather than per user.
   'limits.max_orgs_per_user': { type: 'number', default: parseInt(process.env.PT_MAX_ORGS_PER_USER ?? '5'), min: 1, max: 1000, category: 'limits', description: 'Max LIVE organizations a single user may OWN (deleted orgs do not count, so deleting one frees a slot). Enforced on POST /v1/auth/orgs; platform admins are exempt. Orgs a user merely belongs to are never counted.' },
-  // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM summed across all of an
-  // org's currently-allocated (running/starting/provisioning) sandboxes, the Daytona
-  // model. 0 = UNLIMITED (the default, so this is a no-op until a tier/override sets a
-  // ceiling). Enforced in the spawn advisory lock + resize + start. Stopped/archived
-  // sandboxes free the pool (they free host CPU/RAM), matching per-host cpu_allocated.
-  'limits.org_max_total_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '32'),     min: 0, max: 1_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes for an unassigned org. 0 = unlimited (enterprise). Per-tier via limits.tiers[tier].maxTotalCpu.' },
-  'limits.org_max_total_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '65536'), min: 0, max: 1_000_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
-  'limits.org_max_total_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_DISK_GB ?? '320'), min: 0, max: 10_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE disk pool (GB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
+  // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM / disk summed across all
+  // of an org's allocated (running/starting/provisioning) sandboxes, the Daytona
+  // model. ALWAYS FINITE: there is no unlimited org (orgPoolLimits). These are the
+  // last fallback when neither the org nor its tier names a positive value.
+  // Enforced at create admission (sandbox_spawn_admit_pool), resize and start.
+  // Stopped/archived sandboxes free the pool, matching per-host cpu_allocated.
+  //
+  // Prod 2026-11-02: three orgs sat on tiers whose pool was 0 = "unlimited". One
+  // of them spilled 1.3 TB of CI runners onto the shared fleet and every 12 GB
+  // create of another org was refused for four hours.
+  'limits.org_max_total_cpu':     { type: 'number', default: positiveIntEnv('PT_ORG_MAX_TOTAL_CPU', 32),        min: 1, max: 1_000_000, category: 'limits', description: 'Default per-org AGGREGATE vCPU pool: max total vCPU across all allocated sandboxes, for an org whose tier names none. Always finite. Per-tier via limits.tiers[tier].maxTotalCpu.' },
+  'limits.org_max_total_ram_mb':  { type: 'number', default: positiveIntEnv('PT_ORG_MAX_TOTAL_RAM_MB', 65536),  min: 1, max: 1_000_000_000, category: 'limits', description: 'Default per-org AGGREGATE RAM pool (MB) across all allocated sandboxes, for an org whose tier names none. Always finite. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
+  'limits.org_max_total_disk_gb': { type: 'number', default: positiveIntEnv('PT_ORG_MAX_TOTAL_DISK_GB', 320),   min: 1, max: 10_000_000, category: 'limits', description: 'Default per-org AGGREGATE disk pool (GB) across all allocated sandboxes, for an org whose tier names none. Always finite. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
   // Per-org cap on BACKGROUND heavy ops in flight fleet-wide (archive, backup,
   // unarchive, fetch_snap, migrate, transfer). One org auto-archiving/rebalancing
   // its whole fleet used to enqueue these UNBOUNDED per org — they do not count
@@ -982,13 +993,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.vol_file_org_rate': { type: 'json', default: {}, validate: validateVolFileOrgRate, category: 'limits', description: 'Live throttle on the /v1 volume file API per org, in requests per second: {"<orgId>": 2, "*": 0}. "*" applies to orgs not listed; absent or 0 means no limit. Over the rate a request gets 429 with Retry-After. Burst is 2 s of rate. In-memory per CP process. The lever for one tenant flooding volume files (prod 2026-10-30).' },
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
+  // NO ORG MAY TAKE THE REGION DOWN, whatever its tier says (prod 2026-11-02:
+  // one org's pool, sized in isolation, filled the shared fleet and starved
+  // every other org for four hours). An org's EFFECTIVE pool is the smaller of
+  // its configured pool and this share of the region's placeable supply (ready
+  // hosts x allocation ratios), and never less than one host. Applies to every
+  // org, internal ones included, on every path that allocates compute.
+  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM and disk that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
   // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
   // on sbx-spawn:<org>:<region> (api/sandboxes.ts), which SERIALIZES same-org
   // same-region creates — the measured source of create-pickup p90 for one
-  // high-volume unlimited-pool org. For such an org the lock guards nothing
-  // (see shouldSkipSpawnLock / the create-tx comment), which is exactly why
-  // the admin path already skips it.
-  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot, the per-org in-flight cap by sandbox_spawn_admit() (spawnInflightGate.ts: one short admission statement before the create tx, not the lock). That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  // high-volume org. The key keeps its historical name: it once applied only to
+  // orgs with an unlimited pool, and there are none now (orgPoolLimits).
+  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create, for every org. OFF (default) = every non-admin create takes the lock — FAIL-SAFE. With the lock skipped, the two counts it protected are admitted before the create transaction instead, atomically, by one short statement (sandbox_spawn_admit_pool, spawnInflightGate.ts): the in-flight cap and the org\'s aggregate CPU/RAM/disk pool. Name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts. After enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
@@ -1019,10 +1036,13 @@ export const REGISTRY: Record<string, CfgDef> = {
     t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 },
     t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
     pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
-    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
-    // Manual top tier (never on the auto-ladder). Compute as enterprise; its
-    // volume bundle (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
-    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
+    // Every tier has a FINITE aggregate pool. An org that needs more gets a
+    // larger custom tier or explicit numbers, sized against the fleet on the
+    // admin Capacity page — never "unlimited".
+    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000 },
+    // Manual top tier (never on the auto-ladder). Its volume bundle
+    // (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
+    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 1024, maxTotalRamMb: 2097152, maxTotalDiskGb: 32000 },
   }, validate: validateTiers, category: 'limits', description: 'Named resource tiers: per-sandbox and aggregate compute caps plus inflight/template/sandbox counts.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
@@ -1300,6 +1320,7 @@ export const K = {
   VOL_TRANSFER_ORG_INFLIGHT: 'limits.vol_transfer_org_inflight_bytes',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
+  ORG_MAX_FLEET_SHARE_PCT: 'limits.org_max_fleet_share_pct',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
@@ -1686,6 +1707,14 @@ function resolveOrgEntry(orgId: string): any {
   return manual;                                               // orthogonal-only manual, or nothing
 }
 
+/** The tier name an org resolves to (manual or auto), or null for the defaults. Never throws. */
+export function orgTierName(orgId: string): string | null {
+  try {
+    const t = resolveOrgEntry(orgId)?.tier;
+    return typeof t === 'string' && t ? t : null;
+  } catch { return null; }
+}
+
 // Is an org auto-MANAGED by the tier engine? Yes unless a manual override
 // expresses a tier/limit. Fail-safe: any error → treat as manual (engine skips).
 export function orgIsAutoManaged(orgId: string): boolean {
@@ -1728,17 +1757,16 @@ export function orgLimits(orgId: string): { inflight: number; templates: number;
 // The number of sandboxes an org can run is already bounded by the aggregate resource
 // POOL ÷ the per-sandbox MIN floor: with a 1 vCPU / 256 MB / 1 GB minimum and a free
 // pool of 32 vCPU / 64 GiB / 320 GB, that's min(32, 256, 320) = 32 smallest sandboxes.
-// The BINDING dimension wins. Returns null = UNLIMITED (pool unlimited on every
-// dimension, e.g. enterprise) — the box is then bounded only by physical host capacity.
+// The BINDING dimension wins. Always finite: every org pool is (orgPoolLimits).
 // Display-only: creation is gated by the pool + per-sandbox size, never by this number.
-export function orgMaxSandboxes(orgId: string): number | null {
+export function orgMaxSandboxes(orgId: string): number {
   const pool = orgPoolLimits(orgId);
   const min = sandboxSpecMin();
-  const cands: number[] = [];
-  if (pool.maxTotalCpu    > 0) cands.push(Math.floor(pool.maxTotalCpu    / Math.max(1, min.cpu)));
-  if (pool.maxTotalRamMb  > 0) cands.push(Math.floor(pool.maxTotalRamMb  / Math.max(1, min.ramMb)));
-  if (pool.maxTotalDiskGb > 0) cands.push(Math.floor(pool.maxTotalDiskGb / Math.max(1, min.diskGb)));
-  if (cands.length === 0) return null;          // pool unlimited on all dimensions
+  const cands = [
+    Math.floor(pool.maxTotalCpu    / Math.max(1, min.cpu)),
+    Math.floor(pool.maxTotalRamMb  / Math.max(1, min.ramMb)),
+    Math.floor(pool.maxTotalDiskGb / Math.max(1, min.diskGb)),
+  ];
   return Math.max(1, Math.min(...cands));
 }
 
@@ -1817,61 +1845,84 @@ export function orgTemplateSizeCapMb(orgId: string): number {
   } catch { return def; }
 }
 
-// Per-ORG AGGREGATE resource pool (Daytona model): the max TOTAL vCPU / RAM an org may
-// have RUNNING at once, summed across all its allocated sandboxes. Same resolution as
-// orgLimits/orgSpecLimits (explicit override > tier > default). A returned 0 means
-// UNLIMITED (no pool cap) — the default, and what enterprise resolves to, so Kortix is
-// never gated. Unlike the spec/count caps a per-field 0 is a MEANINGFUL value here
-// (unlimited), so the pick() treats a finite >= 0 override/tier value as authoritative
-// (0 = "explicitly unlimited") and only falls through when the field is absent/NaN.
-// Never throws: a malformed map/tier yields the defaults.
-export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number } {
-  const def = {
-    maxTotalCpu:    cfgNumber(K.ORG_MAX_TOTAL_CPU),
-    maxTotalRamMb:  cfgNumber(K.ORG_MAX_TOTAL_RAM_MB),
-    maxTotalDiskGb: cfgNumber(K.ORG_MAX_TOTAL_DISK_GB),
-  };
-  try {
-    type OvEntry = { tier?: string; maxTotalCpu?: number; maxTotalRamMb?: number; maxTotalDiskGb?: number };
-    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
-    if (!o) return def;
-    const base = tierBundle(o.tier) as OvEntry;
-    // 0 is a valid value (unlimited), so accept any finite >= 0; absent → fall through.
-    const pick = (k: 'maxTotalCpu' | 'maxTotalRamMb' | 'maxTotalDiskGb'): number => {
-      const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit >= 0) return explicit;
-      const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
-      return def[k];
-    };
-    return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
-  } catch { return def; }
+// Per-ORG AGGREGATE resource pool (Daytona model): the max TOTAL vCPU / RAM / disk
+// an org may hold allocated at once, summed across its sandboxes.
+//
+// ALWAYS FINITE. There is no unlimited org, by construction: for each field the
+// first POSITIVE value wins, in this order —
+//   1. the org's explicit override (limits.org_overrides[org].maxTotal*),
+//   2. its tier as stored (limits.tiers[tier]),
+//   3. that tier's bundle in the code registry (so a stored legacy 0 on
+//      `enterprise` resolves to the registry's finite enterprise pool, not to
+//      the small global default),
+//   4. the global default (limits.org_max_total_*, min 1).
+// A 0, a negative, an absent or a non-numeric value at any layer is skipped.
+// Writes refuse a 0 (unlimitedPoolWriteError); migration 0169 rewrote the 0s
+// stored before this rule. Prod 2026-11-02: three orgs resolved to 0 =
+// "unlimited", and one of them took 1.3 TB of the shared fleet.
+export const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
+export type PoolField = typeof POOL_FIELDS[number];
+export type PoolLimits = { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
+
+const POOL_DEFAULT_KEY: Record<PoolField, string> = {
+  maxTotalCpu: K.ORG_MAX_TOTAL_CPU, maxTotalRamMb: K.ORG_MAX_TOTAL_RAM_MB, maxTotalDiskGb: K.ORG_MAX_TOTAL_DISK_GB,
+};
+
+const positive = (v: unknown): number | null => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+};
+
+/** The pool a TIER NAME grants for one field: stored tier, registry tier, global default. Always >= 1. */
+export function tierPoolCap(tier: unknown, field: PoolField): number {
+  const name = typeof tier === 'string' && tier ? tier : null;
+  if (name) {
+    let stored: unknown;
+    try { stored = (cfgJson<Record<string, any>>(K.TIERS) || {})[name]?.[field]; } catch { stored = undefined; }
+    const fromStored = positive(stored);
+    if (fromStored) return fromStored;
+    const fromRegistry = positive((REGISTRY[K.TIERS]?.default as Record<string, any> | undefined)?.[name]?.[field]);
+    if (fromRegistry) return fromRegistry;
+  }
+  return positive(cfgNumber(POOL_DEFAULT_KEY[field]))
+    ?? positive(REGISTRY[POOL_DEFAULT_KEY[field]]?.default) ?? 1;
 }
 
-// A pool is UNLIMITED when every aggregate dimension is <= 0 (0 = "explicitly
-// unlimited"). This is the EXACT short-circuit poolViolation() keys its no-op on
-// (api/sandboxes.ts), factored out so the spawn-lock skip decision below reuses
-// the SAME predicate rather than re-deriving it. Pure; never throws.
-export function poolIsUnlimited(cap: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number }): boolean {
-  return cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0 && cap.maxTotalDiskGb <= 0;
+export function orgPoolLimits(orgId: string): PoolLimits {
+  let o: { tier?: string } & Partial<Record<PoolField, unknown>> = {};
+  try { o = (resolveOrgEntry(orgId) as typeof o | undefined) ?? {}; } catch { o = {}; }
+  const pick = (k: PoolField): number => positive(o[k]) ?? tierPoolCap(o.tier, k);
+  return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
 }
 
-// True when THIS org's aggregate resource pool is unlimited on every dimension
-// (enterprise/default → never gated, e.g. Kortix). Same resolution as everything
-// pool-related: explicit override > named tier > global default (orgPoolLimits).
-export function orgPoolUnlimited(orgId: string): boolean {
-  return poolIsUnlimited(orgPoolLimits(orgId));
+/**
+ * Why a write would make an org pool unlimited, or null. The load-time
+ * validators accept a stored 0 on purpose (a failing validator drops the whole
+ * key, every org's limits with it); the WRITE paths refuse one, so no operator
+ * and no API can set "unlimited" again.
+ */
+export function unlimitedPoolWriteError(at: string, entry: unknown): string | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  for (const f of POOL_FIELDS) {
+    if (!Object.hasOwn(entry, f)) continue;
+    const v = (entry as Record<string, unknown>)[f];
+    if (positive(v) === null) {
+      return `${at}.${f} must be a positive integer: Platinum has no unlimited pool. Size it on the admin Capacity page, got ${JSON.stringify(v)}`;
+    }
+  }
+  return null;
 }
 
 // Create-path spawn-lock skip decision. The per-org/region advisory lock on the
-// create tx only SERIALIZES same-org same-region creates; for an unlimited-pool
-// org it guards nothing — poolViolation is a no-op (orgPoolUnlimited), name and
+// create tx SERIALIZES same-org same-region creates. With the flag on, no org
+// takes it: the two counts it protected — the in-flight cap and the aggregate
+// pool — are admitted before the transaction by sandbox_spawn_admit_pool
+// (spawnInflightGate.ts), one short atomic statement per create. Name and
 // vsock-cid uniqueness are backstopped by unique indexes with a post-tx 409/503,
-// and host capacity by schedule()'s SELECT..FOR UPDATE — which is exactly why the
-// admin path already skips it. Behind a FAIL-SAFE flag (default OFF = always lock):
-// ON lets an unlimited-pool org's same-region creates stop serializing, the fix
-// for that org's create-pickup tail. Finite-pool orgs are NEVER affected. The
-// caller still gates admins separately and still runs poolViolation regardless.
-export function shouldSkipSpawnLock(orgId: string): boolean {
-  return cfgBool(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS) && orgPoolUnlimited(orgId);
+// host capacity by schedule()'s SELECT..FOR UPDATE. The caller still gates
+// admins separately. FAIL-SAFE flag (default OFF = always lock).
+export function shouldSkipSpawnLock(_orgId: string): boolean {
+  return cfgBool(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS);
 }
 
 // Per-sandbox FLOOR (global, boot-safety) — the smallest cpu/ram/disk a sandbox may be.
@@ -2405,6 +2456,8 @@ export async function patchOrgOverride(
   for (const [field, value] of Object.entries(set)) {
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
   }
+  const unlimited = unlimitedPoolWriteError('set', set);
+  if (unlimited) throw new Error(unlimited);
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the
   // regional client, and the only one a test caught rather than a reader: from a
@@ -2781,6 +2834,12 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
+  if (key === K.TIERS && value && typeof value === 'object') {
+    for (const [name, bundle] of Object.entries(value as Record<string, unknown>)) {
+      const unlimited = unlimitedPoolWriteError(`tiers[${JSON.stringify(name)}]`, bundle);
+      if (unlimited) throw new Error(`invalid value for ${key}: ${unlimited}`);
+    }
+  }
   if (key === K.BILLING_MODE) {
     const r = await setBillingMode(value as BillingMode, updatedBy);
     return { old: r.old, value: r.value };

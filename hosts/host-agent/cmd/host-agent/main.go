@@ -1819,6 +1819,14 @@ func heartbeatLoop(ctx context.Context) {
 		if hostCpuModel != "" {
 			body["cpuModel"] = hostCpuModel
 		}
+		// What a memory snapshot taken here needs from its restore host, and
+		// the kernel that decides it (cpu_features.go). Omitted when unknown.
+		if f := hostCPUFeatures(); len(f) > 0 {
+			body["cpuFeatures"] = f
+		}
+		if rel := hostKernelRelease(); rel != "" {
+			body["kernelRelease"] = rel
+		}
 		// Whether this host's CH skips snapshot holes on prefault (see
 		// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
 		// after the agent restarts, and the fleet view shows which hosts lag.

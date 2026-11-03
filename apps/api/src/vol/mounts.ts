@@ -1620,7 +1620,8 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     ...(row.mountPath === '/' ? { root: true } : {}),
     ...(row.required === false && row.mountPath !== '/' && !exclusive ? { optional: true } : {}),
     ...(exclusive ? { exclusive: true } : {}),
-    ...(!row.readOnly && syncMode === 'drive' && !exclusive ? { drive: true } : {}),
+    // Never a root disk: it is the volume's one writer, never synced or merged.
+    ...(!row.readOnly && syncMode === 'drive' && !exclusive && row.mountPath !== '/' ? { drive: true } : {}),
   };
 }
 

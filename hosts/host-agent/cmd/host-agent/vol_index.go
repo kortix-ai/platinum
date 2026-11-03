@@ -251,8 +251,8 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	_, lfErr := fs.Stat(volimg.LostFound)
 	res = vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
-	if base != nil && len(r.Adopt) > 0 {
-		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
+	if base != nil {
+		res.ForeignOnly, res.FoldersOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt, r.Drive)
 	}
 	res.Unchanged = base != nil && len(ops) == 0 && len(removed) == 0
 	if r.Files {
@@ -469,12 +469,26 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 }
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
-// nothing of the mount's own: every file or link carries another commit's
-// vid (a copy a sync or the change log brought in, still as it was left), a
-// removal is one recorded as head's (Gone) or the old row of a path an
-// adopted copy replaced, and a directory changed only in its times, size or
-// link count (its children moved). Anything else, or no changes, is false.
-func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
+// nothing of the mount's own: every file, link or directory carries another
+// commit's vid (a copy a sync or the change log brought in, still as it was
+// left; a folder a sync or the log made, adopted by its inode), a removal is
+// one recorded as head's (Gone) or the old row of a path an adopted copy
+// replaced, and a directory of the mount's own changed only in its times,
+// size or link count (its children moved). It needs at least one such copy
+// or removal; no changes is never foreign-only.
+//
+// A drive mount's delta of its own folders' times alone qualifies too
+// (foldersOnly): a sync or a change-log batch stages its copies beside their
+// paths before it records and renames them, so a commit taken in between
+// holds only the folders those temp files moved (the temp files are never
+// indexed). Merged, such a commit changes nothing at head (a drive merge
+// skips a folder whose times alone moved), yet as a queued job it held up
+// the mount's next foreign-only commit behind it. It holds no copy, though:
+// a guest's temp file made and removed between two commits looks the same,
+// so the control plane still takes it onto head when its base is head
+// (a lone writer stays on the fast path). A git-mode merge can bring such a
+// folder back where head removed it, so it is not foreign-only there.
+func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry, drive bool) (foreignOnly, foldersOnly bool) {
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}
 	for _, a := range adopt {
@@ -488,36 +502,39 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			foreignPut[op.Entry.Path] = true
 		}
 	}
-	files := 0
+	foreign := 0
 	for _, op := range ops {
 		if op.Del {
 			if !gone[op.Path] && !foreignPut[op.Path] {
-				return false
+				return false, false
 			}
-			files++
+			foreign++
 			continue
 		}
 		e := op.Entry
 		if e == nil {
-			return false
-		}
-		if e.Type != volimg.TypeDir {
-			if e.Vid == own {
-				return false
-			}
-			files++
-			continue
+			return false, false
 		}
 		if e.Vid != own {
-			continue // a directory a copy brought in, adopted by its inode
+			foreign++ // a copy, or a folder a sync or the log made
+			continue
+		}
+		if e.Type != volimg.TypeDir {
+			return false, false
 		}
 		b, ok, err := base.Lookup(ctx, e.Path)
 		if err != nil || !ok || b.Type != volimg.TypeDir || b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID ||
 			b.Ino != e.Ino || b.Igen != e.Igen || !bytes.Equal(b.Xattrs, e.Xattrs) {
-			return false
+			return false, false
 		}
 	}
-	return files > 0
+	if foreign > 0 {
+		return true, false
+	}
+	if drive && len(ops) > 0 {
+		return true, true
+	}
+	return false, false
 }
 
 // volChangedFiles lists the regular files an index delta writes, with their

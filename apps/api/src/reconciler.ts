@@ -5046,7 +5046,10 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // NULL started_at and repeats that over-bill on every later cycle.
         // The guest ran: the stop epoch the snap refs were bound to is consumed
         // (same 'ran:' marker as the host-reported running transition, hosts.ts).
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token WHERE id=${id} AND state IN ('starting','resuming')`);
+        // A relocation's origin copy is no longer a fallback either: the next
+        // heartbeat there reaps it (relocationOrigin.ts). Nor is the image's CPU
+        // record: that image is used (cpuFeatures.ts).
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token, relocation_origin_host_id=NULL, stop_cpu_features=NULL, stop_kernel_release=NULL WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'
