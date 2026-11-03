@@ -132,7 +132,8 @@ func volSyncAtHead(mountID string, start time.Time) {
 
 // volLogDropSuperseded forgets the change-log entries a mount's runs read and
 // put off (volLogPending) that were appended before start, once a sync that
-// started at start left the mount at head. Each is in that head, or on its
+// started at start applied its head (at head, or behind only on paths the log
+// or the guest holds newer). Each is in that head, or on its
 // way there through a merge whose head move syncs the mount again; applied
 // later, by a run that caught up minutes after, it only put back what the
 // writer had since changed (a file it moved or removed). It returns how many

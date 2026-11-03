@@ -135,12 +135,18 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	for pass := 1; ; pass++ {
 		start := time.Now()
 		res, err = volSync(ctx, p.SandboxID, p.MountID)
-		if err == nil && res["mountedCommitId"] != nil && res["behind"] == nil && res["partial"] == nil && res["headCommitId"] == nil {
-			// At head, with everything the change log did before start in
-			// the commit it diffed (vol_logsettle.go).
-			volSyncAtHead(p.MountID, start)
+		if err == nil && res["partial"] == nil && res["headCommitId"] == nil && (res["mountedCommitId"] != nil || res["behind"] != nil) {
+			// Head's changes are in, but for paths the log or the guest holds
+			// newer (behind): what the log put off from before start is
+			// head's already, or comes with the next head move
+			// (vol_logsettle.go).
 			if n := volLogDropSuperseded(p.MountID, start); n > 0 {
-				log.Printf("[host-agent] %s: volume.sync %s at head: dropped %d change-log entries it put off from before the sync", p.SandboxID, p.MountID, n)
+				log.Printf("[host-agent] %s: volume.sync %s: dropped %d change-log entries put off from before the sync", p.SandboxID, p.MountID, n)
+			}
+			if res["behind"] == nil {
+				// At head, with everything the log did before start in the
+				// commit it diffed.
+				volSyncAtHead(p.MountID, start)
 			}
 		}
 		volSyncMu.Lock()
