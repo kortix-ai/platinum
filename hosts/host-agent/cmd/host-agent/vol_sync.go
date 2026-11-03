@@ -731,7 +731,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	steps.mark("diff")
 	// Paths the drive change log brought further than head has yet.
 	changes, logHeld := volLogHoldBack(mountID, changes, volLogHoldClock(time.Now(), hr.Behind))
-	changes = volDropDirTimes(changes)
+	remade := volLogRemadeFolders(changes, mi.LogApplied)
+	changes = volDropDirTimes(changes, remade)
 	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
 		volSyncApplied(out, h.CommitID, hr.Behind)
@@ -941,6 +942,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	var copied []string
 	copiedAs := map[string]*volimg.Entry{}
 	gone := volGoneDirs(writes, locals)
+	for p := range remade {
+		delete(gone, p) // the log's removal of an older folder: head's is made
+	}
 	execs := 0 // guest calls since the last yield
 	for _, ch := range writes {
 		e := ch.M
@@ -2295,6 +2299,42 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 // each at its commit (B) and removed it since, and head changed only the
 // directory's own entry. One that something this sync writes lives under is
 // needed after all.
+// volLogRemadeFolders are the folders of changes (the mount's commit's
+// folder B, head's M) that the drive change log removed from the guest since
+// that commit (logApplied: its records, a removal as Gone with the version it
+// removed), where head holds a folder made after the removed one: its writer
+// removed the folder and made it again. The guest has none, so the sync makes
+// head's. Taken as a change of the folder's times alone (or as a removal the
+// guest made itself, volGoneDirs), it was left out, while the sync handed the
+// mount head's folder all the same: the mount's next commit lacked it, and the
+// merge, the mount having been given that folder, took it out of head for
+// every mount, its writer's too. The log's removal of the version head still
+// holds stays (the writer's removal is on its way to head).
+func volLogRemadeFolders(changes []volimg.Change, logApplied []vold.AdoptEntry) map[string]bool {
+	var removed map[string]string
+	for _, r := range logApplied {
+		if r.Gone && r.LogAt > 0 {
+			if removed == nil {
+				removed = map[string]string{}
+			}
+			removed[r.Path] = r.Vid
+		}
+	}
+	out := map[string]bool{}
+	if len(removed) == 0 {
+		return out
+	}
+	for _, ch := range changes {
+		if ch.Del || ch.B == nil || ch.M == nil || ch.B.Type != volimg.TypeDir || ch.M.Type != volimg.TypeDir {
+			continue
+		}
+		if v, ok := removed[ch.Path]; ok && volLogVidNewer(volimg.VidString(ch.M.Vid), v) {
+			out[ch.Path] = true
+		}
+	}
+	return out
+}
+
 // volSyncFolderMadeAgain reports a folder the guest holds at a path whose
 // folder head removed (b, as the mount's commit indexed it) that is not that
 // folder: another inode, or the same inode number with another ctime. ext4
@@ -2321,11 +2361,13 @@ func volSyncFolderMadeAgain(b *volimg.Entry, l volLocal) bool {
 // moved, so every later sync found it again (thousands of directories,
 // applied as no-ops, on every sync of a converged mount). A directory with
 // a change below it stays: the sync may have to make it again for that.
-func volDropDirTimes(changes []volimg.Change) []volimg.Change {
+//
+// Not those in remade (volLogRemadeFolders): the guest no longer has them.
+func volDropDirTimes(changes []volimg.Change, remade map[string]bool) []volimg.Change {
 	same := func(ch volimg.Change) bool {
 		b, m := ch.B, ch.M
 		return !ch.Del && b != nil && m != nil && b.Type == volimg.TypeDir && m.Type == volimg.TypeDir &&
-			b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID
+			b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID && !remade[ch.Path]
 	}
 	under := map[string]bool{} // folders of a change that stays
 	for _, ch := range changes {
