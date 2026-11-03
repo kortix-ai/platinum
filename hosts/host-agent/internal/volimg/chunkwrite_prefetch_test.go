@@ -430,3 +430,39 @@ func TestHistoricalPrefetchCancellationReleases(t *testing.T) {
 		t.Fatalf("held after cancellation: %d", held)
 	}
 }
+
+// cancelAfterClaimStore cancels the write's context the moment a claim
+// succeeds: the interleaving where the planner, woken by that claim, stops the
+// prefetch before its worker reports the claim.
+type cancelAfterClaimStore struct {
+	*MemStore
+	cancel func()
+	done   chan struct{}
+}
+
+func (s *cancelAfterClaimStore) ClaimPack(ctx context.Context, org string, sha SHA) error {
+	err := s.MemStore.ClaimPack(ctx, org, sha)
+	s.cancel()
+	close(s.done)
+	return err
+}
+
+// A claim that completes as the prefetch is stopped still counts as progress.
+func TestPrefetchClaimThatCompletesAsItStopsIsProgress(t *testing.T) {
+	ms := NewMemStore()
+	body := []byte{'r', 'a', 'c', 'e'}
+	if err := ms.PutPack(context.Background(), "org", Sum(body), body); err != nil {
+		t.Fatal(err)
+	}
+	var progress atomic.Int64
+	ctx, cancel := context.WithCancel(WithProgress(context.Background(), func() { progress.Add(1) }))
+	defer cancel()
+	st := &cancelAfterClaimStore{MemStore: ms, cancel: cancel, done: make(chan struct{})}
+	cw := newClaimWriter(ctx, st, []SHA{Sum(body)})
+	stop := cw.prefetch()
+	<-st.done
+	stop()
+	if p := progress.Load(); p != 1 {
+		t.Fatalf("%d progress reports for 1 completed claim", p)
+	}
+}
