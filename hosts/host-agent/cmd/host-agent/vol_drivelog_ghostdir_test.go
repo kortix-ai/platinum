@@ -223,3 +223,35 @@ func TestVolLogNSStaleRecordSparesAFolderTheCommitHoldsNewer(t *testing.T) {
 		t.Fatal("the folder is gone")
 	}
 }
+
+// A writer removes its folder and makes it again a moment later; ext4 gives
+// the new one the removed one's inode number. A sync whose head removed the
+// old folder (the mount's commit, from before the mkdir, still holds it) must
+// leave the new one alone: it removed it by the number, and the writer's next
+// commit took the folder out of head for every mount, its writer's too. The
+// committed folder itself, untouched, is still removed.
+func TestVolSyncSparesAFolderMadeAgainUnderItsInode(t *testing.T) {
+	g := newNSGuest(t)
+	g.mkdir("w/e04")
+	l := g.statC("w/e04")["w/e04"]
+	if l.ctimeNs == 0 {
+		t.Skip("no ctime from this stat")
+	}
+	committed := func(ino uint64, ctimeNs int64) *volimg.Entry {
+		return &volimg.Entry{Path: "w/e04", Type: volimg.TypeDir, Mode: 0o40755, Ino: ino, CtimeNs: ctimeNs}
+	}
+	for _, c := range []struct {
+		name string
+		b    *volimg.Entry
+		keep bool
+	}{
+		{"the committed folder, untouched", committed(l.ino, l.ctimeNs), false},
+		{"made again under the committed folder's inode", committed(l.ino, l.ctimeNs-5*int64(time.Second)), true},
+		{"made again under another inode", committed(l.ino+1, l.ctimeNs), true},
+		{"a commit that indexed no ctime", committed(l.ino, 0), false},
+	} {
+		if got := volSyncFolderMadeAgain(c.b, l); got != c.keep {
+			t.Errorf("%s: made again %v, want %v", c.name, got, c.keep)
+		}
+	}
+}

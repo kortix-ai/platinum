@@ -911,9 +911,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if !l.matches(ch.B) {
 				return false, true // changed here since the commit: the user's newer work stays
 			}
-			if l.isDir && ch.B != nil && ch.B.Type == volimg.TypeDir && l.ino != 0 && ch.B.Ino != 0 && l.ino != ch.B.Ino {
-				// A folder made again here since the commit (another inode):
-				// the guest's, not the one head removed.
+			if volSyncFolderMadeAgain(ch.B, l) {
+				// The guest's, not the one head removed.
 				return false, true
 			}
 			return true, false
@@ -2296,6 +2295,24 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 // each at its commit (B) and removed it since, and head changed only the
 // directory's own entry. One that something this sync writes lives under is
 // needed after all.
+// volSyncFolderMadeAgain reports a folder the guest holds at a path whose
+// folder head removed (b, as the mount's commit indexed it) that is not that
+// folder: another inode, or the same inode number with another ctime. ext4
+// hands a removed folder's inode to the next one made, so a writer that
+// removed its folder and made it again a moment later held the new one under
+// the old number; matched by the number alone, a sync whose head removed the
+// old one (a commit of the mount from before the mkdir) removed the new one,
+// and the writer's next commit took it out of head for every mount. A folder
+// the guest changed since the commit (a file or folder made or removed in it)
+// moves the ctime as well, and stays for the same reason the user's newer
+// file does: its next commit and the merge decide it.
+func volSyncFolderMadeAgain(b *volimg.Entry, l volLocal) bool {
+	if !l.isDir || b == nil || b.Type != volimg.TypeDir || l.ino == 0 || b.Ino == 0 {
+		return false
+	}
+	return l.ino != b.Ino || !volSameCommittedFolder(b, l)
+}
+
 // volDropDirTimes drops the directories head holds exactly as the mount's
 // commit does but for their times (and so their vid): a sync can change
 // nothing there. Such a pair never converges by itself: a directory whose
