@@ -56,7 +56,7 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions:
       contents: write
@@ -173,7 +173,7 @@ jobs:
     # The release as a new user gets it: from platinum.dev, in a clean HOME.
     needs: release
     if: needs.release.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
