@@ -1,0 +1,150 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "dedicated-pool-cpu-spill",
+ "pr": 2587,
+ "commit": "b3368c5c101e2b3ca1c8aa2eb6552e5052f7b664",
+ "claim": "Fallback-any creates for a dedicated pool skip its hosts above placement.dedicated_spill_cpu_pct; prod's same VULCAN shape: 571 ms on general vs 1,662 ms on the busy fast host.",
+ "metrics": [
+  {
+   "name": "prod: VULCAN create p50, tpl_01M68WDC at 4 vCPU / 16 GiB, general hosts vs the fast host",
+   "unit": "ms",
+   "before": 1662,
+   "after": 571,
+   "n_before": 388,
+   "n_after": 565,
+   "where": "prod",
+   "window": "2026-11-03T14:00Z/2026-11-03T17:00Z",
+   "source": "read-only psql on pt-cp: host_commands op=sandbox.create status=done joined to sandboxes (org_01M4ZPJ882Q2YADREYKGX1M9D9, created_at > now()-3h), percentile_cont(0.5) of finished_at-created_at grouped by host pool, template, cpu, ram_mb (scratch shape.sql); before = the fast host, after = general hosts, the placement this change moves busy-time creates to"
+  },
+  {
+   "name": "prod: fast host 45.81.254.124 CPU busy during a VULCAN burst",
+   "unit": "%",
+   "before": 99,
+   "n": 80,
+   "where": "prod",
+   "window": "2026-11-03T16:41:43Z/2026-11-03T16:42:23Z",
+   "source": "ssh ubuntu@45.81.254.124: /proc/stat sampled every 0.5 s for 40 s (scratch cpu_burst.txt): 64-79% busy between bursts, 97-99% with 45-101 runnable threads from 16:41:50 to 16:41:57 while 27 creates booted"
+  },
+  {
+   "name": "prod: VULCAN creates that ask for the fast pool and allow fallback",
+   "unit": "creates",
+   "before": 1776,
+   "n": 2659,
+   "where": "prod",
+   "window": "2026-11-03T14:00Z/2026-11-03T17:00Z",
+   "source": "read-only psql on pt-cp: SELECT pool, pool_fallback, count(*) FROM sandboxes WHERE org_id='org_01M4ZPJ882Q2YADREYKGX1M9D9' AND created_at > now()-3h GROUP BY 1,2 (fast/any 1,776, fast/none 883)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/scheduler.dedicatedSpill.int.test.ts: on, a fallback-any create skips the busy fast host and lands on general",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<migrated Postgres 16> bun test src/scheduler.dedicatedSpill.int.test.ts (bun 1.4.2, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with spillTiers returning the plain tiers: Expected the general host, Received the fast host (2 of 8 fail)"
+  },
+  {
+   "id": "src/scheduler.dedicatedSpill.int.test.ts: spillTiers orders the pool below the line, then general, then the pool again",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/scheduler.dedicatedSpill.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with spillTiers returning the plain tiers the expected three-tier order is two tiers"
+  },
+  {
+   "id": "src/scheduler.dedicatedSpill.int.test.ts: off by default, strict creates, a stale reading and a full general fleet keep today's placement",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/scheduler.dedicatedSpill.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: they pin what the change must not alter"
+  },
+  {
+   "id": "scheduler.pools + scheduler.poolRamRatio + scheduler.reserveBeforeTx integration suites",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/scheduler.pools.int.test.ts src/scheduler.poolRamRatio.int.test.ts src/scheduler.reserveBeforeTx.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: 31 of 31 with the change, the existing pool fence and ratio behaviour"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "preprod-gate",
+   "commit": "b3368c5c101e2b3ca1c8aa2eb6552e5052f7b664",
+   "run_id": "b3368c5c101e-20261103T170138Z",
+   "verdict": "PASS",
+   "reference": "c91eb9cf3707-20261103T161651Z",
+   "giga": "5a7f32487f34",
+   "tests": {
+    "pass": 213,
+    "fail": 0,
+    "not_run": 0,
+    "skipped": 1,
+    "total": 214,
+    "tiers": {
+     "light": {
+      "checks": 142,
+      "pass": 142,
+      "fail": 0,
+      "skip": 0
+     },
+     "heavy": {
+      "checks": 68,
+      "pass": 67,
+      "fail": 0,
+      "skip": 1
+     },
+     "destructive": {
+      "checks": 4,
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+     }
+    }
+   },
+   "latency_p50_ms": {
+    "client.create": {
+     "candidate": 1184,
+     "reference": 1179,
+     "state": "steady"
+    },
+    "client.start": {
+     "candidate": 117,
+     "reference": 112,
+     "state": "steady"
+    },
+    "client.stop": {
+     "candidate": 350,
+     "reference": 352,
+     "state": "steady"
+    },
+    "host.create": {
+     "candidate": 1173,
+     "reference": 1167,
+     "state": "steady"
+    },
+    "host.start": {
+     "candidate": 102,
+     "reference": 96,
+     "state": "steady"
+    },
+    "boot.waitGuestReady": {
+     "candidate": 1106,
+     "reference": 1105,
+     "state": "steady"
+    }
+   },
+   "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against c91eb9cf3707-20261103T161651Z",
+   "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh b3368c5c101e2b3ca1c8aa2eb6552e5052f7b664 (bench CP: /var/lib/giga/preprod/b3368c5c101e-20261103T170138Z/metrics.json)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod create p50 per pool with the key set",
+   "why": "the key ships at 0; it is set on prod after the deploy, and the before/after goes into a follow-up commit"
+  }
+ ],
+ "rollback": "Set placement.dedicated_spill_cpu_pct to 0 in app_config (live, no deploy); or revert the commit."
+}
