@@ -715,7 +715,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
     } as LogRowOut));
     const bytes = fresh.reduce((n, f) => n + (f.entry.data?.length ?? 0), 0);
     const inline = out.length <= LOG_APPLY_INLINE_MAX_ENTRIES && bytes <= LOG_APPLY_INLINE_MAX_BYTES ? out : null;
-    void fanOutFresh(vol, facts.orgId, mountId, fresh[0].seq, last, inline);
+    void fanOutFresh(vol, facts.orgId, mountId, fresh[0].seq, last, inline, commit.commitId);
   }
   appendStats.oneTrip++;
   return ok({ enabled: true, seqs, last });
@@ -738,19 +738,40 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
  * hold their rows. A receiver sent the rows has its hand-over mark moved to
  * last here, as a read would move it. Never throws (falls back to
  * fanOutLogApply).
+ *
+ * Rows of a commit (commitId) that head already held when the receiver last
+ * synced (its mounted commit, or the newest head a head read handed it) are
+ * not carried to it: its command is a plain one, and its read serves no such
+ * row (hostReadDriveLog). A writer's appends run behind its commits (a host
+ * agent restarted, a control plane stalled: minutes behind), and a receiver
+ * whose syncs had long applied that head and the writer's later moves and
+ * removals got the late rows carried and applied them: creates put back the
+ * files the writer had since moved or removed, and an rmdir removed the folder
+ * the writer had made again, which the receiver's next commit then took out
+ * of head for every mount.
  */
 export async function fanOutFresh(volumeId: string, orgId: string, writerMountId: string, from: number, last: number,
-  entries: Array<Record<string, unknown>> | null): Promise<number> {
+  entries: Array<Record<string, unknown>> | null, commitId = ''): Promise<number> {
   try {
     const policy = policyFor('volume.logapply');
     const carried = entries ? JSON.stringify(entries) : '[]';
     const carriers = entries ? Math.floor(LOG_APPLY_INLINE_TOTAL_MAX / Math.max(1, carried.length)) : 0;
     const rows = await db.execute(sql`
-      WITH tm AS (
+      WITH lc AS (
+        -- Where head took the commit: its seq on head, or the seq of the
+        -- merge that landed it (as commitsHeadHeld). Null: not on head yet.
+        SELECT COALESCE(CASE WHEN c.on_head THEN c.seq END,
+                        (SELECT r.seq FROM volume_merge_jobs j JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
+                          WHERE j.side_commit_id = c.id AND j.state = 'done' ORDER BY r.seq LIMIT 1)) AS seq
+          FROM volume_commits c
+         WHERE ${commitId} <> '' AND c.id = ${commitId} AND c.volume_id = ${volumeId}),
+      tm AS (
         SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica,
                EXISTS (SELECT 1 FROM host_commands c
                         WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
-                          AND c.payload->>'mountId' = m.id) AS busy
+                          AND c.payload->>'mountId' = m.id) AS busy,
+               COALESCE((SELECT lc.seq FROM lc) <= GREATEST(
+                 (SELECT mc.seq FROM volume_commits mc WHERE mc.id = m.mounted_commit_id AND mc.on_head), m.synced_head_seq), false) AS held
           FROM volume_mounts m
           JOIN volumes v ON v.id = m.volume_id
           JOIN hosts h ON h.id = m.host_id
@@ -771,7 +792,8 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
         SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica,
                EXISTS (SELECT 1 FROM host_commands c
                         WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
-                          AND c.payload->>'mountId' = r.id) AS busy
+                          AND c.payload->>'mountId' = r.id) AS busy,
+               false AS held
           FROM volume_node_replicas r
           JOIN volumes v ON v.id = r.volume_id
           JOIN hosts h ON h.id = r.host_id
@@ -785,7 +807,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
                 AND c.payload->>'mountId' = r.id)
          LIMIT 200),
       t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
-      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND NOT t.busy AND t.n <= ${carriers}::int AS inl FROM t),
+      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND NOT t.busy AND NOT t.held AND t.n <= ${carriers}::int AS inl FROM t),
       ins AS (
         INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),

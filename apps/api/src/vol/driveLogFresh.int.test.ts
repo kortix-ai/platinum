@@ -49,6 +49,7 @@ afterAll(async () => {
   await pg`DELETE FROM volume_drive_log WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(volIds)}`;
+  await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_billing_intervals WHERE resource_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volumes WHERE id IN ${pg(volIds)}`;
@@ -453,6 +454,39 @@ dbTest('the carried rows over all of an append\'s commands stay under the total:
   await fanOutFresh(v, orgId, w, 1, 1, big);
   const cs = await pg`SELECT payload ? 'entries' AS inl FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN ${pg(rs)}`;
   expect(cs.map((c: any) => c.inl).sort()).toEqual([false, true, true]);
+}, 30_000);
+
+dbTest('a late append of a commit head already holds is not carried to a receiver whose sync applied that head', async () => {
+  const { fanOutFresh } = await import('./driveLog');
+  const { newMergeJobId } = await import('./paths');
+  const v = await volume();
+  const w = await mount(v, hostA);
+  const synced = await mount(v, hostB); // mounted at the head that took the commit
+  const handed = await mount(v, hostB); // mounted earlier, but a head read handed it that head
+  const behind = await mount(v, hostB); // its syncs have not reached that head
+  const commit = async (seq: number | null) => {
+    const id = newCommitId();
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes, seq, on_head)
+             VALUES (${id}, ${v}, ${orgId}, ${seq === null ? 'side' : 'merge'}, 'sandbox', ${'i' + id}, ${'x' + id}, 1, ${seq}, ${seq !== null})`;
+    return id;
+  };
+  const h1 = await commit(1);
+  const side = await commit(null);
+  const h2 = await commit(2);
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, result_commit_id) VALUES (${newMergeJobId()}, ${v}, ${side}, 'done', ${h2})`;
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${h2} WHERE id = ${synced}`;
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${h1}, synced_head_seq = 2 WHERE id = ${handed}`;
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${h1} WHERE id IN (${behind}, ${w})`;
+  const carried = async () => Object.fromEntries((await pg`SELECT payload->>'mountId' AS m, payload ? 'entries' AS inl FROM host_commands
+    WHERE op = 'volume.logapply' AND payload->>'mountId' IN ${pg([synced, handed, behind])}`).map((r: any) => [r.m, r.inl]));
+  // The merged commit's rows, appended late: only the receiver behind it gets them carried.
+  await fanOutFresh(v, orgId, w, 1, 1, [{ seq: 1, path: 'f', op: 'put' }], side);
+  expect(await carried()).toEqual({ [synced]: false, [handed]: false, [behind]: true });
+  // A commit still on its way to head goes to everyone, as before.
+  await pg`DELETE FROM host_commands WHERE payload->>'mountId' IN ${pg([synced, handed, behind])}`;
+  const queued = await commit(null);
+  await fanOutFresh(v, orgId, w, 2, 2, [{ seq: 2, path: 'g', op: 'put' }], queued);
+  expect(await carried()).toEqual({ [synced]: true, [handed]: true, [behind]: true });
 }, 30_000);
 
 dbTest('the guarded statement runs behind the lock: a row another writer commits while it waits races it', async () => {

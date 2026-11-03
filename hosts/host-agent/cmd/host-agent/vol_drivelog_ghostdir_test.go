@@ -177,3 +177,49 @@ func TestVolLogNSStaleRmdirSparesAFolderMadeAgain(t *testing.T) {
 		t.Fatalf("answers %v, still there %v", lines, g.exists("w/e05"))
 	}
 }
+
+// A receiver's record of a folder the log made names it by inode alone.
+// The writer removed that folder and made it again; the receiver's commit
+// since holds the folder under the same inode at a newer version, and the
+// guest's folder has changed after that commit (a folder made inside it).
+// A late rmdir of the record's old version must leave the folder alone:
+// planned against the record, it removed the folder, and the receiver's next
+// commit took it out of head for every mount, its writer's too.
+func TestVolLogNSStaleRecordSparesAFolderTheCommitHoldsNewer(t *testing.T) {
+	ctx := context.Background()
+	vOld, vNew := vidAt(1_000, 'a'), vidAt(4_000, 'b')
+	g := newNSGuest(t)
+	g.mkdir("w/e04")
+	locals := g.statC("w/e04")
+	l := locals["w/e04"]
+	if l.ctimeNs == 0 {
+		t.Skip("no ctime from this stat")
+	}
+	copied := map[string]vold.AdoptEntry{"w/e04": {Path: "w/e04", Vid: vOld, Dir: true, Ino: l.ino, LogAt: 1}}
+	entries := []volLogEntry{{Seq: 9, Op: "rmdir", Path: "w/e04", BaseVid: vOld}}
+	plan := func(mVid string, ctimeNs int64) ([]volNSStep, map[string]int) {
+		mIdx := nsIndex(t,
+			&volimg.Entry{Path: "w", Type: volimg.TypeDir, Mode: 0o40755},
+			&volimg.Entry{Path: "w/e04", Type: volimg.TypeDir, Mode: 0o40755, Ino: l.ino, CtimeNs: ctimeNs, Vid: nsVid(t, mVid)})
+		return volLogPlanNS(entries, locals, versions{}.cur, func(p string, l volLocal) volNSFolder {
+			return volLogFolderOf(ctx, copied, mIdx, p, l)
+		})
+	}
+	// The commit holds it newer, as it was before the guest changed it.
+	if steps, n := plan(vNew, l.ctimeNs-5*int64(time.Second)); len(steps) != 0 || n["kept"] != 1 {
+		t.Fatalf("a late rmdir of the record's old version planned against the folder the commit holds newer: %+v %v", steps, n)
+	}
+	// The record's own version, committed and changed since: still the
+	// record's folder, removed as before.
+	if steps, _ := plan(vOld, l.ctimeNs-5*int64(time.Second)); len(steps) != 1 || steps[0].kind != 'R' {
+		t.Fatalf("the record's folder is not removed: %+v", steps)
+	}
+	// The commit's newer folder, untouched since: its version decides (newer
+	// than the rmdir's base, so kept), as before.
+	if steps, n := plan(vNew, l.ctimeNs); len(steps) != 0 || n["kept"] != 1 {
+		t.Fatalf("the committed newer folder is not kept: %+v %v", steps, n)
+	}
+	if !g.exists("w/e04") {
+		t.Fatal("the folder is gone")
+	}
+}

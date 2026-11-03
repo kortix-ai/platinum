@@ -216,10 +216,24 @@ func volLogFolderOf(ctx context.Context, copied map[string]vold.AdoptEntry, mIdx
 	}
 	// The mount's commit's version, when it is the same folder and newer
 	// than the record (a record can outlive the version it names).
-	if e, ok, err := mIdx.Lookup(ctx, p); err == nil && ok && e.Type == volimg.TypeDir && e.Ino == local.ino && volSameCommittedFolder(e, local) {
+	if e, ok, err := mIdx.Lookup(ctx, p); err == nil && ok && e.Type == volimg.TypeDir && e.Ino == local.ino {
 		v := volimg.VidString(e.Vid)
-		if !f.known || volLogVidNewer(v, f.vid) {
-			f = volNSFolder{vid: v, known: true}
+		switch {
+		case volSameCommittedFolder(e, local):
+			if !f.known || volLogVidNewer(v, f.vid) {
+				f = volNSFolder{vid: v, known: true}
+			}
+		case f.known && volLogVidNewer(v, f.vid):
+			// The commit holds a newer folder under this inode than the
+			// record names, and the guest's is not that one as committed
+			// either: the record's folder was removed and a folder made again
+			// under its number (or head's newer one taken in its place) since
+			// the record. Matched by the number alone, the record read a
+			// writer's late rmdir of the old version as one of this folder,
+			// and the removal went on to head in this mount's next commit,
+			// taking the folder from every mount, its writer's too. Not known:
+			// the merge decides.
+			return volNSFolder{}
 		}
 	}
 	return f
