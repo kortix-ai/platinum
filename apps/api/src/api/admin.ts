@@ -83,6 +83,9 @@ const CAPACITY_HISTORY_TTL_MS = 60_000;
 const CAPACITY_HISTORY_STALE_MS = 30 * 60_000;
 /** top-orgs.json scans every sandbox twice (prod 2026-11-03: past the 30 s statement timeout). */
 const TOP_ORGS_TTL_MS = 5 * 60_000;
+/** capacity-plan.json: fresh for a minute, served stale up to 15 min while it refreshes. */
+const CAPACITY_PLAN_TTL_MS = 60_000;
+const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
@@ -1493,7 +1496,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // region, because org pools are enforced and planned per region.
   .get('/capacity-plan.json', async (c) => {
     const [plans, peers] = await Promise.all([
-      loadCapacityPlans(db),
+      // Served from the analytics cache, refreshed behind the request: the
+      // plan reads 7 days of capacity_samples and an hour of pool_exceeded
+      // audits, and prod answered it in 1.1 s p50, 4.6 s p90 (2026-11-03, 3 h)
+      // on an admin tab that polls it. The planner tick recomputes the same
+      // plan every 5 min anyway (capacitySampler.ts).
+      cachedAnalytics('admin:capacity-plan', CAPACITY_PLAN_TTL_MS, () => loadCapacityPlans(db), { staleMs: CAPACITY_PLAN_STALE_MS }),
       wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
         ? fanOut(c, (body: any) => {
             if (!Array.isArray(body?.plans) || !body.plans.every((p: any) => p && typeof p.region === 'string' && Array.isArray(p.pools) && Array.isArray(p.orgs))) {
