@@ -34,7 +34,8 @@ import { dbGlobal } from './db/global';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
-import { sandboxes, hostCommands, hosts, auditEvents, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
+import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -2138,38 +2139,19 @@ async function cycle(): Promise<void> {
     // anywhere (default or any override) so a lowered per-org cap is never missed;
     // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
     // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
-    // the 30s statement_timeout. Rides audit_org_time_idx.
+    // the 30s statement_timeout. Both statements (auditRetention.ts) are
+    // index-only scans of audit_org_live_time_idx.
     // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
     if (isHomeRegion()) try {
       const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
       const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      const heavy = await db.execute(sql`
-        SELECT org_id FROM ${auditEvents}
-         WHERE org_id IS NOT NULL AND action <> 'auth.admin_token_used'
-         GROUP BY org_id
-        HAVING count(*) > ${minRows}
-            OR min(created_at) < NOW() - make_interval(days => ${minAge})
-      `);
+      const heavy = await db.execute(auditOverCapOrgsQuery(minRows, minAge));
       let auditReaped = 0;
       for (const row of heavy as any[]) {
         const lim = orgLimits(row.org_id);
-        const reaped = await db.execute(sql`
-          DELETE FROM ${auditEvents}
-           WHERE id IN (
-             SELECT id FROM (
-               SELECT id, created_at,
-                      row_number() OVER (ORDER BY created_at DESC) AS rn
-                 FROM ${auditEvents}
-                WHERE org_id = ${row.org_id} AND action <> 'auth.admin_token_used'
-             ) t
-             WHERE t.rn > ${lim.auditMaxRows}
-                OR t.created_at < NOW() - make_interval(days => ${lim.auditMaxAgeDays})
-             LIMIT 20000
-           )
-           RETURNING id
-        `);
+        const reaped = await db.execute(auditTrimOrgQuery(row.org_id, lim.auditMaxRows, lim.auditMaxAgeDays));
         auditReaped += (reaped as any[]).length;
       }
       if (auditReaped > 100) {
