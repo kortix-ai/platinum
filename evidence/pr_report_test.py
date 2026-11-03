@@ -116,12 +116,29 @@ class RenderTests(unittest.TestCase):
 
     def test_the_panel_draws_jobs_and_gate_latency_like_the_benchmaxxer(self):
         md = self.render([job("api-unit", tests={"pass": 5927, "fail": 0, "skip": 27, "notes": []}), job("go (hosts/host-agent)", tests={"pass": 4072, "fail": 0, "skip": 115, "notes": []})])
-        self.assertEqual(md.count("```mermaid"), 2)                        # tests per job, gate latency
+        self.assertEqual(md.count("```mermaid"), 3)                        # tests per job, gate tiers, gate latency
         self.assertIn('x-axis ["api-unit", "go host-agent"]', md)          # most tests first, short names
         self.assertIn("  bar [5927, 4072]", md)
         self.assertIn('x-axis ["start"]', md)                              # client.start, shortened
         self.assertIn("  bar [115]\n  line [113]", md)
         self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
+
+    def test_the_gate_panel_draws_its_dynamic_tests_per_tier(self):
+        d = copy.deepcopy(DOC)
+        d["eval"][0]["tests"]["tiers"] = {"light": {"checks": 142, "pass": 142, "fail": 0, "skip": 0},
+                                          "heavy": {"checks": 68, "pass": 67, "fail": 0, "skip": 1},
+                                          "destructive": {"checks": 4, "pass": 4, "fail": 0, "skip": 0}}
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", d, [])])
+        self.assertIn('title "Pre-prod gate dynamic tests per tier (213/214 pass; 1 skip; bars pass, line checks)"', md)
+        self.assertIn('x-axis ["light", "heavy", "destructive"]', md)
+        self.assertIn("  bar [142, 67, 4]\n  line [142, 68, 4]", md)
+        self.assertLess(md.index("dynamic tests per tier"), md.index("latency p50 ms"))   # what passed, then how fast
+
+    def test_a_gate_without_tiers_draws_no_tier_panel(self):
+        self.assertEqual(pr_report.tiers_chart({"tests": {"pass": 1, "total": 1}}), "")
+        self.assertEqual(pr_report.tiers_chart({"tests": {"tiers": {"light": {"checks": 0, "pass": 0}}}}), "")
+        failing = pr_report.tiers_chart({"tests": {"pass": 140, "total": 142, "tiers": {"light": {"checks": 142, "pass": 140, "fail": 2, "skip": 0}}}})
+        self.assertIn("(140/142 pass; 2 fail;", failing)
 
     def test_the_effect_panel_draws_before_and_after_in_the_most_common_unit(self):
         d = copy.deepcopy(DOC)
@@ -133,7 +150,7 @@ class RenderTests(unittest.TestCase):
             {"name": "prod 500s", "unit": "requests", "before": 2, "after": None, "n": 2, "where": "prod", "source": "s"},
         ]
         md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", d, [])])
-        self.assertEqual(md.count("```mermaid"), 3)                        # jobs, effect, gate latency
+        self.assertEqual(md.count("```mermaid"), 4)                        # jobs, effect, gate tiers, gate latency
         self.assertIn('title "Effect: db-econnreset-transient in requests (bars after, line before)"', md)
         self.assertIn('x-axis ["answers in the silent…", "answers over 10 s"]', md)   # 2 in requests beat 1 in clients; no after: left out
         self.assertIn("  bar [30000, 0]\n  line [1585, 16]", md)

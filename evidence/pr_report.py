@@ -289,6 +289,19 @@ def effect_chart(doc):
 RELATIVE_CAP = 400
 
 
+def tiers_chart(gate):
+    """The gate's dynamic tests per tier: bars pass, a line the checks the tier has. A gap is a failure or a skip."""
+    tiers = {k: v for k, v in ((gate.get("tests") or {}).get("tiers") or {}).items() if isinstance(v, dict) and v.get("checks")}
+    if not tiers:
+        return ""
+    t = gate.get("tests") or {}
+    lost = sum(int(v.get("fail") or 0) for v in tiers.values())
+    skipped = sum(int(v.get("skip") or 0) for v in tiers.values())
+    note = ", ".join(x for x in [f"{lost} fail" if lost else "", f"{skipped} skip" if skipped else ""] if x)
+    title = f"Pre-prod gate dynamic tests per tier ({_n(t.get('pass'))}/{_n(t.get('total'))} pass{'; ' + note if note else ''}; bars pass, line checks)"
+    return chart(title, list(tiers), [int(v.get("pass") or 0) for v in tiers.values()], [int(v.get("checks") or 0) for v in tiers.values()], y="tests")
+
+
 def _words(s, limit):
     """An axis label: whole words up to `limit` characters."""
     s = " ".join(str(s).split())
@@ -396,6 +409,7 @@ def render(pr, run, jobs, evidence, generated=None):
                     [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
     charts += [effect_chart(d) for _, d, _ in docs]
     for g in gates:
+        charts.append(tiers_chart(g))
         lat = g.get("latency_p50_ms") or {}
         charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
                             [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
