@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sandbox-list-deferred-page",
+ "pr": 2611,
+ "commit": "2fec86d6d6e1e01a1732f92ef9bc0ee94e11c404",
+ "claim": "A page of the sandbox list walks its OFFSET over ids and reads wide rows for the page only: at offset 5,000 for a 51,940-sandbox org, 1,666-2,429 ms becomes 3.3 ms.",
+ "metrics": [
+  {
+   "name": "prod: list page at offset 5000 for an org with 51,940 live sandboxes",
+   "unit": "ms",
+   "before": 1666,
+   "after": 3.3,
+   "n": 3,
+   "where": "prod",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) read-only on pt-cp, 2026-11-04 00:00 UTC: main's wide select with OFFSET 2,429 ms (3,915 buffers read) then 1,666 ms; the deferred page 3.3 ms (5 buffers read)"
+  },
+  {
+   "name": "prod: GET /v1/sandboxes 503 at the 30 s statement timeout, one org, 20 min",
+   "unit": "requests",
+   "before": 4,
+   "n": 4,
+   "where": "prod",
+   "window": "2026-11-03T23:36Z/2026-11-03T23:56Z",
+   "source": "pt-cp journal (read-only): [server] GET /v1/sandboxes database unavailable (SQLSTATE 57014) -> 503, 30,045-30,056 ms, org_01KVE121TXMT2H3JW4RAETZ3FV; after value from the same journal once it ships"
+  }
+ ],
+ "tests": [
+  {
+   "id": "listsandboxes.deferred-page.int.test.ts: the wide select reads the page's ids only: the OFFSET is applied to the ids, not to wide rows",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/listsandboxes.deferred-page.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the wide select carries the OFFSET itself (no id subquery)"
+  },
+  {
+   "id": "listsandboxes.deferred-page.int.test.ts: paging with offset returns every live row once, newest first, and nothing else (+ list snapshot/precision/parent suites)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "same rows and order on main and here: the change is the read shape, not the result"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "2fec86d6d6e1e01a1732f92ef9bc0ee94e11c404",
+   "result": "pass",
+   "detail": "deferred-page shape test fails on main; list suites 28 pass; tsc clean",
+   "source": "cd apps/api && bun test per file"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod list 503s and latency after the change",
+   "why": "measured from the pt-cp journal once it ships"
+  }
+ ],
+ "rollback": "Revert the squash commit and promote it: the list goes back to the wide select with OFFSET."
+}
