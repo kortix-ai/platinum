@@ -3,7 +3,7 @@
  "feature": "alert-deletions-index",
  "pr": 2581,
  "commit": "a3a04490bc5968cf22331bf9d8d7dfde459f55d6",
- "claim": "alert-cron's two destroyed-backup predicates (a parallel seq scan of the 198k-row deletion ledger each, every 2 min, 14.5% of the DB's disk reads) become an index range over a few rows: 5 buffers instead of 24,778 at prod's shape.",
+ "claim": "The destroyed-backup alerts stop seq-scanning the 198k-row deletion ledger every 2 min (14.5% of prod disk reads): 5 buffers instead of 24,778 at prod's shape.",
  "metrics": [
   {
    "name": "prod: restorableDestroyed predicate, read-only EXPLAIN ANALYZE",
