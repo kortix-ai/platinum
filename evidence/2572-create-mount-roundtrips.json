@@ -55,7 +55,7 @@
   {
    "id": "52 src/api + src/vol integration files that create with mounts",
    "kind": "integration",
-   "command": "cd apps/api && bun test <file> for each of the 52 files (grep: volumes: { / [, mount_path, volume_in_other_region, template_lacks_volume_support, preferHostIds, replica_host_full), Postgres 16",
+   "command": "cd apps/api && bun test, one file at a time, for each of the 52 files (grep: volumes: { / [, mount_path, volume_in_other_region, template_lacks_volume_support, preferHostIds, replica_host_full), Postgres 16",
    "result": "pass",
    "fails_without_change": false,
    "without_change": "pass either way: they guard the mount behaviour the change keeps (413 tests)"
