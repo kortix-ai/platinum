@@ -272,6 +272,7 @@ const { sandboxesRoute } = await import('../src/api/sandboxes');
 const { hostsRoute } = await import('../src/api/hosts');
 const { sha256Hex } = await import('../src/crypto');
 const { makeOrg, makeCreditAccount, makeSandbox } = await import('../src/test/factories');
+const { newCommitId, newVolumeId } = await import('../src/vol/paths');
 
 // server.ts, in order: request start, authMiddleware, auditSafetyNet, the write
 // gate (suspension and tombstone together, then the spend caps),
@@ -375,6 +376,8 @@ const TPL = `tpl_cprt_${RUN}`;
 const CAPTURE_TOKEN = 'cmd_01KZQFF8GS00000000000000T2';
 const GENERATION = '1786663000123-0123456789abcdef0123456789abcdef';
 let seq = 0;
+/** The storage config both the host and every volume carry (the mount path checks they match). */
+const VOL_FP = 'c'.repeat(64);
 
 // One host in the fleet, or placement is not the path being counted. An earlier
 // run's host is retired; anybody else's live host means the database is not a
@@ -395,7 +398,8 @@ const resetHost = () => pg`
   UPDATE hosts SET state = 'ready', cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`cprt-${RUN}`}, region = ${HOST_DC}, secret_policy_v = 0, proxy_reachable = true, last_heartbeat = ${jsNow()},
-    metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'dataRoot', '/var/platinum/data')
+    metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'dataRoot', '/var/platinum/data'),
+    vol_v = 3, vol_config_fingerprint = ${VOL_FP}, internal_ip = '127.0.0.1'
   WHERE id = ${HOST}`;
 await resetHost();
 await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, region, manifest_s3_key, created_at)
@@ -433,6 +437,20 @@ async function stoppedSandbox(t: Tenant): Promise<string> {
       snap_refs_descriptor_etag = 'etag', snap_refs_capture_token = ${CAPTURE_TOKEN}, snap_refs_uploaded_at = ${new Date(now - 30_000)}
     WHERE id = ${id}`;
   return id;
+}
+
+/** A drive volume of the tenant's at one init commit on head, its gateway on HOST. */
+async function mountedVolume(t: Tenant): Promise<string> {
+  const vol = newVolumeId();
+  const head = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, sync_mode, region)
+           VALUES (${vol}, ${t.orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${VOL_FP},
+             ${HOST}, 1, 1, 'drive', ${HOST_DC})`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, sub_path, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${vol}, ${t.orgId}, 1, true, 'init', 'system', '', ${'a'.repeat(64)}, ${'e'.repeat(64)}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
+  return vol;
 }
 
 /** The host agent: claim the sandbox's pending command and report it running. */
@@ -571,20 +589,48 @@ async function createOnce(label: string, t: Tenant): Promise<Result> {
   return r;
 }
 
+// create_mounts  POST /v1/sandboxes with two whole-volume drive mounts (the
+//   shape of a Kortix create, minus its sub_path images). Checked: 201, one
+//   sandbox.create whose payload carries both mounts, two volume_mounts rows on
+//   HOST, and the host's report.
+async function createMountsOnce(label: string, t: Tenant): Promise<Result> {
+  await resetHost();
+  const [a, b] = [await mountedVolume(t), await mountedVolume(t)];
+  const r = await traced(label, () => api.request('/v1/sandboxes', {
+    method: 'POST', headers: headers(t),
+    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: { '/data': { volume: a }, '/work': { volume: b } } }),
+  }));
+  const id = r.body?.id;
+  const cmds = id ? await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const rows = id ? await pg`SELECT volume_id, host_id FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL` as any[] : [];
+  const ran = id ? await hostCompletes(id) : false;
+  const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
+  const problems: string[] = [];
+  if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  const mounts = cmds[0]?.payload?.volMounts;
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
+  if (rows.length !== 2 || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
+  if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
+  fail(label, problems);
+  return r;
+}
+
+type Kind = 'start' | 'create' | 'create_mounts';
+const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
+  kind === 'start' ? startOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t) : createMountsOnce(label, t);
+
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
-async function iteration(kind: 'start' | 'create', label: string): Promise<Result> {
+async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
   const sbx = kind === 'start' ? await stoppedSandbox(me) : '';
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.
-  if (kind === 'start') await startOnce(`${label}/previous`, me, await stoppedSandbox(me));
-  else await createOnce(`${label}/previous`, me);
+  await once(kind, `${label}/previous`, me, kind === 'start' ? await stoppedSandbox(me) : '');
   clockShift += GAP_MS;
   // Somebody else's identical request in between: process-wide caches are warm.
   const other = await freshTenant();
-  if (kind === 'start') await startOnce(`${label}/other-org`, other, await stoppedSandbox(other));
-  else await createOnce(`${label}/other-org`, other);
-  return kind === 'start' ? startOnce(label, me, sbx) : createOnce(label, me);
+  await once(kind, `${label}/other-org`, other, kind === 'start' ? await stoppedSandbox(other) : '');
+  return once(kind, label, me, sbx);
 }
 
 // ── main ─────────────────────────────────────────────────────────────────────
@@ -610,7 +656,7 @@ let exit = 0;
 try {
   const t0 = performance.now();
   const out: string[] = [];
-  for (const kind of ['start', 'create'] as const) {
+  for (const kind of ['start', 'create', 'create_mounts'] as const) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));

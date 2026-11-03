@@ -488,15 +488,28 @@ export async function subimageReuseSource(tx: Tx, volumeId: string, commit: Comm
  * lives in another region, or null. Only that region's hosts can mount it, so
  * it decides where the box goes (vol/directory.ts).
  */
-export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[]) {
+export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[], resolved?: ResolvedVolumes) {
   if (!directoryMatters()) return null;  // no extra lookups on a single-region create
-  for (const s of specs) {
-    if (await resolveVolume(orgId, s.volume)) continue;
-    const e = await volumeElsewhere(orgId, s.volume);
-    if (e) return { entry: e, asked: s.volume };
+  // Every volume at once, judged in spec order (the first one elsewhere wins,
+  // as before): one after another, N mounts were N round trips on the create
+  // path (cp-roundtrips create_mounts). The reads are handed to the mounts'
+  // prepare through `resolved`, which would otherwise read each volume again.
+  const reads = specs.map((s) => {
+    const r = resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume);
+    r.catch(() => {});
+    resolved?.set(s.volume, r);
+    return r;
+  });
+  for (let i = 0; i < specs.length; i++) {
+    if (await reads[i]) continue;
+    const e = await volumeElsewhere(orgId, specs[i]!.volume);
+    if (e) return { entry: e, asked: specs[i]!.volume };
   }
   return null;
 }
+
+/** Volume reads one create already made, by the spec's volume name or id: its mounts' prepare starts from them. */
+export type ResolvedVolumes = Map<string, ReturnType<typeof resolveVolume>>;
 
 /** A spec's share request and fallback policy, only the keys it names. */
 const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback'> =>
@@ -584,6 +597,8 @@ type PrepareOpts = {
      */
     openBehindHead?: boolean;
     charge?: (phase: string, ms: number) => void;
+    /** Volume reads this request already made (mountsHomeElsewhere), used as each mount's first read. */
+    resolved?: ResolvedVolumes;
 };
 
 /**
@@ -660,10 +675,12 @@ export async function holdFor(orgId: string, spec: MountSpec, e: unknown, mayCre
 
 export async function prepareOne(
   orgId: string, s: MountSpec, settleBy: number,
-  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean; optional?: boolean }, clock: PhaseClock,
+  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean; optional?: boolean; resolved?: ResolvedVolumes }, clock: PhaseClock,
 ): Promise<PreparedMount> {
   const mark = (phase: string) => clock.mark(phase);
-  let vol = await resolveVolume(orgId, s.volume);
+  // The create read this volume a moment ago (mountsHomeElsewhere): its row
+  // starts the chain, and the departing-writer re-read below refreshes it.
+  let vol = await (opts.resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume));
   mark('pm_resolve');
   if (!vol) {
     await throwIfElsewhere(orgId, s.volume);
@@ -1269,6 +1286,18 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   if (!prepared.length) return { preferHostIds: [], fullReplicaHostIds: [] };
   const ids = [...new Set(prepared.map((p) => p.vol.id))];
   const cap = replicaHostCap();
+  // The newest host the volumes were mounted on, read beside the replicas:
+  // with no live replica (the usual case) it is the answer, and waiting for
+  // the replica read first was one more round trip on every mounted create.
+  // With replicas it is re-read below, excluding the full ones.
+  // .then() runs a drizzle query each time it is called: settle it ONCE, into a
+  // plain promise, or the catch below and the await further down send it twice.
+  const lastHost = (excluded: string[]): Promise<Array<{ hostId: string | null }>> => ex.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
+    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId),
+      ...(excluded.length ? [notInArray(volumeMounts.hostId, excluded)] : [])))
+    .orderBy(desc(volumeMounts.updatedAt)).limit(1).then((rows: Array<{ hostId: string | null }>) => rows);
+  const lastAnyHost = lastHost([]);
+  lastAnyHost.catch(() => {});
   const live: Array<{ id: string; hostId: string }> = await ex.select({ id: volumeNodeReplicas.id, hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
     .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
     .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(64);
@@ -1286,10 +1315,7 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   for (const r of replicas) if (Number(r.attached) >= cap) full.add(r.hostId);
   const prefer = [...new Set(replicas.map((r) => r.hostId))].filter((h) => !full.has(h));
   if (prefer.length) return { preferHostIds: prefer, fullReplicaHostIds: [...full] };
-  const [row]: Array<{ hostId: string | null }> = await ex.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId),
-      ...(full.size ? [notInArray(volumeMounts.hostId, [...full])] : [])))
-    .orderBy(desc(volumeMounts.updatedAt)).limit(1);
+  const [row] = full.size ? await lastHost([...full]) : await lastAnyHost;
   return { preferHostIds: row?.hostId ? [row.hostId] : [], fullReplicaHostIds: [...full] };
 }
 

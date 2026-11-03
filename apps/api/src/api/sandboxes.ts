@@ -129,7 +129,7 @@ import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -3851,9 +3851,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // box away from that one's volume. Where it cannot go, it is held failed
     // with volume_in_other_region instead of refusing the create.
     const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
+    // Whether the template's agent takes volumes: it needs only the template,
+    // so it is asked now, beside the volume reads, and judged before any mount
+    // is prepared (a prepare may create a subdir). It was one more round trip
+    // in a row on every mounted create.
+    const tplSupportRead = mountSpecs.length ? templateVolumeSupport(tpl.id) : null;
+    tplSupportRead?.catch(() => {});
+    // The volume rows read here are the first read of each mount's prepare.
+    const resolvedVolumes: ResolvedVolumes = new Map();
     let volHome = !mountSpecs.length ? null
-      : requiredSpecs.length ? await mountsHomeElsewhere(auth.orgId, requiredSpecs)
-        : await mountsHomeElsewhere(auth.orgId, mountSpecs);
+      : requiredSpecs.length ? await mountsHomeElsewhere(auth.orgId, requiredSpecs, resolvedVolumes)
+        : await mountsHomeElsewhere(auth.orgId, mountSpecs, resolvedVolumes);
     const volHomeOptional = !requiredSpecs.length;
     if (volHome && volHomeOptional) {
       const asked = normalizeToPublicRegion(body.region);
@@ -4056,7 +4064,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // A template whose in-VM agent predates volumes would boot with the
         // volume never mounted and the guest writing to its rootfs. Refuse it
         // up front when a host has already reported its caps.
-        const tplSupport = await templateVolumeSupport(tpl.id);
+        const tplSupport = await tplSupportRead!;
         if (tplSupport === false && mountSpecs.every(isOptionalSpec)) {
           // Only optional mounts: the box boots without them, each held failed.
           const why = withCode(new VolConflict(409, 'template_lacks_volume_support', `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image and create the sandbox from it`), 'template_lacks_volume_support');
@@ -4070,6 +4078,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!heldMounts.length) {
           const set = await prepareMountSet(auth.orgId, mountSpecs, {
             subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
+            resolved: resolvedVolumes,
           });
           preparedMounts = set.prepared;
           heldMounts = set.held;
