@@ -237,6 +237,39 @@ func TestOrphanSweepDefersAMidPrefaultKillForOneBudget(t *testing.T) {
 	}
 }
 
+// The boot knobs (guestBootKnobs): each once, before init= (so pt-init never
+// sees them as arguments), and PT_GUEST_BOOT_KNOBS=0 drops all of them.
+func TestGuestCmdlineBootKnobs(t *testing.T) {
+	t.Setenv("PT_GUEST_KVMAPF", "")
+	t.Setenv("PT_GUEST_CMDLINE_EXTRA", "")
+	t.Setenv("PT_GUEST_BOOT_KNOBS", "")
+	knobs := []string{"nmi_watchdog=0", "rcupdate.rcu_expedited=1", "i8042.nokbd", "i8042.noaux", "audit=0", "random.trust_cpu=on"}
+	line := guestKernelCmdline("pt_ip=10.42.0.9 pt_gw=10.42.0.1 pt_mask=16")
+	initAt := strings.Index(line, " init=/sbin/pt-init ")
+	if initAt < 0 {
+		t.Fatalf("no init=: %q", line)
+	}
+	for _, k := range knobs {
+		at := strings.Index(" "+line+" ", " "+k+" ")
+		if at < 0 || strings.Count(" "+line+" ", " "+k+" ") != 1 || at > initAt {
+			t.Fatalf("cmdline must carry %q once, before init=: %q", k, line)
+		}
+	}
+	if strings.Contains(line, "  ") {
+		t.Fatalf("double space in cmdline: %q", line)
+	}
+	t.Setenv("PT_GUEST_BOOT_KNOBS", "0")
+	off := guestKernelCmdline("pt_ip=10.42.0.9 pt_gw=10.42.0.1 pt_mask=16")
+	for _, k := range knobs {
+		if strings.Contains(" "+off+" ", " "+k+" ") {
+			t.Fatalf("PT_GUEST_BOOT_KNOBS=0 must drop %q: %q", k, off)
+		}
+	}
+	if strings.Contains(off, "  ") || !strings.Contains(off, " init=/sbin/pt-init pt_ip=10.42.0.9") {
+		t.Fatalf("knob-less cmdline malformed: %q", off)
+	}
+}
+
 // The guest command line: no-kvmapf by default, PT_GUEST_KVMAPF=1 keeps async
 // PF on.
 func TestGuestCmdlineDisablesKVMAsyncPF(t *testing.T) {
