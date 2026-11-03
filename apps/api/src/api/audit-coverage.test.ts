@@ -110,6 +110,12 @@ const EXEMPT: Record<string, string> = {
   // rows from anonymous spam are worse than no rows (audit.ts agrees).
   'contact.ts:POST:/': 'unauthenticated public form — nothing to attribute',
   'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
+  // Audio inference, like chat completions on the same router (whose catch-all
+  // the scan does not see): one request per spoken sentence or heard turn,
+  // each metered as a billing_events row with its org, user and model. An audit
+  // row each would bury every human action in the log.
+  'inference.ts:POST:/audio/transcriptions': 'inference traffic — one per heard turn, metered in billing_events; changes no state',
+  'inference.ts:POST:/audio/speech': 'inference traffic — one per spoken sentence, metered in billing_events; changes no state',
 };
 
 /** apps.ts start/stop/restart are ONE-LINE DELEGATING handlers:
