@@ -39,6 +39,15 @@
 // reports count them as already stored. That is dedup, never data, and the
 // catalog line's `already stored` shows how much.
 //
+// A restart does not start over. Every pass (and, at most every
+// FILTER_SAVE_EVERY_MS, a catch-up) saves the filters to a snapshot in the
+// unit's state directory (vol/chunkFilterStore.ts); the next process loads it
+// on its first claim, keeps the rebuild due FILTER_REBUILD_MS after the
+// snapshot's pass, and catches up from the pages it had read. A pass reads
+// the whole heap through shared buffers, and prod's control plane restarts
+// with every release: before snapshots each start read it twice (2026-11-03,
+// ~510k pages, 64-109 s a pass), while statements beside it timed out.
+//
 // Each org's filter is 256 sorted Uint32Array buckets keyed by the sha's
 // first byte, with a few hundred unmerged changes per bucket: a change merges
 // one bucket (at most ~62k entries), never the whole set, so no merge holds
@@ -77,6 +86,8 @@ export const FILTER_EARLY_PASSES = 4;
 export const FILTER_REBUILD_MS = 6 * 60 * 60_000;
 /** How often the filters read the pages the table grew by. */
 export const FILTER_CATCHUP_MS = 10 * 60_000;
+/** Least time between two snapshot saves after catch-ups (a pass always saves). */
+export const FILTER_SAVE_EVERY_MS = 60 * 60_000;
 /** Pages before the end of the last read that a catch-up reads again (their free space took rows since). */
 export const FILTER_CATCHUP_OVERLAP = 8;
 /** Drops recorded while a pass reads (a row it read just before it went); past it, a drop is a stale positive until the next pass. */
@@ -177,9 +188,30 @@ export class PrefixSet {
     this.maybeMerge(b);
   }
 
+  /**
+   * Every bucket with its changes merged in: sorted, unique, BUCKETS long.
+   * The arrays are never written again (a merge replaces a bucket's array),
+   * so a caller may hold them while the set keeps changing. Yields to the
+   * event loop between buckets, as a pass's sort does.
+   */
+  async buckets(): Promise<Uint32Array[]> {
+    const out: Uint32Array[] = new Array(BUCKETS);
+    for (let b = 0; b < BUCKETS; b++) {
+      if (this.adds[b] || this.dels[b]) this.merge(b);
+      out[b] = this.sorted[b]!;
+      if ((b & 15) === 15) await new Promise<void>((r) => setImmediate(r));
+    }
+    return out;
+  }
+
   private maybeMerge(b: number): void {
     const a = this.adds[b], d = this.dels[b];
     if ((a?.length ?? 0) + (d?.length ?? 0) < this.mergeAt) return;
+    this.merge(b);
+  }
+
+  private merge(b: number): void {
+    const a = this.adds[b], d = this.dels[b];
     const s = this.sorted[b]!;
     const add = a ?? [], del = d ?? [];
     const out = new Uint32Array(s.length + add.length - del.length);
@@ -273,6 +305,30 @@ export interface FilterSource {
   scan(orgIds: string[], fromPage: number, toPage: number): Promise<Array<{ o: string; p: string }>>;
 }
 
+/**
+ * The filters as a process last saved them. A restart starts from the newest
+ * one instead of a pass: on prod (2026-11-03) every control-plane start read
+ * the whole heap twice (~510k pages, 64-109 s each, through shared buffers,
+ * as the second org claimed waited out FILTER_PASS_MIN_MS), and a day of
+ * releases restarts it six times or more.
+ */
+export type FilterSnapshot = {
+  /** When the pass these filters come from started: the rebuild is due rebuildMs after it, restart or not. */
+  passAt: number;
+  /** Heap pages read by the time it was saved: a catch-up reads on from here. */
+  pages: number;
+  /** Orgs with a filter, least recently claimed first; each BUCKETS sorted, unique arrays. */
+  orgs: Array<{ id: string; buckets: Uint32Array[] }>;
+  /** Orgs past maxEntries on their own: claims ask the database, and no pass reads them before a rebuild. */
+  large: string[];
+};
+
+/** Where a process keeps its snapshot (vol/chunkFilterStore.ts: a file in the unit's state directory). */
+export interface SnapshotStore {
+  load(): Promise<FilterSnapshot | null>;
+  save(s: FilterSnapshot): Promise<void>;
+}
+
 export type FilterState = 'loading' | 'ready' | 'off';
 
 type Entry = {
@@ -296,6 +352,9 @@ export type FilterOptions = {
   rebuildMs?: number;
   catchupMs?: number;
   mergeAt?: number;
+  /** Saves the filters after a pass (and at most every saveEveryMs after a catch-up); the first claim loads them. null: none. */
+  store?: SnapshotStore | null;
+  saveEveryMs?: number;
   now?: () => number;
   log?: (msg: string) => void;
 };
@@ -316,6 +375,9 @@ export class ChunkFilters {
   private caughtUpAt = -Infinity;
   /** Heap pages read so far: a catch-up reads from here (less the overlap). */
   private pages = 0;
+  /** The store was asked for a snapshot (once, on the first kick). */
+  private loaded = false;
+  private savedAt = -Infinity;
   /** Passes started (tests, and the load line). */
   passes = 0;
 
@@ -330,6 +392,8 @@ export class ChunkFilters {
       rebuildMs: FILTER_REBUILD_MS,
       catchupMs: FILTER_CATCHUP_MS,
       mergeAt: FILTER_MERGE_AT,
+      store: null,
+      saveEveryMs: FILTER_SAVE_EVERY_MS,
       now: Date.now,
       log: (m) => console.warn(m),
       ...opts,
@@ -414,6 +478,11 @@ export class ChunkFilters {
   /** Start what is due: a rebuild, or a pass for new orgs waiting, else a catch-up. */
   private kick(): void {
     if (this.running) return;
+    if (!this.loaded) {
+      // Before anything is read: a snapshot may make the first pass unneeded.
+      this.loaded = true;
+      if (this.o.store) { this.start(() => this.load()); return; }
+    }
     const now = this.o.now();
     let waiting = false, ready = false, wanted = false;
     for (const e of this.orgs.values()) {
@@ -443,11 +512,110 @@ export class ChunkFilters {
       }
       return;
     }
+    this.start(job);
+  }
+
+  private start(job: () => Promise<void>): void {
     const run = job().catch((err: any) => this.o.log(`[vol] chunk filter: ${err?.message ?? err}`)).finally(() => {
       this.running = null;
       this.kick();
     });
     this.running = run;
+  }
+
+  /**
+   * Start from the store's snapshot: its orgs are ready at once, the rebuild
+   * stays due rebuildMs after its pass, and the next catch-up reads the pages
+   * the table grew by since. Rows other processes added below its end since
+   * are missed until that rebuild, as they are between two passes of one
+   * process: dedup, never data. A snapshot that cannot be trusted is ignored,
+   * and the first claim's pass reads the table as before.
+   */
+  private async load(): Promise<void> {
+    let snap: FilterSnapshot | null;
+    let pages: number;
+    try {
+      snap = await this.o.store!.load();
+      if (!snap) return;
+      pages = await this.src.pages();
+    } catch (err: any) {
+      this.o.log(`[vol] chunk filter snapshot not read (${err?.message ?? err}); a pass reads the table`);
+      return;
+    }
+    const now = this.o.now();
+    const why = this.unusable(snap, now, pages);
+    if (why) {
+      this.o.log(`[vol] chunk filter snapshot not used (${why}); a pass reads the table`);
+      return;
+    }
+    const saved = new Map(snap.orgs.map((o) => [o.id, o.buckets] as const));
+    const large = new Set(snap.large);
+    // Snapshot orgs were claimed before anything this process saw: they go
+    // first in the claim order (least recently claimed).
+    const next = new Map<string, Entry>();
+    for (const [id, buckets] of saved) {
+      if (!this.orgs.has(id)) next.set(id, { state: 'ready', set: PrefixSet.of(buckets, this.o.mergeAt), large: false, gather: null, want: false });
+    }
+    for (const id of large) {
+      if (!this.orgs.has(id) && !next.has(id)) next.set(id, { state: 'off', set: null, large: true, gather: null, want: false });
+    }
+    for (const [id, e] of this.orgs) {
+      if (e.state === 'loading' && saved.has(id)) {
+        e.set = PrefixSet.of(saved.get(id)!, this.o.mergeAt);
+        e.state = 'ready';
+      } else if (e.state === 'loading' && large.has(id)) {
+        e.state = 'off';
+        e.large = true;
+      }
+      next.set(id, e);
+    }
+    this.orgs = next;
+    this.passAt = snap.passAt;
+    this.pages = snap.pages;
+    this.caughtUpAt = -Infinity;
+    this.savedAt = now;
+    this.fitAll();
+    let held = 0;
+    for (const e of this.orgs.values()) held += e.set?.size ?? 0;
+    console.log(`[vol] chunk filter: ${saved.size} orgs, ${held} chunks from the snapshot of the pass at ${new Date(snap.passAt).toISOString()}; catching up from page ${snap.pages} of ${pages}`);
+  }
+
+  /** Why a snapshot cannot be used, or null. */
+  private unusable(s: FilterSnapshot, now: number, pages: number): string | null {
+    if (!Number.isFinite(s.passAt) || s.passAt > now) return 'its pass time is not in the past';
+    if (now - s.passAt >= this.o.rebuildMs) return `its pass is ${Math.round((now - s.passAt) / 60_000)} min old, past the rebuild interval`;
+    if (!Number.isInteger(s.pages) || s.pages < 0 || s.pages > pages) return `it read ${s.pages} pages and the table has ${pages}`;
+    if (!Array.isArray(s.orgs) || !Array.isArray(s.large) || s.orgs.length > this.o.maxOrgs) return 'its org list is malformed or past the org bound';
+    let total = 0;
+    for (const o of s.orgs) {
+      if (typeof o?.id !== 'string' || !Array.isArray(o.buckets) || o.buckets.length !== BUCKETS) return 'an org has no full bucket list';
+      for (const a of o.buckets) {
+        if (!(a instanceof Uint32Array)) return 'a bucket is not a Uint32Array';
+        for (let i = 1; i < a.length; i++) if (a[i - 1]! >= a[i]!) return `${o.id} has a bucket that is not sorted and unique`;
+        total += a.length;
+      }
+    }
+    if (total > this.o.maxEntries) return `it holds ${total} entries, past ${this.o.maxEntries}`;
+    return null;
+  }
+
+  /** Keep what a restart starts from: every org with a filter, and the ones too large for one. */
+  private async save(): Promise<void> {
+    const store = this.o.store;
+    if (!store) return;
+    const orgs: FilterSnapshot['orgs'] = [];
+    const large: string[] = [];
+    for (const [id, e] of [...this.orgs]) {
+      if (e.state === 'ready' && e.set) orgs.push({ id, buckets: await e.set.buckets() });
+      else if (e.large) large.push(id);
+    }
+    if (!orgs.length && !large.length) return;
+    try {
+      await store.save({ passAt: this.passAt, pages: this.pages, orgs, large });
+      this.savedAt = this.o.now();
+    } catch (err: any) {
+      this.o.log(`[vol] chunk filter snapshot not saved (${err?.message ?? err}); a restart reads the table again`);
+    }
   }
 
   /** Read the whole heap once for every org that is read or waiting, and replace their filters. */
@@ -503,6 +671,7 @@ export class ChunkFilters {
     this.pages = pages;
     this.fitAll();
     console.log(`[vol] chunk filter pass: ${taking.size} orgs, ${held} chunks from ${pages} pages in ${this.o.now() - t0} ms`);
+    await this.save();
   }
 
   /** Keep a pass's gathers within the entry bound: drop the least recently claimed orgs from it; one past it alone is not filtered. */
@@ -537,6 +706,7 @@ export class ChunkFilters {
     }
     this.pages = Math.max(this.pages, pages);
     this.fitAll();
+    if (this.o.now() - this.savedAt >= this.o.saveEveryMs) await this.save();
   }
 
   /** Unfiltered until a rebuild reads it again (if it is claimed by then): orgs that do not fit the bounds together never make a claim a pass. */

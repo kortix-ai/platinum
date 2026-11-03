@@ -58,6 +58,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { volumeChunks } from '../db/schema';
 import { ChunkFilters } from './chunkFilter';
+import { fileSnapshotStore } from './chunkFilterStore';
 
 const HEX = /^[0-9a-f]{64}$/;
 /** volimg.MaxChunkRaw, and the frame bounds of volimg.ChunkRef.validate. */
@@ -204,6 +205,11 @@ function refOf(r: Row): ChunkRef | null {
 /** A text[] literal whose elements are quoted, so an org id with a comma or brace is one element. */
 const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
 const ctl = async () => (await import('../db/client')).sqlControl;
+// The snapshot a restart starts from (vol/chunkFilter.ts): the unit's
+// StateDirectory (systemd sets STATE_DIRECTORY, shared by blue and green), or
+// PT_CHUNK_FILTER_DIR. Neither (tests, a laptop): no snapshot, every start
+// reads the table as before.
+const snapshotDir = process.env.PT_CHUNK_FILTER_DIR || process.env.STATE_DIRECTORY?.split(':')[0] || '';
 export const chunkFilter = new ChunkFilters({
   async pages() {
     const sqlControl = await ctl();
@@ -218,7 +224,7 @@ export const chunkFilter = new ChunkFilters({
        WHERE ctid >= ${`(${from},0)`}::tid AND ctid < ${`(${to},0)`}::tid
          AND org_id = ANY(${textArray(orgIds)}::text[])`;
   },
-});
+}, { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '') : null });
 
 /** Catalog calls counted since the last catalog line. */
 const tally = {
