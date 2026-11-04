@@ -95,6 +95,40 @@ describe('Scaleway and OVH have no test mode: dry run', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // A fake Scaleway: GET lists the servers in `pending`, POST answers `postStatus`
+  // and, like the real API on `No server available`, still creates a delivering server.
+  function fakeScaleway(pending: string[], postStatus: number) {
+    const servers = pending.map((id) => ({ id, name: 'pt-host-fr-par-2', status: 'delivering', project_id: 'p-synthetic' }));
+    const methods: string[] = [];
+    const f = (async (_url: string, init: RequestInit) => {
+      methods.push(init.method ?? 'GET');
+      if (init.method === 'POST') {
+        servers.push({ id: `srv-${servers.length + 1}`, name: 'pt-host-fr-par-2', status: 'delivering', project_id: 'p-synthetic' });
+        return new Response(JSON.stringify({ message: 'No server available' }), { status: postStatus });
+      }
+      return new Response(JSON.stringify({ servers }), { status: 200 });
+    }) as unknown as typeof fetch;
+    return { methods, f };
+  }
+
+  test('Scaleway: a 400 that still created a server is reported, not hidden', async () => {
+    const p = buildOrder(scw, { sshKeyFingerprints: [], scwProjectId: 'p-synthetic' });
+    const { methods, f } = fakeScaleway([], 400);
+    const r = await sendOrder(p, { mode: 'real', approve: approvalHash(p) }, { scwSecretKey: 's' }, f);
+    expect(r.status).toBe(400);
+    expect(r.createdDespiteError).toEqual(['srv-1']);
+    expect(methods).toEqual(['GET', 'POST', 'GET']);
+  });
+
+  test('Scaleway: refuses to order again while an order of that name is delivering', async () => {
+    const p = buildOrder(scw, { sshKeyFingerprints: [], scwProjectId: 'p-synthetic' });
+    const { methods, f } = fakeScaleway(['srv-old'], 400);
+    const r = await sendOrder(p, { mode: 'real', approve: approvalHash(p) }, { scwSecretKey: 's' }, f);
+    expect(r.sent).toBe(false);
+    expect(r.reason).toContain("already wait in 'delivering'");
+    expect(methods).toEqual(['GET']);
+  });
+
   test('OVH is never sendable (no API keys yet), even approved', async () => {
     const { calls, f } = recorder();
     const p = buildOrder(ovh, { sshKeyFingerprints: [] });

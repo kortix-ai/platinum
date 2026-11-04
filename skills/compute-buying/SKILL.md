@@ -33,6 +33,16 @@ bun infra/compute-market/cm.ts --help
    stay in the gitignored `output/` folder.
 5. Never click the final order confirmation in a browser. Recording the flow up
    to that page is fine.
+6. **Never retry a real order in a loop, and treat every error as a possible
+   order.** Scaleway answers `400 No server available` and still creates the server
+   in `delivering`. The API cannot delete it (`Server is not delivered`), and
+   Scaleway may deliver and bill it when stock arrives. On 2026-11-04 a 5-min retry
+   loop of one approved order left 80 such orders (account quota 80/80). After any
+   non-2xx answer, list the zone's servers (`GET /baremetal/v1/zones/<z>/servers`).
+   `cm.ts order` now does this itself: it prints `WARNING … exist in 'delivering'
+   despite the error` and refuses to send again while an order of that name waits.
+   A stray order goes to Scaleway support (console ticket) for cancellation, with
+   Marko's OK.
 
 ## Decision procedure
 

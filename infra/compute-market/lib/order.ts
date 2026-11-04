@@ -120,7 +120,9 @@ export function approvalHash(p: OrderPlan): string {
 }
 
 export type Creds = { robotUser?: string; robotPassword?: string; scwSecretKey?: string };
-export type SendResult = { sent: boolean; mode: OrderMode; status?: number; response?: unknown; reason?: string; request: { url: string; body: Record<string, string | string[]> } };
+export type SendResult = { sent: boolean; mode: OrderMode; status?: number; response?: unknown; reason?: string; request: { url: string; body: Record<string, string | string[]> };
+  // Scaleway: servers that exist after a non-2xx answer (see scwPending).
+  createdDespiteError?: string[] };
 
 function formEncode(body: Record<string, string | string[]>): string {
   const u = new URLSearchParams();
@@ -161,6 +163,13 @@ export async function sendOrder(
   } else if (plan.source === 'scaleway') {
     if (!creds.scwSecretKey) return { sent: false, mode: opts.mode, reason: 'SCW_SECRET_KEY not set', request };
     headers = { 'X-Auth-Token': creds.scwSecretKey, 'Content-Type': 'application/json' };
+    // Scaleway answers `400 No server available` and STILL creates a server in
+    // `delivering`, which the API cannot delete ("Server is not delivered") and
+    // Scaleway may deliver and bill once stock arrives. 2026-11-04: a 5-min retry
+    // loop left 80 such orders (quota 80/80). Refuse while one of this name waits.
+    const waiting = await scwPending(plan, creds.scwSecretKey, fetchImpl);
+    if (waiting.length) return { sent: false, mode: opts.mode, request, createdDespiteError: waiting,
+      reason: `refused: ${waiting.length} Scaleway order(s) named ${String(body.name)} already wait in 'delivering' (${waiting.slice(0, 3).join(', ')}${waiting.length > 3 ? ', …' : ''}). Only Scaleway support can cancel them; never re-send.` };
     const json: Record<string, unknown> = { ...body };
     if (typeof json.install === 'string') json.install = JSON.parse(json.install);
     payload = JSON.stringify(json);
@@ -172,5 +181,18 @@ export async function sendOrder(
   const text = await r.text();
   let response: unknown = text;
   try { response = JSON.parse(text); } catch { /* keep text */ }
-  return { sent: true, mode: opts.mode, status: r.status, response, request };
+  const createdDespiteError = plan.source === 'scaleway' && !r.ok && creds.scwSecretKey
+    ? await scwPending(plan, creds.scwSecretKey, fetchImpl).catch(() => []) : undefined;
+  return { sent: true, mode: opts.mode, status: r.status, response, request, ...(createdDespiteError?.length ? { createdDespiteError } : {}) };
+}
+
+// Ids of servers with this plan's name and project that Scaleway has not delivered yet.
+async function scwPending(plan: OrderPlan, token: string, fetchImpl: typeof fetch): Promise<string[]> {
+  const name = String(plan.body.name ?? '');
+  const project = String(plan.body.project_id ?? '');
+  const u = `${plan.url}?page_size=100&name=${encodeURIComponent(name)}&project_id=${encodeURIComponent(project)}`;
+  const r = await fetchImpl(u, { method: 'GET', headers: { 'X-Auth-Token': token }, signal: AbortSignal.timeout(30_000) });
+  if (!r.ok) throw new Error(`could not list Scaleway servers (HTTP ${r.status}): refusing to order blind`);
+  const j = await r.json() as { servers?: Array<{ id: string; name: string; status: string; project_id?: string }> };
+  return (j.servers ?? []).filter((x) => x.name === name && x.status === 'delivering' && (!project || x.project_id === project)).map((x) => x.id);
 }

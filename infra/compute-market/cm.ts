@@ -258,13 +258,14 @@ async function cmdOrder(args: string[], f: Flags) {
   const res = await sendOrder(plan, { mode, approve: f.approve }, {
     robotUser: process.env.HETZNER_ROBOT_WS_USER, robotPassword: process.env.HETZNER_ROBOT_WS_PASSWORD, scwSecretKey: process.env.SCW_SECRET_KEY,
   });
-  const out = { approval_hash: hash, plan: { ...plan, request: res.request }, result: { sent: res.sent, mode: res.mode, status: res.status, reason: res.reason, response: res.response } };
+  const out = { approval_hash: hash, plan: { ...plan, request: res.request }, result: { sent: res.sent, mode: res.mode, status: res.status, reason: res.reason, response: res.response, created_despite_error: res.createdDespiteError ?? [] } };
   if (f.json) return console.log(JSON.stringify(out, null, 2));
   console.log(`order plan  ${plan.summary}`);
   console.log(`request     ${plan.method} ${plan.url}`);
   console.log(`body        ${JSON.stringify(res.request.body)}`);
   console.log(`mode        ${mode}${mode === 'test' && plan.url.includes('robot-ws') ? ' (Robot test=true: Hetzner does not process it)' : ''}`);
   console.log(`result      ${res.sent ? `sent, HTTP ${res.status}: ${JSON.stringify(res.response).slice(0, 600)}` : `not sent: ${res.reason}`}`);
+  if (res.createdDespiteError?.length) console.log(`WARNING     ${res.createdDespiteError.length} order(s) exist in 'delivering' despite the error: ${res.createdDespiteError.join(' ')}\n            Scaleway may deliver and bill them. Open a Scaleway support ticket to cancel; do not re-send.`);
   console.log(`\napproval hash ${hash}`);
   console.log(`A real order needs Marko's explicit OK for this server, this price and this location, then:\n  bun infra/compute-market/cm.ts order ${source} ${id} ${(f['ssh-key'] ?? []).map((k: string) => `--ssh-key ${k} `).join('')}--real --approve ${hash}`);
 }
