@@ -65,7 +65,9 @@ RESULTS = []
 GUEST = {
     "guest_hang": ("sleep 1; pkill -STOP -x invm-agent", 20000, "heal"),
     "agent_dead": ("sleep 1; pkill -KILL -x invm-agent", 20000, "heal"),
-    "fs_frozen": ("fsfreeze -f /work && fsfreeze -f /", 20000, "heal"),
+    # The guest's freeze watchdog thaws a freeze nobody ends: the box must keep
+    # answering (prod 2026-11-04 on .122: worst gap 12.8 s, no restart).
+    "fs_frozen": ("fsfreeze -f /work && fsfreeze -f /", 20000, "answers"),
     "kernel_panic": ("echo 1 > /proc/sys/kernel/sysrq; sleep 1; echo c > /proc/sysrq-trigger", 20000, "heal"),
     "write_storm": ("end=$(($(date +%s)+240)); mkdir -p /work/.storm; "
                     "while [ $(date +%s) -lt $end ]; do for i in $(seq 1 2000); do head -c 4096 /dev/urandom > /work/.storm/f$i; "
