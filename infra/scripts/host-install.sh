@@ -226,7 +226,21 @@ cd "$REPO_DIR"
 # it at startup, and a host without it reports no volume support, so the CP
 # never places a sandbox with a volume on it. A failed build costs this host
 # volumes only, so it warns rather than abort the install.
-if make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs \
+# Ubuntu 24.04's libext2fs (1.47.0) lacks ext2fs_set_dtime, so the host's own
+# toolchain cannot build it; fall back to the Debian trixie container CI and
+# build-host-binaries.sh use (libext2fs 1.47.2), on the podman installed above.
+pt_volfs_build() {
+  make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs 2>/dev/null && return 0
+  _img=public.ecr.aws/docker/library/debian:trixie-slim
+  podman run --rm -v "$REPO_DIR/hosts/host-agent/cmd/pt-volfs":/src:ro -v /tmp:/out "$_img" sh -ec '
+    apt-get update -qq >/dev/null
+    apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
+    cp /src/main.c /src/Makefile /tmp/ && make -s -C /tmp OUT=/out/pt-volfs' >/dev/null 2>&1
+  _rc=$?
+  podman rmi -f "$_img" >/dev/null 2>&1 || true
+  return $_rc
+}
+if pt_volfs_build \
     && install -m 0755 /tmp/pt-volfs /usr/local/bin/pt-volfs \
     && /usr/local/bin/pt-volfs --version >/dev/null 2>&1; then
   log "   pt-volfs: installed (volumes enabled)"
