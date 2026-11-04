@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""A box that does not answer, live (2026-11-04, main2): never trapped, restart, heal.
+
+Creates a throwaway machine `e2e-hang-<id>`, hangs its guest on purpose
+(SIGSTOP of the in-VM agent: every exec, terminal and freeze stops being
+answered while Cloud Hypervisor and the host stay healthy), and proves:
+
+  mid      an attached window over the box: keys get no answer, the window
+           says "not answering", Ctrl-C twice leaves within 2 s
+  hook     a new window the shell hook opens falls back to the local shell
+           within 10 s with "not answering · ptxp restart"
+  exec     `ptxp exec` fails fast with the same
+  status   `ptxp status` says it is not answering, with the next step
+  restart  `ptxp restart` brings it back; a file synced before the hang is kept
+  heal     hung again, the platform restarts it by itself (reason heal) and
+           `ptxp status` says "healed at"
+
+The ptxp under test (--bin) runs with a temporary HOME and config: it never
+reads or writes this computer's real ptxp config. The operator's key is read
+in-process from ~/.config/platinum/credentials (--profile) and reaches the
+child only through its environment; nothing secret is printed or put in argv.
+The machine is deleted at the end, also on failure (--keep keeps it).
+
+    python3 -I verify/experience/hang/run.py --bin ptxp/target/debug/ptxp \\
+        --api https://api-dev.platinum.dev --profile dev [--skip-heal] [--keep]
+"""
+import argparse
+import json
+import os
+import pty
+import secrets
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+EVIDENCE = {}
+
+
+def token(profile):
+    path = os.path.expanduser("~/.config/platinum/credentials")
+    for line in open(path):
+        k, _, v = line.partition("=")
+        if k.strip() == profile:
+            return v.strip()
+    raise SystemExit(f"no credentials profile {profile!r}")
+
+
+class Lane:
+    def __init__(self, api, key, binary):
+        self.api, self.key, self.bin = api.rstrip("/"), key, os.path.abspath(binary)
+        self.home = tempfile.mkdtemp(prefix="ptxp-hang-e2e-")
+        os.makedirs(os.path.join(self.home, ".config"), exist_ok=True)
+
+    def env(self):
+        e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "USER", "SHELL")}
+        e.update({"HOME": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, ".config"), "PLATINUM_API_KEY": self.key,
+                  "PT_LINK": "0", "TERM": "xterm-256color", "NO_COLOR": "1"})
+        return e
+
+    def http(self, method, path, body=None, timeout=60):
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"authorization": f"Bearer {self.key}", "content-type": "application/json", "user-agent": "ptxp-hang-e2e/1"}
+        req = urllib.request.Request(self.api + path, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                t = r.read()
+                return r.status, (json.loads(t) if t[:1] in (b"{", b"[") else t.decode(errors="replace"))
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(errors="replace")[:400]
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            return 0, str(e)
+
+    def ptxp(self, *args, timeout=900):
+        t0 = time.time()
+        p = subprocess.run([self.bin, "--api-url", self.api, "--plain", *args], env=self.env(), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout + p.stderr, round(time.time() - t0, 1)
+
+    def pty(self, *args):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(self.bin, [self.bin, "--api-url", self.api, *args], self.env())
+        return Pty(pid, fd)
+
+
+class Pty:
+    def __init__(self, pid, fd):
+        self.pid, self.fd, self.out, self.code = pid, fd, b"", None
+
+    def pump(self, secs):
+        end = time.time() + secs
+        while time.time() < end and self.code is None:
+            r, _, _ = select.select([self.fd], [], [], 0.1)
+            if r:
+                try:
+                    b = os.read(self.fd, 65536)
+                except OSError:
+                    b = b""
+                if b:
+                    self.out += b
+            w, st = os.waitpid(self.pid, os.WNOHANG)
+            if w:
+                self.code = os.waitstatus_to_exitcode(st)
+
+    def until(self, needle, secs):
+        end = time.time() + secs
+        while time.time() < end:
+            if needle.encode() in self.out:
+                return True
+            if self.code is not None:
+                return needle.encode() in self.out
+            self.pump(0.2)
+        return False
+
+    def send(self, b):
+        os.write(self.fd, b)
+
+    def wait_exit(self, secs):
+        end = time.time() + secs
+        while self.code is None and time.time() < end:
+            self.pump(0.1)
+        return self.code
+
+    def kill(self):
+        if self.code is None:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.wait_exit(2)
+
+    def text(self):
+        return self.out.decode(errors="replace")
+
+
+def check(name, ok, **facts):
+    EVIDENCE[name] = {"ok": bool(ok), **facts}
+    print(f"{'PASS' if ok else 'FAIL'} {name} {json.dumps(facts)[:400]}", flush=True)
+    return ok
+
+
+def root_exec(lane, sid, script, timeout_ms=30000):
+    st, v = lane.http("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["sh", "-c", script], "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 15)
+    r = v.get("result", v) if isinstance(v, dict) else {}
+    return st, r.get("exit_code", -1), r.get("stdout", "")
+
+
+def hang(lane, sid):
+    # Detached and delayed, so this exec answers before its agent stops.
+    st, code, _ = root_exec(lane, sid, "setsid sh -c 'sleep 3; pkill -STOP -x invm-agent' </dev/null >/dev/null 2>&1 & echo ok")
+    time.sleep(6)
+    return st == 200 and code == 0
+
+
+def get(lane, sid):
+    st, v = lane.http("GET", f"/v1/sandboxes/{sid}")
+    return v if st == 200 and isinstance(v, dict) else {}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", required=True)
+    ap.add_argument("--api", default="https://api-dev.platinum.dev")
+    ap.add_argument("--profile", default="dev")
+    ap.add_argument("--skip-heal", action="store_true")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--out", default="")
+    a = ap.parse_args()
+    if "api.platinum.dev" == a.api.split("//")[-1].rstrip("/"):
+        raise SystemExit("production is not a lane for this test: it hangs a machine on purpose")
+    lane = Lane(a.api, token(a.profile), a.bin)
+    name = f"e2e-hang-{secrets.token_hex(3)}"
+    sid = None
+    ok = True
+    try:
+        code, out, took = lane.ptxp("up", name, "--cpu", "2", "--ram", "4g", timeout=1200)
+        if not check("create", code == 0, name=name, took_s=took, tail=out[-300:]):
+            return 1
+        _, v = lane.http("GET", "/v1/sandboxes?limit=200")
+        rows = v.get("data", v.get("sandboxes", v)) if isinstance(v, dict) else v
+        sid = next((r["id"] for r in rows if r.get("name") == f"box-{name}"), None)
+        st, c, o = root_exec(lane, sid, "echo kept-$(date +%s) > /work/e2e-synced && sync && cat /work/e2e-synced")
+        marker = o.strip()
+        check("marker", c == 0 and marker.startswith("kept-"), marker=marker)
+
+        # mid: an attached window, then the box hangs under it.
+        w = lane.pty("attach", "--box", name)
+        w.send(b"echo READY_e2e\r")
+        attached = w.until("READY_e2e", 60)
+        check("attach", attached)
+        hang(lane, sid)
+        w.send(b"ls\r")
+        t0 = time.time()
+        said = w.until("not answering", 30)
+        noted = round(time.time() - t0, 1)
+        w.send(b"\x03")
+        w.pump(0.3)
+        t1 = time.time()
+        w.send(b"\x03")
+        code_mid = w.wait_exit(3)
+        out_s = round(time.time() - t1, 2)
+        ok &= check("mid_session", said and code_mid is not None and out_s < 2, noted_after_s=noted, left_after_s=out_s, exit=code_mid,
+                    title_popped="\x1b[23;0t" in w.text(), last=w.text()[-240:])
+        w.kill()
+
+        # hook: a new window over the hung box.
+        h = lane.pty("attach", "--from-hook", "--box", name, "--cwd", "/tmp")
+        t0 = time.time()
+        code_h = h.wait_exit(15)
+        took = round(time.time() - t0, 1)
+        ok &= check("hook_fallback", code_h == 1 and took <= 10 and "not answering" in h.text() and "ptxp restart" in h.text(), took_s=took, exit=code_h, said=h.text().strip()[-200:])
+        h.kill()
+
+        code, out, took = lane.ptxp("exec", "--box", name, "--", "true", timeout=120)
+        ok &= check("exec_fails_fast", code != 0 and took < 20 and "not answering" in out, took_s=took, said=out.strip()[-200:])
+
+        # status, once the host's probe saw it (~1 min).
+        t0 = time.time()
+        while time.time() - t0 < 240 and get(lane, sid).get("agent_ready") is not False:
+            time.sleep(10)
+        code, out, took = lane.ptxp("status", timeout=60)
+        line = next((l for l in out.splitlines() if "not answering" in l), "")
+        ok &= check("status_says", bool(line) and "restart" in line and "do not stop" not in out, line=line.strip(), seen_after_s=round(time.time() - t0))
+
+        code, out, took = lane.ptxp("restart", "--box", name, timeout=1200)
+        ok &= check("restart", code == 0 and "running again" in out, took_s=took, said=out.strip()[-300:])
+        st, c, o = root_exec(lane, sid, "cat /work/e2e-synced")
+        ok &= check("data_kept", c == 0 and o.strip() == marker, marker=o.strip())
+        rec = get(lane, sid).get("restart") or {}
+        check("restart_record", rec.get("phase") == "done", record={k: rec.get(k) for k in ("reason", "phase", "data", "note", "requested_at", "finished_at")})
+
+        if not a.skip_heal:
+            hang(lane, sid)
+            t0 = time.time()
+            healed = {}
+            while time.time() - t0 < 25 * 60:
+                r = get(lane, sid).get("restart") or {}
+                if r.get("reason") == "heal" and r.get("phase") in ("done", "failed"):
+                    healed = r
+                    break
+                time.sleep(15)
+            ok &= check("heal", healed.get("phase") == "done", after_s=round(time.time() - t0), record={k: healed.get(k) for k in ("phase", "data", "hung_since", "requested_at", "finished_at", "note", "error")})
+            t0 = time.time()
+            answered = False
+            while time.time() - t0 < 180 and not answered:
+                code, out, _ = lane.ptxp("exec", "--box", name, "--", "true", timeout=60)
+                answered = code == 0
+                time.sleep(0 if answered else 5)
+            ok &= check("heal_answers", answered)
+            code, out, _ = lane.ptxp("status", timeout=60)
+            line = next((l for l in out.splitlines() if "healed at" in l), "")
+            ok &= check("status_healed", bool(line), line=line.strip())
+        return 0 if ok else 1
+    finally:
+        if sid and not a.keep:
+            code, out, _ = lane.ptxp("rm", name, "--yes", timeout=300)
+            check("cleanup", code == 0, said=out.strip()[-160:])
+        if a.out:
+            with open(a.out, "w") as f:
+                json.dump(EVIDENCE, f, indent=2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

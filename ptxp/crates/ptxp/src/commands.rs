@@ -2424,11 +2424,26 @@ async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<
     let script = command_line(command);
     // Both streams arrive here line by line, as they are written; the
     // result's stderr is the same lines again, so it is not printed twice.
+    let said = std::sync::atomic::AtomicBool::new(false);
     let print = |l: &str| {
+        said.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = out(&format!("{l}\n"));
     };
-    let r = exec::run_long(&c, &b, &exec::as_dev(&script), &print, Duration::from_secs(6 * 3600)).await?;
-    Ok(r.code)
+    let as_dev = exec::as_dev(&script);
+    let run = exec::run_long(&c, &b, &as_dev, &print, Duration::from_secs(6 * 3600));
+    tokio::pin!(run);
+    // A box that hung before the platform saw it: a second, tiny exec beside
+    // this one; when that does not come back and this one said nothing, the
+    // box does not answer (a quiet command keeps running: its box answers).
+    tokio::select! {
+        r = &mut run => return Ok(r?.code),
+        ok = crate::restart::answers(&c, &b) => {
+            if !ok && !said.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::restart::not_answering(&b));
+            }
+        }
+    }
+    Ok(run.await?.code)
 }
 
 /// [`command_line`] for the local computer: the box's shell already turned
