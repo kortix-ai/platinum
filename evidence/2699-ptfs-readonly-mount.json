@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "ptfs-readonly-mount",
  "pr": 2699,
- "commit": "7b5d5ad3a56ab8f60f516dfe0027c60b6a9ce1cc",
+ "commit": "a2716d06879c54fcb0aef7e45481ac6c8632906b",
  "claim": "A volume mounts read-only on Linux and macOS with ptfs: 6,082 of 6,082 files byte-identical on prod, and a re-mount reads them from disk cache with 0 requests.",
  "metrics": [
   {
@@ -100,7 +100,7 @@
  "eval": [
   {
    "kind": "live-prod",
-   "commit": "7b5d5ad3a56ab8f60f516dfe0027c60b6a9ce1cc",
+   "commit": "a2716d06879c54fcb0aef7e45481ac6c8632906b",
    "detail": "ptfs built at this commit mounted e2e-shvol-a5f476dd from macOS 26.2 (NFS loopback, no root) and from a debian:trixie container (FUSE); checksums identical, writes refused with EROFS, clean unmount on SIGTERM",
    "source": "verify/shvol/b1-linux.sh and the macOS run recorded in PR #2699's description",
    "result": "pass"
