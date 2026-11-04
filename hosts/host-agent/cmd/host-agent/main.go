@@ -896,6 +896,7 @@ func main() {
 			// L2 does anything from here is entirely the control plane's
 			// per-heartbeat call, not this host's boot-time wiring.
 			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
+				SeedTemplateRoot:  filepath.Join(dataRoot, "templates"),
 				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving

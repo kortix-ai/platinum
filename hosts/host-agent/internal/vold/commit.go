@@ -1765,6 +1765,12 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
+	// A peer mount records which epoch this commit id is cut from before
+	// the commit can land, so a replay after a host loss always finds the
+	// head among its own commits (flushchain.go).
+	if err := m.putCommitMarker(ctx, e); err != nil {
+		return fail(err)
+	}
 	// The records as the epoch was taken, on every attempt: a commit that
 	// failed (the control plane away, S3 down) is retried with its image
 	// unchanged while syncs and the change log go on placing newer copies.
@@ -4592,6 +4598,7 @@ func (d *Daemon) retire(m *Mount) bool {
 	m.gone.Store(true)
 	m.stashAdopt()
 	m.dropFlushHead()
+	m.dropFlushChain()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())
 	}

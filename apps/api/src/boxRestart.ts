@@ -469,18 +469,22 @@ async function fence(id: string, row: any, r: RestartRecord, why: string): Promi
      WHERE id = ${id} AND host_id = ${row.host_id} AND state IN ('stopping', 'running', 'starting', 'resuming') AND deleted_at IS NULL
     RETURNING stopped_at, (SELECT state FROM prev) AS prev_state`)) as any[];
   if (!moved.length) return r; // it moved meanwhile: the next step sees where
-  const { finalizeInterval, isComputeState } = await import('./billingFinalize');
-  await finalizeInterval({
-    spec: { sandboxId: id, orgId: row.org_id, userId: row.created_by ?? null, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb },
-    endAt: new Date(moved[0].stopped_at), computeUntil: isComputeState(moved[0].prev_state), terminal: false,
-  }).catch((e: any) => console.warn(`[restart] ${id}: fence billing: ${e?.message ?? e}`));
-  const { releaseCapacity } = await import('./scheduler');
-  await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+  // The fence's outcome first (the stop abandoned, the record), so the restart
+  // never waits on billing; then the bill and the capacity it frees. A
+  // settlement that fails here is logged; the sampler meters every 60 s, so at
+  // most the residual since its last sample goes unsettled.
   await db.execute(sql`
     UPDATE host_commands SET status = 'failed', attempts = max_attempts, finished_at = NOW(), error_message = ${`fenced: ${why}`}
      WHERE sandbox_id = ${id} AND op = 'sandbox.stop' AND status IN ('pending', 'in_progress')`);
   const next: RestartRecord = { ...r, phase: 'starting', move: true, fenced: true, hung: true };
   await setRestart(id, next);
+  const { releaseCapacity } = await import('./scheduler');
+  await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+  const { finalizeInterval, isComputeState } = await import('./billingFinalize');
+  await finalizeInterval({
+    spec: { sandboxId: id, orgId: row.org_id, userId: row.created_by ?? null, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb },
+    endAt: new Date(moved[0].stopped_at), computeUntil: isComputeState(moved[0].prev_state), terminal: false,
+  }).catch((e: any) => console.warn(`[restart] ${id}: fence billing: ${e?.message ?? e}`));
   capabilityLost('ptxp.box.fenced', `${id}'s restart could not stop it on ${row.host_id} (${why}); it was taken off that host and starts elsewhere. Writes not saved by then are reported lost on its restart record. TRIAGE: host-diagnostics.yml hosts=<ip of ${row.host_id}> sandbox=${id}; look for a CH stuck exiting (chStuckExits) or a dead host.`, { sandboxId: id, hostId: row.host_id, why }, 'error');
   console.warn(`[restart] ${id}: fenced off ${row.host_id}: ${why}`);
   return next;

@@ -72,6 +72,7 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
     size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
     sync_mode: (v.syncMode ?? 'git') as SyncMode,
+    durability: (v.durability ?? 'async') as 'async' | 'fsync',
     forked_from: v.forkedFromVolumeId ? { volume_id: v.forkedFromVolumeId, commit_id: v.forkedFromCommitId } : null,
     created_at: iso(v.createdAt), updated_at: iso(v.updatedAt ?? v.createdAt), last_commit_at: iso(v.lastCommitAt),
     live_mounts: liveMounts,
@@ -408,7 +409,15 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
  * validated before anything is written, so a request that is refused (a bad
  * or taken name, a temporary volume) changes nothing, not half of itself.
  */
-export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean }> {
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean }> {
+  // What an acknowledged fsync survives (milestone A). It applies from each
+  // mount's next start: a running mount keeps the level it opened with.
+  let durability: 'async' | 'fsync' | undefined;
+  if (patch.durability !== undefined) {
+    if (patch.durability !== 'async' && patch.durability !== 'fsync') throw new VolConflict(400, 'bad_request', 'durability must be "async" or "fsync"');
+    durability = patch.durability;
+  }
+  const durabilityChanged = durability !== undefined && durability !== (vol.durability ?? 'async');
   let syncMode: SyncMode | undefined;
   if (patch.syncMode !== undefined) {
     if (patch.syncMode !== 'drive' && patch.syncMode !== 'git') throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
@@ -422,14 +431,14 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     name = patch.name as string;
   }
   const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
-  if (name === undefined && !syncModeChanged) return { row: vol, renamed: false, syncModeChanged: false };
+  if (name === undefined && !syncModeChanged && !durabilityChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false };
   try {
     const [row] = await db.update(volumes).set({
-      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), updatedAt: new Date(),
+      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}), updatedAt: new Date(),
     }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
     if (!row) throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (name !== undefined) void publishVolume(row);
-    return { row, renamed: name !== undefined, syncModeChanged };
+    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;

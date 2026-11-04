@@ -86,14 +86,27 @@ jobs:
           ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
           # A key of an org with root volumes in this environment; read by
           # drill.py from the environment only, never printed or put in argv.
-          RPO_DRILL_KEY: ${{ secrets.PT_SMOKE_TOKEN }}
+          # The drill makes a box and two volumes, so it needs a key with
+          # sandboxes:write and volumes:write: RPO_DRILL_TOKEN (environment),
+          # else the repo's e2e key when its API is this lane's, else the
+          # smoke key (Development's is read-only: the drill then says so).
+          DRILL_TOKEN: ${{ secrets.RPO_DRILL_TOKEN }}
+          E2E_TOKEN: ${{ secrets.PT_E2E_TOKEN }}
+          E2E_API_URL: ${{ secrets.PT_E2E_API_URL }}
+          SMOKE_TOKEN: ${{ secrets.PT_SMOKE_TOKEN }}
         run: |
           set -euo pipefail
-          [ -n "$RPO_DRILL_KEY" ] || { echo "::error::PT_SMOKE_TOKEN is empty in $ENVIRONMENT_INPUT"; exit 1; }
           case "$ENVIRONMENT_INPUT" in
             Development) api=https://api-dev.platinum.dev ;;
             Staging) api=https://api-staging.platinum.dev ;;
           esac
+          if [ -n "$DRILL_TOKEN" ]; then RPO_DRILL_KEY=$DRILL_TOKEN; src=RPO_DRILL_TOKEN
+          elif [ -n "$E2E_TOKEN" ] && [ "${E2E_API_URL%/}" = "$api" ]; then RPO_DRILL_KEY=$E2E_TOKEN; src=PT_E2E_TOKEN
+          else RPO_DRILL_KEY=$SMOKE_TOKEN; src=PT_SMOKE_TOKEN; fi
+          unset DRILL_TOKEN E2E_TOKEN SMOKE_TOKEN
+          [ -n "$RPO_DRILL_KEY" ] || { echo "::error::no drill key in $ENVIRONMENT_INPUT (RPO_DRILL_TOKEN)"; exit 1; }
+          echo "drill key: $src"
+          export RPO_DRILL_KEY
           python3 -I verify/rpo/drill.py --api "$api" --key-env RPO_DRILL_KEY --mode "$MODE_INPUT" --rounds "$ROUNDS_INPUT" \
             --fault "$FAULT_INPUT" --ssh-hosts "$ENVIRONMENT_HOSTS" --out "$RUNNER_TEMP/rpo-evidence.json"
 
