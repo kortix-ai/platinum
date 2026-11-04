@@ -1822,9 +1822,13 @@ const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) a
 export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Promise<{
   rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
 }> {
+  // The boot lists mounts in a fixed order: by when they were made, then by
+  // path. Mounts made in one create share created_at, and their ids are not
+  // ordered, so without the path the boot's list (and which mount the host
+  // tries first) changed from one boot to the next (optionalMounts.int).
   const [r] = await ex.execute(sql`
     SELECT
-      (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.id), '[]'::json)
+      (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
          FROM ${volumeMounts} m WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
       (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format,
