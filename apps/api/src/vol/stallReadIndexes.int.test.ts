@@ -98,3 +98,23 @@ dbTest('the status page counts recent creates from host_commands_create_ops_crea
   expect(plan).toContain('host_commands_create_ops_created_idx');
   expect(plan).not.toContain('host_cmd_created_idx');
 });
+
+dbTest('the stuck-transition pass finds each box\'s latest lifecycle command in one probe (host_commands_sbx_lifecycle_latest_idx)', async () => {
+  // reconciler.ts selectStuckTransitionRows: latestCmdCte over LIFECYCLE_OPS_SQL,
+  // both taken from the source so a change to either is what gets planned.
+  const src = await Bun.file(new URL('../reconciler.ts', import.meta.url)).text();
+  const ops = src.match(/const LIFECYCLE_OPS_SQL = sql`([^`]*)`/);
+  expect(ops, 'reconciler.ts no longer defines LIFECYCLE_OPS_SQL').not.toBeNull();
+  const fn = src.slice(src.indexOf('export function latestCmdCte'));
+  const body = fn.match(/return sql`([\s\S]*?)`;/);
+  expect(body, 'latestCmdCte no longer returns its statement').not.toBeNull();
+  const statement = body![1]
+    .replace('${pick}', 'hc.op, hc.status, hc.created_at, hc.finished_at')
+    .replace('${sandboxes}', 'sandboxes').replace('${hostCommands}', 'host_commands')
+    .replace('${ops}', ops![1]).replace('${states}', "('stopping','starting','resuming')");
+  expect(statement).not.toContain('${');
+  const plan = await planOf(statement);
+  expect(plan).toContain('host_commands_sbx_lifecycle_latest_idx');
+  // In the index's order: the newest lifecycle command is the first entry, no sort.
+  expect(plan).not.toContain('"Node Type":"Sort"');
+});
