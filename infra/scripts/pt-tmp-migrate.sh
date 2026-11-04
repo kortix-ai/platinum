@@ -71,13 +71,19 @@ pt_tmp_on_disk() {
   mkdir -p "${pt_tmp_img%/*}" && rm -f "$pt_tmp_img" \
     && truncate -s "$(( pt_tmp_cap * 1024 ))" "$pt_tmp_img" \
     && mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard "$pt_tmp_img" \
-    && mount -t ext4 -o loop,discard,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
+    && mount -t ext4 -o loop,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
     && chmod 1777 /tmp && return 0
   rm -f "$pt_tmp_img"
   return 1
 }
 pt_tmp_used() { df -Pk "$1" 2>/dev/null | awk 'NR==2 && $2 > 0 {print int($3 * 100 / $2)}'; }
 pt_tmp_sweep() {
+  # /tmp is mounted without discard: online discard on the loop device becomes
+  # fallocate(PUNCH_HOLE) on its image in /, issued without freeze protection,
+  # so it wrote into / while vold held it frozen for a commit (prod 2026-11-04,
+  # ext4_journal_check_start warning). The space of deleted files goes back to
+  # / here instead, once an hour.
+  command -v fstrim >/dev/null 2>&1 && fstrim "$1" >/dev/null 2>&1
   find --version 2>/dev/null | grep -q 'GNU findutils' || return 0
   command -v flock >/dev/null 2>&1 || return 0
   find "$1" -xdev -mindepth 1 -atime +10 -mtime +10 -ctime +10 \
@@ -142,5 +148,23 @@ if [ "$(awk '$2 == "/tmp" {t = $3} END {print t}' "$pt_mounts")" = tmpfs ]; then
   else
     echo "sweeper: needs GNU find, flock and setsid; not started"
   fi
+fi
+# A disk-backed /tmp from before 2026-11-04 is mounted with discard, and its
+# discards reach / as punch holes that skip freeze protection (they wrote into
+# / while vold held it frozen for a commit). Drop it live: a remount keeps
+# every open file and socket. The next cold boot mounts it without discard.
+if awk '$2 == "/tmp" && $3 == "ext4" && $4 ~ /(^|,)discard(,|$)/ {f = 1} END {exit !f}' "$pt_mounts"; then
+  if mount -o remount,nodiscard /tmp 2>/dev/null; then
+    echo "/tmp: discard dropped"
+  else
+    echo "/tmp: still mounted with discard (remount refused)"
+  fi
+fi
+if grep -q '^# >>> pt-tmp' "$pt_init" && grep -q 'loop,discard,relatime' "$pt_init"; then
+  nd="$pt_init.nodiscard.$$"
+  sed 's/loop,discard,relatime/loop,relatime/' "$pt_init" > "$nd" \
+    && chmod "$(stat -c %a "$pt_init" 2>/dev/null || stat -f %Lp "$pt_init")" "$nd" && sh -n "$nd" \
+    && mv -f "$nd" "$pt_init" && sync && echo "pt-init: /tmp mounts without discard from the next cold boot"
+  rm -f "$nd"
 fi
 df -Pm /tmp | awk 'NR == 2 {print "/tmp: " $3 " of " $2 " MB used"}'
