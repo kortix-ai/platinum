@@ -17,7 +17,10 @@
 import { getJson } from '../http';
 import type { Disk, Offer } from '../types';
 
-export const SCW_ZONES = ['fr-par-1', 'fr-par-2', 'nl-ams-1', 'pl-waw-2', 'pl-waw-3'];
+// Every zone that lists Elastic Metal offers (GET /baremetal/v1/zones/<z>/offers,
+// 2026-11-04). nl-ams-2 is the prod fleet's own zone: it was missing, so `deals`
+// reported no stock there while node-7's EM-I620E was orderable.
+export const SCW_ZONES = ['fr-par-1', 'fr-par-2', 'nl-ams-1', 'nl-ams-2', 'pl-waw-2', 'pl-waw-3'];
 const COUNTRY: Record<string, string> = { fr: 'FR', nl: 'NL', pl: 'PL' };
 const HOURS_PER_MONTH = 730;
 

@@ -70,16 +70,18 @@ ssh -i ~/.ssh/pt-hosts-operator ubuntu@<public ip>
    `echo PT_INTERNAL_IP=<ipam ip> | sudo tee -a /etc/platinum/host.env && sudo systemctl
    restart platinum-host-agent`. The agent logs `vsock cert republished to CP — trusted`.
 6. **:18048 allowlist** — once `internal_ip` is set, the CP probes the host on it from its own
-   private IP `172.16.4.2`. `setup-vsock-rpc.sh` allows only `PT_CP_IP` (the CP public IP
-   51.158.243.127), so `proxy_reachable` stays `false` and nothing is placed. Add the CP
-   private IP, live and persisted:
+   private IP (`172.16.4.2` for `platinum-cp`). The installer now passes the CP's private IPv4s
+   (`PT_CP_PRIVATE_IPS`, detected on the CP by `cpPrivateIps.ts`, or set in the CP env) and
+   `setup-vsock-rpc.sh` allows each one that is on-link on the host's private interface. Check:
+   `sudo nft list chain inet platinum_filter vsock_rpc` lists the CP public IP and `172.16.4.2`.
+   On a host installed before that change, add it by hand, live and persisted:
    ```bash
    sudo nft insert rule inet platinum_filter vsock_rpc ip saddr 172.16.4.2 accept
    sudo sed -i 's/^\(\s*\)ip saddr 51.158.243.127 accept$/&\n\1ip saddr 172.16.4.2 accept/' /etc/nftables.conf
    sudo nft -c -f /etc/nftables.conf
    ```
-   `proxy_reachable` turns `true` within 30 s. Open item: let `setup-vsock-rpc.sh` take the CP
-   private IP so no host needs this by hand.
+   `proxy_reachable` turns `true` within 30 s. Order matters: configure the Private Network
+   (step 2) before `install.sh`, or the on-link check finds no private interface.
 7. **Host kernel** — after the reboot, `uname -r` must be the fleet's pinned kernel
    (`6.8.0-88-generic`, `PIN_KVER` in `infra/pin-host-kernel.sh`). Ubuntu removed it from
    the apt archive; before platinum PR "kernel pin from Launchpad" the script then pinned the
@@ -118,7 +120,12 @@ ssh -i ~/.ssh/pt-hosts-operator ubuntu@<public ip>
    snapshots, and the scheduler ranks locality first, so organic placement can take hours.
    Prove placement directly: create a small `pt-base` sandbox, `POST
    /v1/sandboxes/<id>/migrate {"target_host_id":"<new host id>"}` (admin token), run a
-   command in it, delete it. `GET /internal/admin/capacity-plan.json`:
+   command in it, delete it. Then prove a real Kortix session: `kortix sessions new
+   --project <internal project> --wait --json`, migrate its sandbox (`sandbox_url` names the
+   `sbx_…` id) to the host, `kortix sessions chat <id> --prompt 'run uname -r …'`, and
+   `kortix sessions rm <id>`. node-7: migrated in 56 s, the agent ran the command and
+   answered `6.8.0-88-generic`. Warm snapshots (`metadata.snapshotTemplates`) reach a new
+   host minutes after its guest kernel matches; organic placements follow. `GET /internal/admin/capacity-plan.json`:
    pool supply up by the host's RAM × `overcommit.ram_alloc_ratio` (node-7: +566 GB × 1.3).
 11. **Org caps** — the sum of `limits.org_overrides` caps must stay at or below region supply
     (see the learnings entry on internal fleets in the suna repo). Raise the org that is

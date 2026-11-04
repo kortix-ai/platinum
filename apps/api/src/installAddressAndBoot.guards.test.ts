@@ -240,6 +240,62 @@ test('install.sh replaces the bundle tree instead of extracting over a previous 
   expect(removed).toEqual(shipped);
 });
 
+test('setup-vsock-rpc.sh also allows the CP private IPs that are on-link on the host private interface', () => {
+  const T = mkdtempSync(join(tmpdir(), 'vsock-cppriv-'));
+  try {
+    const bin = join(T, 'bin'); mkdirSync(bin);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    const calls = join(T, 'nft.calls');
+    stub('id', 'echo 0');
+    stub('curl', 'exit 7');
+    stub('nft', [`echo "$*" >> '${calls}'`, 'case "$*" in *"list chain inet platinum_filter input"*) echo "jump vsock_rpc";; esac', 'exit 0'].join('\n'));
+    // pn0 holds 172.16.4.14/22: 172.16.4.2 is on-link there, 172.17.0.1 leaves via the
+    // default gateway, 10.42.0.1 is the sandbox bridge.
+    stub('ip', [
+      'case "$*" in',
+      '  "-o -4 addr show") echo "3: pn0    inet 172.16.4.14/22 brd 172.16.7.255 scope global pn0";;',
+      '  "-o -4 route get 172.16.4.2") echo "172.16.4.2 dev pn0 src 172.16.4.14 uid 0 \\\\    cache ";;',
+      '  "-o -4 route get 172.17.0.1") echo "172.17.0.1 via 51.158.248.1 dev eth0 src 51.158.248.138 uid 0 \\\\    cache ";;',
+      '  "-o -4 route get 10.42.0.1") echo "10.42.0.1 dev pt-br0 src 10.42.0.254 uid 0 \\\\    cache ";;',
+      'esac',
+    ].join('\n'));
+    const conf = join(T, 'nftables.conf');
+    const run = (extra: Record<string, string>) => {
+      writeFileSync(calls, '');
+      writeFileSync(conf, '');
+      const r = Bun.spawnSync(['bash', join(REPO, 'infra', 'scripts', 'setup-vsock-rpc.sh')], {
+        env: { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, PT_VSOCK_RPC_TOKEN: 't', PT_CP_IP: '51.158.243.127',
+          PT_VSOCK_TLS_DIR: join(T, 'tls'), PT_NFTABLES_CONF: conf, PUBLIC_IP: '51.158.248.138', ...extra },
+      });
+      expect(r.exitCode, r.stdout.toString() + r.stderr.toString()).toBe(0);
+      return { live: readFileSync(calls, 'utf8'), file: readFileSync(conf, 'utf8') };
+    };
+
+    const on = run({ PT_INTERNAL_IP: '172.16.4.14', PT_CP_PRIVATE_IPS: '172.16.4.2 172.17.0.1 10.42.0.1' });
+    for (const out of [on.live, on.file]) {
+      expect(out).toContain('ip saddr 51.158.243.127 accept');
+      expect(out).toContain('ip saddr 172.16.4.2 accept');
+      expect(out).not.toContain('172.17.0.1 accept');
+      expect(out).not.toContain('10.42.0.1 accept');
+    }
+    // The accepts come before the chain's drop, live and persisted.
+    expect(on.live.indexOf('172.16.4.2 accept')).toBeLessThan(on.live.indexOf('vsock_rpc drop'));
+    expect(on.file.indexOf('172.16.4.2 accept')).toBeLessThan(on.file.indexOf('        drop'));
+
+    // No private network on this host: only the CP public IP, as before.
+    const off = run({ PT_CP_PRIVATE_IPS: '172.16.4.2' });
+    expect(off.live).toContain('ip saddr 51.158.243.127 accept');
+    expect(off.live).not.toContain('172.16.4.2 accept');
+    expect(off.file).not.toContain('172.16.4.2 accept');
+  } finally {
+    rmSync(T, { recursive: true, force: true });
+  }
+});
+
+test('the installer passes the CP private IPs to setup-vsock-rpc.sh', () => {
+  expect(INSTALL).toContain(`PT_CP_PRIVATE_IPS='\${cpPrivateIps}'`);
+});
+
 test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset, never a ruleset dump', () => {
   const T = mkdtempSync(join(tmpdir(), 'vsock-nft-'));
   try {

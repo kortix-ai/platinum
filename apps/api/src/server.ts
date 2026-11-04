@@ -73,6 +73,7 @@ import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
+import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startSeqPump } from './vol/seqPump';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
@@ -641,6 +642,9 @@ app.get('/install.sh', async (c) => {
   // at the vsock stage (set -e + the script's required-var check). Degrade instead
   // to "installs + registers, unschedulable until vsock is wired".
   const vsockEnabled = !!vsockToken && /^\d+\.\d+\.\d+\.\d+$/.test(cpIp);
+  // The CP's own private addresses: a host with an internal_ip is probed on it, from
+  // one of these (cpPrivateIps.ts). Validated IPv4s only, so safe inside the quotes.
+  const cpPrivateIps = vsockToken ? cpPrivateIpv4s().filter((ip) => ip !== cpIp).join(' ') : '';
   if (vsockToken && !vsockEnabled) {
     // A host that installs, registers, heartbeats and is then NEVER scheduled is
     // indistinguishable from a healthy idle host on every dashboard we have. The
@@ -660,7 +664,7 @@ app.get('/install.sh', async (c) => {
 # with || so a vsock hiccup never aborts the install — the host still reboots +
 # registers (worst case: unschedulable until a re-run).
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
-PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_API_URL="\$API_URL" \\
+PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}' PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
   PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\

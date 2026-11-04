@@ -22,7 +22,8 @@ Totals: 352 physical cores, 1,760 sellable vCPU, ~3.2 TB RAM, ~51 TB NVMe. eu-we
 - Stock on 2026-11-04: EM-I520E empty in all 9 zones; EM-I620E empty in `nl-ams-2` after the order. `fr-par-2` reported `low` but every order answered `400 No server available` (an agent retried every 5 min for 12 h, approved hash `f75846c5c904`). The stock feed lags reality.
 - Org caps after node-7 (`limits.org_overrides`, share `limits.org_max_fleet_share_pct` = 55): Kortix 864 vCPU / 1,920 GB, Kortix Dev 224 / 512 GB, VULCAN 160 / 480 GB, one external org 32 / 96 GB. Sum 1,280 vCPU / 3,008 GB against supply 1,600 / 3,514: about one host of slack. Rollback of the 11-04 changes: share 40, VULCAN 384 / 1,048,576 MB, unset the other three.
 - 14-day eu-west RAM demand (2026-11-04): p50 632, p95 1,381, p99 1,980, peak 2,824 GB; vCPU peak 1,010.
-- `cm.ts` scans 5 Scaleway zones and misses `nl-ams-2`; it reported no stock there while the API showed it. Query `/baremetal/v1/zones/<zone>/offers` directly until it is fixed.
+- `cm.ts` scanned 5 Scaleway zones and missed `nl-ams-2` (fixed 2026-11-04: every zone that lists Elastic Metal offers: fr-par-1/2, nl-ams-1/2, pl-waw-2/3).
+- node-7 took real work only at 04:50 UTC, after the host and guest kernel were moved to 6.8.0-88 (see the runbook, step 7). Proof: a prod Kortix session migrated onto it ran a shell command through the agent.
 
 ## Earlier plan (2026-11-03): 1× Scaleway EM-I620E-NVMe in `nl-ams-1` (superseded by node-7) (decided 2026-11-03, NOT ordered yet)
 
