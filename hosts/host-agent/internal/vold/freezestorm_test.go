@@ -62,6 +62,14 @@ func TestCadenceNeverFreezesAGuestWhoseSyncTimedOut(t *testing.T) {
 	if g.freezes != 0 || len(cp.reqs) != 0 {
 		t.Fatalf("put-off cadence: %d freezes, %d submits", g.freezes, len(cp.reqs))
 	}
+	// The put-off try counts toward the crash fallback, and the RPO alerts
+	// say why nothing was saved.
+	if m.noFreezeTries != 1 || m.noFreezeSince.IsZero() {
+		t.Fatalf("put-off cadence: %d crash-fallback tries, want 1", m.noFreezeTries)
+	}
+	if s := m.lastErrText(); !strings.Contains(s, "put off: guest writing hard (sync timed out") {
+		t.Fatalf("put-off cadence reads as %q", s)
+	}
 
 	// Past MaxDeferMs, with the sync still timing out: no freeze. The
 	// commit fails (it retries) until the crash fallback's bound.

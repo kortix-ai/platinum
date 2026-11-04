@@ -298,6 +298,10 @@ type Mount struct {
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
+	// putOff: why the last cadence commit was put off without failing (a
+	// guest writing hard), until a commit goes ahead; nil: none was. The
+	// RPO alerts name it when there is no commit error.
+	putOff atomic.Pointer[string]
 	// noFreezeSince / noFreezeLast / noFreezeTries: the run of commits
 	// whose guest did not freeze, from its first failure to its last (crash
 	// fallback); noFreezeStall: the run was told the host is stalled. Under

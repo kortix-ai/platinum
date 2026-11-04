@@ -93,8 +93,18 @@ func (m *Mount) unsavedSince(v *stView) time.Time {
 	// The active epoch's thaw noise (the superblock unit every commit's thaw
 	// rewrites) is not a write anybody would miss: an idle box keeps it for
 	// good, and counting it read as hours unsaved (Development, 2026-10-28).
-	if ls.active != nil && !m.onlyThawNoise() {
-		consider(ls.active)
+	// Nor is its age the age of the first real write that joins it: that
+	// write is younger than the last look that found only noise, so the
+	// look moves the epoch's first write up to it. Without that, the first
+	// write after a long idle (prod 2026-11-04: an hourly fstrim of /tmp on
+	// a box idle since its last commit) read as unsaved since that commit's
+	// thaw, 25 minutes before, and went straight to backpressure.
+	if a := ls.active; a != nil {
+		if !m.thawNoiseIn(ls) {
+			consider(a)
+		} else if fw := a.firstWrite.Load(); fw != 0 {
+			a.firstWrite.CompareAndSwap(fw, max(fw, time.Now().UnixNano()))
+		}
 	}
 	for _, e := range ls.frozen {
 		consider(e)
@@ -165,11 +175,29 @@ func (m *Mount) rpoCheck(now time.Time) {
 	}
 }
 
+// lastErrText says why the unsaved writes are not saved yet: the last
+// commit error, else what keeps the commits from running.
 func (m *Mount) lastErrText() string {
 	if p := m.lastErr.Load(); p != nil && *p != "" {
 		return "last commit error: " + *p
 	}
-	return "no commit error (commits are slow or not running)"
+	now := time.Now()
+	switch p := m.putOff.Load(); {
+	case p != nil:
+		return "no commit error; commits put off: " + *p
+	case m.held(now):
+		return fmt.Sprintf("no commit error; commits held by a sync for another %s", time.Duration(m.holdUntil.Load()-now.UnixNano()).Round(time.Second))
+	case m.mergeBehind():
+		return fmt.Sprintf("no commit error; commits wait for %d earlier side commit(s) to merge", len(m.pendingJobs()))
+	}
+	m.stMu.Lock()
+	last := m.st.LastCommitAt
+	m.stMu.Unlock()
+	ago := "never"
+	if !last.IsZero() {
+		ago = now.Sub(last).Round(time.Second).String() + " ago"
+	}
+	return "no commit error; no commit tried since the oldest unsaved write (last commit " + ago + ")"
 }
 
 func (m *Mount) rpoTags(age time.Duration) map[string]string {
