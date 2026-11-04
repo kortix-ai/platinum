@@ -113,8 +113,8 @@ class DynamicTestRuleTests(unittest.TestCase):
 
     def test_a_giga_check_satisfies_it(self):
         d = self.new()
-        d["tests"].append({"id": "verify/giga/test_expose.py::test_noop_expose_writes_no_audit_row", "kind": "giga",
-                           "command": "python3 verify/giga/giga.py run --only test_expose", "result": "pass",
+        d["tests"].append({"id": "verify/giga/checks_expose.py::expose.noop_writes_no_audit_row", "kind": "giga",
+                           "command": "python3 verify/giga/giga.py run --target lane --check expose.noop_writes_no_audit_row", "result": "pass",
                            "fails_without_change": True, "without_change": "the lane wrote 6 extra audit rows"})
         self.assertEqual([e for e in errors(d) if "dynamic test" in e], [])
 
@@ -197,6 +197,24 @@ class GitAndCliTests(unittest.TestCase):
         self.assertEqual(errors(self.doc(self.side), git=True), [])
         other = dict(self.doc(self.side), pr=2483)
         self.assertTrue(any("not in HEAD's history" in e for e in errors(other, git=True)))  # another PR's squash proves nothing
+
+    def test_a_dynamic_test_must_be_a_registered_check_in_head(self):
+        run = lambda *a: subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True, text=True).stdout.strip()
+        os.makedirs(os.path.join(self.repo, "verify", "giga"))
+        put(os.path.join(self.repo, "verify", "giga", "checks_expose.py"),
+            'from core import check\n\n@check("expose.noop_writes_no_audit_row", "flows", cost="light")\ndef f(t):\n    pass\n')
+        run("add", "verify"); run("commit", "-qm", "giga check")
+        head = run("rev-parse", "HEAD")
+        def with_giga(test_id):
+            d = self.doc(head)
+            d["tests"].append({"id": test_id, "kind": "giga", "command": "python3 verify/giga/giga.py run --target lane",
+                               "result": "pass", "fails_without_change": False, "without_change": "passes either way"})
+            return d
+        self.assertEqual(errors(with_giga("verify/giga/checks_expose.py::expose.noop_writes_no_audit_row"), git=True), [])
+        self.assertTrue(any("registers no @check" in e for e in
+                            errors(with_giga("verify/giga/checks_expose.py::expose.not_there"), git=True)))
+        self.assertTrue(any("is not in HEAD" in e for e in
+                            errors(with_giga("verify/giga/checks_missing.py::x.y"), git=True)))
 
     def test_cli_exit_codes_and_pr_lookup(self):
         good = os.path.join(self.repo, "2482-expose-noop-no-audit.json")

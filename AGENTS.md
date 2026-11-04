@@ -109,10 +109,11 @@ refuses it without valid evidence.
   the problem before the change and the effect after it.
 - At least one test must fail with the change reverted. Run it that way and
   write down what it saw. A test that passes either way proves nothing.
-- Every new feature ships a **dynamic test**: a check in `verify/giga/` that
-  drives the feature end to end against a live API, with a pass/fail
-  assertion on what a user would see. Name it in `tests` with `kind: "giga"`
-  and the file in its `id` (`verify/giga/test_x.py::test_y`). The pre-prod
+- Every new feature ships a **dynamic test**: a registered giga check,
+  `@check("<area>.<what>", "<category>", kind="correctness", cost="light"|"heavy"|"destructive")`
+  in a `verify/giga/checks_<area>.py` module, that drives the feature end to
+  end against a live API and asserts what a user would see. Name it in
+  `tests` with `kind: "giga"` and `id: "verify/giga/checks_<area>.py::<check id>"`. The pre-prod
   gate runs the release's own `verify/giga` on the load lane
   (`GIGA_FROM=candidate`), and the release-gate comment on staging reports it
   on every PR in the release. A feature that cannot run on the lane says why
