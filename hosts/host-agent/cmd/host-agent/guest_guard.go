@@ -57,10 +57,16 @@ grep -qs ' /run/pt tmpfs ' /proc/mounts || mount -t tmpfs -o size=16m,mode=0755 
 //
 // Not on a PTXP box (/etc/pt-experience): ptxp routes every class there
 // itself (docs/internal/storage-classes.md), and one router per box keeps
-// one answer to where a byte lives. The paths are that doc's canonical
-// /scratch/cache/<tool>, so both agree wherever both ever apply.
-const guestScratchCaches = `if [ -z "$R" ] && [ ! -e /etc/pt-experience ] && grep -qs ' /scratch ' /proc/mounts && [ -d /etc/profile.d ] && [ ! -e /etc/profile.d/pt-scratch-caches.sh ]; then
-  cat > /etc/profile.d/pt-scratch-caches.sh <<'PTSCRATCH'
+// one answer to where a byte lives, so a file an older host agent wrote
+// there is removed. The paths are that doc's canonical /scratch/cache/<tool>;
+// a file with other content (the first version's /scratch/.cache) is
+// rewritten, so every guest converges.
+const guestScratchCaches = `F=/etc/profile.d/pt-scratch-caches.sh
+if [ -z "$R" ] && [ -e /etc/pt-experience ]; then
+  # A PTXP box: ptxp routes it. A file an older host agent wrote goes (only ours).
+  grep -qs 'host-agent guest_guard.go' "$F" && rm -f "$F" && echo "scratch caches: left to ptxp"
+elif [ -z "$R" ] && grep -qs ' /scratch ' /proc/mounts && [ -d /etc/profile.d ]; then
+  cat > "$F.new" <<'PTSCRATCH'
 # Rebuildable caches on /scratch, the never-saved disk (host-agent guest_guard.go).
 if [ -d /scratch ] && [ -w /scratch ]; then
   for kv in XDG_CACHE_HOME=/scratch/cache npm_config_cache=/scratch/cache/npm YARN_CACHE_FOLDER=/scratch/cache/yarn \
@@ -72,7 +78,8 @@ if [ -d /scratch ] && [ -w /scratch ]; then
   unset kv k
 fi
 PTSCRATCH
-  echo "scratch caches on"
+  # Rewritten when it differs (an older agent's paths), silent when it does not.
+  if cmp -s "$F.new" "$F"; then rm -f "$F.new"; else mv -f "$F.new" "$F" && echo "scratch caches on"; fi
 fi
 `
 
