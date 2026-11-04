@@ -319,8 +319,11 @@ export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) 
  * path is a 404: the caller may only read the volume, and a commit is a write.
  * Returns the volume as it now stands.
  */
-export async function ensureDir(vol: VolumeRecord, subPath: string, opts: { create: boolean }): Promise<VolumeRecord> {
-  const head = await headOf(vol);
+export async function ensureDir(vol: VolumeRecord, subPath: string, opts: { create: boolean; head?: CommitRecord }): Promise<VolumeRecord> {
+  // A caller that read the volume a moment ago passes the commit its head
+  // names: the folder is stat-ed there, without reading the volume and its
+  // head again (a mount's prepare, vol/mounts.ts prepareOne: two round trips).
+  const head = opts.head && opts.head.id === vol.headCommitId ? opts.head : await headOf(vol);
   try {
     const st = await statFile(vol, head, subPath);
     if (st.type !== 'dir') throw new VolConflict(409, 'not_a_directory', `${apiPath(subPath)} exists and is not a directory`, { path: apiPath(subPath) });

@@ -744,19 +744,22 @@ export async function prepareOne(
   vol = (!waited && seen ? seen.vol : await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
   if (!vol.headCommitId) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`), 'volume_head_missing');
-  // Without a subdir the head is the one just read: its commit row goes out
-  // with the checks (a read, judged after them), one round trip fewer. A
-  // subdir may make a new head (ensureDir), so its read waits for that.
-  const headRead = s.subdir ? null : commitById(vol.headCommitId);
-  headRead?.catch(() => {});
+  // The head is the one just read: its commit row goes out with the checks (a
+  // read, judged after them). A subdir is stat-ed at that same commit
+  // (ensureDir would otherwise read the volume and its head again), and the
+  // head is read again only when making the folder moved it (mkdirs).
+  const headAt = vol.headCommitId;
+  const headRead = commitById(headAt);
+  headRead.catch(() => {});
   await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
   mark('pm_checks');
   if (s.subdir) {
     const { ensureDir } = await import('./files');
-    vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
+    const at = await headRead;
+    vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs, ...(at ? { head: at } : {}) });
     mark('pm_dir');
   }
-  const head = headRead ? await headRead : await commitById(vol.headCommitId!);
+  const head = vol.headCommitId === headAt ? await headRead : await commitById(vol.headCommitId!);
   if (!head) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`), 'volume_head_missing');
   mark('pm_head');
   let commit: CommitRef = refOf(head);

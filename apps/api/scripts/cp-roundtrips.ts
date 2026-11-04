@@ -88,11 +88,14 @@
 //     (a loopback, migrated database with no live hosts but this script's own)
 //
 // Env: CPRT_LATENCY_MS (25), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
-// CPRT_TRACE=1 (every statement with its depth and phase, to stderr).
+// CPRT_TRACE=1 (every statement with its depth and phase, to stderr),
+// CPRT_ONLY=create_mounts_subpath,... (count only these scenarios).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { plugin } from 'bun';
 import { dirname, join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const API_DIR = join(import.meta.dir, '..');
 const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 25));
@@ -121,6 +124,34 @@ const url = process.env.DATABASE_URL ?? '';
 process.env.PT_REGION ??= 'eu-west';
 process.env.PT_DB_POOL_MONITOR ??= '0';
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
+
+// A stand-in volume gateway for sub_path mounts. A create stats each mount's
+// folder on the volume's gateway host (vol/files.ts ensureDir -> statFile)
+// before it opens it; this answers "a directory" over TLS, as a host does.
+// invmAgent.ts reads the port and CA at import time, so this runs first.
+// Gateway calls are HTTP to a host, not database round trips: not counted.
+const gwDir = mkdtempSync(join(tmpdir(), 'cprt-gw-'));
+{
+  const gen = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-keyout', join(gwDir, 'key.pem'), '-out', join(gwDir, 'cert.pem'), '-days', '1', '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1']);
+  if (gen.exitCode !== 0) { log(`openssl: ${gen.stderr.toString()}`); process.exit(2); }
+}
+const gatewayCalls: string[] = [];
+const gateway = Bun.serve({
+  hostname: '127.0.0.1', port: 0,
+  tls: { cert: readFileSync(join(gwDir, 'cert.pem')), key: readFileSync(join(gwDir, 'key.pem')) },
+  fetch(req) {
+    const u = new URL(req.url);
+    gatewayCalls.push(`${req.method} ${u.pathname}`);
+    if (u.pathname.endsWith('/stat')) return Response.json({ path: u.searchParams.get('path'), type: 'dir', size: 0, mtime: 0 });
+    return Response.json({ code: 'unavailable', error: 'cprt stand-in gateway' }, { status: 503 });
+  },
+});
+process.env.PT_VSOCK_PROXY_PORT = String(gateway.port);
+process.env.PT_VSOCK_PROXY_CA = join(gwDir, 'cert.pem');
+process.env.PT_CACHE_GRANT_ACTIVE_KID ??= 'cprt';
+process.env.PT_CACHE_GRANT_PRIVATE_KEY ??= Buffer.alloc(32, 41).toString('base64url');
 
 // The wall clock the API's TTL caches read. Moved forward between requests only.
 let clockShift = 0;
@@ -453,6 +484,23 @@ async function mountedVolume(t: Tenant): Promise<string> {
   return vol;
 }
 
+/**
+ * Kortix's drive: one volume whose folders its sandboxes mount by sub_path
+ * (prod 2026-11-04, org …Z3FV: 89% of mounts carry one; the usual pair is
+ * "Company" and "Users/<name>" of the same drive). Each folder's image at
+ * head is already derived, as in steady state, so no derivation is waited for.
+ */
+const SUBPATHS = ['Company', 'Users/cprt'];
+async function subpathVolume(t: Tenant): Promise<string> {
+  const vol = await mountedVolume(t);
+  const [v] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${vol}` as any[];
+  for (const [i, sp] of SUBPATHS.entries()) {
+    await pg`INSERT INTO volume_subimages (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes)
+             VALUES (${vol}, ${v.head_commit_id}, ${sp}, ${String(i + 1).repeat(64)}, ${String(i + 3).repeat(64)}, 1073741824)`;
+  }
+  return vol;
+}
+
 /** The host agent: claim the sandbox's pending command and report it running. */
 async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<boolean> {
   const deadline = performance.now() + timeoutMs;
@@ -624,9 +672,46 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
   return r;
 }
 
-type Kind = 'start' | 'create' | 'create_mounts' | 'create_mounts_opt';
+// create_mounts_subpath: Kortix's own shape. One drive mounted twice, at
+// /drives/company (Company) and /drives/me (Users/<name>), both optional node
+// shares like create_mounts_opt, with an Idempotency-Key.
+async function createSubpathMountsOnce(label: string, t: Tenant): Promise<Result> {
+  await resetHost();
+  const drive = await subpathVolume(t);
+  const extra = { share: 'node', required: false };
+  const calls0 = gatewayCalls.length;
+  const r = await traced(label, () => api.request('/v1/sandboxes', {
+    method: 'POST', headers: { ...headers(t), 'idempotency-key': `cprt-${label}-${Math.random().toString(36).slice(2)}` },
+    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: {
+      '/drives/company': { volume: drive, subdir: `/${SUBPATHS[0]}`, ...extra },
+      '/drives/me': { volume: drive, subdir: `/${SUBPATHS[1]}`, ...extra },
+    } }),
+  }));
+  const id = r.body?.id;
+  const cmds = id ? await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const rows = id ? await pg`SELECT sub_path, host_id, mounted_commit_id FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
+  const ran = id ? await hostCompletes(id) : false;
+  const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
+  const problems: string[] = [];
+  if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  const mounts = cmds[0]?.payload?.volMounts;
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
+  if (rows.length !== 2 || rows.map((m: any) => m.sub_path).join(',') !== [...SUBPATHS].sort().join(',') || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
+  // Each mount opens its own folder's image (subpathVolume's fixture shas).
+  for (const [i, sp] of SUBPATHS.entries()) {
+    const m = Array.isArray(mounts) ? mounts.find((x: any) => x.subPath === sp) : null;
+    if (m?.commit?.imageSha !== String(i + 1).repeat(64) || m?.commit?.subPath !== sp) problems.push(`volMount for ${sp} opens ${JSON.stringify(m?.commit ?? null)}`);
+  }
+  if (gatewayCalls.length - calls0 < 2) problems.push(`the folders were not stat-ed on the gateway (${gatewayCalls.slice(calls0).join(', ') || 'no calls'})`);
+  if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
+  fail(label, problems);
+  return r;
+}
+
+type Kind = 'start' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'start' ? startOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+    : kind === 'create_mounts_subpath' ? createSubpathMountsOnce(label, t)
     : createMountsOnce(label, t, kind === 'create_mounts_opt');
 
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
@@ -666,7 +751,8 @@ let exit = 0;
 try {
   const t0 = performance.now();
   const out: string[] = [];
-  for (const kind of ['start', 'create', 'create_mounts', 'create_mounts_opt'] as const) {
+  const only = (process.env.CPRT_ONLY ?? '').split(',').filter(Boolean);
+  for (const kind of (['start', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
@@ -690,5 +776,7 @@ try {
   await pg`UPDATE hosts SET state = 'offline', last_heartbeat = to_timestamp(0) WHERE id = ${HOST}`.catch(() => {});
   await pg.end({ timeout: 1 }).catch(() => {});
   await Promise.all([appSql.end({ timeout: 1 }), sqlControl.end({ timeout: 1 })]).catch(() => {});
+  gateway.stop(true);
+  rmSync(gwDir, { recursive: true, force: true });
   process.exit(exit);
 }
