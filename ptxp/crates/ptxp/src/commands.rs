@@ -2842,6 +2842,11 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
             if tty {
                 return Err(CliError::new("your computer's ptxp cannot open a terminal for a box (-t)").hint("update ptxp there: `ptxp update`").into());
             }
+            // Piped stdin cannot reach it this way: said once, not silently dropped.
+            // SAFETY: isatty on fd 0.
+            if !no_stdin && unsafe { libc::isatty(0) } == 0 {
+                eprintln!("ptxp: stdin is not sent and output comes at the end: this machine's link agent or your computer's ptxp is older (the agent catches up by itself once no window is open on it; your computer with `ptxp update`)");
+            }
             let r = l::exec(&o.cmd, o.cwd.as_deref()).await?;
             out(&r.stdout)?;
             eprint!("{}", r.stderr);

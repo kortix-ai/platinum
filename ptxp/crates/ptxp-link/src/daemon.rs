@@ -728,6 +728,22 @@ fn exec_seen(label: &str, cmd: &str, notify: bool) {
     }
 }
 
+/// When this daemon started, and its request to prepare the link again.
+static STARTED: OnceLock<Instant> = OnceLock::new();
+static REPREPARE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+/// The box's ptxp was just brought current ([`set_on_prepared`]'s update).
+/// Its link agent still runs the build it had (prepare kept it, the build
+/// arrived after): right after this daemon started, while every window is
+/// reconnecting anyway, the link is prepared once more, which moves the
+/// agent to the new build. Later (a release mid-day) the agent catches up
+/// by itself once no window is open on it (agent.rs `catch_up`).
+pub fn box_build_installed() {
+    if STARTED.get().is_some_and(|t| t.elapsed() < Duration::from_secs(180)) {
+        REPREPARE.get_or_init(tokio::sync::Notify::new).notify_one();
+    }
+}
+
 pub fn log(s: &str) {
     eprintln!("{} {s}", clock());
 }
@@ -2258,6 +2274,21 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     // The sandbox behind the name (a first `ptxp save` replaces it).
     let id = Mutex::new(b.id.clone());
 
+    let _ = STARTED.set(Instant::now());
+    {
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            let n = REPREPARE.get_or_init(tokio::sync::Notify::new);
+            loop {
+                n.notified().await;
+                let cur = s2.transport.borrow().clone();
+                if let Some(t) = cur {
+                    log("the box's ptxp is newer than its link agent: preparing the link again so the agent runs it");
+                    s2.invalidate(&t);
+                }
+            }
+        });
+    }
     let preparer = async {
         let mut rx = s.transport.subscribe();
         let mut waiting_for: Option<BoxState> = None;

@@ -63,6 +63,7 @@ class Lane:
         self.api, self.key, self.bin, self.home_volume, self.linux_dir = api.rstrip("/"), key, os.path.abspath(binary), home_volume, linux_dir
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="ptxp-local-e2e-"))
         os.makedirs(os.path.join(self.home, ".config"), exist_ok=True)
+        self.extra = {}
 
     def env(self):
         e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "USER", "SHELL", "LOGNAME")}
@@ -71,6 +72,7 @@ class Lane:
                   "PT_HOME_VOLUME": self.home_volume, "PTXP_WORK_SHARE": "0"})
         if self.linux_dir:
             e["PTXP_LINUX_BIN_DIR"] = os.path.abspath(self.linux_dir)
+        e.update(self.extra)
         return e
 
     def http(self, method, path, body=None, timeout=60):

@@ -170,7 +170,7 @@ Each is a rule now; the PR that encodes it is the source of truth.
   when a box is made or resized. Now the link brings every box's ptxp up to
   the newest of this computer's build and the newest release on each prepare
   (its start, every box start) and on a new release: atomically, never a
-  downgrade, running sessions untouched; `ptxp status` warns while it lags.
+  downgrade, running sessions untouched; `ptxp status` warns while it lags. Its **link agent** follows too (2026-11-04: main2's agent stayed a release behind its own ptxp, because a link restart prepared the box before bringing its ptxp current, so `ptxp local exec` streaming never reached it): right after a link start the box is prepared once more when its ptxp was just updated (windows are reconnecting anyway), and an agent whose box ptxp became newer becomes it in place once no window or stream is open on it.
 - **Tests never read the developer's real config**: CI runs with an empty
   `XDG_CONFIG_HOME`.
 - **The control plane's disk is production**: crashed sweep spill filled it
