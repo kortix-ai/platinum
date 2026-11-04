@@ -15,6 +15,13 @@ type FileEntry struct {
 	Type  string `json:"type"`
 	Size  uint64 `json:"size"`
 	Mtime int64  `json:"mtime"` // unix ms
+	// Listings also carry what a mount needs to show an entry without a
+	// stat per file (clients/ptfs). Stat sets its own fields of the same
+	// names, which take precedence in its JSON.
+	Mode          uint32  `json:"mode,omitempty"`
+	UID           uint32  `json:"uid"`
+	GID           uint32  `json:"gid"`
+	SymlinkTarget *string `json:"symlinkTarget,omitempty"`
 }
 
 // Stat is the API Stat.
@@ -40,7 +47,13 @@ func fileEntry(e *volimg.Entry) FileEntry {
 	if e.Type == volimg.TypeDir {
 		size = 0
 	}
-	return FileEntry{Path: "/" + e.Path, Type: typeName(e.Type), Size: size, Mtime: e.MtimeNs / 1_000_000}
+	fe := FileEntry{Path: "/" + e.Path, Type: typeName(e.Type), Size: size, Mtime: e.MtimeNs / 1_000_000,
+		Mode: e.Mode & 0o7777, UID: e.UID, GID: e.GID}
+	if e.Type == volimg.TypeSymlink {
+		t := e.Target
+		fe.SymlinkTarget = &t
+	}
+	return fe
 }
 
 func (g *Gateway) index(ctx context.Context, org, vol string, ref volimg.CommitRef) (*volimg.Index, error) {

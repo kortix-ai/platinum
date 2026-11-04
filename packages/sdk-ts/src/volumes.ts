@@ -121,6 +121,12 @@ export interface VolumeFileEntry {
   size: number;
   /** Unix milliseconds. */
   mtime: number;
+  /** Permission bits and owner. In listings only from hosts that send them. */
+  mode?: number;
+  uid?: number;
+  gid?: number;
+  /** A symlink's target. In listings only from hosts that send it. */
+  symlink_target?: string | null;
 }
 
 export interface VolumeStat extends VolumeFileEntry {

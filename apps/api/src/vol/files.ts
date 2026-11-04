@@ -16,6 +16,7 @@ import { limitRefusal, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
+import { entryOut, listEntryOut } from './listEntry';
 
 export const MERGE_WAIT_MS = 30_000;
 
@@ -134,10 +135,10 @@ export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: 
   const r = await gatewayCall(vol, 'GET', 'ls', {
     query: { ...refQuery(refOf(at)), path: apiPath(q.path), recursive: q.recursive ? '1' : '0', limit: String(q.limit), cursor: q.cursor || undefined },
   });
-  return { entries: (r?.entries ?? []).map(entryOut), next_cursor: r?.nextCursor ?? null, commit_id: at.id };
+  return { entries: (r?.entries ?? []).map(listEntryOut), next_cursor: r?.nextCursor ?? null, commit_id: at.id };
 }
 
-const entryOut = (e: any) => ({ path: e.path, type: e.type, size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0) });
+
 
 export type DiffSide = { type: string; size: number; mode: number; mtime: number };
 export type DiffChangeApi = {
