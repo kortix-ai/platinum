@@ -50,6 +50,7 @@ import urllib.parse
 import urllib.request
 
 EVIDENCE = {"checks": {}}
+WORKLOAD = "storm"
 TEMPLATE = "pt-experience-4"
 
 
@@ -291,6 +292,55 @@ print(json.dumps({"n": n, "p50_ms": lat[n//2]*1e3, "p99_ms": lat[int(n*.99)]*1e3
 P
 '''
 
+# A suna worktree start (prod 2026-11-04 20:45, main2): the monorepo's own
+# `pnpm install` into a fresh git worktree, with the pnpm store where the PTXP
+# image keeps it (/work/.cache/pnpm-store), while other agents work: a
+# small-file churn and a cargo build. First the primary checkout installs (the
+# store fills), then WT worktrees install from it at once, the way parallel
+# `pnpm worktree create` runs do.
+SUNA = r'''
+set -u
+mkdir -p /work/.rpo
+log() { echo "$(date -u +%FT%T.%3NZ) $*" >> /work/.rpo/storm.log; }
+export HOME=${HOME:-/root} USER=${USER:-root}
+export PATH=/opt/pt/bin:/opt/pt/npm/bin:/opt/pt/pnpm:/opt/pt/cargo/bin:$PATH RUSTUP_HOME=/opt/pt/rustup CARGO_HOME=/opt/pt/cargo
+export PNPM_STORE_DIR=/work/.cache/pnpm-store npm_config_store_dir=/work/.cache/pnpm-store COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+rustup default stable >/dev/null 2>&1 || true
+rm -rf /work/rpo-storm; mkdir -p /work/rpo-storm; cd /work/rpo-storm
+log "clone start"; git clone -q --depth 1 https://github.com/kortix-ai/suna.git suna >/work/rpo-storm/clone.out 2>&1; log "clone done $?"
+cd suna
+log "primary install start"; pnpm install --frozen-lockfile --ignore-scripts >/work/rpo-storm/install0.out 2>&1; log "primary install done $?"
+(
+  log "agents start"
+  python3 - <<'P'
+import os, time
+# Other agents: a steady small-file churn (edits, test output, caches).
+end = time.time() + 300; n = 0; buf = os.urandom(8192)
+os.makedirs("/home/dev/rpo-agents", exist_ok=True)
+while time.time() < end:
+    p = f"/home/dev/rpo-agents/{n % 20000}"
+    with open(p, "wb") as f: f.write(buf)
+    n += 1
+P
+  log "agents done $?"
+) &
+(
+  cd /work/rpo-storm && cargo new --quiet stormcrate >/dev/null 2>&1; cd stormcrate
+  printf '%s\n' 'tokio = { version = "1", features = ["full"] }' 'serde = { version = "1", features = ["derive"] }' 'regex = "1"' >> Cargo.toml
+  log "cargo start"; CARGO_TARGET_DIR=/work/rpo-storm/target cargo build --quiet >/work/rpo-storm/cargo.out 2>&1; log "cargo done $?"
+) &
+for i in $(seq 1 "${WT:-2}"); do
+  (
+    git -C /work/rpo-storm/suna worktree add -q -b rpo-wt-$i /work/rpo-storm/wt-$i >/dev/null 2>&1
+    cd /work/rpo-storm/wt-$i && log "worktree $i install start"
+    pnpm install --frozen-lockfile --ignore-scripts >/work/rpo-storm/install$i.out 2>&1; log "worktree $i install done $?"
+  ) &
+done
+wait
+du -sh /work/rpo-storm/suna/node_modules /work/rpo-storm/wt-1/node_modules /work/.cache/pnpm-store 2>/dev/null | tr '\t' ' ' | while read -r l; do log "size $l"; done
+log all done
+'''
+
 WRITER = r'''
 python3 - <<'P'
 import os, time
@@ -361,7 +411,8 @@ def read_at(api, volume_id, commit_id, path):
 def storm(api, sid, target, secs, rounds=3):
     poll = Poller(api, sid)
     poll.start()
-    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", STORM, env={"ROUNDS": str(rounds)})
+    script = SUNA if WORKLOAD == "suna" else STORM
+    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", script, env={"ROUNDS": str(rounds), "WT": "2"})
     check("storm_started", ok)
     t0 = time.time()
     done = False
@@ -507,6 +558,7 @@ def main():
     ap.add_argument("--storm-secs", type=int, default=1500)
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--storm-rounds", type=int, default=3)
+    ap.add_argument("--workload", choices=["storm", "suna"], default="storm", help="suna: a suna monorepo install into fresh worktrees while other agents work")
     ap.add_argument("--fault", choices=["", "ch_kill", "host_agent_restart"], default="")
     ap.add_argument("--ssh-hosts", default="", help="hosts to find the box's host among (--fault)")
     ap.add_argument("--cpu", type=int, default=4)
@@ -517,6 +569,8 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--allow-prod", action="store_true", help="the founder approved throwaway e2e boxes on production: no --fault there")
     a = ap.parse_args()
+    global WORKLOAD
+    WORKLOAD = a.workload
     prod = a.api.split("//")[-1].rstrip("/") == "api.platinum.dev"
     if prod and not a.allow_prod:
         raise SystemExit("production needs --allow-prod")
