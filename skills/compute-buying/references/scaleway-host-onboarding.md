@@ -9,14 +9,26 @@ ordered 01:08 UTC, schedulable 03:40 UTC. Each pitfall below cost time on that r
 | Secret / object | Where | Use |
 |---|---|---|
 | `PT_HOST_OPERATOR_SSH_KEY_B64` | `apps/api/.env.prod` (dotenvx) | base64 private half of the operator login key `pt-hosts-operator-2026-11`; log in as `ubuntu` |
-| `PT_HOST_OPERATOR_SSH_KEY_ID` | same file | its Scaleway IAM SSH key id (prod project); pass it in `ssh_key_ids` on every OS install |
+| `PT_HOST_OPERATOR_SSH_KEY_ID` | same file | its Scaleway IAM SSH key id. **Stale since 2026-11-04:** the key was removed from the prod project (see below). Re-create it for an install and delete it right after |
 | `CP_DEPLOY_SSH_KEY` | GitHub secret, write-only | the key `deploy-hosts.yml` uses; its preflight prints the public half a host is missing |
 | `PT_MIGRATE_SSH_KEY_B64` | `apps/api/.env.prod` | host-to-host migration key, root only; not a login key |
 | `SCW_SECRET_KEY` | `apps/api/.env.staging` | Scaleway user key; it also reaches the prod project `fb547a3d-…` |
 | `ADMIN_TOKEN` | `apps/api/.env.prod` | Platinum admin API |
 
-The operator key is installed on node-7 only. Older hosts were installed with `platinum-cp`
-and `pt-prod-ci-2026-11`, whose private halves are not in dotenvx.
+The operator key is installed on node-7 only. `platinum-cp` was retired on 2026-11-04:
+it is removed from every box and from Scaleway, so never pass it again. Hosts carry
+`pt-prod-ci-2026-11` (CI; `deploy-hosts.yml` needs it) and per-person keys.
+
+**Keep install keys out of the prod project between installs.** The Scaleway Instances in
+that project (the EU CP, vulcan-app, kdrive-1) run `scw-fetch-ssh-keys` at boot, which writes
+**every** project SSH key into `/root/.ssh/authorized_keys`. A key left in the project
+becomes root on the control plane at its next reboot. Re-create the operator key for an
+install (`scw iam ssh-key create name=pt-hosts-operator-2026-11 project-id=<prod> public-key="<pub>"`)
+and delete it when the install is done.
+
+Its private half sits in `apps/api/.env.prod`, so it is rendered into `/etc/platinum.env`
+on both CPs and is readable by anyone holding the prod dotenvx key. Moving it to the
+operator's own machine is pending.
 
 ```bash
 cd apps/api
@@ -30,7 +42,11 @@ ssh -i ~/.ssh/pt-hosts-operator ubuntu@<public ip>
 1. **OS install** — `POST /baremetal/v1/zones/<zone>/servers/<id>/install` with
    `os_id` Ubuntu 24.04, the `partitioning_schema` of an existing host of the same offer
    (`GET …/servers/<node-6 id>` → `.install.partitioning_schema`: small RAID1 OS, NVMe rest
-   free), and `ssh_key_ids` = operator key + `platinum-cp` + `pt-prod-ci-2026-11`.
+   free), and `ssh_key_ids` = `pt-prod-ci-2026-11` + the operator key (re-created for this
+   install; delete it after). Never `platinum-cp`: retired.
+   After the install, list the keys (`sudo ssh-keygen -lf` on root's and ubuntu's
+   `authorized_keys`). `SHA256:OPYs…`, `SHA256:n3Tz…` (`cp-deploy`) and `SHA256:xHHJ…`
+   (`platinum-cp`) must never appear.
    It takes 15–22 min.
    **Never send `user_data` (cloud-init).** Two installs with `user_data` went to `error`
    after ~2.5 min and ran nothing; the same body without it completed.
