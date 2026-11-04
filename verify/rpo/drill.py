@@ -187,10 +187,18 @@ class Poller(threading.Thread):
 
 STORM = r'''
 set -u
+mkdir -p /work/.rpo
+log() { echo "$(date -u +%FT%T.%3NZ) $*" >> /work/.rpo/storm.log; }
+export PATH=/opt/pt/bin:/opt/pt/npm/bin:/opt/pt/pnpm:/opt/pt/cargo/bin:$PATH RUSTUP_HOME=/opt/pt/rustup CARGO_HOME=/opt/pt/cargo
+# root has no default toolchain of its own; the image's is under /opt/pt.
+rustup default stable >/dev/null 2>&1 || true
+# ROUNDS times over: install, clone, build and write, then delete it all (a
+# discard storm of its own), so the load lasts minutes, not one burst.
+for round in $(seq 1 "${ROUNDS:-3}"); do
+log "round $round"
+rm -rf /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm
 mkdir -p /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm
 cd /work/rpo-storm
-log() { echo "$(date -u +%FT%T.%3NZ) $*" >> /work/rpo-storm/storm.log; }
-export PATH=/opt/pt/bin:/opt/pt/npm/bin:/opt/pt/pnpm:/opt/pt/cargo/bin:$PATH RUSTUP_HOME=/opt/pt/rustup CARGO_HOME=/opt/pt/cargo
 (
   log pnpm start
   mkdir -p app && cd app && cat > package.json <<'J'
@@ -229,6 +237,7 @@ P
   log smallfiles done $?
 ) &
 wait
+done
 log all done
 '''
 
@@ -313,16 +322,16 @@ def read_at(api, volume_id, commit_id, path):
 
 # ── drills ─────────────────────────────────────────────────────────────────
 
-def storm(api, sid, target, secs):
+def storm(api, sid, target, secs, rounds=3):
     poll = Poller(api, sid)
     poll.start()
-    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", STORM)
+    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", STORM, env={"ROUNDS": str(rounds)})
     check("storm_started", ok)
     t0 = time.time()
     done = False
     while time.time() - t0 < secs:
         time.sleep(15)
-        st, c, o = api.exec(sid, "tail -n 1 /work/rpo-storm/storm.log 2>/dev/null", 20000)
+        st, c, o = api.exec(sid, "tail -n 1 /work/.rpo/storm.log 2>/dev/null", 20000)
         if "all done" in o:
             done = True
             break
@@ -333,7 +342,7 @@ def storm(api, sid, target, secs):
     time.sleep(3)
     poll.stop.set()
     poll.join(10)
-    st, c, log = api.exec(sid, "cat /work/rpo-storm/storm.log; du -sh /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm 2>/dev/null", 60000)
+    st, c, log = api.exec(sid, "cat /work/.rpo/storm.log; tail -3 /work/rpo-storm/cargo.out /work/rpo-storm/pnpm.out /work/rpo-storm/clone.out 2>/dev/null; du -sh /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm 2>/dev/null", 60000)
     st, c, pr = api.exec(sid, "cat /work/rpo-probe.json", 20000)
     try:
         probe = json.loads(pr.strip().splitlines()[-1])
@@ -353,7 +362,7 @@ def storm(api, sid, target, secs):
 def hostloss(api, sid, target, rounds, fault, ssh_host):
     off, rtt = guest_offset(api, sid)
     EVIDENCE["clock"] = {"guest_minus_runner_s": round(off, 3), "rtt_s": rtt}
-    ok = detach(api, sid, "writer", WRITER) and detach(api, sid, "storm", STORM)
+    ok = detach(api, sid, "writer", WRITER) and detach(api, sid, "storm", STORM, env={"ROUNDS": "3"})
     check("hostloss_started", ok)
     d = disks(api, sid) or {}
     vols = {"/rpo-root-log": d.get("root_disk", {}).get("volume_id"), "/work/rpo-log": d.get("work_disk", {}).get("volume_id"),
@@ -457,6 +466,7 @@ def main():
     ap.add_argument("--target", type=int, default=60)
     ap.add_argument("--storm-secs", type=int, default=1500)
     ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--storm-rounds", type=int, default=3)
     ap.add_argument("--fault", choices=["", "ch_kill", "host_agent_restart"], default="")
     ap.add_argument("--ssh-hosts", default="", help="hosts to find the box's host among (--fault)")
     ap.add_argument("--cpu", type=int, default=4)
@@ -488,7 +498,7 @@ def main():
             check("fault_host", bool(ssh_host), host=ssh_host)
         modes = a.mode.split(",")
         if "storm" in modes:
-            ok &= storm(api, sid, a.target, a.storm_secs)
+            ok &= storm(api, sid, a.target, a.storm_secs, a.storm_rounds)
             api.exec(sid, "rm -rf /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm", 600000)
         if "hostloss" in modes:
             ok &= hostloss(api, sid, a.target, a.rounds, a.fault, ssh_host)
