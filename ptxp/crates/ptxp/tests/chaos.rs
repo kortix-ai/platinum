@@ -329,12 +329,8 @@ fn fake_gh(h: &Home, bad_sum: bool) -> std::path::PathBuf {
 }
 
 fn ptxp_target() -> &'static str {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => "aarch64-apple-darwin",
-        ("x86_64", "macos") => "x86_64-apple-darwin",
-        ("aarch64", _) => "aarch64-unknown-linux-musl",
-        _ => "x86_64-unknown-linux-musl",
-    }
+    // The target this binary was built for (what `ptxp update` asks for).
+    ptxp_api::build::TARGET
 }
 
 fn path_with(dir: Option<&std::path::Path>) -> String {

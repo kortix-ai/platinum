@@ -62,7 +62,7 @@ pub async fn latest_with_source(auth: &ptxp_api::Secret) -> anyhow::Result<(Stri
         Ok(v) => Ok((v, Source::Platinum)),
         Err(e) => match tokio::task::spawn_blocking(latest_gh).await? {
             Ok(v) => Ok((v, Source::Github)),
-            Err(_) => Err(no_release(None, &e)),
+            Err(g) => Err(no_release(None, &e, &g)),
         },
     }
 }
@@ -213,7 +213,7 @@ async fn fetch(
                 let (v, t) = (ver.to_string(), target.to_string());
                 return match tokio::task::spawn_blocking(move || fetch_gh(&v, &t)).await? {
                     Ok(b) => Ok((b, Source::Github)),
-                    Err(_) => Err(no_release(Some(ver), &e)),
+                    Err(g) => Err(no_release(Some(ver), &e, &g)),
                 };
             }
         }
@@ -221,21 +221,16 @@ async fn fetch(
     let (v, t) = (ver.to_string(), target.to_string());
     match tokio::task::spawn_blocking(move || fetch_gh(&v, &t)).await? {
         Ok(b) => Ok((b, Source::Github)),
-        Err(e) => Err(no_release(Some(ver), &e)),
+        Err(e) => Err(no_release(Some(ver), &e, &e)),
     }
 }
 
 /// Neither platinum.dev nor `gh` could give the release: one line, and the
 /// exact commands that install it by hand.
-fn no_release(ver: Option<&str>, why: &anyhow::Error) -> anyhow::Error {
-    let short = crate::diagnose(why)
-        .map(|d| d.0)
-        .unwrap_or_else(|| format!("{why:#}").lines().next().unwrap_or("").to_string());
-    CliError::new(format!(
-        "cannot download ptxp from platinum.dev ({short}), and gh is not signed in"
-    ))
-    .hint(manual(ver))
-    .into()
+fn no_release(ver: Option<&str>, why: &anyhow::Error, gh_why: &anyhow::Error) -> anyhow::Error {
+    let one = |e: &anyhow::Error| crate::diagnose(e).map(|d| d.0).unwrap_or_else(|| format!("{e:#}").lines().next().unwrap_or("").to_string());
+    let gh = if gh_ready() { format!("and GitHub did not either ({})", one(gh_why)) } else { "and gh is not signed in".to_string() };
+    CliError::new(format!("cannot download ptxp from platinum.dev ({}), {gh}", one(why))).hint(manual(ver)).into()
 }
 
 /// The commands that install release `ver` (or the newest) by hand: gh,
