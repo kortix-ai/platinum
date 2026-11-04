@@ -832,15 +832,51 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 // snapshot into the fresh dir until it is killed, so anything it left there is
 // swept afterwards.
 func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
+	noteStopOutcomeIfUnset(sandboxID, stopPathWedgedVMM)
+	stopKilledDiskOnly(sandboxID, v, reason, token, func() {
+		// The VMM is gone: a crash-consistent final commit (no guest freeze; the
+		// journal is replayed in userspace), then the devices close.
+		volFinalCommitAndClose(sandboxID, false, false)
+	})
+}
+
+// stopHungDiskOnly is the stop of a guest that does not answer
+// (guest_liveness.go): what stopWedgedDiskOnly does, entered before any guest
+// call instead of after a failed pause, and inside hungStopBudget. No freeze
+// and no memory image are tried: a memory image of a guest whose volumes cannot
+// freeze is not resumable anyway (51.158.248.126, 2026-10-30: 30 s of quiesce
+// and 60 s of volume_finish, then "its memory image will not be resumed").
+func stopHungDiskOnly(sandboxID string, v *vmEntry, why, token string) {
+	t0 := time.Now()
+	deadline := t0.Add(hungStopBudget)
+	noteStopOutcome(sandboxID, stopPathHung)
+	stopKilledDiskOnly(sandboxID, v, "the guest is not answering ("+why+"); stopped disk-only without a freeze or a memory image", token, func() {
+		commitBy := deadline.Add(-hungStopCloseReserve)
+		hungStopCommit(sandboxID, remainingBudget(commitBy, 10*time.Second), remainingBudget(commitBy, 5*time.Second))
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			hungStopClose(sandboxID)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(remainingBudget(deadline, 5*time.Second)):
+			log.Printf("[host-agent] sandbox %s: hung-guest stop: the devices are still closing at the %s budget; the close finishes on its own and reports itself", sandboxID, hungStopBudget)
+		}
+	})
+	log.Printf("[perf] %s stop path=hung disk_only total=%dms", sandboxID, time.Since(t0).Milliseconds())
+}
+
+// stopKilledDiskOnly kills the VM (disk kept), runs commitClose for its
+// volumes, and leaves the jail as a disk-only stop.
+func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, commitClose func()) {
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
 	if v.cpu > 0 && v.ramMb > 0 {
 		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
 	}
-	stopVMKeepDisk(sandboxID)
-	// The VMM is gone: a crash-consistent final commit (no guest freeze; the
-	// journal is replayed in userspace), then the devices close.
-	volFinalCommitAndClose(sandboxID, false, false)
+	hungStopKillKeepDisk(sandboxID)
+	commitClose()
 	if metaErr != nil {
 		_ = os.RemoveAll(snapDir)
 		log.Printf("[host-agent] sandbox %s: %s; torn down with NO stop snapshot (disk-only meta: %v)", sandboxID, reason, metaErr)
@@ -1113,6 +1149,17 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	timing.begin("checks")
 	if err := validateStopOwnershipAfterWait(sandboxID, v); err != nil {
 		return err
+	}
+
+	// HUNG-GUEST GATE (guest_liveness.go), before every gate below that syncs
+	// or freezes the guest: a guest that does not answer can do neither, and
+	// waiting each one out cost a minute and more per stop (main2 2026-11-04,
+	// 51.158.248.126 2026-10-30). Kill first, commit crash-consistently, stop
+	// disk-only, inside hungStopBudget.
+	if hung, why := stopTakesHungPath(sandboxID, true); hung {
+		timing.mode = "hung_disk_only"
+		stopHungDiskOnly(sandboxID, v, why, token)
+		return nil
 	}
 
 	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)

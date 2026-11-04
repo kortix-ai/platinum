@@ -2259,11 +2259,18 @@ func volEachMount(ms []vold.MountInfo, fn func(i int, m vold.MountInfo)) {
 // side by side within volTeardownBudget. It returns the mounts whose commit
 // failed or did not land in time: they keep their overlays and keep retrying.
 func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
+	return volFinalCommitWithin(sandboxID, guestAlive, volTeardownBudget, volWaitStop)
+}
+
+// volFinalCommitWithin is volFinalCommit with its own bounds: daemonWait for a
+// daemon that is still coming up, budget for the commits. The hung-guest stop
+// (guest_liveness.go) gives it what is left of its total budget.
+func volFinalCommitWithin(sandboxID string, guestAlive bool, budget, daemonWait time.Duration) map[string]bool {
 	failed := map[string]bool{}
 	if !volMayHaveMounts(sandboxID) {
 		return failed
 	}
-	c := volClientWait(context.Background(), sandboxID, volWaitStop)
+	c := volClientWait(context.Background(), sandboxID, daemonWait)
 	if c == nil {
 		// No daemon to commit them: every read/write mount it holds on disk
 		// keeps its overlay and is failed, never read as committed.
@@ -2274,7 +2281,7 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 		}
 		return failed
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), volTeardownBudget)
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	var mu sync.Mutex
 	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {

@@ -1181,6 +1181,14 @@ func main() {
 	// Every CH this agent owns runs with a high open-file limit, adopted ones
 	// included, and one close to its limit anyway is reported (ch_nofile.go).
 	go func() { defer guard("chFDGuard"); chFDGuardLoop() }()
+	// A CH from before this start that never finished exiting is reported, never
+	// touched (ch_stuck_exit.go). After recoverRunningVMs, so owned VMs are known.
+	go func() {
+		defer guard("chStuckExitScan")
+		if n := scanStuckCHAtStart(agentOwnsSandbox, 60*time.Second); n > 0 {
+			log.Printf("[ch-stuck] %d cloud-hypervisor process(es) from before this start are stuck exiting; reported, not touched", n)
+		}
+	}()
 	go func() {
 		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
@@ -1789,6 +1797,11 @@ func heartbeatLoop(ctx context.Context) {
 		// soon as its VMM is gone; /start relocates or refuses a listed box
 		// instead of sending it a start this host can never complete.
 		body["wedgedSandboxes"] = wedgedSandboxIDs()
+		// Every CH that has not finished exiting a minute after it was killed
+		// (ch_stuck_exit.go), with what it waits on. Only when there is one.
+		if stuck := chStuckExitsReport(); len(stuck) > 0 {
+			body["chStuckExits"] = stuck
+		}
 		// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 		// scheduler handed out; this is what the filesystem actually reports
 		// after templates, CAS chunks and guest writes. Omitted entirely when
@@ -2065,6 +2078,8 @@ func heartbeatLoop(ctx context.Context) {
 					// Liveness via ping (universal across agent versions); disk via
 					// disk_stats (best-effort — older baked agents lack the op).
 					alive, d, runtimeReady, runtimeReason := guestProbe(id)
+					// What a stop of this box reads to tell a hung guest (guest_liveness.go).
+					noteGuestProbe(id, alive)
 					if alive {
 						markBootReady(id) // a live box is permanently watchdog-exempt
 					}
@@ -4603,9 +4618,14 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string `json:"sandboxId"`
 			Runtime   string `json:"runtime,omitempty"`
+			// GuestHung: the control plane says the guest is not answering (a heal
+			// or a restart of such a box). The stop then never waits on the guest
+			// (guest_liveness.go).
+			GuestHung bool `json:"guestHung,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
+		noteStopGuestHung(p.SandboxID, p.GuestHung)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
@@ -4617,7 +4637,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if rootVol {
 			stop = func() error { return stopRootVolume(p.SandboxID) }
 		}
-		if err := stop(); err != nil {
+		stopErr := stop()
+		// The hint was for this stop only, whichever path it took.
+		noteStopGuestHung(p.SandboxID, false)
+		if err := stopErr; err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
 				// success. Report 'stopped' (the desired end state) and DON'T fail the
@@ -4660,7 +4683,9 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			// Whether this stop saved memory or downgraded to disk-only, so the
 			// stop's own answer says it rather than the next start (stop_memory.go).
-			if r := stopCompletionResult(p.SandboxID, rootVol); r != nil {
+			// And how it stopped: stopPath, and saved (crash_consistent when the
+			// guest did not answer and CH was killed before the commit).
+			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID)); r != nil {
 				result = r
 			}
 		}
@@ -7328,6 +7353,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
 	forgetPlatformAgentState(sandboxID)
+	forgetGuestLiveness(sandboxID)
 	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]

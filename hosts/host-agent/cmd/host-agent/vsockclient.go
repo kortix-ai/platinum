@@ -191,7 +191,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 		}
 		if iterErr == nil && strings.HasPrefix(string(hdr), "OK ") {
 			conn.SetDeadline(time.Time{})
-			return conn, nil
+			return &guestConn{Conn: conn}, nil
 		}
 		conn.Close()
 		if iterErr == nil {
@@ -349,6 +349,8 @@ func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, erro
 
 func writeJSON(c net.Conn, v any) error {
 	b, _ := json.Marshal(v)
+	// Never forever on a guest that stopped reading (guest_conn.go).
+	defer boundFrameWrite(c, len(b)+4)()
 	hdr := make([]byte, 4)
 	binary.BigEndian.PutUint32(hdr, uint32(len(b)))
 	if _, err := c.Write(hdr); err != nil {
