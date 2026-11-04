@@ -621,15 +621,16 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..5f6c68896c654d8150f09f289032acb2
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd2cfdf366 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..768f64c09384201f50abedcd37b7e42a4d7cac60 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -237,13 +237,54 @@ function Postgres(a, b) {
+@@ -237,13 +237,55 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
 +      , behindBegin = false
 +      , failed = null
++      , committedByBody = false
  
      try {
 -      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
@@ -682,10 +683,35 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd
      } catch (error) {
        throw error
      }
-@@ -290,6 +331,27 @@ function Postgres(a, b) {
+@@ -265,17 +307,21 @@ function Postgres(a, b) {
+         if (uncaughtError)
+           throw uncaughtError
+       } catch (e) {
++        // Platinum: nor is there one to roll back after a COMMIT the body sent.
+         await (name
+           ? sql`rollback to ${ sql(name) }`
+-          : sql`rollback`
++          : committedByBody ? null : sql`rollback`
+         )
+         throw e instanceof PostgresError && e.code === '25P02' && uncaughtError || e
+       }
+ 
+       if (!name) {
++        // Platinum: a body that sent COMMIT behind its last statements (and
++        // threw if any of them, COMMIT included, did not run) has ended the
++        // transaction in the round trip of that batch.
+         prepare
+           ? await sql`prepare transaction '${ sql.unsafe(prepare) }'`
+-          : await sql`commit`
++          : committedByBody ? null : await sql`commit`
+       }
+ 
+       return result
+@@ -290,6 +336,28 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
++        if (!name && q.strings.length === 1 && /^\s*commit\s*;?\s*$/i.test(q.strings[0])) committedByBody = true
 +        q.inTx = true // Platinum: warm on open ranks a transaction's statements first
 +        if (failed)
 +          return q.reject(failed) // BEGIN was refused: nothing runs outside the transaction
@@ -710,7 +736,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -496,6 +558,23 @@ function parseOptions(a, b) {
+@@ -496,6 +564,23 @@ function parseOptions(a, b) {
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },

@@ -56,6 +56,7 @@
 import { and, eq, inArray, lt, sql as dsql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { pipelinedTransaction } from '../db/pipeline';
 import { volumeChunks } from '../db/schema';
 import { ChunkFilters } from './chunkFilter';
 import { fileSnapshotStore } from './chunkFilterStore';
@@ -123,7 +124,7 @@ const isTimeout = (e: unknown) => {
  * so the upload's next calls answer at once (`spendAll: false`: only the
  * time it took).
  */
-async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean } = {}): Promise<T> {
+async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send: (queries: any[]) => Promise<any[]>) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean } = {}): Promise<T> {
   const t0 = Date.now();
   const left = catalogBudgetLeft(upload, t0);
   if (left <= 0) return fallback;
@@ -131,13 +132,13 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Pr
   const s = spendOf(upload, t0);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<'late'>((res) => { timer = setTimeout(() => res('late'), callMs + (opts.slackMs ?? 1_000)); });
-  const work = db.transaction(async (tx) => {
-    // The SET is started first (.then) and the call's statements are
-    // pipelined behind it: the server runs it before them, so they run under
-    // the timeout, without a round trip of its own.
-    const set = tx.execute(dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`).then(() => undefined);
-    return (await Promise.all([set, run(tx)]))[1];
-  });
+  const set = dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`;
+  // BEGIN, the SET and the call's statements, and COMMIT, go in one round
+  // trip: the server runs the SET before the statements, so they run under the
+  // timeout; a statement that times out fails the transaction, and COMMIT
+  // behind it rolls it back (db/pipeline.ts pipelinedTransaction).
+  const work = pipelinedTransaction(db, (tx) =>
+    run(tx, async (queries) => (await tx.send([set, ...queries], { commit: true })).slice(1)));
   // The work may still settle after the race is lost; it is bounded by its
   // statement_timeout and rolls back on it.
   work.catch(() => {});
@@ -269,15 +270,18 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   const stale = Date.now() - PENDING_TAKEOVER_MS;
   // Out of budget (or out of time): nothing is answered, so every chunk is
   // the writer's to store. A hint lost, never data.
-  const got = !goneSet.length && !probe.length ? { rows: [], dropped: [] } : await withinBudget<{ rows: Row[]; dropped: string[] } | null>(upload, null, async (tx) => {
-    let dropped: string[] = [];
+  const got = !goneSet.length && !probe.length ? { rows: [], dropped: [] } : await withinBudget<{ rows: Row[]; dropped: string[] } | null>(upload, null, async (tx, send) => {
+    // The delete, then the lookup behind it, in one batch.
+    const queries = [];
     if (goneSet.length) {
-      dropped = (await tx.delete(volumeChunks)
+      queries.push(tx.delete(volumeChunks)
         .where(and(eq(volumeChunks.orgId, orgId), eq(volumeChunks.state, 'stored'), inArray(volumeChunks.packSha, goneSet)))
-        .returning({ sha: volumeChunks.sha })).map((r: { sha: string }) => r.sha);
+        .returning({ sha: volumeChunks.sha }));
     }
-    if (!probe.length) return { rows: [], dropped };
-    return { rows: await tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, probe))), dropped };
+    if (probe.length) queries.push(tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, probe))));
+    const answers = await send(queries);
+    const dropped: string[] = goneSet.length ? answers.shift().map((r: { sha: string }) => r.sha) : [];
+    return { rows: probe.length ? answers[0] as Row[] : [], dropped };
   }, opts);
   const filtered = hits != null;
   if (!got) {
@@ -377,8 +381,8 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
     const left = deadline - Date.now();
     if (left < 100) break;
     const arr = <K extends keyof ChunkRef>(k: K) => `{${part.map((r) => r[k]).join(',')}}`;
-    const n = await withinBudget<number | null>(`stored:${upload}`, null, async (tx) => {
-      const rows = await tx.execute(dsql`
+    const n = await withinBudget<number | null>(`stored:${upload}`, null, async (tx, send) => {
+      const [rows] = await send([dsql`
         INSERT INTO volume_chunks AS c (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
         SELECT ${orgId}, s, 'stored', ${upload}, raw, pack, off, stored, fr, at, now()
           FROM unnest(${arr('sha')}::text[], ${arr('pack')}::text[], ${arr('off')}::bigint[], ${arr('stored')}::int[],
@@ -389,7 +393,7 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
                frame_off = EXCLUDED.frame_off, frame_stored = EXCLUDED.frame_stored, frame_raw = EXCLUDED.frame_raw,
                frame_at = EXCLUDED.frame_at, updated_at = now()
          WHERE c.state = 'pending'
-        RETURNING 1`);
+        RETURNING 1`]);
       return (rows as unknown as unknown[]).length;
     }, { callMs: left, slackMs: STORED_SLACK_MS, spendAll: false });
     if (n == null) break;

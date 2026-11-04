@@ -8,7 +8,7 @@
 
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
-import { inOrder } from '../db/pipeline';
+import { pipelinedTransaction } from '../db/pipeline';
 import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { cfgNumber, K } from '../config';
@@ -22,8 +22,8 @@ import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleS
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
-import { insertCommitMeta, VOL_V_INLINE_META, type MetaEntry } from './meta';
-import { durableSeqOnAdvance, hostVolV, insertPendingBlocks, mergeWaitUntil, pendingBlockWaits } from './fastack';
+import { commitMetaQueries, VOL_V_INLINE_META, type MetaEntry } from './meta';
+import { durableSeqOnAdvance, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
 
 export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
 export const OVERWRITTEN_CAP = 1000;
@@ -92,7 +92,12 @@ export async function beginIntent(args: {
 }
 
 export async function finishIntent(intentId: string, state: 'done' | 'released', ex: Tx = db): Promise<void> {
-  await ex.update(volumeCommitIntents).set({ state, finishedAt: new Date() })
+  await finishIntentQuery(ex, intentId, state);
+}
+
+/** The statement finishIntent runs, unsent, for a batch. */
+export function finishIntentQuery(ex: Tx, intentId: string, state: 'done' | 'released') {
+  return ex.update(volumeCommitIntents).set({ state, finishedAt: new Date() })
     .where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active')));
 }
 
@@ -636,7 +641,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   // waiters once it commits.
   let finishedRows: HostCommandRow[] = [];
   let finishedIds: string[] = [];
-  const result: SubmitResult = await db.transaction(async (tx: Tx) => {
+  const result: SubmitResult = await pipelinedTransaction(db, async (tx: Tx) => {
     clamped = null; droppedCopies = 0; queuedUnsettled = false; sameTreeFrom = null; // a retried transaction decides again
     finishedRows = []; finishedIds = [];
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
@@ -656,8 +661,10 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // goes along on the chance it is needed; a sole writer's commit ignores it.
     const authorize = argsIn.authorize;
     const wantGiven = !!args.mountId && !isReplica(args.mountId);
-    const one = (p: Promise<any[]>) => p.then((r) => r[0] ?? null);
-    const sent = inOrder(tx, [
+    const one = (r: any[] | undefined) => r?.[0] ?? null;
+    // BEGIN goes ahead of this batch (tx.send), so it is the transaction's
+    // first round trip as well as its reads'.
+    const sent = await tx.send([
       ...(authorize ? [authorize.read(tx)] : []),
       tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('no key update'),
       tx.select().from(volumeCommits).where(eq(volumeCommits.id, args.commitId)).limit(1),
@@ -669,13 +676,12 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     ]);
     const authRows = authorize ? sent.shift()! : null;
     const [lockedP, priorP, rootP] = sent.splice(0, 3);
-    const baseP = args.baseCommitId ? sent.shift()! : Promise.resolve([]);
+    const baseP = args.baseCommitId ? sent.shift()! : [];
     const [busyP, givenP] = sent;
-    const givenRead: Promise<GivenRow | null> | undefined = wantGiven ? one(givenP!) : undefined;
-    const [auth, vol, prior, root, base, busy] = await Promise.all([
-      authRows, one(lockedP) as Promise<VolumeRecord | null>, one(priorP) as Promise<CommitRecord | null>,
-      one(rootP) as Promise<SoleWriter | null>, one(baseP) as Promise<CommitRecord | null>, one(busyP), givenRead,
-    ]);
+    const givenRead: Promise<GivenRow | null> | undefined = wantGiven ? Promise.resolve(one(givenP)) : undefined;
+    const auth = authRows;
+    const vol = one(lockedP) as VolumeRecord | null, prior = one(priorP) as CommitRecord | null;
+    const root = one(rootP) as SoleWriter | null, base = one(baseP) as CommitRecord | null, busy = one(busyP);
     if (authorize) args = { ...argsIn, ...authorize.decide(auth as any[]), authorize: undefined };
     subPath = args.subPath ?? '';
     // A root disk is never merged: its commit only moves the head forward, so
@@ -783,17 +789,17 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       metaFlushed: meta.length === 0,
     };
     // The commit row first (volume_commit_meta references it), then every
-    // other write, all in one round trip: none of them reads what another
-    // writes. The insert is started (.then) before any other write is built,
-    // so it is the first of them on the transaction's connection, and the
-    // server runs them in that order.
-    const writes: Array<PromiseLike<unknown>> = [];
+    // other write, all in one round trip with the COMMIT behind them: none of
+    // them reads what another writes. They go out in the order pushed.
+    const writes: Array<SQL | PromiseLike<unknown>> = [];
+    const landed: Array<(rows: any[]) => void> = []; // by write, for each that answers rows
     let out: SubmitResult;
     if (vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly)) {
       const seq = Number(vol.commitSeq) + 1;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
-      }).returning().then((r: CommitRecord[]) => { written = r[0] ?? null; }));
+      }).returning());
+      landed[0] = (r: CommitRecord[]) => { written = r[0] ?? null; };
       writes.push(tx.update(volumes).set({
         headCommitId: args.commitId, commitSeq: seq, logicalBytes: args.logicalBytes, fileCount: args.fileCount,
         lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(vol.id, seq, pending.length > 0),
@@ -811,7 +817,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       // a host round later.
       const f = args.finish;
       if (f && args.hostId && args.mountId && finishAnswers(f, args.commitId)) {
-        writes.push(finishCommands(tx, args, f).then((rows) => { finishedRows = rows; finishedIds = rows.map((r) => r.id); }));
+        landed[writes.length] = (rows: HostCommandRow[]) => { finishedRows = rows; finishedIds = rows.map((r) => r.id); };
+        writes.push(finishCommands(tx, args, f));
       }
     } else {
       const jobId = newMergeJobId();
@@ -833,7 +840,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       queuedUnsettled = !settled;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq: null, onHead: false, kind: args.sideKind ?? 'side', parentId: null,
-      }).returning().then((r: CommitRecord[]) => { written = r[0] ?? null; }));
+      }).returning());
+      landed[0] = (r: CommitRecord[]) => { written = r[0] ?? null; };
       writes.push(tx.insert(volumeMergeJobs).values({
         id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
         ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
@@ -842,29 +850,30 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     }
     // Held with the commit, in the same transaction: a commit row never
     // exists without the metadata and pending-block records it depends on.
-    writes.push(insertCommitMeta(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta));
+    writes.push(...commitMetaQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta));
     if (pending.length) {
-      writes.push(insertPendingBlocks(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes));
+      writes.push(...pendingBlockQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes));
     }
-    if (args.intentId) writes.push(finishIntent(args.intentId, 'done', tx));
+    if (args.intentId) writes.push(finishIntentQuery(tx, args.intentId, 'done'));
     // A mount whose job was parked rebases onto that side commit's own base
     // and commits the same changes again (contract section 18). Once that
     // commit exists the parked job is superseded: its data is on its way to
     // the head again, the alert stops counting it, and an admin retry (which
     // would re-apply stale changes over newer ones) refuses it.
     if (args.mountId && baseId) {
-      writes.push(tx.execute(sql`
+      writes.push(sql`
         UPDATE volume_merge_jobs j SET superseded_at = now()
           FROM volume_commits s
          WHERE j.volume_id = ${vol.id} AND j.state = 'failed' AND j.superseded_at IS NULL
            AND s.id = j.side_commit_id AND s.mount_id = ${args.mountId} AND s.base_id = ${baseId}
-           AND s.id <> ${args.commitId}`));
+           AND s.id <> ${args.commitId}`);
     }
     if (args.mountId) {
       writes.push(tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
         .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id))));
     }
-    await Promise.all(writes);
+    const answers = await tx.send(writes as Array<SQL | PromiseLike<unknown>>, { commit: true });
+    landed.forEach((f, i) => f?.(answers[i]));
     return out;
   });
   // Committed: wake whatever waits on those commands, as their completion
