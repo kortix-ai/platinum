@@ -1480,7 +1480,7 @@
                 "type": "null"
               }
             ],
-            "description": "The sandbox's writable mount of a shared volume under /home (PTXP's /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
+            "description": "The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
           }
         },
         "required": [

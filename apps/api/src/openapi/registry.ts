@@ -423,7 +423,7 @@ export const COMPONENTS: Record<string, JSON> = {
       root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
       scratch_disk: { oneOf: [ref('ScratchDisk'), { type: 'null' }], description: "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none." },
       work_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved." },
-      home_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's writable mount of a shared volume under /home (PTXP's /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO." },
+      home_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO." },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
   },

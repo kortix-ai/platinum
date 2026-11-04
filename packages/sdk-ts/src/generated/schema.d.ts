@@ -1672,7 +1672,7 @@ export interface components {
             scratch_disk?: components["schemas"]["ScratchDisk"] | null;
             /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
             work_disk?: components["schemas"]["WorkDisk"] | null;
-            /** @description The sandbox's writable mount of a shared volume under /home (PTXP's /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
+            /** @description The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
             home_disk?: components["schemas"]["WorkDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
