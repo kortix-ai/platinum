@@ -133,20 +133,29 @@ func volExtendMerge(cmdID string) func(ctx context.Context, d time.Duration) (ti
 			RemainingS int64 `json:"remainingS"`
 		}
 		err := volPost(ctx, volPath("merges/%s/extend", url.PathEscape(cmdID)), map[string]any{"seconds": int64(d / time.Second)}, &out, 20*time.Second)
-		var se *httpStatusError
-		if errors.As(err, &se) {
-			switch se.status {
-			case http.StatusConflict:
-				return 0, volgw.ErrLeaseLost
-			case http.StatusNotFound:
-				return 0, volgw.ErrLeaseUnsupported // a control plane without the route
-			}
-		}
 		if err != nil {
-			return 0, err
+			return 0, volExtendErr(err)
 		}
 		return time.Duration(out.RemainingS) * time.Second, nil
 	}
+}
+
+// volExtendErr reads a refused extension. 409: the control plane no longer
+// holds the merge. A control plane without the route answers 404, or 403
+// host_credential_confined (its host-credential allowlist predates it): the
+// run keeps its deadline instead of asking on every tick.
+func volExtendErr(err error) error {
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.status == http.StatusConflict:
+			return volgw.ErrLeaseLost
+		case se.status == http.StatusNotFound,
+			se.status == http.StatusForbidden && strings.Contains(se.body, "host_credential_confined"):
+			return fmt.Errorf("%w: %v", volgw.ErrLeaseUnsupported, err)
+		}
+	}
+	return err
 }
 
 // volMergeCompleteBudget bounds how long a finished merge keeps resending

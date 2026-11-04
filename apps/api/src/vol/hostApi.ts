@@ -1083,6 +1083,7 @@ export async function hostExtendMerge(hostId: string, commandId: string, raw: un
          GREATEST(0, FLOOR(EXTRACT(EPOCH FROM picked_at + make_interval(secs => visibility_timeout_s) - now())))::int AS remaining_s`) as unknown as Array<{ visibility_timeout_s: number; remaining_s: number }>;
     const r = rows[0];
     if (!r) return { status: 409, body: { error: `merge command ${commandId} is not running on this host`, code: 'not_running' } };
+    console.log(`[vol] merge ${commandId} on ${hostId} extended: deadline ${r.visibility_timeout_s}s after its pick, ${r.remaining_s}s left`);
     return ok({ visibilityTimeoutS: Number(r.visibility_timeout_s), remainingS: Number(r.remaining_s) });
   } catch (e) { return fail(e); }
 }

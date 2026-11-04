@@ -78,7 +78,11 @@ func runLease(parent context.Context, l *MergeLease, logf func(string, ...any), 
 				seen, lastMove = p, time.Now()
 				if extendOK {
 					sent := time.Now()
-					got, err := l.Extend(cctx, l.Window)
+					// Never waits past the deadline the run has: a control
+					// plane slow to answer must not keep it running beyond.
+					ectx, ecancel := context.WithDeadline(cctx, until)
+					got, err := l.Extend(ectx, l.Window)
+					ecancel()
 					switch {
 					case err == nil:
 						if t := sent.Add(got); t.After(until) {

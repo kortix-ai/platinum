@@ -186,3 +186,24 @@ func TestMergeLeaseStopsWhenTheControlPlaneLetsGo(t *testing.T) {
 		t.Fatalf("unsupported extension: ended after %s with %v, want its own deadline", el, context.Cause(ctx))
 	}
 }
+
+// A control plane that does not answer an extension cannot keep the run past
+// the deadline it has: the call is cut there and the run ends.
+func TestMergeLeaseExtendNeverOutlivesTheDeadline(t *testing.T) {
+	shortLeaseTicks(t)
+	window := 200 * time.Millisecond
+	l := &MergeLease{Until: time.Now().Add(window), Window: window, Extend: func(ctx context.Context, _ time.Duration) (time.Duration, error) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}}
+	ctx, progress, stop := runLease(context.Background(), l, t.Logf, "test")
+	defer stop()
+	t0 := time.Now()
+	for ctx.Err() == nil && time.Since(t0) < 5*time.Second {
+		progress()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if el := time.Since(t0); !errors.Is(context.Cause(ctx), context.DeadlineExceeded) || el > window+time.Second {
+		t.Fatalf("a hung extension: ended after %s with %v, want its deadline", el, context.Cause(ctx))
+	}
+}
