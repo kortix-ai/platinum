@@ -944,11 +944,14 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
             return Ok(0);
         }
         let b = primary.unwrap_or_else(|| list[0].clone());
-        if ptxp_ui::prompt::confirm("Open a terminal on your computer now?", true)? {
+        // In a hook folder (the switch on) a window here opens on the box
+        // anyway: no question. It opens in this folder's box path.
+        let hooked = ptxp_term::hook::state() == ptxp_term::hook::HookState::On && std::env::current_dir().is_ok_and(|d| ptxp_term::hook::scope::matching(&ptxp_term::hook::scope().paths, &ptxp_api::paths::home(), &d).is_some());
+        if hooked || ptxp_ui::prompt::confirm("Open a terminal on your computer now?", true)? {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
                 let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
             }
-            return attach_box(&c, b, ptxp_term::AttachOpts::default()).await;
+            return attach_box(&c, b, ptxp_term::AttachOpts { dir: start_dir(None), ..Default::default() }).await;
         }
         return Ok(0);
     }
@@ -1595,10 +1598,18 @@ async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts)
 }
 
 /// The box path of `cwd` (else this process's directory): a new window opens
-/// where the last one was, as local terminals do.
+/// where the last one was, as local terminals do (`~/Projects/x` is
+/// `/work/Projects/x`; the holder falls back to its nearest existing parent).
+/// Used by the hook, `ptxp attach` and bare `ptxp`.
 fn start_dir(cwd: Option<&str>) -> Option<String> {
     let here = cwd.map(std::path::PathBuf::from).or_else(|| std::env::current_dir().ok())?;
-    ptxp_term::box_dir(&here, &ptxp_api::paths::home())
+    let home = ptxp_api::paths::home();
+    ptxp_term::box_dir(&here, &home).or_else(|| {
+        // A home reached through a symlink (or a cwd given by its real path).
+        let real_home = std::fs::canonicalize(&home).ok()?;
+        let real_here = std::fs::canonicalize(&here).ok()?;
+        ptxp_term::box_dir(&real_here, &real_home)
+    })
 }
 
 /// A box that restarted (or became a new sandbox) took its link agent and

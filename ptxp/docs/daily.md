@@ -16,7 +16,8 @@
   ```
 
   A folder matches itself and every folder under it (`~/work/app` is not `~/work/apple`). An entry with `*`, `?` or `[…]` is a glob: `*` is any characters, `/` included, so `~/code/*` is everything under `~/code`. `~` is your home; a symlinked folder matches by either path. No folders: every window stays local.
-- `ptxp attach` turns the current terminal into one. Run in a folder under your home, it opens in the same folder there (`~/code/app` is `/work/code/app`).
+- Plain `ptxp` in a hook folder opens a window there without asking.
+- `ptxp attach` turns the current terminal into one. Run in a folder under your home, it opens in the same folder there (`~/code/app` is `/work/code/app`; a folder not there yet opens in its nearest parent that is). The hook and plain `ptxp` do the same.
 - `ptxp tabs` lists the sessions; `ptxp attach --tab <tab>` reattaches one; `ptxp attach --keep` leaves the session running when the window closes.
 - A local shell in one of those folders: `PT_LOCAL=1` for one window, or `ptxp hook off` for every window until `ptxp hook on` (the folders are kept).
 - When the primary machine is busy, a new window says so in one line. `ptxp config set new-window auto|ask|here` changes what it does.
