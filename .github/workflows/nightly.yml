@@ -27,6 +27,11 @@ concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   # Re-run the entire blocking correctness suite on a schedule. Reuses the exact
   # same definition PRs and deploys gate on — no drift between "nightly" and

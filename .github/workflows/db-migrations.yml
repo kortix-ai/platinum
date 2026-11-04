@@ -52,6 +52,11 @@ concurrency:
   group: db-migrations-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
   cancel-in-progress: true
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   # Static, no-DB checks on the migration FILES themselves.
   lint:

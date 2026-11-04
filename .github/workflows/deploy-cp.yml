@@ -80,6 +80,11 @@ concurrency:
   group: deploy-cp-${{ github.ref_name }} # staging and prod never block each other
   cancel-in-progress: false # never interrupt an in-flight blue-green swap
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}

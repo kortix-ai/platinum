@@ -52,6 +52,11 @@ concurrency:
       github.run_id || 'checks' }}
   cancel-in-progress: true
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   test-guards:
     if: &pr_checks >-

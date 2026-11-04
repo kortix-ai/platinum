@@ -60,6 +60,11 @@ concurrency:
   group: release-sdks-${{ github.ref_name }}-${{ github.event.inputs.package }}
   cancel-in-progress: false
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   resolve:
     runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
