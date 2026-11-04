@@ -1899,7 +1899,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // whatever order they were read, so the boot's volMounts (and the guest's
   // device order) varied, and optionalMounts.int flaked on it (2026-11-04).
   const made = (r: MountRow) => new Date(r.createdAt as any).getTime() || 0;
-  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // Mounts made in one create share their created_at; among them, by path (as
+  // bootReads orders them), not by id: ids are random within a millisecond, so
+  // /req came before /opt in optionalMounts.int 6 runs in 8 (2026-11-04).
+  const byPath = (a: MountRow, b: MountRow) => (a.mountPath < b.mountPath ? -1 : a.mountPath > b.mountPath ? 1 : 0);
+  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || byPath(a, b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
   const repoints: Promise<void>[] = [];
