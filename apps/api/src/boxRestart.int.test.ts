@@ -191,7 +191,9 @@ dbTest('a hung box whose stop has not finished after STOP_FENCE_S is fenced off 
   const [c] = await pg`SELECT status, error_message FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
   expect((c as any).status).toBe('failed');
   expect((c as any).error_message).toContain('fenced');
-});
+  // The fence settles the bill too (finalizeInterval), which a contended CI
+  // database made take ~5 s: the bound is sized for the work.
+}, 30_000);
 
 dbTest("a fenced restart's root mount is released at its last commit without waiting for the host, and the loss is on the record", async () => {
   const id = await box({ silentS: 400 });
