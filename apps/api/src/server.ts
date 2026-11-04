@@ -9,6 +9,7 @@ import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout 
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import { authBodyLimit } from './auth/bodyLimit';
+import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap } from './db/warmOnOpen';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -1526,6 +1527,12 @@ const authMiddleware = async (c: any, next: any) => {
   const path = new URL(c.req.url).pathname;
   if (PUBLIC_AUTH_PATHS.has(path)) return next();
   if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
+  // A sandbox preview is same-site with this API, so the visitor's session
+  // cookie rides along on its requests (auth/previewCsrf.ts). Refused before
+  // any credential is even read.
+  if (isPreviewCsrf(c.req.method, c.req.raw.headers)) {
+    return c.json({ error: 'a sandbox preview cannot make changes with your session', code: 'sandbox_origin_forbidden' }, 403);
+  }
   const authHeader = c.req.header('authorization');
   const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
