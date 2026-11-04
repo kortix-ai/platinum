@@ -743,23 +743,41 @@ func validID(id string) error {
 	return nil
 }
 
-// mkdirGeneration makes a generation's directory, mounts/<id>/g<N>. The
-// retire of an earlier generation of the same mount removes mounts/<id> once
-// it reads it empty (commit.go retire, the unrecovered-mount reaper), and
-// that can land between MkdirAll making the parent and making g<N>: the
-// mkdir fails ENOENT and the new generation's Open fails with it (CI
-// 2026-11-04, TestFreshOpenOutlivingItsCallerIsPublished: "mkdir
-// .../mounts/vm_rt/g3: no such file or directory"). Once g<N> exists the
-// retire's os.Remove cannot take the parent (it is not empty), so trying
-// again closes the window.
+// mountParentMu orders the making of a generation's directory,
+// mounts/<id>/g<N>, against the removal of an empty mounts/<id> (an earlier
+// generation's retire, the unrecovered-mount reaper, Recover's sweep). Without
+// it a removal can land between MkdirAll making (or finding) the parent and
+// making g<N>, and the mkdir fails ENOENT: CI 2026-11-04,
+// TestFreshOpenOutlivingItsCallerIsPublished, "mkdir .../mounts/vm_rt/g3: no
+// such file or directory".
+//
+// A retry loop does not close that window (#2706 retried 50 times and still
+// lost, CI 41918407815): Linux marks a directory being removed dead before it
+// unhashes its name, so for that stretch stat still finds the parent while
+// mkdir inside it fails ENOENT, and the retries can all land inside one
+// removal. Holding an fd to the parent does not help either: rmdir takes an
+// empty directory whatever has it open, and mkdirat in it then fails the same.
+// Taking the parent's removal and the child's creation under one lock does:
+// each runs whole, so the mkdir sees either a live parent or none (and makes
+// it). Both are a few syscalls; one lock for the daemon is enough.
+var mountParentMu sync.Mutex
+
+// mkdirGeneration makes a generation's directory, mounts/<id>/g<N>, and its
+// parent if needed. See mountParentMu.
 func mkdirGeneration(dir string) error {
-	var err error
-	for i := 0; i < 50; i++ {
-		if err = os.MkdirAll(dir, 0o700); err == nil || !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+	mountParentMu.Lock()
+	defer mountParentMu.Unlock()
+	return os.MkdirAll(dir, 0o700)
+}
+
+// removeMountParentIfEmpty removes mounts/<id> when no generation is left in
+// it (rmdir takes only an empty directory). See mountParentMu.
+func removeMountParentIfEmpty(parent string) {
+	mountParentMu.Lock()
+	defer mountParentMu.Unlock()
+	if err := unix.Rmdir(parent); err != nil && !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.ENOENT) {
+		log.Printf("[vold] remove empty mount dir %s: %v", parent, err)
 	}
-	return err
 }
 
 // create builds fresh state for a mount from its commit.
@@ -1346,9 +1364,7 @@ func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 	}
 	wg.Wait()
 	for _, id := range ids {
-		if rest, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts", id.Name())); len(rest) == 0 {
-			_ = os.Remove(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
-		}
+		removeMountParentIfEmpty(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
 	return out, nil
@@ -1404,7 +1420,7 @@ func (d *Daemon) retireUnrecovered(dir string) {
 	}
 	log.Printf("[vold] %s/g%d: unrecovered mount retired", st.MountID, st.Generation)
 	_ = os.RemoveAll(dir)
-	_ = os.Remove(filepath.Dir(dir)) // only if empty
+	removeMountParentIfEmpty(filepath.Dir(dir))
 }
 
 func (d *Daemon) recoverOne(dir string) (*Mount, error) {

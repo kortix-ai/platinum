@@ -4628,9 +4628,7 @@ func (d *Daemon) retireOnce(m *Mount) {
 		if gone != "" {
 			_ = os.RemoveAll(gone)
 		}
-		if rest, _ := os.ReadDir(filepath.Dir(dir)); len(rest) == 0 {
-			_ = os.Remove(filepath.Dir(dir))
-		}
+		removeMountParentIfEmpty(filepath.Dir(dir))
 	})
 }
 
