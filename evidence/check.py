@@ -25,7 +25,7 @@ GATE_RUN = re.compile(r"^[0-9a-f]{12}-\d{8}T\d{6}Z$")
 # From this PR on, a feature carries a DYNAMIC test: a check in verify/giga that drives it against a
 # live API. The pre-prod gate runs the release's own verify/giga on the load lane and the release-gate
 # comment reports it on every PR in the release. Evidence before this PR is grandfathered.
-DYNAMIC_FROM_PR = 2683
+DYNAMIC_FROM_PR = 2685
 GIGA_FILE = re.compile(r"verify/giga/[\w./-]+\.py")
 # Words that stand in for a fact. A placeholder is never evidence; a hedge says the author
 # did not check; a bare comparative ("faster") says nothing until a number stands beside it.

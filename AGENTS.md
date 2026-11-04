@@ -117,7 +117,7 @@ refuses it without valid evidence.
   (`GIGA_FROM=candidate`), and the release-gate comment on staging reports it
   on every PR in the release. A feature that cannot run on the lane says why
   in `not_measured` (`what` starting with `dynamic test`). `check.py` refuses
-  a new feature with neither (PRs from #2683 on).
+  a new feature with neither (PRs from #2685 on).
 - A feature that changes a latency or throughput path also states the metric
   it moves, measured on the lane by the gate (`latency_p50_ms`) or on prod, so
   the release report can show it beside the reference.
