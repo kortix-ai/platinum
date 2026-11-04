@@ -64,7 +64,9 @@ RESULTS = []
 #        'answers' = it must keep answering throughout)
 GUEST = {
     "guest_hang": ("sleep 1; pkill -STOP -x invm-agent", 20000, "heal"),
-    "agent_dead": ("sleep 1; pkill -KILL -x invm-agent", 20000, "heal"),
+    # pt-init respawns a killed agent: the box must keep answering (prod
+    # 2026-11-04 on .122: worst gap 11.9 s, no restart).
+    "agent_dead": ("sleep 1; pkill -KILL -x invm-agent", 20000, "answers"),
     # The guest's freeze watchdog thaws a freeze nobody ends: the box must keep
     # answering (prod 2026-11-04 on .122: worst gap 12.8 s, no restart).
     "fs_frozen": ("fsfreeze -f /work && fsfreeze -f /", 20000, "answers"),
