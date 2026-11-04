@@ -2301,6 +2301,8 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     if s.terms.open() > 0 {
         log(&format!("ending {} open terminal(s): {why}", s.terms.open()));
     }
+    // Boxes' commands here first: their callers are told while /link still carries it.
+    s.procs.stop_all(&if reexec { "your computer's ptxp restarted as a new build".to_string() } else { "the link on your computer stopped".to_string() });
     s.terms.close_all(&why, Duration::from_secs(2)).await;
     channels.iter().for_each(JoinHandle::abort);
     s.stop_all();

@@ -179,14 +179,19 @@ where
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut caller_gone = false;
+    let mut down_closed = false;
     let lost = |bind: &Mutex<Bind>, orphan: &mut Option<Instant>| {
         bind.lock().unwrap().tx = None;
         orphan.get_or_insert_with(Instant::now);
     };
     loop {
         tokio::select! {
-            d = down.recv() => match d {
-                None | Some(Down::Lost) => lost(&bind, &mut orphan),
+            d = down.recv(), if !down_closed => match d {
+                None => {
+                    down_closed = true;
+                    lost(&bind, &mut orphan);
+                }
+                Some(Down::Lost) => lost(&bind, &mut orphan),
                 Some(Down::Frame(kind, p)) => match kind {
                     s::OUT | s::ERR => {
                         let Some((off, b)) = split_off(&p) else { continue };

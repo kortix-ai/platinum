@@ -2724,7 +2724,14 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
                 let on = v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false);
                 let ports = port_list(v.get("forwarded").or_else(|| v.get("ports")));
                 let fwd = if ports.is_empty() { " · no ports forwarded".to_string() } else { format!(" · forwarding {}", ports.join(", ")) };
-                out(&format!("{}{}\n", if on { "connected" } else { "not connected" }, if on { fwd } else { String::new() }))?;
+                // The local computer's own ports reached from here (`ptxp local port`).
+                let mine: Vec<String> = v
+                    .get("local_ports")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|f| Some(format!("its localhost:{} at localhost:{}", f.get("port")?.as_u64()?, f.get("box_port")?.as_u64()?))).collect())
+                    .unwrap_or_default();
+                let mine = if mine.is_empty() { String::new() } else { format!(" · {}", mine.join(", ")) };
+                out(&format!("{}{}{mine}\n", if on { "connected" } else { "not connected" }, if on { fwd } else { String::new() }))?;
             }
         }
         LocalCmd::Ls { path } => {

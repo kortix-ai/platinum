@@ -350,6 +350,26 @@ impl Procs {
         }
     }
 
+    /// This link stops (or re-execs as a new build): every command a box
+    /// runs here is hung up, as closing its terminal would (the box's caller
+    /// is told the command was lost when it asks to resume).
+    pub fn stop_all(&self, why: &str) {
+        let all: Vec<Arc<Proc>> = self.map.lock().unwrap().drain().map(|(_, p)| p).collect();
+        if !all.is_empty() {
+            super::daemon::log(&format!("hanging up {} command(s) boxes ran here: {why}", all.iter().filter(|p| !p.tcp).count()));
+        }
+        for p in all {
+            // The box's caller hears it now, not after its wait for the link.
+            {
+                let st = p.st.lock().unwrap();
+                if !p.tcp && st.exit.is_none() {
+                    p.send(&st, msg(GONE, p.id, format!("{why}: the command was stopped there · run it again once `ptxp local status` says connected").as_bytes()));
+                }
+            }
+            p.stop();
+        }
+    }
+
     fn reap(&self) {
         let now = SystemTime::now();
         let up = *self.link_up_at.lock().unwrap();

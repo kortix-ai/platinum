@@ -451,3 +451,23 @@ async fn the_rc_files_path_is_captured_and_the_command_gets_it_after_the_profile
     c.env("HOME", &h.path);
     assert_eq!(c.status().unwrap().code(), Some(9));
 }
+
+#[tokio::test]
+async fn a_link_that_stops_here_tells_the_caller_at_once() {
+    let l = linked(all()).await;
+    let (x, o) = io_with(None);
+    let sock = l.rig.socket.clone();
+    let run = tokio::spawn(async move { exec_stream_at(&sock, &opts("echo ready; exec sleep 60"), x).await });
+    for _ in 0..200 {
+        if o.out.text().contains("ready") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t0 = Instant::now();
+    l.s.procs.stop_all("the link on your computer stopped");
+    let e = run.await.unwrap().unwrap_err().to_string();
+    assert!(e.contains("the link on your computer stopped") && e.contains("ptxp local status"), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    l.channels.iter().for_each(|c| c.abort());
+}
