@@ -12,7 +12,7 @@
    "n": 8,
    "where": "prod",
    "window": "2026-11-04T14:00Z/15:30Z",
-   "source": "host-agent journals on pt-host-ams-1..5 (read-only): every '[perf] <sbx> bootPlug=' line, 2,261-2,314 ms, plug sizes 4096/8192 MB"
+   "source": "host-agent journals on pt-host-ams-1..5 (read-only): every '[perf] sbx_… bootPlug=' line, 2,261-2,314 ms, plug sizes 4096/8192 MB"
   },
   {
    "name": "prod: create time of those sandboxes (host_commands)",
