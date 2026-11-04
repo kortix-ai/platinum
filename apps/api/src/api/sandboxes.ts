@@ -2562,11 +2562,10 @@ async function loadSbxLite(c: any) {
  *
  * Two halves. Dropping either one is a different bug:
  *
- *   RESTORABLE — `backup_s3_key IS NOT NULL AND backup_state = 'completed'`,
- *   the predicate sweepFailed.ts adopted after the 2026-08-01 loss, kept
- *   character-for-character so "the sweep spared it" and "restore reaches it"
- *   cannot disagree. Both halves matter: the key is written when a backup is
- *   ENQUEUED; only 'completed' means the object finished uploading.
+ *   RESTORABLE — `backup_s3_key IS NOT NULL`, the backup half of the
+ *   predicate in destruction.ts, so "the sweep spared it" and "restore reaches
+ *   it" cannot disagree. The key is written only by a completed backup;
+ *   backup_state is the latest attempt's status and says nothing about it.
  *
  *   SYSTEM-DESTROYED — a non-empty error_message. This is what stops the route
  *   becoming a general undelete. `error_message` on `sandboxes` is written only
@@ -2593,7 +2592,7 @@ async function loadSbxLite(c: any) {
  */
 export function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
-    && !!sbx.backupS3Key && sbx.backupState === 'completed'
+    && !!sbx.backupS3Key
     && String(sbx.errorMessage ?? '').trim() !== '';
 }
 
@@ -7090,7 +7089,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
     //
-    // backup_s3_key + backup_state='completed' is a CLAIM the row makes about
+    // backup_s3_key is a CLAIM the row makes about
     // an object it does not own the lifetime of: reapS3Keys (reconciler.ts)
     // deletes the object 30 days after deleted_at while the columns stay set
     // forever. Un-tombstoning on the strength of that claim alone would take a
