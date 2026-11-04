@@ -897,7 +897,8 @@ async fn the_holder_s_end_while_the_machine_stops_waits_instead_of_closing() {
     r.fake.asleep.store(true, Ordering::SeqCst);
     r.ctl(0, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
     r.ctl(0, Ctl::Close(1000)).await;
-    r.until_out("your computer stopped").await;
+    // `your computer`, or the handle where this computer's primary is another machine.
+    r.until_out(&format!("{} stopped", ptxp_api::primary::label("main"))).await;
     assert!(!h.is_finished(), "the window stays");
     let fake = r.fake.clone();
     tokio::spawn(async move {
@@ -1012,7 +1013,8 @@ async fn a_machine_that_stops_under_the_window_is_waited_for_not_exited() {
     let Ev::Init(1, _) = r.next().await else { panic!() };
     r.until_out("drawn1").await;
     let text = r.out.text();
-    assert!(text.contains("your computer stopped: this window reconnects when it runs again") && !text.contains("waking"), "{text:?}");
+    let stopped = format!("{} stopped: this window reconnects when it runs again", ptxp_api::primary::label("main"));
+    assert!(text.contains(&stopped) && !text.contains("waking"), "{text:?}");
     assert!(text.contains("main restarted: running processes stopped; your files are kept"), "{text:?}");
     // Running, and the session is gone: the shell ended, the window closes.
     r.ctl(1, Ctl::Close(1000)).await;
