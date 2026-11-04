@@ -254,8 +254,8 @@ test('an idle upload times out as idle and is not mistaken for EOF', async () =>
   const settled = await advanceUntilSettled(clock, 20, spoolFileUpload(stalledStream(new Uint8Array([1])), null));
   const error = 'e' in settled ? settled.e as FileUploadReceiveTimeout : undefined;
   expect(error).toBeInstanceOf(FileUploadReceiveTimeout);
-  expect(error.kind).toBe('idle');
-  expect(error.message).toContain('file upload receive timed out');
+  expect(error?.kind).toBe('idle');
+  expect(error?.message).toContain('file upload receive timed out');
   expect(uploadFiles()).toEqual([]);
   expectNothingHeld();
 });
