@@ -223,8 +223,17 @@ func TestVolLogApplyFailedRunRunsAgain(t *testing.T) {
 // else runs that sync when head does not move again. Each such run starts
 // the wait again, and one that applied everything arms nothing.
 func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
+	// The second conflicting run starts `gap` after the first and must END
+	// before the first run's wait does (after - gap later), or that wait's
+	// sync starts during the run and the run, ending after it started, rightly
+	// owes a second one. 150 ms and 100 ms left the run 50 ms, and on a loaded
+	// runner it took longer (synced twice: Dev deploy of 8565a0382). A sync
+	// the restarted wait did not hold up comes after - gap after the second
+	// run starts; a held one, a full `after` past its end: the bound below
+	// sits between the two.
+	const after, gap = 600 * time.Millisecond, 300 * time.Millisecond
 	prevAfter := volLogSettleAfter
-	volLogSettleAfter = 150 * time.Millisecond
+	volLogSettleAfter = after
 	t.Cleanup(func() { volLogSettleAfter = prevAfter })
 	const sbx, mount = "sbx_logmerge", "vm_logmerge"
 	var conflict atomic.Bool
@@ -262,7 +271,7 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 	if r := run(); r["skipped"] != 1 {
 		t.Fatalf("run = %v, want the path left to the merge", r)
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(gap)
 	t0 := time.Now()
 	run() // another before the wait is over: it starts again
 	select {
@@ -270,7 +279,7 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 		if s != sbx+"/"+mount {
 			t.Fatalf("synced %s", s)
 		}
-		if d := time.Since(t0); d < 100*time.Millisecond {
+		if d := time.Since(t0); d < after-gap/2 {
 			t.Fatalf("synced %s after the last run, want the full wait after it", d)
 		}
 	case <-time.After(5 * time.Second):
