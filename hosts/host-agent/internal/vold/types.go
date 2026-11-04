@@ -83,6 +83,10 @@ type Policy struct {
 	// flushed it to S3, and accepts a commit without an intent. Sent only to
 	// hosts that advertise volV >= VolCapability.
 	InlineMeta bool `json:"inlineMeta,omitempty"`
+	// ZstdBody: the control plane takes a commit request body sent with
+	// Content-Encoding: zstd. The host compresses a large body only when this
+	// is set, so a control plane without it never receives one.
+	ZstdBody bool `json:"zstdBody,omitempty"`
 	// WriteBehind allows the write-behind uploads for this mount; the host
 	// runs them only where it has them enabled (writebehind.go).
 	WriteBehind bool `json:"writeBehind,omitempty"`
@@ -468,6 +472,9 @@ type CommitReq struct {
 	// policy.inlineMeta). The host flushes them to S3 after the ack and reports
 	// meta-flushed.
 	Meta []MetaObject `json:"meta,omitempty"`
+	// Zstd (Policy.ZstdBody) lets the CP client send this request zstd
+	// compressed. Not part of the body.
+	Zstd bool `json:"-"`
 	// PendingBlocks are the blocks a fast-acked commit wrote to the host's L1
 	// and the L2 but not yet to S3 (reported flushed as they land). L2Node is
 	// the cache node the first of them went to.

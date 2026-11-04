@@ -1624,6 +1624,8 @@ export type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
+  /** This control plane takes a POST vol/commits body sent as Content-Encoding: zstd (vol/commitBody.ts). A host that predates it ignores the field and sends plain. */
+  zstdBody?: boolean;
   /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
   syncBudgetMs?: number; maxDeferMs?: number;
   /** A writable drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts); a sub_path one from VOL_V_DRIVE_LOG_SUBDIR. */
@@ -1703,6 +1705,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     minIntervalMs,
     l2,
     fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
     policy.inlineMeta = true;

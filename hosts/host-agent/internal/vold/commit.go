@@ -2306,7 +2306,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	req := CommitReq{
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
-		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
+		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta, Zstd: st.Policy.ZstdBody,
 		// A removal the commit carries is this mount's own change. A sub_path
 		// mount's copies are judged the same way: its index and its copy
 		// records both name paths under the mount, and a merge of a copy
