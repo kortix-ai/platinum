@@ -139,3 +139,18 @@ dbTest('a boot reads each folder drive\'s images by their full key, never every 
   // Every read of the images names the commit in its index condition.
   for (const r of reads) expect(String(r['Index Cond'] ?? '')).toContain('commit_id');
 });
+
+dbTest('a create checks a mounted volume through the live partial indexes, not its whole mount history', async () => {
+  // vol/rootVolume.ts assertSingleWriter, the per-volume read, verbatim. Prod 2026-11-04: a shared
+  // Kortix drive with 17,157 mount rows (1,245 live) cost 15.5 ms and 782 buffers per create.
+  const src = await Bun.file(new URL('./rootVolume.ts', import.meta.url)).text();
+  const fn = src.slice(src.indexOf('export async function assertSingleWriter'));
+  const m = fn.match(/const mounts = prepared\.map\(\(p\) => send\(tx\.execute\(sql`([\s\S]*?)`\)/);
+  expect(m, 'assertSingleWriter no longer reads the live mounts').not.toBeNull();
+  const statement = m![1].replaceAll('${p.vol.id}', "'vol_plan_probe'");
+  expect(statement).not.toContain('${');
+  const plan = await planOf(statement);
+  expect(plan).toContain('volume_mounts_live_sole_idx');
+  expect(plan).toContain('volume_mounts_live_volume_idx');
+  expect(plan).not.toContain('volume_mounts_volume_state_idx');
+});

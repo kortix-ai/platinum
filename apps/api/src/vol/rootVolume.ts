@@ -293,9 +293,20 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
   const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null }>>));
+  // Whether the volume has a live root or exclusive mount, and whether it has more than one live
+  // mount: the two facts the checks below use, not every live row. A shared Kortix drive carries
+  // 1,245 live mounts of 17,157 rows (prod 2026-11-04): reading them all was 15.5 ms and 782
+  // buffers per mount in every create. Both answers come from partial indexes
+  // (migrations/2026-11-04-volume-mounts-live-indexes.sql).
   const mounts = prepared.map((p) => send(tx.execute(sql`
-    SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
-  `) as Promise<Array<{ mount_path: string; exclusive: boolean }>>));
+    SELECT (SELECT mount_path FROM volume_mounts
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND (mount_path = '/' OR exclusive)
+             ORDER BY (mount_path = '/') DESC LIMIT 1) AS sole_path,
+           (SELECT bool_or(exclusive) FROM (SELECT exclusive FROM volume_mounts
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND (mount_path = '/' OR exclusive)) e) AS has_exclusive,
+           (SELECT count(*) FROM (SELECT 1 FROM volume_mounts
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL LIMIT 2) t)::int AS live
+  `) as Promise<Array<{ sole_path: string | null; has_exclusive: boolean | null; live: number }>>));
   // An exclusive mount (the work volume) is its volume's only mount, and
   // nothing may still be on its way to that volume's head.
   const heads = prepared.map((p) => (p.exclusive ? send(assertNothingMovesHead(p.vol, tx)) : null));
@@ -321,12 +332,12 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   }
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
-    const rows = await mounts[i];
-    const hasRoot = rows.some((r) => r.mount_path === ROOT_MOUNT_PATH);
-    if (hasRoot && rows.length > 1) {
+    const [m] = await mounts[i];
+    const many = Number(m?.live ?? 0) > 1;
+    if (m?.sole_path === ROOT_MOUNT_PATH && many) {
       throw new VolConflict(409, 'root_volume_in_use', `volume ${p.vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     }
-    if (rows.some((r) => r.exclusive === true) && rows.length > 1) {
+    if (m?.has_exclusive === true && many) {
       throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
     }
     if (heads[i]) await heads[i];
