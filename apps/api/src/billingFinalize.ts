@@ -713,15 +713,22 @@ export async function finalizeInterval(args: {
       // errors and the money is right, so only a windowed read shows it. The
       // boundary's lead time made that window unlikely, not impossible; holding
       // the same lock for the boundary and for the claim makes it unreachable.
-      const [b] = await tx.execute(sql`
-        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as any[];
+      //
+      // The boundary and the open segments are sent together: two reads that need nothing from
+      // each other, after the same lock. On the transaction's one connection the server still
+      // runs them in this order, so nothing above changes but the wait (one round trip fewer on
+      // every stop and delete finalize, cp-roundtrips delete).
+      const [[b], rowsSeg] = await Promise.all([
+        tx.execute(sql`
+          SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as Promise<any[]>,
+        tx.execute(sql`
+          SELECT id, bill_state, cpu, ram_mb, disk_gb,
+                 cpu_price_micros, ram_price_micros, storage_price_micros,
+                 period_start::text AS period_start, settled_through::text AS settled_through
+            FROM billing_usage_segments
+           WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
+      ]);
       boundaryMs = writerBoundaryMs(b?.txt);
-      const rowsSeg = await tx.execute(sql`
-        SELECT id, bill_state, cpu, ram_mb, disk_gb,
-               cpu_price_micros, ram_price_micros, storage_price_micros,
-               period_start::text AS period_start, settled_through::text AS settled_through
-          FROM billing_usage_segments
-         WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as any[];
       for (const g of rowsSeg) {
         if (g.bill_state !== 'compute' && g.bill_state !== 'storage') continue;
         openSegs.push({
