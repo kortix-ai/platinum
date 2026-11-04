@@ -833,7 +833,7 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 // swept afterwards.
 func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
 	noteStopOutcomeIfUnset(sandboxID, stopPathWedgedVMM)
-	stopKilledDiskOnly(sandboxID, v, reason, token, func() {
+	stopKilledDiskOnly(sandboxID, v, reason, token, currentHungStop().killKeepDisk, func() {
 		// The VMM is gone: a crash-consistent final commit (no guest freeze; the
 		// journal is replayed in userspace), then the devices close.
 		volFinalCommitAndClose(sandboxID, false, false)
@@ -848,34 +848,24 @@ func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
 // and 60 s of volume_finish, then "its memory image will not be resumed").
 func stopHungDiskOnly(sandboxID string, v *vmEntry, why, token string) {
 	t0 := time.Now()
-	deadline := t0.Add(hungStopBudget)
+	h := currentHungStop() // read once here: the close may outlive this call
+	deadline := t0.Add(h.budget)
 	noteStopOutcome(sandboxID, stopPathHung)
-	stopKilledDiskOnly(sandboxID, v, "the guest is not answering ("+why+"); stopped disk-only without a freeze or a memory image", token, func() {
-		commitBy := deadline.Add(-hungStopCloseReserve)
-		hungStopCommit(sandboxID, remainingBudget(commitBy, 10*time.Second), remainingBudget(commitBy, 5*time.Second))
-		closed := make(chan struct{})
-		go func() {
-			defer close(closed)
-			hungStopClose(sandboxID)
-		}()
-		select {
-		case <-closed:
-		case <-time.After(remainingBudget(deadline, 5*time.Second)):
-			log.Printf("[host-agent] sandbox %s: hung-guest stop: the devices are still closing at the %s budget; the close finishes on its own and reports itself", sandboxID, hungStopBudget)
-		}
+	stopKilledDiskOnly(sandboxID, v, "the guest is not answering ("+why+"); stopped disk-only without a freeze or a memory image", token, h.killKeepDisk, func() {
+		h.commitAndClose(sandboxID, deadline)
 	})
 	log.Printf("[perf] %s stop path=hung disk_only total=%dms", sandboxID, time.Since(t0).Milliseconds())
 }
 
 // stopKilledDiskOnly kills the VM (disk kept), runs commitClose for its
 // volumes, and leaves the jail as a disk-only stop.
-func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, commitClose func()) {
+func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill func(string), commitClose func()) {
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
 	if v.cpu > 0 && v.ramMb > 0 {
 		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
 	}
-	hungStopKillKeepDisk(sandboxID)
+	kill(sandboxID)
 	commitClose()
 	if metaErr != nil {
 		_ = os.RemoveAll(snapDir)

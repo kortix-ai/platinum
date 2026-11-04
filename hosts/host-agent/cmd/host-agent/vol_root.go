@@ -94,28 +94,14 @@ func stopRootVolume(sandboxID string) error {
 // budget ends is safe to leave behind.
 func stopRootVolumeHung(sandboxID, why string) error {
 	t0 := time.Now()
-	deadline := t0.Add(hungStopBudget)
+	h := currentHungStop()
+	deadline := t0.Add(h.budget)
 	log.Printf("[host-agent] %s: root-volume stop of a guest that does not answer (%s): killing the VM first, then a crash-consistent commit", sandboxID, why)
 	noteStopOutcome(sandboxID, stopPathHung)
-	hungStopKill(sandboxID)
+	h.kill(sandboxID)
 	tKill := time.Since(t0)
-	// The commit gets what is left after a reserve for the close.
-	commitBy := deadline.Add(-hungStopCloseReserve)
-	failed := hungStopCommit(sandboxID, remainingBudget(commitBy, 10*time.Second), remainingBudget(commitBy, 5*time.Second))
-	tCommit := time.Since(t0)
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		hungStopClose(sandboxID)
-	}()
-	closeDone := true
-	select {
-	case <-closed:
-	case <-time.After(remainingBudget(deadline, 5*time.Second)):
-		closeDone = false
-		log.Printf("[host-agent] %s: hung-guest stop: the devices are still closing at the %s budget; the close finishes on its own and reports itself", sandboxID, hungStopBudget)
-	}
-	tClose := time.Since(t0)
+	failed, commitAt, closeDone := h.commitAndClose(sandboxID, deadline)
+	tCommit, tClose := commitAt.Sub(t0), time.Since(t0)
 	if closeDone {
 		if err := removeSandboxLocalArtifacts(sandboxID); err != nil {
 			log.Printf("[host-agent] %s: root-volume stop: local cleanup: %v", sandboxID, err)
@@ -132,6 +118,45 @@ func stopRootVolumeHung(sandboxID, why string) error {
 
 // hungStopCloseReserve is the part of hungStopBudget kept for the close.
 var hungStopCloseReserve = 15 * time.Second
+
+// hungStop is the hung path's budget and steps, read ONCE in the stop's own
+// goroutine (currentHungStop). The close runs on a goroutine that may outlive
+// the budget on purpose (a device that takes minutes to stop), and it carries
+// its copy, never the package vars a later stop or a test may change. Same
+// rule as ublk.DeleteWithin.
+type hungStop struct {
+	budget, closeReserve time.Duration
+	kill, killKeepDisk   func(sandboxID string)
+	commit               func(sandboxID string, budget, daemonWait time.Duration) map[string]bool
+	close                func(sandboxID string)
+}
+
+func currentHungStop() hungStop {
+	return hungStop{budget: hungStopBudget, closeReserve: hungStopCloseReserve, kill: hungStopKill,
+		killKeepDisk: hungStopKillKeepDisk, commit: hungStopCommit, close: hungStopClose}
+}
+
+// commitAndClose runs the crash-consistent commit (what is left of the budget
+// after the close's reserve), then the close, returning at the deadline even
+// when the close does not.
+func (h hungStop) commitAndClose(sandboxID string, deadline time.Time) (failed map[string]bool, commitAt time.Time, closeDone bool) {
+	commitBy := deadline.Add(-h.closeReserve)
+	failed = h.commit(sandboxID, remainingBudget(commitBy, 10*time.Second), remainingBudget(commitBy, 5*time.Second))
+	commitAt = time.Now()
+	closeFn := h.close
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		closeFn(sandboxID)
+	}()
+	select {
+	case <-closed:
+		return failed, commitAt, true
+	case <-time.After(remainingBudget(deadline, 5*time.Second)):
+		log.Printf("[host-agent] %s: hung-guest stop: the devices are still closing at the %s budget; the close finishes on its own and reports itself", sandboxID, h.budget)
+		return failed, commitAt, false
+	}
+}
 
 // The hung path's steps, swappable so a test can follow their order and time.
 var (

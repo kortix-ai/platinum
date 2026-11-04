@@ -107,11 +107,29 @@ type chProbe struct {
 // probeCH looks at pid under stuckProcRoot, bounded by chStuckProbeTimeout. A probe
 // that does not come back in time reports present (a process whose /proc
 // does not answer is not gone) with timedOut set.
-func probeCH(pid int) chProbe {
-	root := stuckProcRoot
+func probeCH(pid int) chProbe { return currentStuckWatch().probe(pid) }
+
+// stuckWatch is the watchdog's settings, read ONCE in the caller's goroutine
+// (currentStuckWatch) and carried by value into every goroutine it starts. A
+// follower or a probe that outlives its deadline (a /proc read the kernel
+// never answers, a follower that sleeps between probes) then never reads a
+// package var a test is restoring, or a later setting it was not started with.
+// Same rule as ublk.DeleteWithin.
+type stuckWatch struct {
+	root                         string
+	after, recheck, probeTimeout time.Duration
+	alert                        func(chStuckExit)
+}
+
+func currentStuckWatch() stuckWatch {
+	return stuckWatch{root: stuckProcRoot, after: chStuckExitAfter, recheck: chStuckExitRecheck, probeTimeout: chStuckProbeTimeout, alert: chStuckAlert}
+}
+
+func (w stuckWatch) probe(pid int) chProbe {
+	root := w.root
 	done := make(chan chProbe, 1)
 	go func() { done <- probeCHAt(root, pid) }()
-	t := time.NewTimer(chStuckProbeTimeout)
+	t := time.NewTimer(w.probeTimeout)
 	defer t.Stop()
 	select {
 	case p := <-done:
@@ -173,6 +191,10 @@ func probeCHAt(root string, pid int) chProbe {
 
 // noteCHStuckExit registers (or refreshes) a stuck exit and alerts once per pid.
 func noteCHStuckExit(sandboxID string, pid int, since time.Time, p chProbe) {
+	currentStuckWatch().note(sandboxID, pid, since, p)
+}
+
+func (w stuckWatch) note(sandboxID string, pid int, since time.Time, p chProbe) {
 	chStuckMu.Lock()
 	e, ok := chStuckPids[pid]
 	if !ok {
@@ -192,7 +214,7 @@ func noteCHStuckExit(sandboxID string, pid int, since time.Time, p chProbe) {
 		noteWedgedVMM(sandboxID, []int{pid}, "stuck exit")
 	}
 	if alert {
-		chStuckAlert(snap)
+		w.alert(snap)
 	}
 }
 
@@ -211,23 +233,24 @@ func watchKilledCHExit(sandboxID string, pid int) {
 		return
 	}
 	killedAt := time.Now()
+	w := currentStuckWatch()
 	go func() {
 		defer chWatching.Delete(pid)
-		time.Sleep(chStuckExitAfter)
-		followStuckCH(sandboxID, pid, killedAt)
+		time.Sleep(w.after)
+		w.follow(sandboxID, pid, killedAt)
 	}()
 }
 
-// followStuckCH probes pid until it is gone, keeping its registry entry fresh.
-func followStuckCH(sandboxID string, pid int, since time.Time) {
+// follow probes pid until it is gone, keeping its registry entry fresh.
+func (w stuckWatch) follow(sandboxID string, pid int, since time.Time) {
 	for {
-		p := probeCH(pid)
+		p := w.probe(pid)
 		if !p.present {
 			dropCHStuckExit(pid)
 			return
 		}
-		noteCHStuckExit(sandboxID, pid, since, p)
-		time.Sleep(chStuckExitRecheck)
+		w.note(sandboxID, pid, since, p)
+		time.Sleep(w.recheck)
 	}
 }
 
@@ -257,7 +280,8 @@ var sbxInCgroup = regexp.MustCompile(`sbx_[0-9A-Za-z]{26}`)
 // sandbox is a VM the agent runs. Report only: nothing is signalled. The scan
 // is bounded per process (probeCH), and the whole pass by maxDur.
 func scanStuckCHAtStart(owned func(sandboxID string) bool, maxDur time.Duration) int {
-	ents, err := os.ReadDir(stuckProcRoot)
+	w := currentStuckWatch()
+	ents, err := os.ReadDir(w.root)
 	if err != nil {
 		return 0
 	}
@@ -271,16 +295,16 @@ func scanStuckCHAtStart(owned func(sandboxID string) bool, maxDur time.Duration)
 		if err != nil || pid <= 0 {
 			continue
 		}
-		comm, ok := procCommAt(stuckProcRoot, de.Name())
+		comm, ok := procCommAt(w.root, de.Name())
 		if !ok || !commMayBeCH(comm) {
 			continue
 		}
-		cg, _ := os.ReadFile(filepath.Join(stuckProcRoot, de.Name(), "cgroup"))
+		cg, _ := os.ReadFile(filepath.Join(w.root, de.Name(), "cgroup"))
 		sbx := sbxInCgroup.FindString(string(cg))
 		if sbx != "" && owned(sbx) {
 			continue
 		}
-		p := probeCH(pid)
+		p := w.probe(pid)
 		if !p.present || !(p.exiting || p.fds == 0 || p.timedOut) {
 			continue
 		}
@@ -288,11 +312,12 @@ func scanStuckCHAtStart(owned func(sandboxID string) bool, maxDur time.Duration)
 			continue
 		}
 		n++
-		noteCHStuckExit(sbx, pid, time.Now(), p)
+		since := time.Now()
+		w.note(sbx, pid, since, p)
 		go func(sbx string, pid int) {
 			defer chWatching.Delete(pid)
-			time.Sleep(chStuckExitRecheck)
-			followStuckCH(sbx, pid, time.Now())
+			time.Sleep(w.recheck)
+			w.follow(sbx, pid, since)
 		}(sbx, pid)
 	}
 	return n

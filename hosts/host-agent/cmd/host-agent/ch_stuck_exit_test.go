@@ -166,6 +166,14 @@ func TestProbeCHIsBounded(t *testing.T) {
 	prev := chStuckProbeTimeout
 	chStuckProbeTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { chStuckProbeTimeout = prev })
+	// The abandoned probe sits in open(2) on the FIFO; a writer's open lets it
+	// go (it then reads EOF) before the vars are restored.
+	fifo := filepath.Join(dir, "stat")
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(fifo, os.O_WRONLY, 0); err == nil {
+			_ = f.Close()
+		}
+	})
 	t0 := time.Now()
 	p := probeCH(77)
 	if took := time.Since(t0); took > 2*time.Second {

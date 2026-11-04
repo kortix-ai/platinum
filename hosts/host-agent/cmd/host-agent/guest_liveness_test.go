@@ -226,7 +226,13 @@ func TestHungStopIsBoundedEvenWhenTheCloseHangs(t *testing.T) {
 	shrinkHungBudget(t, 300*time.Millisecond, 100*time.Millisecond)
 	// remainingBudget floors (10 s commit, 5 s close) would dominate a tiny
 	// budget, so the commit is fast and the close hangs well past the floor.
-	stubHungSteps(t, 0, 0, 30*time.Second)
+	stubHungSteps(t, 0, 0, 0)
+	// A close that does not return until the test lets it: released before
+	// stubHungSteps' cleanup restores the vars (cleanups run last-in first).
+	release := make(chan struct{})
+	closing := make(chan struct{})
+	hungStopClose = func(string) { close(closing); <-release }
+	t.Cleanup(func() { close(release) })
 	t.Cleanup(func() { stopOutcomes.Delete(id) })
 	t0 := time.Now()
 	if err := stopRootVolumeHung(id, "test"); err != nil {
@@ -234,6 +240,11 @@ func TestHungStopIsBoundedEvenWhenTheCloseHangs(t *testing.T) {
 	}
 	if took := time.Since(t0); took > 6*time.Second {
 		t.Fatalf("hung stop took %s with a close that hangs: it must return at its budget", took)
+	}
+	select {
+	case <-closing:
+	default:
+		t.Fatal("the close never started")
 	}
 }
 
