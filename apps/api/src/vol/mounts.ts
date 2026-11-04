@@ -261,17 +261,17 @@ const subimageKey3 = (volumeId: string, commitId: string, subPath: string) => `$
 /**
  * The folder images a boot of this sandbox can serve its sub_path mounts from:
  * at each volume's head, and at the commit each mount served last (headRefFor's
- * fallback, and a create's prepared commit). One read for every mount; a miss
- * falls back to subimageOf, so the map only ever saves a read.
+ * fallback, and a create's prepared commit). One read for every mount, inside
+ * bootReads; a miss falls back to subimageOf, so the map only ever saves a read.
+ *
+ * Two exact primary-key probes per mount (head, then the commit it served
+ * last). Written as a join with `commit_id IN (head, mounted)` the IN was a
+ * join filter: Postgres probed the key on volume_id (and sub_path) only and
+ * walked every folder image the volume ever had. Prod 2026-11-04, a Kortix
+ * drive: 6,074 images read to keep one, 4,808 buffers, 48.7 ms, inside every
+ * create and start of a box with folder drives; this form, 14 buffers, 1 ms.
  */
-async function subimagesOfSandbox(sandboxId: string, ex: Tx): Promise<SubimageMap> {
-  // Two exact primary-key probes per mount (head, then the commit it served
-  // last). Written as a join with `commit_id IN (head, mounted)` the IN was a
-  // join filter: Postgres probed the key on volume_id (and sub_path) only and
-  // walked every folder image the volume ever had. Prod 2026-11-04, a Kortix
-  // drive: 6,074 images read to keep one, 4,808 buffers, 48.7 ms, inside every
-  // create and start of a box with folder drives; this form, 14 buffers, 1 ms.
-  const rows = await ex.execute(sql`
+export const subimagesOfSandboxQuery = (sandboxId: string) => sql`
     SELECT si.volume_id, si.commit_id, si.sub_path, si.image_sha, si.index_sha, si.size_bytes
       FROM ${volumeMounts} m
       JOIN ${volumes} v ON v.id = m.volume_id
@@ -283,10 +283,11 @@ async function subimagesOfSandbox(sandboxId: string, ex: Tx): Promise<SubimageMa
          WHERE x.volume_id = m.volume_id AND x.commit_id = m.mounted_commit_id AND x.sub_path = m.sub_path
       ) si
      WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL AND m.sub_path <> ''
-  `) as Array<{ volume_id: string; commit_id: string; sub_path: string; image_sha: string; index_sha: string; size_bytes: string | number }>;
-  return new Map(rows.map((r) => [subimageKey3(r.volume_id, r.commit_id, r.sub_path),
-    { commitId: r.commit_id, imageSha: r.image_sha, indexSha: r.index_sha, sizeBytes: Number(r.size_bytes), subPath: r.sub_path }]));
-}
+  `;
+
+type SubimageRow = { volume_id: string; commit_id: string; sub_path: string; image_sha: string; index_sha: string; size_bytes: string | number };
+const subimageMap = (rows: SubimageRow[]): SubimageMap => new Map(rows.map((r) => [subimageKey3(r.volume_id, r.commit_id, r.sub_path),
+  { commitId: r.commit_id, imageSha: r.image_sha, indexSha: r.index_sha, sizeBytes: Number(r.size_bytes), subPath: r.sub_path }]));
 
 export async function recordSubimage(volumeId: string, commitId: string, subPath: string, r: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes?: number }): Promise<void> {
   const values = { volumeId, commitId, subPath, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.sizeBytes), contentBytes: Number(r.contentBytes ?? 0) };
@@ -1793,21 +1794,57 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
 /** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
 type MountVolume = { syncMode: string; volFormat: number | null; headCommitId: string | null; head: CommitRecord | null };
 
+/** A row a statement sent as JSON (to_jsonb), mapped the way drizzle maps a select of `table`. */
+function rowFromJson<T>(table: Parameters<typeof getTableColumns>[0], j: Record<string, unknown>): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, col] of Object.entries(getTableColumns(table))) {
+    const v = j[(col as { name: string }).name];
+    out[key] = v === null || v === undefined ? null : (col as { mapFromDriverValue(x: unknown): unknown }).mapFromDriverValue(v);
+  }
+  return out as T;
+}
+const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) as T;
+
 /**
- * The volumes a sandbox's live mounts name, each with its head commit, in one
- * read that does not wait for the mount rows. Every statement on the start path
- * is a database round trip: in production (2026-10-27, both regions) the seven
- * this function sent one after another made a start with a volume +130 ms
- * slower to queue than one without.
+ * Everything a boot op's mount list is built from, in ONE statement: the
+ * sandbox's live mount rows, the host's vol capability, each mounted volume
+ * with its head commit, the sandbox's disk and org, and its folder images.
+ *
+ * They were five statements sent together. Inside the spawn transaction a
+ * statement its pooled connection has not prepared yet goes out as
+ * Parse+Describe and waits a round trip before it is bound, and the next one
+ * waits behind it. Request-pool connections live ~4 minutes and a create with
+ * a mount is rare on any one of them, so these five were cold on nearly every
+ * create: prod 2026-11-04, Kortix creates with one mount spent 173-227 ms in
+ * enq_vol against reads of under a millisecond; at a 14 ms round trip, 176 ms
+ * cold and 22 ms warm (bootReads.int). One statement is one Parse+Describe.
  */
-async function volumesOfSandbox(sandboxId: string, ex: Tx): Promise<Map<string, MountVolume>> {
-  const vs = await ex.select({
-    id: volumes.id, syncMode: volumes.syncMode, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits,
-  }).from(volumes)
-    .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
-    .where(inArray(volumes.id, ex.select({ id: volumeMounts.volumeId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)))));
-  return new Map(vs.map((v: MountVolume & { id: string }) => [v.id, { syncMode: v.syncMode, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head }]));
+export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Promise<{
+  rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
+}> {
+  const [r] = await ex.execute(sql`
+    SELECT
+      (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.id), '[]'::json)
+         FROM ${volumeMounts} m WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
+      (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
+      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format,
+                                                  'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
+         FROM ${volumes} v LEFT JOIN ${volumeCommits} c ON c.id = v.head_commit_id
+        WHERE v.id IN (SELECT lm.volume_id FROM ${volumeMounts} lm WHERE lm.sandbox_id = ${sandboxId} AND lm.unmounted_at IS NULL)) AS vols,
+      (SELECT json_build_object('disk_gb', s.disk_gb, 'org_id', s.org_id) FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS sbx,
+      (SELECT COALESCE(json_agg(si), '[]'::json) FROM (${subimagesOfSandboxQuery(sandboxId)}) si) AS subimages
+  `) as Array<Record<string, unknown>>;
+  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
+  return {
+    rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
+    volV: Number(r?.vol_v ?? 0),
+    modes: new Map(vols.map((v) => [v.id, {
+      syncMode: v.sync_mode, volFormat: v.vol_format, headCommitId: v.head_commit_id,
+      head: v.head ? rowFromJson<CommitRecord>(volumeCommits, v.head) : null,
+    }])),
+    sbx: r?.sbx ? json<{ disk_gb: number; org_id: string }>(r.sbx) : undefined,
+    subimages: subimageMap(json<SubimageRow[]>(r?.subimages ?? [])),
+  };
 }
 
 
@@ -1838,13 +1875,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // its sub_path mounts, at the head and at the commit each mount served last
   // (subimagesOfSandbox): read per drive, one after another, they were a round
   // trip each inside every start and create of a box with folder drives.
-  const [rows, volV, modes, sbxRows, subimages]: [MountRow[], number, Map<string, MountVolume>, Array<{ disk_gb: number; org_id: string }>, SubimageMap] = await Promise.all([
-    ex.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))),
-    hostVolV(hostId, ex),
-    volumesOfSandbox(sandboxId, ex),
-    ex.execute(sql`SELECT disk_gb, org_id FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
-    subimagesOfSandbox(sandboxId, ex),
-  ]);
+  const { rows, volV, modes, sbx: sbxRow, subimages } = await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
@@ -1971,7 +2002,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     repoints[repoints.length - 1]!.catch(() => {});
   }
   await Promise.all(repoints);
-  const sbx = sbxRows[0];
+  const sbx = sbxRow;
   if (sbx) {
     for (const m of out) {
       if (!('root' in m) || !m.root) continue;
@@ -2031,7 +2062,7 @@ export function keepGivenOnRepoint() {
 /**
  * What a new generation of this mount opens at: the head (its derived image for
  * a sub_path mount), and the base it diffs against. `known` is the volume and
- * its head as volumesOfSandbox read them; without it both are read here.
+ * its head as bootReads read them; without it both are read here.
  */
 async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?: SubimageMap): Promise<{ ref: CommitRef; base: string } | null> {
   if (row.pinnedCommitId) return pinnedRefFor(row, ex);

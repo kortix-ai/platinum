@@ -6,6 +6,7 @@
 // The plans are asked with sequential scans off: the test tables are tiny, and the question is
 // whether an index answers the statement's own predicate, not which plan wins on ten rows.
 import { expect } from 'bun:test';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg } from '../test/integration';
 
 const pg = intPg();
@@ -119,18 +120,15 @@ dbTest('the stuck-transition pass finds each box\'s latest lifecycle command in 
   expect(plan).not.toContain('"Node Type":"Sort"');
 });
 
-dbTest('a boot reads each folder drive\'s images by their full key, never every image of the volume (subimagesOfSandbox)', async () => {
-  // vol/mounts.ts subimagesOfSandbox, verbatim. Prod 2026-11-04: written with
-  // commit_id IN (head, mounted) as a join filter, the key was probed on
-  // volume_id alone and a Kortix drive read 6,074 folder images (48.7 ms) in
-  // every create and start of a box with folder drives.
-  const src = await Bun.file(new URL('./mounts.ts', import.meta.url)).text();
-  const fn = src.slice(src.indexOf('async function subimagesOfSandbox'));
-  const m = fn.match(/ex\.execute\(sql`([\s\S]*?)`\)/);
-  expect(m, 'subimagesOfSandbox no longer has its read').not.toBeNull();
-  const statement = m![1].replaceAll('${volumeMounts}', 'volume_mounts').replaceAll('${volumes}', 'volumes')
-    .replaceAll('${volumeSubimages}', 'volume_subimages').replace('${sandboxId}', "'sbx_plan_probe'");
-  expect(statement).not.toContain('${');
+dbTest('a boot reads each folder drive\'s images by their full key, never every image of the volume (subimagesOfSandboxQuery)', async () => {
+  // vol/mounts.ts subimagesOfSandboxQuery, the statement bootReads embeds. Prod
+  // 2026-11-04: written with commit_id IN (head, mounted) as a join filter, the
+  // key was probed on volume_id alone and a Kortix drive read 6,074 folder
+  // images (48.7 ms) in every create and start of a box with folder drives.
+  const { subimagesOfSandboxQuery } = await import('./mounts');
+  const q = new PgDialect().sqlToQuery(subimagesOfSandboxQuery('sbx_plan_probe'));
+  const statement = q.sql.replace(/\$(\d+)/g, (_, i) => `'${String(q.params[Number(i) - 1]).replace(/'/g, "''")}'`);
+  expect(statement).not.toMatch(/\$\d/);
   const plan = JSON.parse(await planOf(statement));
   const reads: any[] = [];
   const walk = (n: any) => { if (n['Relation Name'] === 'volume_subimages') reads.push(n); for (const c of n.Plans ?? []) walk(c); };
