@@ -161,6 +161,15 @@ def _crud(ctx, vols):
     for k in ("max_volumes", "max_bytes_per_volume", "commits_per_minute", "max_mounts_per_sandbox", "used_volumes"):
         if k not in (lim or {}) or not (lim[k] is None or isinstance(lim[k], int)):
             bad.append(f"limits.{k}={str((lim or {}).get(k))[:40]}")
+    # The org's stored bytes (an upper bound from its growth snapshot once one
+    # is read, vol/service.ts orgStoredBound): always a non-negative integer, asked twice (the
+    # second ask is the one a snapshot can answer).
+    for _ in range(2):
+        code, lim2, _ = ctx.req("GET", "/v1/volumes/limits")
+        used = (lim2 or {}).get("used_stored_bytes")
+        if code != 200 or not isinstance(used, int) or isinstance(used, bool) or used < 0:
+            bad.append(f"limits.used_stored_bytes={str(used)[:40]} (HTTP {code})")
+            break
     n1, v1 = vols.make("crud")
     for k, typ in (("id", str), ("name", str), ("temporary", bool), ("live_mounts", int), ("created_at", str), ("size_limit_bytes", int)):
         if not isinstance(v1.get(k), typ):

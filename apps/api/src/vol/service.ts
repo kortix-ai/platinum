@@ -711,6 +711,129 @@ const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(g.u), 0)::bigi
 const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path IS DISTINCT FROM '/'`;
 
 /**
+ * THE ORG'S GROWTH SINCE ITS SWEEPS, WITHOUT PROBING EVERY VOLUME.
+ *
+ * growthSinceSweep over an org probes the uploads index once per counted
+ * volume. Prod 2026-11-04: Kortix had 2,326 counted volumes and ~87k uploads
+ * since its sweep; the read was 80 ms warm and ~1 s cold (1,998 disk reads),
+ * and it ran in every one of the org's volume writes (a create's new folder
+ * spent ~1 s of `prep` in it) and in every GET /v1/volumes/limits (1-9 s).
+ *
+ * A snapshot reads that sum exactly, once, for the uploads made at or before
+ * its cutoff (GROWTH_SLACK_S before the read). An upload after the cutoff is
+ * read live through volume_commit_uploads_created_idx: a few thousand recent
+ * rows fleet-wide. The two parts never overlap.
+ *
+ * The result is never below the exact sum:
+ * - A commit's created_at is its submit's own clock (vol/commits.ts `now`), and
+ *   the transaction that writes it ends seconds later, never 5 minutes. So no
+ *   upload at or before the cutoff can commit after the snapshot was read.
+ * - swept_at only moves forward, and a volume only leaves the counted set
+ *   (deleted, or made a sandbox's root disk; nothing undeletes a volume or
+ *   turns a root disk back into one). Both shrink the exact sum and leave the
+ *   snapshot as it was, which can only count more.
+ * - A volume created after the snapshot has every upload after its cutoff.
+ * - A snapshot is used only while the org's swept bytes (volume_org_usage)
+ *   are what they were when it was read. A sweep or a delete changes them, and
+ *   the next ask reads exactly again.
+ *
+ * A bound can only PASS a budget check (vol/service.ts assertStoredBudget):
+ * a write the bound does not fit goes to the exact read, as before, so no
+ * write is ever refused on the bound.
+ */
+const GROWTH_SLACK_S = 300;
+/** A snapshot this old is read again in the background; one older than GROWTH_MAX_AGE_MS is not used. */
+const GROWTH_RETAKE_MS = 10 * 60_000;
+/** With the slack, 35 minutes: inside uploadsAfterCutoff's 45-minute window. */
+const GROWTH_MAX_AGE_MS = 30 * 60_000;
+type GrowthSnap = { cutoff: string; swept: number; total: number; byVolume: Map<string, number>; at: number };
+const growthSnaps = new Map<string, GrowthSnap>();
+const growthReads = new Map<string, Promise<GrowthSnap | null>>();
+
+/**
+ * The org's counted uploads after a snapshot's cutoff, less `except`'s: a
+ * range of volume_commit_uploads_created_idx (the recent end), each row's
+ * volume checked by its key. Never one probe per volume of the org.
+ *
+ * `> now() - GROWTH_WINDOW` is redundant with the cutoff while the cutoff is
+ * younger than the window (orgStoredBound checks that, `fresh`), and it is what
+ * lets Postgres see the range is small: as a prepared statement's generic plan
+ * the cutoff is a parameter it estimates at a third of the table, and it read
+ * the whole table instead (orgStoredBound.int).
+ */
+const GROWTH_WINDOW = sql`interval '45 minutes'`;
+export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string | null) => sql`(SELECT COALESCE(sum(cu.uploaded_bytes), 0)::bigint
+    FROM volume_commit_uploads cu JOIN volumes v ON v.id = cu.volume_id
+   WHERE cu.created_at > ${cutoff}::timestamptz AND cu.created_at > now() - ${GROWTH_WINDOW}
+     AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
+     AND ${orgCounted(orgId)} ${except ? sql`AND v.id <> ${except}` : sql``})`;
+
+/** Tests only: forget every snapshot. */
+export function resetOrgGrowthForTests(): void { growthSnaps.clear(); growthReads.clear(); }
+/** Tests only: wait for the snapshot reads in flight. */
+export async function settleOrgGrowthForTests(): Promise<void> { await Promise.all([...growthReads.values()]); }
+
+const orgSwept = (orgId: string) => sql`(SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${orgId})`;
+
+/** Read the org's snapshot again; concurrent asks share one read. Null when the read failed. */
+function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
+  const running = growthReads.get(orgId);
+  if (running) return running;
+  const read = (async () => {
+    const [r] = await db.execute(sql`
+      WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
+      SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS swept,
+             COALESCE((SELECT json_object_agg(g.id, g.u) FROM (
+               SELECT v.id, x.u FROM volumes v
+                CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u FROM volume_commit_uploads cu
+                                     WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
+                                       AND cu.created_at <= (SELECT cutoff FROM c)) x
+               WHERE ${orgCounted(orgId)} AND x.u > 0) g), '{}'::json) AS by_volume
+    `) as any[];
+    const raw = typeof r.by_volume === 'string' ? JSON.parse(r.by_volume) : (r.by_volume ?? {});
+    const byVolume = new Map<string, number>(Object.entries(raw).map(([k, v]) => [k, Number(v)]));
+    let total = 0;
+    for (const u of byVolume.values()) total += u;
+    const snap: GrowthSnap = { cutoff: String(r.cutoff), swept: Number(r.swept ?? 0), total, byVolume, at: Date.now() };
+    if (growthSnaps.size >= 10_000 && !growthSnaps.has(orgId)) growthSnaps.clear();
+    growthSnaps.set(orgId, snap);
+    return snap;
+  })().catch((e) => { console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
+    .finally(() => growthReads.delete(orgId));
+  growthReads.set(orgId, read);
+  return read;
+}
+
+/**
+ * An upper bound of the org's stored bytes by the bill's measure, less
+ * `except`'s growth and reservations (its unique bytes too when it is
+ * counted), from the snapshot plus the uploads since its cutoff. Null when no
+ * usable snapshot exists: the caller reads exactly.
+ */
+async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Promise<number | null> {
+  const snap = growthSnaps.get(orgId) ?? null;
+  const age = snap ? Date.now() - snap.at : Infinity;
+  if (age > GROWTH_RETAKE_MS) void readGrowthSnap(orgId);
+  // Never awaited: assertStoredBudget holds the org's budget lock in a
+  // transaction, and a read on another pooled connection could queue behind
+  // the org's other writes, each holding a connection while it waits on that
+  // lock. Without a snapshot the caller reads exactly, in its own transaction.
+  if (!snap || age > GROWTH_MAX_AGE_MS) return null;
+  const [o] = await ex.execute(sql`
+    SELECT ${orgSwept(orgId)} AS swept, ${snap.cutoff}::timestamptz > now() - ${GROWTH_WINDOW} AS fresh,
+           ${except ? sql`COALESCE((SELECT v.unique_bytes FROM volumes v WHERE v.id = ${except} AND ${orgCounted(orgId)}), 0)` : sql`0`}::bigint AS own,
+           ${uploadsAfterCutoff(orgId, snap.cutoff, except)} AS since,
+           ${pendingReserved(except ? sql`org_id = ${orgId} AND volume_id <> ${except}` : sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  // A sweep or a delete since the snapshot: its numbers no longer add up. A
+  // cutoff older than the window (a CP clock far behind the DB's): the window
+  // would drop uploads the snapshot does not hold.
+  if (Number(o?.swept ?? 0) !== snap.swept || o?.fresh !== true) { void readGrowthSnap(orgId); return null; }
+  const growth = snap.total - (except ? snap.byVolume.get(except) ?? 0 : 0) + Number(o?.since ?? 0);
+  return snap.swept - Number(o?.own ?? 0) + growth + Number(o?.p ?? 0);
+}
+
+/**
  * What a volume holds in object storage by the bill's measure (see above):
  * unique_bytes, plus every byte its commits (a mount's included) uploaded
  * since the last sweep, plus what writes and uploads have reserved.
@@ -906,6 +1029,10 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
   if (storedGiB === null) return;
   const orgCap = storedGiB * GIB;
+  // The bound is never below the exact sum, so a write that fits under it fits.
+  // One that does not is judged on the exact read below, as it always was.
+  const bound = await orgStoredBound(vol.orgId, vol.id, ex);
+  if (bound !== null && bound + est + Math.max(0, adding) <= orgCap) return;
   const [o] = await ex.execute(sql`
     -- b: the org's counted volumes' unique_bytes, kept by triggers (volume_org_usage),
     -- less this volume's when it is one of them; g: their growth since their sweeps.
@@ -927,8 +1054,17 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
  * triggers), their growth since that sweep (mount commits included), and
  * every open reservation of writes and upload plans (GET /v1/volumes/limits
  * used_stored_bytes, against max_stored_bytes).
+ *
+ * `bounded`: answer from the org's growth snapshot (orgStoredBound) when one
+ * is usable. Never below the exact number; above it by at most what the
+ * volumes the snapshot still counts were swept or deleted out of since (until
+ * it is read again, within GROWTH_RETAKE_MS of an ask).
  */
-export async function orgStoredBytes(orgId: string, ex: Tx = db): Promise<number> {
+export async function orgStoredBytes(orgId: string, ex: Tx = db, opts: { bounded?: boolean } = {}): Promise<number> {
+  if (opts.bounded) {
+    const bound = await orgStoredBound(orgId, null, ex);
+    if (bound !== null) return bound;
+  }
   const [o] = await ex.execute(sql`
     SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${orgId}) AS b,
            ${growthSinceSweep(orgCounted(orgId))} AS g,

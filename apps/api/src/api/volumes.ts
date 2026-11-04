@@ -72,6 +72,10 @@ import { volumeFileRate } from '../vol/fileRate';
  * org polling every ~30 s, 1,201 s of DB time in that hour. The number is a
  * display figure between sweeps (the bill's own cap); the budget a write must
  * fit is still checked live in assertStoredBudget.
+ *
+ * A miss answers from the org's growth snapshot (vol/service.ts
+ * orgStoredBound): prod 2026-11-04, Kortix polled every 2-4 minutes, so nearly
+ * every call missed the two minutes and paid the 2,326-volume read (1-9 s).
  */
 const LIMITS_STORED_TTL_MS = 120_000;
 const limitsStored = new Map<string, { at: number; bytes: Promise<number> }>();
@@ -80,7 +84,7 @@ function orgStoredBytesForLimits(orgId: string): Promise<number> {
   const hit = limitsStored.get(orgId);
   if (hit && now - hit.at < LIMITS_STORED_TTL_MS) return hit.bytes;
   if (limitsStored.size >= 10_000) limitsStored.clear();
-  const bytes = orgStoredBytes(orgId);
+  const bytes = orgStoredBytes(orgId, undefined, { bounded: true });
   limitsStored.set(orgId, { at: now, bytes });
   // A failure is not remembered: the next caller asks again.
   bytes.catch(() => { if (limitsStored.get(orgId)?.bytes === bytes) limitsStored.delete(orgId); });

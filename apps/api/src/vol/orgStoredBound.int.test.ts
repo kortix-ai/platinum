@@ -1,0 +1,210 @@
+// THE ORG STORED-BYTES FAST PASS NEVER COUNTS LESS THAN THE EXACT READ, AND
+// NEVER PROBES EVERY VOLUME OF THE ORG.
+//
+// Prod 2026-11-04: Kortix's org budget read probed the uploads index once for
+// each of its 2,326 counted volumes (80 ms warm, ~1 s cold) in every volume
+// write and every GET /v1/volumes/limits. vol/service.ts orgStoredBound
+// answers from a per-org snapshot (exact up to a cutoff) plus the uploads
+// after the cutoff, read by time (volume_commit_uploads_created_idx).
+//
+// Run:
+//   DATABASE_URL=... bun test src/vol/orgStoredBound.int.test.ts
+import { expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, cleanupOrg } from '../test/factories';
+import { K, cfgJson, loadConfig, setConfig, __resetPolicyForTest } from '../config';
+
+const ACTOR = 'orgStoredBound.int';
+let pg: ReturnType<typeof postgres> | null = null;
+/** One connection: a plan_cache_mode SET and its PREPARE must share it. */
+let one: ReturnType<typeof postgres> | null = null;
+let ORG = '';
+const MIGRATION = readFileSync(join(import.meta.dir, '../../migrations/2026-11-04-volume-commit-uploads-created-index.sql'), 'utf8');
+const RUN = `${process.pid}_${Date.now().toString(36)}`;
+const MIB = 1024 ** 2;
+const HOUR = 3_600_000;
+let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  one = intPg(1);
+  // CI applies the hand lane before the suite. A local DB may not have it yet:
+  // apply the real file, one statement at a time.
+  for (const stmt of MIGRATION.replace(/^--.*$/gm, '').replace(/\\gexec/g, ';').split(';').map((x) => x.trim()).filter(Boolean)) {
+    const rows = await one.unsafe(stmt) as any[];
+    for (const r of rows) if (typeof r?.format === 'string') await one.unsafe(r.format);
+  }
+  configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
+                              FROM app_config WHERE key = ${K.ORG_OVERRIDES}` as any;
+  __resetPolicyForTest();
+  ORG = await makeOrg(pg);
+  await loadConfig();
+  // A 1 GiB org stored-bytes budget.
+  const overrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...overrides, [ORG]: { volMaxStoredGiB: 1 } }, ACTOR);
+  await loadConfig();
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM volume_commits WHERE org_id = ${ORG}`;
+  await pg`DELETE FROM volumes WHERE org_id = ${ORG}`;
+  await pg`DELETE FROM volume_org_usage WHERE org_id = ${ORG}`;
+  await cleanupOrg(pg, ORG);
+  await pg`DELETE FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
+  __resetPolicyForTest();
+  for (const row of configSnapshot) {
+    await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+             VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+  }
+  await loadConfig();
+  await pg.end();
+  await one?.end();
+}, 60_000);
+
+async function volume(name: string, measured: number): Promise<string> {
+  const id = `vol_ob_${RUN}_${name}`.slice(0, 40);
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, swept_at)
+            VALUES (${id}, ${ORG}, ${'ob-' + name + '-' + RUN}, 10, 'available', 'vol', 'vold', ${measured}, ${measured},
+                    ${new Date(Date.now() - 2 * HOUR).toISOString()}::timestamptz)`;
+  return id;
+}
+
+/** A commit of `vol` uploading `bytes`, made `agoMs` ago (its created_at). */
+async function commit(vol: string, bytes: number, agoMs: number): Promise<void> {
+  const id = `vc_ob_${RUN}_${Math.random().toString(36).slice(2, 10)}`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
+            VALUES (${id}, ${vol}, ${ORG}, NULL, false, 'side', 'sandbox', ${'vm_ob_' + RUN}, ${'img_' + id}, ${'idx_' + id}, ${bytes}, true,
+                    ${pg!.json({ uploadedBytes: bytes })}, ${new Date(Date.now() - agoMs).toISOString()}::timestamptz)`;
+}
+
+const rec = async (id: string) => {
+  const [v] = await pg!`SELECT * FROM volumes WHERE id = ${id}` as any[];
+  return { id: v.id, orgId: v.org_id, name: v.name, sizeGb: v.size_gb, maxBytes: v.max_bytes, uniqueBytes: v.unique_bytes } as any;
+};
+
+const codeOf = async (p: Promise<unknown>): Promise<string> => {
+  try { await p; return 'ok'; } catch (e: any) { return String(e?.code ?? e?.body?.code ?? e?.message); }
+};
+
+dbTest('the fast pass answers what the exact read answers, for uploads before and after its snapshot', async () => {
+  const { orgStoredBytes, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  resetOrgGrowthForTests();
+  const a = await volume('a', 100 * MIB);
+  const b = await volume('b', 50 * MIB);
+  await commit(a, 30 * MIB, HOUR / 2);   // before the snapshot's cutoff: in the snapshot
+  await commit(b, 20 * MIB, 60_000);     // after the cutoff: read live
+  const exact = await orgStoredBytes(ORG);
+  expect(exact).toBe(200 * MIB);
+  // The first ask has no snapshot: it reads exactly and starts one.
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);
+  await settleOrgGrowthForTests();
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);
+
+  // New uploads after the snapshot are read live, on any volume, new ones too.
+  await commit(a, 7 * MIB, 0);
+  const c = await volume('c', 0);
+  await commit(c, 11 * MIB, 0);
+  expect(await orgStoredBytes(ORG)).toBe(218 * MIB);
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(218 * MIB);
+
+  // The snapshot is reused, not read again: an upload backdated past its
+  // cutoff after it was read is the one thing it cannot see. Production never
+  // writes one (a commit's created_at is its own submit's clock); here it
+  // proves the second answer came from the snapshot.
+  await commit(b, 5 * MIB, HOUR / 2);
+  expect(await orgStoredBytes(ORG)).toBe(223 * MIB);
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(218 * MIB);
+  resetOrgGrowthForTests();
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(223 * MIB);
+  await settleOrgGrowthForTests();
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(223 * MIB);
+}, 60_000);
+
+dbTest('a sweep or a delete since the snapshot sends the next ask to the exact read', async () => {
+  const { orgStoredBytes, recordSweep, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  resetOrgGrowthForTests();
+  const d = await volume('d', 10 * MIB);
+  await commit(d, 40 * MIB, HOUR / 2);
+  await orgStoredBytes(ORG, undefined, { bounded: true });
+  await settleOrgGrowthForTests();
+  const before = await orgStoredBytes(ORG, undefined, { bounded: true });
+  expect(before).toBe(await orgStoredBytes(ORG));
+  // The sweep measures d's growth: its unique bytes rise, its growth since the
+  // sweep drops to nothing. The snapshot still holds the old growth; counting
+  // it on top of the new measure would count d's 40 MiB twice.
+  await recordSweep([{ id: d, bytes: 50 * MIB }], new Date());
+  const exact = await orgStoredBytes(ORG);
+  expect(exact).toBe(before);
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);
+  // A delete of a measured volume: the same.
+  await pg!`UPDATE volumes SET deleted_at = now() WHERE id = ${d}`;
+  const gone = await orgStoredBytes(ORG);
+  expect(gone).toBe(before - 50 * MIB);
+  expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(gone);
+}, 60_000);
+
+dbTest('the budget check refuses exactly what the exact read refuses', async () => {
+  const { assertStoredBudget, orgStoredBytes, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  resetOrgGrowthForTests();
+  const e = await volume('e', 0);
+  const used = await orgStoredBytes(ORG);
+  const room = 1024 * MIB - used;
+  expect(room).toBeGreaterThan(64 * MIB);
+  // Take the snapshot, then fill to 32 MiB under the cap with uploads it has not seen.
+  expect(await codeOf(assertStoredBudget(await rec(e), 0))).toBe('ok');
+  await settleOrgGrowthForTests();
+  await commit(e, room - 32 * MIB, 0);
+  expect(await codeOf(assertStoredBudget(await rec(e), 31 * MIB))).toBe('ok');
+  expect(await codeOf(assertStoredBudget(await rec(e), 33 * MIB))).toMatch(/quota_exceeded/);
+  // From the other side: a write to another volume sees e's uploads too.
+  const f = await volume('f', 0);
+  expect(await codeOf(assertStoredBudget(await rec(f), 31 * MIB))).toBe('ok');
+  expect(await codeOf(assertStoredBudget(await rec(f), 33 * MIB))).toMatch(/quota_exceeded/);
+}, 60_000);
+
+type Node = Record<string, any>;
+function nodes(plan: Node, out: Node[] = []): Node[] {
+  out.push(plan);
+  for (const c of plan.Plans ?? []) nodes(c, out);
+  return out;
+}
+
+dbTest('the uploads after a cutoff are read by time, not by probing each of the org\'s volumes', async () => {
+  const { uploadsAfterCutoff } = await import('./service');
+  // An org with many volumes and a long upload history (the prod shape),
+  // freshly analyzed.
+  const many = Array.from({ length: 300 }, (_, i) => `vol_obp_${RUN}_${i}`.slice(0, 40));
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, swept_at)
+            SELECT x, ${ORG}, 'obp-' || x, 10, 'available', 'vol', 'vold', 0, 0, now() - interval '1 day'
+              FROM unnest(${pg!.array(many)}::text[]) x`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
+            SELECT 'vc_obp_' || ${RUN} || '_' || g, (${pg!.array(many)}::text[])[1 + g % 300], ${ORG}, NULL, false, 'side', 'sandbox', 'vm_obp',
+                   'img_' || g, 'idx_' || g, 1, true, jsonb_build_object('uploadedBytes', 1), now() - (g || ' seconds')::interval
+              FROM generate_series(1, 30000) g`;
+  await pg!.unsafe('ANALYZE volume_commit_uploads');
+  await pg!.unsafe('ANALYZE volumes');
+  const [{ cutoff }] = await pg!`SELECT (now() - interval '5 minutes')::text AS cutoff` as any[];
+  const q = new PgDialect().sqlToQuery(uploadsAfterCutoff(ORG, cutoff, null));
+  const args = q.params.map((p) => `'${String(p).replace(/'/g, "''")}'`).join(', ');
+  // Prepared, the way the app sends it: as a custom plan, and as the generic
+  // plan Postgres may switch to, where the cutoff is a parameter it cannot see.
+  for (const mode of ['force_custom_plan', 'force_generic_plan']) {
+    await one!.unsafe(`SET plan_cache_mode = ${mode}`);
+    await one!.unsafe(`PREPARE ob_plan AS SELECT ${q.sql}`);
+    try {
+      const [row] = await one!.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE ob_plan(${args})`) as any[];
+      const reads = nodes(row['QUERY PLAN'][0].Plan).filter((n) => n['Relation Name'] === 'volume_commit_uploads');
+      expect(reads.length, `${mode}: the uploads were never read`).toBeGreaterThan(0);
+      for (const n of reads) expect(n['Index Name'], `${mode}: read through ${n['Index Name'] ?? n['Node Type']}`).toBe('volume_commit_uploads_created_idx');
+    } finally {
+      await one!.unsafe('DEALLOCATE ob_plan');
+      await one!.unsafe('RESET plan_cache_mode');
+    }
+  }
+}, 120_000);
