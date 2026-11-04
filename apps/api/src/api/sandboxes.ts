@@ -4755,7 +4755,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (collapseSpawnWrites) {
         pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
       } else {
-        await Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
+        // The idempotency record (see w_secrets below) goes out right behind the
+        // sandbox row it names, on the same connection: one round trip where it
+        // was its own, and no further from the INSERT than before.
+        await Promise.all([sandboxInsert, watermarkWrite, admissionConsume, ...(idemKey ? [tx.insert(sandboxIdempotencyKeys).values({
+          orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
+        })] : [])]);
       }
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
@@ -4818,16 +4823,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // already run. A sandbox row and its meter are now one write.
 
       timing.mark('w_secrets');
-      // Idempotency record, in the SAME transaction as the sandbox row and in
-      // the success arm ONLY. Every soft-failure outcome above returns before
-      // this point, so a failed create never poisons the key and a retry
-      // legitimately re-attempts. withRetry re-runs roll this back with the
-      // sandbox INSERT, so re-inserting on a retry is safe.
-      if (idemKey) {
-        await tx.insert(sandboxIdempotencyKeys).values({
-          orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
-        });
-      }
+      // Idempotency record: written with the sandbox row above, in the SAME
+      // transaction and in the success arm ONLY. Every soft-failure outcome
+      // returns before that batch, and every refusal after it throws, which
+      // rolls the key back with the row: a failed create never poisons the key
+      // and a retry legitimately re-attempts. withRetry re-runs roll it back
+      // with the sandbox INSERT, so re-inserting on a retry is safe.
 
       // Choose op: if a snapshot template exists for this exact config AND
       // the placement host actually carries it, use restore_clone (~50-150ms
