@@ -67,7 +67,8 @@ dbTest("a start's boot of an fsync volume's exclusive mount replays the generati
   const vm = await bootPayload(sandboxId, mountId);
   expect(vm.policy.durability).toBe('peer');
   expect(vm.generation).toBe(5);
-  expect(vm.replay).toEqual({ mountId, generation: 4 });
+  // The head is the volume's init commit (no mount cut it): the walk bound.
+  expect(vm.replay).toEqual({ mountId, generation: 4, floor: 1 });
 });
 
 dbTest('the boot of an async volume, or of a first generation, carries no replay', async () => {

@@ -9,7 +9,8 @@ mock.module('../db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { fsyncMount, volMountPayload, withReplay } = await import('./mounts');
+const mountsMod = await import('./mounts');
+const { fsyncMount, volMountPayload, withReplay } = mountsMod;
 const { VOL_V_FSYNC } = await import('./meta');
 const { loadConfig, K } = await import('../config');
 
@@ -43,7 +44,7 @@ describe('fsync-class mounts', () => {
   test('a start that re-pointed an fsync mount replays the generation before it, whatever the op', () => {
     for (const r of [row({ state: 'pending', generation: 5 }), row({ state: 'pending', generation: 5, mountPath: '/work', exclusive: true })]) {
       const vm = withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r);
-      expect(vm.replay).toEqual({ mountId: 'vm_1', generation: 4 });
+      expect(vm.replay).toEqual({ mountId: 'vm_1', generation: 4, floor: 1 });
     }
   });
 
@@ -56,5 +57,17 @@ describe('fsync-class mounts', () => {
     const r = row({ state: 'pending', generation: 5 });
     expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'async'), r).replay).toBeUndefined();
     expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC - 1, 'git', 1, 'fsync'), r).replay).toBeUndefined();
+  });
+
+  test("the walk's floor is the generation that cut the head when this mount cut it, else the walk bound", () => {
+    const { REPLAY_WALK_MAX } = mountsMod;
+    const replay = (gen: number, head: any) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, head).replay; };
+    // A host loss, then a failed start: generation 7 boots; generation 4 cut the head.
+    expect(replay(7, { mountId: 'vm_1', generation: 4 })).toEqual({ mountId: 'vm_1', generation: 6, floor: 4 });
+    // Head cut by another mount, by the control plane (a restore), or unknown: the walk bound.
+    expect(replay(7, { mountId: 'vm_other', generation: 4 })?.floor).toBe(1);
+    expect(replay(7, { mountId: null, generation: null })?.floor).toBe(1);
+    expect(replay(7, null)?.floor).toBe(1);
+    expect(replay(100, null)).toEqual({ mountId: 'vm_1', generation: 99, floor: 99 - REPLAY_WALK_MAX + 1 });
   });
 });

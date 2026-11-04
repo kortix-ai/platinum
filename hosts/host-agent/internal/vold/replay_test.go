@@ -5,6 +5,9 @@ package vold
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -164,5 +167,173 @@ func TestReplayBaseEpoch(t *testing.T) {
 	}
 	if e, ok := replayBaseEpoch(nil, "anything"); e != 0 || !ok {
 		t.Error("no manifests must replay nothing over any head")
+	}
+}
+
+// replaySpec opens generation gen of m's mount at head on another host, with
+// a replay walking from generation from down to floor.
+func replaySpec(t *testing.T, m *Mount, head CommitRef, gen, from, floor int) MountSpec {
+	t.Helper()
+	return MountSpec{VolMount: VolMount{MountID: m.st.MountID, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID,
+		Generation: gen, Commit: head, BaseCommitID: head.CommitID, Policy: Policy{Durability: DurabilityPeer},
+		Replay: &FlushReplay{MountID: m.st.MountID, Generation: from, Floor: floor}},
+		SandboxID: fmt.Sprintf("sbx%d", gen), JailDir: t.TempDir()}
+}
+
+func sameImage(t *testing.T, what string, got, want []byte) {
+	t.Helper()
+	if bytes.Equal(got, want) {
+		return
+	}
+	for o := 0; o+4096 <= len(want) && o+4096 <= len(got); o += 4096 {
+		if !bytes.Equal(got[o:o+4096], want[o:o+4096]) {
+			t.Errorf("%s: block %d has %q..., want %q...", what, o/4096, got[o:o+1], want[o:o+1])
+		}
+	}
+	t.Fatalf("%s: the device is not what was acknowledged", what)
+}
+
+// The case the guarantee must hold in: generation 1 acknowledges fsyncs past
+// its last commit and its host is lost; the first start (generation 2) fails
+// before any host opens it; the second start (generation 3) walks to
+// generation 1 and seals both, then crashes before its own durable flush;
+// the third start (generation 4) still keeps every acknowledged fsync,
+// although generations 2 and 3 now hold only seals.
+func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
+	const size = 8 * BlockSize
+	m1, _, _ := newFastMount(t, size, false)
+	d, ctx := m1.d, context.Background()
+	cs := chainBlockStore{BlockStore: d.cfg.Store, chain: volimg.NewMemStore()}
+	d.cfg.Store = cs
+	m1.st.Policy.Durability = DurabilityPeer
+	if err := m1.writeAt(ctx, fill('A'), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m1.commitEpoch(ctx, takeEpoch(t, m1)); err != nil {
+		t.Fatal(err)
+	}
+	head := m1.BaseRef()
+	m1.baseWG.Wait()
+	for _, w := range []struct {
+		blk int64
+		b   byte
+	}{{2, 'B'}, {3, 'C'}, {0, 'D'}} {
+		if err := m1.writeAt(ctx, fill(w.b), w.blk*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m1.durableFlush(ctx, DurabilityPeer); err != nil {
+		t.Fatal(err)
+	}
+	acked := deviceImage(t, m1)
+	g1 := m1.st.Generation
+
+	// Generation g1+1: the failed first start, never opened anywhere.
+	// Generation g1+2: its replay's walk seals g1+1 and g1, then it crashes.
+	r := &FlushReplay{MountID: m1.st.MountID, Generation: g1 + 1, Floor: g1}
+	if gen, found, err := replaySource(ctx, cs, m1.org(), m1.st.VolumeID, r, "crashed"); err != nil || !found || gen != g1 {
+		t.Fatalf("the crashed start's walk: g%d found=%v err=%v, want g%d", gen, found, err, g1)
+	}
+
+	// Generation g1+3 replays from g1+2 down to g1.
+	spec := replaySpec(t, m1, head, g1+3, g1+2, g1)
+	m4, err := d.create(ctx, d.mountDir(spec.MountID, spec.Generation), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m4.closeFiles)
+	sameImage(t, "after a host loss and two failed starts", deviceImage(t, m4), acked)
+	seqs, _ := cs.ListFlushLinks(ctx, m4.org(), m4.st.VolumeID, m4.st.MountID, m4.st.Generation)
+	if len(seqs) != 1 {
+		t.Fatalf("the new generation's chain: %v, want one flush before the guest boots", seqs)
+	}
+	// Every generation walked past is sealed: a late open of one acknowledges nothing.
+	for g := g1 + 1; g <= g1+2; g++ {
+		if err := cs.PutFlushLink(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g, 1, []byte(`{}`)); !errors.Is(err, volimg.ErrFlushLinkExists) {
+			t.Fatalf("generation %d is not sealed: a late flush link was accepted (%v)", g, err)
+		}
+	}
+	if err := m1.durableFlush(ctx, DurabilityPeer); err == nil {
+		t.Fatal("the lost generation acknowledged a flush after the replay sealed it")
+	}
+}
+
+// A chain a later generation already took over and committed is never laid
+// over the head again, even when the walk reaches it: generation 2 replays
+// generation 1, writes and commits, and stops cleanly (its chain retired);
+// generation 3 never opens; generation 4 walks past both to generation 1 and
+// lays nothing.
+func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
+	const size = 8 * BlockSize
+	m1, _, _ := newFastMount(t, size, false)
+	d, ctx := m1.d, context.Background()
+	cs := chainBlockStore{BlockStore: d.cfg.Store, chain: volimg.NewMemStore()}
+	d.cfg.Store = cs
+	m1.st.Policy.Durability = DurabilityPeer
+	if err := m1.writeAt(ctx, fill('A'), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m1.commitEpoch(ctx, takeEpoch(t, m1)); err != nil {
+		t.Fatal(err)
+	}
+	head1 := m1.BaseRef()
+	m1.baseWG.Wait()
+	if err := m1.writeAt(ctx, fill('B'), 2*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := m1.durableFlush(ctx, DurabilityPeer); err != nil {
+		t.Fatal(err)
+	}
+	g1 := m1.st.Generation
+
+	spec2 := replaySpec(t, m1, head1, g1+1, g1, g1)
+	m2, err := d.create(ctx, d.mountDir(spec2.MountID, spec2.Generation), spec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m2.closeFiles)
+	// Generation 2 overwrites the replayed block and commits.
+	if err := m2.writeAt(ctx, fill('Z'), 2*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m2.commitEpoch(ctx, takeEpoch(t, m2)); err != nil {
+		t.Fatal(err)
+	}
+	head2 := m2.BaseRef()
+	m2.baseWG.Wait()
+	want := deviceImage(t, m2)
+	if err := cs.DeleteFlushChain(ctx, m2.org(), m2.st.VolumeID, m2.st.MountID, m2.st.Generation); err != nil {
+		t.Fatal(err)
+	}
+
+	spec4 := replaySpec(t, m1, head2, g1+3, g1+2, g1)
+	m4, err := d.create(ctx, d.mountDir(spec4.MountID, spec4.Generation), spec4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m4.closeFiles)
+	sameImage(t, "after a committed chain was walked to", deviceImage(t, m4), want)
+	if a := m4.ls.Load().active; a != nil && len(a.bm.dirtyBlocks()) != 0 {
+		t.Fatalf("the replay laid %d blocks of a chain generation 2 had already committed", len(a.bm.dirtyBlocks()))
+	}
+}
+
+func TestReplaySourceBounds(t *testing.T) {
+	ctx := context.Background()
+	cs := volimg.NewMemStore()
+	flush, _ := json.Marshal(FlushLink{V: 1, Kind: "flush", Seq: 1})
+	if err := cs.PutFlushLink(ctx, "o", "v", "m", 1, 1, flush); err != nil {
+		t.Fatal(err)
+	}
+	// Floor 0 looks at the named generation only (a control plane before floors).
+	if _, found, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3}, "t"); err != nil || found {
+		t.Fatalf("floor 0 walked: found=%v err=%v", found, err)
+	}
+	if g, found, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3, Floor: 1}, "t"); err != nil || !found || g != 1 {
+		t.Fatalf("walk to floor 1: g%d found=%v err=%v", g, found, err)
+	}
+	// Never more than replayWalkMax generations.
+	if _, found, _ := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: replayWalkMax + 1, Floor: 1}, "t"); found {
+		t.Fatal("the walk went past replayWalkMax")
 	}
 }

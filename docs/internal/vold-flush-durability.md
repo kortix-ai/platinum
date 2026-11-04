@@ -82,7 +82,17 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
   writer, a host at 15) carries `replay`: the previous generation. That is
   the `sandbox.create` boot of a root disk or exclusive mount
   (`rootVolume.ts` re-points them first) and a memory resume's re-point
-  (`mounts.ts withReplay`). The new
+  (`mounts.ts withReplay`).
+- The generation before a start is not always the one holding the flushes:
+  a start that failed before its host opened it leaves it empty. So `replay`
+  carries a `floor` (the generation that cut the head, when this mount cut
+  it; else 32 back), and vold seals each generation from the one before down
+  to the floor, and replays the newest whose chain holds a flush. A chain
+  with only a seal counts as empty: a replay that crashed before its own
+  durable flush left the one below it unconsumed. A chain a later generation
+  already committed is never laid again (the head is not one of its commits).
+  Tests: `TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush`,
+  `TestReplayWalkNeverReappliesACommittedChain`. The new
   host seals that chain (a link at the next seq), loads its manifests, lays
   every acknowledged block the head lacks into the new generation's first
   epoch, and runs one durable flush at `peer` before the guest boots.
@@ -93,13 +103,9 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
 ## Not done yet
 
 - The host-kill drill (zero acknowledged fsyncs lost) on Development.
-- A start whose previous generation never ran (it failed before its host
-  opened it, and `onSandboxState` parked it) replays that empty generation,
-  not the one before it that holds the acknowledged flushes. The control
-  plane does not know which generation last opened: a `mounted` report can
-  land after a generation already acknowledged flushes, and walking back over
-  empty chains in vold could re-apply a chain a later generation already
-  absorbed.
+- A replay's walk leaves a seal object in each generation it passes, including
+  generations whose chain was already retired. Nothing deletes those yet (one
+  small object per generation walked).
 - Flush blocks are pinned on the L2 for one hour and never unpinned early.
   If commits stall longer, the copies can be evicted.
 - A flush that cannot reach the L2 or S3 within `PT_VOL_FLUSH_TIMEOUT_MS`

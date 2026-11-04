@@ -1570,7 +1570,7 @@ export type VolMount = {
    * chain and lays its acknowledged flushes over head before the guest boots
    * (vold replay.go). Only to hosts at VOL_V_FSYNC.
    */
-  replay?: { mountId: string; generation: number };
+  replay?: { mountId: string; generation: number; floor?: number };
   /**
    * A generation left unflushed on this host: vold reattaches it, overlays
    * and all. When it is gone (drained and retired before the CP heard), vold
@@ -1766,22 +1766,30 @@ export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPa
   return durability === 'fsync' && hostVolV >= VOL_V_FSYNC && singleWriterMount(row, syncMode);
 }
 
+/** How many generations a replay looks back at most (vold replayWalkMax). */
+export const REPLAY_WALK_MAX = 32;
+
 /**
- * A start's fsync-class mount replays the generation before it (vold
- * replay.go): its host may be gone with flushes acknowledged after the head.
- * Only a row a start just re-pointed (pending, generation+1 at head), on any
- * op: a start boots its root disk and exclusive mounts with sandbox.create
+ * A start's fsync-class mount replays its lost flushes (vold replay.go): its
+ * last host may be gone with flushes acknowledged after the head. Only a row
+ * a start just re-pointed (pending, generation+1 at head), on any op: a start
+ * boots its root disk and exclusive mounts with sandbox.create
  * (rootVolume.ts repointRootMount), a memory resume re-points with
- * sandbox.start. After a clean stop the replay lays nothing over head.
+ * sandbox.start.
  *
- * Not covered yet: when the generation before never ran (a start that failed
- * before its host opened it, then parked by onSandboxState), the writes
- * acknowledged by the one before that are not replayed.
+ * The generation before is not always the one that holds them: a start that
+ * failed before its host opened it leaves it empty (onSandboxState parks it).
+ * So vold walks from the generation before down to `floor` and replays the
+ * newest chain that holds a flush. The floor is the generation that cut the
+ * head commit when this mount cut it (everything older is in the head);
+ * otherwise the walk's own bound. After a clean stop the replay lays nothing.
  */
-export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>): VolMount {
-  if (vm.policy.durability === 'peer' && row.state === 'pending' && row.generation > 1) {
-    vm.replay = { mountId: row.id, generation: row.generation - 1 };
-  }
+export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>, head?: { mountId: string | null; generation: number | null } | null): VolMount {
+  if (vm.policy.durability !== 'peer' || row.state !== 'pending' || row.generation <= 1) return vm;
+  const from = row.generation - 1;
+  const cutHere = head?.mountId === row.id && head.generation != null && head.generation >= 1 && head.generation <= from;
+  const floor = cutHere ? head!.generation! : Math.max(1, from - REPLAY_WALK_MAX + 1);
+  vm.replay = { mountId: row.id, generation: from, floor };
   return vm;
 }
 
@@ -2033,7 +2041,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
-      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability), row)); privateDisks++; }
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability), row, c)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
@@ -2049,7 +2057,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning() as PromiseLike<MountRow[]>).then(([updated]) => {
-      out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability), updated);
+      out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability), updated, vinfo?.head);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }
