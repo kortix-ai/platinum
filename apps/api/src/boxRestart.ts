@@ -125,8 +125,15 @@ const BOOT_GRACE_MS = 5 * 60_000;
 
 /** A mount error that says the guest could not be frozen or thawed (vold commit.go). */
 export function isFreezeTrouble(error: string | null | undefined): boolean {
-  // vold's strings (commit.go; #2615 adds guest_writing_hard / "writes faster than its device").
-  return /frozen|freeze|thaw|writing[_ ]hard|writes faster than its device|committed .* late/i.test(error ?? '');
+  // A write storm only: the guest is writing faster than its device takes it
+  // (vold, #2615: guest_writing_hard / "writes faster than its device", the
+  // guest's own sync timed out). That drains by itself, so the heal waits
+  // longer. A freeze or thaw that timed out is NOT one: a guest whose agent
+  // or kernel is hung fails every freeze the same way, and counting those
+  // held every hung box to the 15 min storm wait (prod e2e 2026-11-04: a
+  // SIGSTOPped agent healed after 1025 s instead of ~5 min). Since #2615 a
+  // storm no longer freezes the guest, so its signature is the sync timeout.
+  return /writing[_ ]hard|writes faster than its device/i.test(error ?? '');
 }
 
 /** The restart record of a row, when it has one. */

@@ -69,9 +69,10 @@ describe('healDecision', () => {
 });
 
 describe('isFreezeTrouble', () => {
-  test('names vold freeze and thaw failures, not storage errors', () => {
-    expect(isFreezeTrouble('the guest could not be frozen: vsock i/o timeout')).toBe(true);
-    expect(isFreezeTrouble('an earlier thaw of this volume may still be queued in the guest')).toBe(true);
+  test('names a write storm (the guest writes faster than its device), not a hung guest\'s failed freezes or storage errors', () => {
+    // A hung agent or kernel fails every freeze and thaw: that is the 5 min heal, not the storm wait.
+    expect(isFreezeTrouble('the guest could not be frozen: vsock i/o timeout')).toBe(false);
+    expect(isFreezeTrouble('an earlier thaw of this volume may still be queued in the guest')).toBe(false);
     expect(isFreezeTrouble("guest_writing_hard: the guest's own sync timed out (it writes faster than its device takes it)")).toBe(true);
     expect(isFreezeTrouble('guest still writing hard (sync timed out after 30s); committed 12 s late')).toBe(true);
     expect(isFreezeTrouble('S3 PUT failed: 503 slow down')).toBe(false);

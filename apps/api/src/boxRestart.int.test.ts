@@ -139,7 +139,7 @@ dbTest('the heal restarts a PTXP box whose guest has been silent past the thresh
 dbTest('the heal leaves alone an answering guest, a short silence, a freeze storm still draining, and boxes that are not PTXP', async () => {
   const answering = await box({ silentS: 0 });
   const short = await box({ silentS: 90 });
-  const storm = await box({ silentS: 400, mountError: 'the guest could not be frozen: an earlier thaw never answered' });
+  const storm = await box({ silentS: 400, mountError: "guest_writing_hard: the guest's own sync timed out (it writes faster than its device takes it)" });
   const plain = await box({ silentS: 400, ptxp: false });
   await healTick();
   for (const id of [answering, short, storm, plain]) {
