@@ -100,10 +100,13 @@ func (m *Mount) unsavedSince(v *stView) time.Time {
 	// a box idle since its last commit) read as unsaved since that commit's
 	// thaw, 25 minutes before, and went straight to backpressure.
 	if a := ls.active; a != nil {
+		// Read before the look: a write that lands while it reads the
+		// units is not moved past.
+		looked := time.Now().UnixNano()
 		if !m.thawNoiseIn(ls) {
 			consider(a)
 		} else if fw := a.firstWrite.Load(); fw != 0 {
-			a.firstWrite.CompareAndSwap(fw, max(fw, time.Now().UnixNano()))
+			a.firstWrite.CompareAndSwap(fw, max(fw, looked))
 		}
 	}
 	for _, e := range ls.frozen {
@@ -190,6 +193,13 @@ func (m *Mount) lastErrText() string {
 	case m.mergeBehind():
 		return fmt.Sprintf("no commit error; commits wait for %d earlier side commit(s) to merge", len(m.pendingJobs()))
 	}
+	if since, ok := m.inFlightSince(); ok {
+		up := "?"
+		if !since.IsZero() {
+			up = now.Sub(since).Round(time.Second).String()
+		}
+		return "no commit error; a commit is in flight (uploading for " + up + ")"
+	}
 	m.stMu.Lock()
 	last := m.st.LastCommitAt
 	m.stMu.Unlock()
@@ -198,6 +208,23 @@ func (m *Mount) lastErrText() string {
 		ago = now.Sub(last).Round(time.Second).String() + " ago"
 	}
 	return "no commit error; no commit tried since the oldest unsaved write (last commit " + ago + ")"
+}
+
+// inFlightSince reports whether an epoch taken for a commit has not landed
+// yet, and when the oldest such was cut (zero: not known).
+func (m *Mount) inFlightSince() (time.Time, bool) {
+	ls := m.acquire()
+	defer m.release(ls)
+	var oldest int64
+	for _, e := range ls.frozen {
+		if e.cut > 0 && (oldest == 0 || e.cut < oldest) {
+			oldest = e.cut
+		}
+	}
+	if oldest == 0 {
+		return time.Time{}, len(ls.frozen) > 0
+	}
+	return time.Unix(0, oldest), true
 }
 
 func (m *Mount) rpoTags(age time.Duration) map[string]string {

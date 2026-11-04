@@ -349,4 +349,9 @@ func TestFirstWriteAfterIdleBookkeepingIsNotOld(t *testing.T) {
 	if !strings.Contains(alerts[0], "no commit tried since the oldest unsaved write") {
 		t.Fatalf("the alert does not name why: %s", alerts[0])
 	}
+	// Taken for a commit that has not landed: in flight, not "none tried".
+	takeEpoch(t, m).cut = time.Now().Add(-90 * time.Second).UnixNano()
+	if s := m.lastErrText(); !strings.Contains(s, "a commit is in flight (uploading for 1m30s)") {
+		t.Fatalf("a commit in flight reads as %q", s)
+	}
 }
