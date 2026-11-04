@@ -93,7 +93,8 @@ const BOOT_GRACE_MS = 5 * 60_000;
 
 /** A mount error that says the guest could not be frozen or thawed (vold commit.go). */
 export function isFreezeTrouble(error: string | null | undefined): boolean {
-  return /frozen|freeze|thaw|writing hard|committed .* late/i.test(error ?? '');
+  // vold's strings (commit.go; #2615 adds guest_writing_hard / "writes faster than its device").
+  return /frozen|freeze|thaw|writing[_ ]hard|writes faster than its device|committed .* late/i.test(error ?? '');
 }
 
 /** The restart record of a row, when it has one. */

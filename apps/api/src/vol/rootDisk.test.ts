@@ -28,6 +28,17 @@ describe('rootDiskWarning', () => {
     expect(w.message).not.toContain('do not stop');
   });
 
+  test('a guest that writes faster than its disk is saved is not called unresponsive (#2615)', () => {
+    for (const error of [
+      "commit_failed: the guest filesystem could not be frozen: the guest's own sync timed out (it writes faster than its device takes it): deadline",
+      "guest_writing_hard: the guest's own sync timed out (it writes faster than its device takes it), so the volume is not frozen for this sync: deadline",
+    ]) {
+      const w = rootDiskWarning({ ...base, error })!;
+      expect(w.message).toContain('saving catches up by itself');
+      expect(w.message).not.toContain('not answering');
+    }
+  });
+
   test('a guest that cannot be frozen says the box is not answering and names the fix', () => {
     for (const error of ['the guest could not be frozen: vsock i/o timeout', 'an earlier thaw of this volume may still be queued in the guest: timeout']) {
       const w = rootDiskWarning({ ...base, error })!;
