@@ -858,3 +858,14 @@ fn a_hook_folder_window_can_stay_local() {
     in_pty_at(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, &path), Some(h.path()));
     assert_eq!(runs(h.path()).len(), 1);
 }
+
+/// Ctrl-C while a new window connects ends ptxp, never the shell's reading of
+/// its rc (2026-11-04: the window was local but without the user's init).
+#[test]
+fn ctrl_c_while_connecting_keeps_the_rest_of_the_rc() {
+    for sh in [Shell::Zsh, Shell::Bash] {
+        let b = block(sh, None);
+        let (trap, attach, untrap) = (b.find("trap : INT").unwrap(), b.find("attach --from-hook").unwrap(), b.find("trap - INT").unwrap());
+        assert!(trap < attach && attach < untrap, "{b}");
+    }
+}

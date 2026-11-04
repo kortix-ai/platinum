@@ -288,7 +288,12 @@ const driving = new Set<string>();
 
 /** One step of the restart of `id`. Safe to call from anywhere, any time. */
 export async function advanceRestart(id: string): Promise<RestartRecord | null> {
-  if (driving.has(id)) return null;
+  // Another call is stepping it now (the request's kick, the reconciler): the
+  // record as it stands, never a second step.
+  if (driving.has(id)) {
+    const [row] = (await db.execute(sql`SELECT metadata FROM ${sandboxes} WHERE id = ${id}`)) as any[];
+    return row ? restartOf(row.metadata) : null;
+  }
   driving.add(id);
   try {
     const [row] = (await db.execute(sql`SELECT id, org_id, state, host_id, metadata, deleted_at FROM ${sandboxes} WHERE id = ${id}`)) as any[];

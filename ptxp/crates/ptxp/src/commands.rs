@@ -722,7 +722,21 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
     // command's own error, as before.
     if networked {
         if let Ok(c) = ctx(&g) {
-            auth::require_ptxp(&c).await?;
+            let hooked = matches!(&cmd, Command::Attach(a) if a.from_hook);
+            if hooked {
+                // A new window never waits on this (offline, an API that hangs:
+                // it took 10 s) and says why in the hook's one line.
+                let r = match tokio::time::timeout(HOOK_GATE, auth::require_ptxp(&c)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(CliError::new("cannot reach Platinum").hint("ptxp status").into()),
+                };
+                if let Err(e) = r {
+                    eprintln!("{}", paint(Tone::Dim, hook_line(&e)));
+                    return Ok(1);
+                }
+            } else {
+                auth::require_ptxp(&c).await?;
+            }
         }
     }
     let span = ptxp_metrics::span(op);
@@ -1550,6 +1564,9 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
 }
+
+/// The PTXP gate a hooked window checks (once a day: a yes is remembered).
+const HOOK_GATE: Duration = Duration::from_secs(3);
 
 /// The box lookup a hooked window makes when nothing is cached.
 const HOOK_LOOKUP: Duration = Duration::from_secs(5);

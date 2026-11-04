@@ -113,11 +113,17 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
         "  if [[ -n \"$__ptxp_in\" ]]; then",
         &find,
         "  if [[ \"$__ptxp\" == ptxp || -x \"$__ptxp\" ]]; then",
+        // Ctrl-C while it connects ends ptxp only: without the trap the shell
+        // took the SIGINT too and stopped reading this rc, so the window was
+        // local but without the user's own init (PATH, plugins). A handler,
+        // not an ignore: ptxp gets SIGINT's default back at exec.
+        "    trap : INT",
         "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then",
         "      printf '\\033[2mback on this computer · ptxp attach returns to your box\\033[0m\\n'",
         "    else",
         "      printf '\\033[2mptxp: staying local\\033[0m\\n'",
         "    fi",
+        "    trap - INT",
         "  fi",
         "  fi",
         "  unset __ptxp __ptxp_in __ptxp_f __ptxp_r __ptxp_k __ptxp_v",

@@ -60,6 +60,10 @@ class Lane:
         e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "USER", "SHELL")}
         e.update({"HOME": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, ".config"), "PLATINUM_API_KEY": self.key,
                   "PT_LINK": "0", "TERM": "xterm-256color", "NO_COLOR": "1"})
+        # The box's own ptxp (its terminal holder): the installed release's linux build.
+        d = os.environ.get("PTXP_LINUX_BIN_DIR") or os.path.expanduser("~/.local/share/ptxp")
+        if os.path.isdir(d):
+            e["PTXP_LINUX_BIN_DIR"] = d
         return e
 
     def http(self, method, path, body=None, timeout=60):
