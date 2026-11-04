@@ -147,8 +147,17 @@ type MountStats struct {
 	UnsavedSince time.Time `json:"unsavedSince,omitempty"`
 	// ReportSave: the policy puts this mount in the heartbeat's volSave.
 	ReportSave bool `json:"reportSave,omitempty"`
-	// Backpressure: writes are being slowed (Policy.BackpressureS/Bytes).
+	// Backpressure: writes are being slowed (Policy.RpoTargetS, or the
+	// older BackpressureS/Bytes).
 	Backpressure bool `json:"backpressure,omitempty"`
+	// ThrottleBps: the write rate backpressure allows now, bytes/s (0: not
+	// slowed). RpoTargetS: the mount's bounded RPO (0: none). DrainBps: how
+	// fast its commits drain dirty bytes. RpoCuts: cadence commits taken
+	// crash-consistently on the RPO's deadline.
+	ThrottleBps int64 `json:"throttleBps,omitempty"`
+	RpoTargetS  int64 `json:"rpoTargetS,omitempty"`
+	DrainBps    int64 `json:"drainBps,omitempty"`
+	RpoCuts     int64 `json:"rpoCuts,omitempty"`
 	// VolumeDeleted: the control plane deleted the volume under this open
 	// mount. Its writes can no longer be saved; it is neither unflushed nor
 	// waiting on a commit.
@@ -340,9 +349,23 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
-	bpMu  sync.Mutex  // one write at a time under backpressure
-	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
-	rpoAlert atomic.Int64
+	bpMu  sync.Mutex  // guards bpNext
+	// bpRate is the write rate backpressure allows, bytes/s (0: none);
+	// bpNext is when the next throttled byte may go (unix nanos, the token
+	// bucket's clock).
+	bpRate atomic.Int64
+	bpNext int64
+	// drainBps is an EWMA of how fast this mount's commits drain their
+	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
+	drainBps atomic.Int64
+	// rpoAlert throttles the vold.rpo_breach alert, rpoRiskAlert the
+	// vold.rpo_at_risk one and bpAlert vold.rpo_backpressure (unix nanos).
+	rpoAlert     atomic.Int64
+	rpoRiskAlert atomic.Int64
+	bpAlert      atomic.Int64
+	// rpoCuts counts the cadence commits taken crash-consistently because
+	// the RPO's cut deadline passed (or the guest's sync timed out).
+	rpoCuts atomic.Int64
 	// dropped is the warning of a close that dropped unsaveable changes: a
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.
@@ -545,6 +568,7 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	}
 	s := MountStats{
 		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
+		ThrottleBps: m.bpRate.Load(), RpoTargetS: v.Policy.rpoTarget(), DrainBps: m.drain(), RpoCuts: m.rpoCuts.Load(),
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
 		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
 		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
@@ -631,7 +655,7 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 	case ublk.OpWrite:
 		m.writes.Add(1)
 		// Outside the write lock, so an epoch switch never waits on it.
-		m.throttle(ctx)
+		m.throttle(ctx, int64(r.Len))
 		if err := m.writeAt(ctx, r.Buf, r.Off); err != nil {
 			m.ioErr("write", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
@@ -664,7 +688,9 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		m.signalGuestFlush()
 		return 0
 	case ublk.OpDiscard, ublk.OpWriteZeroes:
-		m.throttle(ctx)
+		// A discard dirties units but stores holes: it costs a commit
+		// little, so it is charged as one unit.
+		m.throttle(ctx, UnitSize)
 		if err := m.zeroRange(ctx, r.Off, int64(r.Len)); err != nil {
 			m.ioErr("discard", r.Off, r.Len, err)
 			return -int32(syscall.EIO)

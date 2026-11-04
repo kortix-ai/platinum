@@ -127,7 +127,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
-import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
+import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
@@ -478,6 +478,14 @@ async function safeRootDisk(sandboxId: string) {
 async function safeWorkDisk(sandboxId: string) {
   try { return await workDiskFor(sandboxId); } catch (e) {
     console.warn('[work_disk] lookup failed', (e as Error)?.message);
+    return null;
+  }
+}
+
+/** `home_disk` of one sandbox (M0: its writable shared home volume), null when it has none. */
+async function safeHomeDisk(sandboxId: string) {
+  try { return await homeDiskFor(sandboxId); } catch (e) {
+    console.warn('[home_disk] lookup failed', (e as Error)?.message);
     return null;
   }
 }
@@ -5600,13 +5608,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //     only the row above; read after the others it was a round trip of its
     //     own on every GET of a running box (cp-roundtrips get 4 -> 3), the
     //     read clients poll most (prod 2026-11-04: ~6/s, p50 64 ms).
-    const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, [tplMin]] = await Promise.all([
+    //   - home_disk: the writable /home mount's saves (M0), in the same wave
+    const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, homeDisk, [tplMin]] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
       volV1Enabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
       scratchDiskFor(sbx as any),
       safeWorkDisk(sbx.id),
+      safeHomeDisk(sbx.id),
       sbx.templateId && (sbx as any).state === 'running'
         ? db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
         : Promise.resolve([]),
@@ -5616,7 +5626,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (liveResize.ts liveResizeView), or null when that is not known.
     const { liveResizeView } = await import('../liveResize');
     const live = liveResizeView(fresh as any, Date.now(), liveLimits(fresh as any, !!rootDisk, tplMin ?? null));
-    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk, live_resize: live };
+    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk, home_disk: homeDisk, live_resize: live };
     return c.json(mounts === false ? { ...body, mounts_unavailable: true } : mounts ? { ...body, volume_mounts: mounts } : body);
   })
 

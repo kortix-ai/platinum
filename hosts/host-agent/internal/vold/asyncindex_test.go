@@ -388,15 +388,21 @@ func TestRPOBackpressureAndAlert(t *testing.T) {
 		t.Fatalf("alerts %v, want one breach and one backpressure", alerts)
 	}
 	mu.Unlock()
+	if r := m.bpRate.Load(); r != bpLegacyRate {
+		t.Fatalf("legacy backpressure rate %d, want %d", r, bpLegacyRate)
+	}
+	// 4 MiB at 20 MiB/s is 200 ms of the bucket, less its 50 ms of credit:
+	// the next request waits for the rest.
+	m.throttle(ctx, 4<<20)
 	t0 := time.Now()
-	m.throttle(ctx)
-	if d := time.Since(t0); d < bpDelay {
+	m.throttle(ctx, 4<<20)
+	if d := time.Since(t0); d < 100*time.Millisecond {
 		t.Fatalf("a write under backpressure waited %v", d)
 	}
 	m.freezing.Store(true)
 	t0 = time.Now()
-	m.throttle(ctx)
-	if d := time.Since(t0); d >= bpDelay {
+	m.throttle(ctx, 4<<20)
+	if d := time.Since(t0); d >= 20*time.Millisecond {
 		t.Fatalf("the freeze's write-back waited %v", d)
 	}
 	m.freezing.Store(false)

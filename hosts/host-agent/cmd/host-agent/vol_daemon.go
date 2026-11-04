@@ -92,7 +92,8 @@ type volSaveMount struct {
 // count the frozen epochs a commit is still uploading, so the control plane
 // shows a big commit as unsaved until it lands; without them a non-RPO mount
 // read dirty 0 for the whole upload. The unsaved age, backpressure and error
-// stay with the mounts whose policy asks for them (ReportSave, the work RPO).
+// stay with the mounts whose policy asks for them (ReportSave), and every
+// mount with a bounded RPO (M0: RpoTargetS, the host default included).
 func volSaveList(mounts []vold.MountInfo) []volSaveMount {
 	save := []volSaveMount{}
 	for _, m := range mounts {
@@ -103,7 +104,7 @@ func volSaveList(mounts []vold.MountInfo) []volSaveMount {
 		if !m.LastCommitAt.IsZero() {
 			e.LastCommitAt = m.LastCommitAt.UTC().Format(time.RFC3339Nano)
 		}
-		if !m.ReportSave {
+		if !m.ReportSave && m.RpoTargetS <= 0 {
 			// A clean mount's thaw noise (the superblocks a freeze rewrites)
 			// is never committed: it is nothing to save.
 			if m.Clean {
@@ -336,6 +337,11 @@ func runVoldChild() {
 		debug.SetMemoryLimit(n)
 		log.Printf("[vold] soft memory limit %d MiB", n>>20)
 	}
+	// M0, the bounded RPO of every writable mount whose policy names none
+	// (docs/internal/vol-rpo.md): mounts opened before the control plane
+	// sent rpoTargetS get it the moment this host rolls. 0 turns it off.
+	vold.DefaultRpoTargetS = int64(parseEnvInt("PT_VOL_RPO_TARGET_S", int(vold.DefaultRpoTargetS)))
+	log.Printf("[vold] default RPO target %ds", vold.DefaultRpoTargetS)
 	cfg := vold.Config{
 		DataDir:     volDataDir(),
 		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),

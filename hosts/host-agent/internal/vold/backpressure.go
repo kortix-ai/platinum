@@ -9,10 +9,19 @@ package vold
 //     It goes to the control plane in the heartbeat (volSave, host-agent).
 //   - Alert: past Policy.RpoAlertS, vold.rpo_breach with the mount, the
 //     volume and the last commit error, at most once an hour per mount.
-//   - Backpressure: past Policy.BackpressureS unsaved, or BackpressureBytes
-//     dirty, writes and discards are slowed: one at a time, each held
-//     bpDelay before it runs. The guest sees a slow disk, never an error, so
-//     unsaved data cannot grow without bound while the cause is fixed. The
+//   - Bounded RPO (M0, Policy.RpoTargetS, docs/internal/vol-rpo.md): the
+//     mount projects its unsaved age (the oldest unsaved write's age plus
+//     its dirty bytes over how fast its commits drain them, noteDrain) and
+//     slows writes in proportion once that passes half the target: a token
+//     bucket whose rate falls geometrically from bpRateHi at half the
+//     target to a quarter of the drain rate at the target and a sixteenth
+//     of it at twice the target (never under bpRateFloor). A
+//     writer faster than the uploads settles where the two meet, inside
+//     the target, instead of running into a cliff. The cut deadline that
+//     keeps commits from waiting on the guest is in commit.go (rpoCutDue).
+//   - Older policies (no RpoTargetS): past Policy.BackpressureS unsaved, or
+//     BackpressureBytes dirty, writes go at bpLegacyRate.
+//   - Either way the guest sees a slow disk, never an error, and the
 //     write-back of a commit's own freeze is never slowed (it is what ends
 //     the breach).
 //   - Never discard: unchanged (#2028): nothing here drops a write.
@@ -21,14 +30,122 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
+	"sync/atomic"
 	"time"
 )
 
-// bpDelay is what each write waits under backpressure. With one write at a
-// time and the device's 512 KiB largest request, the guest can still write
-// about 20 MB/s: slow enough to bound the overlay, fast enough that the
-// box stays usable while the commit path recovers.
-const bpDelay = 25 * time.Millisecond
+const (
+	// bpLegacyRate is the older policy's backpressure (BackpressureS/Bytes):
+	// about what one 512 KiB write every 25 ms allowed.
+	bpLegacyRate = 20 << 20
+	// The bounded RPO's rate at half the target (barely a brake: NVMe
+	// territory). From there it falls to bpLoDiv below the drain rate at
+	// the target, and to bpFloorDiv below it at twice the target: a writer
+	// faster than the uploads settles where the rate meets the drain, inside
+	// the target. bpRateFloor is the least it ever allows, so the box stays
+	// usable while the commit path is down (object storage, the control
+	// plane): unsaved data then grows by at most that much a second.
+	bpRateHi    = 1 << 30
+	bpHiMul     = 8
+	bpLoDiv     = 4
+	bpFloorDiv  = 16
+	bpRateFloor = 4 << 20
+	// rpoCheckEvery is how often the commit loop resets the rate: a writer
+	// at device speed against a slow store adds tens of seconds of projected
+	// age per second, so a second between checks overshot (simulated:
+	// TestRpoClosedLoopKeepsTheBound).
+	rpoCheckEvery = 100 * time.Millisecond
+	// bpMaxWait is the most one request is held: a guest with a deep queue
+	// sees a slow disk, never a hung one (its hung-task watchdog is 120 s).
+	bpMaxWait = 2 * time.Second
+	// bpBurst is the credit an idle bucket keeps: a short burst after a
+	// quiet spell goes at device speed.
+	bpBurst = 50 * time.Millisecond
+	// drainDefault is the drain rate assumed before this mount's commits
+	// measured one; drainMinSample the least a commit must drain to count
+	// (a small one times its round trips, not the bandwidth).
+	drainDefault   = 128 << 20
+	drainMinSample = 64 << 20
+)
+
+// rpoCutAfter is the bounded RPO's cut deadline: past it a cadence commit
+// no longer asks the guest for anything (commit.go rpoCutDue). A quarter of
+// the target leaves the cadence (10 s), one upload and the backpressure's
+// headroom inside it.
+func rpoCutAfter(targetS int64) time.Duration {
+	return max(time.Duration(targetS)*time.Second/4, 5*time.Second)
+}
+
+// rpoLo is the rate at the target for a mount that drains at drain
+// bytes/s: a quarter of the drain, never under the floor.
+func rpoLo(drain int64) int64 {
+	if drain <= 0 {
+		drain = drainDefault
+	}
+	return max(drain/bpLoDiv, bpRateFloor)
+}
+
+// rpoRate is the write rate (bytes/s; 0: not slowed) for a mount whose
+// oldest unsaved write is age old, with dirty bytes not yet committed that
+// its commits drain at drain bytes/s, under target; and the projected
+// unsaved age it is judged by.
+func rpoRate(age time.Duration, dirty, drain int64, target time.Duration) (int64, time.Duration) {
+	if drain <= 0 {
+		drain = drainDefault
+	}
+	proj := age + time.Duration(float64(dirty)/float64(drain)*float64(time.Second))
+	soft := target / 2
+	if target <= 0 || proj <= soft {
+		return 0, proj
+	}
+	lo := float64(rpoLo(drain))
+	floor := float64(max(drain/bpFloorDiv, bpRateFloor))
+	// At half the target: bpRateHi, or eight times the drain on a slower
+	// store (at 1 GiB/s against 30 MB/s, one check period alone added 3 s).
+	hi := max(min(float64(bpRateHi), float64(drain)*bpHiMul), lo)
+	var a, b, f float64
+	if proj <= target {
+		a, b, f = hi, lo, float64(proj-soft)/float64(target-soft)
+	} else {
+		a, b, f = lo, min(floor, lo), min(1, float64(proj-target)/float64(target))
+	}
+	return int64(a * math.Pow(b/a, f)), proj
+}
+
+// hostDrainBps is the host's drain estimate: an EWMA over every mount's
+// large commits. A mount that has not measured its own yet is judged by it,
+// so a storm on a fresh mount is braked by what this host's store really
+// takes, not by drainDefault (a store slower than that overshot the bound
+// once, simulated: TestRpoClosedLoopKeepsTheBound). One daemon per process.
+var hostDrainBps atomic.Int64
+
+// noteDrain records how fast a commit drained the mount's dirty bytes (n
+// in d, from its cut to its blocks and metadata stored).
+func (m *Mount) noteDrain(n int64, d time.Duration) {
+	if n < drainMinSample || d <= 0 {
+		return
+	}
+	r := int64(float64(n) / d.Seconds())
+	ewma := func(a *atomic.Int64) {
+		v := r
+		if old := a.Load(); old > 0 {
+			v = (3*old + r) / 4
+		}
+		a.Store(v)
+	}
+	ewma(&m.drainBps)
+	ewma(&hostDrainBps)
+}
+
+// drain is the drain rate the mount is judged by: its own, else the host's
+// (0: neither measured yet; rpoRate assumes drainDefault).
+func (m *Mount) drain() int64 {
+	if r := m.drainBps.Load(); r > 0 {
+		return r
+	}
+	return hostDrainBps.Load()
+}
 
 // noteWrite records the epoch's first write (unix nanos), once. It is in
 // state.json right after (off the write path), so a daemon restart does not
@@ -120,48 +237,83 @@ func (m *Mount) dirtyBytes() int64 {
 	return n
 }
 
-// rpoCheck runs from the commit loop about once a second: it sets or clears
-// backpressure and raises the breach alert.
+// rpoCheck runs from the commit loop every rpoCheckEvery: it sets the
+// backpressure rate and raises the at-risk and breach alerts.
 func (m *Mount) rpoCheck(now time.Time) {
 	m.stMu.Lock()
 	p := m.st.Policy
 	m.stMu.Unlock()
 	// Only a mount with an RPO persists its epochs' first writes as they
 	// happen (no extra state write with the flag off).
-	m.rpoOn.Store(p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave)
-	if (p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0) || m.volGone.Load() {
+	m.rpoOn.Store(p.rpoTarget() > 0 || p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave)
+	if (p.rpoTarget() <= 0 && p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0) || m.volGone.Load() {
 		// A mount whose volume was deleted never commits again: no commit
 		// would ever lift its backpressure.
-		m.bp.Store(false)
+		m.setRate(0, 0)
 		return
 	}
 	since := m.UnsavedSince()
 	if since.IsZero() {
-		m.bp.Store(false)
+		m.setRate(0, 0)
 		return
 	}
 	age := now.Sub(since)
-	var dirty int64
-	if p.BackpressureBytes > 0 {
-		dirty = m.dirtyBytes()
-	}
-	over := (p.BackpressureS > 0 && age > time.Duration(p.BackpressureS)*time.Second) ||
-		(p.BackpressureBytes > 0 && dirty > p.BackpressureBytes)
-	if over && !m.closed.Load() {
-		if m.bp.CompareAndSwap(false, true) {
-			m.d.alert("vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes): %s",
-				age.Round(time.Second), dirty, m.lastErrText()), m.rpoTags(age))
+	dirty := m.dirtyBytes()
+	var rate int64
+	alertS := p.RpoAlertS
+	if p.rpoTarget() > 0 {
+		target := time.Duration(p.rpoTarget()) * time.Second
+		var proj time.Duration
+		rate, proj = rpoRate(age, dirty, m.drain(), target)
+		if lo := rpoLo(m.drain()); p.BackpressureBytes > 0 && dirty > p.BackpressureBytes && (rate == 0 || rate > lo) {
+			rate = lo // more dirty than the host should hold, whatever the age
 		}
+		if alertS <= 0 {
+			alertS = p.rpoTarget()
+		}
+		if proj > target*3/4 && age <= target {
+			m.alertOnce(&m.rpoRiskAlert, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, draining %d B/s; writes slowed to %d B/s): %s",
+				target, proj.Round(time.Second), dirty, m.drain(), rate, m.lastErrText()), age)
+		}
+	} else {
+		over := (p.BackpressureS > 0 && age > time.Duration(p.BackpressureS)*time.Second) ||
+			(p.BackpressureBytes > 0 && dirty > p.BackpressureBytes)
+		if over {
+			rate = bpLegacyRate
+		}
+	}
+	if m.closed.Load() {
+		rate = 0 // nothing writes a closed device
+	}
+	m.setRate(rate, age)
+	// Said when writes are really held (the target's brake or harder, or
+	// the old cliff's rate), not for the light touch at half the target.
+	if rate > 0 && rate <= max(bpLegacyRate, rpoLo(m.drain())) {
+		m.alertOnce(&m.bpAlert, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %d B/s): %s",
+			age.Round(time.Second), dirty, rate, m.lastErrText()), age)
+	}
+	if alertS > 0 && age > time.Duration(alertS)*time.Second {
+		// One message that does not change with the duration, so the
+		// alerts group instead of paging per mount per minute.
+		m.alertOnce(&m.rpoAlert, now, "vold.rpo_breach", fmt.Errorf("a volume mount has writes older than its RPO that are not saved: %s", m.lastErrText()), age)
+	}
+}
+
+// setRate sets the backpressure rate (0 lifts it).
+func (m *Mount) setRate(rate int64, age time.Duration) {
+	m.bpRate.Store(rate)
+	if rate > 0 {
+		m.bp.Store(true)
 	} else if m.bp.CompareAndSwap(true, false) {
 		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s)", m.key(), age.Round(time.Second))
 	}
-	if p.RpoAlertS > 0 && age > time.Duration(p.RpoAlertS)*time.Second {
-		n := now.UnixNano()
-		if last := m.rpoAlert.Load(); n-last > int64(time.Hour) && m.rpoAlert.CompareAndSwap(last, n) {
-			// One message that does not change with the duration, so the
-			// alerts group instead of paging per mount per minute.
-			m.d.alert("vold.rpo_breach", fmt.Errorf("a single-writer volume mount has writes older than its RPO that are not saved: %s", m.lastErrText()), m.rpoTags(age))
-		}
+}
+
+// alertOnce raises where at most once an hour per mount (last).
+func (m *Mount) alertOnce(last *atomic.Int64, now time.Time, where string, err error, age time.Duration) {
+	n := now.UnixNano()
+	if l := last.Load(); n-l > int64(time.Hour) && last.CompareAndSwap(l, n) {
+		m.d.alert(where, err, m.rpoTags(age))
 	}
 }
 
@@ -175,21 +327,36 @@ func (m *Mount) lastErrText() string {
 func (m *Mount) rpoTags(age time.Duration) map[string]string {
 	st := m.snapshotState()
 	return map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "sandboxId": st.SandboxID,
-		"generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "unsavedFor": age.Round(time.Second).String()}
+		"generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "unsavedFor": age.Round(time.Second).String(),
+		"rpoTargetS": fmt.Sprint(st.Policy.rpoTarget())}
 }
 
-// throttle holds a write while the mount is under backpressure. It never
+// throttle holds a write of n bytes while the mount is under backpressure:
+// a token bucket at bpRate, each request held at most bpMaxWait. It never
 // fails the write: a cancelled request goes on at once.
-func (m *Mount) throttle(ctx context.Context) {
-	if !m.bp.Load() || m.freezing.Load() {
+func (m *Mount) throttle(ctx context.Context, n int64) {
+	rate := m.bpRate.Load()
+	if rate <= 0 || m.freezing.Load() {
 		return
 	}
+	now := time.Now().UnixNano()
 	m.bpMu.Lock()
-	defer m.bpMu.Unlock()
-	if !m.bp.Load() || m.freezing.Load() {
-		return // a commit's freeze (or the save that ended it) began meanwhile
+	if floor := now - int64(bpBurst); m.bpNext < floor {
+		m.bpNext = floor
 	}
-	t := time.NewTimer(bpDelay)
+	wait := time.Duration(m.bpNext - now)
+	m.bpNext += int64(float64(n) / float64(rate) * float64(time.Second))
+	if over := m.bpNext - now - int64(bpMaxWait); over > 0 {
+		// The bucket never runs further ahead than one request may wait:
+		// past it, a deep queue goes at bpMaxWait a request.
+		m.bpNext -= over
+	}
+	m.bpMu.Unlock()
+	if wait <= 0 {
+		return
+	}
+	wait = min(wait, bpMaxWait)
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-t.C:

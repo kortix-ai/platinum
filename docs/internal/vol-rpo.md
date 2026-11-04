@@ -1,0 +1,205 @@
+# The bounded RPO (M0)
+
+**RPO** (recovery point objective): the most recent work a failure can lose,
+measured in time. This document states what Platinum guarantees per
+durability class, how the host enforces it without freezing the guest, how
+to see it, and what it does not cover.
+
+Research and measurements behind it:
+[`research/stateful-scalable-compute.md`](../../research/stateful-scalable-compute.md)
+§4.3, §5.3 and §7.6.
+
+## The guarantee
+
+| Class | Where | Bound on acknowledged writes lost to a host loss | Enforced by |
+|---|---|---|---|
+| **work** | `/work`, an exclusive single-writer volume | **≤ 60 s** (`vol.rpo_target_s`) | cut deadline, proportional backpressure, alerts |
+| **machine** | `/`, the root volume | **≤ 60 s** | the same |
+| **home** | `/home/dev`, a shared volume (many writers, per-file merges) | **≤ 60 s** of this machine's own writes | the same; a merged change reaches the other machines 1–3 s after its commit lands |
+| **scratch** | `/scratch`, `/tmp` | never saved: all of it | nothing (by design) |
+
+The bound holds **under any write rate**, as long as object storage and the
+control plane accept commits. It is a property of the class, not of the host.
+
+**Exactly what it means.** With `T` = `vol.rpo_target_s` (60 s):
+
+1. A write the guest made at time `t` is in a landed commit by `t + T`, or
+   the mount is past its bound and that is visible and alerted (below).
+2. A host loss, a vold crash or a Cloud Hypervisor kill at any moment loses
+   at most the writes of the last `T` seconds.
+3. What is restored is a **crash-consistent** image: what a power loss at
+   the cut would leave. ext4's journal makes it a clean filesystem, and an
+   application that fsyncs (git, SQLite, Postgres) finds everything it
+   fsynced before the cut. A file written without fsync may be short, as
+   after a power loss.
+4. The guest is **never frozen** for a cadence save of a guest that writes
+   hard or does not answer, and **never fails a write** to keep the bound.
+   At worst its disk gets slower.
+
+**What it does not cover.**
+
+- **The commit path down.** While object storage or the control plane
+  refuses commits, no bound can hold. The writer is slowed to at most
+  `max(drain/16, 4 MiB/s)`, so unsaved data grows slowly and the box stays
+  usable. `vold.rpo_breach` fires at `T`, and `vol_rpo_breach_sustained`
+  pages at `5 T`.
+- **A cold host with a slow store.** Backpressure judges the dirty bytes by
+  the drain rate the host has measured. Before any commit of at least 64 MiB
+  has landed on the host, it assumes 128 MiB/s. A store slower than that can
+  overshoot the bound once, until the first large commit lands (simulated in
+  `TestRpoClosedLoopKeepsTheBound`).
+- **fsync is not host-loss durable.** An acknowledged fsync is at most `T`
+  old when lost, not zero. See [fsync that survives host loss](#fsync-that-survives-host-loss).
+- **Explicit saves** (the API's commit, `ptxp save`, a stop's final commit)
+  still freeze for an application-consistent image. They are not on the
+  cadence path.
+
+## How the host enforces it
+
+All of it is in `hosts/host-agent/internal/vold`. The policy field is
+`Policy.RpoTargetS` (`types.go`).
+
+### 1. The cut never waits on the guest past the deadline (`commit.go`)
+
+A cadence commit takes a point-in-time **epoch**, a copy-on-write switch of
+the block overlay in milliseconds, and uploads it. Before M0 it first asked
+the guest to `syncfs` and then to `FIFREEZE`. A guest that would not freeze
+kept the mount from saving for up to 5 minutes (`CrashFallbackAfter`), and a
+freeze under a hard writer held every writer for its whole write-back (the
+2026-11-04 freeze storm). The control-channel wedge of 2026-11-02 stopped
+saving for 20 minutes.
+
+With a target, a cadence commit:
+
+- **Past the cut deadline** (`rpoCutAfter` = `T/4` = 15 s since the oldest
+  unsaved write) asks the guest for **nothing**. It takes the crash-consistent
+  epoch from the host side (the #2494 path): the device as it stands. The
+  epoch's journal replay is kept off the running guest's device
+  (`shieldReplay`).
+- **Inside the deadline** asks the guest to sync, with only what is left of
+  the deadline to answer. If the sync times out, the guest is writing hard
+  and is cut at once. A sync that is fast but leaves dirt still gets the
+  short freeze, which is cheap because the guest just proved it is.
+- **A failed freeze** past the deadline is cut at once. Before the deadline
+  it fails and retries, as before.
+- **A host-wide stall** (4 or more mounts failing their freezes together)
+  waits at most until the mount's oldest write is `T/2` old, not 10 minutes.
+
+The crash cut needs the journal replayer (`pt-volfs`). A host without it
+keeps the older path. A node replica keeps its own host-kernel freeze.
+
+### 2. Backpressure in proportion, not a cliff (`backpressure.go`)
+
+Every 100 ms (`rpoCheckEvery`) the mount projects its unsaved age:
+
+```text
+projected = age of the oldest unsaved write + dirty bytes / drain rate
+```
+
+`drain` is an EWMA of how fast this mount's commits move dirty bytes off the
+host (`noteDrain`, commits of at least 64 MiB). Before the mount has one, the
+host's own estimate is used, and before that, 128 MiB/s. From `projected = T/2`
+a token bucket limits the device's writes and discards. Its rate falls
+geometrically:
+
+| projected | rate allowed |
+|---|---|
+| ≤ `T/2` | unlimited |
+| `T/2` | `min(1 GiB/s, 8 × drain)` |
+| `T` | `drain / 4` |
+| `2 T` and past | `max(drain / 16, 4 MiB/s)` |
+
+A writer faster than the uploads settles where the allowed rate meets the
+drain, inside the bound. One request is never held longer than 2 s, the guest
+never sees an error, and a commit's own freeze write-back is never slowed.
+Older policies without a target keep the older cliff (`BackpressureS`,
+`BackpressureBytes`, about 20 MB/s).
+
+Simulated closed loop (`TestRpoClosedLoopKeepsTheBound`): a 2 GB/s writer
+with a commit every 10 s, over 10 minutes.
+
+| Store (drain) | Estimate | Max unsaved age | The writer gets |
+|---|---|---|---|
+| 100 MB/s, no backpressure | – | 590 s (unbounded) | 2000 MB/s |
+| 30 MB/s | measured | 57.8 s | 29 MB/s |
+| 100 MB/s | measured | 56.4 s | 97 MB/s |
+| 1 GB/s | measured | 34.8 s | 1005 MB/s |
+| 200 MB/s | cold (128 MiB/s assumed) | 44.9 s | 204 MB/s |
+| 1 GB/s | cold | 29.9 s | 998 MB/s |
+
+### 3. On for every mount, including the ones already running
+
+- The control plane sends `rpoTargetS` (`vol.rpo_target_s`, 60 s) in the
+  policy of every root disk, every exclusive mount and every writable shared
+  mount on hosts with `vol_v` ≥ 12 (`apps/api/src/vol/mounts.ts`).
+  `flags.vol_rpo_enabled` now defaults to **on**.
+- A host gives a policy that names no target its own default,
+  `PT_VOL_RPO_TARGET_S` (60; 0 turns it off). Mounts opened before the roll
+  are bounded from the moment their host rolls, without a restart.
+- The org override `limits.org_overrides[orgId].volRpo = false` is an
+  incident switch. The control plane then sends `rpoTargetS: -1`, which
+  turns it off on the host.
+
+## How to see it
+
+| Where | What |
+|---|---|
+| API | `root_disk`, `work_disk` and (new) `home_disk` on `GET /v1/sandboxes/:id` (lists carry all three): `unsaved_age_s`, `unsaved_bytes`, `backpressure`, `rpo_target_s`, and `warning.code = unsaved_age` past `vol.rpo_warn_s` (45 s) |
+| `ptxp status` | reads `root_disk.unsaved_age_s` and its warning (`ptxp-api/src/root_disk.rs`) |
+| Metrics (`/metrics`) | `aec_vol_rpo_target_s`, `aec_vol_rpo_unsaved_age_max_s`, `aec_vol_rpo_mounts_at_risk` (> 3/4 T), `aec_vol_rpo_mounts_breached` (> T), `aec_vol_rpo_mounts_backpressure`, `aec_vol_rpo_unsaved_bytes`; per mount for the 50 oldest unsaved: `aec_vol_rpo_mount_unsaved_age_s`, `aec_vol_rpo_mount_unsaved_bytes`, `aec_vol_rpo_mount_backpressure` (labels `mount_id`, `volume_id`, `path`) |
+| Host alerts (Sentry) | `vold.rpo_at_risk` (projected > 3/4 T), `vold.rpo_backpressure` (braking at the target's rate or harder), `vold.rpo_breach` (> T); each at most once an hour per mount |
+| Pages (alert-cron) | `vol_rpo_breach` (warning, any live writable mount past T), `vol_rpo_breach_sustained` (critical, past 5 T: the commit path is down) |
+| Host stats (vold `stats`) | per mount: `unsavedSince`, `dirtyBytes`, `throttleBps`, `drainBps`, `rpoTargetS`, `rpoCuts` |
+
+## fsync that survives host loss
+
+M0 bounds what a host loss costs to `T`. It does not make an acknowledged
+fsync durable. A class that needs that (a database's WAL, a payment ledger)
+needs a write-ahead copy off the host before the fsync returns.
+
+**What exists.** vold's flush level `peer` (`flushdur.go`,
+[`vold-flush-durability.md`](vold-flush-durability.md)): a guest flush
+returns only after the blocks dirtied since the last flush, and a chained
+flush manifest, are on the regional L2 (or S3 when there is no L2).
+
+**What is missing (M3, about 3–4 weeks).**
+
+1. **S2, manifest replay.** On a start after a host loss, the control plane
+   finds the newest manifest chain past the head commit, and the new host
+   applies it before the guest boots. Without it, the manifests are written
+   and never read.
+2. A per-volume `durability` the control plane sends (a class `fsync`
+   beside `async`), with the API and `ptxp` knob.
+3. Fencing of the chain by generation, so a zombie host's late manifests
+   are never applied (the same CAS as `mount_fenced`).
+4. A kill-the-host drill that loses zero acknowledged fsyncs.
+
+**Cost.**
+
+| | `commit` (today) | `peer` via L2, same DC | `peer` via S3 |
+|---|---|---|---|
+| fsync p50 | 0.5 ms (measured, §5.2) | about +0.5–1 ms: one in-DC round trip plus the block bytes | +20–60 ms per fsync: a PUT round trip; batched flushes amortize it |
+| Throughput of an fsync-heavy writer | device speed | bounded by L2 write bandwidth | bounded by PUT latency × concurrency |
+| Money | – | L2 capacity for pinned blocks until the next commit | a PUT per flush (about 2 per fsync: blocks and manifest) |
+| RPO for acknowledged fsync | ≤ `T` | 0 | 0 |
+
+Recommendation: ship it as an opt-in class for volumes that ask, once S2 and
+an L2 in each region exist. Over S3 alone it is correct but makes
+`npm install` and `git` (thousands of fsyncs) tens of times slower, so it
+must never be the default.
+
+## Tests and drills
+
+- Go: `hosts/host-agent/internal/vold/rpo_test.go` (rate curve, cut
+  deadline with a timed-out, wedged or absent guest, explicit commits still
+  freezing, alerts, the token bucket, the closed-loop simulation),
+  `asyncindex_test.go` (the older limits).
+- API: `apps/api/src/vol/rpoPolicy.test.ts`, `scripts/alert-cron.test.ts`.
+- Drill: `.github/workflows/rpo-drill.yml` runs `verify/rpo/drill.py` on
+  throwaway boxes. The `storm` mode runs the write storms (pnpm install, a
+  Linux clone, a cargo build, a 3.5 GB small-file storm, all at once on
+  `/`, `/work` and `/home`) and samples `unsaved_age_s` and an in-guest
+  fsync probe. The `hostloss` mode runs a timestamped fsync writer log,
+  kills Cloud Hypervisor at a random moment (or restarts host-agent, or
+  stops the box hard), lets the box come back from its volumes, and diffs
+  the restored log against the writer's: loss must be ≤ `T`.

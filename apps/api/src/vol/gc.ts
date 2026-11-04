@@ -23,7 +23,7 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
+import { cfgBool, cfgNumber, K, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
@@ -2111,6 +2111,10 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
   `) as any[];
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
+  const rpo = await rpoMetricsLines().catch((e: any) => {
+    console.warn(`[metrics] RPO gauges: ${e?.message ?? e}`);
+    return [] as string[];
+  });
   const age = (t?: number) => (t === undefined ? -1 : Math.max(0, Math.round((Date.now() - t) / 1000)));
   const g = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${v}`];
   const counter = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} counter`, `${name} ${v}`];
@@ -2144,5 +2148,56 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
     ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
     ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
+    ...rpo,
+  ];
+}
+
+/** Most mounts named one by one in the per-mount RPO gauges (the oldest unsaved first). */
+const RPO_METRIC_MOUNTS = 50;
+
+/**
+ * M0, the bounded RPO (docs/internal/vol-rpo.md): the fleet's live writable
+ * mounts by the age of their oldest unsaved write, as their hosts report it
+ * in volSave. Fleet gauges, plus one series per mount for the
+ * RPO_METRIC_MOUNTS oldest that hold unsaved writes (bounded cardinality).
+ */
+export async function rpoMetricsLines(): Promise<string[]> {
+  const targetS = volRpoLimits().targetS;
+  const [f] = await db.execute(sql`
+    SELECT
+      COALESCE(max(EXTRACT(EPOCH FROM now() - unsaved_since)), 0)::int AS age_max,
+      count(*) FILTER (WHERE unsaved_since < now() - make_interval(secs => ${targetS * 0.75}))::int AS at_risk,
+      count(*) FILTER (WHERE unsaved_since < now() - make_interval(secs => ${targetS}))::int AS breached,
+      count(*) FILTER (WHERE backpressure)::int AS backpressure,
+      count(*) FILTER (WHERE unsaved_since IS NOT NULL)::int AS unsaved,
+      COALESCE(sum(dirty_bytes) FILTER (WHERE unsaved_since IS NOT NULL), 0)::bigint AS unsaved_bytes
+      FROM volume_mounts
+     WHERE unmounted_at IS NULL AND read_only = false AND state IN ('mounted', 'unflushed')`) as any[];
+  const top = await db.execute(sql`
+    SELECT id, volume_id, mount_path, dirty_bytes, backpressure,
+           EXTRACT(EPOCH FROM now() - unsaved_since)::int AS age_s
+      FROM volume_mounts
+     WHERE unmounted_at IS NULL AND read_only = false AND state IN ('mounted', 'unflushed') AND unsaved_since IS NOT NULL
+     ORDER BY unsaved_since LIMIT ${RPO_METRIC_MOUNTS}`) as any[];
+  const g = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${v}`];
+  const esc = (v: unknown) => String(v ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const label = (r: any) => `mount_id="${esc(r.id)}",volume_id="${esc(r.volume_id)}",path="${esc(r.mount_path)}"`;
+  return [
+    ...g('aec_vol_rpo_target_s', 'The bounded RPO (vol.rpo_target_s): the most seconds of saved work a host loss may cost a writable mount', targetS),
+    ...g('aec_vol_rpo_unsaved_age_max_s', 'Age of the oldest unsaved write on any live writable mount (the fleet\'s live RPO)', Number(f?.age_max ?? 0)),
+    ...g('aec_vol_rpo_mounts_at_risk', 'Live writable mounts whose oldest unsaved write is past three quarters of the RPO target', Number(f?.at_risk ?? 0)),
+    ...g('aec_vol_rpo_mounts_breached', 'Live writable mounts whose oldest unsaved write is older than the RPO target: the bound is broken for them', Number(f?.breached ?? 0)),
+    ...g('aec_vol_rpo_mounts_backpressure', 'Live writable mounts whose host is slowing their writes to keep the RPO', Number(f?.backpressure ?? 0)),
+    ...g('aec_vol_rpo_mounts_unsaved', 'Live writable mounts holding writes not yet in a commit', Number(f?.unsaved ?? 0)),
+    ...g('aec_vol_rpo_unsaved_bytes', 'Bytes not yet in a commit across live writable mounts with unsaved writes', Number(f?.unsaved_bytes ?? 0)),
+    `# HELP aec_vol_rpo_mount_unsaved_age_s Age of a mount's oldest unsaved write (the ${RPO_METRIC_MOUNTS} oldest only)`,
+    `# TYPE aec_vol_rpo_mount_unsaved_age_s gauge`,
+    ...top.map((r) => `aec_vol_rpo_mount_unsaved_age_s{${label(r)}} ${Math.max(0, Number(r.age_s ?? 0))}`),
+    `# HELP aec_vol_rpo_mount_unsaved_bytes A mount's bytes not yet in a commit (the ${RPO_METRIC_MOUNTS} oldest unsaved only)`,
+    `# TYPE aec_vol_rpo_mount_unsaved_bytes gauge`,
+    ...top.map((r) => `aec_vol_rpo_mount_unsaved_bytes{${label(r)}} ${Math.max(0, Number(r.dirty_bytes ?? 0))}`),
+    `# HELP aec_vol_rpo_mount_backpressure 1 while a mount's host slows its writes (the ${RPO_METRIC_MOUNTS} oldest unsaved only)`,
+    `# TYPE aec_vol_rpo_mount_backpressure gauge`,
+    ...top.map((r) => `aec_vol_rpo_mount_backpressure{${label(r)}} ${r.backpressure ? 1 : 0}`),
   ];
 }

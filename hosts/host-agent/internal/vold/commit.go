@@ -341,15 +341,23 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		e, err := m.switchEpoch(true)
 		return e, 0, err
 	}
+	// The bounded RPO (M0): a cadence commit past the cut deadline asks the
+	// guest for nothing. Its sync and its freeze each cost time the guest
+	// decides, and a guest writing hard (or not answering) is exactly the
+	// one whose save must not wait on it.
+	cut, age, rpo := m.rpoBudget(o)
+	if rpo && age >= cut {
+		return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
+	}
 	g := m.guest()
 	if g == nil {
-		return m.noFreeze(errNoFreeze("no guest channel"))
+		return m.noFreezeFor(o, errNoFreeze("no guest channel"))
 	}
 	if !m.hasCap(ctx, g) {
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
-		return m.noFreeze(errNoFreeze("the guest agent does not answer with the vol1 capability"))
+		return m.noFreezeFor(o, errNoFreeze("the guest agent does not answer with the vol1 capability"))
 	}
 	// A guest that can sync one filesystem writes its dirty pages back
 	// first, without pausing anything. When that leaves the active epoch
@@ -363,12 +371,25 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	defer m.freezing.Store(false)
 	if gs, ok := g.(GuestSyncer); ok && m.guestHas(GuestSyncCap) {
 		ts := time.Now()
-		serr := gs.Sync(ctx, m.st.SandboxID, m.device.Serial)
+		sctx, scancel := ctx, context.CancelFunc(func() {})
+		if rpo {
+			// The sync may use what is left of the cut deadline, no more.
+			sctx, scancel = context.WithTimeout(ctx, max(cut-age, time.Second))
+		}
+		serr := gs.Sync(sctx, m.st.SandboxID, m.device.Serial)
+		scancel()
 		tSync = time.Since(ts)
 		if serr != nil {
 			// A sync that ran out of time is the guest writing faster than
 			// its device takes it: a freeze now would write all of that back
 			// with the guest's writers held, and outrun its own deadline.
+			if isTimeout(serr) && rpo {
+				// Under a bounded RPO a guest that cannot sync in time is
+				// saved from the host side at once: it is writing hard, and
+				// every retry of the sync would only cost more of the bound.
+				log.Printf("[vold] %s guest sync: %v; saving crash-consistently (bounded RPO)", m.key(), serr)
+				return m.rpoCrashCut(errNoFreeze("the guest's own sync timed out (it writes faster than its device takes it): " + serr.Error()))
+			}
 			if isTimeout(serr) && m.deferCommit(o, tSync, true) {
 				return nil, 0, nil
 			}
@@ -385,7 +406,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			// the RPO stays bounded without holding the guest.
 			if isTimeout(serr) && o.cadenceCommit() {
 				log.Printf("[vold] %s guest sync: %v; not freezing a guest that writes faster than its device takes it", m.key(), serr)
-				return m.noFreeze(errNoFreeze("the guest's own sync timed out (it writes faster than its device takes it): " + serr.Error()))
+				return m.noFreezeFor(o, errNoFreeze("the guest's own sync timed out (it writes faster than its device takes it): "+serr.Error()))
 			}
 			// A volume sync's commit (a drive-log mount, /home) must hold
 			// what the guest wrote up to now, so it can neither be put off
@@ -413,7 +434,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
-		return m.noFreeze(errNoFreeze(err.Error()))
+		return m.noFreezeFor(o, errNoFreeze(err.Error()))
 	}
 	// The guest is frozen. A panic before the thaw below (a fault reading
 	// the epoch files) thaws it on the way out instead of leaving its
@@ -477,6 +498,51 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 // nothing but the copies the last shield made (onlyShield) is not committed
 // again. Callers hold commitMu and freezeMu.
 func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
+	return m.noFreezeAs(err, false, false)
+}
+
+// noFreezeFor is noFreeze for commit o: a cadence commit under a bounded RPO
+// is taken crash-consistently once its oldest write passes the cut deadline.
+// Any other commit (an explicit one, a drive sync, which must hold the
+// guest's page cache) keeps the older run of failures.
+func (m *Mount) noFreezeFor(o CommitOpts, err error) (*epoch, time.Duration, error) {
+	_, _, rpo := m.rpoBudget(o)
+	return m.noFreezeAs(err, false, rpo)
+}
+
+// rpoCrashCut is noFreeze for a cadence commit under a bounded RPO that
+// must be taken now: it skips the run of failures noFreeze waits for.
+func (m *Mount) rpoCrashCut(err error) (*epoch, time.Duration, error) {
+	e, pause, cerr := m.noFreezeAs(err, true, true)
+	if e != nil && cerr == nil {
+		m.rpoCuts.Add(1)
+	}
+	return e, pause, cerr
+}
+
+// rpoBudget is, for a cadence commit of a mount with a bounded RPO
+// (Policy.RpoTargetS) on a host that can replay a journal, the cut deadline
+// (rpoCutAfter) and the age of the mount's oldest unsaved write. ok is false
+// for any other commit: explicit ones freeze as they always did.
+func (m *Mount) rpoBudget(o CommitOpts) (cut, age time.Duration, ok bool) {
+	// A node replica is frozen by this host's own kernel (hostFreezer),
+	// bounded and never a guest's to answer: it keeps its freeze.
+	t := m.st.Policy.rpoTarget()
+	if t <= 0 || !o.cadenceCommit() || m.d.cfg.Journal == nil || m.replica() {
+		return 0, 0, false
+	}
+	if since := m.UnsavedSince(); !since.IsZero() {
+		age = time.Since(since)
+	}
+	return rpoCutAfter(t), age, true
+}
+
+// noFreezeAs is noFreeze; with force set (rpoCrashCut) the crash-consistent
+// epoch is taken at once. With bounded set (a cadence commit under a bounded
+// RPO, rpoBudget) a mount whose oldest unsaved write is past the cut deadline
+// is taken at once too, and the wait for a host-wide stall to clear ends at
+// half the target.
+func (m *Mount) noFreezeAs(err error, force, bounded bool) (*epoch, time.Duration, error) {
 	now := time.Now()
 	if !m.noFreezeLast.IsZero() && now.Sub(m.noFreezeLast) > CrashFallbackAfter {
 		m.noFreezeSince, m.noFreezeTries, m.noFreezeStall = time.Time{}, 0, false // a new run
@@ -488,10 +554,19 @@ func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
 	m.noFreezeLast = now
 	failing := m.d.noteNoFreeze(m, now)
 	stuck := now.Sub(m.noFreezeSince)
-	if stuck < CrashFallbackAfter || m.noFreezeTries < crashFallbackTries || m.d.cfg.Journal == nil {
+	ceilingOver := stuck >= crashFallbackCeiling
+	if t := m.st.Policy.rpoTarget(); bounded && t > 0 && m.d.cfg.Journal != nil {
+		var age time.Duration
+		if since := m.UnsavedSince(); !since.IsZero() {
+			age = now.Sub(since)
+		}
+		force = force || age >= rpoCutAfter(t)
+		ceilingOver = ceilingOver || age >= time.Duration(t)*time.Second/2
+	}
+	if m.d.cfg.Journal == nil || !force && (stuck < CrashFallbackAfter || m.noFreezeTries < crashFallbackTries) {
 		return nil, 0, err
 	}
-	if failing >= hostStallMounts && stuck < crashFallbackCeiling {
+	if failing >= hostStallMounts && !ceilingOver {
 		if !m.noFreezeStall {
 			m.noFreezeStall = true
 			log.Printf("[vold] %s no crash-consistent save yet: %d mounts on this host fail their freezes at once (%v)", m.key(), failing, err)
@@ -2200,6 +2275,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			return failIntent(err)
 		}
 	}
+	// How fast this mount's cuts drain: what the backpressure projects the
+	// unsaved age with (backpressure.go rpoRate).
+	m.noteDrain(e.bm.setUnits.Load()*UnitSize, tWave)
 	// The image and its segments are this host's own from now on.
 	_ = writeFile(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON)
 	for _, b := range bodies {
@@ -3806,7 +3884,7 @@ func (m *Mount) loop() {
 			}
 		}
 		lastIter = now
-		if now.Sub(rpoAt) >= time.Second {
+		if now.Sub(rpoAt) >= rpoCheckEvery {
 			rpoAt = now
 			m.rpoCheck(now)
 		}

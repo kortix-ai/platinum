@@ -1635,6 +1635,12 @@ export type VolPolicy = {
   asyncIndex?: boolean;
   /** ptxp-v2 P1 work RPO (VOL_V_ASYNC_INDEX): alert, backpressure, volSave. */
   rpoAlertS?: number; backpressureS?: number; backpressureBytes?: number; reportSave?: boolean;
+  /**
+   * M0, the bounded RPO (docs/internal/vol-rpo.md): the host's cut deadline,
+   * proportional backpressure and alerts all follow it. A host that predates
+   * it ignores it and keeps the older limits above.
+   */
+  rpoTargetS?: number;
 };
 
 /**
@@ -1700,13 +1706,16 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // files the index names).
   if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
-    if (volRpoEnabled(orgId)) {
-      const lim = volRpoLimits();
-      policy.reportSave = true;
-      policy.rpoAlertS = lim.alertS;
-      policy.backpressureS = lim.backpressureS;
-      policy.backpressureBytes = lim.backpressureBytes;
-    }
+  }
+  // M0: every single-writer mount carries the bounded RPO, whatever its
+  // format (the cut and the throttle are below the filesystem).
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && volRpoEnabled(orgId)) {
+    const lim = volRpoLimits();
+    policy.reportSave = true;
+    policy.rpoTargetS = lim.targetS;
+    policy.rpoAlertS = lim.alertS;
+    policy.backpressureS = lim.backpressureS;
+    policy.backpressureBytes = lim.backpressureBytes;
   }
   return policy;
 }
@@ -1731,6 +1740,22 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, singleWriterMount(row, syncMode));
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
+  // M0: a writable shared mount (home: many writers, per-file merges) gets
+  // the bound too, without the older hosts' cliff: its saves are reported
+  // and alerted, cut crash-consistently at the deadline and throttled in
+  // proportion. Read-only views write nothing.
+  if (!row.readOnly && policy.rpoTargetS === undefined && hostVolV >= VOL_V_ASYNC_INDEX) {
+    if (volRpoEnabled(row.orgId)) {
+      const lim = volRpoLimits();
+      policy.reportSave = true;
+      policy.rpoTargetS = lim.targetS;
+      policy.rpoAlertS = lim.alertS;
+    } else {
+      // The org's off switch: a host from M0 on gives a policy without a
+      // target its own default (vold DefaultRpoTargetS), so off is said.
+      policy.rpoTargetS = -1;
+    }
+  }
   // Only a sub_path writer: its commits merge into a subtree no other child's
   // mount is synced for (driveSync markSubCurrent), so committing sooner costs
   // a merge and nothing else. A whole-volume writer's every merge syncs every

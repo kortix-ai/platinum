@@ -211,9 +211,10 @@ dbTest('mountPolicy: asyncIndex and the RPO only for a single writer on a vol_v 
   expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'git')).toBe(true);
   expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '' }, 'git')).toBe(false);
   expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'drive')).toBe(false);
-  // Flags off (the defaults): nothing changes.
+  // asyncIndex off (its default): no async index. The RPO is on by default
+  // since M0; its policy is covered by vol/rpoPolicy.test.ts.
   const off = mountPolicy(orgId, 12, true, 1);
-  expect([off.asyncIndex, off.reportSave, off.rpoAlertS]).toEqual([undefined, undefined, undefined]);
+  expect(off.asyncIndex).toBe(undefined);
   void overrides;
 });
 

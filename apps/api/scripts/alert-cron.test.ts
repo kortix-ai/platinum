@@ -21,6 +21,7 @@ const cfg: Config = {
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
   volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
+  volRpoTargetS: 60, volRpoPageX: 5,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -473,6 +474,8 @@ const CHECK_KEYS = [
   // Publisher-side WAL held back by logical replication slots (2026-10-16).
   'walSlotRetainedMb',
   'walSlotInactiveMin',
+  'volRpoBreached',
+  'volRpoBreachedLong',
   // A live root or work disk that is not saving (2026-10-27).
   'volLiveSaveStalled',
   // A running guest its host cannot reach (2026-11-02).
@@ -1231,6 +1234,9 @@ describe('volumes v1 alerts', () => {
   const cases: Array<[Partial<Metrics>, string | null]> = [
     [{ volUnflushedStale: 1 }, 'vol_unflushed'],
     [{ volLiveSaveStalled: 1 }, 'vol_live_save_stalled'],
+    // M0: past the RPO a warning; past five times it, the commit path is down.
+    [{ volRpoBreached: 2 }, 'vol_rpo_breach'],
+    [{ volRpoBreached: 2, volRpoBreachedLong: 1 }, 'vol_rpo_breach_sustained'],
     [{ volMergeFailed: 2 }, 'vol_merge_failed'],
     [{ volMergeBacklogAgeSec: 31 * 60 }, 'vol_merge_backlog'],
     [{ volMergeBacklogAgeSec: 29 * 60 }, null],

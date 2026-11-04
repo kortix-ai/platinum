@@ -94,6 +94,9 @@ export interface Config {
   volSaveStalledBytes: number;
   /** guest_unreachable: consecutive missed 30 s agent probes (3 = over 60 s). */
   guestUnreachableMisses: number;
+  /** vol_rpo_breach: the bounded RPO (vol.rpo_target_s, M0); warn past it, page past volRpoPageX times it. */
+  volRpoTargetS: number;
+  volRpoPageX: number;
   webhookUrl: string;
 }
 
@@ -226,6 +229,11 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // The host probes every running guest's agent every 30 s and the CP counts
     // consecutive misses (hosts.ts). Three misses: over a minute unreachable.
     guestUnreachableMisses: num('PT_ALERT_GUEST_UNREACHABLE_MISSES', 3),
+    // M0: the same 60 s as vol.rpo_target_s. Past it the host is already
+    // slowing the writer and has cut without the guest; a mount still past
+    // it five times over is a commit path that is down, not a burst.
+    volRpoTargetS:        num('PT_ALERT_VOL_RPO_TARGET_S', 60),
+    volRpoPageX:          num('PT_ALERT_VOL_RPO_PAGE_X', 5),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -451,6 +459,13 @@ export interface Metrics {
   // not depend on flags.vol_rpo_enabled, which is off by default.
   /** Live root or exclusive mounts with a commit error and no commit for volSaveErrorMin, or over volSaveStalledBytes unsaved and no commit for volSaveStalledMin. */
   volLiveSaveStalled: number;
+  // M0, the bounded RPO (docs/internal/vol-rpo.md): live writable mounts
+  // (root, work and home) whose oldest unsaved write, as their host reports
+  // it in volSave, is past the target, and past volRpoPageX times it.
+  /** Live writable mounts unsaved for longer than volRpoTargetS. */
+  volRpoBreached?: number;
+  /** Of those, the ones unsaved for longer than volRpoPageX * volRpoTargetS. */
+  volRpoBreachedLong?: number;
   // Prod 2026-11-02 17:02-17:22: main2's Cloud Hypervisor ran out of file
   // descriptors and stopped accepting on vsock.sock. The guest ran on, but every
   // host dial into it (sync, fsfreeze, exec, the 30 s agent probe) timed out for
@@ -1706,6 +1721,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // or mount rewrites, rootDisk.ts) is an idle disk, never a stall: every
     // idle box carries 4096 of them and its last commit is hours old.
     // Partial-index scan (volume_mounts_host_idx: unmounted_at IS NULL).
+    // The bounded RPO: see Metrics.volRpoBreached. unsaved_since is what the
+    // host reported in its last heartbeat (hostVolSave); a mount it stops
+    // listing is cleared there, so a silent host is host_silent's, not this.
+    ['volRpoBreached', sql`SELECT count(*)::int AS n FROM volume_mounts m
+        WHERE m.unmounted_at IS NULL AND m.read_only = false AND m.state IN ('mounted', 'unflushed')
+          AND m.unsaved_since < now() - make_interval(secs => ${cfg.volRpoTargetS})`],
+    ['volRpoBreachedLong', sql`SELECT count(*)::int AS n FROM volume_mounts m
+        WHERE m.unmounted_at IS NULL AND m.read_only = false AND m.state IN ('mounted', 'unflushed')
+          AND m.unsaved_since < now() - make_interval(secs => ${cfg.volRpoTargetS * cfg.volRpoPageX})`],
     ['volLiveSaveStalled', sql`SELECT count(*)::int AS n FROM volume_mounts m
         WHERE m.unmounted_at IS NULL AND m.state IN ('mounted', 'unflushed')
           AND m.read_only = false AND m.sub_path = '' AND (m.mount_path = '/' OR m.exclusive)
@@ -2289,6 +2313,17 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `host-diagnostics.yml hosts=<ip> (uninterruptible_tasks, ublk_devices). Never reboot a host for it without draining. `
         + `SELECT id, metadata->'chStuckExits' FROM hosts WHERE jsonb_typeof(metadata->'chStuckExits') = 'array'` });
   // ── Volumes v1 ───────────────────────────────────────────────────────────
+  const rpoSql = `SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.dirty_bytes, m.backpressure, now() - m.unsaved_since AS unsaved_for, m.error FROM volume_mounts m `
+    + `WHERE m.unmounted_at IS NULL AND m.read_only = false AND m.unsaved_since IS NOT NULL ORDER BY m.unsaved_since LIMIT 20`;
+  if ((m.volRpoBreachedLong ?? 0) > 0)
+    alerts.push({ key: 'vol_rpo_breach_sustained', severity: 'critical', count: m.volRpoBreachedLong!,
+      message: `${m.volRpoBreachedLong} live disk(s) have writes unsaved for over ${cfg.volRpoPageX * cfg.volRpoTargetS} s, ${cfg.volRpoPageX}x the ${cfg.volRpoTargetS} s RPO. `
+        + `Their host has already slowed the writers and saved without the guest, so the commit path itself is failing (object storage, the control plane, or that host's credentials): `
+        + `a host loss now loses those minutes of work. The error on the row says why. ${rpoSql}` });
+  else if ((m.volRpoBreached ?? 0) > 0)
+    alerts.push({ key: 'vol_rpo_breach', severity: 'warning', count: m.volRpoBreached!,
+      message: `${m.volRpoBreached} live disk(s) are past the ${cfg.volRpoTargetS} s RPO: writes older than that are not saved yet (a host loss would lose them). `
+        + `The host slows their writers and saves crash-consistently on its own; this pages if it lasts ${cfg.volRpoPageX}x the target. ${rpoSql}` });
   if (m.volLiveSaveStalled > 0)
     alerts.push({ key: 'vol_live_save_stalled', severity: 'critical', count: m.volLiveSaveStalled,
       message: `${m.volLiveSaveStalled} live root or work disk(s) are not saving: a commit error for over ${cfg.volSaveErrorMin}m, or over `
