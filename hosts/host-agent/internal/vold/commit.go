@@ -4406,7 +4406,7 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 	m.closeTrace()
 	var err error
 	if m.dev != nil {
-		err = stopDevice(m.dev)
+		err = m.d.stopMountDevice(m, m.dev)
 		m.dev = nil
 	}
 	if m.device.NodePath != "" {

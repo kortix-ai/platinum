@@ -183,6 +183,33 @@ jobs:
             | grep -Ei 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse' \
             | tail -n 60 || true
 
+          # Every ublk device on the host and who owns it. A device no vold
+          # mount names (no state.json with its devId) is an orphan: on
+          # 51.158.248.126 (2026-10-30) two such devices held their Cloud
+          # Hypervisor's flush for days and the hypervisor could not exit.
+          # sysfs, state.json and fd links never block on a wedged task.
+          echo "ublk_devices (id size_bytes inflight_rw holders mount):"
+          sudo timeout 30 sh -c 'for b in /sys/block/ublkb*; do
+            [ -e "$b" ] || continue
+            id=${b##*ublkb}
+            sz=$(( $(cat "$b/size" 2>/dev/null || echo 0) * 512 ))
+            infl=$(tr -s " " < "$b/inflight" 2>/dev/null | sed "s/^ //")
+            hold=$(ls "$b/holders" 2>/dev/null | tr "\n" " ")
+            m=$(grep -l "\"devId\": $id," /var/platinum/data/vol/mounts/*/*/state.json 2>/dev/null | head -n 1)
+            echo "ublkb$id $sz [$infl] [${hold:-none}] ${m:-NO_MOUNT(orphan)}"
+          done' 2>/dev/null | head -n 200 || true
+          echo "ublk_char_devices: $(ls /sys/class/ublk-char 2>/dev/null | tr '\n' ' ')"
+          echo "ublk_openers (pid comm target):"
+          sudo timeout 30 sh -c 'for f in /proc/[0-9]*/fd/*; do
+            l=$(readlink "$f" 2>/dev/null) || continue
+            case "$l" in /dev/ublk*|*/vol/vm_*) p=${f#/proc/}; p=${p%%/*}; echo "$p $(cat /proc/$p/comm 2>/dev/null) $l";; esac
+          done' 2>/dev/null | sort | uniq -c | sort -rn | head -n 120 || true
+          echo "ublk_waiting_tasks (pid tid comm wchan):"
+          sudo timeout 30 sh -c 'for t in /proc/[0-9]*/task/[0-9]*; do
+            w=$(cat "$t/wchan" 2>/dev/null)
+            case "$w" in *ublk*|*blk_mq_freeze*|*submit_bio_wait*|*io_wq_put_and_exit*|*del_gendisk*) p=${t%/task/*}; echo "${p#/proc/} ${t##*/} $(cat "$t/comm" 2>/dev/null) $w";; esac
+          done' 2>/dev/null | head -n 120 || true
+
           echo "fuse:"
           grep -E ' fuse(\.[a-z0-9_-]+)? ' /proc/mounts || true
           sudo timeout 10 sh -c 'for c in /sys/fs/fuse/connections/*; do [ -e "$c/waiting" ] && echo "connection ${c##*/} waiting=$(cat "$c/waiting")"; done' || true

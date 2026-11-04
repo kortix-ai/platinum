@@ -409,6 +409,9 @@ func runVoldChild() {
 		}
 	}
 	cfg.DeviceLost = voldFailVM
+	// A ublk device no mount serves is stopped and deleted (on), only
+	// reported (report), or left alone (off).
+	cfg.UblkReap = vold.ParseReapMode(os.Getenv("PT_VOLD_UBLK_REAP"))
 	d, err := vold.New(cfg)
 	if err != nil {
 		log.Fatalf("[vold] %v", err)
@@ -483,6 +486,10 @@ func runVoldChild() {
 			log.Printf("[vold] node replicas disabled: %v", err)
 		}
 	}
+	// Every device of this daemon is registered now: one that is not is
+	// an orphan (an earlier daemon's that would not delete), and its opener
+	// may be stuck on I/O it holds.
+	d.StartDeviceReaper()
 	srv.SetRecovering(false)
 	select {}
 }

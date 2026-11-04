@@ -70,6 +70,9 @@ type Config struct {
 	// back after a daemon restart: the guest's disk would never answer
 	// again. Optional.
 	DeviceLost func(sandboxID string)
+	// UblkReap is what the orphan reaper does with a ublk device no mount
+	// serves (devreap.go; PT_VOLD_UBLK_REAP). Empty is ReapOn.
+	UblkReap ReapMode
 	// Hold gives a commit try one hold of the host's commit memory
 	// (volimg.WithCommitHold): its index build and chunk write charge it,
 	// and release gives it back and returns the most it held. It fails
@@ -228,6 +231,12 @@ type Daemon struct {
 	tries        map[*commitTry]struct{}
 	triesCut     bool // past the drain: no try starts, none not yet submitting runs
 	idxReporting int
+
+	// The ublk devices this daemon serves, by id, and the creates or
+	// recoveries in flight (devreap.go). Under mu.
+	devs        map[int]*Mount
+	devStarting int
+	reapOnce    sync.Once
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -706,7 +715,7 @@ func (d *Daemon) reinstate(m *Mount) {
 // the generation, and its node and state are left alone.
 func (m *Mount) abandon(shared bool) {
 	if m.dev != nil {
-		if err := stopDevice(m.dev); err != nil {
+		if err := m.d.stopMountDevice(m, m.dev); err != nil {
 			log.Printf("[vold] %s stop the unpublished device: %v", m.key(), err)
 		}
 		m.dev = nil
@@ -1108,6 +1117,9 @@ func (m *Mount) startDevice(recover bool) error {
 	m.stMu.Lock()
 	devID := m.st.DevID
 	m.stMu.Unlock()
+	// Until the device is registered, the orphan reaper acts on nothing:
+	// the kernel may have handed it an id this daemon does not know yet.
+	defer m.d.beginDeviceStart()()
 	if devID >= 0 {
 		// One bound for the whole recovery of this device: reading its
 		// state and waiting for its previous server to let it go.
@@ -1147,8 +1159,13 @@ func (m *Mount) startDevice(recover bool) error {
 			return fmt.Errorf("%w: dev %d: %v", errDeviceNotRecovered, devID, ierr)
 		case ierr == nil:
 			// A live device this process does not serve, or a dead one:
-			// nothing else may own it, so replace it.
-			m.dropDevice(devID)
+			// replace it, unless the kernel has since handed that id to
+			// another mount of this daemon.
+			if owner, _ := m.d.deviceOwned(devID); owner {
+				log.Printf("[vold] %s: old dev %d now serves another mount; not deleted", m.key(), devID)
+			} else {
+				m.dropDevice(devID)
+			}
 		}
 	}
 	if dev == nil {
@@ -1159,9 +1176,10 @@ func (m *Mount) startDevice(recover bool) error {
 			return err
 		}
 	}
+	m.d.registerDevice(dev.ID, m)
 	maj, min, err := dev.MajorMinor()
 	if err != nil {
-		_ = dev.Stop()
+		_ = m.d.stopMountDevice(m, dev)
 		return err
 	}
 	m.dev = dev
@@ -1205,9 +1223,14 @@ const deviceDeleteWait = 5 * time.Second
 // leftover with no node can keep one for good: recovery used to wait there
 // forever, the agent killed the unanswering daemon every 60 s, and no mount
 // on the host came back. The new device gets a fresh id either way.
+//
+// One that does not go is not forgotten: it belongs to no mount, so the
+// orphan reaper (devreap.go) retries it and pages while it stays. (It used
+// to be left for good: on 51.158.248.126 two such devices held their
+// hypervisor's flush for days, and the hypervisor could not exit.)
 func (m *Mount) dropDevice(id int) {
 	if err := ublkDeleteWithin(id, deviceDeleteWait); err != nil {
-		log.Printf("[vold] %s: delete old dev %d: %v; leaving it and creating a new one", m.key(), id, err)
+		log.Printf("[vold] %s: delete old dev %d: %v; creating a new one, the orphan reaper retries it", m.key(), id, err)
 	}
 }
 
