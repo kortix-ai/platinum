@@ -165,7 +165,10 @@ dbTest('the plan probes host_commands per sandbox instead of sorting the table',
   const site = SITES[1];
   const plan = (await db.execute(sql`EXPLAIN SELECT * FROM (${latestCmdCte(list(site.states), list(site.ops), site.cols)}) x`) as any[])
     .map(r => r['QUERY PLAN']).join('\n');
-  expect(plan).toContain('host_commands_sbx_idx');
+  // Per sandbox, through an index keyed on it: host_commands_sbx_idx, or for
+  // the lifecycle ops the newest-first partial index
+  // (migrations/2026-11-04-host-commands-lifecycle-latest-index.sql).
+  expect(plan).toMatch(/host_commands_sbx_(lifecycle_latest_)?idx/);
   expect(plan).toMatch(/Index Cond: \(sandbox_id = cs\.id\)/);
   expect(plan).not.toContain('Unique');                        // no DISTINCT over the table
 });
