@@ -189,6 +189,7 @@ STORM = r'''
 set -u
 mkdir -p /work/.rpo
 log() { echo "$(date -u +%FT%T.%3NZ) $*" >> /work/.rpo/storm.log; }
+export HOME=${HOME:-/root} USER=${USER:-root}
 export PATH=/opt/pt/bin:/opt/pt/npm/bin:/opt/pt/pnpm:/opt/pt/cargo/bin:$PATH RUSTUP_HOME=/opt/pt/rustup CARGO_HOME=/opt/pt/cargo
 # root has no default toolchain of its own; the image's is under /opt/pt.
 rustup default stable >/dev/null 2>&1 || true
