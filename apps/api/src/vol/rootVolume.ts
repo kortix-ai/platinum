@@ -18,7 +18,7 @@
 // org's volume limit, and is deleted once its sandbox is.
 
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
@@ -487,22 +487,62 @@ export async function settleStrandedExclusiveMounts(sandboxId: string, opts: Set
   return 'skipped';
 }
 
+/** A host silent this long is gone for a settle: its mounts are released without its answer. */
+export const LOST_HOST_RELEASE_MS = 10 * 60_000;
+
+/**
+ * Why a mount may be released without its host's word: its sandbox's restart
+ * fenced it off a host that could not stop it (boxRestart.ts FENCE), or its
+ * host has been silent past LOST_HOST_RELEASE_MS. Either way the generation
+ * the start opens next fences any later commit from that host, and what it
+ * had not saved is reported lost, never silently merged.
+ */
+export function fencedRelease(f: { restartFenced: boolean; hostState: string | null; hostLastHeartbeat: Date | null }, now = Date.now()):
+  null | 'fenced' | 'host_lost' {
+  // A dead host is never asked (the ask would only wait out its timeout).
+  const silent = !f.hostLastHeartbeat || now - f.hostLastHeartbeat.getTime() > LOST_HOST_RELEASE_MS;
+  if ((f.hostState === 'lost' || f.hostState === 'gone') && silent) return 'host_lost';
+  if (f.restartFenced) return 'fenced';
+  return null;
+}
+
 async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$inferSelect | null, what: string, opts: SettleOpts): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   const now = opts.now ?? Date.now();
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
-  const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  const [sbx] = await db.select({ state: sandboxes.state, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
   // before it re-points the root mount): never a sandbox that runs.
   if (!sbx || !['stopped', 'starting', 'failed-start'].includes(sbx.state)) return 'skipped';
-  if (m.updatedAt && now - new Date(m.updatedAt).getTime() < STRANDED_ROOT_GRACE_MS) return 'skipped';
+  const rs = (sbx.metadata as any)?.restart;
+  const [h] = await db.execute(sql`SELECT state, last_heartbeat AS "lastHeartbeat" FROM hosts WHERE id = ${m.hostId}`) as any[];
+  const force = fencedRelease({
+    restartFenced: !!rs?.fenced && (rs.phase === 'starting' || rs.phase === 'stopping'),
+    hostState: h?.state ?? 'gone',
+    hostLastHeartbeat: h?.lastHeartbeat ? new Date(h.lastHeartbeat) : null,
+  }, now);
+  if (!force && m.updatedAt && now - new Date(m.updatedAt).getTime() < STRANDED_ROOT_GRACE_MS) return 'skipped';
   let st: HostMountStatus | null = null;
-  try {
-    st = await (opts.ask ?? ((h, id) => askHostMountStatus(h, id, opts.waitMs ?? 20_000)))(m.hostId, m.id);
-  } catch (e: any) {
-    console.warn(`[${what}] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
+  if (force !== 'host_lost') {
+    try {
+      st = await (opts.ask ?? ((hid, id) => askHostMountStatus(hid, id, opts.waitMs ?? (force ? 5_000 : 20_000))))(m.hostId, m.id);
+    } catch (e: any) {
+      console.warn(`[${what}] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
+    }
+  }
+  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
+  if (force) {
+    // A fenced host that answers with the mount closed and its writes still
+    // uploading is saving them: those are kept (a start waits for them, as
+    // after any stop). Anything else (no answer, a dead host, a mount still
+    // open under a CH that cannot exit) is released at its last commit.
+    const draining = !!st?.known && !!st.closed && st.clean === false;
+    if (draining) return 'held';
+    return await releaseLost(sandboxId, m, what, same,
+      force === 'host_lost'
+        ? `lost: host ${m.hostId} stopped reporting; changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`
+        : `lost: host ${m.hostId} could not stop the machine and it was moved off it; changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`);
   }
   if (!st) return 'unknown';
-  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
   if (st.known || (st.onDisk?.length ?? 0) > 0) {
     if (st.known && st.closed && st.clean === false && m.state !== 'unflushed') {
       await db.update(volumeMounts).set({
@@ -516,10 +556,22 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
   }
   const lost = `lost: host ${m.hostId} no longer holds this mount (its close never reached the control plane); ` +
     `changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`;
+  return await releaseLost(sandboxId, m, what, same, lost);
+}
+
+/** Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. */
+async function releaseLost(sandboxId: string, m: typeof volumeMounts.$inferSelect, what: string, same: SQL | undefined, lost: string): Promise<'released' | 'skipped'> {
   const done = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: lost, updatedAt: new Date() })
     .where(same).returning({ id: volumeMounts.id });
   if (done.length === 0) return 'skipped'; // it moved meanwhile: the caller looks again
   notifyVol(mountKey(m.id));
+  // The start's repoint clears the mount's error a moment later; the restart
+  // record keeps what was lost, for its data statement (boxRestart.ts).
+  const loss = { mount_path: m.mountPath, saved_at: m.lastCommitAt ? new Date(m.lastCommitAt).toISOString() : null };
+  await db.execute(sql`
+    UPDATE sandboxes SET metadata = jsonb_set(metadata, '{restart,losses}',
+           COALESCE(metadata->'restart'->'losses', '[]'::jsonb) || jsonb_build_array(${JSON.stringify(loss)}::jsonb))
+     WHERE id = ${sandboxId} AND metadata->'restart'->>'phase' IN ('stopping', 'starting')`);
   console.warn(`[${what}] ${sandboxId}: mount ${m.id} released: ${lost}`);
   return 'released';
 }

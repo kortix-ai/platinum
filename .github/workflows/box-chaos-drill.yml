@@ -1,0 +1,149 @@
+name: Box chaos drill — host-side faults (Development, Staging)
+
+# The host half of verify/experience/chaos/run.py: injects one host-side fault
+# under ONE throwaway box and prints what the host did about it, with times.
+# run.py dispatches it, then judges the box from the control plane's side
+# (detection, the restart record, the data statement, `ptxp status`).
+#
+# Cases (each bounded; each leaves the host as it found it):
+#   host_agent_restart  restart platinum-host-agent while the box runs (and,
+#                       with phase=mid_stop, 3 s after its stop starts)
+#   vold_restart        kill -9 vold: its devices are recovered by the next
+#                       daemon (USER_RECOVERY), the guest sees only latency
+#   vold_stall          SIGSTOP vold for `seconds` (a hung block server): the
+#                       guest's I/O stalls, then resumes on SIGCONT
+#   ch_kill             kill -9 the box's cloud-hypervisor (a VMM crash)
+#   cp_partition        drop this host's traffic to the control plane for
+#                       `seconds` (the host goes silent; boxes keep running)
+#   guest_hang_host     SIGSTOP the box's CH vCPU threads (a guest kernel hang
+#                       as the host sees it: CH alive, guest silent)
+#
+# Never Production: the drill breaks a host's daemons on purpose. Only a host
+# listed in the environment's HOSTS variable, and only a sandbox whose jail is
+# on it. The operator (run.py) names a throwaway e2e-chaos box.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Fleet environment
+        type: choice
+        options: [Development, Staging]
+        default: Development
+        required: true
+      host:
+        description: The host's public IP the box runs on
+        required: true
+      sandbox:
+        description: The throwaway sandbox id (sbx_...)
+        required: true
+      case:
+        description: The fault
+        type: choice
+        options: [host_agent_restart, vold_restart, vold_stall, ch_kill, cp_partition, guest_hang_host]
+        required: true
+      seconds:
+        description: How long a stall or partition lasts
+        required: false
+        default: '60'
+
+concurrency:
+  group: box-chaos-drill-${{ inputs.host }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 20
+    steps:
+      - name: Validate and configure host access
+        env:
+          HOST_INPUT: ${{ inputs.host }}
+          SANDBOX_INPUT: ${{ inputs.sandbox }}
+          SECONDS_INPUT: ${{ inputs.seconds }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          [[ "$SANDBOX_INPUT" =~ ^sbx_[0-9A-HJKMNP-TV-Z]{26}$ ]] || { echo "::error::sandbox must look like sbx_01M5..."; exit 1; }
+          [[ "$HOST_INPUT" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "::error::host must be an IPv4 address"; exit 1; }
+          [[ "$SECONDS_INPUT" =~ ^[0-9]{1,3}$ ]] && [ "$SECONDS_INPUT" -le 600 ] || { echo "::error::seconds must be 0..600"; exit 1; }
+          case " $ENVIRONMENT_HOSTS " in *" $HOST_INPUT "*) ;; *) echo "::error::$HOST_INPUT is not in this environment's HOSTS"; exit 1 ;; esac
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          ssh-keyscan -T 10 -t ed25519 "$HOST_INPUT" 2>/dev/null >> ~/.ssh/known_hosts || true
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Inject the fault and record what the host did
+        env:
+          HOST_INPUT: ${{ inputs.host }}
+          SANDBOX_INPUT: ${{ inputs.sandbox }}
+          CASE_INPUT: ${{ inputs.case }}
+          SECONDS_INPUT: ${{ inputs.seconds }}
+        run: |
+          ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 "$HOST_INPUT" \
+            "PT_SBX='$SANDBOX_INPUT' PT_CASE='$CASE_INPUT' PT_SECS='$SECONDS_INPUT' sudo -E bash -s" <<'REMOTE'
+          set -uo pipefail
+          data=$(sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"' | tail -1); data=${data:-/var/platinum/data}
+          jail="$data/vms/$PT_SBX"
+          [ -S "$jail/vsock.sock" ] || { echo "::error::no running VM for $PT_SBX on this host"; exit 1; }
+          ts() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+          # comm and cgroup only: /proc/<pid>/cmdline blocks behind a task in D state.
+          chpid() { for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] && grep -q "$PT_SBX" "$p/cgroup" 2>/dev/null && { echo "${p#/proc/}"; return; }; done; }
+          voldpid() { for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = vold ] && { echo "${p#/proc/}"; return; }; done; }
+          state() {
+            echo "--- $(ts) state"
+            echo "ch_pid=$(chpid) vold_pid=$(voldpid) host_agent=$(systemctl is-active platinum-host-agent 2>/dev/null)"
+            echo "d_state_tasks=$(timeout 10 sh -c 'for t in /proc/[0-9]*/task/[0-9]*; do [ "$(sed "s/.*) //" "$t/stat" 2>/dev/null | cut -d" " -f1)" = D ] && echo x; done' | wc -l)"
+            echo "ublk_devices=$(ls -d /sys/block/ublkb* 2>/dev/null | wc -l)"
+          }
+          state
+          ch0=$(chpid)
+          echo "=== $(ts) inject $PT_CASE"
+          case "$PT_CASE" in
+            host_agent_restart) systemctl restart platinum-host-agent ;;
+            vold_restart) v=$(voldpid); [ -n "$v" ] && kill -9 "$v" ;;
+            vold_stall) v=$(voldpid); kill -STOP "$v"; sleep "$PT_SECS"; kill -CONT "$v" ;;
+            ch_kill) [ -n "$ch0" ] && kill -9 "$ch0" ;;
+            cp_partition)
+              cp=$(sed -n 's#^CONTROL_PLANE_URL=https\?://##p' /etc/platinum/host.env | tr -d '"' | cut -d/ -f1 | tail -1)
+              ips=$(getent ahostsv4 "$cp" | awk '{print $1}' | sort -u)
+              for ip in $ips; do iptables -I OUTPUT -d "$ip" -j DROP -m comment --comment pt-chaos-drill; done
+              trap 'for ip in $ips; do iptables -D OUTPUT -d "$ip" -j DROP -m comment --comment pt-chaos-drill 2>/dev/null; done' EXIT
+              sleep "$PT_SECS"
+              for ip in $ips; do iptables -D OUTPUT -d "$ip" -j DROP -m comment --comment pt-chaos-drill; done
+              trap - EXIT ;;
+            guest_hang_host)
+              # Every vCPU thread stopped: the guest freezes as a hung kernel does,
+              # CH's own threads (vsock, block, API) keep running.
+              for t in /proc/"$ch0"/task/*; do case "$(cat "$t/comm")" in vcpu*) kill -STOP "${t##*/}" 2>/dev/null || true ;; esac; done ;;
+            *) echo "::error::unknown case"; exit 1 ;;
+          esac
+          echo "=== $(ts) injected"
+          # Watch the host's reaction for up to 15 min: CH replaced or gone, the
+          # agent and vold back, D-state tasks drained.
+          end=$(( $(date +%s) + 900 ))
+          last=""
+          while [ "$(date +%s)" -lt "$end" ]; do
+            now="ch=$(chpid) vold=$(voldpid) agent=$(systemctl is-active platinum-host-agent 2>/dev/null)"
+            [ "$now" != "$last" ] && { echo "$(ts) $now"; last=$now; }
+            # A remediated box no longer runs here, or runs under a new CH.
+            c=$(chpid)
+            if [ "$PT_CASE" != guest_hang_host ] && [ -n "$c" ] && [ "$c" != "$ch0" ]; then echo "=== $(ts) new CH $c"; break; fi
+            if [ -z "$c" ] && [ "$PT_CASE" != ch_kill ]; then echo "=== $(ts) CH gone from this host"; break; fi
+            if [ "$PT_CASE" = host_agent_restart ] || [ "$PT_CASE" = vold_restart ] || [ "$PT_CASE" = vold_stall ] || [ "$PT_CASE" = cp_partition ]; then
+              [ "$(systemctl is-active platinum-host-agent)" = active ] && [ -n "$(voldpid)" ] && [ -n "$c" ] && { echo "=== $(ts) host back, box still running (same CH $c)"; break; }
+            fi
+            sleep 2
+          done
+          state
+          echo "journal (since the inject, this sandbox and vold):"
+          timeout 30 journalctl -u platinum-host-agent --since "-16 min" --no-pager -o short-iso 2>/dev/null \
+            | grep -E "$PT_SBX|\[vold\].*(recover|orphan|reap|stuck|dev [0-9]+)|ch_stuck|stopPath|rootVolumeStop" | tail -n 80 || true
+          REMOTE

@@ -31,15 +31,39 @@
 // to its user (`ptxp restart`). The reconciler's invm-ping reaper skips the
 // boxes heal owns, so a live hung VM is never phantom-reaped to failed-start
 // under it.
+//
+// THIS FILE IS THE ONE PLACE THAT DECIDES A BOX'S HEALTH AND ITS REMEDIATION.
+// Every remedy is a step of the same record, so two triggers (a user's
+// restart, the heal, a lost host) never race: requestRestart is idempotent
+// while one is active, `advanceRestart` steps a record at most once at a time
+// in this process, and each DB write is a guarded compare-and-set. The state
+// machine, with every transition bounded in time:
+//
+//   stopping ──host stopped it──────────────▶ starting ──running──▶ done
+//      │  └─host refused (running again)──▶ restop once ─┘    │
+//      │                                                       ├─ 6 refused starts / deadline ─▶ failed (pages)
+//      └─not stopped after STOP_FENCE_S, guest hung or host     │
+//        down──▶ FENCE: the row leaves the host (stopped,       │
+//        billed to now), its stop command is abandoned, and     │
+//        the start goes elsewhere; the root mount's next        │
+//        generation fences any late write from the old host ───┘
+//
+// Triggers: 'user' (POST /:id/restart), 'heal' (a silent guest, healTick),
+// 'host_lost' (its host stopped reporting past the grace: recoverLostHostBoxes).
+// A start onto a host that lists the box in wedgedSandboxes (its last CH could
+// not exit) always goes elsewhere. What the user keeps is the data statement:
+// 'saved', 'crash_consistent' (all that reached the disk), or 'lost' since the
+// last save (a fenced or lost host's unsaved writes), never a guess.
 import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { capabilityLost } from './capabilityLoss';
 import { isRootSandbox } from './vol/rootVolume';
+import { hostReportsWedged } from './wedgedSandbox';
 import type { AuthCtx } from './auth';
 
-export type RestartReason = 'user' | 'heal';
+export type RestartReason = 'user' | 'heal' | 'host_lost';
 export type RestartPhase = 'stopping' | 'starting' | 'done' | 'failed';
 
 /** `metadata.restart`, as stored and as served (GET /v1/sandboxes/:id `.restart`). */
@@ -66,6 +90,12 @@ export interface RestartRecord {
   /** One line for a person. */
   note?: string | null;
   error?: string | null;
+  /** The stop never finished and the box was taken off its host (see FENCE above). */
+  fenced?: boolean;
+  /** Mounts released without their last writes (a fenced or lost host): where, and the last save kept. */
+  losses?: Array<{ mount_path: string; saved_at: string | null }>;
+  /** What the host said the stop kept ('saved' | 'crash_consistent'), when it said. */
+  host_saved?: string | null;
 }
 
 const env = (k: string, d: number) => {
@@ -83,6 +113,8 @@ export const HEAL_GAP_S = () => env('PT_BOX_HEAL_GAP_S', 1800);
 export const HEAL_MAX_PER_DAY = () => env('PT_BOX_HEAL_MAX_PER_DAY', 3);
 /** A restart that has not finished in this long failed (it pages). */
 export const RESTART_DEADLINE_S = () => env('PT_BOX_RESTART_DEADLINE_S', 1200);
+/** A stop of a hung guest (or on a host that stopped reporting) still going after this is fenced. */
+export const STOP_FENCE_S = () => env('PT_BOX_STOP_FENCE_S', 180);
 /** Heal on unless PT_BOX_HEAL=0. */
 export const healEnabled = () => process.env.PT_BOX_HEAL !== '0';
 
@@ -156,16 +188,30 @@ export type RestartStep =
   | { do: 'wait' }
   | { do: 'start' }
   | { do: 'restop' }
+  | { do: 'fence'; why: string }
   | { do: 'done' }
   | { do: 'fail'; error: string };
 
+/** What the step knows about the box's host. */
+export interface HostFacts {
+  /** The host has not reported for longer than a heartbeat gap (it cannot complete the stop). */
+  down?: boolean;
+}
+
 /** What a restart in `r` does next, the row being in `state`. */
-export function restartStep(r: RestartRecord, state: string, now = Date.now()): RestartStep {
+export function restartStep(r: RestartRecord, state: string, now = Date.now(), host: HostFacts = {}): RestartStep {
   if (!isActive(r)) return { do: 'wait' };
   if (now - Date.parse(r.requested_at) > RESTART_DEADLINE_S() * 1000) return { do: 'fail', error: `did not finish within ${Math.round(RESTART_DEADLINE_S() / 60)} min (state ${state})` };
   if (state === 'deleted' || state === 'lost') return { do: 'fail', error: `the machine is ${state}` };
   if (r.phase === 'stopping') {
     if (state === 'stopped' || state === 'failed-start') return { do: 'start' };
+    // A stop that cannot finish: the guest is hung and the host's own bounded
+    // stop did not end it (a CH that cannot exit), or the host stopped
+    // reporting. Waiting is all the old path did, for the whole deadline.
+    if ((state === 'stopping' || state === 'running') && (r.hung || host.down)
+        && now - Date.parse(r.requested_at) > STOP_FENCE_S() * 1000) {
+      return { do: 'fence', why: host.down ? 'its host stopped reporting' : `its host did not stop it within ${STOP_FENCE_S()} s` };
+    }
     // The host answered the stop with an error and left it running: once more.
     if (state === 'running') return r.attempts < 1 ? { do: 'restop' } : { do: 'fail', error: 'the host could not stop it' };
     return { do: 'wait' };
@@ -183,13 +229,18 @@ export function restartStep(r: RestartRecord, state: string, now = Date.now()): 
  * everything on the disk is kept, and a hung guest's restart is
  * crash-consistent (what was only in its memory is gone).
  */
-export function dataStatement(r: Pick<RestartRecord, 'hung' | 'hung_since'>, mounts: Array<{ error: string | null; lastCommitAt: Date | string | null }>): Pick<RestartRecord, 'data' | 'saved_at' | 'note'> {
-  const lost = mounts.filter((m) => /^lost\b/i.test(m.error ?? ''));
+export function dataStatement(r: Pick<RestartRecord, 'hung' | 'hung_since'> & Partial<Pick<RestartRecord, 'losses' | 'host_saved'>>, mounts: Array<{ error: string | null; lastCommitAt: Date | string | null }>): Pick<RestartRecord, 'data' | 'saved_at' | 'note'> {
+  // A release is recorded on the record when it happens (the start's repoint
+  // clears the mount's error right after), and read from the mounts too.
+  const lost = [
+    ...mounts.filter((m) => /^lost\b/i.test(m.error ?? '')).map((m) => ({ saved_at: m.lastCommitAt ? new Date(m.lastCommitAt).toISOString() : null })),
+    ...(r.losses ?? []),
+  ];
   if (lost.length) {
-    const at = lost.map((m) => (m.lastCommitAt ? new Date(m.lastCommitAt).toISOString() : null)).filter(Boolean).sort()[0] ?? null;
+    const at = lost.map((m) => m.saved_at).filter(Boolean).sort()[0] ?? null;
     return { data: 'lost', saved_at: at, note: `changes after ${at ? at.slice(11, 19) + ' UTC' : 'the last save'} could not be saved; the disk is as it was then` };
   }
-  if (r.hung) {
+  if (r.hung || r.host_saved === 'crash_consistent') {
     const since = r.hung_since ? ` (it stopped answering at ${r.hung_since.slice(11, 16)} UTC)` : '';
     return { data: 'crash_consistent', saved_at: null, note: `everything written to disk is kept; running programs, and writes still in its memory${since}, are gone` };
   }
@@ -249,7 +300,7 @@ export async function requestRestart(
   };
   if (sbx.state === 'running') {
     if (!sbx.hostId) throw new RestartRefused(409, 'invalid_state', 'the machine has no host');
-    const cmd = await claimAndEnqueueSandboxStop(db, { sandboxId: sbx.id, hostId: sbx.hostId });
+    const cmd = await claimAndEnqueueSandboxStop(db, { sandboxId: sbx.id, hostId: sbx.hostId, hints: { guestHung: hung } });
     if (!cmd) {
       // A stop is going on already: the restart follows it.
       const [now] = (await db.execute(sql`SELECT state FROM ${sandboxes} WHERE id = ${sbx.id}`)) as any[];
@@ -296,23 +347,35 @@ export async function advanceRestart(id: string): Promise<RestartRecord | null> 
   }
   driving.add(id);
   try {
-    const [row] = (await db.execute(sql`SELECT id, org_id, state, host_id, metadata, deleted_at FROM ${sandboxes} WHERE id = ${id}`)) as any[];
+    const [row] = (await db.execute(sql`
+      SELECT s.id, s.org_id, s.created_by, s.state, s.host_id, s.metadata, s.deleted_at, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+             h.state AS host_state, h.metadata AS host_metadata,
+             (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - (${HOST_DOWN_S} || ' seconds')::interval) AS host_down
+        FROM ${sandboxes} s LEFT JOIN hosts h ON h.id = s.host_id
+       WHERE s.id = ${id}`)) as any[];
     if (!row) return null;
     const r = restartOf(row.metadata);
     if (!r || !isActive(r)) return r;
     const state = row.deleted_at ? 'deleted' : String(row.state);
-    const step = restartStep(r, state);
+    const step = restartStep(r, state, Date.now(), { down: !!row.host_id && (!!row.host_down || row.host_state === 'lost') });
     switch (step.do) {
       case 'wait':
         return r;
+      case 'fence':
+        return await fence(id, row, r, step.why);
       case 'restop': {
-        if (row.host_id) await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: row.host_id });
+        if (row.host_id) await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: row.host_id, hints: { guestHung: r.hung } });
         const next = { ...r, attempts: r.attempts + 1 };
         await setRestart(id, next);
         return next;
       }
       case 'start': {
         const next: RestartRecord = { ...r, phase: 'starting', attempts: r.attempts + 1 };
+        // Its last host still holds a CH of it that could not exit (it lists
+        // the box as wedged): that host keeps its tap and address, so the
+        // start goes elsewhere. The root mount moves with it at head.
+        if (!next.move && hostReportsWedged({ metadata: row.host_metadata }, id)) next.move = true;
+        if (!next.host_saved) next.host_saved = await stopSaved(id);
         await setRestart(id, next);
         const s = await startOnce({ id, orgId: row.org_id }, next.move);
         if (s.status < 300) return next;
@@ -336,6 +399,55 @@ export async function advanceRestart(id: string): Promise<RestartRecord | null> 
   } finally {
     driving.delete(id);
   }
+}
+
+/** A heartbeat older than this is a host that cannot be waited on. */
+const HOST_DOWN_S = 120;
+
+/** What the last finished stop of `id` reported it kept (the host's result.saved). */
+async function stopSaved(id: string): Promise<string | null> {
+  const [c] = (await db.execute(sql`
+    SELECT result->>'saved' AS saved FROM host_commands
+     WHERE sandbox_id = ${id} AND op = 'sandbox.stop' AND status = 'done'
+     ORDER BY created_at DESC LIMIT 1`)) as any[];
+  return c?.saved ?? null;
+}
+
+/**
+ * FENCE: a restart whose stop cannot finish takes the box off its host. One
+ * guarded statement moves the row from that host's stopping/running to
+ * stopped (so a late completion of the old stop is no longer the row's: the
+ * completion path requires the row to be 'stopping' on that host), billed to
+ * now; the old stop command is abandoned; the restart goes on elsewhere. Its
+ * root and work mounts are released by the start (rootVolume.ts settles a
+ * fenced restart's mounts without the host's answer), and the generation the
+ * start opens fences any commit the old host still makes. The old host's
+ * heartbeat then lists the box as no longer its own, and it reaps whatever it
+ * can of the old VM.
+ */
+async function fence(id: string, row: any, r: RestartRecord, why: string): Promise<RestartRecord> {
+  const moved = (await db.execute(sql`
+    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${id})
+    UPDATE ${sandboxes} SET state = 'stopped', stopped_at = NOW(),
+           error_message = ${`restart: ${why}; taken off host ${row.host_id}`}
+     WHERE id = ${id} AND host_id = ${row.host_id} AND state IN ('stopping', 'running', 'starting', 'resuming') AND deleted_at IS NULL
+    RETURNING stopped_at, (SELECT state FROM prev) AS prev_state`)) as any[];
+  if (!moved.length) return r; // it moved meanwhile: the next step sees where
+  const { finalizeInterval, isComputeState } = await import('./billingFinalize');
+  await finalizeInterval({
+    spec: { sandboxId: id, orgId: row.org_id, userId: row.created_by ?? null, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb },
+    endAt: new Date(moved[0].stopped_at), computeUntil: isComputeState(moved[0].prev_state), terminal: false,
+  }).catch((e: any) => console.warn(`[restart] ${id}: fence billing: ${e?.message ?? e}`));
+  const { releaseCapacity } = await import('./scheduler');
+  await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+  await db.execute(sql`
+    UPDATE host_commands SET status = 'failed', attempts = max_attempts, finished_at = NOW(), error_message = ${`fenced: ${why}`}
+     WHERE sandbox_id = ${id} AND op = 'sandbox.stop' AND status IN ('pending', 'in_progress')`);
+  const next: RestartRecord = { ...r, phase: 'starting', move: true, fenced: true, hung: true };
+  await setRestart(id, next);
+  capabilityLost('ptxp.box.fenced', `${id}'s restart could not stop it on ${row.host_id} (${why}); it was taken off that host and starts elsewhere. Writes not saved by then are reported lost on its restart record. TRIAGE: host-diagnostics.yml hosts=<ip of ${row.host_id}> sandbox=${id}; look for a CH stuck exiting (chStuckExits) or a dead host.`, { sandboxId: id, hostId: row.host_id, why }, 'error');
+  console.warn(`[restart] ${id}: fenced off ${row.host_id}: ${why}`);
+  return next;
 }
 
 async function finish(id: string, row: any, r: RestartRecord, step: { do: 'done' } | { do: 'fail'; error: string }): Promise<RestartRecord> {
@@ -434,4 +546,49 @@ export function publicRestartFields(row: { state?: string; metadata?: unknown })
     heal_after_s: heals ? HEAL_AFTER_S() : null,
     heal_after_storm_s: heals ? HEAL_AFTER_STORM_S() : null,
   };
+}
+
+/**
+ * HOST LOSS. A PTXP box on a root volume whose host has stopped reporting for
+ * longer than `graceMs` (the reconciler's HOST_LOST_GRACE_MS) comes back on
+ * another host by itself, with the same volumes: it is fenced off the dead
+ * host (stopped, billed to now) and its restart record (reason 'host_lost')
+ * starts it elsewhere at its volumes' last commits. RPO: what the volumes had
+ * not committed when the host died (the root disk's cadence, about a minute;
+ * the work volume's ≤ 60 s); the record's data statement says since when.
+ * Runs before the generic host-loss pass, which would otherwise leave such a
+ * box failed-start for good (its mounts read busy on a host that never answers).
+ */
+export async function recoverLostHostBoxes(graceMs: number, scope: SQL = sql`TRUE`, opts: { kick?: boolean } = {}): Promise<number> {
+  const rows = (await db.execute(sql`
+    SELECT s.id, s.org_id, s.created_by, s.state, s.host_id, s.metadata, s.started_at AS "startedAt", s.cpu, s.ram_mb, s.disk_gb, s.gpus
+      FROM ${sandboxes} s JOIN hosts h ON h.id = s.host_id
+     WHERE s.state IN ('running', 'starting', 'resuming', 'stopping')
+       AND s.deleted_at IS NULL
+       AND s.metadata->>'pt.experience' = 'box'
+       AND h.state = 'lost'
+       AND h.last_heartbeat < NOW() - (${Math.round(graceMs / 1000)} || ' seconds')::interval
+       AND EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)
+       AND ${scope}
+     LIMIT 50
+  `)) as any[];
+  let n = 0;
+  for (const row of rows) {
+    const cur = restartOf(row.metadata);
+    // A restart already going on: its own step fences it (host.down).
+    if (isActive(cur)) continue;
+    const agent = row.metadata?.agent;
+    const rec: RestartRecord = {
+      id: `rst_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      reason: 'host_lost', phase: 'stopping', requested_at: iso(), move: true, hung: true,
+      hung_since: agent?.at ?? null, host_from: row.host_id, attempts: 0,
+    };
+    await setRestart(row.id, rec);
+    const next = await fence(row.id, row, rec, 'its host stopped reporting');
+    if (next.fenced) {
+      n++;
+      if (opts.kick !== false) void advanceRestart(row.id).catch((e) => console.warn(`[restart] ${row.id}: ${e?.message ?? e}`));
+    }
+  }
+  return n;
 }

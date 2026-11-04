@@ -38,7 +38,7 @@ import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
-import { advanceRestarts, healEnabled, healTick } from './boxRestart';
+import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
@@ -1748,6 +1748,11 @@ async function cycle(): Promise<void> {
     RETURNING id`);
   if ((stuckMig as any[]).length) console.warn(`[reconciler] swept ${(stuckMig as any[]).length} stuck 'migrating' row(s) → stopped (orphaned mid-migrate)`);
 
+  // 1.49) A PTXP box on a lost host comes back elsewhere with its volumes
+  // (boxRestart.ts recoverLostHostBoxes), before the generic pass below would
+  // leave it failed-start behind mounts its dead host can never release.
+  try { await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
+  catch (e: any) { console.warn(`[reconciler] lost-host boxes: ${e?.message ?? e}`); }
   // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
   await reconcileLostHostSandboxes();
 

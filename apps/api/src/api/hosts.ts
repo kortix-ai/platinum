@@ -664,6 +664,19 @@ const HeartbeatBody = z.object({
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
+  // Cloud Hypervisors the agent killed (or found dying) that have not finished
+  // exiting after 60 s: a task in uninterruptible I/O holds them (prod .126,
+  // 2026-10-30: io_uring workers in submit_bio_wait on a ublk device whose
+  // server had stopped answering; days, until vold's orphan reaper). Their box
+  // is listed in wedgedSandboxes too, so a start goes elsewhere; this is the
+  // detail for the alert and the admin view. Malformed is dropped.
+  chStuckExits: z.array(z.object({
+    sandboxId: z.string().max(64),
+    pid: z.number().int().nonnegative(),
+    since: z.string().max(40),
+    wchan: z.string().max(64).transform((v) => sanitizeGuestText(v, 64)),
+    threadsInD: z.number().int().nonnegative(),
+  })).max(200).optional().catch(undefined),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
@@ -2027,6 +2040,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
+      // Same delete: a CH that finally exited leaves the list.
+      {
+        const prev = new Set(((md.chStuckExits as any[]) ?? []).map((e: any) => e?.pid));
+        if (body.chStuckExits?.length) {
+          md.chStuckExits = body.chStuckExits;
+          for (const e of body.chStuckExits) {
+            if (prev.has(e.pid)) continue;
+            recordHostEvent({
+              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'error',
+              message: `cloud-hypervisor pid ${e.pid} has not exited since ${e.since} (${e.threadsInD} threads in D, wchan ${e.wchan}); its box starts elsewhere`,
+              context: e, dedupeWithinMinutes: 24 * 60,
+            });
+          }
+        } else delete md.chStuckExits;
+      }
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
       // Written under the name the cordon reads (reconciler.ts). The last time

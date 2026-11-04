@@ -110,6 +110,22 @@ describe('restartStep', () => {
     expect(restartStep(rec(), 'deleted', NOW)).toMatchObject({ do: 'fail' });
   });
 
+  test('a hung guest whose stop has not finished after STOP_FENCE_S is fenced, never waited on for the whole deadline', () => {
+    const r = rec({ hung: true, requested_at: ago(181) });
+    expect(restartStep(r, 'stopping', NOW)).toMatchObject({ do: 'fence' });
+    // Before the fence time: still the host's stop.
+    expect(restartStep(rec({ hung: true, requested_at: ago(60) }), 'stopping', NOW)).toEqual({ do: 'wait' });
+    // An answering guest's stop is the host's to finish: no fence.
+    expect(restartStep(rec({ hung: false, requested_at: ago(181) }), 'stopping', NOW)).toEqual({ do: 'wait' });
+  });
+
+  test('a host that stopped reporting is fenced even for an answering guest', () => {
+    expect(restartStep(rec({ hung: false, requested_at: ago(181) }), 'stopping', NOW, { down: true }))
+      .toMatchObject({ do: 'fence', why: 'its host stopped reporting' });
+    // Already stopped: started, whatever the host does.
+    expect(restartStep(rec({ requested_at: ago(181) }), 'stopped', NOW, { down: true })).toEqual({ do: 'start' });
+  });
+
   test('a finished restart does nothing', () => {
     expect(restartStep(rec({ phase: 'done' }), 'running', NOW)).toEqual({ do: 'wait' });
     expect(restartStep(rec({ phase: 'failed' }), 'stopped', NOW)).toEqual({ do: 'wait' });
@@ -133,6 +149,18 @@ describe('dataStatement', () => {
       { error: 'lost: the host no longer holds them; changes not saved by then are gone', lastCommitAt: '2026-11-04T03:48:30Z' },
     ]);
     expect(d).toEqual({ data: 'lost', saved_at: '2026-11-04T03:48:30.000Z', note: 'changes after 03:48:30 UTC could not be saved; the disk is as it was then' });
+  });
+});
+
+describe('dataStatement after a fence or a lost host', () => {
+  test('a loss recorded on the record (the mount error is gone after the repoint) is reported with its last save', () => {
+    const d = dataStatement({ hung: true, hung_since: null, losses: [{ mount_path: '/', saved_at: '2026-11-04T03:47:00.000Z' }, { mount_path: '/work', saved_at: '2026-11-04T03:47:40.000Z' }] },
+      [{ error: null, lastCommitAt: ago(1) }]);
+    expect(d).toMatchObject({ data: 'lost', saved_at: '2026-11-04T03:47:00.000Z' });
+  });
+
+  test("the host's own word that its stop was crash-consistent is the statement, even when the CP thought the guest answered", () => {
+    expect(dataStatement({ hung: false, hung_since: null, host_saved: 'crash_consistent' }, []).data).toBe('crash_consistent');
   });
 });
 

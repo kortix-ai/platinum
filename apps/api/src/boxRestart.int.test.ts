@@ -158,3 +158,67 @@ dbTest('a box healed recently is not healed again: it pages once and leaves it t
   expect(r.metadata.healExhaustedAt).toBeTruthy();
   expect(await stops(id)).toBe(0);
 });
+
+// ── fence, host loss, release (the stop that cannot finish) ────────────────
+
+import { recoverLostHostBoxes } from './boxRestart';
+import { settleStrandedRootMount } from './vol/rootVolume';
+
+dbTest('a hung box whose stop has not finished after STOP_FENCE_S is fenced off its host: stopped, its stop abandoned, the start goes elsewhere', async () => {
+  const id = await box({ silentS: 400 });
+  await requestRestart(await row(id), { reason: 'heal' });
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
+  // The host is told the guest is hung: no sync, no freeze, kill first.
+  expect((cmd as any).payload.guestHung).toBe(true);
+  // The host never finishes it (a CH that cannot exit).
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{restart,requested_at}', to_jsonb((now() - interval '200 seconds')::text)) WHERE id = ${id}`;
+  const r = await advanceRestart(id);
+  expect(r).toMatchObject({ phase: 'starting', fenced: true, move: true });
+  const after = await row(id);
+  expect(after.state).toBe('stopped');
+  const [c] = await pg`SELECT status, error_message FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
+  expect((c as any).status).toBe('failed');
+  expect((c as any).error_message).toContain('fenced');
+});
+
+dbTest("a fenced restart's root mount is released at its last commit without waiting for the host, and the loss is on the record", async () => {
+  const id = await box({ silentS: 400 });
+  await pg`UPDATE sandboxes SET state = 'stopped', metadata = metadata || jsonb_build_object('restart', jsonb_build_object('id','rst_t','phase','starting','fenced',true,'reason','heal','hung',true,'requested_at',now()::text,'attempts',0,'move',true))
+           WHERE id = ${id}`;
+  // The old host still holds the mount open (its CH cannot exit).
+  const res = await settleStrandedRootMount(id, { ask: async () => ({ known: true, closed: false }) });
+  expect(res).toBe('released');
+  const [m] = await pg`SELECT state, error FROM volume_mounts WHERE sandbox_id = ${id} AND mount_path = '/'`;
+  expect((m as any).state).toBe('parked');
+  expect((m as any).error).toMatch(/^lost: host .* could not stop the machine/);
+  expect(restartOf((await row(id)).metadata)?.losses?.[0]?.mount_path).toBe('/');
+});
+
+dbTest('a fenced host that is still uploading the closed mount keeps it: those writes are saved, not dropped', async () => {
+  const id = await box({ silentS: 400 });
+  await pg`UPDATE sandboxes SET state = 'stopped', metadata = metadata || jsonb_build_object('restart', jsonb_build_object('id','rst_t','phase','starting','fenced',true,'reason','heal','hung',true,'requested_at',now()::text,'attempts',0,'move',true))
+           WHERE id = ${id}`;
+  expect(await settleStrandedRootMount(id, { ask: async () => ({ known: true, closed: true, clean: false }) })).toBe('held');
+});
+
+dbTest('a PTXP box on a lost host comes back elsewhere by itself; a non-PTXP one is left to the generic failover', async () => {
+  const dead = await makeHost(pg, { state: 'lost' });
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '20 minutes' WHERE id = ${dead}`;
+  const ptxp = await box({});
+  const plain = await box({ ptxp: false });
+  await pg`UPDATE sandboxes SET host_id = ${dead} WHERE id IN (${ptxp}, ${plain})`;
+  await pg`UPDATE volume_mounts SET host_id = ${dead} WHERE sandbox_id IN (${ptxp}, ${plain})`;
+  const n = await recoverLostHostBoxes(10 * 60_000, undefined, { kick: false });
+  expect(n).toBeGreaterThanOrEqual(1);
+  const p = await row(ptxp);
+  expect(p.state).toBe('stopped');
+  expect(restartOf(p.metadata)).toMatchObject({ reason: 'host_lost', phase: 'starting', fenced: true, move: true, host_from: dead });
+  expect((await row(plain)).state).toBe('running');
+  // Its mount on the dead host is released without asking it.
+  let asked = false;
+  expect(await settleStrandedRootMount(ptxp, { ask: async () => { asked = true; return null; } })).toBe('released');
+  expect(asked).toBe(false);
+  await pg`UPDATE sandboxes SET host_id = ${host} WHERE id IN (${ptxp}, ${plain})`;
+  await pg`UPDATE volume_mounts SET host_id = ${host} WHERE sandbox_id IN (${ptxp}, ${plain})`;
+  await pg`DELETE FROM hosts WHERE id = ${dead}`;
+});
