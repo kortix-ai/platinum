@@ -5596,21 +5596,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //   - root_disk: whether a box booting from a volume is saving its disk
     //     (vol/rootDisk.ts) — a disk that stopped saving must be loud here
     //   - scratch_disk: the never-saved local disk at /scratch, if any (scratchDisk.ts)
-    const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk] = await Promise.all([
+    //   - the template's floor for live_resize (running boxes only). It needs
+    //     only the row above; read after the others it was a round trip of its
+    //     own on every GET of a running box (cp-roundtrips get 4 -> 3), the
+    //     read clients poll most (prod 2026-11-04: ~6/s, p50 64 ms).
+    const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, [tplMin]] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
       volV1Enabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
       scratchDiskFor(sbx as any),
       safeWorkDisk(sbx.id),
+      sbx.templateId && (sbx as any).state === 'running'
+        ? db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
+        : Promise.resolve([]),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
     // live_resize: what this running box can change to without a restart
     // (liveResize.ts liveResizeView), or null when that is not known.
     const { liveResizeView } = await import('../liveResize');
-    const [tplMin] = sbx.templateId && (sbx as any).state === 'running'
-      ? await db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
-      : [];
     const live = liveResizeView(fresh as any, Date.now(), liveLimits(fresh as any, !!rootDisk, tplMin ?? null));
     const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk, live_resize: live };
     return c.json(mounts === false ? { ...body, mounts_unavailable: true } : mounts ? { ...body, volume_mounts: mounts } : body);

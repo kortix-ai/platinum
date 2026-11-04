@@ -617,6 +617,23 @@ async function startOnce(label: string, t: Tenant, id: string): Promise<Result> 
   return r;
 }
 
+/** A running sandbox on HOST: GET /v1/sandboxes/:id is the read clients poll most (prod 2026-11-04: ~6/s). */
+async function runningSandbox(t: Tenant): Promise<string> {
+  const id = await stoppedSandbox(t);
+  await pg`UPDATE sandboxes SET state = 'running', started_at = ${new Date(Date.now() - 60_000)}, stopped_at = NULL WHERE id = ${id}`;
+  return id;
+}
+
+async function getOnce(label: string, t: Tenant, id: string): Promise<Result> {
+  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}`, { headers: headers(t) }));
+  const problems: string[] = [];
+  if (r.status !== 200) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (r.body?.id !== id || r.body?.state !== 'running') problems.push(`answered ${r.body?.id}/${r.body?.state}`);
+  if (!r.body || !('live_resize' in r.body)) problems.push('no live_resize field in the answer');
+  fail(label, problems);
+  return r;
+}
+
 async function createOnce(label: string, t: Tenant): Promise<Result> {
   await resetHost();
   const r = await traced(label, () => api.request('/v1/sandboxes', {
@@ -708,23 +725,24 @@ async function createSubpathMountsOnce(label: string, t: Tenant): Promise<Result
   return r;
 }
 
-type Kind = 'start' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
+type Kind = 'start' | 'get' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
-  kind === 'start' ? startOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+  kind === 'start' ? startOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
     : kind === 'create_mounts_subpath' ? createSubpathMountsOnce(label, t)
     : createMountsOnce(label, t, kind === 'create_mounts_opt');
 
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const sbx = kind === 'start' ? await stoppedSandbox(me) : '';
+  const fixture = (t: Tenant) => kind === 'start' ? stoppedSandbox(t) : kind === 'get' ? runningSandbox(t) : Promise.resolve('');
+  const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.
-  await once(kind, `${label}/previous`, me, kind === 'start' ? await stoppedSandbox(me) : '');
+  await once(kind, `${label}/previous`, me, await fixture(me));
   clockShift += GAP_MS;
   // Somebody else's identical request in between: process-wide caches are warm.
   const other = await freshTenant();
-  await once(kind, `${label}/other-org`, other, kind === 'start' ? await stoppedSandbox(other) : '');
+  await once(kind, `${label}/other-org`, other, await fixture(other));
   return once(kind, label, me, sbx);
 }
 
@@ -752,7 +770,7 @@ try {
   const t0 = performance.now();
   const out: string[] = [];
   const only = (process.env.CPRT_ONLY ?? '').split(',').filter(Boolean);
-  for (const kind of (['start', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
+  for (const kind of (['start', 'get', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
