@@ -119,3 +119,7 @@ Schema changes must be backward compatible and applied before the code that read
 - [Guides](https://sandbox.platinum.dev/guides/): one page per feature, in TypeScript and Python.
 - [Deployment](https://sandbox.platinum.dev/deployment/): upgrades, backups and running in production.
 - [Security](SECURITY.md): the threat model and how to report a vulnerability.
+
+## License
+
+Platinum is available under the [Elastic License 2.0](LICENSE): you can read, modify and self-host it, but not offer it to others as a hosted service. The SDKs, CLI and MCP server in `packages/` are MIT.
