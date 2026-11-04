@@ -80,16 +80,46 @@ ssh -i ~/.ssh/pt-hosts-operator ubuntu@<public ip>
    ```
    `proxy_reachable` turns `true` within 30 s. Open item: let `setup-vsock-rpc.sh` take the CP
    private IP so no host needs this by hand.
-7. **Regional cache** — `POST /v1/admin/hosts/<host id>/regional-cache {"enabled":true}`.
+7. **Host kernel** — after the reboot, `uname -r` must be the fleet's pinned kernel
+   (`6.8.0-88-generic`, `PIN_KVER` in `infra/pin-host-kernel.sh`). Ubuntu removed it from
+   the apt archive; before platinum PR "kernel pin from Launchpad" the script then pinned the
+   running kernel (node-7: `6.8.0-146-generic`). Such a host is `ready`, reachable and never
+   placed on: the scheduler's guest-kernel gate refuses every template built for
+   6.8.0-88, and an admin migrate answers `guest-kernel migration refused`. Fix on the host:
+   `sudo PIN_KVER=6.8.0-88-generic bash /opt/platinum/infra/pin-host-kernel.sh` (it now
+   fetches `linux-{modules,image,modules-extra}-6.8.0-88-generic_6.8.0-88.89` from Launchpad),
+   then reboot while the host is empty (~15 min).
+   The **guest** kernel is a second, separate file: `/var/platinum/data/templates/_kernel/vmlinux`,
+   staged by `install.sh` step 4b. When the CP bundle carries no `vmlinux`, older installers
+   staged `uname -r` (6.8.0-146 on node-7), and the CP keeps refusing the host after the host
+   kernel is fixed. Check: `sudo bash -c '. /opt/platinum/infra/scripts/kernel-lib.sh;
+   pt_guest_kver /var/platinum/data/templates/_kernel/vmlinux'`. Fix, with 0 VMs on the host:
+   ```bash
+   sudo systemctl stop platinum-host-agent
+   sudo PT_GUEST_KVER=6.8.0-88-generic PT_GUEST_KERNEL_RESTAGE=1 \
+     bash /opt/platinum/infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+   sudo systemctl start platinum-host-agent   # self-test names kmod-6.8.0-88-generic-*.sqfs
+   ```
+   The installer now stages the GRUB-pinned kernel in that fallback.
+8. **Regional cache** — `POST /v1/admin/hosts/<host id>/regional-cache {"enabled":true}`.
    It is a per-host admin toggle, off on a new host.
-8. **Fleet config** — add the public IP to the Production environment variable `HOSTS`
-   (`gh variable set HOSTS --env Production --body "<old list> <ip>"`), so
-   `deploy-hosts.yml` rolls the host with the rest.
-9. **Verify** with `GET /v1/admin/hosts`: `state` `ready`; `cpu_total` = physical cores × 5
+9. **Fleet config and first roll** — add the public IP to the Production environment variable
+   `HOSTS` (`gh variable set HOSTS --env Production --body "<old list> <ip>"`), so
+   `deploy-hosts.yml` rolls the host with the rest. Then roll the new host once:
+   `gh workflow run deploy-hosts.yml --ref prod -f environment=Production -f hosts=<ip>`.
+   **`install.sh` alone leaves the host unplaceable.** It does not ship `/usr/local/bin/pt-volfs`,
+   so the agent reports `vol_v` 0 (`juicefs_volume_v`, `shared_volume_v` 0 too) and the
+   scheduler skips it, although `state` is `ready` and `proxy_reachable` is true. The roll
+   installs the volume helper and the rest of the fleet build.
+10. **Verify** with `GET /v1/admin/hosts`: `state` `ready`; `cpu_total` = physical cores × 5
    (node-7: 64 × 5 = 320); `family` equal to the pool (`amd-siena-eu-west`); `internal_ip`
-   set; `proxy_reachable` true; `regional_cache_enabled` true; `sealing_state` `trusted`;
-   `sandbox_count` above 0 once demand arrives. `GET /internal/admin/capacity-plan.json`:
+   set; `proxy_reachable` true; `regional_cache_enabled` true; `sealing_state` `trusted`; `vol_v`, `juicefs_volume_v`, `shared_volume_v` equal to the other hosts;
+   `sandbox_count` above 0 once demand arrives. A new host has no templates and no warm
+   snapshots, and the scheduler ranks locality first, so organic placement can take hours.
+   Prove placement directly: create a small `pt-base` sandbox, `POST
+   /v1/sandboxes/<id>/migrate {"target_host_id":"<new host id>"}` (admin token), run a
+   command in it, delete it. `GET /internal/admin/capacity-plan.json`:
    pool supply up by the host's RAM × `overcommit.ram_alloc_ratio` (node-7: +566 GB × 1.3).
-10. **Org caps** — the sum of `limits.org_overrides` caps must stay at or below region supply
+11. **Org caps** — the sum of `limits.org_overrides` caps must stay at or below region supply
     (see the learnings entry on internal fleets in the suna repo). Raise the org that is
     capped with `PATCH /internal/admin/org-overrides/<org id> {"set":{…}}`.

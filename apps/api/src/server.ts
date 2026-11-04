@@ -1077,7 +1077,17 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
   fi
 else
   echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
-  bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  # 01-bootstrap.sh pinned the host kernel (pin-host-kernel.sh sets GRUB_DEFAULT),
+  # but this install still runs the image's newer kernel until the reboot below.
+  # Stage the PINNED kernel, not uname -r: a guest kernel off the fleet's makes
+  # the scheduler's guest-kernel gate refuse this host every template (node-7,
+  # 2026-11-04: staged 6.8.0-146, ready and never placed on).
+  PINNED_KVER=\$(sed -n 's/^GRUB_DEFAULT=".*with Linux \\(.*\\)"\$/\\1/p' /etc/default/grub 2>/dev/null)
+  if [ -n "\$PINNED_KVER" ] && [ -e "/boot/vmlinuz-\$PINNED_KVER" ]; then
+    PT_GUEST_KVER="\$PINNED_KVER" bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  else
+    bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  fi
 fi
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
