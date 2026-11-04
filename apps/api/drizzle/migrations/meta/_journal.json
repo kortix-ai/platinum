@@ -1128,6 +1128,13 @@
       "when": 1793669450586,
       "tag": "0169_pool_admit_one_snapshot",
       "breakpoints": true
+    },
+    {
+      "idx": 170,
+      "version": "7",
+      "when": 1793802995535,
+      "tag": "0170_sandboxes_autovacuum",
+      "breakpoints": true
     }
   ]
 }
