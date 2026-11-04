@@ -95,7 +95,7 @@ import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -3800,6 +3800,10 @@ const HEALTH_INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2,
  * fails and keeps the old colour — both of which are what a misconfiguration
  * should look like.
  */
+// The public status page's 10-minute sections, loaded before the first request
+// (the health port reports `status_warm`, and cp-swap waits for it).
+void warmStatusCaches();
+
 if (healthPort > 0) {
   if (healthPort === port) {
     console.error(
@@ -3828,7 +3832,7 @@ if (healthPort > 0) {
         };
         try { await sql`select 1`; }
         catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
-        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
+        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version, status_warm: statusWarm() });
       },
     });
   } catch (e: any) {

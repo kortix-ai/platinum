@@ -11,7 +11,9 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate, cleanupOrg } from './test/factories';
-import { queryPerformance } from './status';
+import { queryPerformance, performanceSql } from './status';
+import { db } from './db/client';
+import { sql } from 'drizzle-orm';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let host = '', org = '', tpl = '', sbx = '', warm = '', madeWarmOrg = false;
@@ -110,4 +112,21 @@ dbTest('create, resume and stop median per bucket, successful user commands only
   // The root-disk-only create (50 s) and the start after the detach (60 s) are not.
   expect(point('create_volume')?.median_s).toBe(2);
   expect(point('resume_volume')?.median_s).toBe(3);
+});
+
+// Prod 2026-11-04: `sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = warm)`
+// stopped fitting in work_mem as the warm pool's sandboxes piled up; Postgres then
+// rescans that subquery for every command, the query ran past the 30 s
+// statement_timeout and /status.json served `performance: null` (every prod
+// deploy's smoke failed on it). With work_mem at its floor the plan must still
+// be anti/semi joins, never a per-row SubPlan.
+dbTest('the performance query never rescans a subquery per command, whatever work_mem is', async () => {
+  const firstBucket = Math.floor(Date.now() / 1000 / (3 * 3600)) - 55;
+  const plan = await db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL work_mem = '64kB'`);
+    const r = (await tx.execute(sql`EXPLAIN ${performanceSql(firstBucket)}`)) as any[];
+    return r.map((row) => String(row['QUERY PLAN'] ?? Object.values(row)[0])).join('\n');
+  });
+  expect(plan).not.toContain('SubPlan');
+  expect(plan).toMatch(/Anti Join/);
 });
