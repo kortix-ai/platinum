@@ -311,11 +311,15 @@ export function performanceSql(firstBucket: number) {
 // (vol/service.ts): reading it from the commit chain cost 7 s of cold heap
 // reads on prod, this table is ~10 MB. Root disks are left out: a sandbox's
 // own disk is not a volume anyone made.
-// Dedup ratio: the files on live data volumes ÷ the bytes stored for them.
-// unique_bytes counts each stored object once (the oldest volume that reaches
-// it pays), compressed, history included, and is measured by the daily sweep,
-// so unswept volumes are left out. Shown whatever it is; no bytes, only the
-// ratio, for the same inventory reason as above.
+// Dedup ratio: the file bytes at the heads of live format 2 data volumes ÷
+// the raw bytes those heads reference, each distinct chunk once (every org's
+// last completed block sweep measures it, vol/sweep.ts HeadDedup). Retained
+// history and compression are left out of it, and so are forks: a fork
+// shares its source's bytes by construction, so counting it as a copy would
+// measure how often volumes are forked, not deduplication. Not unique_bytes:
+// that is the bill (compressed, history included) and stays as it is. A
+// figure older than two weeks (an org no longer swept) is left out. No bytes
+// shown, only the ratio, for the same inventory reason as above.
 export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
   const rows = (await statusDb().execute(sql`
@@ -328,9 +332,9 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
   `)) as any[];
   const [d] = (await statusDb().execute(sql`
-    SELECT sum(logical_bytes)::float8 / nullif(sum(unique_bytes), 0) AS ratio
-      FROM volumes
-     WHERE driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/' AND swept_at IS NOT NULL
+    SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio
+      FROM region_state
+     WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'
   `)) as any[];
   return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)) };
 }
@@ -464,8 +468,9 @@ function renderPerformance(p: Performance | null | undefined, title = 'Performan
       ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}${extra}</div>`;
 }
 
+const DEDUP_TITLE = 'File bytes at the heads of volumes ÷ the bytes they reference, each stored once. Version history, compression and forks are left out.';
 const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v ? `<div class=c>
-      <div class=h><span class=n>Dedup ratio</span><span class=u><b>${fmtRatio(v.dedup_ratio)}</b><small> files ÷ stored, now</small></span></div></div>` : '');
+      <div class=h><span class=n title="${DEDUP_TITLE}">Dedup ratio</span><span class=u title="${DEDUP_TITLE}"><b>${fmtRatio(v.dedup_ratio)}</b><small> files ÷ stored</small></span></div></div>` : '');
 
 export function renderStatusHtml(data: any): string {
   const ov: Level = data.overall;

@@ -1,0 +1,186 @@
+// The status page's dedup ratio, measured by the block sweep (sweep.ts
+// HeadDedup): file bytes at the heads of live format 2 data volumes ÷ the raw
+// bytes those heads reference, each distinct chunk once. Real Postgres, real
+// gc.ts IO, an in-process S3. The fixtures are the three cases that bent the
+// old figure (logical ÷ unique_bytes): a churny volume whose retained history
+// outweighs its head, a fork, and a format 1 volume, beside volumes made from
+// scratch that wrote the same files.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeOrg } from '../test/factories';
+
+type Obj = { body: Uint8Array; mtime: number };
+const store = new Map<string, Obj>();
+const server = Bun.serve({
+  port: 0,
+  async fetch(req) {
+    const u = new URL(req.url);
+    const key = u.pathname.split('/').slice(2).map(decodeURIComponent).join('/');
+    const nf = () => new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
+    if (req.method === 'GET' && !key) {
+      const prefix = u.searchParams.get('prefix') ?? '';
+      const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const items = keys.map((k) => `<Contents><Key>${k}</Key><LastModified>${new Date(store.get(k)!.mtime).toISOString()}</LastModified><ETag>"e"</ETag><Size>${store.get(k)!.body.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join('');
+      return new Response(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
+    }
+    const o = store.get(key);
+    if (req.method === 'GET') return o ? new Response(o.body, { headers: { 'last-modified': new Date(o.mtime).toUTCString() } }) : nf();
+    if (req.method === 'HEAD') return o ? new Response(null, { headers: { 'last-modified': new Date(o.mtime).toUTCString(), 'content-length': String(o.body.length) } }) : new Response(null, { status: 404 });
+    if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
+    if (req.method === 'PUT') { store.set(key, { body: new Uint8Array(await req.arrayBuffer()), mtime: Date.now() }); return new Response(null); }
+    return new Response(null, { status: 400 });
+  },
+});
+process.env.PT_S3_BUCKET = `dedup-${crypto.randomUUID()}`;
+process.env.PT_S3_ENDPOINT = `http://127.0.0.1:${server.port}`;
+process.env.PT_S3_REGION = 'test';
+process.env.PT_S3_PREFIX = 'it';
+process.env.PT_S3_ACCESS_KEY = 'test';
+process.env.PT_S3_SECRET_KEY = 'test';
+
+const pg = intPg();
+const MiB = 1 << 20;
+const CHUNK = 256 << 10; // four chunks a 1 MiB block
+const STORED = 0.4; // what compression leaves of a pack
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const OLD = Date.now() - 100 * 3_600_000;
+let org = '';
+const P = () => `it/vol/${org}/`;
+const ok = (kind: string, s: string) => `${P()}${kind}/${s.slice(0, 2)}/${s}`;
+const crock = (n: number) => n.toString(32).toUpperCase().replace(/I/g, 'X').replace(/L/g, 'Y').replace(/O/g, 'Z').replace(/U/g, 'W').padStart(26, '0');
+let seq = 0;
+const vid = () => `vol_${crock(8_100_000 + ++seq)}`;
+const cid = () => `vc_${crock(8_200_000 + ++seq)}`;
+
+function mapSeg(blocks: string[]) {
+  const b = Buffer.alloc(12 + blocks.length * 32);
+  b.write('PTVM', 0, 'latin1'); b.writeUInt16LE(1, 4); b.writeUInt32LE(blocks.length, 8);
+  blocks.forEach((s, i) => b.write(s, 12 + i * 32, 32, 'hex'));
+  return new Uint8Array(b);
+}
+function indexRoot(page: string) {
+  const b = Buffer.alloc(20 + 39 + 4);
+  b.write('PTVI', 0, 'latin1'); b.writeUInt16LE(1, 4); b.writeUInt32LE(1, 16);
+  b.writeUInt16LE(1, 20); b.write('k', 22); b.write(page, 23, 32, 'hex');
+  return new Uint8Array(b);
+}
+/** A recipe as volimg EncodeRecipe writes it: every chunk in one pack, no spans. */
+function recipe(pack: string, chunks: string[]) {
+  const b = Buffer.alloc(12 + 32 + 4 + chunks.length * 60 + 4);
+  b.write('PTVR', 0, 'latin1'); b.writeUInt16LE(1, 4); b.writeUInt32LE(1, 8);
+  b.write(pack, 12, 32, 'hex');
+  b.writeUInt32LE(chunks.length, 44);
+  chunks.forEach((c, i) => {
+    const at = 48 + i * 60;
+    b.write(c, at, 32, 'hex');
+    b.writeUInt32LE(CHUNK, at + 56);
+  });
+  return new Uint8Array(b);
+}
+
+/** A block of four chunks; its recipe names `pack`. */
+type Block = { sha: string; chunks: string[]; pack: string };
+const block = (name: string, chunks: string[], pack: string): Block => ({ sha: sha(`blk-${name}`), chunks, pack });
+const chunks = (name: string) => [0, 1, 2, 3].map((j) => sha(`chunk-${name}-${j}`));
+/** A pack holding `n` new chunks, stored compressed. */
+function putPack(name: string, n: number) {
+  const s = sha(`pack-${name}`);
+  store.set(ok('packs', s), { body: new Uint8Array(Math.round(n * CHUNK * STORED)), mtime: OLD });
+  return s;
+}
+
+async function volume(opts: { format: 1 | 2; logical: number; forkOf?: string; commits: Block[][] }) {
+  const id = vid();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, forked_from_volume_id, created_at)
+           VALUES (${id}, ${org}, ${id}, 'vol', 'vold', 'volume', 'available', 1, ${1024 * MiB}, ${opts.format}, ${opts.forkOf ?? null}, ${new Date(OLD + seq * 1000)})`;
+  let head = '';
+  for (const [c, blocks] of opts.commits.entries()) {
+    const commit = cid();
+    head = commit;
+    const mapSha = sha(`map-${commit}`);
+    const page = sha(`page-${commit}`);
+    const image = new TextEncoder().encode(JSON.stringify({ v: 1, blockSize: MiB, sizeBytes: 1024 * MiB, segmentBlocks: 4096, segments: [mapSha] }));
+    const dir = `${P()}${id}/commits/${commit}/`;
+    store.set(`${dir}image.json`, { body: image, mtime: OLD });
+    store.set(`${dir}index.bin`, { body: indexRoot(page), mtime: OLD });
+    store.set(ok('maps', mapSha), { body: mapSeg(blocks.map((b) => b.sha)), mtime: OLD });
+    store.set(ok('idx', page), { body: new Uint8Array(10), mtime: OLD });
+    for (const b of blocks) {
+      if (opts.format === 2) store.set(ok('recipes', b.sha), { body: recipe(b.pack, b.chunks), mtime: OLD });
+      else store.set(ok('blocks', b.sha), { body: new Uint8Array(Math.round(MiB * STORED)), mtime: OLD });
+    }
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, logical_bytes, s3_written, created_at)
+             VALUES (${commit}, ${id}, ${org}, ${c + 1}, true, 'fast', 'system', ${sha(`i-${commit}`)}, ${sha(`x-${commit}`)}, ${1024 * MiB}, ${opts.logical}, true, ${new Date(OLD + seq * 1000)})`;
+  }
+  await pg`UPDATE volumes SET head_commit_id = ${head}, logical_bytes = ${opts.logical}, commit_seq = ${opts.commits.length} WHERE id = ${id}`;
+  return id;
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+});
+afterAll(async () => {
+  server.stop(true);
+  if (!DB_READY) return pg.end();
+  await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
+  await pg`DELETE FROM volumes WHERE org_id = ${org}`;
+  await pg`DELETE FROM region_state WHERE key LIKE ${'%' + org}`;
+  await cleanupOrg(pg, org);
+  await pg.end();
+});
+
+dbTest('the dedup ratio counts head bytes once, leaves out history, compression, forks and format 1', async () => {
+  // A: four blocks, sixteen new chunks, 3.5 MiB of files.
+  const aPack = putPack('a', 16);
+  const a = [1, 2, 3, 4].map((i) => block(`a${i}`, chunks(`a${i}`), aPack));
+  const A = await volume({ format: 2, logical: 3.5 * MiB, commits: [a] });
+  // B1..B3, made from scratch: the same files written by other sessions. The
+  // image lays them out elsewhere (other block shas) but they cut into the
+  // same chunks; each adds one block of its own.
+  for (const k of [1, 2, 3]) {
+    const pack = putPack(`b${k}`, 4);
+    const own = [1, 2, 3].map((i) => block(`b${k}-${i}`, chunks(`a${i}`), aPack));
+    await volume({ format: 2, logical: 3.5 * MiB, commits: [[...own, block(`b${k}-4`, chunks(`b${k}`), pack)]] });
+  }
+  // F: a fork of A with one block more.
+  const fPack = putPack('f', 4);
+  await volume({ format: 2, logical: 4.5 * MiB, forkOf: A, commits: [[...a, block('f5', chunks('f5'), fPack)]] });
+  // C: churny. Twenty retained commits, each rewriting its two blocks.
+  const commits: Block[][] = [];
+  for (let c = 0; c < 20; c++) {
+    const pack = putPack(`c${c}`, 8);
+    commits.push([block(`c${c}-1`, chunks(`c${c}-1`), pack), block(`c${c}-2`, chunks(`c${c}-2`), pack)]);
+  }
+  await volume({ format: 2, logical: 1.5 * MiB, commits });
+  // D: format 1, two whole blocks.
+  await volume({ format: 1, logical: 1.5 * MiB, commits: [[block('d1', [], ''), block('d2', [], '')]] });
+
+  const { sweepOrg, sweepDedupKey } = await import('./gc');
+  const r = await sweepOrg(org);
+  expect(r.reason).toBeUndefined();
+
+  // Old: logical ÷ unique_bytes (the bill: compressed, history included, every format).
+  const [old] = await pg`SELECT sum(logical_bytes)::float8 / nullif(sum(unique_bytes), 0) AS ratio
+    FROM volumes WHERE org_id = ${org} AND deleted_at IS NULL AND swept_at IS NOT NULL`;
+  // New: from the sweep's figure.
+  const [row] = await pg`SELECT value FROM region_state WHERE key = ${sweepDedupKey(org)}`;
+  const d = row!.value as { own: { volumes: number; logical: number; raw: number }; all: { volumes: number; logical: number; raw: number }; sampleLevel: number };
+  // Not forks: A + B1..B3 + C's head. A's 16 chunks, one block of each B, C's head's 8 chunks.
+  expect(d.own).toEqual({ volumes: 5, logical: 15.5 * MiB, raw: 9 * MiB });
+  // With forks: F adds its 4.5 MiB of files and one block.
+  expect(d.all).toEqual({ volumes: 6, logical: 20 * MiB, raw: 10 * MiB });
+  expect(d.sampleLevel).toBe(0);
+
+  const { queryVolumes } = await import('../status');
+  const v = await queryVolumes();
+  // Per fixture, the old figure (each volume's files ÷ its bill).
+  for (const x of await pg`SELECT name, vol_format, forked_from_volume_id IS NOT NULL AS fork, logical_bytes, unique_bytes FROM volumes WHERE org_id = ${org} ORDER BY created_at`) {
+    console.log(`[dedup fixture] ${x.name} format ${x.vol_format}${x.fork ? ' fork' : ''}: old ${(Number(x.logical_bytes) / Number(x.unique_bytes)).toFixed(2)}x`);
+  }
+  console.log(`[dedup fixture] old ${Number(old!.ratio).toFixed(2)}x -> new ${v.dedup_ratio}x (with forks ${(d.all.logical / d.all.raw).toFixed(2)}x)`);
+  expect(v.dedup_ratio).toBe(1.72);
+  // The old figure fell under the new one: C's history and format 1 drag it down.
+  expect(Number(old!.ratio)).toBeLessThan(1.2);
+}, 60_000);

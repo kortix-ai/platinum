@@ -130,6 +130,6 @@ test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; 
   expect(html).toContain('Volumes · last 7 days');
   expect(html).toContain('<b>210ms</b><small> median</small>');
   expect(html).toContain('<b>—</b><small> median</small>');
-  expect(html).toContain('<span class=n>Dedup ratio</span><span class=u><b>0.39×</b><small> files ÷ stored, now</small>');
+  expect(html).toMatch(/<span class=n title="[^"]*history[^"]*">Dedup ratio<\/span><span class=u title="[^"]*"><b>0\.39×<\/b><small> files ÷ stored<\/small>/);
   expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
 });

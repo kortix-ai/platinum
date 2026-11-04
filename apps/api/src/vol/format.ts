@@ -81,6 +81,28 @@ export function recipePacksRaw(raw: Uint8Array): Buffer {
   return buf.subarray(12, 12 + n * 32);
 }
 
+/**
+ * A format 2 recipe's packs (as recipePacksRaw) and its chunks, each as a
+ * 36-byte record: u32 raw length, then the chunk's sha. After the pack table:
+ * u32 nChunks, then per chunk sha(32) pack(u32) off(u64) stored(u32)
+ * frameRaw(u32) at(u32) raw(u32) (volimg EncodeRecipe).
+ */
+export function recipeRefsRaw(raw: Uint8Array): { packs: Buffer; chunks: Buffer } {
+  const buf = Buffer.from(decodeEnvelope(raw));
+  const packs = recipePacksRaw(buf);
+  let at = 12 + packs.length;
+  if (at + 4 > buf.length) throw new Error('recipe: truncated');
+  const n = buf.readUInt32LE(at);
+  at += 4;
+  if (n > 4096 || at + n * 60 > buf.length) throw new Error('recipe: truncated');
+  const chunks = Buffer.allocUnsafe(n * 36);
+  for (let i = 0; i < n; i++, at += 60) {
+    chunks.writeUInt32LE(buf.readUInt32LE(at + 56), i * 36);
+    buf.copy(chunks, i * 36 + 4, at, at + 32);
+  }
+  return { packs, chunks };
+}
+
 /** Page and ino-page shas named by an index root ("PTVI"). */
 export function parseIndexRoot(raw: Uint8Array): { pages: string[]; inoPages: string[]; entryCount: number } {
   const buf = decodeEnvelope(raw);

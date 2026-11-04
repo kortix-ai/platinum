@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { recipePacksRaw } from './format';
-import { sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { HeadChunks, sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
 
 const H = 3_600_000;
@@ -198,6 +198,37 @@ describe('recipePacksRaw', () => {
     b.writeUInt16LE(1, 4);
     b.writeUInt32LE(5, 8); // five packs, none there
     expect(() => recipePacksRaw(b)).toThrow('truncated');
+  });
+});
+
+describe('the dedup figure\'s chunk count', () => {
+  const recs = (from: number, n: number, own: boolean) => {
+    const b = Buffer.alloc(n * 36);
+    for (let i = 0; i < n; i++) {
+      b.writeUInt32LE(8192 + ((from + i) % 31) * 8192, i * 36);
+      Buffer.from(sha(`c${from + i}`), 'hex').copy(b, i * 36 + 4);
+    }
+    return { b, own };
+  };
+  const exact = (from: number, n: number) => { let t = 0; for (let i = 0; i < n; i++) t += 8192 + ((from + i) % 31) * 8192; return t; };
+
+  test('exact below the cap: each chunk once, owned when any non-fork head references it', () => {
+    const h = new HeadChunks();
+    h.add(recs(0, 1000, true).b, true);
+    h.add(recs(500, 1000, false).b, false); // 500 shared, 500 only a fork's
+    h.add(recs(0, 1000, true).b, true); // again: no change
+    expect(h.level).toBe(0);
+    expect(h.raw()).toEqual([exact(0, 1000), exact(0, 1500)]);
+  });
+
+  test('past the cap, a hash sample within 1% of the exact bytes', () => {
+    const h = new HeadChunks();
+    const n = 1_200_000;
+    for (let at = 0; at < n; at += 100_000) h.add(recs(at, 100_000, true).b, true);
+    expect(h.level).toBeGreaterThan(0);
+    const [own, all] = h.raw();
+    expect(own).toBe(all);
+    expect(Math.abs(all / exact(0, n) - 1)).toBeLessThan(0.01);
   });
 });
 
