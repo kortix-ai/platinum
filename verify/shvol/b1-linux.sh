@@ -10,21 +10,21 @@
 # and unmounts only its own mount (memory: never abort FUSE connections in a
 # container on Docker Desktop). The API key reaches the container through
 # the environment only, read here from ~/.config/platinum/credentials.
+# CACHE=<dir> keeps ptfs's content cache across runs (a warm re-mount).
 set -euo pipefail
 bin=$1 src=$2 vol=$3
 PT_API_KEY=$(awk -F= -v p="${PT_PROFILE:-default}" '{k=$1; gsub(/ /,"",k)} k==p {sub(/^[^=]*=/,""); gsub(/^ +| +$/,""); print; exit}' ~/.config/platinum/credentials)
 export PT_API_KEY
 docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
   -e PT_API_KEY -e PT_API_URL="${PT_API_URL:-https://api.platinum.dev}" \
-  -v "$bin":/usr/local/bin/ptfs:ro -v "$src":/src:ro debian:trixie bash -c '
+  -v "$bin":/usr/local/bin/ptfs:ro -v "$src":/src:ro ${CACHE:+-v "$CACHE":/tmp/cache} debian:trixie bash -c '
 set -euo pipefail
 apt-get update -qq >/dev/null && apt-get install -y -qq fuse3 git >/dev/null 2>&1
 mkdir -p /mnt/vol /local && cp -a /src/. /local/
 ptfs mount --cache /tmp/cache '"$vol"' /mnt/vol 2>/tmp/ptfs.log & pid=$!
 for i in $(seq 60); do mountpoint -q /mnt/vol && break; sleep 0.5; done
 cat /tmp/ptfs.log
-t(){ local s=$(date +%s.%N); "$@" >/dev/null 2>&1 || true; echo "$(date +%s.%N) - $s" | bc; }
-sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+t(){ local s=$(date +%s.%N); "$@" >/dev/null 2>&1 || true; awk -v a="$s" -v b="$(date +%s.%N)" "BEGIN{printf \"%.2f\", b-a}"; }
 echo "find+stat cold  mount $(t find /mnt/vol -type f -printf %s)  local $(t find /local -type f -printf %s)"
 echo "read all cold   mount $(t tar cf /dev/null -C /mnt/vol .)  local $(t tar cf /dev/null -C /local .)"
 echo "read all warm   mount $(t tar cf /dev/null -C /mnt/vol .)"
