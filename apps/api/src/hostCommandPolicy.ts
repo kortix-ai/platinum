@@ -951,6 +951,11 @@ export interface EnqueueArgs {
   // status page's create time includes, host_commands.created_at being its
   // start).
   replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
+  // Told how long each read and the INSERT took (ms), so the create path can
+  // break its enqueue down in [create-timing] (createPhaseClock charge()):
+  // enq_replay, enq_vol, enq_scratch, enq_insert. Prod 2026-11-04: a create
+  // with drive mounts spent p50 241 ms in its enqueue with nothing to say where.
+  phase?: (name: string, ms: number) => void;
 }
 
 /**
@@ -1165,9 +1170,16 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   // the order the two queries are issued in is unchanged. The size read never
   // rejects (it degrades), so a replay refusal leaves nothing unhandled.
   // Inside a transaction both stay in order on its one connection.
+  const t0 = performance.now();
+  const timed = <T>(name: string, p: Promise<T>): Promise<T> => {
+    if (!args.phase) return p;
+    const t = performance.now();
+    return p.then((v) => { args.phase!(name, performance.now() - t); return v; });
+  };
   const replayP = withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
+  args.phase?.('enq_replay', performance.now() - t0);
   // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
   // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
   // and the row moves to that host. Only sandboxes with volume mounts can have
@@ -1202,13 +1214,13 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true));
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
   }
   // The scratch disk's size (above). A caller's `scratch.from` (a fork's first boot) is kept.
   if (scratchWanted) {
-    const scratch = await (scratchEarly ?? scratchMove());
+    const scratch = await timed('enq_scratch', scratchEarly ?? scratchMove());
     if (scratch) {
       const given = (payload as Record<string, unknown>).scratch;
       const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
@@ -1278,7 +1290,9 @@ async function insertCommand(args: EnqueueArgs, command: Awaited<ReturnType<type
     return existingId;
   }
 
+  const ti = performance.now();
   await dbOrTx.insert(hostCommands).values(command);
+  args.phase?.('enq_insert', performance.now() - ti);
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
   // a reader. With no transaction the INSERT above autocommits, so a woken host will
   // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a

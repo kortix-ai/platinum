@@ -5038,6 +5038,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
           hasVolMounts: tm.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
+        // Breaks the enqueue's wait (below, before 'writes') into its reads.
+        phase: (name, ms) => timing.charge(name, ms),
       }, tx);
       timing.mark('w_policy');
       // On the collapsed plain path the sandbox INSERT + watermark were deferred

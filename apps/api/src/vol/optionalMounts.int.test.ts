@@ -561,3 +561,23 @@ dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_
   expect(line).toBeTruthy();
   expect(line!).toMatch(/ wm_insert=\d+ wm_writer=\d+ w_mount_rows=\d+/);
 });
+
+dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and enq_insert, carved out of writes', async () => {
+  // Prod 2026-11-04: a create with drive mounts spent p50 241 ms in the enqueue
+  // ('writes' after every w_* mark) and the line could not say which read it was.
+  const data = await volume();
+  const lines: string[] = [];
+  const log = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+  let res: Response;
+  try {
+    res = await quiet(() => create({ '/data': { volume: data.name } }));
+  } finally {
+    log.mockRestore();
+  }
+  expect(res.status, await res.clone().text()).toBe(201);
+  const line = lines.find((l) => l.startsWith('[create-timing]'));
+  expect(line).toBeTruthy();
+  for (const p of ['enq_replay', 'enq_vol', 'enq_insert']) expect(line!).toMatch(new RegExp(` ${p}=\\d+`));
+  // Carved out of the enqueue's wait, so they come before 'writes'.
+  expect(line!.indexOf(' enq_insert=')).toBeLessThan(line!.indexOf(' writes='));
+});
