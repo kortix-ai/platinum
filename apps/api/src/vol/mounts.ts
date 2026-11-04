@@ -265,12 +265,23 @@ const subimageKey3 = (volumeId: string, commitId: string, subPath: string) => `$
  * falls back to subimageOf, so the map only ever saves a read.
  */
 async function subimagesOfSandbox(sandboxId: string, ex: Tx): Promise<SubimageMap> {
+  // Two exact primary-key probes per mount (head, then the commit it served
+  // last). Written as a join with `commit_id IN (head, mounted)` the IN was a
+  // join filter: Postgres probed the key on volume_id (and sub_path) only and
+  // walked every folder image the volume ever had. Prod 2026-11-04, a Kortix
+  // drive: 6,074 images read to keep one, 4,808 buffers, 48.7 ms, inside every
+  // create and start of a box with folder drives; this form, 14 buffers, 1 ms.
   const rows = await ex.execute(sql`
     SELECT si.volume_id, si.commit_id, si.sub_path, si.image_sha, si.index_sha, si.size_bytes
       FROM ${volumeMounts} m
       JOIN ${volumes} v ON v.id = m.volume_id
-      JOIN ${volumeSubimages} si ON si.volume_id = m.volume_id AND si.sub_path = m.sub_path
-                                AND si.commit_id IN (v.head_commit_id, m.mounted_commit_id)
+      CROSS JOIN LATERAL (
+        SELECT x.volume_id, x.commit_id, x.sub_path, x.image_sha, x.index_sha, x.size_bytes FROM ${volumeSubimages} x
+         WHERE x.volume_id = m.volume_id AND x.commit_id = v.head_commit_id AND x.sub_path = m.sub_path
+        UNION ALL
+        SELECT x.volume_id, x.commit_id, x.sub_path, x.image_sha, x.index_sha, x.size_bytes FROM ${volumeSubimages} x
+         WHERE x.volume_id = m.volume_id AND x.commit_id = m.mounted_commit_id AND x.sub_path = m.sub_path
+      ) si
      WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL AND m.sub_path <> ''
   `) as Array<{ volume_id: string; commit_id: string; sub_path: string; image_sha: string; index_sha: string; size_bytes: string | number }>;
   return new Map(rows.map((r) => [subimageKey3(r.volume_id, r.commit_id, r.sub_path),

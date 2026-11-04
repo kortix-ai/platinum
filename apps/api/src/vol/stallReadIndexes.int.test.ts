@@ -117,4 +117,23 @@ dbTest('the stuck-transition pass finds each box\'s latest lifecycle command in 
   expect(plan).toContain('host_commands_sbx_lifecycle_latest_idx');
   // In the index's order: the newest lifecycle command is the first entry, no sort.
   expect(plan).not.toContain('"Node Type":"Sort"');
+dbTest('a boot reads each folder drive\'s images by their full key, never every image of the volume (subimagesOfSandbox)', async () => {
+  // vol/mounts.ts subimagesOfSandbox, verbatim. Prod 2026-11-04: written with
+  // commit_id IN (head, mounted) as a join filter, the key was probed on
+  // volume_id alone and a Kortix drive read 6,074 folder images (48.7 ms) in
+  // every create and start of a box with folder drives.
+  const src = await Bun.file(new URL('./mounts.ts', import.meta.url)).text();
+  const fn = src.slice(src.indexOf('async function subimagesOfSandbox'));
+  const m = fn.match(/ex\.execute\(sql`([\s\S]*?)`\)/);
+  expect(m, 'subimagesOfSandbox no longer has its read').not.toBeNull();
+  const statement = m![1].replaceAll('${volumeMounts}', 'volume_mounts').replaceAll('${volumes}', 'volumes')
+    .replaceAll('${volumeSubimages}', 'volume_subimages').replace('${sandboxId}', "'sbx_plan_probe'");
+  expect(statement).not.toContain('${');
+  const plan = JSON.parse(await planOf(statement));
+  const reads: any[] = [];
+  const walk = (n: any) => { if (n['Relation Name'] === 'volume_subimages') reads.push(n); for (const c of n.Plans ?? []) walk(c); };
+  walk(plan[0].Plan);
+  expect(reads.length).toBeGreaterThan(0);
+  // Every read of the images names the commit in its index condition.
+  for (const r of reads) expect(String(r['Index Cond'] ?? '')).toContain('commit_id');
 });
