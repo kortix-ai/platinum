@@ -2232,6 +2232,35 @@ async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<
     Ok(r.code)
 }
 
+/// [`command_line`] for the local computer: the box's shell already turned
+/// `~/x` into `/home/dev/x`, a path the computer never has, so a word there
+/// is the computer's own home (`"$HOME"'/x'`). `ptxp local exec -- ls
+/// ~/Projects` lists the user's Projects, not the box's.
+pub fn local_command_line(command: &[String]) -> String {
+    if command.len() == 1 {
+        return command[0].clone();
+    }
+    let home = ptxp_api::spec::HOME_MOUNT;
+    command
+        .iter()
+        .map(|w| match w.strip_prefix(home).filter(|r| r.is_empty() || r.starts_with('/')) {
+            Some("") => "\"$HOME\"".to_string(),
+            Some(rest) => format!("\"$HOME\"{}", exec::sh_quote(rest)),
+            None => quote_word(w),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `--cwd` for the local computer: the box's `/home/dev/…` (what `~/…`
+/// became on the box) is `~/…` there.
+pub fn local_cwd(c: &str) -> String {
+    match c.strip_prefix(ptxp_api::spec::HOME_MOUNT).filter(|r| r.is_empty() || r.starts_with('/')) {
+        Some(rest) => format!("~{rest}"),
+        None => c.to_string(),
+    }
+}
+
 /// The shell line for `ptxp exec … -- <command…>` and `ptxp local exec --
 /// <command…>`: one argument is a script as it is; several are a command
 /// line, each word quoted as given (`zsh -lc 'supabase stop'` stays three
@@ -2240,7 +2269,16 @@ pub fn command_line(command: &[String]) -> String {
     if command.len() == 1 {
         return command[0].clone();
     }
-    command.iter().map(|w| if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) { w.clone() } else { exec::sh_quote(w) }).collect::<Vec<_>>().join(" ")
+    command.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// One word for a shell line: as it is when nothing in it is special, else quoted.
+fn quote_word(w: &str) -> String {
+    if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) {
+        w.to_string()
+    } else {
+        exec::sh_quote(w)
+    }
 }
 
 // ── link ─────────────────────────────────────────────────────────────────────
@@ -2466,7 +2504,7 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::Url { port } => return crate::ports_cmd::local_url(port).await,
         LocalCmd::Share { port, ttl } => return crate::ports_cmd::local_share(g, port, ttl.as_deref()).await,
         LocalCmd::Exec { cwd, command } => {
-            let r = l::exec(&command_line(&command), cwd.as_deref()).await?;
+            let r = l::exec(&local_command_line(&command), cwd.as_deref().map(local_cwd).as_deref()).await?;
             out(&r.stdout)?;
             eprint!("{}", r.stderr);
             return Ok(r.code);
@@ -3146,6 +3184,19 @@ mod tests {
         assert_eq!(super::command_line(&w(&["ls", "/tmp/a b", "it's", ""])), "ls '/tmp/a b' 'it'\\''s' ''");
         let out = std::process::Command::new("sh").arg("-c").arg(super::command_line(&w(&["printf", "%s|", "a b", "c"]))).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|c|");
+    }
+
+    /// `ptxp local exec -- ls ~/Projects` on a box: the box's shell made it
+    /// /home/dev/Projects. On the computer it is its own home.
+    #[test]
+    fn the_box_home_in_a_local_command_is_the_computers() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::local_command_line(&w(&["ls", "/home/dev/Projects", "/home/dev", "/home/devx", "a b"])), "ls \"$HOME\"'/Projects' \"$HOME\" /home/devx 'a b'");
+        let line = super::local_command_line(&w(&["printf", "%s|", "/home/dev/My Files", "/home/dev"]));
+        let out = std::process::Command::new("sh").arg("-c").arg(&line).env("HOME", "/Users/me").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/Users/me/My Files|/Users/me|", "{line}");
+        assert_eq!(super::local_command_line(&w(&["ls ~/x"])), "ls ~/x", "a script is left to the computer's shell");
+        assert_eq!((super::local_cwd("/home/dev/app"), super::local_cwd("/home/dev"), super::local_cwd("/Users/me/app")), ("~/app".into(), "~".into(), "/Users/me/app".into()));
     }
 
     #[test]
