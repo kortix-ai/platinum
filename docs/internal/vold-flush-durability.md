@@ -66,10 +66,30 @@ The image the last flush acknowledged is the generation's newest commit (made
 from epoch E) plus the manifests with `epoch > E`, oldest first
 (`LoadFlushManifests`, `RebuildFromFlushes`).
 
+## The chain in object storage and the replay (milestone A)
+
+Hosts at vol_v 15 keep a `peer` mount's chain in object storage
+(`flushchain.go`), and a fresh open replays the previous generation
+(`replay.go`, `docs/internal/shared-volumes.md` §4.4):
+
+- Every durable flush creates a link, create-only, at
+  `vol/<org>/<volume>/flushchain/<mount>/g<gen>/<seq>`. The flush is
+  acknowledged only after it lands.
+- Before a commit is submitted, the mount records its epoch at
+  `…/g<gen>/c/<commitId>` (create-only). A replay then always knows which
+  epoch the head commit holds.
+- A start of an fsync-class mount (`volumes.durability = 'fsync'`, a single
+  writer, a host at 15) carries `replay`: the previous generation. The new
+  host seals that chain (a link at the next seq), loads its manifests, lays
+  every acknowledged block the head lacks into the new generation's first
+  epoch, and runs one durable flush at `peer` before the guest boots.
+- The old host's next flush cannot create its link, fails with EIO and
+  alerts `vold.flush_sealed`.
+- A retired generation's chain is deleted in the background.
+
 ## Not done yet
 
-- The control plane does not send `Policy.Durability`, record manifest heads,
-  or replay them after a host loss (S2).
+- The host-kill drill (zero acknowledged fsyncs lost) on Development.
 - Flush blocks are pinned on the L2 for one hour and never unpinned early.
   If commits stall longer, the copies can be evicted.
 - A flush that cannot reach the L2 or S3 within `PT_VOL_FLUSH_TIMEOUT_MS`

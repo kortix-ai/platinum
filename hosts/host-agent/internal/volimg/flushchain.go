@@ -37,10 +37,24 @@ type FlushChainStore interface {
 	PutFlushLink(ctx context.Context, org, volumeID, mountID string, gen int, seq int64, body []byte) error
 	ListFlushLinks(ctx context.Context, org, volumeID, mountID string, gen int) ([]int64, error)
 	GetFlushLink(ctx context.Context, org, volumeID, mountID string, gen int, seq int64) ([]byte, error)
+	// PutFlushCommit records, create-only, which epoch a commit id is cut
+	// from, before that commit is submitted; GetFlushCommit reads it back
+	// (ErrNotFound when the commit was never cut by this generation).
+	PutFlushCommit(ctx context.Context, org, volumeID, mountID string, gen int, commitID string, body []byte) error
+	GetFlushCommit(ctx context.Context, org, volumeID, mountID string, gen int, commitID string) ([]byte, error)
+	// DeleteFlushChain removes a settled generation's whole chain.
+	DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error
 }
 
 func flushChainPrefix(org, volumeID, mountID string, gen int) string {
 	return fmt.Sprintf("vol/%s/%s/flushchain/%s/g%d/", org, volumeID, mountID, gen)
+}
+
+// FlushCommitKey is the store-relative key of one commit marker. Commit
+// markers sit under c/, beside the 20-digit links, so a listing of links
+// never sees them.
+func FlushCommitKey(org, volumeID, mountID string, gen int, commitID string) string {
+	return flushChainPrefix(org, volumeID, mountID, gen) + "c/" + commitID
 }
 
 // FlushLinkKey is the store-relative key of one link.
@@ -67,13 +81,53 @@ const flushLinkPutTimeout = 10 * time.Second
 // as RFC 9110 writes the wildcard. Measured on Scaleway 2026-11-04: a second
 // create answers 412.
 func (s *S3Store) PutFlushLink(ctx context.Context, org, volumeID, mountID string, gen int, seq int64, body []byte) error {
-	key := s.key(FlushLinkKey(org, volumeID, mountID, gen, seq))
+	return s.createOnly(ctx, s.key(FlushLinkKey(org, volumeID, mountID, gen, seq)), body)
+}
+
+// PutFlushCommit is PutFlushLink for a commit marker.
+func (s *S3Store) PutFlushCommit(ctx context.Context, org, volumeID, mountID string, gen int, commitID string, body []byte) error {
+	return s.createOnly(ctx, s.key(FlushCommitKey(org, volumeID, mountID, gen, commitID)), body)
+}
+
+// GetFlushCommit reads a commit marker.
+func (s *S3Store) GetFlushCommit(ctx context.Context, org, volumeID, mountID string, gen int, commitID string) ([]byte, error) {
+	return s.getChainObject(ctx, s.key(FlushCommitKey(org, volumeID, mountID, gen, commitID)))
+}
+
+// DeleteFlushChain removes every object under the generation's chain.
+func (s *S3Store) DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error {
+	prefix := s.key(flushChainPrefix(org, volumeID, mountID, gen))
+	objs := make(chan minio.ObjectInfo)
+	go func() {
+		defer close(objs)
+		for o := range s.mc.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+			if o.Err != nil {
+				return
+			}
+			select {
+			case objs <- o:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	var first error
+	for r := range s.mc.RemoveObjects(ctx, s.bucket, objs, minio.RemoveObjectsOptions{}) {
+		if r.Err != nil && first == nil {
+			first = r.Err
+		}
+	}
+	return first
+}
+
+// createOnly creates key with body, or answers ErrFlushLinkExists.
+func (s *S3Store) createOnly(ctx context.Context, key string, body []byte) error {
 	var last error
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("put flush link %d: %w (last: %v)", seq, ctx.Err(), last)
+				return fmt.Errorf("create %s: %w (last: %v)", key, ctx.Err(), last)
 			case <-time.After(time.Duration(50<<attempt) * time.Millisecond):
 			}
 		}
@@ -86,7 +140,7 @@ func (s *S3Store) PutFlushLink(ctx context.Context, org, volumeID, mountID strin
 		}
 		last = err
 	}
-	return fmt.Errorf("put flush link %d: %w", seq, last)
+	return fmt.Errorf("create %s: %w", key, last)
 }
 
 func (s *S3Store) putIfAbsent(ctx context.Context, key string, body []byte) (created bool, err error) {
@@ -160,7 +214,12 @@ func (s *S3Store) ListFlushLinks(ctx context.Context, org, volumeID, mountID str
 
 // GetFlushLink reads one link; a link that is not there is ErrNotFound.
 func (s *S3Store) GetFlushLink(ctx context.Context, org, volumeID, mountID string, gen int, seq int64) ([]byte, error) {
-	key := s.key(FlushLinkKey(org, volumeID, mountID, gen, seq))
+	return s.getChainObject(ctx, s.key(FlushLinkKey(org, volumeID, mountID, gen, seq)))
+}
+
+// getChainObject reads one chain object, retrying Scaleway's transient 405
+// like a 5xx; a missing key is ErrNotFound.
+func (s *S3Store) getChainObject(ctx context.Context, key string) ([]byte, error) {
 	var last error
 	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
@@ -184,7 +243,7 @@ func (s *S3Store) GetFlushLink(ctx context.Context, org, volumeID, mountID strin
 		}
 		last = err
 	}
-	return nil, fmt.Errorf("get flush link %d: %w", seq, last)
+	return nil, fmt.Errorf("get %s: %w", key, last)
 }
 
 // MemStore's chain: the same contract, in memory.
@@ -220,4 +279,35 @@ func (m *MemStore) GetFlushLink(_ context.Context, org, volumeID, mountID string
 		return b, nil
 	}
 	return nil, ErrNotFound
+}
+
+func (m *MemStore) PutFlushCommit(_ context.Context, org, volumeID, mountID string, gen int, commitID string, body []byte) error {
+	key := FlushCommitKey(org, volumeID, mountID, gen, commitID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.objs[key]; ok {
+		return ErrFlushLinkExists
+	}
+	m.objs[key] = append([]byte(nil), body...)
+	m.Puts++
+	return nil
+}
+
+func (m *MemStore) GetFlushCommit(_ context.Context, org, volumeID, mountID string, gen int, commitID string) ([]byte, error) {
+	if b, ok := m.get(FlushCommitKey(org, volumeID, mountID, gen, commitID)); ok {
+		return b, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemStore) DeleteFlushChain(_ context.Context, org, volumeID, mountID string, gen int) error {
+	prefix := flushChainPrefix(org, volumeID, mountID, gen)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.objs {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.objs, k)
+		}
+	}
+	return nil
 }

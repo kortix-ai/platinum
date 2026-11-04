@@ -1490,6 +1490,12 @@ export const volumes = pgTable('volumes', {
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
   syncMode: text('sync_mode').notNull().default('git'),
+  // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
+  // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
+  // 'fsync': an acknowledged fsync survives the host, on a single-writer
+  // mount (root, exclusive) on a host at vol_v >= 15. Rows from before the
+  // column are async.
+  durability: text('durability').notNull().default('async'),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.

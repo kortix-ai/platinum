@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -62,6 +64,73 @@ func (m *Mount) putFlushLink(ctx context.Context, seq uint64, head string, epoch
 		return errFlushSealed
 	}
 	return err
+}
+
+// commitMarker is the body of a commit marker.
+type commitMarker struct {
+	V     int `json:"v"`
+	Epoch int `json:"epoch"`
+}
+
+// putCommitMarker records that e's commit id is cut from epoch e.id, once,
+// for a mount at peer with a store that keeps chains. A marker already there
+// for the same epoch (an earlier try of this commit) is fine; one for
+// another epoch, or a chain sealed by a replay, refuses the commit.
+func (m *Mount) putCommitMarker(ctx context.Context, e *epoch) error {
+	if m.durability() != DurabilityPeer || e.commitID == "" || e.id <= 0 {
+		return nil
+	}
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok {
+		return nil
+	}
+	raw, _ := json.Marshal(commitMarker{V: 1, Epoch: e.id})
+	err := cs.PutFlushCommit(ctx, m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation, e.commitID, raw)
+	if errors.Is(err, volimg.ErrFlushLinkExists) {
+		got, gerr := cs.GetFlushCommit(ctx, m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation, e.commitID)
+		var cm commitMarker
+		if gerr == nil && json.Unmarshal(got, &cm) == nil && cm.Epoch == e.id {
+			return nil
+		}
+		return fmt.Errorf("vold: commit %s of epoch %d: its marker names another epoch", e.commitID, e.id)
+	}
+	return err
+}
+
+// commitEpochOf reads which epoch of a generation a commit id was cut from.
+func commitEpochOf(ctx context.Context, cs volimg.FlushChainStore, org, volumeID, mountID string, gen int, commitID string) (int, bool, error) {
+	raw, err := cs.GetFlushCommit(ctx, org, volumeID, mountID, gen, commitID)
+	if errors.Is(err, volimg.ErrNotFound) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	var cm commitMarker
+	if err := json.Unmarshal(raw, &cm); err != nil {
+		return 0, false, err
+	}
+	return cm.Epoch, true, nil
+}
+
+// dropFlushChain deletes a retired generation's chain in the background: its
+// last commit has landed (or can never land), so nothing will replay it.
+func (m *Mount) dropFlushChain() {
+	if m.durability() != DurabilityPeer {
+		return
+	}
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok {
+		return
+	}
+	org, vol, mnt, gen := m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation
+	go func() {
+		ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
+		defer cancel()
+		if err := cs.DeleteFlushChain(ctx, org, vol, mnt, gen); err != nil {
+			log.Printf("[vold] %s/g%d drop flush chain: %v", mnt, gen, err)
+		}
+	}()
 }
 
 // SealFlushChain seals one (mount, generation)'s chain and returns the link

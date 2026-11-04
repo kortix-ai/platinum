@@ -792,6 +792,12 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		m.closeFiles()
 		return nil, err
 	}
+	if spec.Replay != nil {
+		if _, err := m.replayLostGeneration(ctx, spec.Replay); err != nil {
+			m.closeFiles()
+			return nil, err
+		}
+	}
 	return m, nil
 }
 

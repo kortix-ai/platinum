@@ -26,6 +26,15 @@ func (c chainedStore) ListFlushLinks(ctx context.Context, org, vol, mount string
 func (c chainedStore) GetFlushLink(ctx context.Context, org, vol, mount string, gen int, seq int64) ([]byte, error) {
 	return c.chain.GetFlushLink(ctx, org, vol, mount, gen, seq)
 }
+func (c chainedStore) PutFlushCommit(ctx context.Context, org, vol, mount string, gen int, id string, b []byte) error {
+	return c.chain.PutFlushCommit(ctx, org, vol, mount, gen, id, b)
+}
+func (c chainedStore) GetFlushCommit(ctx context.Context, org, vol, mount string, gen int, id string) ([]byte, error) {
+	return c.chain.GetFlushCommit(ctx, org, vol, mount, gen, id)
+}
+func (c chainedStore) DeleteFlushChain(ctx context.Context, org, vol, mount string, gen int) error {
+	return c.chain.DeleteFlushChain(ctx, org, vol, mount, gen)
+}
 
 func writeAndFlush(t *testing.T, q *fakeQueue, off int64, b byte) int32 {
 	t.Helper()
