@@ -2,7 +2,7 @@
 // functions: when a silent guest is healed, what a restart does next, and what
 // it says happened to the data.
 import { describe, expect, test } from 'bun:test';
-import { dataStatement, healDecision, isFreezeTrouble, publicRestartFields, restartStep, type HealInput, type RestartRecord } from './boxRestart';
+import { dataStatement, healDecision, isFreezeTrouble, publicRestartFields, recordTime, restartStep, type HealInput, type RestartRecord } from './boxRestart';
 
 const NOW = Date.parse('2026-11-04T04:00:00Z');
 const ago = (s: number) => new Date(NOW - s * 1000).toISOString();
@@ -149,6 +149,15 @@ describe('dataStatement', () => {
       { error: 'lost: the host no longer holds them; changes not saved by then are gone', lastCommitAt: '2026-11-04T03:48:30Z' },
     ]);
     expect(d).toEqual({ data: 'lost', saved_at: '2026-11-04T03:48:30.000Z', note: 'changes after 03:48:30 UTC could not be saved; the disk is as it was then' });
+  });
+});
+
+describe('recordTime', () => {
+  test('ISO and the Postgres text form read the same; an unreadable time is long past, so the restart fails within its bound', () => {
+    expect(recordTime('2026-11-04T17:32:00.920Z')).toBe(Date.parse('2026-11-04T17:32:00.920Z'));
+    expect(recordTime('2026-11-04 17:32:00.920538+00')).toBe(Date.parse('2026-11-04T17:32:00.920538+00:00'));
+    expect(recordTime('garbage')).toBe(0);
+    expect(restartStep(rec({ requested_at: 'garbage' }), 'stopping', NOW)).toMatchObject({ do: 'fail' });
   });
 });
 

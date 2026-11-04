@@ -198,10 +198,23 @@ export interface HostFacts {
   down?: boolean;
 }
 
+/**
+ * A record's time in ms. ISO is what this file writes; Postgres's text form
+ * ('2026-11-04 17:32:00.92+00', a hand edit) is read too. A time that still
+ * does not parse is long past: a restart whose clock cannot be read fails at
+ * once instead of never reaching its deadline.
+ */
+export function recordTime(t: string | null | undefined): number {
+  const ms = Date.parse(t ?? '');
+  if (Number.isFinite(ms)) return ms;
+  const pg = Date.parse(String(t ?? '').replace(' ', 'T').replace(/([+-]\d\d)$/, '$1:00'));
+  return Number.isFinite(pg) ? pg : 0;
+}
+
 /** What a restart in `r` does next, the row being in `state`. */
 export function restartStep(r: RestartRecord, state: string, now = Date.now(), host: HostFacts = {}): RestartStep {
   if (!isActive(r)) return { do: 'wait' };
-  if (now - Date.parse(r.requested_at) > RESTART_DEADLINE_S() * 1000) return { do: 'fail', error: `did not finish within ${Math.round(RESTART_DEADLINE_S() / 60)} min (state ${state})` };
+  if (now - recordTime(r.requested_at) > RESTART_DEADLINE_S() * 1000) return { do: 'fail', error: `did not finish within ${Math.round(RESTART_DEADLINE_S() / 60)} min (state ${state})` };
   if (state === 'deleted' || state === 'lost') return { do: 'fail', error: `the machine is ${state}` };
   if (r.phase === 'stopping') {
     if (state === 'stopped' || state === 'failed-start') return { do: 'start' };
@@ -209,7 +222,7 @@ export function restartStep(r: RestartRecord, state: string, now = Date.now(), h
     // stop did not end it (a CH that cannot exit), or the host stopped
     // reporting. Waiting is all the old path did, for the whole deadline.
     if ((state === 'stopping' || state === 'running') && (r.hung || host.down)
-        && now - Date.parse(r.requested_at) > STOP_FENCE_S() * 1000) {
+        && now - recordTime(r.requested_at) > STOP_FENCE_S() * 1000) {
       return { do: 'fence', why: host.down ? 'its host stopped reporting' : `its host did not stop it within ${STOP_FENCE_S()} s` };
     }
     // The host answered the stop with an error and left it running: once more.

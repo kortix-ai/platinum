@@ -171,7 +171,11 @@ dbTest('a hung box whose stop has not finished after STOP_FENCE_S is fenced off 
   // The host is told the guest is hung: no sync, no freeze, kill first.
   expect((cmd as any).payload.guestHung).toBe(true);
   // The host never finishes it (a CH that cannot exit).
-  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{restart,requested_at}', to_jsonb((now() - interval '200 seconds')::text)) WHERE id = ${id}`;
+  // ISO, from this process's clock, as requestRestart writes it: the database's
+  // now()::text is '2026-11-04 17:32:00.92+00', which Date.parse does not read
+  // everywhere (NaN on the CI runner: no fence), and is the database's clock.
+  const backdated = new Date(Date.now() - 200_000).toISOString();
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{restart,requested_at}', to_jsonb(${backdated}::text)) WHERE id = ${id}`;
   const r = await advanceRestart(id);
   expect(r).toMatchObject({ phase: 'starting', fenced: true, move: true });
   const after = await row(id);
@@ -183,7 +187,7 @@ dbTest('a hung box whose stop has not finished after STOP_FENCE_S is fenced off 
 
 dbTest("a fenced restart's root mount is released at its last commit without waiting for the host, and the loss is on the record", async () => {
   const id = await box({ silentS: 400 });
-  await pg`UPDATE sandboxes SET state = 'stopped', metadata = metadata || jsonb_build_object('restart', jsonb_build_object('id','rst_t','phase','starting','fenced',true,'reason','heal','hung',true,'requested_at',now()::text,'attempts',0,'move',true))
+  await pg`UPDATE sandboxes SET state = 'stopped', metadata = metadata || jsonb_build_object('restart', jsonb_build_object('id','rst_t','phase','starting','fenced',true,'reason','heal','hung',true,'requested_at',${new Date().toISOString()}::text,'attempts',0,'move',true))
            WHERE id = ${id}`;
   // The old host still holds the mount open (its CH cannot exit).
   const res = await settleStrandedRootMount(id, { ask: async () => ({ known: true, closed: false }) });
@@ -196,7 +200,7 @@ dbTest("a fenced restart's root mount is released at its last commit without wai
 
 dbTest('a fenced host that is still uploading the closed mount keeps it: those writes are saved, not dropped', async () => {
   const id = await box({ silentS: 400 });
-  await pg`UPDATE sandboxes SET state = 'stopped', metadata = metadata || jsonb_build_object('restart', jsonb_build_object('id','rst_t','phase','starting','fenced',true,'reason','heal','hung',true,'requested_at',now()::text,'attempts',0,'move',true))
+  await pg`UPDATE sandboxes SET state = 'stopped', metadata = metadata || jsonb_build_object('restart', jsonb_build_object('id','rst_t','phase','starting','fenced',true,'reason','heal','hung',true,'requested_at',${new Date().toISOString()}::text,'attempts',0,'move',true))
            WHERE id = ${id}`;
   expect(await settleStrandedRootMount(id, { ask: async () => ({ known: true, closed: true, clean: false }) })).toBe('held');
 });
