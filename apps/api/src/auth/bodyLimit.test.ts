@@ -41,7 +41,8 @@ describe('authBodyLimit', () => {
     const { a, read } = app();
     const res = await a.request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: json(AUTH_BODY_MAX_BYTES) });
     expect(res.status).toBe(413);
-    expect((await res.json()).code).toBe('payload_too_large');
+    const body = (await res.json()) as { code?: string };
+    expect(body.code).toBe('payload_too_large');
     expect(read).toEqual([]);
   });
 
