@@ -83,6 +83,25 @@ apt-get install -y -q --no-install-recommends \
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
 go version
 
+# The data dir on XFS reflink=1, BEFORE anything below writes under it (podman
+# storage, the CH fork marker, the agents). Forks and backups refuse without
+# reflink, and the stock Scaleway root is ext4. A data dir that is already
+# reflink-capable is left alone. One that is not but already holds files (a
+# reinstall of a host set up before this step) is left alone too, with a
+# warning: mounting over it would hide everything in it.
+log "1b/7 data dir /var/platinum/data (XFS reflink=1)"
+mkdir -p /var/platinum/data
+_rl=/var/platinum/data/.pt-reflink-probe
+if : > "$_rl" && cp --reflink=always "$_rl" "$_rl.2" 2>/dev/null; then
+  echo "  data dir already supports reflink"
+elif [ -n "$(ls -A /var/platinum/data 2>/dev/null | grep -v '^\.pt-reflink-probe')" ]; then
+  echo "  [!] /var/platinum/data has no reflink and already holds files; forks and backups will refuse on this host (see infra/scripts/setup-data-dir.sh)"
+else
+  rm -f "$_rl"
+  bash "$REPO_DIR/infra/scripts/setup-data-dir.sh"
+fi
+rm -f "$_rl" "$_rl.2"
+
 # Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
 # COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
 # beginning `FROM nginx:1.27-alpine` — i.e. most Dockerfiles anyone writes — dies
@@ -156,50 +175,17 @@ if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervi
 fi
 cloud-hypervisor --version
 
-log "3/7 IP forward + bridge/NAT (matches infra/03-network.sh, no .service unit)"
+log "3/7 IP forward + bridge/NAT + the boot unit that restores them (infra/03-network.sh)"
 sysctl -wq net.ipv4.ip_forward=1
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-aec-forward.conf
-BRIDGE=pt-br0
-SUBNET=10.42.0.0/16
-HOST_IP=10.42.0.1
-EXT_IF=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
-if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
-  ip link add name "$BRIDGE" type bridge
-  ip addr add "$HOST_IP/16" dev "$BRIDGE"
-  ip link set "$BRIDGE" up
-fi
+# 03-network.sh adds its forward rules to this table and chain.
 nft list table inet platinum_filter >/dev/null 2>&1 || nft add table inet platinum_filter
 nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain inet platinum_filter forward '{ type filter hook forward priority 0; policy accept; }'
-
-# Always-on metadata/link-local guard chain. The host-agent is AUTHORITATIVE for
-# this chain at runtime (it re-applies it every 60s); this only covers the
-# window before the agent runs. Own base chain at priority -10 so it is
-# evaluated before the priority-0 forward chain, destination-only so a guest
-# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop or reject.
-GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
-# drop discards; reject answers at once (ICMP port unreachable) so a guest SDK
-# probing metadata fails fast; anything else only counts.
-case "$GUARD_MODE" in
-  drop)   GUARD_V4=drop; GUARD_V6=drop ;;
-  reject) GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
-  *)      GUARD_V4=; GUARD_V6= ;;
-esac
-nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
-  nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
-nft flush chain inet platinum_filter guard
-printf '%s\n' \
-  "ip 169.254.0.0/16" "ip6 fe80::/10" "ip6 64:ff9b::/96" "ip6 2002:a9fe::/32" \
-  "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
-while read -r fam cidr; do
-  # shellcheck disable=SC2086  # GUARD_VERDICT is empty in counter mode, on purpose
-  if [ "$fam" = ip6 ]; then GUARD_VERDICT=$GUARD_V6; else GUARD_VERDICT=$GUARD_V4; fi
-  nft add rule inet platinum_filter guard "$fam" daddr "$cidr" counter $GUARD_VERDICT
-done
-nft add rule inet platinum_filter guard ct state established,related accept
-nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
-nft add table inet platinum_nat
-nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
+# The bridge, NAT, metadata guard and forward rules, plus platinum-network.service,
+# which rebuilds them on boot. This step used to build them by hand with no unit,
+# so after a reboot pt-br0 was gone and no sandbox could get a TAP.
+PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}" bash "$REPO_DIR/infra/03-network.sh"
+systemctl enable platinum-network.service >/dev/null 2>&1 || true
 
 log "3b/7 I/O scheduler = mq-deadline on NVMe (makes build ionice load-bearing)"
 # STRUCTURAL half of the "heavy build I/O starves a guest boot past the 30s
