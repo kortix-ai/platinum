@@ -176,6 +176,17 @@ func voldBuildID(version, envFP string) string {
 
 func volDataDir() string { return filepath.Join(dataRoot, "vol") }
 
+// volMetaDiskBytes bounds the on-disk index page cache: PT_VOLD_META_DISK_GB
+// (0 turns it off), default 16 GiB.
+func volMetaDiskBytes() int64 {
+	if v := os.Getenv("PT_VOLD_META_DISK_GB"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			return n << 30
+		}
+	}
+	return 16 << 30
+}
+
 // volReplicaDir holds each node replica's pseudo-jail (device node and state).
 func volReplicaDir() string { return filepath.Join(dataRoot, "vol-replicas") }
 
@@ -398,7 +409,11 @@ func runVoldChild() {
 			}
 			// The daemon's L1 is the block cache; the store keeps only its
 			// small metadata cache.
-			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1})
+			// File index pages also live on the data disk (metadisk.go): a
+			// chunked commit's delta reads its base index on the save path,
+			// and a restart must not leave it cold.
+			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1,
+				MetaDiskDir: filepath.Join(volDataDir(), "meta-cache"), MetaDiskBytes: volMetaDiskBytes(), MetaDiskAdmit: volumeCacheWriteAllowed})
 			st.SetMetaFallback(volStoreMetaFallback)
 			// Recipes of format 2 blocks, kept on disk across restarts.
 			if err := st.SetRecipeCache(filepath.Join(volDataDir(), "recipes"), int64(envInt("VOLD_RECIPE_CACHE_BYTES", 1<<30))); err != nil {

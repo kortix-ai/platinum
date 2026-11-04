@@ -64,6 +64,12 @@ type S3Config struct {
 	Parallelism int    // in-flight requests across the host; default 64
 	CacheBytes  int64  // decoded meta cache (maps, idx, files); default 256 MiB
 	BlockCache  int64  // decoded block cache; default 256 MiB, 0 keeps the default, <0 disables
+	// MetaDiskDir / MetaDiskBytes: file index pages also on this disk,
+	// across restarts (metadisk.go). Empty dir or 0 bytes: memory only.
+	// MetaDiskAdmit, when set, may refuse a write (the host's disk reserve).
+	MetaDiskDir   string
+	MetaDiskBytes int64
+	MetaDiskAdmit func() bool
 }
 
 // S3Store implements BlockStore on S3 with the section 3 uploader rules.
@@ -77,6 +83,7 @@ type S3Store struct {
 	known   map[knownKey]time.Time
 
 	meta   *lru
+	disk   *metaDisk // index pages on disk, or nil
 	blocks *lru
 	frames *lru // decoded format 2 frames (chunkstore.go)
 
@@ -329,6 +336,7 @@ func NewS3Store(cfg S3Config) *S3Store {
 		// A frame is shared by the blocks around it: a cold read of a run of
 		// blocks fetches each once.
 		frames: newLRU(64 << 20),
+		disk:   newMetaDisk(cfg.MetaDiskDir, cfg.MetaDiskBytes, cfg.MetaDiskAdmit),
 	}
 	if bc > 0 {
 		s.blocks = newLRU(bc)
@@ -915,6 +923,10 @@ func (s *S3Store) PutMeta(ctx context.Context, kind Kind, org string, raw []byte
 		return "", false, err
 	}
 	s.meta.put(knownKey{org + "/" + string(kind), sha}, raw)
+	if kind == KindIdx && s.disk != nil {
+		// A commit's own pages are the next commit's base.
+		s.disk.put(kind, org, sha, raw)
+	}
 	return sha.String(), up, nil
 }
 
@@ -1005,6 +1017,13 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 	if b, ok := s.meta.get(ck); ok {
 		return b, nil
 	}
+	onDisk := kind == KindIdx && s.disk != nil
+	if onDisk {
+		if b, ok := s.disk.get(kind, org, sha); ok {
+			s.meta.put(ck, b)
+			return b, nil
+		}
+	}
 	raw, err := s.getObject(ctx, kind, org, sha)
 	if errors.Is(err, ErrNotFound) && s.fallback.Load() != nil {
 		if fb, ferr := s.metaFallback(ctx, string(kind), org, shaHex); ferr == nil {
@@ -1019,6 +1038,9 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 		return nil, err
 	}
 	s.meta.put(ck, raw)
+	if onDisk {
+		s.disk.put(kind, org, sha, raw)
+	}
 	return raw, nil
 }
 
