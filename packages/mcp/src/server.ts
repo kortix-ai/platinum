@@ -404,13 +404,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           + `create a fresh sandbox with sandbox_create and continue there.`);
         let st;
         try { st = await sbx.refresh(); } catch (refreshErr) { throw resumeFailed(refreshErr); }
-        const down = st.state === 'stopped' || st.state === 'archived';
+        // stopping/archiving are on their way down: let them settle, then start.
+        const settling = st.state === 'stopping' || st.state === 'archiving';
+        const down = settling || st.state === 'stopped' || st.state === 'archived';
         if (down && !allowStart) {
           throw new Error(`Sandbox ${id} is stopped. Read tools do not start sandboxes `
             + `(read-only). Start it by running a command (run_command/run_code), then retry the read.`);
         }
         try {
           if (down) {
+            if (settling) {
+              // Waiting for running would never succeed: the box is heading to
+              // stopped/archived. Wait for that, then bring it back up.
+              await sbx.waitState(st.state === 'stopping' ? 'stopped' : 'archived', { timeoutMs: 60_000 });
+            }
             // Genuinely down — start it (unarchives if needed).
             await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
           } else if (st.state !== 'running') {
