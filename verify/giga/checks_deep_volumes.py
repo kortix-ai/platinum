@@ -364,6 +364,38 @@ def _files(ctx, v):
     raise_bad(bad)
 
 
+@check("volume.deep.listing_carries_mode_owner", "volume")
+def listing_mode_owner(ctx):
+    """A recursive listing carries each entry's permission bits and owner, so a mount from outside
+    a sandbox (clients/ptfs, docs/internal/shared-volumes.md B1) shows an executable as 0755 and a
+    plain file as 0644 with no stat per file; the stat of the same file agrees."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("listmode")
+            bad = []
+            for path, mode in (("/bin/run.sh", "755"), ("/notes.txt", "644"), ("/secret.key", "600")):
+                code, b, _ = put(ctx, v, path, b"#!/bin/sh\necho ok\n", mode=mode)
+                if code != 201:
+                    raise Fail(f"PUT {path} mode={mode} -> {code}: {str(b)[:160]}")
+            code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/&recursive=true")
+            if code != 200 or not isinstance(b, dict):
+                raise Fail(f"list -> {code}: {str(b)[:160]}")
+            by = {e.get("path"): e for e in b.get("entries") or []}
+            for path, want in (("/bin/run.sh", 0o755), ("/notes.txt", 0o644), ("/secret.key", 0o600), ("/bin", 0o755)):
+                e = by.get(path)
+                if e is None:
+                    bad.append(f"{path} missing from the listing")
+                elif e.get("mode") != want or not isinstance(e.get("uid"), int) or not isinstance(e.get("gid"), int):
+                    bad.append(f"{path}: listing mode={e.get('mode')!r} uid={e.get('uid')!r} gid={e.get('gid')!r}, want mode {want:o}")
+            code, st, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/bin/run.sh')}")
+            if code != 200 or (st or {}).get("mode") != (by.get("/bin/run.sh") or {}).get("mode"):
+                bad.append(f"stat /bin/run.sh mode={(st or {}).get('mode')!r} differs from the listing")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.single_write_cap_413", "volume")
 def single_write_cap(ctx):
     """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain

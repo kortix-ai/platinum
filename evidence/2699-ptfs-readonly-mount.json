@@ -57,6 +57,14 @@
  ],
  "tests": [
   {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.listing_carries_mode_owner",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check volume.deep.listing_carries_mode_owner",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on prod hosts without this change (run 20261104T184628-7b4280): every listing entry had mode=None uid=None gid=None while stat of /bin/run.sh said 493 (0755)"
+  },
+  {
    "id": "hosts/host-agent/internal/volgw/fileentry_test.go: TestListEntryCarriesModeOwnerAndTarget",
    "kind": "unit",
    "command": "cd hosts/host-agent && go test ./internal/volgw/ -run TestListEntry",
@@ -109,5 +117,8 @@
   }
  ],
  "rollback": "Revert this PR. Old clients ignore the new listing fields and old hosts omit them; ptfs is a standalone binary with nothing deployed.",
- "links": ["docs/internal/shared-volumes.md", "https://github.com/kortix-ai/platinum/pull/2688"]
+ "links": [
+  "docs/internal/shared-volumes.md",
+  "https://github.com/kortix-ai/platinum/pull/2688"
+ ]
 }
