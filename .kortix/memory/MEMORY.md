@@ -21,13 +21,18 @@ bare metal. Drop-in for E2B / Daytona / Modal.
 ## Deploy
 
 - **CP auto-deploys** on push to `main` (blue-green). Nothing to run by hand.
-- **Prod is the `prod` branch** — promote by opening `main` → `prod` and merging.
+- **Release flow is `main` → `staging` → `prod`, fast-forward only** (AGENTS.md):
+  `promote-staging.yml`, then `promote-prod.yml` dispatched from `prod`. A ruleset
+  lets **only the promotion deploy key** update `prod`; a direct push or merge
+  into `prod` is refused, by people, agent tokens and `GITHUB_TOKEN` alike.
 - **Hosts roll MANUALLY**, and only when host/invm-agent code changed:
   `gh workflow run deploy-hosts.yml --ref prod -f environment=Production`
 - Vercel tracks `prod`, so the frontend ships on promote too.
 
-Prod: CP `root@51.158.243.127`, hosts `ubuntu@51.158.248.121` and `.119`
-(key `~/.ssh/platinum_prod_ed25519`). Read the prod DB with
+Prod: EU CP `root@51.158.243.127`, US CP `root@23.227.187.215`, EU hosts
+`ubuntu@51.158.248.121`…`.126` and `.138` (node-7), fast host `45.81.254.124`
+(Allen's Redfox box), US host `23.29.127.142`. There is **no shared prod key**
+any more (see "Access and keys" below). Read the prod DB on a CP with
 `PT_DBURL=$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')`.
 
 ## Non-obvious things that have burned us
@@ -69,21 +74,58 @@ DOTENV_PRIVATE_KEY_PROD=$DOTENV_PRIVATE_KEY_PROD \
 # ...or _DEV against .env.dev. Package is @dotenvx/dotenvx — plain `dotenvx` 404s.
 ```
 
-**SSH keys** are base64 (a PEM does not survive env injection):
+`PLATINUM_DEV_SSH_KEY_B64` is the dev-host key (base64: a PEM does not survive
+env injection).
 
-```sh
-umask 077; printf %s "$PLATINUM_PROD_SSH_KEY_B64" | base64 -d > /tmp/k; chmod 600 /tmp/k
-ssh -i /tmp/k root@51.158.243.127        # prod CP
-ssh -i /tmp/k ubuntu@51.158.248.121      # prod host   (.119 is the other)
-```
+### Access and keys
 
-`PLATINUM_DEV_SSH_KEY_B64` is the dev-host key.
+**There is no shared prod SSH key.** The old one (`SHA256:OPYs…`, formerly
+`PLATINUM_PROD_SSH_KEY_B64` here) was retired on 2026-11-03. It is refused on
+every box, deleted from Scaleway, and its Kortix secret is gone. Access is now
+per person and per lane:
 
-**These are production credentials.** `PLATINUM_PROD_SSH_KEY_B64` is root on the
-CP and both hosts; `DOTENV_PRIVATE_KEY_PROD` unlocks the prod DATABASE_URL,
-ADMIN_TOKEN and S3 keys. Every agent gets them (`secrets: all` in kortix.yaml).
-Read prod freely; think before you write, and never run a destructive statement
-against it without being asked to.
+- **people:** each engineer's own key, on the boxes they need. Ask an owner to add
+  your public key; never share a private key;
+- **CI:** one key per GitHub Environment (`CP_DEPLOY_SSH_KEY`), readable only by
+  workflows on that lane's branch;
+- **agents in this project hold no prod SSH key.** If a task needs a prod shell,
+  ask the user.
+
+**`DOTENV_PRIVATE_KEY_PROD` is production access:** it decrypts `DATABASE_URL`,
+`ADMIN_TOKEN`, the S3 keys and every other prod value. kortix.yaml still grants
+`secrets: all`, so run `kortix secrets ls` to see what this sandbox actually
+holds. Read prod freely; think before you write, and never run a destructive
+statement against it without being asked to.
+
+## Security rules (learned 2026-11-03/04)
+
+- **Never put a login private key in an env profile or a project secret.** The
+  prod profile is rendered into `/etc/platinum.env` on every CP. Anyone holding
+  `DOTENV_PRIVATE_KEY_PROD` can read every value in it, including through Dotenv
+  Armor team `kortix`. Keep operator SSH keys on the operator's own machine, or in
+  an environment-scoped GitHub secret.
+- **A Scaleway project SSH key becomes root on that project's Instances at their
+  next boot.** `scw-fetch-ssh-keys` rewrites `/root/.ssh/authorized_keys` on the EU
+  CP, vulcan-app and kdrive-1. Add an install key to the project only for the
+  install, then delete it. Put permanent keys in `/root/.ssh/instance_keys`.
+- **After onboarding a host, list its keys.** Run `ssh-keygen -lf` on root's and
+  ubuntu's `authorized_keys` and compare with the fleet. `SHA256:OPYs…` (the old
+  shared key) and `SHA256:n3Tz…` (`cp-deploy`, the retired Dev CI key) must never
+  appear. node-7 got `cp-deploy` from the installer before #2628.
+- **CP ports 3000, 7000 and 8081 refuse everything but loopback** on both CPs
+  (`pt-cp-portguard.service`). Call `https://api.platinum.dev` or
+  `https://us-east.api.platinum.dev`, never a CP IP on :3000. For a Hivelocity PXE
+  install, `systemctl stop pt-cp-portguard` on the US CP, because the installer
+  reports to `pxe-report` on :8081, then start it again.
+- **Never take identity or role from Better Auth's `getSession()` payload
+  alone.** Its 30 s cookie cache is an HMAC keyed by `PT_BAUTH_SECRET` and is read
+  without the database, so bind it to its `bauth_session` row (#2609).
+- **Nobody is paged until alerting is wired.** `PT_ALERT_WEBHOOK_URL` (CP
+  `/etc/platinum/alert.env`) and `PT_ONFAILURE_URL` must point at a live Slack
+  webhook. Until then, don't assume anyone was alerted.
+- **A host that answers ping but not TCP is usually a network-side problem** (the
+  fast host, 2026-11-03). Probe from a CP with `timeout 6 bash -c
+  "</dev/tcp/IP/22"`, not from a laptop network that may answer handshakes itself.
 
 ## Concurrency limits that exist for a reason
 
