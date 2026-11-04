@@ -8,6 +8,7 @@ import { proxyAdmissionStats } from './proxyAdmission';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
+import { authBodyLimit } from './auth/bodyLimit';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap } from './db/warmOnOpen';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -1588,6 +1589,9 @@ const authMiddleware = async (c: any, next: any) => {
 // Escape hatches mirror the /v1 allowlist: creating a replacement org, making
 // one active, and leaving the dead org.
 const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
+// Before every /api/auth handler and middleware: no auth code reads an
+// over-cap body (auth/bodyLimit.ts).
+app.use('/api/auth/*', authBodyLimit);
 app.use('/api/auth/organization/*', async (c: any, next: any) => {
   const m = c.req.method;
   if (m === 'GET' || m === 'HEAD') return next();
