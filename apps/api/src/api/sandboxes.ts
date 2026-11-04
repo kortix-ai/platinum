@@ -10172,6 +10172,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
+    // The live-children read (below) needs only the id, so it goes out beside the row load:
+    // one round trip, not two. Its answer is used only once the row proved this caller's
+    // sandbox exists and may be deleted.
+    // (.then once: a drizzle query runs again on every then/catch, so it must become one promise.)
+    const childrenRead = db.select({ id: sandboxes.id }).from(sandboxes)
+      .where(and(eq(sandboxes.parentId, id), sqlExpr`deleted_at IS NULL`)).then((rows) => rows);
+    childrenRead.catch(() => {});
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
 
@@ -10200,8 +10207,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Deliberately NOT a ?cascade=true flag: recursive destruction of live
     // compute deserves its own change with its own tests, not a query
     // parameter bolted onto the billing-critical delete path.
-    const children = await db.select({ id: sandboxes.id }).from(sandboxes)
-      .where(and(eq(sandboxes.parentId, id), sqlExpr`deleted_at IS NULL`));
+    const children = await childrenRead;
     if (children.length) {
       return c.json({
         error: 'sandbox has children',
@@ -10307,7 +10313,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const hostId: string | null = prev?.host_id ?? null;
     if (hostId) wakeHost(hostId);
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
-    await audit(auth, 'sandbox.delete', id, c);
+    // The audit row and the terminal flush below need nothing from each other: the row goes in
+    // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
+    const audited = audit(auth, 'sandbox.delete', id, c);
+    audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
     // Terminal flush: bills the outstanding interval and stamps the watermark
     // finalized, so no later sampler cycle can bill this sandbox again. Compute
     // ends at the delete; a box that was not running bills no compute at all.
@@ -10364,6 +10373,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } catch (e: any) {
       console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
     }
+    await audited;
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});

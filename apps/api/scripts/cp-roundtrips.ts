@@ -634,6 +634,23 @@ async function getOnce(label: string, t: Tenant, id: string): Promise<Result> {
   return r;
 }
 
+/** DELETE of a running sandbox: CI runners delete every box at job end (prod 2026-11-04: p50 330-370 ms at the CP). */
+async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result> {
+  await resetHost();
+  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}`, { method: 'DELETE', headers: headers(t) }));
+  const [row] = await pg`SELECT state, deleted_at FROM sandboxes WHERE id = ${id}` as any[];
+  const cmds = await pg`SELECT op FROM host_commands WHERE sandbox_id = ${id}` as any[];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.delete' AND resource_id = ${id}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 200 || r.body?.state !== 'stopping') problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (!row?.deleted_at || row?.state !== 'stopping') problems.push(`row ${JSON.stringify(row)}`);
+  if (!cmds.some((c: any) => c.op === 'sandbox.delete')) problems.push(`commands ${JSON.stringify(cmds)}`);
+  if (aud.n !== 1) problems.push(`sandbox.delete audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
 async function createOnce(label: string, t: Tenant): Promise<Result> {
   await resetHost();
   const r = await traced(label, () => api.request('/v1/sandboxes', {
@@ -725,16 +742,16 @@ async function createSubpathMountsOnce(label: string, t: Tenant): Promise<Result
   return r;
 }
 
-type Kind = 'start' | 'get' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
+type Kind = 'start' | 'get' | 'delete' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
-  kind === 'start' ? startOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+  kind === 'start' ? startOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'delete' ? deleteOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
     : kind === 'create_mounts_subpath' ? createSubpathMountsOnce(label, t)
     : createMountsOnce(label, t, kind === 'create_mounts_opt');
 
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const fixture = (t: Tenant) => kind === 'start' ? stoppedSandbox(t) : kind === 'get' ? runningSandbox(t) : Promise.resolve('');
+  const fixture = (t: Tenant) => kind === 'start' ? stoppedSandbox(t) : kind === 'get' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
   const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.
@@ -770,7 +787,7 @@ try {
   const t0 = performance.now();
   const out: string[] = [];
   const only = (process.env.CPRT_ONLY ?? '').split(',').filter(Boolean);
-  for (const kind of (['start', 'get', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
+  for (const kind of (['start', 'get', 'delete', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
