@@ -175,9 +175,15 @@ nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain ine
 # this chain at runtime (it re-applies it every 60s); this only covers the
 # window before the agent runs. Own base chain at priority -10 so it is
 # evaluated before the priority-0 forward chain, destination-only so a guest
-# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop.
+# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop or reject.
 GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
-if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
+# drop discards; reject answers at once (ICMP port unreachable) so a guest SDK
+# probing metadata fails fast; anything else only counts.
+case "$GUARD_MODE" in
+  drop)   GUARD_V4=drop; GUARD_V6=drop ;;
+  reject) GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
+  *)      GUARD_V4=; GUARD_V6= ;;
+esac
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
   nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
 nft flush chain inet platinum_filter guard
@@ -186,6 +192,7 @@ printf '%s\n' \
   "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
 while read -r fam cidr; do
   # shellcheck disable=SC2086  # GUARD_VERDICT is empty in counter mode, on purpose
+  if [ "$fam" = ip6 ]; then GUARD_VERDICT=$GUARD_V6; else GUARD_VERDICT=$GUARD_V4; fi
   nft add rule inet platinum_filter guard "$fam" daddr "$cidr" counter $GUARD_VERDICT
 done
 nft add rule inet platinum_filter guard ct state established,related accept

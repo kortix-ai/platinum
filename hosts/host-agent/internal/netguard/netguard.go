@@ -28,10 +28,15 @@ const ChainName = "guard"
 const Priority = -10
 
 // ModeCounter observes without blocking: rules carry a counter and no verdict,
-// so traffic falls through to the chain's accept policy. ModeDrop enforces.
+// so traffic falls through to the chain's accept policy. ModeDrop enforces by
+// discarding. ModeReject enforces too, but answers at once with ICMP port
+// unreachable: a tenant SDK probing a metadata address (boto3's credential
+// chain, the GCP client) then fails in microseconds instead of waiting out its
+// connect timeout, so enforcing adds no start-up latency to a guest.
 const (
 	ModeCounter = "counter"
 	ModeDrop    = "drop"
+	ModeReject  = "reject"
 )
 
 // AlwaysOn is the fixed destination set, in emission order. Every entry is a
@@ -53,13 +58,15 @@ var (
 	counterRe = regexp.MustCompile(`counter packets [0-9]+ bytes [0-9]+`)
 )
 
-// NormalizeMode maps an operator-supplied mode string onto ModeCounter or
-// ModeDrop. Anything unrecognised (including empty) is ModeCounter, and ok is
-// false so the caller can log it once.
+// NormalizeMode maps an operator-supplied mode string onto ModeCounter,
+// ModeDrop or ModeReject. Anything unrecognised (including empty) is
+// ModeCounter, and ok is false so the caller can log it once.
 func NormalizeMode(s string) (mode string, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case ModeDrop:
 		return ModeDrop, true
+	case ModeReject:
+		return ModeReject, true
 	case "", ModeCounter:
 		return ModeCounter, true
 	default:
@@ -100,21 +107,31 @@ func ParseCIDRList(raw string) []string {
 //     the priority-0 forward chain can save it);
 //  3. the operator extras.
 func Rules(mode, sandboxSubnet string, extra []string) (rules [][]string, skipped []string) {
-	verdict := ""
-	if mode == ModeDrop {
-		verdict = "drop"
+	// The verdict tokens per family. A reject is spelled out exactly as nft
+	// prints it back (`reject` alone is listed as `reject with icmp
+	// port-unreachable` / `... icmpv6 ...`), so the periodic read-back compares
+	// equal and never rebuilds the chain.
+	verdict := func(family string) []string {
+		switch mode {
+		case ModeDrop:
+			return []string{"drop"}
+		case ModeReject:
+			if family == "ip6" {
+				return []string{"reject", "with", "icmpv6", "port-unreachable"}
+			}
+			return []string{"reject", "with", "icmp", "port-unreachable"}
+		}
+		return nil
 	}
 	// A counter on EVERY rule is mandatory: it is the only way to tell whether
 	// the guard has ever fired, and it is how the counter-first rollout stage
 	// is read.
 	emit := func(head ...string) []string {
-		r := make([]string, 0, len(head)+2)
+		v := verdict(head[0])
+		r := make([]string, 0, len(head)+1+len(v))
 		r = append(r, head...)
 		r = append(r, "counter")
-		if verdict != "" {
-			r = append(r, verdict)
-		}
-		return r
+		return append(r, v...)
 	}
 
 	rules = make([][]string, 0, len(AlwaysOn)+1+len(extra))
