@@ -752,10 +752,13 @@ func validID(id string) error {
 // .../mounts/vm_rt/g3: no such file or directory"). Once g<N> exists the
 // retire's os.Remove cannot take the parent (it is not empty), so trying
 // again closes the window.
+// mkdirAllGen is os.MkdirAll; a test makes it fail the way a retire's removal does.
+var mkdirAllGen = os.MkdirAll
+
 func mkdirGeneration(dir string) error {
 	var err error
 	for i := 0; i < 50; i++ {
-		if err = os.MkdirAll(dir, 0o700); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		if err = mkdirAllGen(dir, 0o700); err == nil || !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
