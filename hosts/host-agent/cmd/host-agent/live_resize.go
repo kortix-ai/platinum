@@ -373,12 +373,11 @@ var (
 	liveResizeSettle     = 15 * time.Second
 	liveResizeCHDeadline = 30 * time.Second
 	// Under the control plane's 5-minute stale-claim window.
-	liveResizeSettleMax    = 3 * time.Minute
-	liveResizeStall        = 8 * time.Second
-	liveResizeNudge        = 2 * time.Second
-	liveResizeBootPlugMax  = 60 * time.Second
-	liveResizeBootPlugKick = 2 * time.Second
-	liveResizeInfo         = chComputeOf
+	liveResizeSettleMax   = 3 * time.Minute
+	liveResizeStall       = 8 * time.Second
+	liveResizeNudge       = 2 * time.Second
+	liveResizeBootPlugMax = 60 * time.Second
+	liveResizeInfo        = chComputeOf
 )
 
 // guestCallCompute runs cpu_online in the guest, or, for an agent that
@@ -849,8 +848,13 @@ func waitBootPlug(sandboxID string, budget time.Duration) {
 			}
 		}
 		// An agent from before live resize does not load virtio_mem: have it
-		// loaded (guestComputeViaExec). A current one has by now, or is about to.
-		if !kicked && time.Since(t0) > liveResizeBootPlugKick {
+		// loaded (guestComputeViaExec) on the first poll that finds the memory
+		// short. The kick is idempotent on any agent (a current one loads the
+		// driver itself and cpu_online only onlines vCPUs already online), so
+		// there is nothing to wait for. Prod 2026-11-04: waiting 2 s first made
+		// every such boot's bootPlug 2,261-2,314 ms (n=8 in an hour, all old
+		// template agents), the plug itself ~260 ms once kicked.
+		if !kicked {
 			kicked = true
 			if g, err := liveResizeGuest(sandboxID); err != nil || !g.VirtioMem {
 				log.Printf("[host-agent] %s boot plug: virtio_mem not bound yet (err=%v)", sandboxID, err)
