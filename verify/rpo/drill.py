@@ -238,6 +238,21 @@ J
   CARGO_TARGET_DIR=/work/rpo-storm/target cargo build --quiet >/work/rpo-storm/cargo.out 2>&1; log cargo done $?
 ) &
 (
+  log bulk start
+  python3 - <<'P'
+import os
+# A sustained bulk write with no fsync (an image, a dataset, a container
+# layer): what filled main2's page cache with gigabytes of dirty data on
+# 2026-11-04 19:06. BULK_GB of it, in 1 MiB writes.
+gb = int(os.environ.get("BULK_GB", "12"))
+buf = os.urandom(1 << 20)
+with open("/work/rpo-storm/bulk.bin", "wb") as f:
+    for _ in range(gb * 1024):
+        f.write(buf)
+P
+  log bulk done $?
+) &
+(
   log smallfiles start
   python3 - <<'P'
 import os
