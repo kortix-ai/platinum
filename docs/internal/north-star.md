@@ -64,6 +64,32 @@ In practice this means:
      (`npm install`, `git`, `cargo build`). The research and roadmap are in
      `research/stateful-scalable-compute.md` (PR #2659).
 
+## Capability bar: at least everything a shared-filesystem product offers
+
+Archil (https://archil.com/) is a reference point, not a dependency: the founder
+decided on 2026-11-04 that Platinum builds all of this in its own design and
+matches every capability below in full, at scale. The comparison is in
+`research/archil-vs-platinum.md` (PR #2685).
+
+- **Mount anywhere.** A volume mounts from any machine, not only our VMs:
+  Linux, macOS, Kubernetes (CSI), other clouds' VMs and sandboxes. Windows is
+  welcome too.
+- **Thousands of machines on one volume.** At least 5,000 machines mount the
+  same volume at once.
+- **Several writers live.** Many machines write the same volume concurrently,
+  with a stated consistency model (at least close-to-open), shared locks, and
+  per-directory ownership leases (delegations) so a writer gets local speed.
+- **Durable `fsync`.** An acknowledged `fsync` survives losing the machine and
+  its host. Its median is milliseconds, with the copy in the same region before
+  the acknowledgement.
+- **Instant versions.** Snapshot and writable fork in constant time,
+  independent of size, for one volume and for a whole computer. Unlike Archil,
+  merge is included.
+- **Open data.** A volume can be exported to, or mirrored as, plain files in
+  the customer's own bucket, and reached through an S3 API.
+- **Near-local speed.** Small-file workloads stay at local-disk class on every
+  client, single-writer and shared.
+
 ## Elasticity: everywhere, both ways, always safe
 
 This applies to every compute surface: PTXP machines, agent sandboxes and
