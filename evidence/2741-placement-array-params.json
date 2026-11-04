@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "placement-array-params",
  "pr": 2741,
- "commit": "45fdec11cacd479ba67499c731cd30757794e22f",
+ "commit": "266c26c8ee939862014407d4b656898cca854873",
  "claim": "The placement statement passes each host list as one text[] parameter, so its text and prepared statement stay the same whatever the lists' lengths.",
  "metrics": [
   {
@@ -71,9 +71,9 @@
  "eval": [
   {
    "kind": "ci",
-   "commit": "45fdec11cacd479ba67499c731cd30757794e22f",
+   "commit": "266c26c8ee939862014407d4b656898cca854873",
    "result": "pass",
-   "detail": "placementText 3/3 (2/3 fail on the old code); 21 scheduler/placement test files pass; tsc clean",
+   "detail": "placementText 3/3 (2/3 fail on the old code; re-run 3/3 on the rebased 266c26c8e); 21 scheduler/placement test files pass; tsc clean",
    "source": "local Postgres 16 (pt-pg16-int), Bun 1.3.14"
   }
  ],
