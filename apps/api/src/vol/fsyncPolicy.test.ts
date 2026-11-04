@@ -9,7 +9,7 @@ mock.module('../db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { fsyncMount, volMountPayload } = await import('./mounts');
+const { fsyncMount, volMountPayload, withReplay } = await import('./mounts');
 const { VOL_V_FSYNC } = await import('./meta');
 const { loadConfig, K } = await import('../config');
 
@@ -38,5 +38,23 @@ describe('fsync-class mounts', () => {
     expect(fsyncMount(row({ readOnly: true }), 'git', 'fsync', VOL_V_FSYNC)).toBe(false);
     expect(fsyncMount(row({ mountPath: '/data', subPath: 'x', exclusive: true }), 'git', 'fsync', VOL_V_FSYNC)).toBe(false);
     expect(volMountPayload(row({}), ref, VOL_V_FSYNC - 1, 'git', 1, 'fsync').policy.durability).toBeUndefined();
+  });
+
+  test('a start that re-pointed an fsync mount replays the generation before it, whatever the op', () => {
+    for (const r of [row({ state: 'pending', generation: 5 }), row({ state: 'pending', generation: 5, mountPath: '/work', exclusive: true })]) {
+      const vm = withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r);
+      expect(vm.replay).toEqual({ mountId: 'vm_1', generation: 4 });
+    }
+  });
+
+  test('no replay for a first generation, a row no start re-pointed, or a mount that is not fsync-class', () => {
+    const peer = (o: Record<string, unknown>) => { const r = row(o); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r).replay; };
+    expect(peer({ state: 'pending', generation: 1 })).toBeUndefined();
+    // Same-host reopen of an unflushed generation: that generation, never the one before.
+    expect(peer({ state: 'unflushed', generation: 5 })).toBeUndefined();
+    expect(peer({ state: 'mounted', generation: 5 })).toBeUndefined();
+    const r = row({ state: 'pending', generation: 5 });
+    expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'async'), r).replay).toBeUndefined();
+    expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC - 1, 'git', 1, 'fsync'), r).replay).toBeUndefined();
   });
 });

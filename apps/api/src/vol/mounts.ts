@@ -1766,6 +1766,25 @@ export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPa
   return durability === 'fsync' && hostVolV >= VOL_V_FSYNC && singleWriterMount(row, syncMode);
 }
 
+/**
+ * A start's fsync-class mount replays the generation before it (vold
+ * replay.go): its host may be gone with flushes acknowledged after the head.
+ * Only a row a start just re-pointed (pending, generation+1 at head), on any
+ * op: a start boots its root disk and exclusive mounts with sandbox.create
+ * (rootVolume.ts repointRootMount), a memory resume re-points with
+ * sandbox.start. After a clean stop the replay lays nothing over head.
+ *
+ * Not covered yet: when the generation before never ran (a start that failed
+ * before its host opened it, then parked by onSandboxState), the writes
+ * acknowledged by the one before that are not replayed.
+ */
+export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>): VolMount {
+  if (vm.policy.durability === 'peer' && row.state === 'pending' && row.generation > 1) {
+    vm.replay = { mountId: row.id, generation: row.generation - 1 };
+  }
+  return vm;
+}
+
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1, durability?: string | null): VolMount {
   // An exclusive mount is the volume's one writer: no drive sync, no drive
   // log, no read-only view; its commits fast-forward the head (git mode).
@@ -2014,7 +2033,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
-      if (ref) { out.push(volMountPayload(row, ref, volV, mode, format, vinfo?.durability)); privateDisks++; }
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability), row)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
@@ -2030,14 +2049,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning() as PromiseLike<MountRow[]>).then(([updated]) => {
-      const vm = volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability);
-      // A re-point opens generation+1 at head on any host: an fsync-class
-      // mount replays the generation before it, whose host may be gone
-      // (after a clean stop the replay lays nothing over head).
-      if (vm.policy.durability === 'peer' && updated.generation > 1) {
-        vm.replay = { mountId: updated.id, generation: updated.generation - 1 };
-      }
-      out[slot] = vm;
+      out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability), updated);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }

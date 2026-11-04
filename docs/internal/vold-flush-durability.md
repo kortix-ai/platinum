@@ -79,7 +79,10 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
   `…/g<gen>/c/<commitId>` (create-only). A replay then always knows which
   epoch the head commit holds.
 - A start of an fsync-class mount (`volumes.durability = 'fsync'`, a single
-  writer, a host at 15) carries `replay`: the previous generation. The new
+  writer, a host at 15) carries `replay`: the previous generation. That is
+  the `sandbox.create` boot of a root disk or exclusive mount
+  (`rootVolume.ts` re-points them first) and a memory resume's re-point
+  (`mounts.ts withReplay`). The new
   host seals that chain (a link at the next seq), loads its manifests, lays
   every acknowledged block the head lacks into the new generation's first
   epoch, and runs one durable flush at `peer` before the guest boots.
@@ -90,6 +93,13 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
 ## Not done yet
 
 - The host-kill drill (zero acknowledged fsyncs lost) on Development.
+- A start whose previous generation never ran (it failed before its host
+  opened it, and `onSandboxState` parked it) replays that empty generation,
+  not the one before it that holds the acknowledged flushes. The control
+  plane does not know which generation last opened: a `mounted` report can
+  land after a generation already acknowledged flushes, and walking back over
+  empty chains in vold could re-apply a chain a later generation already
+  absorbed.
 - Flush blocks are pinned on the L2 for one hour and never unpinned early.
   If commits stall longer, the copies can be evicted.
 - A flush that cannot reach the L2 or S3 within `PT_VOL_FLUSH_TIMEOUT_MS`
