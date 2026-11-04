@@ -3,6 +3,14 @@
 These instructions apply to the entire repository. A more specific `AGENTS.md`
 may add rules for its subtree.
 
+## North star
+
+Storage is the product and compute is disposable. Platinum separates compute
+from a distributed, versioned (copy-on-write) storage layer whose source of
+truth is object storage. Compute is elastic both ways and always safe. Read
+[`docs/internal/north-star.md`](docs/internal/north-star.md) before designing
+anything in storage, volumes, scheduling, hosts, PTXP or the agent sandbox.
+
 ## Read before changing environments or releases
 
 - Read [`docs/development-release-runbook.md`](docs/development-release-runbook.md).

@@ -7,6 +7,7 @@ continues the same product instead of re-deriving it.
 - The contract (requirements, objects, wire behaviour): [`docs/internal/ptxp.md`](../docs/internal/ptxp.md).
 - The v2 design (durability classes, elastic box, implicit compute, phases): [`docs/internal/ptxp-v2.md`](../docs/internal/ptxp-v2.md).
 - How the Rust code meets the contract: [`DESIGN.md`](DESIGN.md).
+- The platform north star this sits on (storage is the product, compute is disposable, elastic both ways, always safe): [`docs/internal/north-star.md`](../docs/internal/north-star.md).
 
 Recorded 2026-10-28.
 
