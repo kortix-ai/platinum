@@ -84,7 +84,7 @@ func dataDiskReserveBytes(totalBytes int64) int64 {
 // dataDiskUsedPct. ok is false when statfs fails.
 func dataDiskStatfs() (avail, total int64, ok bool) {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		return 0, 0, false
 	}
 	total = int64(st.Blocks) * int64(st.Bsize)

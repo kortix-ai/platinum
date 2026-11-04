@@ -386,7 +386,7 @@ func podmanGraphRoot() string {
 // could not measure it", and the control plane treats it as absent telemetry.
 func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		return 0, 0, false
 	}
 	const giB = 1 << 30
@@ -442,7 +442,7 @@ func checkBuildDiskHeadroom() {
 	var st syscall.Statfs_t
 	// Stat the data root (the build scratch parent lives under it). Statfs on the
 	// parent is fine even if build-tmp/ doesn't exist yet.
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		return
 	}
 	total := int64(st.Blocks) * int64(st.Bsize)

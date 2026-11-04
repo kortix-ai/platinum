@@ -60,7 +60,7 @@ var dataDiskUsage = statDataDiskUsedPct
 
 func statDataDiskUsedPct() (int, bool) {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		return 0, false
 	}
 	total := int64(st.Blocks) * int64(st.Bsize)
@@ -123,7 +123,7 @@ var dataDiskHeadroomStatfsLogOnce sync.Once
 // backup on a statfs hiccup would be a worse outage than the one this prevents.
 func dataDiskHeadroomErr(needBytes int64, what string) error {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		dataDiskHeadroomStatfsLogOnce.Do(func() {
 			log.Printf("[disk-headroom] statfs %s: %v — headroom floor not enforced while unreadable", dataRoot, err)
 		})

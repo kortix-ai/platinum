@@ -116,7 +116,7 @@ func scanDiskUsage() diskUsageSnapshot {
 	out := diskUsageSnapshot{DataRoot: dataRoot}
 
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err == nil {
+	if err := statfsDataRoot(&st); err == nil {
 		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
 		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
 	}

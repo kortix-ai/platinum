@@ -545,7 +545,7 @@ func volL1Max() int64 {
 		}
 	}
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		return 20 << 30
 	}
 	return int64(st.Blocks) * int64(st.Bsize) / 5

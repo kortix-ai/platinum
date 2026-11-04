@@ -84,7 +84,7 @@ var cacheEvictTotals struct {
 // dataDiskBytes returns total and used (by Bavail, like dataDiskUsedPct).
 func dataDiskBytes() (total, used int64, ok bool) {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := statfsDataRoot(&st); err != nil {
 		return 0, 0, false
 	}
 	total = int64(st.Blocks) * int64(st.Bsize)
