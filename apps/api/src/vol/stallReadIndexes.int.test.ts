@@ -84,3 +84,17 @@ dbTest('the restart pass finds running restarts in sandboxes_restart_active_idx,
   expect(plan).toContain('sandboxes_restart_active_idx');
   expect(plan).not.toContain('"Node Type":"Seq Scan"');
 });
+
+dbTest('the status page counts recent creates from host_commands_create_ops_created_idx, not every recent command', async () => {
+  // status.ts computeComponents, the provisioning SLI, verbatim from the source.
+  const src = await Bun.file(new URL('../status.ts', import.meta.url)).text();
+  const ops = src.match(/const CREATE_OPS_SQL = sql`([^`]*)`/);
+  expect(ops, 'status.ts no longer defines CREATE_OPS_SQL').not.toBeNull();
+  const m = src.match(/const prov = \(\(await statusDb\(\)\.execute\(sql`([\s\S]*?)`\)/);
+  expect(m, 'computeComponents no longer has its provisioning read').not.toBeNull();
+  const statement = m![1].replace('${CREATE_OPS_SQL}', ops![1]);
+  expect(statement).not.toContain('${');
+  const plan = await planOf(statement);
+  expect(plan).toContain('host_commands_create_ops_created_idx');
+  expect(plan).not.toContain('host_cmd_created_idx');
+});
