@@ -126,6 +126,19 @@ pub enum Command {
         #[arg(hide = true)]
         name: Option<String>,
     },
+    /// Restart your computer, also when it is not answering: its disk is
+    /// saved from the host as it stands, then it starts again. Running
+    /// programs stop; files are kept. An answering one asks first.
+    Restart {
+        #[arg(hide = true)]
+        name: Option<String>,
+        /// No question, even when it answers (and from inside the machine).
+        #[arg(long, short = 'f', visible_alias = "yes")]
+        force: bool,
+        /// Start it on another host (its volumes go with it).
+        #[arg(long)]
+        elsewhere: bool,
+    },
     /// (advanced) Pin the machine new terminals use; no name: show the
     /// primary; `auto` (or `main`'s old meaning) unpins.
     #[command(hide = true)]
@@ -1050,6 +1063,7 @@ impl Command {
             Command::Usage(_) => "cmd.usage",
             Command::Resize(_) => "cmd.resize",
             Command::Stop { .. } => "cmd.stop",
+            Command::Restart { .. } => "cmd.restart",
             Command::Rm { .. } => "cmd.rm",
             Command::Use { .. } => "cmd.use",
             Command::Rename { .. } => "cmd.rename",

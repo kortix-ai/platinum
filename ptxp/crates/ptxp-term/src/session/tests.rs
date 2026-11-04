@@ -160,6 +160,8 @@ struct Fake {
     /// The box is stopped (its idle timer): `peek` says so.
     asleep: AtomicBool,
     peeks: AtomicU32,
+    /// A hung guest: an exec never comes back.
+    exec_hangs: AtomicBool,
 }
 
 impl Remote for Fake {
@@ -175,6 +177,10 @@ impl Remote for Fake {
         Ok(ws)
     }
     async fn exec(&self, _b: &DevBox, script: String) -> Option<String> {
+        if self.exec_hangs.load(Ordering::SeqCst) {
+            self.execs.lock().unwrap().push(script);
+            return std::future::pending().await;
+        }
         let has = script.contains("--has ");
         self.execs.lock().unwrap().push(script);
         has.then(|| if self.has_session.load(Ordering::SeqCst) { "yes\n" } else { "no\n" }.to_string())
@@ -259,6 +265,7 @@ fn dev_box() -> DevBox {
             role: None,
             supersedes: None,
             live: None,
+            health: None,
     }
 }
 
@@ -275,6 +282,11 @@ fn tune() -> Tuning {
         idle: Duration::from_millis(100),
         kill: Duration::from_secs(1),
         reconnect_for: Duration::from_millis(400),
+        first_ready: Duration::from_millis(600),
+        // Off unless a test is about them (their exec and note would show elsewhere).
+        unanswered: Duration::from_secs(600),
+        probe: Duration::from_millis(200),
+        stuck_note: Duration::from_secs(600),
     }
 }
 
@@ -297,6 +309,7 @@ async fn rig(tty: bool) -> Rig {
         link_ready: AtomicBool::new(false),
         asleep: AtomicBool::new(false),
         peeks: AtomicU32::new(0),
+        exec_hangs: AtomicBool::new(false),
     });
     let (keys, input) = mpsc::channel(64);
     let (events, erx) = mpsc::unbounded_channel();
@@ -1621,4 +1634,167 @@ async fn a_claude_like_tui_scrolls_with_the_wheel_over_a_vouching_holder() {
 #[tokio::test]
 async fn a_claude_like_tui_scrolls_with_the_wheel_over_an_older_holder() {
     claude_like_tui_scrolls_with_the_wheel(false).await;
+}
+
+// ── a hung box (2026-11-04, main2: the guest agent stopped answering vsock;
+// the platform took every terminal socket and no shell ever started, so
+// each new window sat blank and Ctrl-C did nothing) ─────────────────────────
+
+/// What a hung guest looks like from here: the socket opens (the platform
+/// answers), the box's shell never runs the holder, an exec never returns.
+fn hang(r: &Rig) {
+    r.st.modes.lock().unwrap().extend([Mode::Silent; 20]);
+    r.fake.exec_hangs.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_hooked_window_over_a_hung_box_stays_local_within_seconds() {
+    let mut r = rig(true).await;
+    hang(&r);
+    let t = Instant::now();
+    let e = done(r.start(AttachOpts { from_hook: true, ..Default::default() })).await.unwrap_err();
+    let took = t.elapsed();
+    assert!(took >= tune().first_ready && took < tune().first_ready + Duration::from_millis(500), "{took:?}");
+    assert_eq!(cli(&e).message, format!("{} is not answering", ptxp_api::primary::label("main")));
+    assert_eq!(cli(&e).hint.as_deref(), Some(ptxp_api::primary::cmd("restart", "main").as_str()));
+    assert!(!r.out.text().contains("root@box") && !r.out.text().contains("plain"), "the raw shell never shows: {:?}", r.out.text());
+}
+
+#[tokio::test]
+async fn a_hooked_window_with_no_network_stays_local_within_seconds() {
+    let mut r = rig(true).await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_secs(60);
+    let t = Instant::now();
+    let e = done(r.start(AttachOpts { from_hook: true, ..Default::default() })).await.unwrap_err();
+    assert!(t.elapsed() < tune().first_ready + Duration::from_millis(500), "{:?}", t.elapsed());
+    assert_eq!(cli(&e).message, format!("cannot reach {}", ptxp_api::primary::label("main")));
+}
+
+#[tokio::test]
+async fn ctrl_c_leaves_a_window_whose_box_took_the_socket_but_never_answered() {
+    let mut r = rig(true).await;
+    hang(&r);
+    // Not the hook: no deadline, only the user's Ctrl-C.
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t = Instant::now();
+    r.key(b"\x03").await;
+    assert_eq!(done(h).await.unwrap(), 130);
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    assert!(!r.st.ctls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_window_over_a_hung_box_says_what_to_do() {
+    let mut r = rig(true).await;
+    hang(&r);
+    let h = r.start_tuned(AttachOpts::default(), Tuning { stuck_note: Duration::from_millis(200), ..tune() });
+    r.until_out("is not answering").await;
+    let out = r.out.text();
+    assert!(out.contains("Ctrl-C leaves") && out.contains(&ptxp_api::primary::cmd("restart", "main")), "{out:?}");
+    assert_eq!(out.matches("is not answering").count(), 1, "said once: {out:?}");
+    r.key(b"\x03").await;
+    assert_eq!(done(h).await.unwrap(), 130);
+}
+
+/// Mid-session: the box stops answering under a connected window (the
+/// socket stays up, keys get nothing back). The window says so once, with
+/// the fix; two Ctrl-C leave within a second, the session kept and the
+/// terminal given back as it was.
+#[tokio::test]
+async fn a_box_that_hangs_under_a_window_says_so_and_two_ctrl_c_leave() {
+    let mut r = rig(true).await;
+    let h = r.start_tuned(AttachOpts::default(), Tuning { unanswered: Duration::from_millis(100), ..tune() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.prog(b"\x1b[?1049h\x1b[?1000h");
+    r.until_out("\x1b[?1000h").await;
+    r.fake.exec_hangs.store(true, Ordering::SeqCst);
+    r.key(b"x").await;
+    r.until_out("is not answering").await;
+    assert!(r.out.text().contains("Ctrl-C twice leaves (your session is kept)"), "{:?}", r.out.text());
+    assert!(r.execs().iter().any(|e| e == "true"), "asked the box once: {:?}", r.execs());
+    // The first Ctrl-C still goes to the box (it may come back)…
+    r.key(b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!h.is_finished(), "one Ctrl-C does not leave");
+    let t = Instant::now();
+    r.key(b"\x03").await;
+    let e = done(h).await.unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(cli(&e).message, format!("{} is not answering; your session is kept", ptxp_api::primary::label("main")));
+    assert_eq!(cli(&e).hint.as_deref(), Some(ptxp_api::primary::cmd("restart", "main").as_str()));
+    assert!(!r.execs().iter().any(|e| e.contains("--kill")), "the session is kept: {:?}", r.execs());
+    // The title it pushed is popped (raw mode and the box's modes are the RawGuard's).
+    assert!(r.out.text().ends_with("\x1b[23;0t"), "{:?}", r.out.text());
+}
+
+#[tokio::test]
+async fn a_quiet_program_is_not_a_hung_box() {
+    let mut r = rig(true).await;
+    let h = r.start_tuned(AttachOpts::default(), Tuning { unanswered: Duration::from_millis(50), ..tune() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    // A password prompt: keys, no output, but the box answers an exec.
+    r.key(b"s").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(r.execs().iter().any(|e| e == "true"));
+    assert!(!r.out.text().contains("not answering"), "{:?}", r.out.text());
+    // Ctrl-C is the box's, every time.
+    r.key(b"\x03").await;
+    r.key(b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!h.is_finished());
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_box_that_answers_again_is_a_window_again() {
+    let mut r = rig(true).await;
+    let h = r.start_tuned(AttachOpts::default(), Tuning { unanswered: Duration::from_millis(100), ..tune() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.fake.exec_hangs.store(true, Ordering::SeqCst);
+    r.key(b"x").await;
+    r.until_out("is not answering").await;
+    r.key(b"\x03").await;
+    // It came back (the hang cleared by itself, 03:58:55 on main2).
+    r.ctl(0, Ctl::Send(b"back")).await;
+    r.until_out("back").await;
+    r.until_out("\x1b[23;0t").await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    // Ctrl-C is the box's again: one, then another, and the window stays.
+    r.key(b"\x03").await;
+    r.key(b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!h.is_finished(), "the window stays once the box answers");
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+/// Mid-session, the other way it shows: the connection drops, and every
+/// redial reaches the platform but never the box's shell. Before
+/// 2026-11-04 Ctrl-C was only held for the box there, so nothing let the
+/// user out for 24 h.
+#[tokio::test]
+async fn a_window_that_reconnects_to_a_hung_box_says_so_and_lets_you_out() {
+    let mut r = rig(true).await;
+    let h = r.start_tuned(AttachOpts::default(), Tuning { stuck_note: Duration::from_millis(300), reveal_give_up: Duration::from_secs(30), reconnect_for: Duration::from_secs(60), ..tune() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    hang(&r);
+    r.ctl(0, Ctl::Cut).await;
+    r.until_out("is not answering").await;
+    r.key(b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!h.is_finished(), "one Ctrl-C does not leave");
+    let t = Instant::now();
+    r.key(b"\x03").await;
+    let e = done(h).await.unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(cli(&e).message, format!("{} is not answering; your session is kept", ptxp_api::primary::label("main")));
 }

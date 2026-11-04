@@ -23,7 +23,19 @@ describe('rootDiskWarning', () => {
     const w = rootDiskWarning({ ...base, error: 'S3 PUT failed: 503 slow down; retrying' })!;
     expect(w.code).toBe('commit_failed');
     expect(w.message).toStartWith("This box's disk is not being saved: S3 PUT failed: 503 slow down; changes since");
-    expect(w.message).toContain('do not stop the box');
+    // Never "do not stop the box": a stop keeps the unsaved writes (2026-11-04).
+    expect(w.message).toContain('stopping or restarting the box is safe');
+    expect(w.message).not.toContain('do not stop');
+  });
+
+  test('a guest that cannot be frozen says the box is not answering and names the fix', () => {
+    for (const error of ['the guest could not be frozen: vsock i/o timeout', 'an earlier thaw of this volume may still be queued in the guest: timeout']) {
+      const w = rootDiskWarning({ ...base, error })!;
+      expect(w.code).toBe('commit_failed');
+      expect(w.message).toContain('the box is not answering');
+      expect(w.message).toContain('ptxp restart');
+      expect(w.message).not.toContain('do not stop');
+    }
   });
 
   test('an unknown leading code is kept and its reason taken from the error', () => {

@@ -82,5 +82,7 @@ dbTest('a running box unreachable for over a minute pages, critical, and says to
   expect(a?.severity).toBe('critical');
   expect(a?.count).toBe(before + 2);
   expect(a?.message).toContain('ch_fd_table');
-  expect(a?.message).toContain('Do not stop');
+  // PTXP boxes heal by themselves, and a stop is safe (it keeps unsaved writes): never "do not stop" (2026-11-04).
+  expect(a?.message).toContain('PT_BOX_HEAL_AFTER_S');
+  expect(a?.message).not.toContain('Do not stop');
 });

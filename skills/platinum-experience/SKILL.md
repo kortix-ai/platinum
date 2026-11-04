@@ -195,8 +195,9 @@ like this:
   not work.
 - A disk warning (`disk not saving`, `disk last saved … ago`) in the context
   or `ptxp status` means this machine's recent changes exist only on its host:
-  push your work, stop writing large trees, and tell the user. Never stop the
-  machine, or resize it with a restart, while it shows.
+  push your work, stop writing large trees, and tell the user.
+- A machine that is not answering heals by itself; `ptxp restart --box
+  <machine>` does it now (files kept, programs end): ask the user first.
 - Retired machines (`retired-<name>-<date>`) and superseded ones (`ptxp status
   -v` role `superseded`: a newer machine took over their work) are kept for
   the user and never offered: never attach to, start or delete one unless the

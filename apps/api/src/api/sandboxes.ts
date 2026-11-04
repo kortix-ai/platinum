@@ -128,6 +128,7 @@ import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
+import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
@@ -419,7 +420,9 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // on the day it appears, instead of needing a coordinated upgrade.
   // memory_saved: whether the latest stop saved memory (startRestore.ts). false
   // means the next start cold-boots the disk: every process is gone.
-  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any) } as any;
+  // restart / agent_unready_since / heal_after_s: a guest that stopped
+  // answering, and what is being done about it (boxRestart.ts).
+  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -7327,6 +7330,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const seen: WaitSeen = {};
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince, seen });
     return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId, seen)) }, ['stopping']);
+  })
+  // A restart that works when the guest does not answer (boxRestart.ts): the
+  // disk is saved from the host (crash-consistent when the guest hung), the VM
+  // killed and started again — on another host with `move`. Answers at once
+  // with the record; GET /:id `.restart` follows it to done/failed, with what
+  // happened to the data.
+  .post('/:id/restart', async (c) => {
+    const auth = c.get('auth');
+    const { sbx } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot restart pool VM' }, 409);
+    const body = await c.req.json().catch(() => ({})) as { move?: unknown };
+    const move = body?.move === true || c.req.query('move') === '1';
+    try {
+      const restart = await requestRestart(
+        { id: sbx.id, state: sbx.state, hostId: sbx.hostId, metadata: sbx.metadata, startedAt: (sbx as any).startedAt ?? null },
+        { reason: 'user', move },
+      );
+      invalidateSbx(sbx.id);
+      await audit(auth, 'sandbox.restart', sbx.id, c);
+      const [now] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+      return c.json({ id: sbx.id, state: now?.state ?? sbx.state, restart }, 202);
+    } catch (e) {
+      if (e instanceof RestartRefused) return c.json({ error: e.message, code: e.code, state: sbx.state }, e.status);
+      throw e;
+    }
   })
   .post('/:id/start', startClaimGuard(async (c) => {
     const auth = c.get('auth');

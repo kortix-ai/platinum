@@ -59,6 +59,90 @@ pub struct DevBox {
     /// know (stopped, just booted, an older API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveRange>,
+    /// Whether its guest answers, and a restart or heal (apps/api
+    /// boxRestart.ts). None from an API without the fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+}
+
+/// A box's guest as the platform sees it: answering or not (the host probes
+/// it every ~30 s), since when, when Platinum heals it by itself, and the
+/// last restart (`restart`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Health {
+    /// `agent_ready`: None when unknown (stopped, no fresh sample).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answering: Option<bool>,
+    /// `agent_unready_since` (ISO 8601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_since: Option<String>,
+    /// `heal_after_s` / `heal_after_storm_s`: the silence after which
+    /// Platinum restarts it (the longer one while its disk reports freeze
+    /// trouble). None: it is not healed by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_after_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_after_storm_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+}
+
+/// `restart`: a restart asked for by its user or by the heal, and how it went.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Restart {
+    #[serde(default)]
+    pub id: String,
+    /// `user` or `heal`.
+    #[serde(default)]
+    pub reason: String,
+    /// `stopping`, `starting`, `done`, `failed`.
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub requested_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    /// The guest was not answering (the save is crash-consistent).
+    #[serde(default)]
+    pub hung: bool,
+    #[serde(default)]
+    pub hung_since: Option<String>,
+    #[serde(default, rename = "move")]
+    pub elsewhere: bool,
+    #[serde(default)]
+    pub host_from: Option<String>,
+    #[serde(default)]
+    pub host_to: Option<String>,
+    /// `saved`, `crash_consistent`, `lost`.
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub saved_at: Option<String>,
+    /// One line for a person: what happened to the data.
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Restart {
+    pub fn active(&self) -> bool {
+        matches!(self.phase.as_str(), "stopping" | "starting")
+    }
+}
+
+impl Health {
+    fn parse(v: &Value) -> Option<Health> {
+        let restart = v.get("restart").filter(|x| x.is_object()).and_then(|x| serde_json::from_value::<Restart>(x.clone()).ok());
+        let h = Health {
+            answering: v.get("agent_ready").and_then(|x| x.as_bool()),
+            silent_since: s(v, &["agent_unready_since"]),
+            heal_after_s: v.get("heal_after_s").and_then(|x| x.as_u64()),
+            heal_after_storm_s: v.get("heal_after_storm_s").and_then(|x| x.as_u64()),
+            restart,
+        };
+        (h != Health::default()).then_some(h)
+    }
 }
 
 /// A running box's live-resize range, as its host reported it.
@@ -167,6 +251,7 @@ impl DevBox {
             role: s(&md, &[spec::META_ROLE]),
             supersedes: s(&md, &[spec::META_SUPERSEDES]),
             live: LiveRange::parse(v),
+            health: Health::parse(v),
             id,
         })
     }
@@ -892,6 +977,26 @@ pub async fn stop(ctx: &Ctx, b: &DevBox) -> Result<()> {
     };
     ctx.client.record(span.end_with(&r.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))));
     r
+}
+
+/// Asks for a restart (`POST /v1/sandboxes/:id/restart`): one that works when
+/// the box does not answer. Answers at once; the box's `health.restart`
+/// follows it. None from an API without the route (the caller stops and
+/// starts it itself).
+pub async fn restart(ctx: &Ctx, b: &DevBox, elsewhere: bool) -> Result<Option<Restart>> {
+    let r = ctx
+        .client
+        .for_origin(b.api_url.as_deref())
+        .post(format!("/v1/sandboxes/{}/restart", seg(&b.id)?))
+        .json(&serde_json::json!({ "move": elsewhere }))
+        .timeout(Duration::from_secs(30))
+        .send::<Value>()
+        .await;
+    match r {
+        Ok(v) => Ok(v.get("restart").and_then(|x| serde_json::from_value::<Restart>(x.clone()).ok())),
+        Err(e) if matches!(e.status(), Some(404) | Some(405)) && e.code() != Some("sandbox_not_found") => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Renames a box (`PATCH /v1/sandboxes/:id {name: box-<to>}`): the handle

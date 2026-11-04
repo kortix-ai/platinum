@@ -61,6 +61,12 @@ Your computer sleeps by itself when nothing runs, and the next window wakes
 it. `ptxp stop` puts it to sleep now; `ptxp up` starts it. Sleeping keeps
 everything: home, `/work`, and what you installed.
 
+`ptxp restart` stops and starts it in one step, also when it does not
+answer: its disk is saved from the host first, then it boots again (running
+programs stop, files are kept). `--elsewhere` starts it on another host.
+Platinum does this by itself when your computer stops answering for a few
+minutes; `ptxp status` says so.
+
 ## Save and restore
 
 - `ptxp save` keeps your computer's whole disk (the OS and the tools you installed) as the next version of your saved setup. New machines start from it.
