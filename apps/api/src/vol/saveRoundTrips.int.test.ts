@@ -189,3 +189,81 @@ dbTest('a claim and a report that run out of time answer nothing and keep nothin
   expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c[1]!}`)[0]!.n).toBe(0);
   await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
 });
+
+// ── the catalog calls carry their authority check in their own statements ──
+
+const refOf = (s: string, pack: string) => ({ sha: s, pack, off: 0, stored: 300, frameRaw: 1000, at: 0, raw: 1000 });
+const chunkRows = async (sha_: string) => (await pg`SELECT sha, pack_sha FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${sha_}`).length;
+
+dbTest('a host that does not serve the volume is refused, and its call changes nothing, once the volume is known to the control plane', async () => {
+  const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
+  const { chunksStored, resetClaimed } = await import('./chunks');
+  resetClaimed();
+  const v = await volume();
+  const stranger = await makeHost(pg, { state: 'ready' });
+  try {
+    const keep = sha('k'), pack = sha('pk');
+    const upload = newCommitId();
+    // A first call from a serving host is the long way and teaches the control plane the volume's org.
+    expect((await hostClaimChunks(hostId, { volumeId: v.id, upload, chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(200);
+    expect((await hostChunksStored(hostId, { volumeId: v.id, upload, refs: [refOf(keep, pack)] })).status).toBe(200);
+    expect(await chunkRows(keep)).toBe(1);
+    // From here the checks ride in the statements. A stranger asks to drop the pack's rows and to look up and record chunks.
+    const fresh = sha('f');
+    const claim = await hostClaimChunks(stranger, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [pack] });
+    expect(claim.status).toBe(403);
+    expect(claim.body).not.toHaveProperty('chunks');
+    expect(await chunkRows(keep)).toBe(1); // the gone pack's row was not dropped
+    const stored = await hostChunksStored(stranger, { volumeId: v.id, upload: newCommitId(), refs: [refOf(fresh, sha('pk2'))] });
+    expect(stored.status).toBe(403);
+    expect(await chunkRows(fresh)).toBe(0);
+    // The serving host is still served, and is told what the stranger was not.
+    const ok = await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] });
+    expect(ok.status).toBe(200);
+    expect((ok.body.chunks as any[])[0].state).toBe('stored');
+    // Its mount ends: it is a stranger now.
+    await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE volume_id = ${v.id}`;
+    expect((await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(403);
+    expect((await hostChunksStored(hostId, { volumeId: v.id, upload: newCommitId(), refs: [refOf(fresh, sha('pk3'))] })).status).toBe(403);
+    expect(await chunkRows(fresh)).toBe(0);
+    // A live node replica of the volume serves its host.
+    const rep = `vnr_${randomBytes(8).toString('hex')}`;
+    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rep}, ${v.id}, ${orgId}, ${stranger}, 1, 'open')`;
+    expect((await hostChunksStored(stranger, { volumeId: v.id, upload: newCommitId(), refs: [refOf(fresh, sha('pk4'))] })).status).toBe(200);
+    expect(await chunkRows(fresh)).toBe(1);
+    await pg`UPDATE volume_node_replicas SET closed_at = now() WHERE id = ${rep}`;
+    expect((await hostClaimChunks(stranger, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(403);
+    // The gateway is served without a mount.
+    expect((await hostClaimChunks(gatewayId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(200);
+    // A volume that went back to whole blocks, or is gone: the answers of the long way. (A volume's org cannot change: a trigger holds it.)
+    await pg`UPDATE volumes SET vol_format = 1 WHERE id = ${v.id}`;
+    expect((await hostClaimChunks(gatewayId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(409);
+    await pg`UPDATE volumes SET vol_format = 2 WHERE id = ${v.id}`;
+    await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+    // A volume that does not exist.
+    expect((await hostClaimChunks(hostId, { volumeId: 'vol_nope', upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(404);
+    await chunksStored(orgId, 'vc_unserved_direct', [refOf(keep, pack)]);
+    await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+  } finally {
+    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
+    await pg`DELETE FROM hosts WHERE id = ${stranger}`;
+  }
+});
+
+dbTest('a call with nothing to look up still asks whether the host may', async () => {
+  const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
+  const { chunkFilter } = await import('./chunks');
+  const v = await volume();
+  const stranger = await makeHost(pg, { state: 'ready' });
+  try {
+    expect((await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: sha('w'), raw: 1000 }], gone: [] })).status).toBe(200);
+    await chunkFilter.settled(); // the filter is read: a chunk it does not hold is not looked up
+    const fresh = [{ sha: sha('n1'), raw: 1000 }];
+    expect((await hostClaimChunks(stranger, { volumeId: v.id, upload: newCommitId(), chunks: fresh, gone: [] })).status).toBe(403);
+    expect((await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: fresh, gone: [] })).status).toBe(200);
+    expect((await hostClaimChunks(stranger, { volumeId: v.id, upload: newCommitId(), chunks: [], gone: [] })).status).toBe(403);
+    expect((await hostChunksStored(stranger, { volumeId: v.id, upload: newCommitId(), refs: [] })).status).toBe(403);
+  } finally {
+    await pg`DELETE FROM hosts WHERE id = ${stranger}`;
+  }
+});
