@@ -815,13 +815,49 @@ async fn create_within(ctx: &Ctx, name: &str, size: Size, kind: &Kind, refused: 
     r
 }
 
+/// How many looks in a row a wait may miss (a 502, a reset, a timeout)
+/// before it gives up: a blip of the API never ends a wait of minutes.
+pub const POLL_MISSES: u32 = 6;
+
+/// One look in a loop that waits on a box: Some(box), or None when the
+/// look failed in a way worth looking again (counted in `misses`; the
+/// [`POLL_MISSES`]-th in a row, or a failure that is not transient, is the
+/// error). A good look resets the count.
+pub async fn poll_get(ctx: &Ctx, id: &str, misses: &mut u32) -> anyhow::Result<Option<DevBox>> {
+    match get(ctx, id).await {
+        Ok(b) => {
+            *misses = 0;
+            Ok(Some(b))
+        }
+        Err(e) => {
+            *misses += 1;
+            if e.is_transient() && *misses < POLL_MISSES {
+                Ok(None)
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// Until running (the first look at once, then 250 ms rising to 1 s); a
 /// dead state fails with its error.
 pub async fn wait_running(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Result<DevBox> {
     let t0 = Instant::now();
     let mut every = Duration::from_millis(250);
+    let mut misses = 0;
     loop {
-        let b = get(ctx, id).await?;
+        let Some(b) = poll_get(ctx, id, &mut misses).await? else {
+            if t0.elapsed() > timeout {
+                return Err(CliError::new(format!(
+                    "Platinum stopped answering while box {id} started"
+                ))
+                .hint("ptxp status")
+                .into());
+            }
+            tokio::time::sleep(super::error::backoff(misses).max(every)).await;
+            continue;
+        };
         match &b.state {
             BoxState::Running => return Ok(b),
             st if st.is_dead() || *st == BoxState::FailedStart => {

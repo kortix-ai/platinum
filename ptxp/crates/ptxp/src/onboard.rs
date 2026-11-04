@@ -872,7 +872,9 @@ pub enum Answer {
 /// One key: Enter / h / a / e / m / Ctrl-C (raw mode, nothing echoed).
 fn read_key(agent: bool) -> std::io::Result<Answer> {
     use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
-    crossterm::terminal::enable_raw_mode()?;
+    // Through the guard: a SIGTERM, a closed window or a panic here gives
+    // the terminal its cooked mode back.
+    ptxp_ui::guard::enter_raw()?;
     let r = loop {
         match read() {
             Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => {
@@ -892,7 +894,7 @@ fn read_key(agent: bool) -> std::io::Result<Answer> {
             Err(e) => break Err(e),
         }
     };
-    let _ = crossterm::terminal::disable_raw_mode();
+    ptxp_ui::guard::leave_raw();
     r
 }
 

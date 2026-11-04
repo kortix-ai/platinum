@@ -668,16 +668,16 @@ fetch() {
     set -- "$1" "$2" "${3:-}"
     if auth_header "$1"; then hdr="$tmp/auth.h"; else hdr=/dev/null; fi
     if [ -n "$3" ]; then
-      curl -fsSL --proto-redir =https --connect-timeout 15 --retry 2 --retry-delay 1 \
+      curl -fsSL --proto-redir =https --connect-timeout 15 --speed-limit 1024 --speed-time 60 --max-time 1800 --retry 2 --retry-delay 1 \
         -H @"$hdr" -D "$3" -o "$2" "$1" 2>"$2.err" </dev/null
     else
-      curl -fsSL --proto-redir =https --connect-timeout 15 --retry 2 --retry-delay 1 \
+      curl -fsSL --proto-redir =https --connect-timeout 15 --speed-limit 1024 --speed-time 60 --max-time 1800 --retry 2 --retry-delay 1 \
         -H @"$hdr" -o "$2" "$1" 2>"$2.err" </dev/null
     fi
   elif command -v wget >/dev/null 2>&1; then
     case "$1" in
       file://*) cp "${1#file://}" "$2" 2>"$2.err" ;;
-      *) wget -q -T 15 -O "$2" "$1" 2>"$2.err" </dev/null ;;
+      *) wget -q -T 60 -t 3 -O "$2" "$1" 2>"$2.err" </dev/null ;;
     esac
   else
     echo "neither curl nor wget is installed" > "$2.err"
@@ -727,7 +727,11 @@ resolve_version() {
 installed_version() {
   [ -x "$1" ] || return 0
   # The braces: a binary that dies on a signal makes dash print "Aborted".
-  { "$1" --version </dev/null 2>/dev/null; } 2>/dev/null | awk 'NR == 1 { print $2 }'
+  # A binary that hangs (half written, wedged) is killed after 10 s: the
+  # installer never waits on the thing it is replacing.
+  { "$1" --version </dev/null 2>/dev/null & iv_pid=$!
+    ( sleep 10; kill -9 "$iv_pid" 2>/dev/null ) >/dev/null 2>&1 & iv_kill=$!
+    wait "$iv_pid" 2>/dev/null; kill "$iv_kill" 2>/dev/null; } 2>/dev/null | awk 'NR == 1 { print $2 }'
 }
 
 sha256_of() {

@@ -746,7 +746,29 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
                     return Ok(1);
                 }
             } else {
-                auth::require_ptxp(&c).await?;
+                // Bounded as a whole (a blackholed API: 30 s an attempt, and
+                // retries): the first thing every command does never hangs it.
+                let r = match tokio::time::timeout(GATE_LIMIT, auth::require_ptxp(&c)).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let p = ptxp_api::Problem::Slow;
+                        Err(CliError::new(p.line())
+                            .hint(p.fix().unwrap_or("ptxp status"))
+                            .into())
+                    }
+                };
+                // `doctor` is what a user runs when Platinum cannot be
+                // reached: it goes on (this computer's checks and repairs
+                // need no network). An org without PTXP still stops here.
+                let unreachable = r.as_ref().err().is_some_and(|e| {
+                    e.chain()
+                        .any(|c| c.downcast_ref::<ptxp_api::ApiError>().is_some())
+                        || e.downcast_ref::<CliError>()
+                            .is_some_and(|c| c.message == ptxp_api::Problem::Slow.line())
+                });
+                if !(unreachable && matches!(cmd, Command::Doctor { .. })) {
+                    r?;
+                }
             }
         }
     }
@@ -883,7 +905,8 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         }
         Command::Bench(a) => bench(g, a).await,
         Command::Work { action } => crate::work::run(g, action).await,
-        Command::Update { check, auto } => crate::update::run(g, check, auto).await,
+        Command::Update { rollback: true, .. } => crate::update::rollback(g),
+        Command::Update { check, auto, .. } => crate::update::run(g, check, auto).await,
         Command::Context { watch } => {
             let c = ctx(g).ok();
             if watch {
@@ -1429,9 +1452,12 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
                 match boxes::restart(&c, &b, false).await? {
                     Some(_) => {
                         let t = Instant::now();
+                        let mut misses = 0;
                         loop {
                             tokio::time::sleep(Duration::from_secs(1)).await;
-                            let nb = boxes::get(&c, &b.id).await?;
+                            let Some(nb) = boxes::poll_get(&c, &b.id, &mut misses).await? else {
+                                continue;
+                            };
                             let rec = nb.health.as_ref().and_then(|h| h.restart.clone());
                             match rec.as_ref().map(|r| r.phase.as_str()) {
                                 Some("done") => break nb,
@@ -1535,7 +1561,12 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
             };
             let b = warn_disk_on_attach(&c, b).await;
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
-                let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
+                // Beside the window, never in front of it: replacing a daemon
+                // on another build waits for it to stop (seconds).
+                let (name, profile) = (b.name.clone(), g.profile.clone());
+                std::thread::spawn(move || {
+                    ptxp_link::daemon::ensure_with(&name, profile.as_deref())
+                });
             }
             let opts = ptxp_term::AttachOpts { tab: a.tab.clone(), keep: a.keep, quiet: true, from_hook: true, dir: start_dir(a.cwd.as_deref()) };
             // A new window (not a reattach) may open elsewhere when the box is busy.
@@ -1578,6 +1609,8 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
 
 /// The PTXP gate a hooked window checks (once a day: a yes is remembered).
 const HOOK_GATE: Duration = Duration::from_secs(3);
+/// The same gate for every other command.
+const GATE_LIMIT: Duration = Duration::from_secs(15);
 
 /// The box lookup a hooked window makes when nothing is cached.
 const HOOK_LOOKUP: Duration = Duration::from_secs(5);
@@ -1585,7 +1618,10 @@ const HOOK_LOOKUP: Duration = Duration::from_secs(5);
 /// The one line a hooked window leaves before the local shell: what is
 /// wrong and the command that fixes it (the hook then says "staying local").
 pub(crate) fn hook_line(e: &anyhow::Error) -> String {
-    let hint = e.downcast_ref::<CliError>().and_then(|c| c.hint.clone());
+    let hint = match e.downcast_ref::<CliError>() {
+        Some(c) => c.hint.clone(),
+        None => crate::diagnose(e).and_then(|d| d.1),
+    };
     match hint {
         Some(h) => format!("ptxp: {} · {h}", short(e)),
         None => format!("ptxp: {}", short(e)),
@@ -3011,12 +3047,32 @@ async fn image_cmd(g: &Global, rebuild: bool) -> anyhow::Result<i32> {
 }
 
 async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Result<i32> {
-    let c = ctx(g)?;
+    // This computer first, with no network: it is checked (and with --fix
+    // repaired) even while Platinum, the box or the network is down.
+    let (local, mut repaired) = crate::selfheal::local(fix);
     let ui = Ui::new(silent(g), false, None);
     let tk = ui.task("Checking");
-    let mut repaired: Vec<String> = Vec::new();
-    let r = async {
-        let b = boxes::wake(&c, boxes::must(&c, name.as_deref()).await?).await?;
+    let r: anyhow::Result<Vec<doctor::CheckResult>> = async {
+        let c = ctx(g)?;
+        let b = boxes::must(&c, name.as_deref()).await?;
+        // A box that does not answer is one row with its fix, never minutes
+        // of spinner ending in "did not answer in time".
+        if b.is_running()
+            && (crate::restart::known_silent(&b) || !crate::restart::answers(&c, &b).await)
+        {
+            let e = crate::restart::not_answering(&b);
+            let hint = e
+                .downcast_ref::<CliError>()
+                .and_then(|c| c.hint.clone())
+                .unwrap_or_default();
+            return Ok(vec![doctor::CheckResult {
+                check: "Your computer".into(),
+                ok: false,
+                detail: crate::ui::short(&e),
+                fix: hint,
+            }]);
+        }
+        let b = boxes::wake(&c, b).await?;
         tk.set(&format!("{}: every check in one round trip", b.name));
         let rows = doctor::run(&c, &b).await?;
         if !fix {
@@ -3024,14 +3080,35 @@ async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Resu
         }
         // --fix: the repairs, then every check again.
         tk.set(&format!("{}: repairing", b.name));
-        repaired = doctor::fix(&c, &b, &rows).await?;
+        repaired.extend(doctor::fix(&c, &b, &rows).await?);
         tk.set(&format!("{}: checking again", b.name));
         doctor::run(&c, &b).await
     }
     .await;
     tk.clear();
     ui.finish();
-    let rows = r?;
+    // A failure to reach the box is a row too: the local rows still print.
+    let remote = match r {
+        Ok(rows) => rows,
+        Err(e) => {
+            let (line, hint) = match e.downcast_ref::<CliError>() {
+                Some(c) => (c.message.clone(), c.hint.clone()),
+                None => crate::diagnose(&e).unwrap_or_else(|| (crate::ui::short(&e), None)),
+            };
+            vec![doctor::CheckResult {
+                check: "Your computer".into(),
+                ok: false,
+                detail: line,
+                fix: hint.unwrap_or_default(),
+            }]
+        }
+    };
+    let named: Vec<String> = remote.iter().map(|r| r.check.clone()).collect();
+    let rows: Vec<doctor::CheckResult> = local
+        .into_iter()
+        .filter(|l| !named.contains(&l.check))
+        .chain(remote)
+        .collect();
     if g.output == Output::Json {
         if fix {
             json(&json!({ "repaired": repaired, "checks": rows }))?;
@@ -3067,6 +3144,18 @@ async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Resu
 }
 
 async fn verify_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Result<i32> {
+    // --fix: this computer's own repairs first (files, hook, install, link).
+    if fix {
+        let (_, repaired) = crate::selfheal::local(true);
+        if !silent(g) && g.output != Output::Json {
+            for l in &repaired {
+                let _ = ptxp_ui::eprintln_above(&format!(
+                    "  {} {l}",
+                    paint(Tone::Accent, ptxp_ui::glyphs().ok)
+                ));
+            }
+        }
+    }
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
     let r = async {

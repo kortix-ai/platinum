@@ -342,6 +342,9 @@ pub enum Command {
         /// The daily background check: quiet, and only when one is due.
         #[arg(long, hide = true)]
         auto: bool,
+        /// Put back the ptxp the last update replaced.
+        #[arg(long, conflicts_with_all = ["check", "auto"])]
+        rollback: bool,
     },
     /// The shared /work: status, moving a machine's /work in (`share`), worktree leases.
     Work {

@@ -1127,6 +1127,32 @@ mod gate {
     }
 
     #[tokio::test]
+    async fn a_hooked_window_answered_late_still_opens_here() {
+        // The question took longer than the hook's first-ready time: the
+        // answer "here" must open the window, never fall back at once
+        // (the deadline was armed before the question and kept running).
+        let mut r = rig(true).await;
+        let (g, o) = gate(
+            Some(pick(true)),
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        );
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        tokio::time::sleep(tune().first_ready + Duration::from_millis(300)).await;
+        r.key(b"n").await;
+        assert!(
+            matches!(r.next().await, Ev::Init(0, _)),
+            "answered here, late: the session starts"
+        );
+        r.until_out("drawn0").await;
+        assert_eq!(got(&o).choice, Some(1));
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn input_that_ends_while_asked_opens_here() {
         let mut r = rig(true).await;
         let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));

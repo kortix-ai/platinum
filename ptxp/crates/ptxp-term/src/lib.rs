@@ -102,9 +102,23 @@ pub async fn attach_gated(ctx: &Ctx, b: DevBox, opts: AttachOpts, gate: Option<G
     let session = session_name(opts.tab.as_deref());
     let mut b = b;
     if b.state != BoxState::Running {
-        let note = !opts.quiet && raw::is_tty(2);
+        // A hooked window says so too: a wake is a wait the user sees and
+        // Ctrl-C ends (the local shell), never a blank window.
+        let note = (!opts.quiet || opts.from_hook) && raw::is_tty(2);
         if note {
-            eprint!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("waking {}…", ptxp_api::primary::label(&b.name))));
+            let tail = if opts.from_hook {
+                " · Ctrl-C stays local"
+            } else {
+                ""
+            };
+            eprint!(
+                "{}",
+                ptxp_ui::paint(
+                    ptxp_ui::Tone::Dim,
+                    format!("waking {}…{tail}", ptxp_api::primary::label(&b.name))
+                )
+            );
+            ptxp_ui::guard::watchdog::disarm();
         }
         let woke = boxes::wake(ctx, b).await;
         if note {

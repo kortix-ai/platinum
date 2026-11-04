@@ -69,6 +69,10 @@ pub enum HookState {
 /// earlier run in this shell, no `ptxp`. Runs `ptxp attach --from-hook` and
 /// returns to this computer's shell when the box session ends (never closes
 /// the window). `exe`: the absolute ptxp to try first.
+/// What the block prints (printf escapes) after ptxp died by a signal: the
+/// box program's modes off, the main screen back, the cursor shown.
+const RESET_AFTER_KILL: &str = "\\033[?1049l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1004l\\033[?2004l\\033[=0;1u\\033[?2026l\\033[?7h\\033[?25h\\033[0m";
+
 pub fn block(shell: Shell, exe: Option<&Path>) -> String {
     let interactive = match shell {
         Shell::Zsh => "-o interactive",
@@ -118,15 +122,24 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
         // local but without the user's own init (PATH, plugins). A handler,
         // not an ignore: ptxp gets SIGINT's default back at exec.
         "    trap : INT",
+        // The terminal as it was before ptxp, put back after it whatever
+        // ended it (even SIGKILL): this rc and the prompt never run on a
+        // raw terminal. Killed by a signal: also every mode a box program
+        // may have left on (mouse, kitty keys, the alternate screen).
+        "    __ptxp_tty=$(stty -g 2>/dev/null)",
         "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then",
         "      printf '\\033[2mback on this computer · ptxp attach returns to your box\\033[0m\\n'",
         "    else",
+        "      __ptxp_rc=$?",
+        "      [[ -n \"$__ptxp_tty\" ]] && stty \"$__ptxp_tty\" 2>/dev/null",
+        &format!("      (( __ptxp_rc > 128 )) && printf '{RESET_AFTER_KILL}'"),
         "      printf '\\033[2mptxp: staying local\\033[0m\\n'",
         "    fi",
+        "    [[ -n \"$__ptxp_tty\" ]] && stty \"$__ptxp_tty\" 2>/dev/null",
         "    trap - INT",
         "  fi",
         "  fi",
-        "  unset __ptxp __ptxp_in __ptxp_f __ptxp_r __ptxp_k __ptxp_v",
+        "  unset __ptxp __ptxp_in __ptxp_f __ptxp_r __ptxp_k __ptxp_v __ptxp_tty __ptxp_rc",
         "fi",
         END,
     ]
@@ -469,7 +482,11 @@ fn state_at(home: &Path, shell_env: &str, off: &Path, zdotdir: Option<&Path>) ->
 
 fn read_opt(p: &Path) -> io::Result<Option<String>> {
     match fs::read(p) {
-        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+        // Bytes that are not UTF-8 (a Latin-1 comment, a binary blob) would
+        // come back as U+FFFD: such a file is the user's, never rewritten.
+        Ok(b) => String::from_utf8(b).map(Some).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{} is not UTF-8 text, so ptxp does not edit it (save it as UTF-8, then: ptxp hook on)", p.display()))
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -490,13 +507,21 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let dir = target.parent().unwrap_or(Path::new("."));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.ptxp-{}", std::process::id()));
-    fs::write(&tmp, text)?;
-    if let Ok(m) = fs::metadata(&target) {
-        let _ = fs::set_permissions(&tmp, m.permissions());
-    }
-    fs::rename(&tmp, &target).inspect_err(|_| {
+    let r = (|| {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        if let Ok(m) = fs::metadata(&target) {
+            let _ = f.set_permissions(m.permissions());
+        }
+        f.sync_all()?;
+        fs::rename(&tmp, &target)
+    })();
+    // A full disk or a read-only folder: no `.zshrc.ptxp-<pid>` left in ~.
+    if r.is_err() {
         let _ = fs::remove_file(&tmp);
-    })
+    }
+    r
 }
 
 pub mod scope;

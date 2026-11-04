@@ -240,9 +240,15 @@ async fn answer_after(c: &Ctx, tk: &crate::ui::Tk, b: &DevBox) -> anyhow::Result
 pub async fn stop_and_report(c: &Ctx, tk: &crate::ui::Tk, b: &DevBox) -> anyhow::Result<DevBox> {
     boxes::stop(c, b).await?;
     let t0 = Instant::now();
+    let mut misses = 0;
     loop {
-        let nb = boxes::get(c, &b.id).await?;
-        if !matches!(nb.state, BoxState::Stopping | BoxState::Running) || t0.elapsed() > Duration::from_secs(240) {
+        let Some(nb) = boxes::poll_get(c, &b.id, &mut misses).await? else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        if !matches!(nb.state, BoxState::Stopping | BoxState::Running)
+            || t0.elapsed() > Duration::from_secs(240)
+        {
             return Ok(nb);
         }
         tk.set(&format!("saving its disk and stopping · {}s", t0.elapsed().as_secs()));

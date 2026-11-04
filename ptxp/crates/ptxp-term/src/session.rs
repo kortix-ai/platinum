@@ -619,6 +619,9 @@ impl<R: Remote> Session<'_, R> {
         if !self.titled {
             self.titled = true;
             self.term.out.write(b"\x1b[22;0t");
+            if self.term.tty {
+                raw::title_pushed(true);
+            }
         }
         self.term.out.write(format!("\x1b]2;{s}\x07").as_bytes());
     }
@@ -626,6 +629,7 @@ impl<R: Remote> Session<'_, R> {
     fn untitle(&mut self) {
         if std::mem::take(&mut self.titled) {
             self.term.out.write(b"\x1b[23;0t");
+            raw::title_pushed(false);
         }
     }
 
@@ -966,6 +970,7 @@ impl<R: Remote> Session<'_, R> {
                             self.slow_note(&format!("waking {}…", label(&self.b.name)));
                             // A wake is a wait the user sees (and Ctrl-C ends): not a hang.
                             self.hook_deadline = None;
+                            ptxp_ui::guard::watchdog::disarm();
                         }
                         self.times.lookups += 1;
                         match guard!(self, remote.lookup(&b), ever_ready) {
@@ -1061,6 +1066,11 @@ impl<R: Remote> Session<'_, R> {
         let caps = caps.at_width((self.term.size)().0);
         self.term.out.write(format!("\r\x1b[K{}", pick.render(&caps)).as_bytes());
         let asked = Instant::now();
+        // The hook's backstop waits out the question (its own timeout opens
+        // here), then the box's first-ready time again.
+        ptxp_ui::guard::watchdog::extend(
+            g.timeout + self.tune.first_ready + Duration::from_secs(3),
+        );
         let timeout = tokio::time::sleep(g.timeout);
         tokio::pin!(timeout);
         // Unanswered (the timeout, or the input ended): the window opens on
@@ -1100,6 +1110,13 @@ impl<R: Remote> Session<'_, R> {
         if choice == here {
             // Back to a blank window waiting for its prompt.
             self.slow_at = Some(tokio::time::Instant::now() + SLOW);
+            // The question's own time never counts against the box: a hooked
+            // window answered late (or by its timeout) waits its full
+            // first-ready time again, instead of falling back at once.
+            if self.opts.from_hook && self.hook_deadline.is_some() {
+                self.hook_deadline = Some(tokio::time::Instant::now() + self.tune.first_ready);
+                ptxp_ui::guard::watchdog::extend(self.tune.first_ready + Duration::from_secs(3));
+            }
             Gated::Here
         } else {
             Gated::Elsewhere
@@ -1289,6 +1306,8 @@ impl<R: Remote> Session<'_, R> {
                 $self.title_at = None;
                 $self.ctrl_c_at = None;
                 $self.hook_deadline = None;
+                // The box's shell is on screen: the hook's backstop stands down.
+                ptxp_ui::guard::watchdog::disarm();
                 $self.stuck = false;
                 $self.stuck_noted = false;
                 $self.untitle();

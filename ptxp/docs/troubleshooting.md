@@ -20,7 +20,11 @@ ptxp verify --fix    # agents, logins and each moved repo's dev flow, until they
 - **A git command threw work away.** On the machine, `ptxp recover` lists what git's safety net saved; `ptxp recover 1` puts it back.
 - **A moved repository differs.** Compare `git rev-parse HEAD`, `git status` and `git stash list` on both sides (`ptxp exec -- 'cd /work/<repo> && git status'`). `ptxp verify --fix` re-checks every moved repository's dev flow.
 - **Asked to sign in.** `ptxp whoami`; then `ptxp login` (`--org <org>` for the right org).
-- **`ptxp update` or the installer answers 404, or `platinum.dev/ptxp/...` is "not found".** Your org does not have the private beta, you are signed out, or private downloads are not available to your account yet. Sign in on platinum.dev, then ask an admin.
+- **`ptxp update` or the installer answers 404, or `platinum.dev/ptxp/...` is "not found".** Your org does not have the private beta, you are signed out, or private downloads are not available to your account yet. With `gh` signed in, `ptxp update` gets the same release from GitHub by itself (checked against its SHA256SUMS); without it, the error prints the exact commands that install it by hand. Otherwise sign in on platinum.dev, then ask an admin.
+- **A new ptxp misbehaves.** `ptxp update --rollback` puts back the one the last update replaced. An update never leaves a half-installed binary: every build is downloaded, checked (sum, build stamp, that it runs) and staged first, then swapped in at once.
+- **Every failure is one line with its fix.** Offline, DNS, a Wi-Fi login page or proxy (`open http://neverssl.com`), this computer's clock, an expired key (`ptxp login`), Platinum busy or down: each says which, never "try again" for something retrying cannot fix.
+- **A ptxp file was damaged** (`! ptxp: config.toml was damaged …: kept it as config.toml.corrupt-…`). ptxp kept the old file beside the new one and started from the defaults; your shell hook's folders are kept. Nothing to do unless you want something back from the copy.
+- **The terminal looks wrong after ptxp was killed** (mouse clicks print `35;81;6M`, keys print `[27u`). It should not happen: ptxp puts the terminal back on every exit, signals and crashes included, and the shell hook restores it even after `kill -9`. If it does, `reset` fixes the window; please report it.
 
 ## What runs in the background after a move
 

@@ -81,17 +81,60 @@ impl ApiError {
             && self.body().and_then(|b| b.get("retryable")).and_then(|v| v.as_bool()) != Some(false)
     }
     /// What a person reads: the server's own message for an HTTP failure,
-    /// never the method, the path or an id in it.
+    /// never the method, the path or an id in it. Transport failures read
+    /// as their [`Problem`] (offline, DNS, a Wi-Fi login page, the clock).
     pub fn human(&self) -> String {
         match self {
-            ApiError::Http { message, status, .. } if !message.trim().is_empty() => {
+            ApiError::Http { status: 401, .. } => Problem::KeyRejected.line().into(),
+            ApiError::Http {
+                status: 300..=399 | 511,
+                ..
+            } => Problem::NotPlatinum.line().into(),
+            ApiError::Http {
+                message, status, ..
+            } if !message.trim().is_empty() => {
                 let m = message.trim();
-                if *status >= 500 { format!("Platinum had a problem ({status}): {m}") } else { m.to_string() }
+                if self.is_refused() {
+                    format!("{} ({status}): {m}", Problem::Busy.line())
+                } else if *status >= 500 {
+                    format!("Platinum had a problem ({status}): {m}")
+                } else {
+                    m.to_string()
+                }
             }
             ApiError::Http { status, .. } => format!("Platinum answered {status}"),
-            ApiError::Timeout(_) => "Platinum did not answer in time".into(),
-            ApiError::Connection(_, why) => format!("cannot reach Platinum: {why}"),
+            ApiError::Timeout(_) => Problem::Slow.line().into(),
+            ApiError::Connection(_, why) => match self.problem() {
+                Problem::Unreachable => format!("cannot reach Platinum: {why}"),
+                p => p.line().into(),
+            },
+            ApiError::Decode(..) if self.problem() == Problem::NotPlatinum => {
+                Problem::NotPlatinum.line().into()
+            }
             other => other.to_string(),
+        }
+    }
+    /// What kind of failure this is, for the one line and its fix
+    /// ([`Problem::fix`]). Every transport failure is told apart by its
+    /// root cause, so the hint is the one that helps (a Wi-Fi login page is
+    /// never fixed by "try again").
+    pub fn problem(&self) -> Problem {
+        match self {
+            ApiError::Http { status: 401, .. } => Problem::KeyRejected,
+            // The API never redirects; a Wi-Fi login page does (or says 511).
+            ApiError::Http {
+                status: 300..=399 | 511,
+                ..
+            } => Problem::NotPlatinum,
+            ApiError::Http { status: 403, .. } => Problem::Forbidden,
+            ApiError::Http { status: 404, .. } => Problem::NotFound,
+            ApiError::Http { .. } if self.is_refused() => Problem::Busy,
+            ApiError::Http { status, .. } if *status >= 500 => Problem::ServerError,
+            ApiError::Http { .. } => Problem::Refused,
+            ApiError::Timeout(_) => Problem::Slow,
+            ApiError::Connection(_, why) => classify_transport(why),
+            ApiError::Decode(_, why) if why.starts_with(NOT_PLATINUM) => Problem::NotPlatinum,
+            ApiError::Decode(..) | ApiError::Invalid(_) => Problem::Other,
         }
     }
     /// The server's hint, if it gave one.
@@ -108,6 +151,155 @@ impl ApiError {
         }
         backoff(attempt)
     }
+}
+
+/// The start of a [`ApiError::Decode`] reason when the answer was a web
+/// page, not the API's JSON: a Wi-Fi login page or a proxy answered.
+pub const NOT_PLATINUM: &str = "a web page answered instead of Platinum";
+
+/// Every way a call can fail, as the user can act on it. Each has one line
+/// ([`Problem::line`]) and the command or step that fixes it
+/// ([`Problem::fix`]); a command's own [`CliError`] hint wins over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// No network at all (no route, the interface down).
+    Offline,
+    /// The API's name does not resolve.
+    Dns,
+    /// The connection was refused or reset (the API restarting, a firewall).
+    Unreachable,
+    /// TLS did not verify: a Wi-Fi login page, a proxy, a corporate MITM.
+    Tls,
+    /// TLS says a certificate is not valid yet or has expired: the clock.
+    Clock,
+    /// An HTTP answer that is not the API (HTML from a captive portal).
+    NotPlatinum,
+    /// No answer in time.
+    Slow,
+    /// 401: the key expired or was revoked.
+    KeyRejected,
+    /// 403.
+    Forbidden,
+    /// 404.
+    NotFound,
+    /// 429 / a 503 that refused: Platinum is busy.
+    Busy,
+    /// 5xx.
+    ServerError,
+    /// Any other 4xx: the server's own message says why.
+    Refused,
+    Other,
+}
+
+impl Problem {
+    /// The line a person reads (lowercase, no path, no secret).
+    pub fn line(self) -> &'static str {
+        match self {
+            Problem::Offline => "this computer is offline",
+            Problem::Dns => "cannot look up Platinum's address (offline, or DNS is down)",
+            Problem::Unreachable => "cannot reach Platinum",
+            Problem::Tls => {
+                "the connection to Platinum is intercepted (a Wi-Fi login page or a proxy)"
+            }
+            Problem::Clock => {
+                "this computer's clock is wrong, so Platinum's certificate does not check out"
+            }
+            Problem::NotPlatinum => {
+                "something other than Platinum answered (a Wi-Fi login page or a proxy)"
+            }
+            Problem::Slow => "Platinum did not answer in time",
+            Problem::KeyRejected => "your Platinum key was rejected (expired or revoked)",
+            Problem::Forbidden => "your Platinum key may not do that",
+            Problem::NotFound => "Platinum does not know it (deleted?)",
+            Problem::Busy => "Platinum is busy right now",
+            Problem::ServerError => "Platinum had a problem",
+            Problem::Refused => "Platinum refused it",
+            Problem::Other => "the call to Platinum failed",
+        }
+    }
+    /// The command or step that fixes it, when there is one.
+    pub fn fix(self) -> Option<&'static str> {
+        Some(match self {
+            Problem::Offline | Problem::Dns => "check this computer's network, then: ptxp status",
+            Problem::Unreachable => {
+                "ptxp status   (in a minute; status.platinum.dev says if Platinum is down)"
+            }
+            Problem::Tls | Problem::NotPlatinum => {
+                "open http://neverssl.com in a browser to sign in to the network, then: ptxp status"
+            }
+            Problem::Clock => {
+                if cfg!(target_os = "macos") {
+                    "sudo sntp -sS time.apple.com   (or System Settings › General › Date & Time › set automatically)"
+                } else {
+                    "sudo timedatectl set-ntp true"
+                }
+            }
+            Problem::Slow | Problem::ServerError => {
+                "ptxp status   (your computer not answering? ptxp restart)"
+            }
+            Problem::KeyRejected => "ptxp login",
+            Problem::Forbidden => "ptxp whoami   (the key may lack a scope)",
+            Problem::Busy => "try again in a minute",
+            Problem::NotFound | Problem::Refused | Problem::Other => return None,
+        })
+    }
+    /// Sending it again later may work (nothing here needs the user).
+    pub fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Problem::Unreachable | Problem::Slow | Problem::Busy | Problem::ServerError
+        )
+    }
+    /// This computer's own network or clock is at fault, not Platinum.
+    pub fn is_local(self) -> bool {
+        matches!(
+            self,
+            Problem::Offline | Problem::Dns | Problem::Tls | Problem::Clock | Problem::NotPlatinum
+        )
+    }
+}
+
+/// A transport failure's root cause text as a [`Problem`]. The texts are
+/// hyper's, rustls' and the OS's (macOS and Linux spellings).
+pub fn classify_transport(why: &str) -> Problem {
+    let w = why.to_ascii_lowercase();
+    let has = |n: &[&str]| n.iter().any(|x| w.contains(x));
+    if has(&["notvalidyet", "not valid yet", "expired"]) && has(&["certificate", "cert"]) {
+        return Problem::Clock;
+    }
+    if has(&[
+        "certificate",
+        "unknownissuer",
+        "invalid peer",
+        "handshake",
+        "tls",
+        "ssl",
+        "alert",
+        "invalidcontenttype",
+        "corrupt message",
+    ]) {
+        return Problem::Tls;
+    }
+    if has(&[
+        "dns error",
+        "failed to lookup address",
+        "nodename nor servname",
+        "name or service not known",
+        "no address associated",
+        "temporary failure in name resolution",
+    ]) {
+        return Problem::Dns;
+    }
+    if has(&[
+        "network is unreachable",
+        "no route to host",
+        "network is down",
+        "host is down",
+        "not connected to the internet",
+    ]) {
+        return Problem::Offline;
+    }
+    Problem::Unreachable
 }
 
 /// `min(30 s, 500 ms · 2^attempt)` scaled by a random factor in [0.5, 1).

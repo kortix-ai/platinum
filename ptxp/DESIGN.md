@@ -67,6 +67,50 @@ command that fixes it). Messages are lowercase, one line, name the thing
 content. `panic = "abort"` in release: `ptxp_term::raw::install_panic_restore`
 runs first in `main` so a panic never leaves the terminal raw.
 
+**Failures, structurally.** Five deep modules make robustness the default
+instead of each command's job (ptxp/CONTEXT.md, "Never bricked"):
+
+- `ptxp_api::Problem` (`error.rs`): every way a call can fail (offline, DNS,
+  TLS/captive portal, clock, not Platinum, slow, key rejected, busy, 5xx,
+  404) as one line and its fix. `ptxp::diagnose` maps any error (API,
+  reqwest, io: disk full, read-only, permission) to it; `report_error` and
+  the hook's line use it. A command's own `CliError` hint still wins.
+- `ptxp_ui::guard`: the one terminal guard. Raw mode is entered only through
+  it (the cooked termios copied first); its async-signal-safe handlers put
+  the terminal back on SIGTERM/SIGHUP/SIGQUIT/an outside SIGINT and crashes,
+  chain to whatever was there, and end the process `GRACE` later when a
+  graceful handler in front (tokio) does not. SIGCONT re-enters raw mode.
+  Its thread is also the hook's **watchdog** (`HOOK_WATCHDOG`, 12 s):
+  `attach --from-hook` is given back to the shell by then whatever the
+  async code does; the session disarms it once the box's shell is on screen
+  or the user sees a wait Ctrl-C ends. The rc block itself snapshots `stty -g`
+  and restores it after ptxp, so even `kill -9` leaves a cooked terminal.
+- `ptxp_api::state`: this computer's files. `check()` runs once per command
+  before anything reads them: a damaged file is kept aside
+  (`<name>.corrupt-<time>`), the defaults are used, the run says so once;
+  ptxp.toml's hook folders come back from `hook-paths`. Writers start from
+  `read_for_write`, which refuses a file it cannot read instead of writing
+  less over it. Every write is `config::write_atomic` (temp, fsync, rename).
+- `ptxp_api::util::output_within`: every child ptxp waits on (git ls-remote,
+  gh, tar, a login shell, a staged binary's `--version`) has a deadline and
+  is killed with its process group past it.
+- `boxes::poll_get`: a wait on a box counts a transient failure as a miss
+  (`POLL_MISSES` in a row end it), never as the end of a minutes-long wait.
+
+Self-repair: `ptxp doctor --fix` and `verify --fix` start with
+`ptxp::selfheal::local` (files, hook block, half-written installs, the link
+daemon, stale locks), which needs no network; a box that does not answer is
+one row with `ptxp restart`. The link daemon runs under
+`daemon::supervise` (restarts after a crash with backoff, at most 10 an
+hour), its redials are jittered and back off when an agent flaps, and a
+failed re-exec falls back to the build the last update kept.
+
+Chaos tests (`crates/ptxp/tests/chaos.rs`, `hook_pty.rs`,
+`crates/ptxp-ui/tests/guard.rs`) run the real binary against a stand-in
+control plane that fails on purpose, and real shells and signals on a pty,
+asserting the time to a usable state, the line and its fix, the exit code
+and the terminal's modes.
+
 **Async.** One multi-thread tokio runtime, built by the binary only for
 commands that need the network, after the first output is on screen. Libraries
 are `async fn` and never build a runtime, block a worker (file hashing and
