@@ -46,6 +46,7 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,19 +57,22 @@ Lane, root_exec, get, token = hang.Lane, hang.root_exec, hang.get, hang.token
 
 RESULTS = []
 
+# Each runs in the FOREGROUND of one exec, from a thread: the in-VM agent ends
+# whatever an exec started once the exec returns (a `setsid … &` never ran),
+# and a stopped or killed agent never answers this exec at all, which is fine.
+# name: (script, exec timeout ms, expect: 'heal' = the platform restarts it;
+#        'answers' = it must keep answering throughout)
 GUEST = {
-    # name: (inject script, expect: 'heal' = the platform restarts it; 'answers' = it must keep answering throughout)
-    "guest_hang": ("setsid sh -c 'sleep 3; pkill -STOP -x invm-agent' </dev/null >/dev/null 2>&1 & echo ok", "heal"),
-    "agent_dead": ("setsid sh -c 'sleep 3; pkill -KILL -x invm-agent' </dev/null >/dev/null 2>&1 & echo ok", "heal"),
-    "fs_frozen": ("setsid sh -c 'sleep 3; fsfreeze -f /work; fsfreeze -f /' </dev/null >/dev/null 2>&1 & echo ok", "heal"),
-    "kernel_panic": ("setsid sh -c 'sleep 3; echo 1 > /proc/sys/kernel/sysrq; echo c > /proc/sysrq-trigger' </dev/null >/dev/null 2>&1 & echo ok", "heal"),
-    "write_storm": ("setsid sh -c 'end=$(($(date +%s)+240)); mkdir -p /work/.storm /tmp/storm; "
+    "guest_hang": ("sleep 1; pkill -STOP -x invm-agent", 20000, "heal"),
+    "agent_dead": ("sleep 1; pkill -KILL -x invm-agent", 20000, "heal"),
+    "fs_frozen": ("fsfreeze -f /work && fsfreeze -f /", 20000, "heal"),
+    "kernel_panic": ("echo 1 > /proc/sys/kernel/sysrq; sleep 1; echo c > /proc/sysrq-trigger", 20000, "heal"),
+    "write_storm": ("end=$(($(date +%s)+240)); mkdir -p /work/.storm; "
                     "while [ $(date +%s) -lt $end ]; do for i in $(seq 1 2000); do head -c 4096 /dev/urandom > /work/.storm/f$i; "
-                    "head -c 4096 /dev/urandom > /home/dev/.storm-$i 2>/dev/null; done; done; rm -rf /work/.storm /home/dev/.storm-*' "
-                    "</dev/null >/dev/null 2>&1 & echo ok", "answers"),
-    "guest_disk_full": ("setsid sh -c 'fallocate -l $(( $(df --output=avail -B1 /work | tail -1) + 4096 )) /work/.full 2>/dev/null || "
-                        "dd if=/dev/zero of=/work/.full bs=1M 2>/dev/null; sleep 120; rm -f /work/.full' </dev/null >/dev/null 2>&1 & echo ok", "answers"),
-    "guest_oom": ("setsid sh -c 'python3 -c \"b=[]\nwhile True: b.append(bytearray(256<<20))\"' </dev/null >/dev/null 2>&1 & echo ok", "answers"),
+                    "head -c 4096 /dev/urandom > /home/dev/.storm-$i 2>/dev/null; done; done; rm -rf /work/.storm /home/dev/.storm-*", 300000, "answers"),
+    "guest_disk_full": ("fallocate -l $(( $(df --output=avail -B1 /work | tail -1) + 4096 )) /work/.full 2>/dev/null || "
+                        "dd if=/dev/zero of=/work/.full bs=1M 2>/dev/null; sleep 120; rm -f /work/.full", 200000, "answers"),
+    "guest_oom": ("python3 -c 'b=[]\nwhile True: b.append(bytearray(256<<20))' ; echo oom-$?", 180000, "answers"),
 }
 HOST = {"host_agent_restart": "answers", "vold_restart": "answers", "vold_stall": "answers", "ch_kill": "heal",
         "cp_partition": "answers", "guest_hang_host": "heal"}
@@ -197,11 +201,9 @@ def main():
             m = marker(lane, sid)
             t0 = time.time()
             if side == "guest":
-                script, expect = GUEST[case]
-                st, c, _ = root_exec(lane, sid, script)
-                if st != 200:
-                    record(case, ok=False, why=f"inject: {st}")
-                    continue
+                script, tmo, expect = GUEST[case]
+                inj = threading.Thread(target=root_exec, args=(lane, sid, script, tmo), daemon=True)
+                inj.start()
                 run_id = None
             else:
                 expect = HOST[case]
