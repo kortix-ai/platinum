@@ -62,13 +62,20 @@ jobs:
         id: ff
         env:
           PROMOTE_PROD_DEPLOY_KEY: ${{ secrets.PROMOTE_PROD_DEPLOY_KEY }}
+          # Dispatch inputs reach the script only through env, never pasted into it:
+          # this step holds the key that may move prod, and any writer can dispatch.
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           echo "before=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin staging main
-          TARGET="${{ inputs.sha }}"
+          TARGET="${INPUT_SHA:-}"
+          if [ -n "$TARGET" ] && ! [[ "$TARGET" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::sha must be 7-40 lowercase hex characters"
+            exit 1
+          fi
           [ -z "$TARGET" ] && TARGET="$(git rev-parse origin/staging)"
           echo "Promoting prod $(git rev-parse --short HEAD) → ${TARGET:0:9}"
           if ! git merge-base --is-ancestor "$TARGET" origin/staging; then
@@ -108,26 +115,30 @@ jobs:
         env:
           PLATINUM_CI_URL: ${{ vars.PLATINUM_CI_URL }}
           PLATINUM_CI_TOKEN: ${{ secrets.PLATINUM_CI_TOKEN }}
+          ALLOW_SWEEP: ${{ inputs.allow_sweep_interrupt }}
         run: |
+          case "$ALLOW_SWEEP" in true|false) ;; *) echo "::error::allow_sweep_interrupt must be true or false"; exit 1 ;; esac
           node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref prod \
-            --sha "$(git rev-parse HEAD)" --input "allow_sweep_interrupt=${{ inputs.allow_sweep_interrupt }}" --wait
+            --sha "$(git rev-parse HEAD)" --input "allow_sweep_interrupt=$ALLOW_SWEEP" --wait
       - name: Deploy and verify prod
         if: vars.PLATINUM_CI_URL == ''
         env:
           GH_TOKEN: ${{ github.token }}
+          ALLOW_SWEEP: ${{ inputs.allow_sweep_interrupt }}
         run: |
           set -euo pipefail
+          case "$ALLOW_SWEEP" in true|false) ;; *) echo "::error::allow_sweep_interrupt must be true or false"; exit 1 ;; esac
           # A GITHUB_TOKEN push does NOT trigger deploy-cp's push event
           # (anti-recursion), so dispatch it explicitly on the prod ref —
           # workflow_dispatch DOES fire with GITHUB_TOKEN. deploy-cp resolves
           # ref=prod → the Production GitHub Environment and rolls those nodes.
           target="$(git rev-parse HEAD)"
           dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          if [ "${{ inputs.allow_sweep_interrupt }}" = true ]; then
+          if [ "$ALLOW_SWEEP" = true ]; then
             echo "::warning::The exact Production deploy may interrupt an active CAS sweep"
           fi
           gh workflow run deploy-cp.yml --ref prod \
-            -f allow_sweep_interrupt="${{ inputs.allow_sweep_interrupt }}"
+            -f allow_sweep_interrupt="$ALLOW_SWEEP"
 
           # Tie the promotion result to the exact downstream deploy. A green
           # promotion therefore proves tests, migrations, blue-green rollout,

@@ -44,6 +44,11 @@ jobs:
         run: |
           hosts="$EXPLICIT_HOSTS"
           [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || hosts="$ENVIRONMENT_HOSTS"
+          # Every host goes straight to ssh and ssh-keyscan: a value starting with '-'
+          # would be read as an option (e.g. -oProxyCommand=…) in a job holding the lane key.
+          for h in $hosts; do
+            [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] || { echo "::error::invalid host entry"; exit 1; }
+          done
           [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || {
             echo "::error::no hosts supplied and HOSTS is empty in the selected GitHub Environment"; exit 1;
           }

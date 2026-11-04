@@ -48,12 +48,15 @@ jobs:
     steps:
       - name: Select target environment
         id: target
+        env:
+          # Through env, never pasted into the script (this job holds the lane's CP key).
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
         run: |
-          case "${{ inputs.environment }}" in
+          case "$INPUT_ENVIRONMENT" in
             development) base=https://api-dev.platinum.dev ;;
             staging)     base=https://api-staging.platinum.dev ;;
             production)  base=https://api.platinum.dev ;;
-            *) echo "::error::invalid environment '${{ inputs.environment }}'"; exit 1 ;;
+            *) echo "::error::invalid environment"; exit 1 ;;
           esac
           hosts="${{ vars.CP_HOSTS }}"
           known="${{ vars.CP_KNOWN_HOSTS }}"
@@ -163,8 +166,14 @@ jobs:
 
       - name: Verify deployed version on every node
         if: inputs.want_version != ''
+        env:
+          # Through env and validated: this step runs after the CP key is on disk.
+          WANT_VERSION: ${{ inputs.want_version }}
         run: |
-          want="${{ inputs.want_version }}"
+          want="$WANT_VERSION"
+          if ! printf %s "$want" | grep -qE '^[0-9A-Za-z.:+_-]{1,80}$'; then
+            echo "::error::want_version must be a git SHA or a plain version string"; exit 1
+          fi
           if printf %s "$want" | grep -qE '^[0-9a-f]{40}$'; then
             want="git:$(printf %s "$want" | cut -c1-12)"
           fi

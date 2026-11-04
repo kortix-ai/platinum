@@ -29,12 +29,18 @@ jobs:
           fetch-depth: 0
           ref: staging
       - name: Fast-forward staging → main
+        env:
+          # Through env, never pasted into the script: any writer can dispatch.
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git fetch origin main
-          target="${{ inputs.sha }}"
+          target="${INPUT_SHA:-}"
+          if [ -n "$target" ] && ! [[ "$target" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::sha must be 7-40 lowercase hex characters"; exit 1
+          fi
           [ -n "$target" ] || target="$(git rev-parse origin/main)"
           git merge-base --is-ancestor "$target" origin/main || {
             echo "::error::${target:0:12} is not on main"; exit 1;
