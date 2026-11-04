@@ -178,6 +178,11 @@ func lastFlushBelow(ctx context.Context, cs volimg.FlushChainStore, org, volumeI
 		return nil, nil
 	}
 	raw, err := cs.GetFlushLink(ctx, org, volumeID, mountID, gen, seq-1)
+	if errors.Is(err, volimg.ErrNotFound) {
+		// Pruned down to its seal (pruneSealedChains): a later generation
+		// took it over and committed it, so it holds nothing to replay.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -254,6 +254,11 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 			t.Fatalf("generation %d is not sealed: a late flush link was accepted (%v)", g, err)
 		}
 	}
+	// The lost host writes once more and fsyncs: the flush must be refused.
+	// (A flush with nothing dirty never reaches the chain.)
+	if err := m1.writeAt(ctx, fill('X'), 6*BlockSize); err != nil {
+		t.Fatal(err)
+	}
 	if err := m1.durableFlush(ctx, DurabilityPeer); err == nil {
 		t.Fatal("the lost generation acknowledged a flush after the replay sealed it")
 	}
@@ -292,6 +297,9 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 	}
 	if _, err := cs.GetFlushCommit(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g1, head.CommitID); !errors.Is(err, volimg.ErrNotFound) {
 		t.Fatalf("generation %d's commit marker survived the prune: %v", g1, err)
+	}
+	if err := m1.writeAt(ctx, fill('Y'), 7*BlockSize); err != nil {
+		t.Fatal(err)
 	}
 	if err := m1.durableFlush(ctx, DurabilityPeer); err == nil {
 		t.Fatal("the lost generation acknowledged a flush after the prune")
@@ -371,6 +379,14 @@ func TestReplaySourceBounds(t *testing.T) {
 	}
 	if g, found, _, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3, Floor: 1}, "t"); err != nil || !found || g != 1 {
 		t.Fatalf("walk to floor 1: g%d found=%v err=%v", g, found, err)
+	}
+	// A chain pruned down to its seal holds nothing: the walk goes on past it.
+	seal, _ := json.Marshal(FlushLink{V: 1, Kind: "seal", Seq: 2})
+	if err := cs.PutFlushLink(ctx, "o", "v", "m", 5, 2, seal); err != nil {
+		t.Fatal(err)
+	}
+	if g, found, _, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 5, Floor: 1}, "t"); err != nil || !found || g != 1 {
+		t.Fatalf("walk past a pruned chain: g%d found=%v err=%v, want g1", g, found, err)
 	}
 	// Never more than replayWalkMax generations.
 	if _, found, _, _ := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: replayWalkMax + 1, Floor: 1}, "t"); found {
