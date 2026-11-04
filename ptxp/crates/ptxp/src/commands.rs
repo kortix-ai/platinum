@@ -952,6 +952,8 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             // The box keeps its own disk clean: no command, no question.
             if crate::autopilot::on_box() {
                 tokio::spawn(crate::cleanup::keep_clean());
+                // Rebuildable data off the saved disks, by itself (placement.rs).
+                tokio::spawn(crate::placement::keep_placed());
                 // An older computer's setup never leaves its build here.
                 tokio::spawn(setup::guard_box_binary());
             }

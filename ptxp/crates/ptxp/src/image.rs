@@ -138,7 +138,11 @@ base64 -d > /etc/pt-experience/env-extra.sh <<'PTXP_B64'
 {extra}
 PTXP_B64
 grep -q pt-experience/env-extra.sh /etc/zsh/zshenv 2>/dev/null || echo '[ -f /etc/pt-experience/env-extra.sh ] && . /etc/pt-experience/env-extra.sh' >> /etc/zsh/zshenv
-ln -sf /etc/pt-experience/env-extra.sh /etc/profile.d/pt-experience-extra.sh
+# After pt-experience.sh in a login shell, as in zsh (zshenv): `-extra` sorted
+# before `.sh`, so a bash -l (an agent's exec, the suna tooling) had env.sh's
+# /work caches win over this file's scratch ones.
+rm -f /etc/profile.d/pt-experience-extra.sh
+ln -sf /etc/pt-experience/env-extra.sh /etc/profile.d/pt-experience.zz-extra.sh
 # PATH: the image's env.sh set it whole in every zsh (zshenv), dropping a
 # caller's own folders; path.sh adds only what is missing.
 base64 -d > /etc/pt-experience/path.sh <<'PTXP_B64'
@@ -405,6 +409,13 @@ pub fn ensure_box_services() {
             c
         };
         let _ = c.args(["-c", &script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    // Every placed folder (node_modules, .next, target, … on the scratch
+    // disk's deps filesystem) mounted again before dockerd, the session
+    // restore or a window's shell can write into its empty mount point
+    // (placement.rs). Waited for: seconds, once per start.
+    if crate::work::scratch_here() {
+        crate::placement::ensure_now();
     }
     let up = std::process::Command::new("pgrep").args(["-x", "dockerd"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     if matches!(up, Ok(s) if s.success()) {
