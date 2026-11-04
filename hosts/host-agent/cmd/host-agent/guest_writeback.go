@@ -86,8 +86,10 @@ func (w guestWriteback) cmdline() string {
 func (w guestWriteback) script() string {
 	return fmt.Sprintf(`for kv in dirty_bytes=%d dirty_background_bytes=%d dirty_expire_centisecs=%d dirty_writeback_centisecs=%d; do
   k=${kv%%=*} want=${kv#*=}
-  have=
-  read -r have 2>/dev/null < "$R/proc/sys/vm/$k" || [ -n "$have" ] || continue
+  # cat, not read: dash reads a byte at a time, and a /proc/sys file answers
+  # any read past offset 0 with end of file (3000 read as "3").
+  have=$(cat "$R/proc/sys/vm/$k" 2>/dev/null) || continue
+  [ -n "$have" ] || continue
   if [ "$have" = 0 ] || [ "$have" -gt "$want" ] 2>/dev/null; then
     echo "$want" > "$R/proc/sys/vm/$k" 2>/dev/null && echo "writeback $k $have -> $want"
   fi

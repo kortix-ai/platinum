@@ -129,11 +129,11 @@ func TestPtGuardIsolatesAndThrottles(t *testing.T) {
 	if got := readFile(t, root, cg+"pt-control/io.max"); got != "" {
 		t.Errorf("pt-control was throttled: %q", got)
 	}
-	if got := readFile(t, root, cg+"pt-work/io.max"); got != "253:16 wbps=100000000" {
-		t.Errorf("pt-work io.max %q, want the last disk capped at half the rate", got)
+	if got := readFile(t, root, cg+"pt-work/io.max"); got != "253:16 wbps=160000000" {
+		t.Errorf("pt-work io.max %q, want the last disk capped at 80 percent of the rate", got)
 	}
 	ev := readFile(t, root, "run/pt/events")
-	if !strings.Contains(ev, "slowed writes of the box's work to 100 MB/s") || !strings.Contains(ev, "Top writer: node (pid 77)") {
+	if !strings.Contains(ev, "slowed writes of the box's work to 160 MB/s") || !strings.Contains(ev, "Top writer: node (pid 77)") {
 		t.Errorf("events %q", ev)
 	}
 }

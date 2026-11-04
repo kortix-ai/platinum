@@ -12,8 +12,8 @@
 #              the agent start in its group. pt-control gets cpu.weight 1000
 #              (pt-work 100) and memory.min, so its pages and CPU survive.
 #   throttle   when the guest's io "full" pressure (PSI: every task stalled on
-#              I/O) stays at or over FULL_ON % for ON_SECS, pt-work's writes
-#              are capped with io.max at THROTTLE_PCT of the disk's rate.
+#              I/O) stays at or over FULL_ON % (60) for ON_SECS (20), pt-work's writes
+#              are capped with io.max at THROTTLE_PCT (80) of the disk's rate.
 #              pt-control is never throttled. The cap lifts once pressure has
 #              stayed under FULL_OFF % for OFF_SECS.
 #   tell       each throttle, lift and kill is one line in /run/pt/events,
@@ -32,11 +32,16 @@ R=${PT_GUARD_ROOT:-}
 G=$R/run/pt
 CG=$R/sys/fs/cgroup
 [ -r "$G/guard.conf" ] && . "$G/guard.conf"
-FULL_ON=${PT_GUARD_FULL_ON:-30}
-ON_SECS=${PT_GUARD_ON_SECS:-10}
-FULL_OFF=${PT_GUARD_FULL_OFF:-10}
-OFF_SECS=${PT_GUARD_OFF_SECS:-30}
-THROTTLE_PCT=${PT_GUARD_THROTTLE_PCT:-50}
+# Tuned on prod 2026-11-04 (16 vCPU / 64 GB, 200 MB/s): a heavy but healthy
+# storm (pnpm + a Linux clone + 12 GB written + 3.5 GB of small files) holds
+# io full near 50% for minutes while every exec answers in under 0.4 s, and a
+# cap at half the disk rate then only slowed the work and its fsyncs. The
+# guard is for the stall past that: most of the time every task waiting.
+FULL_ON=${PT_GUARD_FULL_ON:-60}
+ON_SECS=${PT_GUARD_ON_SECS:-20}
+FULL_OFF=${PT_GUARD_FULL_OFF:-20}
+OFF_SECS=${PT_GUARD_OFF_SECS:-20}
+THROTTLE_PCT=${PT_GUARD_THROTTLE_PCT:-80}
 DISK_BPS=${PT_GUARD_DISK_BPS:-200000000}
 KILL_PCT=${PT_GUARD_KILL_PCT:-80}
 KILL_SECS=${PT_GUARD_KILL_SECS:-180}

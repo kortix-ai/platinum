@@ -233,7 +233,8 @@ J
 ) &
 (
   log cargo start
-  cd /work/rpo-storm && cargo new --quiet crate >/dev/null 2>&1; cd crate
+  # Not "crate": a Rust keyword, which cargo new refuses (exit 101).
+  cd /work/rpo-storm && cargo new --quiet stormcrate >/dev/null 2>&1; cd stormcrate
   printf '%s\n' 'tokio = { version = "1", features = ["full"] }' 'serde = { version = "1", features = ["derive"] }' 'serde_json = "1"' 'regex = "1"' 'reqwest = "0.12"' 'clap = { version = "4", features = ["derive"] }' >> Cargo.toml
   CARGO_TARGET_DIR=/work/rpo-storm/target cargo build --quiet >/work/rpo-storm/cargo.out 2>&1; log cargo done $?
 ) &
