@@ -743,13 +743,32 @@ func validID(id string) error {
 	return nil
 }
 
+// mkdirGeneration makes a generation's directory, mounts/<id>/g<N>. The
+// retire of an earlier generation of the same mount removes mounts/<id> once
+// it reads it empty (commit.go retire, the unrecovered-mount reaper), and
+// that can land between MkdirAll making the parent and making g<N>: the
+// mkdir fails ENOENT and the new generation's Open fails with it (CI
+// 2026-11-04, TestFreshOpenOutlivingItsCallerIsPublished: "mkdir
+// .../mounts/vm_rt/g3: no such file or directory"). Once g<N> exists the
+// retire's os.Remove cannot take the parent (it is not empty), so trying
+// again closes the window.
+func mkdirGeneration(dir string) error {
+	var err error
+	for i := 0; i < 50; i++ {
+		if err = os.MkdirAll(dir, 0o700); err == nil || !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return err
+}
+
 // create builds fresh state for a mount from its commit.
 func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount, error) {
 	img, desc, err := d.loadImage(ctx, spec.OrgID, spec.VolumeID, spec.Commit)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
 	}
 	m := d.newMount(dir)
