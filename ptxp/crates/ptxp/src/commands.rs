@@ -496,6 +496,17 @@ fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
             ptxp_ui::note(hook::migrated_line(m));
         }
     }
+    // An older build's block (it fired in every window, it never read the
+    // folders) is brought to this build first: `hook add` and `hook on` mean
+    // the scoped hook. Marko's Mac, 2026-11-04: `hook on` turned the old
+    // global block back on until `hook install` ran.
+    if !matches!(a, HookCmd::Uninstall) {
+        if let Ok(files) = hook::refresh() {
+            if !files.is_empty() && g.output != Output::Json {
+                ptxp_ui::note("shell hook updated to this build (it opens Platinum only in its folders)");
+            }
+        }
+    }
     match a {
         HookCmd::Install => {
             for f in hook::install()? {

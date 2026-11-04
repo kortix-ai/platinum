@@ -116,3 +116,19 @@ fn an_old_global_block_stays_local_outside_the_folders_and_is_replaced() {
     assert!(rc.contains("hook-paths") && !rc.contains("if true; then"), "the block is this build's: {rc}");
     assert!(fs::read_to_string(home.join(".config/platinum/ptxp.toml")).unwrap().contains("[hook]"));
 }
+
+/// `hook on` (and `add`) over an older build's global block rewrites it to
+/// this build's scoped one: the switch never turns the global hook back on.
+#[test]
+fn hook_on_over_an_old_block_rewrites_it() {
+    let t = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(t.path()).unwrap();
+    fs::write(home.join(".zshrc"), "# >>> platinum experience >>>\nif true; then ptxp attach --from-hook; fi\n# <<< platinum experience <<<\nx=1\n").unwrap();
+    fs::create_dir_all(home.join(".config/platinum")).unwrap();
+    fs::write(home.join(".config/platinum/hook-off"), "").unwrap();
+    let (code, _, err) = ptxp(&home, &home, &["hook", "on"]);
+    assert_eq!(code, 0, "{err}");
+    let rc = fs::read_to_string(home.join(".zshrc")).unwrap();
+    assert!(rc.contains("hook-paths") && !rc.contains("if true; then") && rc.ends_with("x=1\n"), "{rc}");
+    assert_eq!(json(&ptxp(&home, &home, &["hook", "status", "-o", "json"]).1)["hook"], "on");
+}
