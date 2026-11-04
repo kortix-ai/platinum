@@ -51,15 +51,18 @@ def token(profile):
 
 
 class Lane:
-    def __init__(self, api, key, binary):
-        self.api, self.key, self.bin = api.rstrip("/"), key, os.path.abspath(binary)
+    def __init__(self, api, key, binary, home_volume):
+        self.api, self.key, self.bin, self.home_volume = api.rstrip("/"), key, os.path.abspath(binary), home_volume
         self.home = tempfile.mkdtemp(prefix="ptxp-hang-e2e-")
         os.makedirs(os.path.join(self.home, ".config"), exist_ok=True)
 
     def env(self):
         e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "USER", "SHELL")}
         e.update({"HOME": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, ".config"), "PLATINUM_API_KEY": self.key,
-                  "PT_LINK": "0", "TERM": "xterm-256color", "NO_COLOR": "1"})
+                  "PT_LINK": "0", "TERM": "xterm-256color", "NO_COLOR": "1",
+                  # Its own home volume and its own /work: never the user's (a kill of
+                  # this VM must not touch them).
+                  "PT_HOME_VOLUME": self.home_volume, "PTXP_WORK_SHARE": "0"})
         # The box's own ptxp (its terminal holder): the installed release's linux build.
         d = os.environ.get("PTXP_LINUX_BIN_DIR") or os.path.expanduser("~/.local/share/ptxp")
         if os.path.isdir(d):
@@ -173,20 +176,30 @@ def main():
     ap.add_argument("--skip-heal", action="store_true")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--out", default="")
+    ap.add_argument("--allow-prod", action="store_true", help="the founder approved it: only the throwaway e2e-hang box, its own home volume")
     a = ap.parse_args()
-    if "api.platinum.dev" == a.api.split("//")[-1].rstrip("/"):
-        raise SystemExit("production is not a lane for this test: it hangs a machine on purpose")
-    lane = Lane(a.api, token(a.profile), a.bin)
-    name = f"e2e-hang-{secrets.token_hex(3)}"
+    if "api.platinum.dev" == a.api.split("//")[-1].rstrip("/") and not a.allow_prod:
+        raise SystemExit("production needs --allow-prod: this test hangs a machine on purpose")
+    tag = secrets.token_hex(3)
+    name = f"e2e-hang-{tag}"
+    lane = Lane(a.api, token(a.profile), a.bin, f"home-e2e-hang-{tag}")
     sid = None
     ok = True
+    tried = False
     try:
-        code, out, took = lane.ptxp("up", name, "--cpu", "2", "--ram", "4g", timeout=1200)
+        tried = True
+        code, out, took = lane.ptxp("up", name, "--fresh", "--cpu", "2", "--ram", "4g", timeout=1200)
         if not check("create", code == 0, name=name, took_s=took, tail=out[-300:]):
             return 1
-        _, v = lane.http("GET", "/v1/sandboxes?limit=200")
-        rows = v.get("data", v.get("sandboxes", v)) if isinstance(v, dict) else v
-        sid = next((r["id"] for r in rows if r.get("name") == f"box-{name}"), None)
+        code, out, _ = lane.ptxp("-o", "json", "status", "-v", timeout=60)
+        try:
+            j = json.loads(out[out.index("{"):] if "{" in out else out)
+            rows = j.get("boxes", j.get("machines", [])) if isinstance(j, dict) else j
+        except ValueError:
+            rows = []
+        sid = next((r.get("id") for r in rows if r.get("name") == name), None)
+        if not check("found", bool(sid), sid=sid):
+            return 1
         st, c, o = root_exec(lane, sid, "echo kept-$(date +%s) > /work/e2e-synced && sync && cat /work/e2e-synced")
         marker = o.strip()
         check("marker", c == 0 and marker.startswith("kept-"), marker=marker)
@@ -260,9 +273,18 @@ def main():
             ok &= check("status_healed", bool(line), line=line.strip())
         return 0 if ok else 1
     finally:
-        if sid and not a.keep:
+        if tried and not a.keep:
+            # Whether or not the create finished: never leave the machine behind.
             code, out, _ = lane.ptxp("rm", name, "--yes", timeout=300)
             check("cleanup", code == 0, said=out.strip()[-160:])
+        if not a.keep:
+            # Its home volume (made for this run only), once its mount is gone.
+            for _ in range(30):
+                st, v = lane.http("DELETE", f"/v1/volumes/{lane.home_volume}")
+                if st in (200, 202, 204, 404):
+                    break
+                time.sleep(10)
+            check("cleanup_home_volume", st in (200, 202, 204, 404), status=st)
         if a.out:
             with open(a.out, "w") as f:
                 json.dump(EVIDENCE, f, indent=2)
