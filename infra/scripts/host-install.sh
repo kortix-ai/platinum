@@ -303,18 +303,45 @@ fi
 # rewritten from scratch below, so a reinstalled prod host came back with
 # Cloud Hypervisor unconfined, no per-sandbox limits and its edge open to every
 # peer, without a word. Each key keeps the host's current value, else takes this
-# installer's environment (how a new host starts hardened); unset in both = off.
+# installer's environment, else the fleet profile below; unset in all three = off.
 carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
   _f=$1; shift
   for _k in "$@"; do
     _v=""
     if [ -r "$_f" ]; then _v=$(sed -n "s/^$_k=//p" "$_f" | tail -1); fi
     if [ -z "$_v" ]; then _v=$(printenv "$_k" || true); fi
+    if [ -z "$_v" ]; then _v=$(fleet_default "$_k"); fi
     _v=$(printf %s "$_v" | tr -d '\r\n')
     if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
   done
 }
-HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS)
+# THE FLEET PROFILE. A key that neither the host nor the installer sets takes
+# the value every prod host runs with. Without it a new host started as a
+# stranger: node-7 (51.158.248.138, 2026-11-04) came up with none of these, so
+# its guests booted with 4 KiB pages, no cmdline trims and Cloud Hypervisor as
+# root with every capability. As the emptiest host it took 35% of general
+# creates, and waitGuestReady was 617 ms against 393-413 on the rest (0.73 s
+# create run vs 0.47). An explicit value, 0 included, always wins.
+# PT_FLEET_PROFILE=0 installs without it (a host that must differ on purpose).
+fleet_default() {  # $1=key → the fleet's value, or nothing
+  [ "${PT_FLEET_PROFILE:-1}" = 0 ] && return 0
+  case "$1" in
+    PT_CH_PRIVDROP) echo 1 ;;
+    PT_CH_UID) echo platinum-vmm ;;
+    PT_VM_NET_MBPS) echo 500 ;;
+    PT_VM_DISK_MBPS) echo 200 ;;
+    PT_VM_DISK_IOPS) echo 10000 ;;
+    PT_BUILD_USERNS) echo 1 ;;
+    PT_BUILD_ROOTLESS) echo 1 ;;
+    PT_GUEST_RAM_THP) echo 1 ;;
+    PT_GUEST_CMDLINE_EXTRA) echo '"8250.nr_uarts=1 initcall_blacklist=jent_mod_init"' ;;
+    PT_TEMPLATE_COMPACTION) echo 1 ;;
+    PT_RESUME_SYNC_WARM_HOT) echo 1 ;;
+    PT_RESUME_READAHEAD_AFTER_READY) echo 1 ;;
+  esac
+}
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
+  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY)
 EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
 
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
