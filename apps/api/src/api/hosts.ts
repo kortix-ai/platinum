@@ -2247,9 +2247,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                    -- =false after >=2 misses (~60s) so one transient vsock miss
                    -- on an otherwise-healthy guest can't raise a false alarm.
                    'misses', CASE WHEN v.agent THEN 0 ELSE COALESCE((s.metadata->'agent'->>'misses')::int, 0) + 1 END,
-                   -- When the guest stopped answering (NULL while it answers): the
-                   -- auto-heal's clock and the "not answering since" ptxp status shows
-                   -- (boxRestart.ts). Kept across misses, dropped on the first answer.
+                   -- When the guest stopped answering, NULL while it answers: the
+                   -- clock of the auto-heal and of "not answering since" in ptxp
+                   -- status, see boxRestart.ts. Kept across misses, dropped on an answer.
                    'unreadySince', CASE WHEN v.agent THEN NULL ELSE COALESCE(s.metadata->'agent'->>'unreadySince', ${statsAt}::text) END,
                    -- runtimeReady is the in-VM runtime's OWN readiness, distinct
                    -- from agent liveness above. NULL from the host = UNKNOWN this
