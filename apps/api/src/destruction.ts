@@ -218,10 +218,11 @@ export const DESTROY_SITES = {
   // job; this guard's job is to stop an unlisted EIGHTH from appearing.
   'host-reports-deleted': {
     file: 'api/hosts.ts', sites: 1, safety: 'UNSAFE',
-    why: "UNFIXED. POST /:id/commands/complete stamps deleted_at on ANY host-reported state='deleted'. "
-       + 'The host only reports it after a CP-issued sandbox.delete, so this amplifies an upstream '
+    why: "POST /:id/commands/complete stamps deleted_at on a host-reported state='deleted'. It is accepted "
+       + 'only from a sandbox.delete or sandbox.snapshot command issued for that same sandbox, from the host '
+       + 'the row is placed on, so this amplifies an upstream '
        + 'decision rather than making one — but it is the write that made the 08-12 row vanish, and it '
-       + 'checks nothing. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
+       + 'still does not check RESTORABLE itself. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
   },
   'reconciler-auto-delete-days': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
