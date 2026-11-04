@@ -390,7 +390,28 @@ def _pl(n, word, plural=None):
     return f"{_n(n)} {word if n == 1 else (plural or word + 's')}"
 
 
-def render(pr, run, jobs, evidence, generated=None, release_gates=()):
+def live_summary(rows, base_rows=(), sha=None, target="staging"):
+    """A giga run against a live environment (its jsonl rows): pass/fail/skip, and which failures are NEW
+    against a baseline run of the same target. A known failure (it failed in the baseline too) is an
+    environment gap there, e.g. no hosts on staging; a new one is what this release broke."""
+    def last(rs):
+        out = {}
+        for r in rs:
+            if isinstance(r, dict) and r.get("check") and r.get("status"):
+                out[r["check"]] = r
+        return out
+    cur, base = last(rows), last(base_rows)
+    bad = lambda r: r.get("status") in ("fail", "error")
+    n = {k: sum(1 for r in cur.values() if r["status"] == k) for k in ("pass", "skip")}
+    fails = sorted(c for c, r in cur.items() if bad(r))
+    new = [c for c in fails if not (c in base and bad(base[c]))] if base else fails
+    fixed = sorted(c for c, r in base.items() if bad(r) and c in cur and cur[c]["status"] == "pass")
+    return {"target": target, "sha": sha, "pass": n["pass"], "skip": n["skip"], "fail": len(fails),
+            "new": new, "known": len(fails) - len(new), "fixed": fixed, "baseline": bool(base),
+            "detail": {c: str(cur[c].get("detail") or "")[:120] for c in new}}
+
+
+def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
     s = summarize_jobs(jobs)
@@ -407,13 +428,15 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=()):
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
     ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
     gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
+    if live:
+        gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
     elif s["cancelled"] and not s["failed"]:
         icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
                             f" (superseded or stopped: no result) · {ev} · {gt}")
     else:
-        icon = "✅" if not s["failed"] and ev_ok and gate_ok else "❌"
+        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) else "❌"
         head = f"{ci} · {ev} · {gt}"
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
     run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
@@ -439,7 +462,16 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=()):
                      + (f" · release `{str(g.get('commit'))[:9]}` carrying this PR" if g.get('release') else ""))
     else:
         gate_cell = "— not run"
-    L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
+    if live:
+        lv = live
+        live_cell = (f"{'✅' if not lv['new'] else '❌'} {_n(lv['pass'])} pass · "
+                     + (f"{len(lv['new'])} new fail: {', '.join('`' + c + '`' for c in lv['new'][:3])}" if lv["new"] else "0 new fail")
+                     + (f" · {lv['known']} known" if lv["known"] else "") + f" · {_n(lv['skip'])} skip"
+                     + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
+        L += [f"| CI | Evidence | Pre-prod gate | Live {lv['target']} |", "|---|---|---|---|",
+              f"| {ci_cell} | {ev_cell} | {gate_cell} | {live_cell} |", ""]
+    else:
+        L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
     # The panel.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
@@ -450,6 +482,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=()):
         lat = g.get("latency_p50_ms") or {}
         charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
                             [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+    if live:
+        charts.append(chart(f"Live {live['target']} dynamic tests ({_n(live['pass'])} pass, {len(live['new'])} new fail)",
+                            ["pass", "known fail", "new fail", "skip"],
+                            [live["pass"], live["known"], len(live["new"]), live["skip"]], y="checks"))
     L += [x for c in charts if c for x in (c, "")]
     # Problems stay visible; everything else folds.
     for p, d, probs in docs:
@@ -536,6 +572,10 @@ def main(argv=None):
     ap.add_argument("--gate", action="append", default=[], metavar="METRICS_JSON",
                     help="a pre-prod gate run (its metrics.json) of a build that carries this PR: shown as the PR's "
                          "dynamic tests when its own head was not gated; refused unless the build contains the PR")
+    ap.add_argument("--live", metavar="GIGA_JSONL", help="a giga run against a live environment (e.g. staging) of the build carrying this PR")
+    ap.add_argument("--live-base", metavar="GIGA_JSONL", help="a baseline run of the same target: only failures new against it count")
+    ap.add_argument("--live-sha", help="the build the live run tested")
+    ap.add_argument("--live-target", default="staging")
     a = ap.parse_args(argv)
     gh = GitHub(a.repo)
     pr, run, jobs, evidence = build(gh, a.pr, a.run)
@@ -547,7 +587,11 @@ def main(argv=None):
         if not g.get("commit") or not gh.contains(g["commit"], mine):
             sys.exit(f"pr-report: gate {path} ({str(g.get('commit'))[:9]}) does not contain PR #{a.pr} ({mine[:9]})")
         release_gates.append(g)
-    body = render(pr, run, jobs, evidence, release_gates=release_gates)
+    live = None
+    if a.live:
+        rows = lambda p: [json.loads(l) for l in open(p) if l.strip()] if p else []
+        live = live_summary(rows(a.live), rows(a.live_base), a.live_sha, a.live_target)
+    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live)
     if a.out:
         with open(a.out, "a") as f:
             f.write(body)

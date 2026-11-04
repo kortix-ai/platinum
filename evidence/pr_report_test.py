@@ -216,6 +216,35 @@ class RenderTests(unittest.TestCase):
         self.assertIn("| a\\|b |", md)                                    # a pipe cannot break the table
 
 
+class LiveTests(unittest.TestCase):
+    """A giga run against live staging: only failures new against the staging baseline count."""
+    def rows(self, **status):
+        return [{"run": "r", "header": True, "checks": list(status)}] + [
+            {"check": c, "status": s, "detail": f"{c} said no"} for c, s in status.items()]
+
+    def test_known_failures_are_counted_apart_from_new_ones(self):
+        base = self.rows(**{"auth.me": "fail", "files.read": "pass", "tpl.list": "fail"})
+        cur = self.rows(**{"auth.me": "fail", "files.read": "fail", "tpl.list": "fail", "box.create": "skip"})
+        lv = pr_report.live_summary(cur, base, "442a78d25cf5")
+        self.assertEqual((lv["pass"], lv["fail"], lv["known"], lv["new"], lv["skip"]), (0, 3, 2, ["files.read"], 1))
+
+    def test_without_a_baseline_every_failure_is_new(self):
+        lv = pr_report.live_summary(self.rows(**{"a.x": "fail", "b.y": "pass"}))
+        self.assertEqual(lv["new"], ["a.x"])
+
+    def test_render_shows_the_live_column_and_flips_the_headline_on_a_new_failure(self):
+        ok = pr_report.live_summary(self.rows(**{"a.x": "pass", "b.y": "fail"}), self.rows(**{"a.x": "pass", "b.y": "fail"}), "442a78d25cf5")
+        md = pr_report.render(PR, RUN, [job("api-int")], [], live=ok)
+        self.assertIn("| Live staging |", md)
+        self.assertIn("✅ 1 pass · 0 new fail · 1 known · 0 skip · `442a78d25`", md)
+        self.assertIn("live staging OK", md.splitlines()[1])
+        self.assertIn('title "Live staging dynamic tests (1 pass, 0 new fail)"', md)
+        bad = pr_report.live_summary(self.rows(**{"a.x": "fail"}), self.rows(**{"a.x": "pass"}), "442a78d25cf5")
+        md2 = pr_report.render(PR, RUN, [job("api-int")], [], live=bad)
+        self.assertTrue(md2.splitlines()[1].startswith("## ❌"))
+        self.assertIn("1 new fail: `a.x`", md2)
+
+
 class FakeGitHub(pr_report.GitHub):
     def __init__(self, jobs):
         super().__init__("o/r", token="t")
