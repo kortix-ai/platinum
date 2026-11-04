@@ -9,8 +9,9 @@ import type { Socket, TCPSocketListener } from 'bun';
 
 export type Column = { name: string; type: number };
 export type Answer = { columns: Column[]; rows: (string | null)[][] };
-/** Column type oids postgres.js parses: text stays a string, jsonb is JSON.parse'd. */
-export const TEXT = 25, JSONB = 3802;
+/** Column type oids postgres.js parses: text stays a string, jsonb is JSON.parse'd,
+ *  bool ('t'/'f') becomes a boolean. */
+export const TEXT = 25, JSONB = 3802, BOOL = 16;
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 function msg(type: string, body: Uint8Array = new Uint8Array()): Uint8Array {
