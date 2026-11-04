@@ -846,20 +846,68 @@ Notes:
 - Estimates (*rough*): A 3–4 weeks; B1 1–2 weeks; B2 2 weeks; C 6–8 weeks;
   D 6–8 weeks; E 4–6 weeks; F 4 weeks; G 4–6 weeks after M1/M2.
 
-## 19. Decisions needed from Marko
+## 19. Decisions (Marko, 2026-11-04)
 
-1. **A public mount endpoint** (`mount.<region>.platinum.dev`, TLS on 443)
-   and later an **S3 endpoint** (`s3.<region>.platinum.dev`). Needed from
-   milestone C. Until then B1/B2 use `api.platinum.dev` only.
-2. **The hot-tier price and external egress** (§15): keep the flat
-   $0.0599, add an "active" rate, and/or bill bytes served to external
-   clients.
-3. **Security posture for clients outside our VMs:** root-squash by
-   default, subtree-scoped tokens, a client version floor, and whether
-   self-hosted customers may run a cell (BYOC) later.
-4. **Hardware for the cell:** reuse the regional cache-node type, or buy
-   dedicated nodes; and whether the second replica goes to another AZ
-   (+~1 ms fsync, true multi-AZ like Archil).
+Asked and answered. These are now requirements.
+
+1. **Endpoints: build all of it, end to end, public.** Marko: "Id consider
+   adding all that e2e… also a full s3 endpoint & all like all of the
+   things." Approved for public exposure:
+   - **`mount.<region>.platinum.dev`**, TLS on 443: the cell's front door for
+     `ptfs` (milestone C onward).
+   - **`s3.<region>.platinum.dev`**: a full S3-compatible API per volume.
+     "Full" means multipart upload, ranged `GET`, `ListObjectsV2`,
+     presigned URLs, versioning mapped onto our commits (`versionId` =
+     commit id; `ListObjectVersions` walks history), and checksums
+     (`Content-MD5`, `x-amz-checksum-*` CRC32/CRC32C/SHA1/SHA256).
+   - **Proof of compatibility:** the AWS CLI, boto3 and the AWS JS SDK
+     v3 against every operation, plus a standard conformance suite
+     (Ceph `s3-tests`, the subset that applies to a single-bucket-per-
+     volume model), reported pass/fail per test.
+   - **DNS/TLS:** normal patterns. Cloudflare owns the records. A name
+     whose TLS Caddy terminates on our nodes stays DNS-only (grey cloud),
+     like the sandbox wildcards. The rollout report includes the DNS
+     answers, the certificate chain and expiry, and a TLS handshake from
+     outside.
+2. **Pricing: "100% correct so that we are charging correctly."**
+   - Meter every dimension exactly, end to end:
+     - stored GB-hours (as today);
+     - the hot / fast-save tier: journal and L2 bytes pinned for a volume,
+       in GiB-hours;
+     - bytes served to clients outside Platinum (egress), mount and S3
+       alike;
+     - requests, wherever they carry a real cost (object-storage PUT/GET
+       they cause, S3 API calls).
+   - Each rate is set so it never sells below cost, in the existing
+     billing system's conventions (`docs/billing*.md`: µ$ per unit, daily
+     receipts, `volume.storage`-style events).
+   - A test reconciles the meters against the real usage of throwaway
+     e2e resources: bytes written, read and served, measured on the
+     client, must equal the receipts.
+   - **The rate card goes in this doc, and is shown to Marko before any
+     customer is charged.** Until then, every new dimension records at
+     $0, the way Worker storage launched (`docs/billing.md`).
+3. **Security: strict defaults.**
+   - Root-squash: files show as, and ops run as, the token's identity.
+   - Mount tokens scoped to one volume and optionally a subtree, with a
+     TTL, stored hashed, read from env/file/stdin, never argv.
+   - A client version floor, enforced at session start.
+   - BYOC and self-hosted cells come later.
+4. **Hardware: the recommendation, "probably".**
+   - Reuse the regional cache-node type for the cell.
+   - Place the second replica (the Raft follower and the second chunk
+     copy) in another fr-par AZ: true multi-AZ, about +1 ms on `fsync`.
+     The `fsync` target becomes ≤ 2.5 ms p50 multi-AZ (Archil: 2.0 ms),
+     with ≤ 1.5 ms p50 kept as the single-AZ figure.
+
+**What changes in the plan.**
+- Milestone C ships the public mount endpoint; F ships the full S3
+  endpoint. Both are cleared for prod, after their benchmarks pass.
+- Metering lands with each milestone, not after: B1's bytes served
+  through the files API already count as volume transfer (`countOut`);
+  C adds journal/L2 GiB-hours and external egress; F adds S3 requests.
+- The rate card (§15) is filled with measured costs before C goes live
+  to customers.
 
 ## 20. Risks
 
