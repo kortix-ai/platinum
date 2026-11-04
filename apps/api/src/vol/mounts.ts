@@ -1680,7 +1680,8 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
-  if (format >= VOL_FORMAT_CHUNKED && !root) {
+  // A root disk's too: its commits are chunked like any other single writer's.
+  if (format >= VOL_FORMAT_CHUNKED) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     policy.writeBehind = false;
     policy.fastAck = false;
@@ -1696,10 +1697,11 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. Never a chunked mount (its blocks are cut along the
-  // files the index names).
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
-    if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
+  // RPO is enforced. The async index never goes to a chunked mount (its
+  // blocks are cut along the files the index names). The RPO goes to every
+  // root disk, whatever its format, and to an exclusive mount of format 1.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || root)) {
+    if (policy.format === undefined && volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
     if (volRpoEnabled(orgId)) {
       const lim = volRpoLimits();
       policy.reportSave = true;

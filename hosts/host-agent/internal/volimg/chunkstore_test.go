@@ -191,3 +191,66 @@ func TestS3StoreClaimOfChunkedBlock(t *testing.T) {
 		t.Fatalf("claim stored no format 1 copy: %v", err)
 	}
 }
+
+// A chunked root disk's read (WithSeed) of a template seed block costs the
+// org's recipe and then the seed's whole block: not the recipe's trash copy
+// and the org's whole block and its trash copy first. Every other block reads
+// as it does without the hint, a quarantined recipe included.
+func TestS3StoreSeedFirst(t *testing.T) {
+	ctx := context.Background()
+	st, fake := newFakeStore(t)
+	org := uniqueOrg(t)
+	r := rand.New(rand.NewPCG(51, 52))
+	seed := cdcData(91, BlockSize)
+	seedSha, _, err := st.Put(ctx, PlatformOrg, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, block, _ := putRandomBlock(t, ctx, st, org, r)
+	quarantined, qblock, _ := putRandomBlock(t, ctx, st, org, r)
+	fake.mu.Lock()
+	from, to := "vol/"+ObjectKey(org, KindRecipes, quarantined), "vol/"+TrashKey(org, KindRecipes, quarantined)
+	fake.objs[to], fake.mod[to] = fake.objs[from], fake.mod[from]
+	delete(fake.objs, from)
+	fake.mu.Unlock()
+	recipeCache = newCountLRU[*Recipe](8192)
+
+	read := func(c context.Context, sha string) ([]byte, []string, error) {
+		st2 := NewS3Store(S3Config{Client: st.mc, Bucket: "bkt", Root: "vol", Parallelism: 4, BlockCache: -1})
+		fake.mu.Lock()
+		fake.gets = nil
+		fake.mu.Unlock()
+		b, err := st2.Get(c, org, sha)
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return b, append([]string(nil), fake.gets...), err
+	}
+	rootCtx := WithSeed(WithFormat(ctx, FormatChunked))
+	got, gets, err := read(rootCtx, seedSha)
+	if err != nil || !bytes.Equal(got, seed) {
+		t.Fatalf("seed block: %v", err)
+	}
+	want := []string{"vol/" + ObjectKey(org, KindRecipes, seedSha), "vol/" + ObjectKey(PlatformOrg, KindBlocks, seedSha)}
+	if strings.Join(gets, " ") != strings.Join(want, " ") {
+		t.Fatalf("seed block GETs = %v, want %v", gets, want)
+	}
+	// Without the hint the same read looks in four places before the seed.
+	if _, gets, err = read(WithFormat(ctx, FormatChunked), seedSha); err != nil || len(gets) != 5 {
+		t.Fatalf("format 2 read of a seed block without the hint: %d GETs (%v), %v", len(gets), gets, err)
+	}
+	if got, gets, err = read(rootCtx, written); err != nil || !bytes.Equal(got, block) || gets[0] != "vol/"+ObjectKey(org, KindRecipes, written) {
+		t.Fatalf("a block the guest wrote: %v (GETs %v)", err, gets)
+	}
+	if got, _, err = read(rootCtx, quarantined); err != nil || !bytes.Equal(got, qblock) {
+		t.Fatalf("a block whose recipe is in trash: %v", err)
+	}
+	fake.mu.Lock()
+	_, restored := fake.objs["vol/"+ObjectKey(org, KindRecipes, quarantined)]
+	fake.mu.Unlock()
+	if !restored {
+		t.Fatal("the quarantined recipe was not put back")
+	}
+	if _, _, err = read(rootCtx, Sum([]byte("nothing")).String()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing block: %v", err)
+	}
+}

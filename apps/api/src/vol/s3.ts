@@ -117,7 +117,10 @@ export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: numbe
       // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
       // into code UnknownError with that phrase and no status. A refusal with
       // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
-      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
+      // Two writes of one key at once (a content-addressed segment the meta
+      // flush and a fork both store) get the provider's 409 OperationAborted:
+      // the same bytes, sent again once the other write is done.
+      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|OperationAborted|conflicting conditional operation|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
       if (!transient || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }

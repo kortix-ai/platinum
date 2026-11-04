@@ -66,18 +66,39 @@ describe('mountPolicy and format 3', () => {
     expect(p.writeBehind).toBe(false);
     expect(p.fastAck).toBe(false);
   });
-  test('format 2 stays 2; a root disk gets no format', async () => {
+  test('format 2 stays 2; a root disk is told its format too', async () => {
     await seed([]);
     expect(mountPolicy(ORG, 12, false, 2).format).toBe(2);
-    expect(mountPolicy(ORG, 12, true, 3).format).toBeUndefined();
-    expect(mountPolicy(ORG, 12, true, 2).format).toBeUndefined();
+    expect(mountPolicy(ORG, 12, true, 3).format).toBe(3);
+    expect(mountPolicy(ORG, 12, true, 2).format).toBe(2);
+    expect(mountPolicy(ORG, 12, true, 1).format).toBeUndefined();
     expect(mountPolicy(ORG, 12, false, 1).format).toBeUndefined();
+  });
+  test('a chunked root disk: no write-behind, no fast ack, and the root cadence', async () => {
+    await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
+    const one = mountPolicy(ORG, 12, true, 1);
+    const two = mountPolicy(ORG, 12, true, 2);
+    expect(one.writeBehind).toBe(true);
+    expect(one.fastAck).toBe(true);
+    expect(two.writeBehind).toBe(false);
+    expect(two.fastAck).toBe(false);
+    for (const k of ['backgroundMs', 'minIntervalMs', 'flushDebounceMs', 'syncBudgetMs', 'maxDeferMs'] as const) expect(two[k]).toBe(one[k]);
   });
   test('asyncIndex goes to a single-writer mount with no format, never format 2 or 3', async () => {
     await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: true } } }]);
     // A root disk is a single writer.
-    expect(mountPolicy(ORG, 12, true, 3).asyncIndex).toBe(true);
     expect(mountPolicy(ORG, 12, true, 1).asyncIndex).toBe(true);
-    for (const f of [2, 3]) expect(mountPolicy(ORG, 12, false, f).asyncIndex).toBeUndefined();
+    for (const f of [2, 3]) {
+      expect(mountPolicy(ORG, 12, true, f).asyncIndex).toBeUndefined();
+      expect(mountPolicy(ORG, 12, false, f).asyncIndex).toBeUndefined();
+    }
+  });
+  test('the RPO goes to every root disk, and to an exclusive mount of format 1 only', async () => {
+    await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volRpo: true } } }]);
+    for (const f of [1, 2, 3]) expect(mountPolicy(ORG, 12, true, f).reportSave).toBe(true);
+    expect(mountPolicy(ORG, 12, false, 1, true).reportSave).toBe(true);
+    for (const f of [2, 3]) expect(mountPolicy(ORG, 12, false, f, true).reportSave).toBeUndefined();
+    // Below the async-index host version nothing changes.
+    expect(mountPolicy(ORG, 11, true, 2).reportSave).toBeUndefined();
   });
 });
