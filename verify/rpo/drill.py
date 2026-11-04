@@ -187,7 +187,7 @@ class Poller(threading.Thread):
 
 STORM = r'''
 set -u
-mkdir -p /work/rpo-storm /home/dev/rpo-storm /var/tmp/rpo-storm
+mkdir -p /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm
 cd /work/rpo-storm
 log() { echo "$(date -u +%FT%T.%3NZ) $*" >> /work/rpo-storm/storm.log; }
 export PATH=/opt/pt/bin:/opt/pt/npm/bin:/opt/pt/pnpm:/opt/pt/cargo/bin:$PATH RUSTUP_HOME=/opt/pt/rustup CARGO_HOME=/opt/pt/cargo
@@ -215,7 +215,7 @@ J
 import os
 # 3.5 GB in 16 KiB files over /, /work and /home/dev: a small-file storm
 # twice the 11-04 incident's 1.5 GB on main2.
-roots = ["/var/tmp/rpo-storm/sf", "/work/rpo-storm/sf", "/home/dev/rpo-storm/sf"]
+roots = ["/srv/rpo-storm/sf", "/work/rpo-storm/sf", "/home/dev/rpo-storm/sf"]
 buf = os.urandom(16384)
 total, n = 0, 0
 while total < 3_500_000_000:
@@ -249,7 +249,7 @@ P
 WRITER = r'''
 python3 - <<'P'
 import os, time
-paths = ["/work/rpo-log", "/home/dev/rpo-log", "/var/tmp/rpo-log"]
+paths = ["/work/rpo-log", "/home/dev/rpo-log", "/rpo-root-log"]
 fds = [os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644) for p in paths]
 seq = 0
 while not os.path.exists("/work/rpo-writer.stop"):
@@ -262,12 +262,17 @@ P
 '''
 
 
-def detach(api, sid, name, script, env=""):
-    # The script goes in a file first: exec's own timeout must not kill it.
+def detach(api, sid, name, script, env=None):
+    """Run script in the guest for up to 3 h, past any exec: a background child
+    of an exec does not outlive it, so it goes through /processes. The script
+    and its output are under /work/.rpo (an exec's /tmp and /var/tmp are its own)."""
     q = script.replace("'", "'\\''")
-    st, c, o = api.exec(sid, f"mkdir -p /var/tmp/rpo && printf '%s' '{q}' > /var/tmp/rpo/{name}.sh && "
-                             f"{env} setsid nohup sh /var/tmp/rpo/{name}.sh > /var/tmp/rpo/{name}.out 2>&1 < /dev/null & echo started", 30000)
-    return c == 0 and "started" in o
+    st, c, o = api.exec(sid, f"mkdir -p /work/.rpo && printf '%s' '{q}' > /work/.rpo/{name}.sh && echo written", 30000)
+    if c != 0 or "written" not in o:
+        return False
+    st, v = api.call("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": ["sh", "-c", f"exec sh /work/.rpo/{name}.sh > /work/.rpo/{name}.out 2>&1"],
+                                                                "env": env or {}, "timeout_ms": 3 * 3600 * 1000})
+    return st in (200, 201) and isinstance(v, dict) and bool(v.get("handle"))
 
 
 def guest_offset(api, sid):
@@ -311,7 +316,7 @@ def read_at(api, volume_id, commit_id, path):
 def storm(api, sid, target, secs):
     poll = Poller(api, sid)
     poll.start()
-    ok = detach(api, sid, "probe", PROBE, env=f"SECS={secs}") and detach(api, sid, "storm", STORM)
+    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", STORM)
     check("storm_started", ok)
     t0 = time.time()
     done = False
@@ -328,7 +333,7 @@ def storm(api, sid, target, secs):
     time.sleep(3)
     poll.stop.set()
     poll.join(10)
-    st, c, log = api.exec(sid, "cat /work/rpo-storm/storm.log; du -sh /work/rpo-storm /home/dev/rpo-storm /var/tmp/rpo-storm 2>/dev/null", 60000)
+    st, c, log = api.exec(sid, "cat /work/rpo-storm/storm.log; du -sh /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm 2>/dev/null", 60000)
     st, c, pr = api.exec(sid, "cat /work/rpo-probe.json", 20000)
     try:
         probe = json.loads(pr.strip().splitlines()[-1])
@@ -351,7 +356,7 @@ def hostloss(api, sid, target, rounds, fault, ssh_host):
     ok = detach(api, sid, "writer", WRITER) and detach(api, sid, "storm", STORM)
     check("hostloss_started", ok)
     d = disks(api, sid) or {}
-    vols = {"/var/tmp/rpo-log": d.get("root_disk", {}).get("volume_id"), "/work/rpo-log": d.get("work_disk", {}).get("volume_id"),
+    vols = {"/rpo-root-log": d.get("root_disk", {}).get("volume_id"), "/work/rpo-log": d.get("work_disk", {}).get("volume_id"),
             "/home/dev/rpo-log": d.get("home_disk", {}).get("volume_id") or EVIDENCE.get("home_volume")}
     results = []
     time.sleep(20)
@@ -484,7 +489,7 @@ def main():
         modes = a.mode.split(",")
         if "storm" in modes:
             ok &= storm(api, sid, a.target, a.storm_secs)
-            api.exec(sid, "rm -rf /work/rpo-storm /home/dev/rpo-storm /var/tmp/rpo-storm", 600000)
+            api.exec(sid, "rm -rf /work/rpo-storm /home/dev/rpo-storm /srv/rpo-storm", 600000)
         if "hostloss" in modes:
             ok &= hostloss(api, sid, a.target, a.rounds, a.fault, ssh_host)
         return 0 if ok else 1
