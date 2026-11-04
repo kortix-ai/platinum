@@ -4135,6 +4135,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The mounts of the attempt that committed (writeCreateMounts may hold optional ones).
     let cm = null as CreateMounts | null;
     let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
+    // volumeAffinityHosts started beside the mounts' preparation (below).
+    let earlyAffinity: { ids: string[]; hosts: ReturnType<typeof volumeAffinityHosts> } | null = null;
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
@@ -4151,6 +4153,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             { template_id: tpl.id });
         }
         timing.mark('pm_tplcaps');
+        // The placement hint (volumeAffinityHosts) needs only the volumes'
+        // ids. Those the request already resolved (mountsHomeElsewhere,
+        // settled promises: no round trip) start it beside the mounts'
+        // preparation, where it went out after it: one round trip on every
+        // create with mounts. Used when the prepared mounts name the same
+        // volumes; asked again otherwise (a held optional mount dropped one).
+        if (!raw.root_volume && !heldMounts.length && mountSpecs.every((s) => resolvedVolumes.has(s.volume))) {
+          const vols = await Promise.all(mountSpecs.map((s) => resolvedVolumes.get(s.volume)!.catch(() => null)));
+          if (vols.every((v) => v)) {
+            const ids = [...new Set(vols.map((v) => v!.id))];
+            const hosts = volumeAffinityHosts(ids.map((id) => ({ vol: { id } })));
+            hosts.catch(() => {}); // judged below, or dropped with a refused mount
+            earlyAffinity = { ids, hosts };
+          }
+        }
         if (!heldMounts.length) {
           const set = await prepareMountSet(auth.orgId, mountSpecs, {
             subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
@@ -4170,8 +4187,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
         // With a root volume the placement is worked out once, below, over
         // all of them: two passes were four round trips in a row.
-        if (!raw.root_volume) mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
+        if (!raw.root_volume) {
+          const ids = new Set(preparedMounts.map((p) => p.vol.id));
+          const same = earlyAffinity && ids.size === earlyAffinity.ids.length && earlyAffinity.ids.every((id) => ids.has(id));
+          // A dropped early read is still awaited: no query outlives the request.
+          if (earlyAffinity && !same) await earlyAffinity.hosts.catch(() => null);
+          const affinity = same ? await earlyAffinity!.hosts : await volumeAffinityHosts(preparedMounts);
+          mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: affinity.preferHostIds, preferYieldsAtRamLine: true };
+        }
       } catch (e: any) {
+        await earlyAffinity?.hosts.catch(() => null); // no query outlives the request
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
         throw e;
