@@ -254,6 +254,29 @@ export async function subimageOf(volumeId: string, commitId: string, subPath: st
   return row ? { commitId, imageSha: row.imageSha, indexSha: row.indexSha, sizeBytes: Number(row.sizeBytes), subPath } : null;
 }
 
+/** Folder images by (volume, commit, sub_path), as subimageOf returns them. */
+type SubimageMap = Map<string, CommitRef>;
+const subimageKey3 = (volumeId: string, commitId: string, subPath: string) => `${volumeId}\u0000${commitId}\u0000${subPath}`;
+
+/**
+ * The folder images a boot of this sandbox can serve its sub_path mounts from:
+ * at each volume's head, and at the commit each mount served last (headRefFor's
+ * fallback, and a create's prepared commit). One read for every mount; a miss
+ * falls back to subimageOf, so the map only ever saves a read.
+ */
+async function subimagesOfSandbox(sandboxId: string, ex: Tx): Promise<SubimageMap> {
+  const rows = await ex.execute(sql`
+    SELECT si.volume_id, si.commit_id, si.sub_path, si.image_sha, si.index_sha, si.size_bytes
+      FROM ${volumeMounts} m
+      JOIN ${volumes} v ON v.id = m.volume_id
+      JOIN ${volumeSubimages} si ON si.volume_id = m.volume_id AND si.sub_path = m.sub_path
+                                AND si.commit_id IN (v.head_commit_id, m.mounted_commit_id)
+     WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL AND m.sub_path <> ''
+  `) as Array<{ volume_id: string; commit_id: string; sub_path: string; image_sha: string; index_sha: string; size_bytes: string | number }>;
+  return new Map(rows.map((r) => [subimageKey3(r.volume_id, r.commit_id, r.sub_path),
+    { commitId: r.commit_id, imageSha: r.image_sha, indexSha: r.index_sha, sizeBytes: Number(r.size_bytes), subPath: r.sub_path }]));
+}
+
 export async function recordSubimage(volumeId: string, commitId: string, subPath: string, r: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes?: number }): Promise<void> {
   const values = { volumeId, commitId, subPath, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.sizeBytes), contentBytes: Number(r.contentBytes ?? 0) };
   await db.insert(volumeSubimages).values(values).onConflictDoUpdate({
@@ -1759,13 +1782,17 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     return { volMounts: null, hasRw: live.some((r) => r.read_only !== true) };
   }
   // A boot op is asked for only when the sandbox has live mounts
-  // (enqueueHostCommand's replay read), so its three reads go out together:
-  // one round trip instead of four in a row.
-  const [rows, volV, modes, sbxRows]: [MountRow[], number, Map<string, MountVolume>, Array<{ disk_gb: number; org_id: string }>] = await Promise.all([
+  // (enqueueHostCommand's replay read), so its reads go out together: one
+  // round trip instead of four in a row. That includes the folder images of
+  // its sub_path mounts, at the head and at the commit each mount served last
+  // (subimagesOfSandbox): read per drive, one after another, they were a round
+  // trip each inside every start and create of a box with folder drives.
+  const [rows, volV, modes, sbxRows, subimages]: [MountRow[], number, Map<string, MountVolume>, Array<{ disk_gb: number; org_id: string }>, SubimageMap] = await Promise.all([
     ex.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))),
     hostVolV(hostId, ex),
     volumesOfSandbox(sandboxId, ex),
     ex.execute(sql`SELECT disk_gb, org_id FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
+    subimagesOfSandbox(sandboxId, ex),
   ]);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
@@ -1785,6 +1812,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   rows.sort((a, b) => rank(a) - rank(b));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
+  const repoints: Promise<void>[] = [];
   for (let row of rows) {
     const vinfo = modes.get(row.volumeId);
     const mode = vinfo?.syncMode;
@@ -1862,18 +1890,28 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const c = !row.mountedCommitId ? null
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
-      const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
+      const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
       if (ref) { out.push(volMountPayload(row, ref, volV, mode, format)); privateDisks++; }
       continue;
     }
-    const at = await headRefFor(row, ex, vinfo);
+    const at = await headRefFor(row, ex, vinfo, subimages);
     if (!at) continue;
-    const [updated] = await ex.update(volumeMounts).set({
+    // Each mount's re-point goes out now and is answered with the others': the
+    // rows are independent, and the payload keeps the mounts' order (its slot).
+    const slot = out.length;
+    out.push(null as unknown as VolMount);
+    privateDisks++;
+    // Caught here only so a throw later in this loop leaves no unhandled
+    // rejection behind; Promise.all below still reports the failure.
+    repoints.push(startQuery(ex.update(volumeMounts).set({
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
-    }).where(eq(volumeMounts.id, row.id)).returning();
-    out.push(volMountPayload(updated, at.ref, volV, mode, format)); privateDisks++;
+    }).where(eq(volumeMounts.id, row.id)).returning() as PromiseLike<MountRow[]>).then(([updated]) => {
+      out[slot] = volMountPayload(updated, at.ref, volV, mode, format);
+    }));
+    repoints[repoints.length - 1]!.catch(() => {});
   }
+  await Promise.all(repoints);
   const sbx = sbxRows[0];
   if (sbx) {
     for (const m of out) {
@@ -1936,7 +1974,7 @@ export function keepGivenOnRepoint() {
  * a sub_path mount), and the base it diffs against. `known` is the volume and
  * its head as volumesOfSandbox read them; without it both are read here.
  */
-async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume): Promise<{ ref: CommitRef; base: string } | null> {
+async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?: SubimageMap): Promise<{ ref: CommitRef; base: string } | null> {
   if (row.pinnedCommitId) return pinnedRefFor(row, ex);
   const headCommitId = known ? known.headCommitId
     : (await ex.select({ headCommitId: volumes.headCommitId }).from(volumes).where(eq(volumes.id, row.volumeId)).limit(1))[0]?.headCommitId;
@@ -1944,13 +1982,13 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume): Promise<{
   const head = known ? known.head : await commitById(headCommitId, ex);
   if (!head) return null;
   if (!row.subPath) return { ref: refOf(head), base: head.id };
-  const derived = await subimageOf(row.volumeId, head.id, row.subPath, ex);
+  const derived = subimages?.get(subimageKey3(row.volumeId, head.id, row.subPath)) ?? await subimageOf(row.volumeId, head.id, row.subPath, ex);
   if (derived) return { ref: derived, base: head.id };
   // The head's derived image is not built yet: boot on the last one this
   // mount served and let a pull catch up. Deriving it here would put a
   // gateway round trip inside the boot.
   if (!row.mountedCommitId) return null;
-  const last = await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
+  const last = subimages?.get(subimageKey3(row.volumeId, row.mountedCommitId, row.subPath)) ?? await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
   return last ? { ref: last, base: row.mountedCommitId } : null;
 }
 
