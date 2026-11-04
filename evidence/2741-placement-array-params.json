@@ -1,0 +1,81 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "placement-array-params",
+ "pr": 2741,
+ "commit": "266c26c8ee939862014407d4b656898cca854873",
+ "claim": "The placement statement passes each host list as one text[] parameter, so its text and prepared statement stay the same whatever the lists' lengths.",
+ "metrics": [
+  {
+   "name": "prod: create `reserve` phase (placement statement), all orgs",
+   "unit": "ms",
+   "before": 47,
+   "n": 302,
+   "where": "prod",
+   "window": "2026-11-04T21:11Z/21:31Z",
+   "source": "pt-cp journal [create-timing] org …X1M9D9 reserve p50 47 (ETZ3FV 45, VKMF9C 31)"
+  },
+  {
+   "name": "prod: placement SELECT planning time",
+   "unit": "ms",
+   "before": 9.4,
+   "n": 2,
+   "where": "prod",
+   "window": "2026-11-04T21:4xZ",
+   "source": "read-only EXPLAIN (ANALYZE) of the captured cand SELECT on pt-cp: planning 12.6 / 6.2 ms, execution 18.7 / 9.8 ms"
+  },
+  {
+   "name": "placement with a new list length (cold statement), 14 ms RTT proxy, app client",
+   "unit": "ms",
+   "before": 89,
+   "after": 70,
+   "n": 8,
+   "where": "local",
+   "source": "scratchpad place/measure.ts: first pass 87-95 ms per call before; after, only the first call is cold (103) and the rest 66-76"
+  },
+  {
+   "name": "distinct statement texts for 4 list lengths",
+   "unit": "statements",
+   "before": 4,
+   "after": 1,
+   "n": 4,
+   "where": "local",
+   "source": "scheduler.placementText.test (lengths 1, 2, 5, 9)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scheduler.placementText.test.ts (3 cases)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/scheduler.placementText.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "2 of 3 fail on the old scheduler: four texts for four list lengths, the list's ids as separate parameters"
+  },
+  {
+   "id": "scheduler.*.test.ts + guestIpPlacement (21 files)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/scheduler.placement.int.test.ts (and each other file, one process per file)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: same placements (exclusions 14, polling preference 4, region 2)"
+  },
+  {
+   "id": "verify/giga/checks_lifecycle.py::lifecycle.create_wait_running",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check lifecycle.create_wait_running",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: every create goes through the placement statement"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "266c26c8ee939862014407d4b656898cca854873",
+   "result": "pass",
+   "detail": "placementText 3/3 (2/3 fail on the old code; re-run 3/3 on the rebased 266c26c8e); 21 scheduler/placement test files pass; tsc clean",
+   "source": "local Postgres 16 (pt-pg16-int), Bun 1.3.14"
+  }
+ ],
+ "rollback": "Revert the PR: the lists are expanded into one parameter per element again; nothing stored changes."
+}

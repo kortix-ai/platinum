@@ -12,7 +12,7 @@ import { inOrder } from '../db/pipeline';
 import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { cfgNumber, K } from '../config';
-import { enqueueHostCommand, mergeVisibilityTimeoutS } from '../hostCommandPolicy';
+import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
@@ -1537,6 +1537,10 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
   // repaired, the jobs go back without charging one.
   const { repairMismatchedIndexes } = await import('./indexRepair');
   const failure = await repairMismatchedIndexes(error) ? { failedJobId: null, transient: true } : classifyMergeFailure(error, result);
+  if ('deadline' in failure && failure.deadline) {
+    const [cmd] = await db.select({ vis: hostCommands.visibilityTimeoutS }).from(hostCommands).where(eq(hostCommands.id, commandId));
+    failure.atCap = Number(cmd?.vis) >= MERGE_VISIBILITY_MAX_S;
+  }
   const plan = planMergeFailure(jobs.map((j) => ({ id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures) })),
     failure, msg, now.getTime());
   const volumeId = jobs[0]!.volumeId;

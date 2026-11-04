@@ -69,16 +69,22 @@ fn mins(ms: u64) -> String {
     format!("{m} min")
 }
 
-/// Its disk reports freeze trouble (vold: the guest could not be frozen):
-/// the heal waits longer then, a storm of writes drains by itself.
+/// vold's write-storm signature only: the guest writes faster than its
+/// device can save (the heal waits longer then, a storm drains by itself).
+/// A freeze or thaw that failed is not a storm: a guest that does not
+/// answer fails every freeze, and the platform heals it at the normal time
+/// (the CP's own test matches the same words, #2705).
 fn storm(b: &DevBox) -> bool {
     [b.root_disk.as_ref(), b.work_disk.as_ref()]
         .into_iter()
         .flatten()
         .filter_map(|d| d.warning.as_ref())
         .map(|w| w.detail.as_deref().unwrap_or(&w.message).to_lowercase())
-        .any(|d| ["frozen", "thaw", "writing hard", "writing_hard", "writes faster than its device"].iter().any(|k| d.contains(k)))
+        .any(|d| STORM_WORDS.iter().any(|k| d.contains(k)))
 }
+
+/// What vold says in a write storm's warning.
+const STORM_WORDS: [&str; 3] = ["writing hard", "writing_hard", "writes faster than its device"];
 
 /// The line `ptxp status` shows for a box that does not answer, is being
 /// restarted, or was healed: what is going on and the next step. None when
@@ -314,6 +320,25 @@ mod tests {
         assert!(l.contains("is not answering since 03:58 UTC (2 min)"), "{l}");
         assert!(l.contains("Platinum restarts it by itself in ~3 min if it stays like this, or ptxp restart"), "{l}");
         assert!(!l.contains("do not stop"), "{l}");
+    }
+
+    fn with_disk_warning(h: Health, detail: &str) -> DevBox {
+        let mut x = b(h);
+        x.root_disk = ptxp_api::root_disk::RootDisk::from_sandbox(&json!({ "root_disk": { "volume_id": "v", "mount_id": "m", "state": "mounted", "saved_at": null, "unsaved_bytes": 1, "warning": { "code": "c", "message": detail, "detail": detail } } }));
+        x
+    }
+
+    #[test]
+    fn a_hung_guest_that_fails_every_freeze_heals_at_the_normal_time() {
+        // A guest that does not answer fails every freeze: not a write storm.
+        let x = with_disk_warning(silent("2026-11-04T03:58:00Z"), "freeze_failed: the guest could not be frozen; thaw retried");
+        let l = health_line(&x, now()).unwrap();
+        assert!(l.contains("in ~3 min"), "the 5 min heal, not the storm's 15: {l}");
+        assert!(!l.contains("burst of writes"), "{l}");
+        // vold's write-storm signature still waits for the storm to drain.
+        let y = with_disk_warning(silent("2026-11-04T03:58:00Z"), "writing_hard: the guest writes faster than its device can save");
+        let l = health_line(&y, now()).unwrap();
+        assert!(l.contains("in ~13 min") && l.contains("burst of writes"), "{l}");
     }
 
     #[test]

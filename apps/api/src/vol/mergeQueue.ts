@@ -87,7 +87,9 @@ const DEADLINE = /past visibility_timeout|past the control plane's \d+s deadline
  * this failure now. guessed: `transient` rests only on the error text (no
  * structured classification), so it is bounded by MERGE_MAX_UNATTRIBUTED.
  */
-export type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean; deadline?: boolean };
+export type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean; deadline?: boolean;
+  /** The failed try already ran at MERGE_VISIBILITY_MAX_S (doubled or extended there). */
+  atCap?: boolean };
 
 /**
  * What a failed merge command says. The gateway's own classification wins:
@@ -140,7 +142,10 @@ export function planMergeFailure(jobs: Array<Omit<QueuedJob, 'notBefore'>>, f: M
   // A job that keeps failing alone on errors that only read like an outage
   // has had its hour: from now on those failures are its own.
   const exhausted = f.transient && f.guessed === true && lone !== null && lone.failures + 1 >= MERGE_MAX_UNATTRIBUTED;
-  if (f.deadline && lone !== null && lone.failures >= MERGE_MAX_DEADLINE_FAILURES) {
+  // A lone job whose try already had the whole 4 h cap (doubled there, or
+  // extended there while it made progress) gets no more time from another:
+  // parked now, not after more 4 h tries holding the volume's lock and FIFO.
+  if (f.deadline && lone !== null && (f.atCap || lone.failures >= MERGE_MAX_DEADLINE_FAILURES)) {
     return [{ id: lone.id, state: 'failed', attempts: lone.attempts + 1, failures: lone.failures + 1, error }];
   }
   const culprit = exhausted ? lone!.id

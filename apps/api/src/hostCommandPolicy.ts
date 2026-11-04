@@ -179,7 +179,9 @@ const POLICIES: Record<string, OpPolicy> = {
   // merge past its deadline on the same deadline instead of failing it so the
   // next dispatch doubles it (mergeVisibilityTimeoutS). One that died with the
   // agent is failed, and its jobs go straight back to the FIFO
-  // (vol/hostApi.ts afterVolCommandsDiedWithAgent).
+  // (vol/hostApi.ts afterVolCommandsDiedWithAgent). A merge that is making
+  // progress extends its own deadline (vol/hostApi.ts hostExtendMerge), so
+  // this and mergeVisibilityTimeoutS bound how long one may go without any.
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
@@ -646,7 +648,12 @@ export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
  *  The estimate knows only the sides: a few small files merged onto a head of
  *  millions can still run past it, and a deadline failure is never charged to
  *  a job, so the same 600 s came back on every retry and the FIFO never moved.
- *  Each retryable failure of the batch's jobs doubles the deadline instead. */
+ *  Each retryable failure of the batch's jobs doubles the deadline instead.
+ *
+ *  Both still guessed too low for a healthy merge onto a large head: it was
+ *  killed mid-apply, started over, and the volume's next job began at 600 s
+ *  again. A merge now asks for more while it makes progress (hostExtendMerge),
+ *  so this is how long one may run without any, up to MERGE_VISIBILITY_MAX_S. */
 export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number, failures = 0): number {
   const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
   const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;

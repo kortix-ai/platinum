@@ -396,6 +396,33 @@ def listing_mode_owner(ctx):
             vols.cleanup()
 
 
+@check("volume.deep.durability_fsync_setting", "volume")
+def durability_setting(ctx):
+    """A volume says what an acknowledged fsync survives: `async` by default, `fsync` after a PATCH
+    (docs/internal/shared-volumes.md milestone A), read back on GET and in the list; any other value
+    is a 400 that changes nothing."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("durab")
+            bad = []
+            if made.get("durability") != "async":
+                bad.append(f"a new volume says durability={made.get('durability')!r}, want 'async'")
+            code, b, _ = ctx.req("PATCH", f"/v1/volumes/{v}", {"durability": "fsync"})
+            if code != 200 or (b or {}).get("durability") != "fsync":
+                bad.append(f"PATCH durability=fsync -> {code}: {str(b)[:160]}")
+            code, b, _ = ctx.req("GET", f"/v1/volumes/{v}")
+            if code != 200 or (b or {}).get("durability") != "fsync":
+                bad.append(f"GET after the PATCH says {(b or {}).get('durability')!r}")
+            code, b, _ = ctx.req("PATCH", f"/v1/volumes/{v}", {"durability": "sometimes"}, retry_503=False)
+            err_ok(bad, "PATCH durability=sometimes", code, b, {400}, {"bad_request"})
+            if ctx.req("GET", f"/v1/volumes/{v}")[1].get("durability") != "fsync":
+                bad.append("a refused PATCH changed the durability")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.single_write_cap_413", "volume")
 def single_write_cap(ctx):
     """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain

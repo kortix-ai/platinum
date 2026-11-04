@@ -232,7 +232,11 @@ const (
 // tries goes on at a slow pace instead of stopping; and a run that left
 // entries to the merge has the mount synced once the log goes quiet. The
 // control plane carries rows only to hosts at 14 (VOL_V_DRIVE_LOG_INLINE).
-const VolCapability = 14
+// 15: a `peer` mount keeps its flush chain in object storage, create-only,
+// with a commit marker before each submit, and a fresh open replays the
+// generation VolMount.Replay names (flushchain.go, replay.go); the control
+// plane sends durability peer and Replay only to hosts at 15 (VOL_V_FSYNC).
+const VolCapability = 15
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -297,8 +301,12 @@ type VolMount struct {
 	// When the generation is gone (drained and retired before the control
 	// plane heard), Open opens Fallback instead (the next generation, at
 	// head), or fails with generation_gone when there is none.
-	Reopen   bool      `json:"reopen,omitempty"`
-	Fallback *VolMount `json:"fallback,omitempty"`
+	Reopen bool `json:"reopen,omitempty"`
+	// Replay names the previous generation of an fsync-class mount: a fresh
+	// open seals its flush chain and lays its acknowledged flushes over the
+	// head commit before the guest boots (replay.go).
+	Replay   *FlushReplay `json:"replay,omitempty"`
+	Fallback *VolMount    `json:"fallback,omitempty"`
 	// View: a read-only mount of a drive-mode volume. Its device is writable
 	// (the guest shows it read-only), so head's changes can be written into
 	// it file by file; nothing written there is ever committed.

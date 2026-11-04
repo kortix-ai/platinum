@@ -353,6 +353,8 @@ pub(crate) struct State {
     macfs: std::sync::OnceLock<Arc<super::macfs::Core>>,
     /// `ptxp local port`: the computer's localhost ports on this box.
     rports: Mutex<streams::Forwards>,
+    /// Terminals open on `/pty` now (an agent catching up waits for none).
+    ptys: std::sync::atomic::AtomicUsize,
 }
 
 impl State {
@@ -474,7 +476,9 @@ impl Agent {
             relay_kick: tokio::sync::Notify::new(),
             macfs: std::sync::OnceLock::new(),
             rports: streams::Forwards::new(),
+            ptys: Default::default(),
         });
+        tokio::spawn(catch_up(st.clone()));
         tokio::spawn(relayer(st.clone()));
         tokio::spawn(streams::restore(st.clone()));
         if let Some(o) = st.opts.macfs.clone() {
@@ -525,6 +529,57 @@ impl Agent {
             r = local => r,
             r = remote => r,
         }
+    }
+}
+
+// ── catching up with the box's ptxp ──────────────────────────────────────────
+
+/// Where box builds live (`/usr/local/lib/ptxp/<sha>/ptxp`): an agent
+/// running from there is the box's link agent.
+const BOX_BUILDS: &str = "/usr/local/lib/ptxp/";
+
+/// The box's ptxp became newer than this agent (the link brought it
+/// current): the link's new features (`ptxp local exec` streaming, `ptxp
+/// local port`) reach this box only once its agent runs that build. This
+/// agent becomes it in place (same pid, its listeners bound again within a
+/// moment; every connection redials) as soon as nothing would notice: no
+/// terminal on `/pty` and no stream open, twice in a row 30 s apart. A box
+/// with a window always open catches up at its next link prepare instead.
+async fn catch_up(st: Arc<State>) {
+    let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return };
+    if !me.starts_with(BOX_BUILDS) {
+        return;
+    }
+    let mine = ptxp_api::build::Build::this();
+    let mut idle_once = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let Ok(now) = std::fs::canonicalize(ptxp_api::spec::BOX_BIN) else { continue };
+        if now == me {
+            idle_once = false;
+            continue;
+        }
+        let out = tokio::process::Command::new(&now).arg("--version").stdin(std::process::Stdio::null()).output();
+        let theirs = match tokio::time::timeout(Duration::from_secs(10), out).await {
+            Ok(Ok(o)) => ptxp_api::build::Build::parse_version_line(&String::from_utf8_lossy(&o.stdout)),
+            _ => None,
+        };
+        if !theirs.as_ref().is_some_and(|t| t.newer_than(&mine)) {
+            continue;
+        }
+        let idle = st.ptys.load(Ordering::Relaxed) == 0 && st.hub.lock().unwrap().streams.is_empty();
+        if !idle {
+            idle_once = false;
+            continue;
+        }
+        if !std::mem::replace(&mut idle_once, true) {
+            continue;
+        }
+        let to = theirs.map(|t| t.label()).unwrap_or_default();
+        eprintln!("{} this agent runs ptxp {}, the box's is {to}: becoming it (no window or stream is open)", super::clock(), mine.label());
+        use std::os::unix::process::CommandExt as _;
+        let err = std::process::Command::new(&now).args(std::env::args_os().skip(1)).exec();
+        eprintln!("{} becoming ptxp {to} failed: {err}", super::clock());
     }
 }
 
@@ -667,7 +722,9 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
             let (cols, rows) = (dim("cols", 80), dim("rows", 24));
             let _ = sock.set_nodelay(true);
             let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
+            st.ptys.fetch_add(1, Ordering::Relaxed);
             super::pty::serve(ws, cols, rows).await;
+            st.ptys.fetch_sub(1, Ordering::Relaxed);
         }
         _ => reply(sock, "404 Not Found", "").await,
     }

@@ -102,7 +102,7 @@ class Api:
 
 # ── the box ────────────────────────────────────────────────────────────────
 
-def create_box(api, name, home, work, cpu, ram_mb):
+def create_box(api, name, home, work, cpu, ram_mb, scratch_gb=0):
     for v in (home, work):
         st, body = api.call("PUT", f"/v1/volumes/{v}", {})
         if st not in (200, 201):
@@ -112,6 +112,7 @@ def create_box(api, name, home, work, cpu, ram_mb):
         "volumes": {"/home/dev": {"volume": home, "share": "node", "share_fallback": "private"},
                     "/work": {"volume": work, "exclusive": True}},
         "metadata": {"e2e": "rpo-drill"},
+        **({"scratch_gb": scratch_gb} if scratch_gb else {}),
         # A run that dies without its cleanup leaves nothing for long.
         "auto_stop_minutes": 120, "auto_archive_days": 0, "auto_delete_days": 1,
     }
@@ -159,13 +160,31 @@ class Poller(threading.Thread):
     def __init__(self, api, sid):
         super().__init__(daemon=True)
         self.api, self.sid, self.samples, self.stop = api, sid, [], threading.Event()
+        self.execs = []  # (t, seconds or None for a failure)
+        self.guard = threading.Thread(target=self.exec_loop, daemon=True)
 
     def run(self):
+        self.guard.start()
         while not self.stop.is_set():
             d = disks(self.api, self.sid)
             if d:
                 self.samples.append((time.time(), d))
             self.stop.wait(2)
+
+    def exec_loop(self):
+        """The box's responsiveness: an exec of `true` every 2 s, timed end to end."""
+        while not self.stop.is_set():
+            t0 = time.time()
+            st, c, _ = self.api.exec(self.sid, "true", 30000)
+            self.execs.append((t0, round(time.time() - t0, 3) if c == 0 else None))
+            self.stop.wait(max(0, 2 - (time.time() - t0)))
+
+    def exec_summary(self):
+        ok = sorted(x for _, x in self.execs if x is not None)
+        if not ok:
+            return {"n": len(self.execs), "failed": len(self.execs)}
+        return {"n": len(self.execs), "failed": sum(1 for _, x in self.execs if x is None),
+                "p50_s": ok[len(ok) // 2], "p99_s": ok[int(0.99 * (len(ok) - 1))], "max_s": ok[-1]}
 
     def summary(self):
         out = {}
@@ -214,9 +233,25 @@ J
 ) &
 (
   log cargo start
-  cd /work/rpo-storm && cargo new --quiet crate >/dev/null 2>&1; cd crate
+  # Not "crate": a Rust keyword, which cargo new refuses (exit 101).
+  cd /work/rpo-storm && cargo new --quiet stormcrate >/dev/null 2>&1; cd stormcrate
   printf '%s\n' 'tokio = { version = "1", features = ["full"] }' 'serde = { version = "1", features = ["derive"] }' 'serde_json = "1"' 'regex = "1"' 'reqwest = "0.12"' 'clap = { version = "4", features = ["derive"] }' >> Cargo.toml
   CARGO_TARGET_DIR=/work/rpo-storm/target cargo build --quiet >/work/rpo-storm/cargo.out 2>&1; log cargo done $?
+) &
+(
+  log bulk start
+  python3 - <<'P'
+import os
+# A sustained bulk write with no fsync (an image, a dataset, a container
+# layer): what filled main2's page cache with gigabytes of dirty data on
+# 2026-11-04 19:06. BULK_GB of it, in 1 MiB writes.
+gb = int(os.environ.get("BULK_GB", "12"))
+buf = os.urandom(1 << 20)
+with open("/work/rpo-storm/bulk.bin", "wb") as f:
+    for _ in range(gb * 1024):
+        f.write(buf)
+P
+  log bulk done $?
 ) &
 (
   log smallfiles start
@@ -350,12 +385,16 @@ def storm(api, sid, target, secs, rounds=3):
     except (ValueError, IndexError):
         probe = {"raw": pr[-300:]}
     s = poll.summary()
-    EVIDENCE["storm"] = {"took_s": took, "finished": done, "log": log.splitlines()[-20:], "probe": probe, "disks": s,
+    ex = poll.exec_summary()
+    st, c, guard = api.exec(sid, "cat /run/pt/events 2>/dev/null | tail -20; cat /run/pt/guard.version 2>/dev/null; for k in dirty_bytes dirty_background_bytes dirty_expire_centisecs; do echo $k=$(cat /proc/sys/vm/$k); done", 30000)
+    EVIDENCE["storm"] = {"took_s": took, "finished": done, "log": log.splitlines()[-20:], "probe": probe, "disks": s, "exec": ex,
+                         "guard": guard.splitlines()[-25:],
                          "samples": [(round(t), d) for t, d in poll.samples]}
     worst = max((v["max_age_s"] or 0) for v in s.values()) if s else None
     ok = check("storm_rpo_within_target", worst is not None and worst <= target, worst_age_s=worst, target_s=target,
                disks={k: {x: v[x] for x in ("max_age_s", "p99_age_s", "max_unsaved_bytes", "backpressure_samples")} for k, v in s.items()})
     ok &= check("storm_never_froze", probe.get("over_10s", 1) == 0, probe=probe)
+    ok &= check("storm_box_responsive", ex.get("failed", 1) == 0 and ex.get("p99_s", 99) < 1.0, exec=ex)
     check("storm_finished", done, took_s=took)
     return ok
 
@@ -471,6 +510,8 @@ def main():
     ap.add_argument("--fault", choices=["", "ch_kill", "host_agent_restart"], default="")
     ap.add_argument("--ssh-hosts", default="", help="hosts to find the box's host among (--fault)")
     ap.add_argument("--cpu", type=int, default=4)
+    ap.add_argument("--scratch-gb", type=int, default=0)
+    ap.add_argument("--pre-script", default="", help="a script run in the guest right after create (what the host's baseline exec runs)")
     ap.add_argument("--ram-mb", type=int, default=8192)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--out", default="")
@@ -489,7 +530,10 @@ def main():
     sid = None
     ok = True
     try:
-        sid, took = create_box(api, name, home, work, a.cpu, a.ram_mb)
+        sid, took = create_box(api, name, home, work, a.cpu, a.ram_mb, a.scratch_gb)
+        if a.pre_script:
+            st, c, o = api.exec(sid, open(a.pre_script).read(), 60000)
+            check("pre_script", c == 0, said=o.strip()[-600:])
         d = disks(api, sid) or {}
         EVIDENCE.update({"sandbox_id": sid, "host_id": d.get("host_id")})
         check("create", True, sandbox=sid, took_s=took, host=d.get("host_id"),
