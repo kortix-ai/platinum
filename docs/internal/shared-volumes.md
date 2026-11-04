@@ -347,7 +347,7 @@ then fails to create its key and returns `EIO`, so it never acknowledges an
 `fsync` the replay did not see. If the object store does not honour
 conditional PUTs, the head pointer moves into the control plane instead:
 one row CAS per flush batch, under the existing `mount_fenced` check.
-Verifying that Scaleway honours conditional PUTs is the first task of A.
+Verified on 2026-11-04 against the Development bucket (`s3.fr-par.scw.cloud`): a create-only PUT (`If-None-Match: *`) on an existing key answers `412 PreconditionFailed`, and an `If-Match` PUT with a stale ETag answers `412`; both succeed when the precondition holds. So the seal-by-conditional-create fence works on Scaleway. The same test saw `GET` and `ListObjectsV2` answer `405 MethodNotAllowed` intermittently, then succeed on retry, so the replay's reads must retry 405 like a 5xx (test objects deleted afterwards).
 
 **Bounds.** The journal is bounded per volume (default 4 GiB or the RPO
 target of M0, 60 s, whichever is smaller). Past it, writers get M0's
