@@ -286,8 +286,12 @@ The full procedure is the migration prompt: `ptxp migrate --print`. In short:
    login shells there export it), `ptxp move-secret --list`,
    `ptxp exec -- '<install commands>'`, then `ptxp save`.
 6. `ptxp doctor -o json`; fix what it flags (it prints each fix).
-7. Tell the user: new terminal windows open on their computer on Platinum
-   (`PT_LOCAL=1` or `ptxp hook off` for a local one), its ports are on their
+7. `ptxp hook status -o json`: every moved repository's local folder is in
+   `paths` (onboarding and `ptxp move` add them; `ptxp hook add <folder>` a
+   missing one; never the home or `/`). Tell the user: new terminal windows
+   in those folders open on their computer on Platinum, every other window
+   stays local (`ptxp hook add|rm|list`; `PT_LOCAL=1` or `ptxp hook off` for
+   a local one), its ports are on their
    `localhost` (`ptxp ports` lists them; `ptxp ports --take 5432` frees a
    shifted one), links open in their browser, `ptxp share 3000` makes a link
    for someone else, `ptxp status` shows what runs and what it costs, `ptxp

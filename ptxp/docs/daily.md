@@ -4,10 +4,21 @@
 
 ## Windows
 
-- With the hook on, every new terminal window opens on your computer on Platinum, as a session that survives a dropped connection (Wi-Fi, laptop sleep). It reconnects by itself.
+- The shell hook opens a new terminal window on your computer on Platinum only in the folders you chose, as a session that survives a dropped connection (Wi-Fi, laptop sleep). It reconnects by itself. Every other window is a plain local shell, with no delay and no output.
+- Onboarding and `ptxp move` add the projects they move. Change the list yourself:
+
+  ```bash
+  ptxp hook add               # this folder and everything under it
+  ptxp hook add ~/work/app '~/code/*'   # a folder, or a glob
+  ptxp hook rm ~/work/app     # (or --all)
+  ptxp hook list
+  ptxp hook status            # on or off, the folders, and what a window here does
+  ```
+
+  A folder matches itself and every folder under it (`~/work/app` is not `~/work/apple`). An entry with `*`, `?` or `[…]` is a glob: `*` is any characters, `/` included, so `~/code/*` is everything under `~/code`. `~` is your home; a symlinked folder matches by either path. No folders: every window stays local.
 - `ptxp attach` turns the current terminal into one. Run in a folder under your home, it opens in the same folder there (`~/code/app` is `/work/code/app`).
 - `ptxp tabs` lists the sessions; `ptxp attach --tab <tab>` reattaches one; `ptxp attach --keep` leaves the session running when the window closes.
-- A local shell: `PT_LOCAL=1` for one window, or `ptxp hook off` until `ptxp hook on`. `ptxp hook status` says which.
+- A local shell in one of those folders: `PT_LOCAL=1` for one window, or `ptxp hook off` for every window until `ptxp hook on` (the folders are kept).
 - When the primary machine is busy, a new window says so in one line. `ptxp config set new-window auto|ask|here` changes what it does.
 
 ## Ports and links
@@ -57,7 +68,7 @@ everything: home, `/work`, and what you installed.
 
 ## What runs and what it costs
 
-- `ptxp status`: what runs, its size and cost, the home, the hook and the link.
+- `ptxp status`: what runs, its size and cost, the home, the hook (and its folders) and the link.
 - `ptxp usage`: this billing period per machine, the run rate and the month at this pace (`--since 7d`, `--series day`).
 - `ptxp open`: your computer, files and metrics on the web.
 - `ptxp rename <name>` names your computer; `ptxp rename <machine> <name>` names a machine.

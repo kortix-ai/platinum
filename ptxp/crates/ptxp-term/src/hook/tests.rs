@@ -11,6 +11,24 @@ fn fixture() -> tempfile::TempDir {
     tempfile::Builder::new().prefix("ptxp-hook-").tempdir().unwrap()
 }
 
+/// The fixture's ptxp.toml and hook-paths (never the real config dir).
+fn scope_files(home: &Path) -> (PathBuf, PathBuf) {
+    let d = home.join(".config/platinum");
+    (d.join("ptxp.toml"), d.join(scope::FILE))
+}
+
+/// Hook folders in the fixture: `paths` as `ptxp hook add` stores them.
+fn set_paths(home: &Path, paths: &[&str]) {
+    let (t, f) = scope_files(home);
+    let v: Vec<String> = paths.iter().map(|p| scope::normalize(p, home, home).unwrap()).collect();
+    scope::write_at(&t, &f, home, &v).unwrap();
+}
+
+/// Every folder is a hook folder: the tests of what the block does once it fires.
+fn everywhere(home: &Path) {
+    set_paths(home, &["/"]);
+}
+
 /// The real home from the passwd database (not $HOME, which a test may change).
 fn real_home() -> PathBuf {
     // SAFETY: getpwuid returns a pointer into static storage or null.
@@ -25,14 +43,17 @@ fn real_home() -> PathBuf {
 fn never_touches_the_real_home() {
     let real = real_home();
     let snap = |p: &Path| fs::read(p).ok();
-    let before: Vec<_> = [".zshrc", ".bashrc", ".config/platinum/hook-off"].iter().map(|f| snap(&real.join(f))).collect();
+    let files = [".zshrc", ".bashrc", ".config/platinum/hook-off", ".config/platinum/ptxp.toml", ".config/platinum/hook-paths"];
+    let before: Vec<_> = files.iter().map(|f| snap(&real.join(f))).collect();
     let h = fixture();
     install_in(h.path(), "/bin/bash").unwrap();
     set_enabled_at(&off_in(h.path()), false).unwrap();
     set_enabled_at(&off_in(h.path()), true).unwrap();
     uninstall_in(h.path(), "/bin/bash").unwrap();
     let _ = state_in(h.path(), "/bin/bash");
-    let after: Vec<_> = [".zshrc", ".bashrc", ".config/platinum/hook-off"].iter().map(|f| snap(&real.join(f))).collect();
+    set_paths(h.path(), &["~/work", "/tmp/x/*"]);
+    let _ = migrate_at(&scope_files(h.path()).0, &scope_files(h.path()).1, h.path(), HookState::On);
+    let after: Vec<_> = files.iter().map(|f| snap(&real.join(f))).collect();
     assert_eq!(before, after);
     assert_ne!(real, h.path());
 }
@@ -55,8 +76,10 @@ fn installs_once_at_the_top_and_uninstalls_cleanly() {
     assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::On);
     set_enabled_at(&off_in(h.path()), false).unwrap();
     assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::Off);
-    // Installing again turns it back on.
+    // Installing again keeps the switch: `ptxp hook on` owns it.
     install_in(h.path(), "/bin/zsh").unwrap();
+    assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::Off);
+    set_enabled_at(&off_in(h.path()), true).unwrap();
     assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::On);
     assert_eq!(uninstall_in(h.path(), "/bin/zsh").unwrap(), vec![rc.clone()]);
     assert_eq!(fs::read_to_string(&rc).unwrap(), orig, "uninstall restores the file exactly");
@@ -178,6 +201,11 @@ fn runs(home: &Path) -> Vec<String> {
 /// `cmd` on a fresh pty (a terminal: the hook's `-t 0 && -t 1` hold), with
 /// only `env`; everything it printed.
 fn in_pty(cmd: &[&str], env: &[(&str, &str)]) -> String {
+    in_pty_at(cmd, env, None)
+}
+
+/// [`in_pty`] started in `cwd`.
+fn in_pty_at(cmd: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> String {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     let (mut master, mut slave) = (0, 0);
@@ -186,6 +214,9 @@ fn in_pty(cmd: &[&str], env: &[(&str, &str)]) -> String {
     let fd = |f: i32| unsafe { Stdio::from(std::fs::File::from_raw_fd(libc::dup(f))) };
     let mut c = Command::new(cmd[0]);
     c.args(&cmd[1..]).env_clear().envs(env.iter().copied()).stdin(fd(slave)).stdout(fd(slave)).stderr(fd(slave));
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
     // SAFETY: async-signal-safe calls only.
     unsafe {
         c.pre_exec(|| {
@@ -230,6 +261,7 @@ fn a_failing_attach_falls_through_to_the_local_shell() {
         }
         let h = fixture();
         install_in(h.path(), shell_var).unwrap();
+        everywhere(h.path());
         let bin = fake_ptxp(h.path(), 1);
         let home = h.path().to_str().unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -249,6 +281,7 @@ fn leaving_the_box_gives_back_the_local_shell() {
         }
         let h = fixture();
         install_in(h.path(), shell_var).unwrap();
+        everywhere(h.path());
         let bin = fake_ptxp(h.path(), 0);
         let home = h.path().to_str().unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -267,6 +300,7 @@ fn it_skips_where_it_must() {
     }
     let h = fixture();
     install_in(h.path(), "/bin/zsh").unwrap();
+    everywhere(h.path());
     let bin = fake_ptxp(h.path(), 0);
     let home = h.path().to_str().unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -311,6 +345,7 @@ fn sourcing_the_rc_again_does_not_attach() {
     }
     let h = fixture();
     install_in(h.path(), "/bin/zsh").unwrap();
+    everywhere(h.path());
     let bin = fake_ptxp(h.path(), 1);
     let home = h.path().to_str().unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -326,6 +361,7 @@ fn no_ptxp_is_silent_and_local_bin_is_found() {
     }
     let h = fixture();
     install_in(h.path(), "/bin/zsh").unwrap();
+    everywhere(h.path());
     let home = h.path().to_str().unwrap();
     let out = in_pty(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, "/usr/bin:/bin"));
     assert!(out.contains("still-local") && !out.contains("staying local"), "{out}");
@@ -349,6 +385,7 @@ fn a_window_goes_to_the_box_before_the_local_init() {
     let h = fixture();
     fs::write(h.path().join(".zshrc"), "sleep 5  # a heavy local init\necho LOCAL-INIT-RAN\n").unwrap();
     install_in(h.path(), "/bin/zsh").unwrap();
+    everywhere(h.path());
     let bin = fake_ptxp(h.path(), 0);
     let home = h.path().to_str().unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -425,6 +462,7 @@ fn the_replaced_block_fires_where_the_old_one_never_did() {
     assert!(out.contains("still-local"), "{out}");
     assert!(runs(h.path()).is_empty(), "the old block at the end never ran: {:?}", runs(h.path()));
     install_in(h.path(), "/bin/zsh").unwrap();
+    everywhere(h.path());
     let out = in_pty(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, &path));
     assert!(out.contains("still-local") && out.contains("staying local"), "a failing attach still falls through: {out}");
     let r = runs(h.path());
@@ -461,6 +499,7 @@ fn zdotdir_gets_the_block_and_a_stale_one_in_home_goes() {
     assert!(fs::read_to_string(z.join(".zshrc")).unwrap().starts_with(BEGIN));
     assert_eq!(fs::read_to_string(h.path().join(".zshrc")).unwrap(), "plain=1\n", "a block zsh no longer reads is removed");
     if have("zsh") {
+        everywhere(h.path());
         let bin = fake_ptxp(h.path(), 1);
         let home = h.path().to_str().unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -503,6 +542,7 @@ fn a_bash_login_profile_gets_the_block_only_when_it_exists() {
     assert!(p.starts_with(BEGIN) && p.ends_with("[ -f ~/.bashrc ] && . ~/.bashrc\n"), "{p}");
     if have("bash") {
         // A login shell (macOS Terminal) reads the profile, which sources .bashrc: one attach.
+        everywhere(h.path());
         let bin = fake_ptxp(h.path(), 1);
         let home = h.path().to_str().unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -548,4 +588,273 @@ fn the_hook_names_the_installed_ptxp() {
     assert_eq!(hook_exe(h.path()), Some(bin.join("ptxp")));
     fs::remove_file(bin.join("ptxp")).unwrap();
     assert_ne!(hook_exe(h.path()), Some(bin.join("ptxp")));
+}
+
+// ── scope: where the hook fires ─────────────────────────────────────────────
+
+#[test]
+fn paths_normalize_to_what_is_stored() {
+    let home = Path::new("/Users/me");
+    let cwd = Path::new("/Users/me/work");
+    let n = |s: &str| scope::normalize(s, home, cwd);
+    assert_eq!(n("~").unwrap(), "~");
+    assert_eq!(n("~/").unwrap(), "~");
+    assert_eq!(n("~/work/app/").unwrap(), "~/work/app", "a trailing slash goes");
+    assert_eq!(n("~/work//app///").unwrap(), "~/work/app");
+    assert_eq!(n("/Users/me/work/./x/../app").unwrap(), "~/work/app", "absolute under the home: ~ form");
+    assert_eq!(n("app").unwrap(), "~/work/app", "relative: from where the command runs");
+    assert_eq!(n(".").unwrap(), "~/work");
+    assert_eq!(n("..").unwrap(), "~");
+    assert_eq!(n("/opt/src/").unwrap(), "/opt/src");
+    assert_eq!(n("  ~/code/*  ").unwrap(), "~/code/*", "a glob keeps its pattern");
+    assert_eq!(n("/").unwrap(), "/");
+    assert!(n("").is_err() && n("   ").is_err());
+    assert!(n("~bob/x").is_err(), "~user is not expanded");
+    assert!(n("~/a\nb").is_err());
+    assert_eq!(scope::expand("~/work/app", home), "/Users/me/work/app");
+    assert_eq!(scope::expand("~", home), "/Users/me");
+    assert_eq!(scope::expand("/opt/x", home), "/opt/x");
+}
+
+#[test]
+fn a_folder_matches_itself_and_below_never_a_sibling() {
+    let m = scope::entry_matches;
+    assert!(m("/h/work/app", "/h/work/app"));
+    assert!(m("/h/work/app", "/h/work/app/src/deep"));
+    assert!(!m("/h/work/app", "/h/work/apple"), "a prefix is not a folder");
+    assert!(!m("/h/work/app", "/h/work"));
+    assert!(!m("/h/work/app", "/h"));
+    assert!(m("/", "/anything/at/all"), "/ is every folder");
+    // Shell metacharacters in a folder are literal: it is not a glob.
+    assert!(m("/h/a b+c", "/h/a b+c/d"));
+}
+
+#[test]
+fn globs_follow_the_shells_rules() {
+    let m = scope::entry_matches;
+    assert!(m("/h/code/*", "/h/code/a"));
+    assert!(m("/h/code/*", "/h/code/a/b/c"), "* crosses /");
+    assert!(!m("/h/code/*", "/h/code"), "the folder itself is not under it");
+    assert!(!m("/h/code/*", "/h/codex/a"));
+    assert!(m("/h/*/app", "/h/x/app") && m("/h/*/app", "/h/x/y/app/src"));
+    assert!(!m("/h/*/app", "/h/x/apple"));
+    assert!(m("/h/app-?", "/h/app-1") && m("/h/app-?", "/h/app-1/src") && !m("/h/app-?", "/h/app-12"));
+    assert!(m("/h/[ab]x", "/h/ax") && m("/h/[ab]x", "/h/bx") && !m("/h/[ab]x", "/h/cx"));
+    assert!(m("/h/[a-c]x", "/h/bx") && !m("/h/[a-c]x", "/h/dx"));
+    assert!(m("/h/[!a]x", "/h/bx") && !m("/h/[!a]x", "/h/ax"));
+    assert!(m("/h/[x", "/h/[x"), "an unclosed [ is literal");
+    assert!(m("*", "/anything"));
+}
+
+#[test]
+fn matching_sees_through_symlinks_both_ways() {
+    let h = fixture();
+    let home = fs::canonicalize(h.path()).unwrap();
+    fs::create_dir_all(home.join("real/app/src")).unwrap();
+    std::os::unix::fs::symlink(home.join("real"), home.join("lnk")).unwrap();
+    // The entry is the link; the window is in the real folder.
+    let paths = vec!["~/lnk/app".to_string()];
+    assert_eq!(scope::matching(&paths, &home, &home.join("real/app/src")).as_deref(), Some("~/lnk/app"));
+    // The entry is real; the window came in through the link.
+    let paths = vec!["~/real/app".to_string()];
+    assert!(scope::matching(&paths, &home, &home.join("lnk/app")).is_some());
+    // A glob under a link.
+    let paths = vec!["~/lnk/*".to_string()];
+    assert!(scope::matching(&paths, &home, &home.join("real/app")).is_some());
+    assert!(scope::matching(&paths, &home, &home).is_none());
+    // The compiled file carries both forms.
+    let c = scope::compile(&["~/lnk/app".into(), "~/lnk/*".into()], &home);
+    let real = home.join("real").display().to_string();
+    let lnk = home.join("lnk").display().to_string();
+    assert!(c.contains(&format!("\np {lnk}/app\n")) && c.contains(&format!("\np {real}/app\n")), "{c}");
+    assert!(c.contains(&format!("\ng {lnk}/*\n")) && c.contains(&format!("\ng {real}/*\n")), "{c}");
+}
+
+#[test]
+fn no_folders_no_file_and_ptxp_toml_keeps_the_rest() {
+    let h = fixture();
+    let (t, f) = scope_files(h.path());
+    assert_eq!(scope::read_at(&t), scope::Scope::default(), "no file: never configured");
+    fs::create_dir_all(t.parent().unwrap()).unwrap();
+    fs::write(&t, "new-window = \"ask\"\n\n[autopilot]\nmax_boxes = 3\n").unwrap();
+    scope::write_at(&t, &f, h.path(), &["~/a".into(), "~/b/*".into()]).unwrap();
+    let text = fs::read_to_string(&t).unwrap();
+    let parsed: toml::Table = text.parse().unwrap();
+    assert_eq!(parsed["new-window"].as_str(), Some("ask"));
+    assert_eq!(parsed["autopilot"]["max_boxes"].as_integer(), Some(3));
+    assert_eq!(scope::read_at(&t), scope::Scope { configured: true, paths: vec!["~/a".into(), "~/b/*".into()] });
+    let home = h.path().display().to_string();
+    assert!(fs::read_to_string(&f).unwrap().ends_with(&format!("p {home}/a\ng {home}/b/*\n")));
+    // Empty: configured, fires nowhere, no compiled file.
+    scope::write_at(&t, &f, h.path(), &[]).unwrap();
+    assert_eq!(scope::read_at(&t), scope::Scope { configured: true, paths: vec![] });
+    assert!(!f.exists());
+    // A file that does not parse is never overwritten.
+    fs::write(&t, "[[[ not toml").unwrap();
+    assert!(scope::write_at(&t, &f, h.path(), &["~/a".into()]).is_err());
+    assert_eq!(fs::read_to_string(&t).unwrap(), "[[[ not toml");
+}
+
+#[test]
+fn add_and_rm_by_any_spelling() {
+    let h = fixture();
+    let (t, f) = scope_files(h.path());
+    let home = h.path();
+    let work = home.join("work");
+    assert_eq!(scope::add_at(&t, &f, home, &work, "app/").unwrap(), scope::Added::New("~/work/app".into()));
+    assert_eq!(scope::add_at(&t, &f, home, home, "~/work/app").unwrap(), scope::Added::Already("~/work/app".into()));
+    assert_eq!(scope::add_at(&t, &f, home, home, "~/code/*").unwrap(), scope::Added::New("~/code/*".into()));
+    assert_eq!(scope::read_at(&t).paths, vec!["~/work/app", "~/code/*"]);
+    // By its absolute path, from anywhere.
+    assert_eq!(scope::rm_at(&t, &f, home, Path::new("/"), &format!("{}/work/app/", home.display())).unwrap().as_deref(), Some("~/work/app"));
+    assert_eq!(scope::rm_at(&t, &f, home, home, "~/nope").unwrap(), None);
+    assert_eq!(scope::rm_at(&t, &f, home, home, "~/code/*").unwrap().as_deref(), Some("~/code/*"));
+    assert!(scope::read_at(&t).paths.is_empty() && !f.exists());
+    assert!(scope::add_at(&t, &f, home, home, "~bob").is_err());
+}
+
+/// What onboarding and `ptxp move` do with the moved projects' folders
+/// (`register_hook_folders`): each becomes a hook folder, once.
+#[test]
+fn moved_projects_become_hook_folders() {
+    let h = fixture();
+    let (t, f) = scope_files(h.path());
+    let home = h.path();
+    fs::write(home.join(".zshrc"), "x=1\n").unwrap();
+    install_in(home, "/bin/zsh").unwrap();
+    for p in [home.join("Projects/a"), home.join("Projects/b"), home.join("Projects/a")] {
+        let _ = scope::add_at(&t, &f, home, home, &p.to_string_lossy()).unwrap();
+    }
+    assert_eq!(scope::read_at(&t).paths, vec!["~/Projects/a", "~/Projects/b"]);
+    let homes = home.display().to_string();
+    assert_eq!(fs::read_to_string(&f).unwrap().lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), vec![format!("p {homes}/Projects/a"), format!("p {homes}/Projects/b")]);
+    // A migration later never undoes them.
+    assert_eq!(migrate_at(&t, &f, home, HookState::On).unwrap(), None);
+    assert_eq!(scope::read_at(&t).paths.len(), 2);
+}
+
+#[test]
+fn a_global_install_migrates_to_no_folders_once() {
+    let h = fixture();
+    let (t, f) = scope_files(h.path());
+    let home = h.path();
+    // No block: nothing to migrate, nothing written.
+    assert_eq!(migrate_at(&t, &f, home, HookState::Absent).unwrap(), None);
+    assert!(!t.exists());
+    // An old global install (a block, the switch on, no [hook]).
+    fs::write(home.join(".zshrc"), OLD_BUILD_BLOCK).unwrap();
+    assert_eq!(state_in(home, "/bin/zsh"), HookState::On);
+    assert_eq!(migrate_at(&t, &f, home, state_in(home, "/bin/zsh")).unwrap(), Some(Migrated::WasGlobal));
+    assert_eq!(scope::read_at(&t), scope::Scope { configured: true, paths: vec![] });
+    assert!(!f.exists(), "no folders: the block fires nowhere");
+    assert_eq!(state_in(home, "/bin/zsh"), HookState::On, "the switch is kept");
+    assert!(migrated_line(Migrated::WasGlobal).contains("ptxp hook add"));
+    // Once only.
+    assert_eq!(migrate_at(&t, &f, home, HookState::On).unwrap(), None);
+    // An install that was off stays off.
+    let h2 = fixture();
+    let (t2, f2) = scope_files(h2.path());
+    assert_eq!(migrate_at(&t2, &f2, h2.path(), HookState::Off).unwrap(), Some(Migrated::WasOff));
+    assert!(scope::read_at(&t2).configured);
+}
+
+/// A real zsh and bash in a pty, started in each folder: the hook attaches
+/// exactly where [`scope::matching`] says, and a shell anywhere else is a
+/// plain local shell (no output, no ptxp started).
+#[test]
+fn the_shell_fires_exactly_where_the_matcher_says() {
+    for (sh, shell_var) in [("zsh", "/bin/zsh"), ("bash", "/bin/bash")] {
+        if !have(sh) {
+            continue;
+        }
+        let h = fixture();
+        let home = fs::canonicalize(h.path()).unwrap();
+        install_in(&home, shell_var).unwrap();
+        for d in ["work/app/src", "work/apple", "code/x/y", "real/proj/sub", "other"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("real"), home.join("lnk")).unwrap();
+        set_paths(&home, &["~/work/app/", "~/code/*", "~/lnk/proj"]);
+        let paths = scope::read_at(&scope_files(&home).0).paths;
+        let bin = fake_ptxp(&home, 1);
+        let hs = home.to_str().unwrap().to_string();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let cases = [
+            ("work/app", true),
+            ("work/app/src", true),
+            ("work/apple", false),
+            ("work", false),
+            ("code", false),
+            ("code/x", true),
+            ("code/x/y", true),
+            ("real/proj", true),
+            ("real/proj/sub", true),
+            ("lnk/proj/sub", true),
+            ("other", false),
+            ("", false),
+        ];
+        for (rel, want) in cases {
+            let dir = if rel.is_empty() { home.clone() } else { home.join(rel) };
+            assert_eq!(scope::matching(&paths, &home, &dir).is_some(), want, "matcher, {rel}");
+            let _ = fs::remove_file(home.join("ran"));
+            let mut env = shell_env(&hs, &path);
+            let pwd = dir.display().to_string();
+            env.push(("PWD", &pwd));
+            let out = in_pty_at(&[sh, "-i", "-c", "echo still-local"], &env, Some(&dir));
+            let r = runs(&home);
+            if want {
+                assert!(r.len() == 1 && r[0].contains(&format!("--cwd {pwd} ")), "{sh} {rel}: {r:?}");
+                assert!(out.contains("staying local") && out.contains("still-local"), "{sh} {rel}: {out}");
+            } else {
+                assert!(r.is_empty(), "{sh} {rel}: ptxp ran: {r:?}");
+                assert_eq!(out.trim(), "still-local", "{sh} {rel}: nothing but the shell's own output");
+            }
+        }
+    }
+}
+
+/// No folders (a fresh install, a migrated one): every shell is local, silent.
+#[test]
+fn no_folders_means_every_shell_is_local_and_silent() {
+    for (sh, shell_var) in [("zsh", "/bin/zsh"), ("bash", "/bin/bash")] {
+        if !have(sh) {
+            continue;
+        }
+        let h = fixture();
+        install_in(h.path(), shell_var).unwrap();
+        let bin = fake_ptxp(h.path(), 0);
+        let home = h.path().to_str().unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = in_pty_at(&[sh, "-i", "-c", "echo still-local"], &shell_env(home, &path), Some(h.path()));
+        assert_eq!(out.trim(), "still-local", "{sh}: {out}");
+        // Configured but empty, and an empty compiled file: the same.
+        set_paths(h.path(), &[]);
+        fs::write(scope_files(h.path()).1, "# nothing\n").unwrap();
+        let out = in_pty_at(&[sh, "-i", "-c", "echo still-local"], &shell_env(home, &path), Some(h.path()));
+        assert_eq!(out.trim(), "still-local", "{sh}: {out}");
+        assert!(runs(h.path()).is_empty(), "{sh}");
+    }
+}
+
+/// `PT_LOCAL=1` keeps one window local in a hook folder; `hook off` all of them.
+#[test]
+fn a_hook_folder_window_can_stay_local() {
+    if !have("zsh") {
+        return;
+    }
+    let h = fixture();
+    install_in(h.path(), "/bin/zsh").unwrap();
+    set_paths(h.path(), &["~"]);
+    let bin = fake_ptxp(h.path(), 1);
+    let home = h.path().to_str().unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let mut env = shell_env(home, &path);
+    env.push(("PT_LOCAL", "1"));
+    assert_eq!(in_pty_at(&["zsh", "-i", "-c", "echo still-local"], &env, Some(h.path())).trim(), "still-local");
+    set_enabled_at(&off_in(h.path()), false).unwrap();
+    assert_eq!(in_pty_at(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, &path), Some(h.path())).trim(), "still-local");
+    assert!(runs(h.path()).is_empty());
+    set_enabled_at(&off_in(h.path()), true).unwrap();
+    in_pty_at(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, &path), Some(h.path()));
+    assert_eq!(runs(h.path()).len(), 1);
 }

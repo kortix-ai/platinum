@@ -629,15 +629,35 @@ pub struct LoginArgs {
     pub org: Option<String>,
 }
 
-#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum HookCmd {
+    /// Put the hook in your shell's rc files (the switch and folders kept).
     Install,
+    /// Take it out of your rc files.
     Uninstall,
-    /// New windows open on your computer on Platinum.
+    /// New windows in your hook folders open on your computer on Platinum.
     On,
-    /// New windows stay local.
+    /// Every new window stays local (the folders kept).
     Off,
+    /// The switch, the folders, and whether this folder opens there.
     Status,
+    /// Open new windows on Platinum in these folders (and everything under them), or globs: ~/work/app, '~/code/*'.
+    Add {
+        /// Folders or globs (`*` any characters, `/` too; `?`; `[a-z]`); none = this folder.
+        paths: Vec<String>,
+    },
+    /// Stop opening new windows on Platinum in these folders (as listed, or the same path).
+    #[command(visible_alias = "remove")]
+    Rm {
+        /// none = this folder.
+        paths: Vec<String>,
+        /// Every folder.
+        #[arg(long, conflicts_with = "paths")]
+        all: bool,
+    },
+    /// The folders where new windows open on Platinum.
+    #[command(visible_alias = "ls")]
+    List,
 }
 
 #[derive(Args, Debug, Clone)]

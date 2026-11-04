@@ -342,7 +342,7 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                 }
             }
         }
-        Command::Hook { action } => return hook(g, *action),
+        Command::Hook { action } => return hook(g, action.clone()),
         Command::Skill { action } => match action {
             SkillCmd::Print => out(skill::SKILL_MD)?,
             SkillCmd::Install { agent, project } => {
@@ -487,15 +487,21 @@ fn skill_check(g: &Global, only: Option<SkillCheckPart>) -> anyhow::Result<i32> 
 
 fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
     use ptxp_term::hook;
-    let tilde = |p: &std::path::Path| {
-        let h = ptxp_api::paths::home();
-        p.strip_prefix(&h).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| p.display().to_string())
-    };
+    let home = ptxp_api::paths::home();
+    let tilde = |p: &std::path::Path| ptxp_term::hook::scope::tilde(p, &home);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
+    let here = |v: Vec<String>| if v.is_empty() { vec![cwd.to_string_lossy().into_owned()] } else { v };
+    if let Ok(Some(m)) = hook::migrate() {
+        if g.output != Output::Json {
+            ptxp_ui::note(hook::migrated_line(m));
+        }
+    }
     match a {
         HookCmd::Install => {
             for f in hook::install()? {
                 step_ok(g, "Shell hook", tilde(&f), None);
             }
+            hook_scope_note(g);
         }
         HookCmd::Uninstall => {
             for f in hook::uninstall()? {
@@ -504,27 +510,138 @@ fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
         }
         HookCmd::On => {
             hook::set_enabled(true)?;
-            step_ok(g, "Shell hook", "new windows open on your box", None);
+            let n = hook::scope().paths.len();
+            if n == 0 {
+                step_ok(g, "Shell hook", "on · no folders yet, so every window stays local: ptxp hook add <folder>", None);
+            } else {
+                step_ok(g, "Shell hook", format!("on · new windows in {} open on your computer on Platinum", hook_folders(&hook::scope().paths)), None);
+            }
+            hook_scope_note(g);
         }
         HookCmd::Off => {
             hook::set_enabled(false)?;
-            step_ok(g, "Shell hook", "new windows stay local (ptxp hook on to undo)", None);
+            step_ok(g, "Shell hook", "off · every new window stays local (ptxp hook on to undo)", None);
         }
-        HookCmd::Status => {
-            let s = hook::state();
-            let word = match s {
+        HookCmd::Add { paths } => {
+            for p in here(paths) {
+                let r = hook::scope::add_at(&hook::scope_toml(), &hook::scope_file(), &home, &cwd, &p).map_err(|e| CliError::new(e).hint("ptxp hook add ~/work/app   or   ptxp hook add '~/code/*'").code(2))?;
+                let (word, n) = match r {
+                    hook::scope::Added::New(n) => ("Hook folder", n),
+                    hook::scope::Added::Already(n) => ("Already", n),
+                };
+                let missing = !hook::scope::is_glob(&n) && !std::path::Path::new(&hook::scope::expand(&n, &home)).exists();
+                step_ok(g, word, if missing { format!("{n} (not there yet)") } else { n }, None);
+            }
+            hook_scope_note(g);
+        }
+        HookCmd::Rm { paths, all } => {
+            if all {
+                let had = hook::scope().paths;
+                hook::scope::write_at(&hook::scope_toml(), &hook::scope_file(), &home, &[])?;
+                step_ok(g, "Removed", format!("{} · every new window stays local", if had.is_empty() { "no folders".to_string() } else { hook_folders(&had) }), None);
+            } else {
+                for p in here(paths) {
+                    match hook::scope::rm_at(&hook::scope_toml(), &hook::scope_file(), &home, &cwd, &p).map_err(|e| CliError::new(e).code(2))? {
+                        Some(n) => step_ok(g, "Removed", n, None),
+                        None => return Err(CliError::new(format!("{p} is not a hook folder")).hint("ptxp hook list").code(2).into()),
+                    }
+                }
+            }
+        }
+        HookCmd::List | HookCmd::Status => {
+            let s = hook::scope();
+            let word = match hook::state() {
                 hook::HookState::On => "on",
                 hook::HookState::Off => "off",
                 hook::HookState::Absent => "absent",
             };
+            let m = hook::scope::matching(&s.paths, &home, &cwd);
             if g.output == Output::Json {
-                json(&json!({ "hook": word }))?;
+                json(&json!({ "hook": word, "paths": s.paths, "here": m.is_some(), "here_matches": m }))?;
+            } else if matches!(a, HookCmd::List) {
+                out(&s.paths.iter().map(|p| format!("{p}\n")).collect::<String>())?;
+                if s.paths.is_empty() {
+                    ptxp_ui::note("no hook folders: every new window stays local (ptxp hook add <folder>)");
+                }
             } else {
-                out(&format!("{word}\n"))?;
+                let mut t = format!("{word}\n");
+                for p in &s.paths {
+                    t.push_str(&format!("  {p}\n"));
+                }
+                if s.paths.is_empty() {
+                    t.push_str("  no folders: every new window stays local (ptxp hook add <folder>)\n");
+                }
+                let opens = word == "on" && m.is_some();
+                t.push_str(&format!("here: {}\n", if opens { "a new window opens on your computer on Platinum" } else { "a new window stays local" }));
+                out(&t)?;
             }
         }
     }
     Ok(0)
+}
+
+/// A window the hook started, outside every hook folder: an older build's
+/// block (it fired in every window) still in the rc files. It is brought to
+/// this build (scoped; the migration line once) and the window stays local.
+fn hook_fires_here(cwd: Option<&str>) -> bool {
+    use ptxp_term::hook;
+    let home = ptxp_api::paths::home();
+    let dir = cwd.map(std::path::PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| home.clone());
+    let migrated = hook::migrate().ok().flatten();
+    if hook::scope::matching(&hook::scope().paths, &home, &dir).is_some() {
+        return true;
+    }
+    let _ = hook::refresh();
+    if let Some(m) = migrated {
+        ptxp_ui::note(hook::migrated_line(m));
+    }
+    false
+}
+
+/// `~/a`, `~/a and ~/b`, `~/a and 2 more`.
+fn hook_folders(p: &[String]) -> String {
+    match p {
+        [] => "no folders".into(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, rest @ ..] => format!("{a} and {} more", rest.len()),
+    }
+}
+
+/// After a change: one line when the switch or the block keeps the folders from firing.
+fn hook_scope_note(g: &Global) {
+    if g.output == Output::Json || ptxp_term::hook::scope().paths.is_empty() {
+        return;
+    }
+    match ptxp_term::hook::state() {
+        ptxp_term::hook::HookState::Off => ptxp_ui::note("the hook is off: ptxp hook on to open these folders on Platinum"),
+        ptxp_term::hook::HookState::Absent => ptxp_ui::note("the hook is not in your shell: ptxp hook install"),
+        ptxp_term::hook::HookState::On => {}
+    }
+}
+
+/// Moved projects' local folders as hook folders, so a window opened in one
+/// lands on the box and everything else stays local. One line; never fails
+/// the move.
+pub fn register_hook_folders(ui: &Ui, folders: &[std::path::PathBuf]) {
+    use ptxp_term::hook;
+    let home = ptxp_api::paths::home();
+    let _ = hook::migrate();
+    let mut added = Vec::new();
+    for f in folders {
+        if let Ok(hook::scope::Added::New(n)) = hook::scope::add_at(&hook::scope_toml(), &hook::scope_file(), &home, &home, &f.to_string_lossy()) {
+            added.push(n);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let tail = match hook::state() {
+        hook::HookState::On => "new windows there open on your computer on Platinum",
+        hook::HookState::Off => "the hook is off: ptxp hook on to open them on Platinum",
+        hook::HookState::Absent => "the hook is not in your shell: ptxp hook install",
+    };
+    ui.note(&format!("hook folder {} · {tail} (ptxp hook rm to undo)", hook_folders(&added)));
 }
 
 fn config_cmd(g: &Global, a: Option<&ConfigCmd>) -> anyhow::Result<i32> {
@@ -842,6 +959,9 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
 /// the shell hook's block (an older build's at the end of ~/.zshrc, without
 /// --cwd) and the skill's local copies (stale or in places agents list twice).
 fn upgrade_here() {
+    if let Ok(Some(m)) = ptxp_term::hook::migrate() {
+        ptxp_ui::note(ptxp_term::hook::migrated_line(m));
+    }
     if let Ok(files) = ptxp_term::hook::refresh() {
         if !files.is_empty() {
             ptxp_ui::note(&format!("shell hook updated to this build, at the top of {}", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")));
@@ -852,11 +972,14 @@ fn upgrade_here() {
     }
 }
 
-fn hook_word() -> &'static str {
+/// `on in ~/work/app`, `on in ~/a and 2 more`, `on, no folders`, `off`, `not installed`.
+fn hook_word() -> String {
+    let p = ptxp_term::hook::scope().paths;
     match ptxp_term::hook::state() {
-        ptxp_term::hook::HookState::On => "on",
-        ptxp_term::hook::HookState::Off => "off",
-        ptxp_term::hook::HookState::Absent => "not installed",
+        ptxp_term::hook::HookState::On if p.is_empty() => "on, no folders".into(),
+        ptxp_term::hook::HookState::On => format!("on in {}", hook_folders(&p)),
+        ptxp_term::hook::HookState::Off => "off".into(),
+        ptxp_term::hook::HookState::Absent => "not installed".into(),
     }
 }
 
@@ -1120,7 +1243,7 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
         let rows: Vec<Value> = list.iter().map(|b| with_role(b, &list, primary)).collect();
-        json(&json!({ "computer": pc, "home": spec::home_volume(), "hook": hook, "boxes": rows, "work": work }))?;
+        json(&json!({ "computer": pc, "home": spec::home_volume(), "hook": hook, "hook_paths": ptxp_term::hook::scope().paths, "boxes": rows, "work": work }))?;
         return Ok(0);
     }
     if pc.state == "none" {
@@ -1200,7 +1323,7 @@ async fn status_machines(g: &Global, wide: bool, all: bool) -> anyhow::Result<i3
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
         let primary = ptxp_api::primary::resolve(&list);
-        json(&json!({ "home": spec::home_volume(), "hook": hook, "primary": primary.map(|p| p.name.clone()), "boxes": list.iter().map(|b| with_role(b, &list, primary)).collect::<Vec<_>>(), "work": work }))?;
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "hook_paths": ptxp_term::hook::scope().paths, "primary": primary.map(|p| p.name.clone()), "boxes": list.iter().map(|b| with_role(b, &list, primary)).collect::<Vec<_>>(), "work": work }))?;
         return Ok(0);
     }
     if drawn > 0 {
@@ -1314,6 +1437,9 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
             return Ok(1);
         }
         return Err(CliError::new(spec::on_machine_text()).hint("ptxp status   (what runs where); on your own computer: ptxp attach").code(2).into());
+    }
+    if a.from_hook && !hook_fires_here(a.cwd.as_deref()) {
+        return Ok(1);
     }
     if a.from_hook {
         // The hook path never prints a stack or waits on a broken setup:
@@ -2103,6 +2229,7 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
             }
         }
         onboard::register_worktrees(&c, &b, &ok, &ui).await;
+        register_hook_folders(&ui, &moved.iter().map(|m| m.from.clone()).collect::<Vec<_>>());
         let _ = ptxp_move::repos::rekey(&c, &b, &moved).await;
         if let Ok(vol) = ptxp_api::volumes::Volume::open(&c.client, &b.home_volume()).await {
             let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());

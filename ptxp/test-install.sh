@@ -36,7 +36,10 @@ release() {
 #!/bin/sh
 case "\${1:-}" in
   --version) read -r _ || true; echo "ptxp $1" ;;
-  hook) [ "\${2:-}" = uninstall ] && sed -i.bak '/# >>> platinum experience >>>/,/# <<< platinum experience <<</d' "\$HOME/.zshrc" && rm -f "\$HOME/.zshrc.bak" ;;
+  hook) case "\${2:-}" in
+      uninstall) sed -i.bak '/# >>> platinum experience >>>/,/# <<< platinum experience <<</d' "\$HOME/.zshrc" && rm -f "\$HOME/.zshrc.bak" ;;
+      install) echo "\$*" >> "\$HOME/.hook-installed" ;;
+    esac ;;
 esac
 EOF
   fi
@@ -76,6 +79,8 @@ has " PTXP  the Platinum Experience - cloud-first development"
 has "ok Release      ptxp 0.1.0 - latest"
 has "ok Verified     sha256"
 has "ok Installed    ~/.local/bin/ptxp"
+has "ok Shell hook   only in folders you add - ptxp hook add <folder>"
+[ "$(cat "$work/home/.hook-installed")" = "hook install" ] || die "the installer puts the shell hook in (scoped: no folders yet)"
 has "is not on your PATH"
 has "echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
 if grep -q "$(printf '\033')" "$work/err"; then die "plain output has no escapes"; fi

@@ -1197,6 +1197,8 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
     let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
     let moving: Vec<RepoPlan> = plan.moving().into_iter().filter(|p| repos.iter().any(|r| r.ok && r.dest == p.dest)).cloned().collect();
     let default_agent = ptxp_move::agents::default_agent().map(|a| a.id.as_str().to_string());
+    // Their folders here: the shell hook's folders (a window opened in one lands on the box).
+    let moved_here: Vec<std::path::PathBuf> = moving.iter().map(|p| p.path.clone()).collect();
     let box_name = b.name.clone();
     ptxp_move::manifest::update(&vol, move |m| {
         m.record_home(&chosen, &home_result, &now);
@@ -1239,8 +1241,18 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         ui.note(&format!("ptxp skill brought current for your agents here ({} old copies removed)", r.removed.len()));
     }
     if opts.hook {
+        // Scoped to the moved projects: a window opened in one lands on the
+        // box, every other shell stays local (none moved: nowhere yet).
         let files = ptxp_term::hook::install()?;
-        ui.step(ptxp_ui::Step::ok("Shell hook").detail(files.iter().map(|f| tilde(f)).collect::<Vec<_>>().join(", ")));
+        ptxp_term::hook::set_enabled(true)?;
+        crate::commands::register_hook_folders(ui, &moved_here);
+        let n = ptxp_term::hook::scope().paths.len();
+        let where_ = if n == 0 { "no folders yet: ptxp hook add <folder>".to_string() } else { format!("{n} folder{}", if n == 1 { "" } else { "s" }) };
+        ui.step(ptxp_ui::Step::ok("Shell hook").detail(format!("{} · {where_}", files.iter().map(|f| tilde(f)).collect::<Vec<_>>().join(", "))));
+    } else {
+        // Without the hook in the rc files the folders still go on the list,
+        // for a later `ptxp hook install`.
+        crate::commands::register_hook_folders(ui, &moved_here);
     }
         Ok(OnboardResult {
         box_id: b.id.clone(),

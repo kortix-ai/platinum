@@ -97,7 +97,7 @@ const HOW = [
   {
     n: '02',
     t: 'Every terminal on your box',
-    d: 'A shell hook opens each new window on the box, in the folder you were in, on a held shell whose every byte reaches your terminal: your own scrollback and search, no Esc delay, extended keys, truecolor, clipboard. A dropped connection comes back to the same shell, at the byte it lost.',
+    d: 'A shell hook opens each new window in your moved projects on the box, in the folder you were in (every other window stays local), on a held shell whose every byte reaches your terminal: your own scrollback and search, no Esc delay, extended keys, truecolor, clipboard. A dropped connection comes back to the same shell, at the byte it lost.',
     art: ART.term,
   },
   {

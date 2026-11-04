@@ -590,7 +590,7 @@ Decisions it makes, each overridable by a flag:
 | Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`, disk `maxRootDiskGb`; up to 16c/64g: R28); when neither answers, 16c/64g; the disk starts at 100 GB (within the plan's root disk cap) and grows by itself, live, at 90% full up to that cap (500 GB on the largest plans); 4c/8g when the plan refuses that, and 8c/32g then 4c/8g when no host has room for the size right now (a capacity 503); idle stop after 60 min (`main`), 30 min (extra boxes) | `--box`, `--cpu`, `--ram` |
 | Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
 | Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
-| Terminal | shell hook installed (`ptxp hook off` undoes it) | `--no-hook` |
+| Terminal | shell hook installed, scoped to the moved repositories' folders (`ptxp hook rm\|off` undoes it) | `--no-hook` |
 | Link | everything `ptxp local` offers (2026-11-04): ports forwarded, links open here, clipboard both ways (text and images), boxes read and write `~`, read `$TMPDIR`, and run commands here (`exec`); never this computer's Platinum login, ssh keys, other logins and keys, held-back secrets, and never a write to anything that runs on its own (shell startup, login items, `~/.local/bin`, git hooks), whatever the policy says | `ptxp link --deny-exec`, `--deny-paste`, `--deny-write`, `--allow-files <roots>\|none` |
 | Metrics | recorded locally; shared to the org's store for the author's org | `PTXP_TELEMETRY=0` |
 | Agent-guided | on when an agent is installed (the migration prompt); off otherwise | `--no-agent`, `--agent claude\|codex\|opencode\|pi` |
@@ -1203,7 +1203,8 @@ are copied too: agent memory is part of the experience.
 | `ptxp work [status]` | the org's node share, the workspace volume, each box's `/work`, worktree leases |
 | `ptxp work share [--box b] [--dry-run]` | move a box's `/work` into the shared workspace once (needs node share) |
 | `ptxp work leases` / `release [path]` / `localize [path]` | who holds which worktree; free one (on a box); a repo's build output on each box's disk |
-| `ptxp hook install\|uninstall` | the shell hook: new terminal windows open on the box |
+| `ptxp hook install\|uninstall\|on\|off\|status` | the shell hook: new terminal windows in its folders open on the box |
+| `ptxp hook add\|rm [path\|glob…]` / `list` | the hook's folders (`[hook] paths` in ptxp.toml; none = this folder) |
 | `ptxp open` | the web surface |
 
 ## The shell hook
@@ -1221,7 +1222,22 @@ under any marker a build used; with `ZDOTDIR` set it goes to
 `$ZDOTDIR/.zshrc` and a stale one in `~/.zshrc` is removed; for bash, an
 existing `~/.bash_profile` / `~/.bash_login` gets it too (never created). It skips: non-interactive shells, `PT_LOCAL=1`, SSH
 sessions, VS Code / Cursor / JetBrains terminals, tmux already inside, and
-Claude Code / Codex subshells. A new window on a busy box asks first whether
+Claude Code / Codex subshells.
+
+**Folders, not every window** (2026-11-04). It fires only when the new
+shell's `$PWD` (zsh: also `${PWD:A}`) is under one of its folders, `[hook]
+paths` in `~/.config/platinum/ptxp.toml`. Every ptxp change to it also
+writes `~/.config/platinum/hook-paths` (`p <abs folder>` / `g <abs glob>`
+per line, each also under its real path when a symlink is in it), which the
+block reads with a `while read` loop: no fork, no process, no output for a
+shell outside every folder. A folder matches itself and everything under
+it; an entry with `*`, `?` or `[` is a shell `[[ == ]]` glob (`*` crosses
+`/`) and also matches everything under what it matches. No folders (a fresh
+install, which `install.sh` now runs `ptxp hook install` for): every shell
+stays local. Onboarding and `ptxp move` add each moved repository's local
+folder. `ptxp hook on|off` is the switch (`hook-off`); `install` keeps it.
+An install from before (a block, no `[hook]`) gets `paths = []` at its first
+ptxp command, with one line: never silently global. A new window on a busy box asks first whether
 to open on another box or a new one (`new-window` policy, see Autopilot);
 on a calm box it opens exactly as fast as without the question.
 

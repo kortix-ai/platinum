@@ -74,6 +74,27 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
         Shell::Zsh => "-o interactive",
         Shell::Bash => "$- == *i*",
     };
+    // zsh: also the window's real folder, no fork. bash has no fork-free
+    // realpath: its $PWD only (the entries carry their real forms either way).
+    let (real, glob) = match shell {
+        Shell::Zsh => ("${PWD:A}", "$~__ptxp_v"),
+        Shell::Bash => ("$PWD", "$__ptxp_v"),
+    };
+    let scope = [
+        "  __ptxp_in=".to_string(),
+        "  __ptxp_f=\"${XDG_CONFIG_HOME:-$HOME/.config}/platinum/hook-paths\"".to_string(),
+        "  if [[ -r \"$__ptxp_f\" ]]; then".to_string(),
+        format!("    __ptxp_r={real}"),
+        "    while IFS=' ' read -r __ptxp_k __ptxp_v; do".to_string(),
+        "      [[ -n \"$__ptxp_v\" ]] || continue".to_string(),
+        "      case \"$__ptxp_k\" in".to_string(),
+        "        p) [[ \"$PWD\" == \"$__ptxp_v\" || \"$PWD\" == \"${__ptxp_v%/}\"/* || \"$__ptxp_r\" == \"$__ptxp_v\" || \"$__ptxp_r\" == \"${__ptxp_v%/}\"/* ]] && { __ptxp_in=1; break; } ;;".to_string(),
+        format!("        g) [[ \"$PWD\" == {glob} || \"$PWD\" == {glob}/* || \"$__ptxp_r\" == {glob} || \"$__ptxp_r\" == {glob}/* ]] && {{ __ptxp_in=1; break; }} ;;"),
+        "      esac".to_string(),
+        "    done < \"$__ptxp_f\"".to_string(),
+        "  fi".to_string(),
+    ]
+    .join("\n");
     let exe = exe.map(|p| p.to_string_lossy().into_owned()).filter(|p| p.starts_with('/') && !p.contains(['\'', '\n']));
     let find = match &exe {
         Some(p) => format!("  __ptxp='{p}'\n  if [[ ! -x \"$__ptxp\" ]]; then\n    __ptxp=\"$HOME/.local/bin/ptxp\"\n    command -v ptxp >/dev/null 2>&1 && __ptxp=ptxp\n  fi"),
@@ -81,12 +102,15 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
     };
     [
         BEGIN,
-        "# New terminal windows open on your Platinum box. Local shell: PT_LOCAL=1, or `ptxp hook off`.",
+        "# New terminal windows in the folders of `ptxp hook list` open on your computer on Platinum;",
+        "# every other shell stays local. One local window: PT_LOCAL=1. None: `ptxp hook off`.",
         &format!("if [[ {interactive} && -t 0 && -t 1 && -z \"$__PTXP_HOOK\" && -z \"$PT_LOCAL\" && -z \"$PT_INSIDE\" \\"),
         "      && -z \"$SSH_CONNECTION$SSH_CLIENT$SSH_TTY\" && -z \"$TMUX$STY\" && -z \"$CLAUDECODE$CODEX_SANDBOX\" \\",
         "      && -z \"$INSIDE_EMACS$TERMINAL_EMULATOR$NVIM$VIM_TERMINAL$ZED_TERM\" && \"$TERM_PROGRAM\" != \"vscode\" \\",
         "      && \"$TERM\" != \"dumb\" && \"${SHLVL:-1}\" -le 1 && ! -e \"${XDG_CONFIG_HOME:-$HOME/.config}/platinum/hook-off\" ]]; then",
         "  __PTXP_HOOK=1",
+        &scope,
+        "  if [[ -n \"$__ptxp_in\" ]]; then",
         &find,
         "  if [[ \"$__ptxp\" == ptxp || -x \"$__ptxp\" ]]; then",
         "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then",
@@ -95,7 +119,8 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
         "      printf '\\033[2mptxp: staying local\\033[0m\\n'",
         "    fi",
         "  fi",
-        "  unset __ptxp",
+        "  fi",
+        "  unset __ptxp __ptxp_in __ptxp_f __ptxp_r __ptxp_k __ptxp_v",
         "fi",
         END,
     ]
@@ -264,11 +289,18 @@ pub fn hook_exe(home: &Path) -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok())
 }
 
-/// [`install_in`] on `$HOME` and `$SHELL`.
+/// [`install_in`] on `$HOME` and `$SHELL`. An install from before scoping
+/// is migrated first ([`migrate`]; call it yourself for its line); a fresh
+/// one gets `[hook] paths = []`: configured, firing nowhere.
 pub fn install() -> io::Result<Vec<PathBuf>> {
     let home = ptxp_api::paths::home();
+    let _ = migrate();
     let exe = hook_exe(&home);
-    install_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref(), env_zdotdir(&home).as_deref())
+    let files = install_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref(), env_zdotdir(&home).as_deref())?;
+    if !scope().configured {
+        scope::write_at(&scope_toml(), &scope_file(), &home, &[])?;
+    }
+    Ok(files)
 }
 
 /// An installed block that is not this build's (an older one: at the end
@@ -287,18 +319,65 @@ pub fn needs_update_at(home: &Path, shell_env: &str, exe: Option<&Path>, zdotdir
     stale_here || stale_elsewhere
 }
 
-/// [`install`] again when [`needs_update`], keeping `hook off` as it was.
-/// The files rewritten (empty: nothing to do).
+/// [`install`] again when [`needs_update`] (the switch kept), and
+/// `hook-paths` brought to ptxp.toml. The files rewritten (empty: nothing
+/// to do).
 pub fn refresh() -> io::Result<Vec<PathBuf>> {
+    let home = ptxp_api::paths::home();
+    let _ = scope::sync_at(&scope_toml(), &scope_file(), &home);
     if !needs_update() {
         return Ok(Vec::new());
     }
-    let off = ptxp_api::paths::hook_off().exists();
-    let files = install()?;
-    if off {
-        set_enabled(false)?;
+    install()
+}
+
+/// `~/.config/platinum/ptxp.toml`, where `[hook] paths` lives.
+pub fn scope_toml() -> PathBuf {
+    ptxp_api::paths::config_dir().join("ptxp.toml")
+}
+/// `~/.config/platinum/hook-paths`, what the block reads.
+pub fn scope_file() -> PathBuf {
+    ptxp_api::paths::config_dir().join(scope::FILE)
+}
+/// `[hook] paths` of this computer.
+pub fn scope() -> scope::Scope {
+    scope::read_at(&scope_toml())
+}
+
+/// What [`migrate`] did to an install from before scoping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migrated {
+    /// It opened every window on the box; now it opens none until a folder is added.
+    WasGlobal,
+    /// It was off; it stays off, now with an (empty) folder list.
+    WasOff,
+}
+
+/// An install from before scoping (a block, no `[hook]` in ptxp.toml) made
+/// path-scoped: `[hook] paths = []`, so no window opens on the box until a
+/// folder is added (onboarding and `ptxp move` add theirs). There is no
+/// local record of which folders moved before this build (the home's
+/// manifest names only box paths), so nothing is guessed. Once only: the
+/// table then exists. None: nothing to do.
+pub fn migrate() -> io::Result<Option<Migrated>> {
+    let home = ptxp_api::paths::home();
+    migrate_at(&scope_toml(), &scope_file(), &home, state())
+}
+
+pub fn migrate_at(toml_path: &Path, compiled: &Path, home: &Path, state: HookState) -> io::Result<Option<Migrated>> {
+    if state == HookState::Absent || scope::read_at(toml_path).configured {
+        return Ok(None);
     }
-    Ok(files)
+    scope::write_at(toml_path, compiled, home, &[])?;
+    Ok(Some(if state == HookState::On { Migrated::WasGlobal } else { Migrated::WasOff }))
+}
+
+/// The one line a migration says.
+pub fn migrated_line(m: Migrated) -> &'static str {
+    match m {
+        Migrated::WasGlobal => "the shell hook now opens your computer on Platinum only in folders you choose, no longer in every new window: ptxp hook add <folder>",
+        Migrated::WasOff => "the shell hook (off) now works per folder: ptxp hook add <folder>, then ptxp hook on",
+    }
 }
 pub fn uninstall() -> io::Result<Vec<PathBuf>> {
     let home = ptxp_api::paths::home();
@@ -365,7 +444,9 @@ fn install_at(home: &Path, shell_env: &str, off: &Path, exe: Option<&Path>, zdot
             }
         }
     }
-    set_enabled_at(off, true)?;
+    // The switch stays as it was: `ptxp hook on|off` own it, and with no
+    // paths the block fires nowhere anyway.
+    let _ = off;
     Ok(done)
 }
 
@@ -411,6 +492,8 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     })
 }
+
+pub mod scope;
 
 #[cfg(test)]
 mod tests;
