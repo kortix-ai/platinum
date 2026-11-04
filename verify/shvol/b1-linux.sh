@@ -26,8 +26,8 @@ for i in $(seq 60); do mountpoint -q /mnt/vol && break; sleep 0.5; done
 cat /tmp/ptfs.log
 t(){ local s=$(date +%s.%N); "$@" >/dev/null 2>&1 || true; awk -v a="$s" -v b="$(date +%s.%N)" "BEGIN{printf \"%.2f\", b-a}"; }
 echo "find+stat cold  mount $(t find /mnt/vol -type f -printf %s)  local $(t find /local -type f -printf %s)"
-echo "read all cold   mount $(t tar cf /dev/null -C /mnt/vol .)  local $(t tar cf /dev/null -C /local .)"
-echo "read all warm   mount $(t tar cf /dev/null -C /mnt/vol .)"
+echo "read all cold   mount $(t sh -c "find /mnt/vol -type f -exec cat {} + >/dev/null")  local $(t sh -c "find /local -type f -exec cat {} + >/dev/null")"
+echo "read all warm   mount $(t sh -c "find /mnt/vol -type f -exec cat {} + >/dev/null")"
 git config --global --add safe.directory "*"
 echo "git status      mount $(t git -C /mnt/vol/repo --no-optional-locks status --porcelain)  local $(t git -C /local/repo --no-optional-locks status --porcelain)"
 echo "git status warm mount $(t git -C /mnt/vol/repo --no-optional-locks status --porcelain)"
