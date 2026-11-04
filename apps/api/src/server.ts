@@ -134,6 +134,7 @@ import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
+import { hostDeployKeyStage } from './hostDeployKey';
 
 type Variables = { auth: AuthCtx };
 
@@ -755,6 +756,7 @@ fi
 echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/ || echo 000))"
 
 ` : '';
+  const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
   const migrateKeyB64 = process.env.PT_MIGRATE_SSH_KEY_B64 ?? '';
   const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
 # ONE shared cluster keypair is the whole-fleet migration identity. The private
@@ -1163,23 +1165,7 @@ fi
 chmod 0600 /etc/platinum/host.env
 umask 022
 
-${migrateStage}${edgeStage}# Authorize the control-plane deploy key (PUBLIC; the private half is the
-# CP_DEPLOY_SSH_KEY GitHub Actions secret) so this host is rollable via the
-# admin "roll host" button / deploy-hosts.yml the MOMENT it registers. Without
-# this a one-command host installs fine but can never be rolled ("Permission
-# denied (publickey)") — the gap that left the first prod hosts unrollable and
-# had to be hand-patched. Idempotent; skipped if there's no ubuntu user (the
-# account deploy-hosts.yml SSHes in as).
-if id -u ubuntu >/dev/null 2>&1; then
-  install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/.ssh
-  touch /home/ubuntu/.ssh/authorized_keys
-  grep -qF 'BgLwl' /home/ubuntu/.ssh/authorized_keys \
-    || echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBx48ifDTBm/VusrxhmdtzCvhN20yrnJ+4bGfhCBgLwl cp-deploy' >> /home/ubuntu/.ssh/authorized_keys
-  chown ubuntu:ubuntu /home/ubuntu/.ssh/authorized_keys
-  chmod 0600 /home/ubuntu/.ssh/authorized_keys
-fi
-
-# Install the shipped unit. No drop-in override needed — the unit already
+${migrateStage}${edgeStage}${deployKeyStage}# Install the shipped unit. No drop-in override needed — the unit already
 # points at /etc/platinum/host.env.
 stage "7/10 systemd unit + enable"
 install -m 0644 \
