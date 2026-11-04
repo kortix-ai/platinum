@@ -486,6 +486,9 @@ jobs:
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
+          # A Production host without the fleet's host.env profile is refused before it is
+          # touched (deploy-hosts.sh fleet profile gate; node-7, 2026-11-04). Dev and staging warn.
+          PT_FLEET_PROFILE_GATE: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && 'enforce' || 'warn' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # Live resize headroom for new cold boots: off | root | all, and its
           # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.

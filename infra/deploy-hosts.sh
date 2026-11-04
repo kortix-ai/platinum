@@ -127,8 +127,64 @@ fi
 # build across the fleet).
 abort() { warn "$*"; echo; echo "✗ ABORTING roll — fleet left partially rolled; investigate before continuing."; exit 1; }
 
+# ── FLEET PROFILE GATE ─────────────────────────────────────────────────────
+# node-7 (51.158.248.138) joined Production on 2026-11-04 with none of the
+# host.env flags every other host runs with: guests booted with 4 KiB pages,
+# no cmdline trims and the stock Ubuntu kernel (waitGuestReady 617 ms vs ~400),
+# Cloud Hypervisor ran as root. As the emptiest host it took 35% of general
+# creates, and four rolls (06:19-07:11) went through it without a word.
+# Every host a roll touches must carry the fleet profile (the keys
+# host-install.sh's fleet_default gives a new host), unless
+# infra/fleet-profile-exceptions names that key for that host, with why.
+# PT_FLEET_PROFILE_GATE=enforce (Production, from deploy-hosts.yml) refuses the
+# host before anything is copied to it; warn (the default) prints the drift.
+# The guest kernel is checked against infra/kernel/fleet-guest-vmlinux.sha12
+# and only ever warned about. Only profile keys are read from the host: never
+# a secret.
+FLEET_PROFILE_GATE="${PT_FLEET_PROFILE_GATE:-warn}"
+fleet_profile() {  # → KEY=value lines of host-install.sh's fleet_default
+  local fn keys
+  [ -r "$REPO_ROOT/infra/scripts/host-install.sh" ] || return 1
+  fn=$(awk '/^fleet_default\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$REPO_ROOT/infra/scripts/host-install.sh" 2>/dev/null)
+  [ -n "$fn" ] || return 1
+  keys=$(printf '%s\n' "$fn" | sed -n 's/^[[:space:]]*\(PT_[A-Z0-9_]*\)) .*/\1/p')
+  [ -n "$keys" ] || return 1
+  ( eval "$fn"; for k in $keys; do printf '%s=%s\n' "$k" "$(PT_FLEET_PROFILE=1 fleet_default "$k")"; done )
+}
+fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
+  local h ip want keys got exc missing k kver kknown
+  h=$1; ip=${h##*@}
+  want=$(fleet_profile) || { warn "$h: fleet profile gate: no fleet_default in infra/scripts/host-install.sh"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
+  keys=$(printf '%s\n' "$want" | cut -d= -f1 | paste -sd'|' -)
+  got=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n grep -E '^($keys)=' /etc/platinum/host.env || true") || {
+    warn "$h: fleet profile gate: could not read its host.env"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
+  exc=$(sed -e 's/#.*//' "$REPO_ROOT/infra/fleet-profile-exceptions" 2>/dev/null | awk -v ip="$ip" '$1 == ip { print $2 }' | tr ',' ' ')
+  missing=""
+  for k in $(printf '%s\n' "$want" | cut -d= -f1); do
+    grep -q "^$k=" <<<"$got" && continue
+    case " $exc " in *" $k "*) continue ;; esac
+    missing="$missing $k"
+  done
+  kver=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n sha256sum /var/platinum/data/templates/_kernel/vmlinux 2>/dev/null | cut -c1-12" || true)
+  kknown=$(sed -e 's/#.*//' "$REPO_ROOT/infra/kernel/fleet-guest-vmlinux.sha12" 2>/dev/null || true)
+  if [ -n "$kver" ] && ! grep -qw "$kver" <<<"$kknown"; then
+    warn "$h: guest vmlinux $kver is not a fleet build (infra/kernel/fleet-guest-vmlinux.sha12); swap it with infra/kernel/swap-guest-kernel.sh"
+  fi
+  if [ -z "$missing" ]; then
+    if [ -n "$exc" ]; then echo "    fleet profile: $h carries every key but the ones infra/fleet-profile-exceptions excuses:$(printf ' %s' $exc)"
+    else echo "    fleet profile: $h carries every key"; fi
+    return 0
+  fi
+  warn "$h lacks fleet-profile keys:$missing"
+  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default), or name them in infra/fleet-profile-exceptions with the reason"
+  [ "$FLEET_PROFILE_GATE" = enforce ] && return 1
+  return 0
+}
+# ── end FLEET PROFILE GATE ─────────────────────────────────────────────────
+
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
+  fleet_profile_gate "$H" || abort "$H refused by the fleet profile gate (PT_FLEET_PROFILE_GATE=$FLEET_PROFILE_GATE): it lacks fleet-profile keys"
   rsync -aqz --delete \
     --exclude '.git/' \
     --exclude 'node_modules/' \

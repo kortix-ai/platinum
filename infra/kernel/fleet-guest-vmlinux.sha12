@@ -1,0 +1,6 @@
+# Guest vmlinux builds the fleet boots (first 12 hex of sha256 of
+# /var/platinum/data/templates/_kernel/vmlinux). Anything else, above all the
+# stock Ubuntu image 0b60cec4d848, is reported by deploy-hosts.sh's fleet
+# profile gate: swap it with infra/kernel/swap-guest-kernel.sh.
+8925281c8feb  # ptg2, EU fleet + fast host
+fae9013919b3  # US host
