@@ -136,6 +136,7 @@ import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } f
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 import { hostDeployKeyStage } from './hostDeployKey';
+import { scopeServe } from './db/backgroundStatements';
 
 type Variables = { auth: AuthCtx };
 
@@ -3245,7 +3246,10 @@ startCellPairingWatch(() => globalLeader.isLeader());
 // Raw TCP exposures (tcpIngress.ts): every CP node binds its region's ports.
 startTcpIngress();
 
-const server = Bun.serve({
+// scopeServe: every request and WebSocket event runs inside requestScope, so the
+// request pool can tell the statements a background loop sends on it apart
+// (db/backgroundStatements.ts, [db.background.slow]).
+const server = Bun.serve(scopeServe({
   port,
   // SO_REUSEPORT: lets a new CP instance bind this same port alongside the old
   // one during a blue-green deploy, so the port is never left unserved (proven:
@@ -3725,7 +3729,7 @@ const server = Bun.serve({
       try { (ws.data as any).sock?.end(); } catch {}
     },
   },
-});
+}));
 
 // Worker storage on its own listener, for bodies past the cap above (see
 // workerStorageServeOptions). The DNS-only PT_WORKER_STORAGE_URL site proxies here.

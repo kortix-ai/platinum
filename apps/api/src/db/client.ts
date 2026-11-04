@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import * as schema from './schema';
 import { BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
+import { withBackgroundWatch } from './backgroundStatements';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -302,14 +303,18 @@ publishRequestPoolMax(poolMax);
 // withPreparedStatements sits INSIDE the retry proxy: drizzle's postgres-js
 // driver calls client.unsafe() with no options, and postgres.js defaults that
 // to prepare:false whatever the client was built with (db/prepare.ts).
-export const sql = withReadOnlyRetry(withPreparedStatements(armWarm(postgres(url, {
+//
+// withBackgroundWatch times what a timer, sweeper or leader loop sends on this
+// pool from outside any request and logs the slow ones ([db.background.slow]):
+// they hold up the user statements queued behind them (db/backgroundStatements.ts).
+export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-})), dbPrepare));
+})), dbPrepare)));
 export const db = drizzle(sql, { schema });
 
 // POOL FLOOR. postgres.js opens connections lazily and closes them after
