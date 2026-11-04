@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "subimages-exact-probe",
  "pr": 2673,
- "commit": "709d9ee1406ea208a1280d356693e466dd6bbc34",
+ "commit": "4483d3d1f674c288b0a07b981d6af4ffe2f20256",
  "claim": "A boot reads each folder drive's images with two exact key probes instead of walking every image of the volume.",
  "metrics": [
   {
@@ -56,7 +56,7 @@
  "eval": [
   {
    "kind": "ci",
-   "commit": "709d9ee1406ea208a1280d356693e466dd6bbc34",
+   "commit": "4483d3d1f674c288b0a07b981d6af4ffe2f20256",
    "result": "pass",
    "detail": "19 mount int files 125/125 with the change; the plan guard fails on main; pinned Bun 1.4.2",
    "source": "local run-int.sh (postgres:16 tmpfs)"
