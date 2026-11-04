@@ -58,3 +58,38 @@ dbTest('the per-minute candidate scan waits on the billing read client, not on a
   });
   await cycle;
 }, 30_000);
+
+// The post-cutover sentinel's checks (every 60 s on the leader) read the same
+// way. Prod 2026-11-04 13:13:49-54: three of them ran 3-7 s each in
+// IO/DataFileRead on request connections, side by side.
+dbTest('the post-cutover sentinel checks wait on the billing read client, not on a request connection', async () => {
+  const { startBoundarySentinel, resetSentinelForTests } = await import('./billingCutover');
+  // The sentinel scans only once a cutover boundary exists.
+  await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+            VALUES (${K.COMPACT_READ_FROM}, to_jsonb((now() - interval '1 hour')::text), 'billingReadOwnConnection.int', now())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  await loadConfig();
+  resetSentinelForTests();
+  let stop: (() => void) | null = null;
+  try {
+    await pg!.begin(async (tx) => {
+      await tx.unsafe('LOCK TABLE billing_usage_segments IN ACCESS EXCLUSIVE MODE');
+      stop = startBoundarySentinel(() => true, { tickMs: 50, summaryEveryMs: 60_000 });
+      const until = Date.now() + 10_000;
+      let rows: any[] = [];
+      while (Date.now() < until) {
+        rows = await pg!`SELECT application_name FROM pg_stat_activity
+                          WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                            AND position('billing_usage_segments' in query) > 0`;
+        if (rows.length) break;
+        await Bun.sleep(25);
+      }
+      expect(rows.length, 'no sentinel check reached the lock').toBeGreaterThan(0);
+      expect(new Set(rows.map((r) => r.application_name))).toEqual(new Set([`platinum-cp-billing-${process.pid}`]));
+    });
+  } finally {
+    (stop as (() => void) | null)?.();
+    await pg!`DELETE FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`;
+    await loadConfig();
+  }
+}, 30_000);

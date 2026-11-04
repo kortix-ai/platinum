@@ -40,11 +40,12 @@ export const SWEEP_DB_MAX = 4;
 export const STATUS_DB_MAX = 1;
 
 /**
- * Connections of the billing sampler's own read client (billing.ts
- * billingReadDb): its per-minute candidate scan runs there, never on the
- * request pool. Counted in the server budget the same way as the others.
+ * Connections of the billing loops' read client (billingReadDb.ts): the
+ * sampler's per-minute candidate scan and the post-cutover sentinel's checks
+ * run there, never on the request pool. Two, so the sampler does not queue
+ * behind a sentinel check. Counted in the server budget like the others.
  */
-export const BILLING_READ_DB_MAX = 1;
+export const BILLING_READ_DB_MAX = 2;
 
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
