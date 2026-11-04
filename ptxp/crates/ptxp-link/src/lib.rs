@@ -36,6 +36,8 @@ pub mod protocol;
 mod pulse;
 mod pty;
 pub mod share;
+pub mod shell;
+pub mod stream;
 pub mod shims;
 pub mod table;
 pub mod term;

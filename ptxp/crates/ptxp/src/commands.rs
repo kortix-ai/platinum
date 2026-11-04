@@ -2547,7 +2547,9 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         || a.allow_temp
         || a.deny_temp
         || a.allow_paste_images
-        || a.deny_paste_images;
+        || a.deny_paste_images
+        || a.allow_localhost
+        || a.deny_localhost;
     if changes {
         let mut p = ptxp_link::policy::read();
         if let Some(f) = &a.allow_files {
@@ -2586,8 +2588,14 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         if a.deny_paste_images {
             p.paste_images = false;
         }
+        if a.allow_localhost {
+            p.localhost = true;
+        }
+        if a.deny_localhost {
+            p.localhost = false;
+        }
         // What the user set by hand: a later change of defaults leaves it alone.
-        for (key, set) in [("write", a.allow_write || a.deny_write), ("exec", a.allow_exec || a.deny_exec), ("paste", a.allow_paste || a.deny_paste), ("temp", a.allow_temp || a.deny_temp), ("paste_images", a.allow_paste_images || a.deny_paste_images)] {
+        for (key, set) in [("write", a.allow_write || a.deny_write), ("exec", a.allow_exec || a.deny_exec), ("paste", a.allow_paste || a.deny_paste), ("temp", a.allow_temp || a.deny_temp), ("paste_images", a.allow_paste_images || a.deny_paste_images), ("localhost", a.allow_localhost || a.deny_localhost)] {
             if set {
                 p.choose(key);
             }
@@ -2671,7 +2679,7 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
                 (true, false) => format!("true (only {})", p.write_files.join(", ")),
             };
             out(&format!(
-                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {write}\nread-only  {} (on a box: /mac, the same paths as here)\nopen       {}\nclipboard  {}\npaste      {}\nimages     {} (clipboard images, xclip/wl-paste on a box)\nexec       {}\nheld back  {}\n",
+                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {write}\nread-only  {} (on a box: /mac, the same paths as here)\nopen       {}\nclipboard  {}\npaste      {}\nimages     {} (clipboard images, xclip/wl-paste on a box)\nexec       {}\nlocalhost  {} (ptxp local port: boxes reach this computer's localhost ports)\nheld back  {}\n",
                 ptxp_link::daemon::running(&name),
                 if p.files.is_empty() { "none".into() } else { p.files.join(", ") },
                 if ro.is_empty() { "none".to_string() } else { ro.join(", ") },
@@ -2680,6 +2688,7 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
                 p.paste,
                 p.paste_images,
                 p.exec,
+                p.localhost,
                 if p.deny.is_empty() { "none".to_string() } else { format!("{} (never read by a box)", onboard::plural(p.deny.len() as u64, "file")) }
             ))?;
         }
@@ -2756,12 +2765,25 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::Ports => return crate::ports_cmd::local_ports(g).await,
         LocalCmd::Url { port } => return crate::ports_cmd::local_url(port).await,
         LocalCmd::Share { port, ttl } => return crate::ports_cmd::local_share(g, port, ttl.as_deref()).await,
-        LocalCmd::Exec { cwd, command } => {
-            let r = l::exec(&local_command_line(&command), cwd.as_deref().map(local_cwd).as_deref()).await?;
+        LocalCmd::Exec { cwd, tty, no_stdin, timeout, command } => {
+            let timeout = match timeout.as_deref() {
+                Some(t) => Some(ptxp_link::local::parse_duration(t).ok_or_else(|| CliError::new(format!("--timeout {t}: say 30s, 10m or 2h")).code(2))?),
+                None => None,
+            };
+            let o = l::ExecOpts { cmd: local_command_line(&command), cwd: cwd.as_deref().map(local_cwd), tty, timeout };
+            if let Some(code) = l::exec_stream(&o, l::ExecIo::std(no_stdin, tty)).await? {
+                return Ok(code);
+            }
+            // The computer's ptxp predates streaming: the whole output at the end.
+            if tty {
+                return Err(CliError::new("your computer's ptxp cannot open a terminal for a box (-t)").hint("update ptxp there: `ptxp update`").into());
+            }
+            let r = l::exec(&o.cmd, o.cwd.as_deref()).await?;
             out(&r.stdout)?;
             eprint!("{}", r.stderr);
             return Ok(r.code);
         }
+        LocalCmd::Port { port, box_port, stop } => return local_port(g, port, box_port, stop).await,
         LocalCmd::Fs { .. } => {
             let v = l::fs_status().await?;
             if j {
@@ -2774,6 +2796,50 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::WlPaste { args } => return shim_out(ptxp_link::shims::wl_paste(&shim_args(args)).await),
         LocalCmd::WlCopy { args } => return shim_out(ptxp_link::shims::wl_copy(&shim_args(args)).await),
         LocalCmd::NotifySend { args } => return shim_out(ptxp_link::shims::notify_send(&shim_args(args)).await),
+    }
+    Ok(0)
+}
+
+/// `ptxp local port`: add, stop, or list the local computer's localhost ports here.
+async fn local_port(g: &Global, port: Option<u16>, box_port: Option<u16>, stop: bool) -> anyhow::Result<i32> {
+    use ptxp_link::local as l;
+    let j = g.output == Output::Json;
+    let Some(port) = port else {
+        let v = l::port_list().await?;
+        if j {
+            json(&v)?;
+        } else if v.is_empty() {
+            out("no local computer ports forwarded here · ptxp local port <port> adds one\n")?;
+        } else {
+            for f in v {
+                out(&format!("localhost:{} here → the local computer's localhost:{}\n", f.box_port, f.port))?;
+            }
+        }
+        return Ok(0);
+    };
+    if stop {
+        let v = l::port_stop(port).await?;
+        if j {
+            json(&v)?;
+        } else if !g.quiet {
+            eprintln!("  {} stopped: the local computer's localhost:{port} is no longer here", ptxp_ui::paint(ptxp_ui::Tone::Accent, ptxp_ui::glyphs().ok));
+        }
+        return Ok(0);
+    }
+    let v = l::port_add(port, box_port).await?;
+    if j {
+        json(&v)?;
+        return Ok(0);
+    }
+    let bp = v["forward"]["box_port"].as_u64().unwrap_or(0);
+    // The address alone on stdout: `psql -h localhost -p $(ptxp local port 5432 | cut -d: -f2)`.
+    out(&format!("localhost:{bp}\n"))?;
+    if !g.quiet {
+        let shifted = if bp != u64::from(port) { format!(" (localhost:{port} was taken here)") } else { String::new() };
+        eprintln!("  {} the local computer's localhost:{port} is at localhost:{bp} on this machine{shifted}", ptxp_ui::paint(ptxp_ui::Tone::Accent, ptxp_ui::glyphs().ok));
+        if let Some(n) = v.get("note").and_then(|n| n.as_str()) {
+            eprintln!("  {n}");
+        }
     }
     Ok(0)
 }

@@ -226,10 +226,9 @@ retry. `ptxp local info` shows what is on.
   holds it there.
 - `ptxp local share <port>`: a private link (with its token, one day) to this
   machine's port for someone else, made by the user's local computer.
-- `ptxp local status`: is the local computer connected, which ports it
-  forwards.
-- `ptxp local open <url>` opens their browser (`$BROWSER` already does this, so
-  `gh auth login` and OAuth flows work).
+- `ptxp local status`: connected or not, the ports it forwards.
+- `ptxp local open <url>` opens their browser (`$BROWSER` does too: `gh auth
+  login`, OAuth).
 - Files: paths from the user's local computer work here as-is (`/Users/…`,
   `/var/folders/…` screenshots): a path they paste or drag in
   (`/var/folders/…/T/TemporaryItems/…/Screenshot ….png`) opens with `cat`,
@@ -246,9 +245,10 @@ retry. `ptxp local info` shows what is on.
   computer's clipboard: `xclip` and `wl-paste` here read it.
 - `echo text | ptxp local copy`, `ptxp local paste`, `ptxp local notify
   "done"` (when a long job ends; `notify-send` here does the same).
-- `ptxp local exec [--cwd ~/app] -- <cmd>` runs a command there in the
-  user's login shell (their PATH): its `docker`, `supabase`, `gh`, e.g.
-  `ptxp local exec -- supabase stop`.
+- `ptxp local exec [--cwd ~/app] -- <cmd>`: a command there as if here
+  (their terminal's PATH, stdin, live output, exit code, Ctrl-C, no time
+  limit; `-t` interactive). `ptxp local port 5432`: their localhost:5432 at
+  localhost here (prints the address).
 
 ## Move a project (on the user's local computer)
 

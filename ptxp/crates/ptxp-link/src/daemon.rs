@@ -587,6 +587,8 @@ pub(crate) struct Session {
     standby: std::sync::atomic::AtomicBool,
     /// The box as the open terminals need it (term.rs).
     pub(crate) terms: super::term::Lifeline,
+    /// Commands and connections boxes opened here (stream.rs).
+    pub(crate) procs: Arc<super::stream::Procs>,
     /// This computer slept or its network changed ([`ptxp_api::wake`]):
     /// every connection from before is dropped and redialled at once.
     pub wakes: ptxp_api::wake::Wakes,
@@ -706,6 +708,7 @@ impl Session {
             live,
             boot: Mutex::default(),
             terms: Default::default(),
+            procs: Default::default(),
             beating: Default::default(),
             ports_live: Default::default(),
             metrics: OnceLock::new(),
@@ -1083,6 +1086,19 @@ impl Session {
     /// The reason it ended, and whether the agent itself ever said anything.
     async fn drive(self: &Arc<Self>, path: &str, ws: Ws) -> (String, bool) {
         let mut answered = false;
+        // A box's commands wait for the link to come back (stream.rs), however this connection ends.
+        struct Down(Option<Arc<super::stream::Procs>>);
+        impl Drop for Down {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    p.link_down();
+                }
+            }
+        }
+        let _down = Down((path == "/link").then(|| self.procs.clone()));
+        if path == "/link" {
+            self.procs.link_up();
+        }
         let why = self.drive_inner(path, ws, &mut answered).await;
         (why, answered)
     }
@@ -1125,6 +1141,11 @@ impl Session {
                     };
                     last = Instant::now();
                     let text = match m {
+                        Message::Binary(b) if super::stream::parse(&b).is_some() => {
+                            *answered = true;
+                            self.procs.on_frame(&b, &bulk);
+                            continue;
+                        }
                         Message::Text(t) => t.to_string(),
                         Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
                         Message::Close(f) => return f.map(|f| format!("{} {}", f.code, f.reason)).unwrap_or_else(|| "closed".into()),
@@ -1234,8 +1255,21 @@ impl Session {
     fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>, bulk: mpsc::UnboundedSender<Message>) {
         let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
         let (sharer, label, notify, recheck) = (self.sharer.get().cloned(), self.label(), self.notify, self.recheck.clone());
+        let procs = self.procs.clone();
         tokio::spawn(async move {
             let res = match serde_json::from_str::<Request>(&text) {
+                // A stream (stream.rs): its frames go out with file bytes, behind control.
+                Ok(q) if matches!(q.op, super::Op::ExecStream | super::Op::TcpOpen) => {
+                    if q.op == super::Op::ExecStream && policy.exec {
+                        exec_seen(&label, q.args.get("cmd").and_then(|v| v.as_str()).unwrap_or(""), notify);
+                    }
+                    let own_ports = ports.iter().map(|(b, l)| (*b, *l)).collect();
+                    let cx = super::stream::StartCtx { policy: &policy, home: &home, own_ports, label: &label, notify };
+                    match procs.start(q.op, q.id, &q.args, cx, bulk.clone()).await {
+                        Ok(v) => Response::ok(q.id, v),
+                        Err(e) => Response::err(q.id, e),
+                    }
+                }
                 // A share link is minted here, with this computer's login; a
                 // box asks for a private one only, and the user is told.
                 Ok(q) if q.op == super::Op::Share => {

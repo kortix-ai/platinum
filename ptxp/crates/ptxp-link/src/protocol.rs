@@ -321,6 +321,18 @@ pub enum Op {
     /// Answered by the box's agent itself: the /mac mount, its counters.
     #[serde(rename = "macfs.status")]
     MacfsStatus,
+    /// A command streamed both ways (stream.rs): `{cmd, cwd, tty, cols,
+    /// rows, term}` → `{stream}`, then stream frames with the request's id.
+    #[serde(rename = "exec.stream")]
+    ExecStream,
+    /// A TCP connection to this computer's localhost (`ptxp local port`):
+    /// `{port}` → `{stream}`, then stream frames.
+    #[serde(rename = "tcp.open")]
+    TcpOpen,
+    /// Answered by the box's agent itself: its forwards of the computer's
+    /// localhost ports (`{port, box_port?, stop?}`, `{}` lists them).
+    #[serde(rename = "local.port")]
+    LocalPort,
 }
 
 impl Op {
@@ -333,6 +345,9 @@ impl Op {
     pub fn timeout(self) -> std::time::Duration {
         std::time::Duration::from_secs(match self {
             Op::Exec | Op::Scale => EXEC_TIMEOUT_S,
+            // Until the command started (the login shell, its PATH asked once).
+            Op::ExecStream => 40,
+            Op::TcpOpen | Op::LocalPort => 15,
             // Someone waits on these (a Ctrl+V, a `cat`): an answer or a clear failure soon.
             Op::ClipboardRead | Op::ClipboardPaste | Op::ClipboardCopy | Op::FsRoots | Op::FsLstat | Op::FsReaddir | Op::FsUnlink | Op::FsRmdir | Op::FsRename | Op::FsTruncate => 15,
             Op::FsPread => 30,
@@ -464,7 +479,7 @@ pub struct FsRoot {
 pub const DEFAULTS_REV: u32 = 2;
 
 /// The settings `ptxp link` flags name, as recorded in [`LinkPolicy::chosen`].
-pub const CHOSEN_KEYS: &[&str] = &["files", "write", "exec", "paste", "temp", "paste_images"];
+pub const CHOSEN_KEYS: &[&str] = &["files", "write", "exec", "paste", "temp", "paste_images", "localhost"];
 
 fn legacy_rev() -> u32 {
     0
@@ -503,6 +518,10 @@ pub struct LinkPolicy {
     /// Images on this computer's clipboard → a box (`xclip -t image/png -o`,
     /// Claude Code's Ctrl+V). On by default. Each read is announced here.
     pub paste_images: bool,
+    /// Boxes may connect to this computer's localhost ports (`ptxp local
+    /// port`). On by default (absent in older files: on); the first
+    /// connection to each port is a line in the link's log.
+    pub localhost: bool,
     /// Never read or written from a box, whatever `files` says: absolute
     /// paths or `~/…`. Onboarding and `ptxp move` add every repository
     /// secret they held back (`--skip-prod`, `--secrets`), so the link
@@ -532,6 +551,7 @@ impl Default for LinkPolicy {
             exec: true,
             read_only: vec![TMPDIR_ROOT.to_string()],
             paste_images: true,
+            localhost: true,
             deny: Vec::new(),
             rev: DEFAULTS_REV,
             chosen: Vec::new(),
@@ -542,7 +562,7 @@ impl Default for LinkPolicy {
 impl LinkPolicy {
     /// Nothing reachable, nothing run: the base tests and callers narrow from.
     pub fn closed() -> LinkPolicy {
-        LinkPolicy { files: Vec::new(), write: false, paste: false, exec: false, ..LinkPolicy::default() }
+        LinkPolicy { files: Vec::new(), write: false, paste: false, exec: false, localhost: false, ..LinkPolicy::default() }
     }
 
     /// `key` ([`CHOSEN_KEYS`]) was set by the user with a flag.

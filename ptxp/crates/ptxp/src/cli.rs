@@ -724,6 +724,13 @@ pub struct LinkArgs {
     pub allow_paste_images: bool,
     #[arg(long)]
     pub deny_paste_images: bool,
+    /// It may connect to this computer's localhost ports (`ptxp local port`,
+    /// a box reaching a database or dev server running here). On by
+    /// default; each port is in this computer's link log.
+    #[arg(long)]
+    pub allow_localhost: bool,
+    #[arg(long)]
+    pub deny_localhost: bool,
     /// Stop the background link.
     #[arg(long)]
     pub stop: bool,
@@ -825,12 +832,41 @@ pub enum LocalCmd {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Run a command on the local computer (on by default; logged there, `ptxp link --deny-exec` there turns it off).
+    /// Run a command on the local computer, as if it ran here: stdin streams to it, its
+    /// stdout and stderr stream back as they come, Ctrl-C and SIGTERM reach it, its exit
+    /// code is this one's, no time limit (a brief link drop resumes it). In your login
+    /// shell with your terminal's PATH (.zshrc tools included). On by default; logged
+    /// there, `ptxp link --deny-exec` there turns it off.
+    #[command(after_help = "Examples:\n  ptxp local exec -- git -C ~/code/app status\n  echo hi | ptxp local exec -- pbcopy\n  ptxp local exec -t -- htop\n  ptxp local exec --cwd ~/code/app -- bun test\n\nIt fails in one line with the fix when your computer is not linked, asleep or offline;\nthree Ctrl-C stop waiting at once. Closing this command stops the one on your computer.")]
     Exec {
+        /// The folder to run in on the local computer (~ is its home; default its home).
         #[arg(long)]
         cwd: Option<String>,
+        /// A terminal on the local computer for interactive programs (htop, vim, a REPL).
+        #[arg(short = 't', long)]
+        tty: bool,
+        /// No stdin: the command reads end-of-file (as `ssh -n`), for loops that read stdin themselves.
+        #[arg(short = 'n', long)]
+        no_stdin: bool,
+        /// Stop it after this long: 30s, 10m, 2h (exit 124). No limit by default.
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
+    },
+    /// Reach a port on the local computer's localhost from this machine: `ptxp local port 5432`
+    /// makes localhost:5432 here the local computer's localhost:5432 (another port here when
+    /// that one is taken; it says which). Until this machine restarts or `--stop`. No port: the list.
+    #[command(after_help = "Examples:\n  ptxp local port 5432          # the local computer's Postgres at localhost:5432 here\n  ptxp local port 11434 --box-port 8434\n  ptxp local port 5432 --stop\n  ptxp local port               # what is forwarded\n\nEvery port is in the local computer's link log; `ptxp link --deny-localhost` there turns it off.")]
+    Port {
+        /// The local computer's port.
+        port: Option<u16>,
+        /// The port on this machine (default: the same number when it is free).
+        #[arg(long, value_name = "PORT")]
+        box_port: Option<u16>,
+        /// Stop forwarding it.
+        #[arg(long)]
+        stop: bool,
     },
     /// Where this machine's ports are on the local computer (localhost:N there, shifted or 1:1).
     Ports,

@@ -1382,13 +1382,34 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   2026-11-04: "make sure all of this is allowed by default … for whatever
   computer is running the ptxp … out of box"). What is allowed is
   `~/.config/platinum/link.json`; absent, it is the default:
-  `{ "files": ["~"], "write": true, "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": true, "paste_images": true, "exec": true, "rev": 2 }`.
+  `{ "files": ["~"], "write": true, "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": true, "paste_images": true, "exec": true, "localhost": true, "rev": 2 }` (a file without `localhost` has it on).
   `clipboard` is box → this computer (`copy`); `paste` (this computer's
   clipboard text read by a box) and `paste_images` (an image, as PNG) show a
-  notification here on every read. `exec` runs `<login shell> -lc <cmd>` (the
+  notification here on every read. `exec` runs `<login shell> -l -c <cmd>` (the
   account's shell, so Homebrew's and mise's PATH from its profile apply;
-  `PT_LOCAL=1` keeps the window hook out) in the home (or `--cwd` under
-  `files`), each word of `ptxp local exec -- a 'b c'` quoted as given; every command is one line in
+  `PT_LOCAL=1` keeps the window hook out) with the PATH of the user's
+  interactive shell restored after the profile (asked once with `-i -l -c`,
+  between markers so rc noise is ignored, cached and asked again when an rc
+  file changes or after 10 min: tools set up in `.zshrc`, like bun, are
+  found; `ptxp-link/src/shell.rs`) in the home (or `--cwd` under
+  `files`). A current box streams it (`exec.stream`, `ptxp-link/src/stream.rs`):
+  stdin in, stdout and stderr out as they come and apart, the exit code (128+n
+  for a signal), Ctrl-C/SIGTERM/SIGHUP forwarded to its process group, `-t` a
+  PTY here (raw keys, resizes), no time limit; at most 1 MiB unacknowledged
+  per direction (a slow reader slows the command, memory stays flat). A
+  `/link` that drops resumes every stream within 60 s (both sides resend what
+  the other did not acknowledge); past that the box's caller fails in one line
+  and this computer stops the command (2 min without its link, or 20 s after a
+  new link that did not resume it). Closing the box's caller hangs up the
+  command (SIGHUP, SIGKILL after 3 s); three Ctrl-C stop waiting at once. An
+  older computer answers "does not know that request" and the box falls back
+  to the buffered `exec` (14 min cap, no stdin). `ptxp local port <port>` puts
+  this computer's `localhost:<port>` on the box's loopback (the same number
+  when free, else another; kept in the agent until the box restarts): each
+  connection is a `tcp.open` stream, refused while `localhost` is off
+  (`ptxp link --deny-localhost`) or when the port is the box's own forwarded
+  one; the first connection to each port is a log line (once per 10 min) and
+  the first ever a notification. Each word of `ptxp local exec -- a 'b c'` is quoted as given; every command is one line in
   `link-<box>.log` (`NAME=value` words and secret-named flags elided; a box
   sends no environment), and the first one on a computer shows a
   notification saying so. The user's opt-outs are `--deny-exec`,

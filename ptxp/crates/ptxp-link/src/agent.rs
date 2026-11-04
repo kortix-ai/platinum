@@ -33,6 +33,10 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+#[path = "agent_streams.rs"]
+mod streams;
+pub use streams::Forward;
+
 const HEAD_MAX: usize = 16 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `ptxp local` line may carry a 100 MB file as base64.
@@ -154,6 +158,10 @@ struct Hub {
     told: HashMap<u64, u64>,
     /// The last link refused (a machine linking a machine): who, when.
     refused: Option<(String, std::time::Instant)>,
+    /// Streams to the computer (`ptxp local exec`, `ptxp local port`), by id.
+    streams: HashMap<u64, streams::Slot>,
+    /// Streams given up while their link was down: (id, client).
+    abandoned: Vec<(u64, String)>,
 }
 
 impl Hub {
@@ -247,6 +255,12 @@ impl AskError {
 /// One request to the computer over /link, waiting at most `wait`.
 pub(crate) async fn ask(st: &State, op: Op, args: serde_json::Value, wait: Duration) -> Result<Reply, AskError> {
     let id = st.seq.fetch_add(1, Ordering::Relaxed) + 1;
+    ask_as(st, id, op, args, wait, |_: &mut Hub, _: u64| {}).await.map(|(r, _)| r)
+}
+
+/// [`ask`] with the request id `id`; `on_send` runs under the hub's lock
+/// as it goes out, with the link that carries it (a stream registers there).
+async fn ask_as(st: &State, id: u64, op: Op, args: serde_json::Value, wait: Duration, on_send: impl FnOnce(&mut Hub, u64)) -> Result<(Reply, u64), AskError> {
     let (tx, mut rx) = oneshot::channel();
     // The link that carried it went quiet (and no other answers instead).
     let quiet = |hub: &Hub, g: u64| hub.links.iter().find(|c| c.gen == g).is_some_and(|c| !c.up());
@@ -263,6 +277,7 @@ pub(crate) async fn ask(st: &State, op: Op, args: serde_json::Value, wait: Durat
             return Err(AskError::NotConnected);
         }
         hub.pending.insert(id, (g, tx));
+        on_send(&mut hub, g);
         g
     };
     let deadline = tokio::time::Instant::now() + wait;
@@ -282,7 +297,7 @@ pub(crate) async fn ask(st: &State, op: Op, args: serde_json::Value, wait: Durat
     if r.is_err() {
         st.hub.lock().unwrap().pending.remove(&id);
     }
-    r
+    r.map(|r| (r, g))
 }
 
 /// The agent's request path as /mac uses it (macfs.rs).
@@ -336,6 +351,8 @@ pub(crate) struct State {
     relay_kick: tokio::sync::Notify,
     /// `/mac`, when this agent serves it.
     macfs: std::sync::OnceLock<Arc<super::macfs::Core>>,
+    /// `ptxp local port`: the computer's localhost ports on this box.
+    rports: Mutex<streams::Forwards>,
 }
 
 impl State {
@@ -456,8 +473,10 @@ impl Agent {
             relays: Mutex::default(),
             relay_kick: tokio::sync::Notify::new(),
             macfs: std::sync::OnceLock::new(),
+            rports: streams::Forwards::new(),
         });
         tokio::spawn(relayer(st.clone()));
+        tokio::spawn(streams::restore(st.clone()));
         if let Some(o) = st.opts.macfs.clone() {
             let core = super::macfs::Core::new(Arc::new(LinkRemote(st.clone())), o);
             core.set_recorder(self.recorder.clone());
@@ -895,6 +914,11 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>, who: super::
     if let Some(p) = &secret {
         touch(p);
     }
+    // Commands the box gave up on while this computer was away stop there now.
+    let stale = st.hub.lock().unwrap().abandoned_for(&who.client);
+    for sid in stale {
+        let _ = hb_out.send(super::stream::msg(super::stream::CLOSE, sid, b"abort"));
+    }
     st.kick.notify_one();
     let (mut tx, mut rx) = ws.split();
     let writer = async {
@@ -918,6 +942,12 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>, who: super::
                     continue;
                 }
                 Message::Text(t) => serde_json::from_str::<Response>(&t).ok().map(|resp| Reply { resp, data: Vec::new() }),
+                Message::Binary(b) if super::stream::parse(&b).is_some() => {
+                    if let Some((kind, sid, p)) = super::stream::parse(&b) {
+                        st.hub.lock().unwrap().route(sid, kind, p);
+                    }
+                    continue;
+                }
                 Message::Binary(b) => match super::protocol::parse_bin_frame(&b) {
                     Some((resp, data)) => Some(Reply { resp, data: data.to_vec() }),
                     None => serde_json::from_slice::<Response>(&b).ok().map(|resp| Reply { resp, data: Vec::new() }),
@@ -958,6 +988,7 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>, who: super::
     // Requests carried by this connection get no answer now: say so at once
     // (a replaced one too, not after the 120 s timeout).
     let mut hub = st.hub.lock().unwrap();
+    hub.lose(id);
     let before = hub.links.len();
     hub.links.retain(|c| c.gen != id);
     hub.told.remove(&id);
@@ -989,6 +1020,13 @@ async fn serve_local(st: Arc<State>, sock: UnixStream) {
             Ok(_) => {}
         }
         r.set_limit(LINE_MAX);
+        // A stream: the socket is the command's from here on.
+        if let Ok(q) = serde_json::from_str::<Request>(line.trim()) {
+            if q.op == Op::ExecStream {
+                r.set_limit(u64::MAX);
+                return streams::exec(st, r, w, q).await;
+            }
+        }
         let res = handle_local(&st, &line).await;
         let mut text = serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false,"error":"unencodable answer"}"#.into());
         text.push('\n');
@@ -998,7 +1036,7 @@ async fn serve_local(st: Arc<State>, sock: UnixStream) {
     }
 }
 
-async fn handle_local(st: &State, line: &str) -> Response {
+async fn handle_local(st: &Arc<State>, line: &str) -> Response {
     let q: Request = match serde_json::from_str(line.trim()) {
         Ok(q) => q,
         Err(e) => return Response::err(0, format!("bad request: {e}")),
@@ -1015,7 +1053,7 @@ async fn handle_local(st: &State, line: &str) -> Response {
             let p = hub.primary().map(|c| c.gen);
             hub.links.iter().map(|c| json!({ "name": hub.label(c), "answers": Some(c.gen) == p, "up": c.up() })).collect()
         };
-        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables, "mac_fs": mac_fs, "computers": computers });
+        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables, "mac_fs": mac_fs, "computers": computers, "local_ports": streams::forwards(st) });
         if let Some(c) = st.competing() {
             v["competing"] = json!(c);
         }
@@ -1023,6 +1061,12 @@ async fn handle_local(st: &State, line: &str) -> Response {
             v["forwarded"] = serde_json::Value::Object(forwarded);
         }
         return Response::ok(0, v);
+    }
+    if q.op == Op::LocalPort {
+        return streams::local_port(st, &q.args).await;
+    }
+    if q.op == Op::TcpOpen {
+        return Response::err(0, "tcp.open is the agent's own (ptxp local port)");
     }
     if q.op == Op::MacfsStatus {
         let v = match st.macfs.get() {

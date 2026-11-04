@@ -542,31 +542,21 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
         }
         // The daemon answers it before this (the autopilot holds the budget).
         Op::Scale => Err("this computer cannot scale for a box here: update ptxp there".into()),
+        Op::ExecStream | Op::TcpOpen | Op::LocalPort => Err("this request goes through the link's streams".into()),
         Op::Exec => {
-            if !policy.exec {
-                return Err("running commands on this computer is not allowed: the user turned it off (ptxp link --allow-exec there turns it back on)".into());
-            }
-            let cwd = match arg(a, "cwd") {
-                // exec may run anywhere the files policy reaches, home when that is empty.
-                Some(c) => {
-                    let mut p = policy.clone();
-                    if p.files.is_empty() {
-                        p.files = vec!["~".into()];
-                    }
-                    allowed_path(&p, c, false, home).map_err(denied)?
-                }
-                None => home.to_path_buf(),
-            };
+            let cwd = exec_cwd(policy, a, home)?;
             // The user's login shell, as a new terminal tab has it: Homebrew,
             // mise and the like put their CLIs on PATH in its profile, which
             // `/bin/sh -l` never reads (gh, supabase, brew were "not found"
-            // when the link started outside a terminal). PT_LOCAL keeps the
-            // window hook in an rc file from sending it back to a box.
-            let mut cmd = Command::new(login_shell());
-            cmd.arg("-lc").arg(arg(a, "cmd").unwrap_or("")).env("PT_LOCAL", "1").current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+            // when the link started outside a terminal), and the PATH of the
+            // interactive rc file (bun, nvm in `.zshrc`): shell.rs.
+            let shell = login_shell();
+            let path = super::shell::interactive_path(&shell, home).await;
+            let mut cmd = Command::from(super::shell::command(&shell, arg(a, "cmd").unwrap_or(""), path.as_deref()));
+            cmd.current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
             let out = tokio::time::timeout(EXEC_TIMEOUT, cmd.output())
                 .await
-                .map_err(|_| "the command ran over 14 minutes and was stopped".to_string())?
+                .map_err(|_| "the command ran over 14 minutes and was stopped (a box with a current ptxp streams it, with no limit)".to_string())?
                 .map_err(|e| format!("exec: {e}"))?;
             Ok(json!({
                 "code": exit_code(&out.status),
@@ -574,6 +564,24 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 "stderr": String::from_utf8_lossy(&out.stderr),
             }))
         }
+    }
+}
+
+/// Where a box's command runs here: `cwd` if the files policy reaches it
+/// (home when that is empty), else home. Refused while exec is off.
+pub fn exec_cwd(policy: &LinkPolicy, a: &Value, home: &Path) -> Result<PathBuf, String> {
+    if !policy.exec {
+        return Err("running commands on this computer is not allowed: the user turned it off (ptxp link --allow-exec there turns it back on)".into());
+    }
+    match arg(a, "cwd") {
+        Some(c) => {
+            let mut p = policy.clone();
+            if p.files.is_empty() {
+                p.files = vec!["~".into()];
+            }
+            allowed_path(&p, c, false, home).map_err(denied)
+        }
+        None => Ok(home.to_path_buf()),
     }
 }
 
