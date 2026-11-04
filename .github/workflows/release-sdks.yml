@@ -12,9 +12,10 @@ name: Release SDKs
 #   2. merge that to main,
 #   3. push a tag matching the package, e.g.  git tag platinum-sdk-v0.2.1 && git push --tags
 # The tag firing this workflow builds, guards, and publishes that one package.
-# The Platinum CI controller runs it today, not GitHub Actions: it polls tags
-# (any number per push) and supplies NPM_TOKEN from its Release environment
-# (infra/ci/README.md, "Release tags publish packages").
+# Publishing runs only in the GitHub environment `Release`, which deploys from
+# `main` and from `platinum-*-v*` tags alone; ruleset "Release tags only by
+# admins" stops anyone else creating those tags. A workflow run from any other
+# branch cannot reach the publish credentials.
 # The tag's <X.Y.Z> MUST equal the manifest version or the run fails (no silent
 # mismatch). Re-running a tag whose version is already on the registry is a
 # safe no-op (skip-existing), so this never reds on a duplicate.
@@ -23,10 +24,12 @@ name: Release SDKs
 # Builds + packs + validates everything up to (but not including) publish.
 #
 # One-time setup the repo owner must do before the first real publish:
-#   npm  — add repo secret NPM_TOKEN (a granular automation token that can publish
-#          the three unscoped names). Provenance is attached via OIDC (id-token).
+#   npm  — NPM_TOKEN (a granular automation token that can publish the
+#          @platinum-dev names) is an ENVIRONMENT secret of `Release`, never a
+#          repo secret: a repo secret is readable by a workflow on any branch.
+#          Provenance is attached via OIDC (id-token).
 #   PyPI — configure a *trusted publisher* for project "platinum-sdk" pointing at
-#          this repo + workflow file "release-sdks.yml", with a BLANK environment.
+#          this repo + workflow file "release-sdks.yml", environment "Release".
 #          For the very first upload (project doesn't exist yet) add a *pending*
 #          publisher instead. No PyPI token is stored anywhere (OIDC only).
 #
@@ -76,16 +79,24 @@ jobs:
       publish: ${{ steps.r.outputs.publish }}
     steps:
       - id: r
+        # Inputs and the tag arrive as env, never pasted into the script: a
+        # dispatcher or tag pusher must not be able to inject shell.
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_PACKAGE: ${{ github.event.inputs.package }}
+          IN_VERSION: ${{ github.event.inputs.version }}
+          IN_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            pkg="${{ github.event.inputs.package }}"
-            ver="${{ github.event.inputs.version }}"
-            [ "${{ github.event.inputs.dry_run }}" = "true" ] && publish=false || publish=true
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            pkg="$IN_PACKAGE"
+            ver="$IN_VERSION"
+            [ "$IN_DRY_RUN" = "true" ] && publish=false || publish=true
           else
             # Parse "platinum-<pkg>-v<ver>" from the tag. Longest match first so
             # 'platinum-sdk-py-v*' wins over 'platinum-sdk-v*'.
-            tag="${{ github.ref_name }}"
+            tag="$TAG"
             case "$tag" in
               platinum-sdk-py-v*) pkg=sdk-py; ver="${tag#platinum-sdk-py-v}" ;;
               platinum-sdk-v*)    pkg=sdk-ts; ver="${tag#platinum-sdk-v}" ;;
@@ -100,8 +111,13 @@ jobs:
             cli)    dir=packages/cli;    registry=npm;  name=@platinum-dev/cli ;;
             mcp)    dir=packages/mcp;    registry=npm;  name=@platinum-dev/mcp ;;
             sdk-py) dir=packages/sdk-py; registry=pypi; name=platinum-sdk ;;
-            *) echo "::error::unknown package: $pkg"; exit 1 ;;
+            *) echo "::error::unknown package"; exit 1 ;;
           esac
+          # The version flows into later steps of the publishing job: plain
+          # semver only, or nothing runs.
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::version is not plain semver (X.Y.Z or X.Y.Z-pre)"; exit 1
+          fi
           echo "dir=$dir"           >> "$GITHUB_OUTPUT"
           echo "registry=$registry" >> "$GITHUB_OUTPUT"
           echo "npm_name=$name"     >> "$GITHUB_OUTPUT"
@@ -113,6 +129,8 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.registry == 'npm'
     runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
+    # Deploys only from main and platinum-*-v* tags; holds NPM_TOKEN.
+    environment: Release
     permissions:
       contents: read
       id-token: write   # provenance attestation
@@ -128,6 +146,8 @@ jobs:
 
       - name: Build
         working-directory: ${{ needs.resolve.outputs.dir }}
+        env:
+          PKG_DIR: ${{ needs.resolve.outputs.dir }}
         run: |
           # The CLI bundles @platinum-dev/sdk + @platinum-dev/mcp FROM SOURCE
           # (tsup noExternal), and the MCP bundles @platinum-dev/sdk the same way
@@ -136,7 +156,7 @@ jobs:
           # a file: dep into node_modules at install time — so the siblings must
           # be built BEFORE the package's own `bun install` copies them in (else
           # the copy has no dist/index.js). sdk-ts and sdk-py build alone.
-          case "${{ needs.resolve.outputs.dir }}" in
+          case "$PKG_DIR" in
             packages/cli)
               (cd ../sdk-ts && bun install && bun run build)
               (cd ../mcp && bun install && bun run build) ;;
@@ -148,9 +168,11 @@ jobs:
 
       - name: Guard — manifest version matches the tag
         working-directory: ${{ needs.resolve.outputs.dir }}
+        env:
+          WANT_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           have=$(node -p "require('./package.json').version")
-          want="${{ needs.resolve.outputs.version }}"
+          want="$WANT_VERSION"
           [ "$have" = "$want" ] || { echo "::error::package.json version $have != tag version $want"; exit 1; }
 
       - name: Guard — README is in the tarball
@@ -183,9 +205,12 @@ jobs:
       - name: Skip if version already published
         id: pub
         working-directory: ${{ needs.resolve.outputs.dir }}
+        env:
+          NPM_NAME: ${{ needs.resolve.outputs.npm_name }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
-          name="${{ needs.resolve.outputs.npm_name }}"
-          ver="${{ needs.resolve.outputs.version }}"
+          name="$NPM_NAME"
+          ver="$VERSION"
           if npm view "$name@$ver" version >/dev/null 2>&1; then
             echo "already=true" >> "$GITHUB_OUTPUT"
             echo "→ $name@$ver already on npm, skipping publish"
@@ -211,8 +236,9 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.registry == 'pypi'
     runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
-    # No GitHub environment — private repos need admin (and a paid plan) to
-    # create one. Configure the PyPI trusted publisher with a BLANK environment.
+    # Deploys only from main and platinum-*-v* tags. Set the PyPI trusted
+    # publisher's environment to "Release" so PyPI refuses any other run.
+    environment: Release
     permissions:
       contents: read
       id-token: write   # OIDC trusted publishing (no stored token)
@@ -231,9 +257,11 @@ jobs:
 
       - name: Guard — manifest version matches the tag
         working-directory: ${{ needs.resolve.outputs.dir }}
+        env:
+          WANT_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           have=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          want="${{ needs.resolve.outputs.version }}"
+          want="$WANT_VERSION"
           [ "$have" = "$want" ] || { echo "::error::pyproject version $have != tag version $want"; exit 1; }
 
       - name: Publish to PyPI (OIDC trusted publishing)
