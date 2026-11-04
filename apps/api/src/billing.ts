@@ -16,7 +16,9 @@ import { flushRequestUsage } from './requestMeter';
 //
 // GET /v1/billing/usage  returns roll-ups for the caller's org.
 
+import * as dbClient from './db/client';
 import { db } from './db/client';
+import { BILLING_READ_DB_MAX } from './db/poolSize';
 import { billingEvents, sandboxes } from './db/schema';
 import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
 import { sql } from 'drizzle-orm';
@@ -776,6 +778,32 @@ function parseOpenSegments(raw: unknown): OpenSegment[] {
 // against an org that suite never created, and would have debited its wallet
 // had enforcement covered it. The production call site passes nothing and is
 // unchanged.
+/**
+ * The billing sampler's own read client. Its per-minute candidate scan runs
+ * here, never on the request pool.
+ *
+ * The scan reads every billable sandbox with its watermark. postgres.js puts a
+ * new statement on a BUSY connection once every connection in the pool is in
+ * use, so a slow scan on the request pool holds up the requests queued behind
+ * it. Prod 2026-11-04 12:34:08-19: one scan ran 6-10 s (parallel workers,
+ * IPC/MessageQueueReceive) on a request connection, the hedge re-sent ten
+ * statements stuck behind it, and five GET /v1/sandboxes/:id answered in more
+ * than 5 s. Only the read moves: it was never inside the settle transaction,
+ * which still claims each interval by compare-and-swap on `db`, so a read on
+ * another connection sees exactly what it saw before (committed rows).
+ */
+let billingReadClient: typeof db | null = null;
+export function billingReadDb(): typeof db {
+  if (!billingReadClient) {
+    // A test's partial stub of db/client has no makeClient: share its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    billingReadClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, BILLING_READ_DB_MAX, `platinum-cp-billing-${process.pid}`).db
+      : db;
+  }
+  return billingReadClient;
+}
+
 export async function sampleUptime(
   flags?: GateFlags,
   only?: { orgId?: string; sandboxId?: string },
@@ -919,7 +947,7 @@ export async function sampleUptime(
     // it is the SAME anchor the stop and delete flushes advance — one source of
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
-    const found = await db.execute(sql`
+    const found = await billingReadDb().execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
              CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              ${rootVolumeSbx} AS root_volume,

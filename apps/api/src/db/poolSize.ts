@@ -39,6 +39,13 @@ export const SWEEP_DB_MAX = 4;
  */
 export const STATUS_DB_MAX = 1;
 
+/**
+ * Connections of the billing sampler's own read client (billing.ts
+ * billingReadDb): its per-minute candidate scan runs there, never on the
+ * request pool. Counted in the server budget the same way as the others.
+ */
+export const BILLING_READ_DB_MAX = 1;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

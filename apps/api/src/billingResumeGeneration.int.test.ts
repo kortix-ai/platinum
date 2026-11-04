@@ -6,7 +6,7 @@ import { expect, afterAll, afterEach, beforeAll, beforeEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { sampleUptime } from './billing';
+import { sampleUptime, billingReadDb } from './billing';
 import { db } from './db/client';
 import { K, loadConfig, setConfig } from './config';
 
@@ -66,10 +66,13 @@ dbTest('a sampler snapshot from before a disabled-to-events round trip cannot cl
                                       FROM billing_events WHERE sandbox_id = ${sandboxId}` as any[];
 
     // Intercept exactly our candidate query after it has produced the snapshot,
-    // then complete the round trip before the sampler reaches its claim.
-    const dbAny = db as any;
+    // then complete the round trip before the sampler reaches its claim. The
+    // candidate scan reads on the sampler's own client (billing.ts
+    // billingReadDb); the claim it races against stays on `db`.
+    const readDb = billingReadDb();
+    const dbAny = readDb as any;
     const originalExecute = dbAny.execute;
-    const execute = originalExecute.bind(db);
+    const execute = originalExecute.bind(readDb);
     let intercepted = false;
     let candidateOwedMs: number | null = null;
     try {
