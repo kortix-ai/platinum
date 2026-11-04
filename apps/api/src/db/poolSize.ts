@@ -49,6 +49,16 @@ export const STATUS_DB_MAX = 2;
  */
 export const BILLING_READ_DB_MAX = 2;
 
+/**
+ * Connections of the admin panel's analytics client (adminReadDb.ts): the
+ * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
+ * and billing.json are read there, never on the request pool. One: they
+ * refresh behind the panel's polls (analyticsCache.ts staleMs), so waiting on
+ * each other costs only the panel. Counted in the server budget like the
+ * others.
+ */
+export const ADMIN_READ_DB_MAX = 1;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;
