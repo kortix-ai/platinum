@@ -1899,7 +1899,10 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // whatever order they were read, so the boot's volMounts (and the guest's
   // device order) varied, and optionalMounts.int flaked on it (2026-11-04).
   const made = (r: MountRow) => new Date(r.createdAt as any).getTime() || 0;
-  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // Mounts made in one create share created_at, and their ulids are not
+  // monotonic within a millisecond: the path breaks that tie (as the read's
+  // ORDER BY does), the id only what is left.
+  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.mountPath < b.mountPath ? -1 : a.mountPath > b.mountPath ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
   const repoints: Promise<void>[] = [];
