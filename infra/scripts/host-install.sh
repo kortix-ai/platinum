@@ -363,6 +363,18 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
 HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
   PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY)
 EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
+# Object storage. host.env is rewritten below and this installer never wrote
+# these, so a host installed with it ran with S3 off (no volumes, no CAS
+# templates, no backups) although the runbook passes them. The installer env
+# wins (a rotated key), else the host keeps its current value on a reinstall.
+# The endpoint is host[:port] with no scheme, as the host-agent's client wants.
+S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX; do
+  _v=$(printenv "$_k" || true)
+  if [ -z "$_v" ] && [ -r /etc/platinum/host.env ]; then _v=$(sed -n "s/^$_k=//p" /etc/platinum/host.env | tail -1); fi
+  [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#^https\{0,1\}://##' -e 's#/*$##')
+  _v=$(printf %s "$_v" | tr -d '\r\n')
+  if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
+done)
 
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
 # this file is a systemd EnvironmentFile that gates host boot.
@@ -378,6 +390,8 @@ PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
 [ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
+[ -z "$S3_CARRY" ] || printf '%s\n' "$S3_CARRY" >> /etc/platinum/host.env
+printf '%s\n' "$S3_CARRY" | grep -q '^PT_S3_BUCKET=' || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
