@@ -2455,6 +2455,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if e.rp() != nil {
 		m.st.Replayed = true
 	}
+	// This commit is head and holds the replay's blocks (the first epoch):
+	// the chains the replay sealed are no longer needed.
+	pruneSealed := resp.Outcome == "fast" && !e.carrier && len(m.st.SealedChains) > 0
 	m.st.LastCommitID = m.st.BaseCommitID
 	m.st.LastCommitAt = now
 	wasUnflushed := !m.st.UnflushedAt.IsZero()
@@ -2465,6 +2468,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	baseImage := m.st.BaseRef.ImageSha
 	_ = m.saveStateLocked()
 	m.stMu.Unlock()
+	if pruneSealed {
+		m.pruneSealedChains()
+	}
 	// base.bin follows behind: a restart that finds it older than the state
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -231,7 +232,7 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 	// Generation g1+1: the failed first start, never opened anywhere.
 	// Generation g1+2: its replay's walk seals g1+1 and g1, then it crashes.
 	r := &FlushReplay{MountID: m1.st.MountID, Generation: g1 + 1, Floor: g1}
-	if gen, found, err := replaySource(ctx, cs, m1.org(), m1.st.VolumeID, r, "crashed"); err != nil || !found || gen != g1 {
+	if gen, found, _, err := replaySource(ctx, cs, m1.org(), m1.st.VolumeID, r, "crashed"); err != nil || !found || gen != g1 {
 		t.Fatalf("the crashed start's walk: g%d found=%v err=%v, want g%d", gen, found, err, g1)
 	}
 
@@ -255,6 +256,45 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 	}
 	if err := m1.durableFlush(ctx, DurabilityPeer); err == nil {
 		t.Fatal("the lost generation acknowledged a flush after the replay sealed it")
+	}
+
+	// The seals do not pile up: once a commit of generation g1+3 is head,
+	// the two empty generations' chains are gone and g1's is down to its
+	// seal, which still refuses the lost host.
+	if want := []sealedChain{{Gen: g1 + 2}, {Gen: g1 + 1}}; len(m4.st.SealedChains) != 3 || m4.st.SealedChains[0] != want[0] || m4.st.SealedChains[1] != want[1] || m4.st.SealedChains[2].Gen != g1 {
+		t.Fatalf("recorded sealed chains: %+v", m4.st.SealedChains)
+	}
+	keep := m4.st.SealedChains[2].Keep
+	if _, err := m4.commitEpoch(ctx, takeEpoch(t, m4)); err != nil {
+		t.Fatal(err)
+	}
+	m4.baseWG.Wait()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		m4.stMu.Lock()
+		left := len(m4.st.SealedChains)
+		m4.stMu.Unlock()
+		if left == 0 && !m4.pruning.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the sealed chains were not pruned after a head commit (%d left)", left)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for g := g1 + 1; g <= g1+2; g++ {
+		if seqs, _ := cs.ListFlushLinks(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g); len(seqs) != 0 {
+			t.Fatalf("generation %d still has links %v after the prune", g, seqs)
+		}
+	}
+	if seqs, _ := cs.ListFlushLinks(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g1); len(seqs) != 1 || seqs[0] != keep {
+		t.Fatalf("generation %d after the prune: links %v, want only its seal %d", g1, seqs, keep)
+	}
+	if _, err := cs.GetFlushCommit(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g1, head.CommitID); !errors.Is(err, volimg.ErrNotFound) {
+		t.Fatalf("generation %d's commit marker survived the prune: %v", g1, err)
+	}
+	if err := m1.durableFlush(ctx, DurabilityPeer); err == nil {
+		t.Fatal("the lost generation acknowledged a flush after the prune")
 	}
 }
 
@@ -326,14 +366,18 @@ func TestReplaySourceBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Floor 0 looks at the named generation only (a control plane before floors).
-	if _, found, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3}, "t"); err != nil || found {
+	if _, found, _, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3}, "t"); err != nil || found {
 		t.Fatalf("floor 0 walked: found=%v err=%v", found, err)
 	}
-	if g, found, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3, Floor: 1}, "t"); err != nil || !found || g != 1 {
+	if g, found, _, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 3, Floor: 1}, "t"); err != nil || !found || g != 1 {
 		t.Fatalf("walk to floor 1: g%d found=%v err=%v", g, found, err)
 	}
 	// Never more than replayWalkMax generations.
-	if _, found, _ := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: replayWalkMax + 1, Floor: 1}, "t"); found {
+	if _, found, _, _ := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: replayWalkMax + 1, Floor: 1}, "t"); found {
 		t.Fatal("the walk went past replayWalkMax")
 	}
+}
+
+func (c chainBlockStore) PruneFlushChain(ctx context.Context, org, vol, mount string, gen int, keep int64) error {
+	return c.chain.PruneFlushChain(ctx, org, vol, mount, gen, keep)
 }

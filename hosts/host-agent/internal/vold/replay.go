@@ -53,12 +53,19 @@ type FlushReplay struct {
 // replayWalkMax bounds how many generations a replay looks back.
 const replayWalkMax = 32
 
+// sealedChain is one generation a replay sealed, and the link pruning keeps
+// (its seal when the replay took the chain over; 0 for an empty one).
+type sealedChain struct {
+	Gen  int   `json:"gen"`
+	Keep int64 `json:"keep,omitempty"`
+}
+
 // replaySource is the newest generation in [r.Floor, r.Generation] whose
 // chain holds a flush. Each generation is sealed as it is looked at (a seal is
 // idempotent), so a host that opens one late can never acknowledge a flush.
 // A chain that holds only a seal (an earlier replay walked past it) counts as
 // empty. found is false when no chain in range holds a flush.
-func replaySource(ctx context.Context, cs volimg.FlushChainStore, org, volumeID string, r *FlushReplay, by string) (gen int, found bool, err error) {
+func replaySource(ctx context.Context, cs volimg.FlushChainStore, org, volumeID string, r *FlushReplay, by string) (gen int, found bool, sealed []sealedChain, err error) {
 	floor := r.Floor
 	if floor <= 0 || floor > r.Generation {
 		floor = r.Generation
@@ -69,13 +76,71 @@ func replaySource(ctx context.Context, cs volimg.FlushChainStore, org, volumeID 
 	for g := r.Generation; g >= floor && g >= 1; g-- {
 		last, err := SealFlushChain(ctx, cs, org, volumeID, r.MountID, g, by)
 		if err != nil {
-			return 0, false, fmt.Errorf("seal %s g%d: %w", r.MountID, g, err)
+			return 0, false, sealed, fmt.Errorf("seal %s g%d: %w", r.MountID, g, err)
 		}
 		if last != nil {
-			return g, true, nil
+			// The seal sits right above the last flush.
+			return g, true, append(sealed, sealedChain{Gen: g, Keep: last.Seq + 1}), nil
 		}
+		sealed = append(sealed, sealedChain{Gen: g})
 	}
-	return 0, false, nil
+	return 0, false, sealed, nil
+}
+
+// noteSealedChains records the chains a replay sealed, for pruneSealedChains.
+func (m *Mount) noteSealedChains(sealed []sealedChain) {
+	if len(sealed) == 0 {
+		return
+	}
+	m.stMu.Lock()
+	m.st.SealedChains = append(m.st.SealedChains, sealed...)
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+}
+
+// pruneSealedChains removes what this generation's replay sealed, once a
+// commit of this generation is head: the head holds everything it took over,
+// so no later replay needs those chains. Runs in the background; a failure
+// keeps the record, and the next commit tries again.
+func (m *Mount) pruneSealedChains() {
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok || !m.pruning.CompareAndSwap(false, true) {
+		return
+	}
+	m.stMu.Lock()
+	todo := append([]sealedChain(nil), m.st.SealedChains...)
+	m.stMu.Unlock()
+	if len(todo) == 0 {
+		m.pruning.Store(false)
+		return
+	}
+	org, vol, mnt := m.org(), m.st.VolumeID, m.st.MountID
+	go func() {
+		defer m.pruning.Store(false)
+		ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
+		defer cancel()
+		done := map[int]bool{}
+		for _, c := range todo {
+			if err := cs.PruneFlushChain(ctx, org, vol, mnt, c.Gen, c.Keep); err != nil {
+				log.Printf("[vold] %s: prune the flush chain of g%d: %v", m.key(), c.Gen, err)
+				continue
+			}
+			done[c.Gen] = true
+		}
+		m.stMu.Lock()
+		kept := m.st.SealedChains[:0]
+		for _, c := range m.st.SealedChains {
+			if !done[c.Gen] {
+				kept = append(kept, c)
+			}
+		}
+		if len(kept) == 0 {
+			kept = nil
+		}
+		m.st.SealedChains = kept
+		_ = m.saveStateLocked()
+		m.stMu.Unlock()
+	}()
 }
 
 // replayTimeout bounds the whole replay: listing, seal, manifests, blocks
@@ -137,7 +202,8 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 		return m.d.cfg.Store.Get(ctx, org, sha)
 	}
 	by := fmt.Sprintf("%s/g%d", m.st.MountID, m.st.Generation)
-	gen, found, err := replaySource(ctx, cs, org, m.st.VolumeID, r, by)
+	gen, found, sealed, err := replaySource(ctx, cs, org, m.st.VolumeID, r, by)
+	m.noteSealedChains(sealed)
 	if err != nil {
 		return res, fmt.Errorf("replay: %w", err)
 	}
