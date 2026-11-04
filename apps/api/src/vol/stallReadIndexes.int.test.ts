@@ -62,3 +62,25 @@ dbTest('the live rows per host are indexed with their state (sandboxes_live_host
   expect(idx?.indisvalid).toBe(true);
   expect(idx?.indexdef).toContain('USING btree (host_id, state) WHERE (deleted_at IS NULL)');
 });
+
+// boxRestart.ts advanceRestarts runs every reconciler tick. With no index on the
+// restart phase it read the whole sandboxes heap and detoasted every row's
+// metadata to find none (prod 2026-11-04: 106k buffers, 1.9-10 s, nearly every
+// second). The statement is taken from the source, so the index and the query
+// cannot drift apart: a rewritten predicate the partial index no longer
+// implies fails here.
+dbTest('the restart pass finds running restarts in sandboxes_restart_active_idx, not the heap', async () => {
+  const src = await Bun.file(new URL('../boxRestart.ts', import.meta.url)).text();
+  const body = src.slice(src.indexOf('export async function advanceRestarts'));
+  const m = body.match(/db\.execute\(sql`([\s\S]*?)`\)/);
+  expect(m, 'advanceRestarts no longer has its SELECT').not.toBeNull();
+  // The region scope the reconciler adds is left TRUE: on these empty tables
+  // sandboxes_region_idx costs the same as the partial index, while on prod the
+  // region matches nearly every row and the empty partial index wins. What is
+  // asked here is whether the statement's own predicate implies the index's.
+  const statement = m![1].replace('${sandboxes}', 'sandboxes').replace('${scope}', 'TRUE');
+  expect(statement).not.toContain('${');
+  const plan = await planOf(statement);
+  expect(plan).toContain('sandboxes_restart_active_idx');
+  expect(plan).not.toContain('"Node Type":"Seq Scan"');
+});
