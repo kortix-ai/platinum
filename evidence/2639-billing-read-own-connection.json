@@ -31,7 +31,7 @@
    "command": "cd apps/api && bun test src/billingReadOwnConnection.int.test.ts (Postgres 16, both migration lanes)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "the waiting scan is platinum-cp-<pid> (the request pool), not platinum-cp-billing-<pid>"
+   "without_change": "the waiting scan is platinum-cp-68427 (the request pool), not platinum-cp-billing-68427"
   },
   {
    "id": "billingResumeGeneration.int.test.ts (hook moved to the read client)",
