@@ -7771,57 +7771,8 @@ func guestCmdlineExtra() string {
 // startVM for why each token is there.
 func guestKernelCmdline(netCmdline string) string {
 	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
-		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + guestBootKnobsArg() + " init=/sbin/pt-init " + netCmdline +
+		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
 		guestSysctlArgs() + guestCmdlineExtra()
-}
-
-// guestBootKnobs take 19 ms off every cold boot's guest ready. Measured on the
-// prod-parity bench twin (prod CH, host flags, ptg2 guest kernel, host kernel
-// 6.8.0-88), `measure solo:24`, waitGuestReady p50 over 24 creates per run:
-//
-//	main                                         407-408 ms (16 runs, 2026-11-03)
-//	main + all six                               388-390 ms (14 runs) and 389 on main 573915da8
-//	only nmi_watchdog + i8042                    408
-//	only rcupdate.rcu_expedited                  408
-//	only audit + random.trust_cpu                408
-//	all but nmi_watchdog + i8042                 408
-//	all but rcupdate.rcu_expedited               410
-//	all but audit + random.trust_cpu             406
-//
-// No subset gets any of it: the gain needs all three groups. It is consistent
-// with three separate ~19 ms delays on parallel paths of the boot (the guest
-// ready waits for the slowest), not established. Ship them as one set; host
-// create p50 433 -> 415 ms.
-//
-// Every knob is behaviour-only. None changes the PCI/MMIO layout, the
-// clocksource or the memory map a stop-snap restores into, so a snapshot taken
-// on a boot with them restores on a host without them, and the reverse (a
-// resumed guest keeps the command line it booted with).
-//
-//   - nmi_watchdog=0: no hardlockup detector (a perf event and NMI per vCPU for
-//     the guest's life). A wedged sandbox is reaped by the control plane.
-//   - rcupdate.rcu_expedited=1: the kernel expedites RCU grace periods during
-//     its own boot and stops at the hand-off to init; this keeps them expedited
-//     through pt-init and for the guest's life (a synchronize_rcu() then costs
-//     IPIs to the guest's own busy vCPUs instead of a normal grace period).
-//   - i8042.nokbd i8042.noaux: no PS/2 keyboard or mouse behind Cloud Hypervisor.
-//   - audit=0: no audit daemon runs in a sandbox and nothing in the platform
-//     reads kernel audit records. A tenant who runs auditd in a sandbox gets
-//     "audit disabled" (kernel-wide; PT_GUEST_BOOT_KNOBS=0 restores it).
-//   - random.trust_cpu=on: already the 6.8 default (CONFIG_RANDOM_TRUST_CPU is
-//     gone); kept because it is part of the measured set.
-//
-// Deliberately absent: init_on_alloc=0/init_on_free=0 and iommu=off (hardening
-// defaults; tried with this set and they cancelled its gain).
-const guestBootKnobs = " nmi_watchdog=0 rcupdate.rcu_expedited=1 i8042.nokbd i8042.noaux audit=0 random.trust_cpu=on"
-
-// guestBootKnobsArg is guestBootKnobs unless PT_GUEST_BOOT_KNOBS=0, the off
-// switch for a host whose tenants need kernel audit or normal RCU grace periods.
-func guestBootKnobsArg() string {
-	if strings.TrimSpace(os.Getenv("PT_GUEST_BOOT_KNOBS")) == "0" {
-		return ""
-	}
-	return guestBootKnobs
 }
 
 // guestInitcallBlacklist skips two built-in initcalls that cost every cold
