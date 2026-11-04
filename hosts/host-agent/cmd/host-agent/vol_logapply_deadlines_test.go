@@ -70,10 +70,14 @@ func TestVolLogApplyDeferredRunFollowsUp(t *testing.T) {
 	for i := 1; i <= 6; i++ { // two within the tries, two past them, two past twice them
 		run()
 		d := follows(i)
+		// The follow-up's timer is armed inside run(), before it returns, so a
+		// delay measured from its return is short by run()'s own tail: a 50 ms
+		// retry measured 38.8 ms (Dev deploy 41859448694, 2026-11-04). The
+		// bounds tell the tiers apart (10 ms / 50 ms / 150 ms) with room for it.
 		switch {
-		case i > 4 && d < 120*time.Millisecond:
+		case i > 4 && d < 100*time.Millisecond:
 			t.Fatalf("follow-up %d past twice volLogRetryTries after %s, want volLogRetryRare", i, d)
-		case i > 2 && i <= 4 && (d < 40*time.Millisecond || d >= 145*time.Millisecond):
+		case i > 2 && i <= 4 && (d < 30*time.Millisecond || d >= 145*time.Millisecond):
 			t.Fatalf("follow-up %d past volLogRetryTries after %s, want volLogRetrySlow", i, d)
 		}
 	}
