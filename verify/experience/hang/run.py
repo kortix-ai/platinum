@@ -124,7 +124,11 @@ class Pty:
         return False
 
     def send(self, b):
-        os.write(self.fd, b)
+        try:
+            os.write(self.fd, b)
+        except OSError:
+            # The window already ended: its exit and output say why.
+            self.pump(0.2)
 
     def wait_exit(self, secs):
         end = time.time() + secs
@@ -151,16 +155,20 @@ def check(name, ok, **facts):
 
 
 def root_exec(lane, sid, script, timeout_ms=30000):
-    st, v = lane.http("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["sh", "-c", script], "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 15)
+    st, v = lane.http("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["sh", "-c", script], "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 10)
     r = v.get("result", v) if isinstance(v, dict) else {}
     return st, r.get("exit_code", -1), r.get("stdout", "")
 
 
 def hang(lane, sid):
-    # Detached and delayed, so this exec answers before its agent stops.
-    st, code, _ = root_exec(lane, sid, "setsid sh -c 'sleep 3; pkill -STOP -x invm-agent' </dev/null >/dev/null 2>&1 & echo ok")
-    time.sleep(6)
-    return st == 200 and code == 0
+    # The agent stops under this very exec (a delayed child was cleaned up with
+    # the exec and never ran), so its answer never comes: a short wait, then
+    # proof that the next exec is not answered either.
+    root_exec(lane, sid, "pkill -STOP -x invm-agent", timeout_ms=3000)
+    st, code, _ = root_exec(lane, sid, "true", timeout_ms=3000)
+    hung = not (st == 200 and code == 0)
+    check("hung", hung, probe_status=st)
+    return hung
 
 
 def get(lane, sid):
@@ -189,7 +197,7 @@ def main():
     try:
         tried = True
         code, out, took = lane.ptxp("up", name, "--fresh", "--cpu", "2", "--ram", "4g", timeout=1200)
-        if not check("create", code == 0, name=name, took_s=took, tail=out[-300:]):
+        if not check("create", code == 0, machine=name, took_s=took, tail=out[-300:]):
             return 1
         code, out, _ = lane.ptxp("-o", "json", "status", "-v", timeout=60)
         try:
@@ -220,12 +228,17 @@ def main():
         w.send(b"\x03")
         code_mid = w.wait_exit(3)
         out_s = round(time.time() - t1, 2)
+        import re as _re
+        plain = _re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07", "", w.text())
         ok &= check("mid_session", said and code_mid is not None and out_s < 2, noted_after_s=noted, left_after_s=out_s, exit=code_mid,
-                    title_popped="\x1b[23;0t" in w.text(), last=w.text()[-240:])
+                    title_popped="\x1b[23;0t" in w.text(), said_lines=[l.strip() for l in plain.splitlines() if "answer" in l or "ptxp" in l][-4:])
         w.kill()
 
-        # hook: a new window over the hung box.
-        h = lane.pty("attach", "--from-hook", "--box", name, "--cwd", "/tmp")
+        # hook: a new window over the hung box, in a folder the hook covers.
+        folder = os.path.join(lane.home, "proj")
+        os.makedirs(folder, exist_ok=True)
+        lane.ptxp("hook", "add", folder, timeout=30)
+        h = lane.pty("attach", "--from-hook", "--box", name, "--cwd", folder)
         t0 = time.time()
         code_h = h.wait_exit(15)
         took = round(time.time() - t0, 1)
@@ -291,4 +304,9 @@ def main():
 
 
 if __name__ == "__main__":
+    # Cleanup (the finally) must run however the run is stopped: SIGINT is
+    # ignored in a job a script put in the background, and SIGTERM is not an
+    # exception by default.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main())
