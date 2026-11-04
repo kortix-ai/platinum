@@ -257,6 +257,9 @@ describe('the dedup figure\'s chunk count', () => {
     expect(h.raw()).toEqual([exact(0, 1000), exact(0, 1500)]);
   });
 
+  // 1.2 M records, each a sha256 built here: real CPU work (~2-5 s on a
+  // loaded CI runner), so bun's default 5 s timed it out (PR #2707 run
+  // 41894060187). The bound is generous; what is asserted is unchanged.
   test('past the cap, a hash sample within 1% of the exact bytes', () => {
     const h = new HeadChunks();
     const n = 1_200_000;
@@ -265,7 +268,7 @@ describe('the dedup figure\'s chunk count', () => {
     const [own, all] = h.raw();
     expect(own).toBe(all);
     expect(Math.abs(all / exact(0, n) - 1)).toBeLessThan(0.01);
-  });
+  }, 60_000);
 });
 
 // Format 3: a locator (locs/<segsha>) lives exactly while its map segment is reached.
