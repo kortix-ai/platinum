@@ -47,6 +47,7 @@ import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettleme
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
+import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
@@ -10069,8 +10070,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // grant itself (the first expose, a public flip, a new generation after a
     // revoke) still takes the locked path and is recorded. Marked audited so
     // the safety net never turns the skip into an unaudited_mutation row (#1712).
-    if (unchanged) c.set('audited' as any, true);
-    else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
+    if (unchanged) {
+      c.set('audited' as any, true);
+      // A re-expose that changed nothing gives its org write token back, so a client's
+      // periodic re-expose sweep cannot starve that org's real writes (orgMutationLimit.ts).
+      if (c.get('orgMutCharged' as any) && auth.orgId) orgMutationRefund(auth.orgId, id);
+    } else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
   })
