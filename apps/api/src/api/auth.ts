@@ -5,6 +5,7 @@
 // surface the dashboard expects in the legacy shape. All reads/writes hit
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
+import { publicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
 import { evict, evictPrefix, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
@@ -165,7 +166,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgName: c.req.query('org') ?? 'Kortix',
       inviterName: c.req.query('inviter') ?? 'Allen',
       role: (c.req.query('role') === 'admin' ? 'admin' : 'member'),
-      acceptUrl: (process.env.PT_PUBLIC_APP_ORIGIN ?? 'http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
+      acceptUrl: publicAppOrigin('http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
       recipientEmail: c.req.query('email') ?? 'friend@gmail.com',
       expiresAt: new Date(Date.now() + daysLeft * 24 * 60 * 60 * 1000),
     });

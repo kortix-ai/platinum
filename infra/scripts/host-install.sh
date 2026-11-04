@@ -32,7 +32,9 @@
 # hypervisor exposure (bare-metal vs virtualized noiommu fallback).
 set -euo pipefail
 : "${PT_BOOTSTRAP_TOKEN:?set PT_BOOTSTRAP_TOKEN}"
-: "${PT_API_URL:=https://api.platinum.dev}"
+# The control plane this host registers with and polls. Required: a default
+# would silently enrol a self-hosted box into someone else's control plane.
+: "${PT_API_URL:?set PT_API_URL to your control plane URL (e.g. https://api.example.com)}"
 # Split-box deploys (the prod layout, CP on its own box) turn on the :18048
 # vsock-rpc proxy. Default OFF so single-box installs are unchanged.
 PT_VSOCK_RPC="${PT_VSOCK_RPC:-0}"

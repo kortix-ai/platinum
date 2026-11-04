@@ -7,6 +7,7 @@
 // -s -- <TOKEN>` on the new box, host self-registers + appears in the
 // dashboard.
 
+import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
@@ -964,7 +965,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // so it is not a public asset), and once as $1 for the script itself to
     // register with. Header, not ?token=, so the secret stays out of proxy
     // and access logs.
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+    const apiUrl = publicApiUrlForHost(c.req.header('host'));
     const rgnSuffix = body.region
       ? ` ${body.region} ${body.zone ?? body.region}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
       : '';
