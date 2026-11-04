@@ -20,7 +20,7 @@ Totals: 352 physical cores, 1,760 sellable vCPU, ~3.2 TB RAM, ~51 TB NVMe. eu-we
 - Ordered 01:08 UTC by an agent with Marko's approval, into the prod project `fb547a3d-7fd0-43a3-9180-092c502060c9`; it was the last unit in `nl-ams-2` (a second order answered "Server stock is empty").
 - Schedulable 03:40 UTC. The full procedure and its pitfalls: `references/scaleway-host-onboarding.md`.
 - Stock on 2026-11-04: EM-I520E empty in all 9 zones; EM-I620E empty in `nl-ams-2` after the order. `fr-par-2` reported `low` but every order answered `400 No server available` (an agent retried every 5 min for 12 h, approved hash `f75846c5c904`). The stock feed lags reality.
-- Org caps after node-7 (`limits.org_overrides`, share `limits.org_max_fleet_share_pct` = 55): Kortix 864 vCPU / 1,920 GB, Kortix Dev 224 / 512 GB, VULCAN 160 / 480 GB, Kubet 32 / 96 GB. Sum 1,280 vCPU / 3,008 GB against supply 1,600 / 3,514: about one host of slack. Rollback of the 11-04 changes: share 40, VULCAN 384 / 1,048,576 MB, unset the other three.
+- Org caps after node-7 (`limits.org_overrides`, share `limits.org_max_fleet_share_pct` = 55): Kortix 864 vCPU / 1,920 GB, Kortix Dev 224 / 512 GB, VULCAN 160 / 480 GB, one external org 32 / 96 GB. Sum 1,280 vCPU / 3,008 GB against supply 1,600 / 3,514: about one host of slack. Rollback of the 11-04 changes: share 40, VULCAN 384 / 1,048,576 MB, unset the other three.
 - 14-day eu-west RAM demand (2026-11-04): p50 632, p95 1,381, p99 1,980, peak 2,824 GB; vCPU peak 1,010.
 - `cm.ts` scans 5 Scaleway zones and misses `nl-ams-2`; it reported no stock there while the API showed it. Query `/baremetal/v1/zones/<zone>/offers` directly until it is fixed.
 
