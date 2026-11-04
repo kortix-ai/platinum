@@ -959,6 +959,13 @@ func (cw *chunkWriter) prefetch() (stop func()) {
 				}
 				err := cw.claimPackCtx(ctx, p)
 				if ctx.Err() != nil {
+					// A claim that completed is progress even when stop()
+					// cancels the moment it does: the planner waiting on it
+					// returns, stops the prefetch, and its report would be
+					// lost (a 300-claim run reported 299).
+					if err == nil {
+						Progressed(cw.ctx)
+					}
 					continue
 				}
 				Progressed(cw.ctx)

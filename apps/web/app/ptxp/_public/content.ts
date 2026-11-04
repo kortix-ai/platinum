@@ -84,7 +84,7 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'Can the box reach my computer?',
-    a: 'As far as ~/.config/platinum/link.json says: by default it reads your home, writes only to Desktop and Downloads, opens links in your browser, and shares the clipboard and notifications. Your Platinum login, ssh keys and anything that runs on its own (shell startup files, login items, git hooks) are never reachable, whatever the policy says. Running commands on your computer is off unless you turn it on. Every request carries a per-link secret.',
+    a: 'As far as ~/.config/platinum/link.json says: by default it uses everything ptxp local offers: it reads and writes your home, opens links in your browser, shares the clipboard both ways and notifications, and runs commands on your computer (each one logged). Your Platinum login, ssh keys, other logins and keys, held-back secrets and anything that runs on its own (shell startup files, login items, git hooks) are never reachable, whatever the policy says. ptxp link --deny-exec, --deny-paste and --deny-write turn parts off. Every request carries a per-link secret.',
   },
   {
     q: 'What survives a crash?',

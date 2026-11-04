@@ -114,6 +114,8 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 // part — an OOM cascade is a worse availability outcome than a predictable 503.
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
+import { isTransientDbConnectionError } from '../dbErrors';
+import { createEnvPayload, startEnvPayload } from '../hostCommandEnv';
 import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -126,6 +128,7 @@ import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
+import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
@@ -342,6 +345,26 @@ const SANDBOX_INVENTORY_COLUMNS = {
   createdAt: sqlExpr<string>`to_char(${sandboxes.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
 };
 
+/**
+ * One page of an org's sandbox list: the OFFSET walks only the ids (an
+ * index-only scan of sandboxes_org_created_idx), and the wide columns are read
+ * for the page's rows alone. A plain `SELECT <columns> ... OFFSET n` reads n
+ * heap rows to throw them away: prod 2026-11-03, one org with 51,940 live
+ * sandboxes paged its list and four requests in 20 min ran into the 30 s
+ * statement timeout (503); at offset 5,000 the wide read was 1,666-2,429 ms
+ * (3,915 buffers from disk), this shape 3.3 ms (5).
+ */
+export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+  const page = sqlExpr`(
+    SELECT id FROM sandboxes WHERE ${where}
+     ORDER BY created_at DESC, id DESC
+     LIMIT ${limit} OFFSET ${offset}
+  )`;
+  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+    .where(inArray(sandboxes.id, page))
+    .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
+}
+
 /** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
 export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
   const page = sqlExpr`(
@@ -397,7 +420,9 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // on the day it appears, instead of needing a coordinated upgrade.
   // memory_saved: whether the latest stop saved memory (startRestore.ts). false
   // means the next start cold-boots the disk: every process is gone.
-  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any) } as any;
+  // restart / agent_unready_since / heal_after_s: a guest that stopped
+  // answering, and what is being done about it (boxRestart.ts).
+  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -4360,10 +4385,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // how many requests hold a pooled connection at once, and that begins at
     // BEGIN. Deliberately inside the retry loop so a deferred-recompute retry
     // re-admits rather than holding its slot across the recompute.
-    await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
+    //
+    // A connection dropped before COMMIT was sent rolled the transaction back
+    // on the server, exactly as a deadlock does: re-run it, as withRetry does
+    // for 40P01. Prod 2026-11-03 18:07:30: a Kortix create lost its connection
+    // (the PlanetScale idle close, ~10 an hour) inside this transaction and
+    // answered 503 'database connection reset, retry' after 549 ms; 8 user
+    // creates in 6 h. A drop once the body has returned may have committed
+    // (only COMMIT's answer was lost), so that one still answers 503.
+    let spawnBodyDone = false;
+    const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
+      spawnBodyDone = false;
+      const r = await fn(...a);
+      spawnBodyDone = true;
+      return r;
+    };
+    await withSpawnSlot(() => withRetry(() => db.transaction(spawnBody(async (tx) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
-      let tm = { prepared: preparedMounts, held: heldMounts };
+      let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
@@ -4892,6 +4932,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
         tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
+        if (tm.ms) { timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer); }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
       }
@@ -4919,7 +4960,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
-          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
+          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               // The cold-only fields of the create below, so a restore the host
@@ -4948,7 +4989,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // downgrading to open egress.
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-              envVars: body.envVars,
+              // A big env goes by reference: the poll reads it from the row
+              // this transaction inserted (hostCommandEnv.ts).
+              ...createEnvPayload(body.envVars),
               // Chunked-template materialization. When the template was
               // pushed to S3 as content-addressed chunks, send the manifest
               // key + expected size so host-agent fetches it on demand if
@@ -4982,7 +5025,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
-    }), { alsoRetry: isVsockCidCollision }));
+    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && isTransientDbConnectionError(e)) }));
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.
@@ -5395,8 +5438,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
       const rows = await (!adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null'
         ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
-        : connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes).where(where)
-          .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset));
+        : sandboxPage(connection, where!, prefix, peers.length ? 0 : offset));
       const total = paginated
         ? (await connection.execute<{ count: number }>(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`))[0].count
         : 0;
@@ -7289,6 +7331,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince, seen });
     return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId, seen)) }, ['stopping']);
   })
+  // A restart that works when the guest does not answer (boxRestart.ts): the
+  // disk is saved from the host (crash-consistent when the guest hung), the VM
+  // killed and started again — on another host with `move`. Answers at once
+  // with the record; GET /:id `.restart` follows it to done/failed, with what
+  // happened to the data.
+  .post('/:id/restart', async (c) => {
+    const auth = c.get('auth');
+    const { sbx } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot restart pool VM' }, 409);
+    const body = await c.req.json().catch(() => ({})) as { move?: unknown };
+    const move = body?.move === true || c.req.query('move') === '1';
+    try {
+      const restart = await requestRestart(
+        { id: sbx.id, state: sbx.state, hostId: sbx.hostId, metadata: sbx.metadata, startedAt: (sbx as any).startedAt ?? null },
+        { reason: 'user', move },
+      );
+      invalidateSbx(sbx.id);
+      await audit(auth, 'sandbox.restart', sbx.id, c);
+      const [now] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+      return c.json({ id: sbx.id, state: now?.state ?? sbx.state, restart }, 202);
+    } catch (e) {
+      if (e instanceof RestartRefused) return c.json({ error: e.message, code: e.code, state: sbx.state }, e.status);
+      throw e;
+    }
+  })
   .post('/:id/start', startClaimGuard(async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
@@ -8058,7 +8126,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // its original host boots with that host's credential and 403s on every
       // storage request. Absent on an older agent, which ignores them.
       payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                 envVars: sbx.envVars ?? {},
+                 // A big env goes by reference: the poll reads it from the
+                 // sandbox row at delivery (hostCommandEnv.ts).
+                 ...startEnvPayload(sbx.envVars),
                  // The address the memory image carries. Lets the host refuse an
                  // occupied one before it fetches the snapshot from S3.
                  ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),

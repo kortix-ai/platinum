@@ -510,9 +510,9 @@ async function r1Onboard(): Promise<void> {
     // At the top: a window going to the box skips the local init below it.
     return { ok: rc.startsWith('# >>> platinum experience >>>') && rc.includes('# <<< platinum experience <<<') && rc.includes('--cwd "$PWD"'), detail: `hook status: ${tail(st)}` };
   });
-  await check('R1', 'link policy recorded (files ~, write, no exec, copy but no paste)', async () => {
+  await check('R1', 'link policy recorded (the defaults: files ~, write, exec, copy and paste)', async () => {
     const p = JSON.parse(readFileSync(join(fx.home, '.config/platinum/link.json'), 'utf8'));
-    return { ok: JSON.stringify(p.files) === '["~"]' && p.write === true && p.exec === false && p.open !== false && p.clipboard !== false && p.paste !== true, detail: p };
+    return { ok: JSON.stringify(p.files) === '["~"]' && p.write === true && p.exec === true && p.open !== false && p.clipboard !== false && p.paste === true, detail: p };
   });
   // R29: onboarding converges: its JSON carries the verify report, and the exit says whether it is green.
   await check('R29', 'onboard runs verify --fix and reports it (exit 4 when items are left)', async () => {
@@ -1070,19 +1070,19 @@ async function r10Local(): Promise<void> {
     const r = await sh(b.id, dev('echo "$BROWSER"; case "$BROWSER" in /*) cat "$BROWSER" 2>/dev/null | head -c 400;; esac'));
     return { ok: /ptxp local open|\/ptxp"? local open/.test(r.stdout), detail: r.stdout.trim().split('\n')[0] };
   });
-  await check('R10', 'clipboard: copy on, paste refused by default', async () => {
+  await check('R10', 'clipboard: copy and paste on by default, each read announced', async () => {
     const c = await L('copy', `clip-${ID}`);
     const copied = await until(async () => { try { return readFileSync(join(fx.logs, 'clipboard'), 'utf8') === `clip-${ID}`; } catch { return false; } }, 3000);
     writeFileSync(join(fx.logs, 'clipboard'), `paste-${ID}`);
     const p = await L('paste');
-    return { ok: c.code === 0 && copied !== null && p.code !== 0 && !p.stdout.includes(`paste-${ID}`) && /allow-paste/.test(p.stderr), detail: { copy: c.code, copied: copied !== null, paste: p.code, stderr: p.stderr.trim().slice(0, 100) } };
-  });
-  await check('R10', 'clipboard: paste after ptxp link --allow-paste, with a notification', async () => {
-    const a = await ptxp(['link', BOX, '--allow-paste'], { token: null });
-    const p = await L('paste');
     const told = await until(async () => { try { return /read your clipboard/.test(readFileSync(join(fx.logs, 'notify.log'), 'utf8')); } catch { return false; } }, 3000);
-    await ptxp(['link', BOX, '--deny-paste'], { token: null });
-    return { ok: a.code === 0 && p.code === 0 && p.stdout === `paste-${ID}` && told !== null, detail: { allow: a.code, paste: p.stdout.slice(0, 40), notified: told !== null } };
+    return { ok: c.code === 0 && copied !== null && p.code === 0 && p.stdout === `paste-${ID}` && told !== null, detail: { copy: c.code, copied: copied !== null, paste: p.stdout.slice(0, 40), notified: told !== null } };
+  });
+  await check('R10', 'clipboard: paste refused after ptxp link --deny-paste, back with --allow-paste', async () => {
+    const d = await ptxp(['link', BOX, '--deny-paste'], { token: null });
+    const p = await L('paste');
+    await ptxp(['link', BOX, '--allow-paste'], { token: null });
+    return { ok: d.code === 0 && p.code !== 0 && !p.stdout.includes(`paste-${ID}`) && /allow-paste/.test(p.stderr), detail: { deny: d.code, paste: p.code, stderr: p.stderr.trim().slice(0, 100) } };
   });
   // R23 over the link: what --skip-prod held back, and production env files, are never readable from a box.
   await check('R23', '--skip-prod: the held-back file is denied over the link (and listed in link.json)', async () => {
@@ -1103,10 +1103,18 @@ async function r10Local(): Promise<void> {
     const t = await until(async () => { try { return readFileSync(join(fx.logs, 'notify.log'), 'utf8').includes(`note-${ID}`); } catch { return false; } }, 3000);
     return { ok: r.code === 0 && t !== null, detail: r.code ? r.stderr.slice(0, 120) : '' };
   });
-  await check('R10', 'exec is refused when not allowed', async () => {
+  await check('R10', 'exec runs on this computer by default, and is logged', async () => {
+    const r = await L('exec -- uname -s');
+    const log = join(fx.home, '.config/platinum', `link-${BOX}.log`);
+    const logged = await until(async () => { try { return readFileSync(log, 'utf8').includes('ran on this computer: uname -s'); } catch { return false; } }, 3000);
+    return { ok: r.code === 0 && r.stdout.trim() === (process.platform === 'darwin' ? 'Darwin' : 'Linux') && logged !== null, detail: { code: r.code, out: r.stdout.trim().slice(0, 40), logged: logged !== null } };
+  });
+  await check('R10', 'exec is refused after ptxp link --deny-exec', async () => {
+    await ptxp(['link', BOX, '--deny-exec'], { token: null });
     const marker = join(fx.logs, 'exec-ran');
     const r = await L(`exec -- touch ${q(marker)}`);
     await sleep(500);
+    await ptxp(['link', BOX, '--allow-exec'], { token: null });
     return { ok: r.code !== 0 && !existsSync(marker), detail: r.stderr.trim().slice(0, 120) };
   });
 }

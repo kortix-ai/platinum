@@ -288,6 +288,11 @@ func (m *Mount) hasCap(ctx context.Context, g Guest) bool {
 // errNoFreeze fails a commit of a running guest that could not be frozen.
 // It is retried like any failed commit; the epoch is never taken without the
 // freeze while the guest runs (see freezeSwitch).
+// ErrCodeGuestWritingHard: a commit that needed the guest's sync was not
+// taken because that sync timed out, and freezing in its place would hold
+// every writer of the filesystem while it writes back (prod 2026-11-04).
+const ErrCodeGuestWritingHard = "guest_writing_hard"
+
 func errNoFreeze(why string) error {
 	return &CodedError{Code: "commit_failed", Msg: "the guest filesystem could not be frozen: " + why, Retryable: true}
 }
@@ -366,6 +371,31 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			// with the guest's writers held, and outrun its own deadline.
 			if isTimeout(serr) && m.deferCommit(o, tSync, true) {
 				return nil, 0, nil
+			}
+			// Past the deferral, a cadence commit still does not freeze a
+			// guest whose sync timed out. The freeze would write back
+			// everything the sync could not, with every writer of that
+			// filesystem held, and outrun its own deadline; its thaw then
+			// queues behind it in the guest and the next cycle freezes
+			// again. Prod 2026-11-04 03:49-03:58, main2: a pnpm install on
+			// /work, /home and / at once, its three volumes frozen in turn
+			// for nine minutes, exec, keepalive and every shell blocked
+			// behind them. The commit fails and retries instead, and a run
+			// of them falls back to a crash-consistent save (noFreeze), so
+			// the RPO stays bounded without holding the guest.
+			if isTimeout(serr) && o.cadenceCommit() {
+				log.Printf("[vold] %s guest sync: %v; not freezing a guest that writes faster than its device takes it", m.key(), serr)
+				return m.noFreeze(errNoFreeze("the guest's own sync timed out (it writes faster than its device takes it): " + serr.Error()))
+			}
+			// A volume sync's commit (a drive-log mount, /home) must hold
+			// what the guest wrote up to now, so it can neither be put off
+			// nor taken crash-consistently. Freezing for it holds the same
+			// writers the same way, so it fails instead (ErrCodeGuestWritingHard):
+			// the volume sync is put off like a stalled one and runs again.
+			if isTimeout(serr) && o.Reason == "sync" {
+				log.Printf("[vold] %s guest sync: %v; volume sync put off: the guest writes faster than its device takes it", m.key(), serr)
+				return nil, 0, &CodedError{Code: ErrCodeGuestWritingHard, Retryable: true,
+					Msg: "the guest's own sync timed out (it writes faster than its device takes it), so the volume is not frozen for this sync: " + serr.Error()}
 			}
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {

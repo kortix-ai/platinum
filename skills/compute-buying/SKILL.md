@@ -71,6 +71,9 @@ bun infra/compute-market/cm.ts --help
 6. **Onboard**: `bun infra/compute-market/cm.ts onboard-hint <source> <offer-id> --region eu-west --zone <zone> --hostname <name>`
    prints the OS install (Ubuntu 24.04, small RAID1 OS, NVMe rest free for
    `pt-data`), the bootstrap-token mint, and the `install.sh` line.
+   For Scaleway Elastic Metal follow `references/scaleway-host-onboarding.md`: the operator SSH key
+   in dotenvx, no cloud-init, the Private Network VLAN, `PT_INTERNAL_IP`, the :18048 allowlist,
+   the regional cache toggle and the `HOSTS` variable. node-7 (2026-11-04) is the worked example.
 7. **Verify**: the host registers `ready`; `cpu_total` = physical cores × 5
    (twice that means `nosmt` did not apply: reboot); the next `plan` shows
    `hosts_to_buy` one lower for that pool.

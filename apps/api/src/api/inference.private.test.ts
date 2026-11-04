@@ -42,6 +42,12 @@ beforeAll(() => {
     return Response.json({ id: 'chatcmpl-groq', model: json.model, choices: [{ message: { content: 'ok' } }],
       usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }, x_groq: { id: 'req_groq_2' } });
   });
+  serve('GOOGLE', async (req) => {
+    const json = await req.json() as any;
+    hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
+    return Response.json({ id: 'chatcmpl-google', model: json.model, choices: [{ message: { content: '2.7%' } }],
+      usage: { prompt_tokens: 1114, completion_tokens: 4, total_tokens: 1118 } });
+  });
   serve('INWORLD', async (req) => {
     const path = new URL(req.url).pathname;
     if (path === '/tts/v1/voices') {
@@ -56,7 +62,7 @@ beforeAll(() => {
 });
 afterAll(() => {
   for (const s of servers) s.stop(true);
-  for (const n of ['GROQ', 'INWORLD']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
+  for (const n of ['GROQ', 'INWORLD', 'GOOGLE']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
   for (const n of LISTED_ONLY) delete process.env[`PT_INFERENCE_${n}_API_KEY`];
 });
 beforeEach(() => { hits = []; groqStatus = 200; duration = 2.4; __resetBreakersForTest(); });
@@ -126,6 +132,20 @@ test('a private chat model is served by Groq under its own id, with OpenRouter f
   expect(j.model).toBe('qwen3.8-27b');
   // qwen3.8-27b at $0.80 in / $4.00 out per 1M.
   expect(j.usage.cost).toBeCloseTo((10 * 0.8 + 2 * 4) / 1e6, 12);
+});
+
+test("the screen reader is served by Google's own API first, its body OpenAI fields only", async () => {
+  const res = await chat(admin, 'gemini-3.5-flash-lite');
+  expect(res.status).toBe(200);
+  const j = await res.json() as any;
+  expect(hits).toHaveLength(1);
+  expect(hits[0]!.path).toBe('/chat/completions');
+  expect(hits[0]!.json.model).toBe('gemini-3.5-flash-lite');
+  expect(hits[0]!.json.provider).toBeUndefined();
+  expect(hits[0]!.headers.get('authorization')).toBe('Bearer google-key');
+  expect(j.model).toBe('gemini-3.5-flash-lite');
+  // $0.30 in / $2.50 out per 1M.
+  expect(j.usage.cost).toBeCloseTo((1114 * 0.3 + 4 * 2.5) / 1e6, 12);
 });
 
 test('a transcription goes to Groq as verbose_json and bills whole seconds, at least ten', async () => {

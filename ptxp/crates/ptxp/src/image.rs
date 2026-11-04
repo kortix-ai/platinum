@@ -172,7 +172,8 @@ fi
 printf '#!/bin/sh\nexec {bin} local copy\n' > /usr/local/bin/pbcopy && chmod 755 /usr/local/bin/pbcopy
 printf '#!/bin/sh\nexec {bin} local paste\n' > /usr/local/bin/pbpaste && chmod 755 /usr/local/bin/pbpaste
 # Coding agents read a pasted image with xclip / wl-paste: the computer's clipboard.
-for t in xclip wl-paste wl-copy; do printf '#!/bin/sh\nexec {bin} local %s -- "$@"\n' "$t" > /usr/local/bin/$t && chmod 755 /usr/local/bin/$t; done
+# notify-send: a tool or agent announcing a finished job reaches the computer.
+for t in xclip wl-paste wl-copy notify-send; do printf '#!/bin/sh\nexec {bin} local %s -- "$@"\n' "$t" > /usr/local/bin/$t && chmod 755 /usr/local/bin/$t; done
 # The computer's files at /mac (the link agent mounts them as dev, through
 # sudo), and its paths as they are: a screenshot dragged into a terminal is
 # /var/folders/…/T/TemporaryItems/…; a repo is /Users/<user>/…. Only where
@@ -743,7 +744,7 @@ mod tests {
             "[ -e /Users ] || [ -L /Users ] || ln -s /mac/Users /Users",
             "ln -s /mac/private/var/folders /var/folders",
             "ln -s /mac/private/var/folders /private/var/folders",
-            "for t in xclip wl-paste wl-copy",
+            "for t in xclip wl-paste wl-copy notify-send",
             "local %s -- \"$@\"",
         ] {
             assert!(b.contains(want), "box setup lacks {want}");

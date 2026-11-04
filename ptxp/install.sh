@@ -828,6 +828,19 @@ install_binary() {
   fi
 }
 
+# The shell hook ships with the CLI: its block goes into the rc files, but it
+# opens your computer on Platinum only in the folders you add (`ptxp hook
+# add`, or onboarding and `ptxp move` add the projects they move). With no
+# folders every shell stays local. The switch (`ptxp hook on|off`) is kept.
+install_hook() {
+  step "Shell hook"
+  if "$dir/ptxp" hook install </dev/null >/dev/null 2>&1; then
+    ok "Shell hook" "only in folders you add $SEP ptxp hook add <folder>"
+  else
+    skip "Shell hook" "not installed $SEP ptxp hook install"
+  fi
+}
+
 # PATH advice, after the renderer stopped so nothing clips it. The rc file is
 # the user's: we print the line, never edit it.
 path_advice() {
@@ -874,6 +887,7 @@ do_install() {
   download "$base/$tag/$asset"
   verify
   install_binary
+  install_hook
   ui_stop
   path_advice
   printf '\n  %s run %sptxp%s to move your development to the cloud%s\n' \

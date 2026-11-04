@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -79,8 +80,21 @@ func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
 // lands behind it. Everything here is best-effort: a missing image (disk-only
 // stop, or the fetch_snap case that already left pages hot), an unreadable file,
 // or a tight-memory skip all degrade silently to today's demand-paged resume.
+//
+// At the IDLE I/O class (PT_RESUME_WARM_IDLE_IO=0 keeps the default class). The
+// readahead runs while the guest is waking: its demand faults read the same
+// image through the UFFD handler, and they must not queue behind the bulk read.
+// That bulk read is the WHOLE image's data, and images grow with what a guest
+// ever touched: prod 2026-11-03, one tenant's 12 GiB boxes resumed with 11-12
+// GB images on hosts whose data array was 99.9% busy, and their guest_ready went
+// 199 -> 293 ms p50 within the hour (resume total 381 -> 475). The readahead is
+// queued by FADV_WILLNEED in this thread, so its bios carry this thread's class.
 func warmStopSnapMemoryAsync(sandboxID, snapDir string) {
 	go func() {
+		if resumeWarmIdleIO() {
+			_, unlock := ioprioSetIdleSelf()
+			defer unlock()
+		}
 		path := filepath.Join(snapDir, "memory-ranges")
 		f, err := os.Open(path)
 		if err != nil {
@@ -128,4 +142,10 @@ func warmStopSnapMemoryAsync(sandboxID, snapDir string) {
 		log.Printf("[perf] %s memWarm willneed=%dMiB (data=%dMiB extents=%d memAvail=%dMiB) issued in %dms",
 			sandboxID, warmed>>20, dataBytes>>20, len(exts), avail>>20, time.Since(t0).Milliseconds())
 	}()
+}
+
+// resumeWarmIdleIO: the resume readahead runs at the idle I/O class unless
+// PT_RESUME_WARM_IDLE_IO=0 (a per-host kill switch, no redeploy).
+func resumeWarmIdleIO() bool {
+	return strings.TrimSpace(os.Getenv("PT_RESUME_WARM_IDLE_IO")) != "0"
 }

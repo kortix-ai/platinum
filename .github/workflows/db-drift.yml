@@ -39,7 +39,7 @@ jobs:
         env: [dev] # add `prod` after the prod cutover
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -90,7 +90,7 @@ jobs:
           # Use the postgres:16 client for BOTH dumps so client/server versions
           # match and can't add spurious diff noise. --network host lets the
           # container reach the localhost shadow service.
-          dump() { docker run --rm --network host postgres:16 \
+          dump() { docker run --rm --network host public.ecr.aws/docker/library/postgres:16 \
             pg_dump -s --no-owner --no-privileges --no-comments "$1"; }
           # Strip volatile/environmental lines that aren't real schema:
           # comments, SET/set_config, blank lines, and pg_dump's \restrict /

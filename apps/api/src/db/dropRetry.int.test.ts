@@ -57,9 +57,14 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
     const wrapRaw = postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any });
     wrapped0 = wrapRaw;
     const wrapped = withReadOnlyRetry(wrapRaw);
-    const wpid = ((await wrapped.unsafe('SELECT pg_backend_pid() AS pid')) as any)[0].pid;
+    const wpid = Number(((await wrapped.unsafe('SELECT pg_backend_pid() AS pid')) as any)[0].pid);
     await Bun.sleep(1200);
-    const read = wrapped.unsafe("SELECT pg_sleep(1.5), 1 AS x");
+    // Long on the backend that is killed, instant on the fresh one the retry
+    // gets: the kill always lands mid-statement, however slow the runner (a
+    // 1.5 s sleep finished before the kill on a loaded deploy runner, so
+    // nothing was retried or logged, 2026-11-04).
+    await admin`SELECT 1`;
+    const read = wrapped.unsafe(`SELECT pg_sleep(CASE WHEN pg_backend_pid() = ${wpid} THEN 30 ELSE 0 END), 1 AS x`);
     await Bun.sleep(300);
     await admin`SELECT pg_terminate_backend(${wpid}::int)`;
     expect(((await read) as any)[0].x).toBe(1);

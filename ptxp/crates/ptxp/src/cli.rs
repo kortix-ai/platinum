@@ -126,6 +126,19 @@ pub enum Command {
         #[arg(hide = true)]
         name: Option<String>,
     },
+    /// Restart your computer, also when it is not answering: its disk is
+    /// saved from the host as it stands, then it starts again. Running
+    /// programs stop; files are kept. An answering one asks first.
+    Restart {
+        #[arg(hide = true)]
+        name: Option<String>,
+        /// No question, even when it answers (and from inside the machine).
+        #[arg(long, short = 'f', visible_alias = "yes")]
+        force: bool,
+        /// Start it on another host (its volumes go with it).
+        #[arg(long)]
+        elsewhere: bool,
+    },
     /// (advanced) Pin the machine new terminals use; no name: show the
     /// primary; `auto` (or `main`'s old meaning) unpins.
     #[command(hide = true)]
@@ -241,7 +254,7 @@ pub enum Command {
     Ports(PortsArgs),
     /// A link to one of your computer's ports for someone else (private with a token by default).
     Share(ShareArgs),
-    /// On a machine: reach the local computer you are working from.
+    /// On a machine: use the local computer you work from: its commands, files, clipboard, browser and notifications (all on by default).
     Local {
         #[command(subcommand)]
         action: LocalCmd,
@@ -629,15 +642,35 @@ pub struct LoginArgs {
     pub org: Option<String>,
 }
 
-#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum HookCmd {
+    /// Put the hook in your shell's rc files (the switch and folders kept).
     Install,
+    /// Take it out of your rc files.
     Uninstall,
-    /// New windows open on your computer on Platinum.
+    /// New windows in your hook folders open on your computer on Platinum.
     On,
-    /// New windows stay local.
+    /// Every new window stays local (the folders kept).
     Off,
+    /// The switch, the folders, and whether this folder opens there.
     Status,
+    /// Open new windows on Platinum in these folders (and everything under them), or globs: ~/work/app, '~/code/*'.
+    Add {
+        /// Folders or globs (`*` any characters, `/` too; `?`; `[a-z]`); none = this folder.
+        paths: Vec<String>,
+    },
+    /// Stop opening new windows on Platinum in these folders (as listed, or the same path).
+    #[command(visible_alias = "remove")]
+    Rm {
+        /// none = this folder.
+        paths: Vec<String>,
+        /// Every folder.
+        #[arg(long, conflicts_with = "paths")]
+        all: bool,
+    },
+    /// The folders where new windows open on Platinum.
+    #[command(visible_alias = "ls")]
+    List,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -660,19 +693,21 @@ pub struct LinkArgs {
     /// Folders your computer on Platinum may read, comma separated (~ = home); "none" to stop.
     #[arg(long, value_delimiter = ',')]
     pub allow_files: Option<Vec<String>>,
-    /// It may write anywhere under the folders they read. Writing into a
-    /// repository is running code here (its scripts, hooks, package.json);
-    /// shell, agent and editor configs and `.git` stay refused.
+    /// It may write anywhere under the folders it reads (on by default).
+    /// Shell, agent and editor configs, `.git` and other files that run code
+    /// by themselves stay refused.
     #[arg(long)]
     pub allow_write: bool,
     #[arg(long)]
     pub deny_write: bool,
+    /// It may run commands on this computer (`ptxp local exec`). On by
+    /// default; each command is in this computer's link log.
     #[arg(long)]
     pub allow_exec: bool,
     #[arg(long)]
     pub deny_exec: bool,
     /// It may read this computer's clipboard (`ptxp local paste`); each
-    /// read shows a notification. Off by default.
+    /// read shows a notification. On by default.
     #[arg(long)]
     pub allow_paste: bool,
     #[arg(long)]
@@ -782,7 +817,7 @@ pub enum LocalCmd {
     Open { url: String },
     /// Put stdin on the local computer's clipboard.
     Copy,
-    /// Print the local computer's clipboard.
+    /// Print the local computer's clipboard (on by default; each read is announced there).
     Paste,
     /// Show a notification on the local computer.
     Notify {
@@ -790,7 +825,7 @@ pub enum LocalCmd {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Run a command on the local computer (only if you allowed it there).
+    /// Run a command on the local computer (on by default; logged there, `ptxp link --deny-exec` there turns it off).
     Exec {
         #[arg(long)]
         cwd: Option<String>,
@@ -828,6 +863,12 @@ pub enum LocalCmd {
     /// (box setup's wl-copy)
     #[command(hide = true, name = "wl-copy")]
     WlCopy {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// (box setup's notify-send) a notification on the local computer
+    #[command(hide = true, name = "notify-send")]
+    NotifySend {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1022,6 +1063,7 @@ impl Command {
             Command::Usage(_) => "cmd.usage",
             Command::Resize(_) => "cmd.resize",
             Command::Stop { .. } => "cmd.stop",
+            Command::Restart { .. } => "cmd.restart",
             Command::Rm { .. } => "cmd.rm",
             Command::Use { .. } => "cmd.use",
             Command::Rename { .. } => "cmd.rename",

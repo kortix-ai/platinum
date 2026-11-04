@@ -28,6 +28,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
 import { authCacheKey } from '../authCache';
+import { cookieCacheGuard } from './cookieCacheGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
@@ -1178,6 +1179,11 @@ export const auth = betterAuth({
     // CLIs can authenticate without browser cookies. Falls through to our
     // legacy pt_live_* API-key path for programmatic clients.
     bearer(),
+    // Every endpoint but /get-session acts on the DATABASE session, not on the
+    // PT_BAUTH_SECRET-signed cookie cache (cookieCacheGuard.ts). LAST on
+    // purpose: plugin before-hooks run in this order, and it must not run
+    // ahead of bearer's Cookie rewrite.
+    cookieCacheGuard(),
   ],
 });
 

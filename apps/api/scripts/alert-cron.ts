@@ -2272,7 +2272,8 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.guestUnreachable} running sandbox(es) have not answered their host for over `
         + `${cfg.guestUnreachableMisses * 30}s: exec, terminals and links fail, and a root disk stops saving (its freeze needs the guest). `
         + `The guest may well be running: first check its Cloud Hypervisor (host-diagnostics.yml sandbox=<id>: ch_fd_table, ch.log; `
-        + `2026-11-02 it was out of file descriptors). Do not stop it before its disk has saved. `
+        + `2026-11-02 it was out of file descriptors; 2026-11-04 a freeze storm: vold's journal "guest writing hard" / "an earlier thaw never answered"). `
+        + `PTXP boxes restart by themselves after PT_BOX_HEAL_AFTER_S (boxRestart.ts, a ptxp.box.healed event); a stop is safe: the host keeps unsaved writes and the box starts only once its disk has saved. `
         + `SELECT id, host_id, metadata->'agent' FROM sandboxes WHERE deleted_at IS NULL AND state = 'running' `
         + `AND metadata->'agent'->>'ready' = 'false' ORDER BY (metadata->'agent'->>'misses')::int DESC` });
   // ── Volumes v1 ───────────────────────────────────────────────────────────

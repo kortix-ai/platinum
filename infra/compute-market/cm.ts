@@ -34,7 +34,7 @@ sources (--source, comma list, default all)
   hetzner          Hetzner standard dedicated, AX/EX/SX/DX/GEX (public)
   ovh-eu           OVHcloud FR catalog, EU datacenters (public)
   ovh-us           OVHcloud US catalog, Vint Hill + Hillsboro (public, USD → EUR at the ECB rate)
-  scaleway         Scaleway Elastic Metal, 5 EU zones (needs SCW_SECRET_KEY)
+  scaleway         Scaleway Elastic Metal, 6 EU zones (needs SCW_SECRET_KEY)
 
 filters (search, deals, watch)
   --geo eu|us          Platinum region class: eu-west needs eu, us-east needs us

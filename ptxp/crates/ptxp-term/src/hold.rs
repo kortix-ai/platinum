@@ -73,6 +73,33 @@ pub fn dir() -> PathBuf {
     PathBuf::from(format!("/tmp/ptxp-hold-{}", unsafe { libc::getuid() }))
 }
 
+/// Where a session's shell starts: where a restored one was, else the
+/// window's folder (`--dir`, the computer's cwd on the box), else its
+/// nearest existing parent (a folder not on the box yet opens in the one
+/// above it, never in an unrelated one), else `/work`, the home, `/`.
+pub fn start_cwd(was: Option<&str>, dir: Option<&str>, home: &str, is_dir: impl Fn(&str) -> bool) -> String {
+    if let Some(w) = was.filter(|w| is_dir(w)) {
+        return w.to_string();
+    }
+    if let Some(d) = dir.filter(|d| d.starts_with('/')) {
+        let mut p = Path::new(d);
+        loop {
+            let s = p.to_string_lossy();
+            if s == "/" || s.is_empty() {
+                break;
+            }
+            if is_dir(&s) {
+                return s.into_owned();
+            }
+            match p.parent() {
+                Some(up) => p = up,
+                None => break,
+            }
+        }
+    }
+    ["/work", home].into_iter().find(|p| is_dir(p)).unwrap_or("/").to_string()
+}
+
 fn sock(dir: &Path, session: &str) -> PathBuf {
     dir.join(format!("{session}.sock"))
 }
@@ -821,7 +848,7 @@ impl Server {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         // A restored session goes back where its shell was.
         let was = rec.as_ref().map(|r| r.0.cwd.clone()).filter(|c| !c.is_empty());
-        let cwd = [was, o.dir.clone(), Some("/work".into()), Some(home.clone())].into_iter().flatten().find(|p| Path::new(p).is_dir()).unwrap_or_else(|| "/".into());
+        let cwd = start_cwd(was.as_deref(), o.dir.as_deref(), &home, |p| Path::new(p).is_dir());
         // Its environment essentials (a listed few: agents::ENV_KEEP), and a
         // terminal type for a server the machine's restore started.
         let mut envs: Vec<std::ffi::CString> = Vec::new();
@@ -1368,6 +1395,23 @@ fn pump(s: &mut UnixStream, tty: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    /// `ptxp` in ~/Projects/kortix opens in /work/Projects/kortix; a folder
+    /// not on the box yet opens in its nearest existing parent.
+    #[test]
+    fn a_window_starts_in_its_folder_or_the_nearest_parent() {
+        let have = ["/work", "/work/Projects", "/work/Projects/kortix", "/home/dev", "/tmp/old"];
+        let is_dir = |p: &str| have.contains(&p);
+        assert_eq!(start_cwd(None, Some("/work/Projects/kortix"), "/home/dev", is_dir), "/work/Projects/kortix");
+        assert_eq!(start_cwd(None, Some("/work/Projects/kortix/apps/new"), "/home/dev", is_dir), "/work/Projects/kortix");
+        assert_eq!(start_cwd(None, Some("/work/Elsewhere/x"), "/home/dev", is_dir), "/work");
+        assert_eq!(start_cwd(None, None, "/home/dev", is_dir), "/work");
+        assert_eq!(start_cwd(Some("/tmp/old"), Some("/work/Projects"), "/home/dev", is_dir), "/tmp/old", "a restored shell goes back");
+        assert_eq!(start_cwd(Some("/gone"), Some("/work/Projects"), "/home/dev", is_dir), "/work/Projects");
+        assert_eq!(start_cwd(None, None, "/home/dev", |p| p == "/home/dev"), "/home/dev");
+        assert_eq!(start_cwd(None, Some("relative"), "/h", |_| false), "/");
+    }
+
     use super::*;
 
     #[test]

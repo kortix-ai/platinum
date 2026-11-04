@@ -38,6 +38,7 @@ import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
+import { advanceRestarts, healEnabled, healTick } from './boxRestart';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
@@ -1770,6 +1771,15 @@ async function cycle(): Promise<void> {
   // (bottom of file) for the full writeup of the bug and the fix.
   await reconcileWedgedTemplateBuilds();
 
+  // 1.9) Box restarts and the auto-heal of PTXP boxes whose guest stopped
+  // answering (boxRestart.ts), before the invm ping below (which skips them).
+  try {
+    await advanceRestarts(regionScope(sql`s.region`));
+    await healTick(Date.now(), regionScope(sql`s.region`));
+  } catch (e: any) {
+    console.warn(`[reconciler] restarts/heal: ${e?.message ?? e}`);
+  }
+
   // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
   // because (a) the warmPool ping was producing false negatives under burst load
   // (TCP transient fail even against alive VMs), and (b) for user sandboxes the
@@ -1797,6 +1807,11 @@ async function cycle(): Promise<void> {
      WHERE s.state = 'running'
        AND s.internal_ip IS NOT NULL
        AND s.deleted_at IS NULL
+       -- A PTXP box's silent guest is the auto-heal's (boxRestart.ts): a
+       -- restart that saves its disk and starts it again, never a failed-start
+       -- tombstone over a VM that is still alive (2026-11-04, main2). A dead CH
+       -- still goes through the heartbeat's ownership reaper.
+       AND (${!healEnabled()} OR s.metadata->>'pt.experience' IS DISTINCT FROM 'box')
        -- Region scope: only ping guests on THIS CP's hosts. invm-agent dials the
        -- guest via the host's region-local proxy; a foreign-region CP can't reach
        -- it → false phantom-reap. Single-region → regionScope=true (no-op).

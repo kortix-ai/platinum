@@ -3,7 +3,7 @@ name: Deploy Control Plane
 # Auto-deploy the Platinum control plane on push:
 #   main    → DEVELOPMENT
 #   staging → STAGING
-#   prod    → PRODUCTION
+#   prod    → PRODUCTION, dispatched by promote-prod.yml (not on push)
 #
 # Reuses the proven infra/deploy-bundle.sh. It migrates EVERY region's database
 # before ANY region swaps (a region whose migration fails leaves the whole lane
@@ -46,7 +46,9 @@ name: Deploy Control Plane
 
 on:
   push:
-    branches: [main, staging, prod]
+    # Not prod: promote-prod.yml moves prod with a deploy key, whose push would
+    # fire this a second time; it dispatches the one Production deploy itself.
+    branches: [main, staging]
     paths:
       - 'apps/api/**'
       - 'packages/**'

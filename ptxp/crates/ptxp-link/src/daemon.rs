@@ -618,6 +618,26 @@ fn refused(label: &str, e: &str) {
     }
 }
 
+/// [`answer::answer_full`], with every command a box runs here seen first ([`exec_seen`]).
+async fn answered(policy: &LinkPolicy, q: &super::Request, ports: &PortMap, home: &std::path::Path, label: &str, notify: bool) -> Result<(serde_json::Value, Option<Vec<u8>>), String> {
+    if q.op == super::Op::Exec && policy.exec {
+        exec_seen(label, q.args.get("cmd").and_then(|v| v.as_str()).unwrap_or(""), notify);
+    }
+    answer::answer_full(policy, q, ports, home).await
+}
+
+/// A box runs a command here: one line in the link's log (the command,
+/// secrets in it elided), and the first time on this computer a
+/// notification that says where they are listed and how to turn it off.
+fn exec_seen(label: &str, cmd: &str, notify: bool) {
+    log(&format!("{label}: ran on this computer: {}", answer::command_for_log(cmd)));
+    let marker = ptxp_api::paths::config_dir().join("link-exec-noticed");
+    if notify && !marker.exists() && std::fs::write(&marker, b"").is_ok() {
+        let at = ptxp_api::paths::link_log(label).display().to_string().replacen(&ptxp_api::paths::home().display().to_string(), "~", 1);
+        answer::notify(&format!("Platinum · {label}"), &format!("a box ran a command on this computer. Every one is listed in {at}; ptxp link --deny-exec turns it off."));
+    }
+}
+
 pub fn log(s: &str) {
     eprintln!("{} {s}", clock());
 }
@@ -1244,7 +1264,7 @@ impl Session {
                     Ok(v) => Response::ok(q.id, v),
                     Err(e) => Response::err(q.id, e),
                 },
-                Ok(q) => match answer::answer_full(&policy, &q, &ports, &home).await {
+                Ok(q) => match answered(&policy, &q, &ports, &home, &label, notify).await {
                     Ok((v, Some(data))) => {
                         let _ = bulk.send(Message::Binary(super::protocol::bin_frame(&Response::ok(q.id, v), &data).into()));
                         return;

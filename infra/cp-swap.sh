@@ -174,6 +174,19 @@ if [ "$ok" != 1 ]; then
 fi
 echo "✓ $next healthy on :$hp and serving :3000 (reusePort). Draining ${cur:-legacy}."
 
+# Warm the incoming colour's public status page before the old one drains: its
+# performance section comes from a 10-minute cache that a fresh process loads
+# on boot, and a deploy's smoke (and the public page) read it right after the
+# swap. Prod 2026-11-04: two deploys failed smoke on `performance: null` until
+# the first load landed. Bounded and never fatal: the page still answers.
+for i in $(seq 1 30); do
+  if curl -s -m2 "http://127.0.0.1:${hp}/" 2>/dev/null | grep -q '"status_warm":true'; then
+    echo "✓ $next status page warm (${i}s)"; break
+  fi
+  [ "$i" = 30 ] && echo "▶ cp-swap: $next status performance not loaded after 30s (the page serves it once it lands)"
+  sleep 1
+done
+
 # Drain the previous colored instance (if any).
 #
 # DISABLE as well as stop. `stop` ends the process now; `enable` is what decides

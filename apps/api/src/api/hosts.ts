@@ -53,6 +53,7 @@ import {
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
+import { attachEnvByRef } from '../hostCommandEnv';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -2246,6 +2247,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                    -- =false after >=2 misses (~60s) so one transient vsock miss
                    -- on an otherwise-healthy guest can't raise a false alarm.
                    'misses', CASE WHEN v.agent THEN 0 ELSE COALESCE((s.metadata->'agent'->>'misses')::int, 0) + 1 END,
+                   -- When the guest stopped answering, NULL while it answers: the
+                   -- clock of the auto-heal and of "not answering since" in ptxp
+                   -- status, see boxRestart.ts. Kept across misses, dropped on an answer.
+                   'unreadySince', CASE WHEN v.agent THEN NULL ELSE COALESCE(s.metadata->'agent'->>'unreadySince', ${statsAt}::text) END,
                    -- runtimeReady is the in-VM runtime's OWN readiness, distinct
                    -- from agent liveness above. NULL from the host = UNKNOWN this
                    -- beat → carry the prior verdict forward (COALESCE) rather than
@@ -2823,7 +2828,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Attach snapRefs to any sandbox.archive in the claim, so a host that can
     // verify them skips writing a tarball the CAS already holds. A command that
     // gets none behaves exactly as before. See attachArchiveRefs.
-    const claim = async () => attachArchiveRefs(await claimHostCommands(id, max));
+    // A start whose env went by reference gets it here, from the sandbox row
+    // (hostCommandEnv.ts); one the read cannot fill is held for redelivery.
+    const claim = async () => attachEnvByRef(await attachArchiveRefs(await claimHostCommands(id, max)));
 
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.

@@ -21,6 +21,7 @@ pub mod onboard;
 pub mod output;
 pub mod ports_cmd;
 pub mod recover;
+pub mod restart;
 pub mod secrets;
 pub mod setup;
 pub mod skill;

@@ -188,6 +188,12 @@ async function getUptime(component: string, days = 90): Promise<{ uptime_pct: nu
 // creates on the general fleet were 0.53 -> 0.56 s. The admin Metrics tab
 // leaves dedicated pools out for the same reason (#2038). One host_commands scan feeds both (the CTE); a second scan
 // would double the ~1.9 s this query takes on prod.
+// The warm pool is left out with NOT EXISTS (an anti-join on the sandboxes
+// primary key), never `sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id
+// = warm)`: once the warm pool's sandbox ids outgrow work_mem Postgres can no
+// longer hash that subquery and rescans it for every command, and on prod
+// 2026-11-04 the query stopped finishing inside the 30 s statement_timeout, so
+// /status.json served `performance: null` and every prod deploy's smoke failed.
 const PERF_BUCKET_S = 3 * 3600;
 const PERF_BUCKETS = (7 * 86_400) / PERF_BUCKET_S; // 56 × 3 h, all inside the 7-day purge window
 const PERF_METRICS = [
@@ -226,7 +232,13 @@ export function buildPerformance(rows: any[], firstBucket: number, list: readonl
 
 export async function queryPerformance(nowMs = Date.now()): Promise<Performance> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
-  const rows = (await db.execute(sql`
+  const rows = (await db.execute(performanceSql(firstBucket))) as any[];
+  return buildPerformance(rows, firstBucket);
+}
+
+/** The performance query from `firstBucket` on (exported for its plan test). */
+export function performanceSql(firstBucket: number) {
+  return sql`
     WITH cmds AS MATERIALIZED (
       SELECT CASE hc.op WHEN 'sandbox.start' THEN 'resume' WHEN 'sandbox.stop' THEN 'stop' ELSE 'create' END AS metric,
              hc.sandbox_id, hc.created_at, hc.finished_at
@@ -234,8 +246,9 @@ export async function queryPerformance(nowMs = Date.now()): Promise<Performance>
        WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
          AND hc.status = 'done' AND hc.finished_at IS NOT NULL
          AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
-         AND hc.host_id IN (SELECT id FROM hosts WHERE COALESCE(pool, 'general') = 'general')
-         AND hc.sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal'))
+         AND hc.sandbox_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = hc.host_id AND COALESCE(h.pool, 'general') = 'general')
+         AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = hc.sandbox_id AND s.org_id = 'org_pool_warm_internal'))
     SELECT metric, floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - created_at)) AS median
       FROM (SELECT metric, created_at, finished_at FROM cmds
@@ -245,8 +258,7 @@ export async function queryPerformance(nowMs = Date.now()): Promise<Performance>
                      WHERE m.sandbox_id = c.sandbox_id AND m.mount_path <> '/' AND m.created_at <= c.finished_at
                        AND (m.unmounted_at IS NULL OR m.unmounted_at > c.created_at))) x
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
-  `)) as any[];
-  return buildPerformance(rows, firstBucket);
+  `;
 }
 
 // ── Volumes: create, fork, dedup ──────────────────────────────────────────
@@ -298,6 +310,27 @@ function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Pr
 }
 const getPerformance = staleWhileRevalidate('performance', () => queryPerformance());
 const getVolumes = staleWhileRevalidate('volumes', () => queryVolumes());
+
+/** Loads the 10-minute caches now, so a colour that just started serves the
+ *  performance and volume sections from its first request on (a cold one
+ *  served `performance: null` until its first load landed, and the deploy's
+ *  smoke failed on it). Called at boot; cp-swap also waits for it. */
+let warm = false;
+let warming: Promise<void> | null = null;
+export function warmStatusCaches(): Promise<void> {
+  warming ??= (async () => {
+    for (let i = 0; i < 10 && !warm; i++) {
+      const [p, v] = await Promise.all([getPerformance(), getVolumes()]);
+      warm = p != null && v != null;
+      if (!warm) await Bun.sleep(3_000);
+    }
+  })().finally(() => { warming = null; });
+  return warming;
+}
+/** Whether this process has its status page's performance and volume sections (the health port reports it). */
+export function statusWarm(): boolean {
+  return warm;
+}
 
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.

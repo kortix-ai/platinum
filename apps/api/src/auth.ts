@@ -18,7 +18,7 @@
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
-import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
+import { bauthMember, bauthOAuthClient, bauthSession, bauthUser } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
@@ -663,51 +663,78 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     if (!sess?.user) return null;
     const user = sess.user as any;
     const session = sess.session as any;
+    // WHAT THE COOKIE SAYS IS ONLY AS TRUSTWORTHY AS PT_BAUTH_SECRET.
+    //
+    // getSession() serves the cookie cache (auth/index.ts, 30 s) straight from
+    // a payload HMAC'd with that one secret: whoever holds it can write any
+    // session and any user into it, no database involved. So nothing below may
+    // take identity or privilege from the payload. The bauth_session row is the
+    // authority: it must exist, its token must be the one the cookie carries,
+    // and the user id and platform role come from it and bauth_user. A payload
+    // with no session id or token used to skip the row check entirely and hand
+    // its own user id, role and active org straight to the scope below.
+    if (typeof session?.id !== 'string' || !session.id) return null;
+    if (typeof session.token !== 'string' || !session.token) return null;
     // getSession() can serve a cookie-cached session (cookieCache, 30s TTL in
     // auth/index.ts) whose activeOrganizationId is STALE for up to 30s after an
     // org switch — making the switcher look broken (the dropdown AND every
     // org-scoped read stay on the old org). Read the authoritative active org
     // straight from bauth_session, where /orgs/switch writes it synchronously,
     // so a switch reflects on the very next request. One indexed PK lookup.
-    let resolvedOrgId = session.activeOrganizationId as string | null;
-    let impersonatedBy: string | undefined = (session.impersonatedBy as string | null) ?? undefined;
-    if (session.id) {
-      // Remembered for TTL_SESSION_MS, positive only (authCache.ts explains why a
-      // missing row is never cached). Every write to active_organization_id in
-      // api/auth.ts evicts this key, so a switch made HERE is still visible on
-      // the very next request; one made on another control plane lands within
-      // the TTL. From a US control plane this is the difference between one
-      // transatlantic round trip per dashboard request and none.
-      const loadSession = async () => {
-        const [row] = await db.select({
-          activeOrganizationId: bauthSession.activeOrganizationId,
-          impersonatedBy: bauthSession.impersonatedBy,
-        }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
-        return row ?? null;
-      };
-      const fresh = SESSION_CACHE_ENABLED
-        ? await cachedPositive(authCacheKey.session(session.id), TTL_SESSION_MS, loadSession)
-        : await loadSession();
-      // A session that names a row we cannot find is a session that has been
-      // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
-      // membership) — the cookie cache above will keep serving its signed
-      // payload for up to its 30 s TTL after the row is gone, so believing the
-      // cookie here is what makes revocation eventually-consistent instead of
-      // immediate. Fail closed; there is no legitimate flow that presents a
-      // session id with no backing row.
-      if (!fresh) return null;
-      resolvedOrgId = fresh.activeOrganizationId;
-      impersonatedBy = fresh.impersonatedBy ?? undefined;
-    }
+    // Remembered for TTL_SESSION_MS, positive only (authCache.ts explains why a
+    // missing row is never cached). Every write to active_organization_id in
+    // api/auth.ts evicts this key, so a switch made HERE is still visible on
+    // the very next request; one made on another control plane lands within
+    // the TTL. From a US control plane this is the difference between one
+    // transatlantic round trip per dashboard request and none. The user's
+    // platform role rides the same PK lookup (a join on bauth_user's PK), so
+    // a role change also lands within the TTL. The token is kept only as a
+    // hash: the cache never holds a live session credential.
+    const loadSession = async () => {
+      const [row] = await db.select({
+        activeOrganizationId: bauthSession.activeOrganizationId,
+        impersonatedBy: bauthSession.impersonatedBy,
+        userId: bauthSession.userId,
+        token: bauthSession.token,
+        platformRole: bauthUser.role,
+      }).from(bauthSession)
+        .innerJoin(bauthUser, eq(bauthUser.id, bauthSession.userId))
+        .where(eq(bauthSession.id, session.id)).limit(1);
+      if (!row) return null;
+      const { token, ...rest } = row;
+      return { ...rest, tokenHash: await sha256Hex(String(token)) };
+    };
+    const fresh = SESSION_CACHE_ENABLED
+      ? await cachedPositive(authCacheKey.session(session.id), TTL_SESSION_MS, loadSession)
+      : await loadSession();
+    // A session that names a row we cannot find is a session that has been
+    // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
+    // membership) — the cookie cache above will keep serving its signed
+    // payload for up to its 30 s TTL after the row is gone, so believing the
+    // cookie here is what makes revocation eventually-consistent instead of
+    // immediate. Fail closed; there is no legitimate flow that presents a
+    // session id with no backing row.
+    if (!fresh) return null;
+    // The cookie must be FOR this row: its token is the row's token and its
+    // user is the row's user. A forged payload can name a real session id
+    // (they are not secret) but cannot know that session's token.
+    const presented = Buffer.from(await sha256Hex(session.token));
+    const stored = Buffer.from(fresh.tokenHash);
+    if (presented.length !== stored.length || !timingSafeEqual(presented, stored)) return null;
+    if (fresh.userId !== user.id) return null;
+    const userId: string = fresh.userId;
+    const platformRole = fresh.platformRole;
+    let resolvedOrgId: string | null = fresh.activeOrganizationId;
+    const impersonatedBy: string | undefined = fresh.impersonatedBy ?? undefined;
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
       // Same key and same row shape as the API-key path above, so the member
       // removal / role change paths that evict it cover both credential kinds.
       const orgId = resolvedOrgId;
-      const m = await cached(authCacheKey.member(orgId, user.id), async () => {
+      const m = await cached(authCacheKey.member(orgId, userId), async () => {
         const [row] = await db.select().from(bauthMember).where(and(
           eq(bauthMember.organizationId, orgId),
-          eq(bauthMember.userId, user.id),
+          eq(bauthMember.userId, userId),
         )).limit(1);
         return row ?? null;
       });
@@ -717,7 +744,7 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
       // No active org OR user lost membership in their previously-active
       // org. Fall back to their first remaining membership so they don't
       // 401 the entire dashboard while we figure out which org to scope to.
-      const [m] = await db.select().from(bauthMember).where(eq(bauthMember.userId, user.id)).limit(1);
+      const [m] = await db.select().from(bauthMember).where(eq(bauthMember.userId, userId)).limit(1);
       if (m) { resolvedOrgId = m.organizationId; orgRole = m.role as AuthCtx['orgRole']; }
       else {
         // ZERO memberships anywhere. This used to fall through with
@@ -737,13 +764,13 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
         // here logs them out of the admin dashboard entirely. Scope them to
         // the admin org — exactly where the ADMIN_TOKEN path lands, and the
         // same reach they already had. Everyone else: null.
-        if (user.role !== 'admin') return null;
+        if (platformRole !== 'admin') return null;
         resolvedOrgId = await getAdminOrgId();
       }
     }
     if (!resolvedOrgId) return null;
-    const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
-    return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole, impersonatedBy };
+    const role: 'admin' | 'org' = platformRole === 'admin' ? 'admin' : 'org';
+    return { orgId: resolvedOrgId, apiKeyId: null, userId, sessionId: session.id, role, orgRole, impersonatedBy };
   } catch (e: any) {
     // AN INFRASTRUCTURE FAILURE IS NOT A BAD CREDENTIAL.
     //

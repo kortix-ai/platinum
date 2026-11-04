@@ -427,6 +427,7 @@ mod tests {
     fn the_cwd_maps_to_its_box_path() {
         let h = std::path::Path::new("/Users/me");
         assert_eq!(box_dir(&h.join("Projects/kortix/suna"), h).as_deref(), Some("/work/Projects/kortix/suna"));
+        assert_eq!(box_dir(&h.join("Projects/kortix"), h).as_deref(), Some("/work/Projects/kortix"), "ptxp in ~/Projects/kortix opens in /work/Projects/kortix");
         assert_eq!(box_dir(h, h), None);
         assert_eq!(box_dir(std::path::Path::new("/tmp/x"), h), None);
     }

@@ -192,9 +192,12 @@ test('a cancelled partial upload leaves no file and releases slot, envelope and 
 });
 
 test('the idle receive timeout resets on every chunk, so a slow but steady upload completes', async () => {
-  _setFileUploadSpoolReceiveTimeoutForTests(60, 5_000);
-  const spool = await spoolFileUpload(dripStream(15, 12), null);
-  try { expect(spool.size).toBe(12); } finally { await spool.dispose(); }
+  // 30 chunks 15 ms apart run ~450 ms, three times the 150 ms idle limit,
+  // so only a timer that resets on every chunk lets it finish; each gap has
+  // a 10x margin (60 ms flaked on a loaded deploy runner, 2026-11-04).
+  _setFileUploadSpoolReceiveTimeoutForTests(150, 5_000);
+  const spool = await spoolFileUpload(dripStream(15, 30), null);
+  try { expect(spool.size).toBe(30); } finally { await spool.dispose(); }
   expectNothingHeld();
 });
 

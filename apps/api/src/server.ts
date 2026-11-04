@@ -73,6 +73,7 @@ import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
+import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startSeqPump } from './vol/seqPump';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
@@ -94,7 +95,7 @@ import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -642,6 +643,9 @@ app.get('/install.sh', async (c) => {
   // at the vsock stage (set -e + the script's required-var check). Degrade instead
   // to "installs + registers, unschedulable until vsock is wired".
   const vsockEnabled = !!vsockToken && /^\d+\.\d+\.\d+\.\d+$/.test(cpIp);
+  // The CP's own private addresses: a host with an internal_ip is probed on it, from
+  // one of these (cpPrivateIps.ts). Validated IPv4s only, so safe inside the quotes.
+  const cpPrivateIps = vsockToken ? cpPrivateIpv4s().filter((ip) => ip !== cpIp).join(' ') : '';
   if (vsockToken && !vsockEnabled) {
     // A host that installs, registers, heartbeats and is then NEVER scheduled is
     // indistinguishable from a healthy idle host on every dashboard we have. The
@@ -661,7 +665,7 @@ app.get('/install.sh', async (c) => {
 # with || so a vsock hiccup never aborts the install — the host still reboots +
 # registers (worst case: unschedulable until a re-run).
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
-PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_API_URL="\$API_URL" \\
+PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}' PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
   PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\
@@ -1079,7 +1083,17 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
   fi
 else
   echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
-  bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  # 01-bootstrap.sh pinned the host kernel (pin-host-kernel.sh sets GRUB_DEFAULT),
+  # but this install still runs the image's newer kernel until the reboot below.
+  # Stage the PINNED kernel, not uname -r: a guest kernel off the fleet's makes
+  # the scheduler's guest-kernel gate refuse this host every template (node-7,
+  # 2026-11-04: staged 6.8.0-146, ready and never placed on).
+  PINNED_KVER=\$(sed -n 's/^GRUB_DEFAULT=".*with Linux \\(.*\\)"\$/\\1/p' /etc/default/grub 2>/dev/null)
+  if [ -n "\$PINNED_KVER" ] && [ -e "/boot/vmlinuz-\$PINNED_KVER" ]; then
+    PT_GUEST_KVER="\$PINNED_KVER" bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  else
+    bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  fi
 fi
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
@@ -1161,6 +1175,11 @@ ${vsockEnv}EOF
 # of auto-detecting (PUBLIC_IP), and the CP dials :18048 on it (PT_INTERNAL_IP).
 if [ -n "\$PT_HOST_IP" ]; then
   printf 'PUBLIC_IP=%s\\nPT_INTERNAL_IP=%s\\n' "\$PT_HOST_IP" "\$PT_HOST_IP" >> /etc/platinum/host.env
+# An operator-exported PT_INTERNAL_IP (a private network next to the public IP)
+# is already in the :18048 cert SAN; without it here the host registers with no
+# internal_ip and the CP rejects that cert (node-7, 2026-11-04).
+elif [ -n "\${PT_INTERNAL_IP:-}" ]; then
+  printf 'PT_INTERNAL_IP=%s\\n' "\$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
 chmod 0600 /etc/platinum/host.env
 umask 022
@@ -3767,6 +3786,10 @@ const HEALTH_INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2,
  * fails and keeps the old colour — both of which are what a misconfiguration
  * should look like.
  */
+// The public status page's 10-minute sections, loaded before the first request
+// (the health port reports `status_warm`, and cp-swap waits for it).
+void warmStatusCaches();
+
 if (healthPort > 0) {
   if (healthPort === port) {
     console.error(
@@ -3795,7 +3818,7 @@ if (healthPort > 0) {
         };
         try { await sql`select 1`; }
         catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
-        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
+        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version, status_warm: statusWarm() });
       },
     });
   } catch (e: any) {

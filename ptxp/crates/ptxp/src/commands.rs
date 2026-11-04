@@ -342,7 +342,7 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                 }
             }
         }
-        Command::Hook { action } => return hook(g, *action),
+        Command::Hook { action } => return hook(g, action.clone()),
         Command::Skill { action } => match action {
             SkillCmd::Print => out(skill::SKILL_MD)?,
             SkillCmd::Install { agent, project } => {
@@ -487,15 +487,32 @@ fn skill_check(g: &Global, only: Option<SkillCheckPart>) -> anyhow::Result<i32> 
 
 fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
     use ptxp_term::hook;
-    let tilde = |p: &std::path::Path| {
-        let h = ptxp_api::paths::home();
-        p.strip_prefix(&h).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| p.display().to_string())
-    };
+    let home = ptxp_api::paths::home();
+    let tilde = |p: &std::path::Path| ptxp_term::hook::scope::tilde(p, &home);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
+    let here = |v: Vec<String>| if v.is_empty() { vec![cwd.to_string_lossy().into_owned()] } else { v };
+    if let Ok(Some(m)) = hook::migrate() {
+        if g.output != Output::Json {
+            ptxp_ui::note(hook::migrated_line(m));
+        }
+    }
+    // An older build's block (it fired in every window, it never read the
+    // folders) is brought to this build first: `hook add` and `hook on` mean
+    // the scoped hook. Marko's Mac, 2026-11-04: `hook on` turned the old
+    // global block back on until `hook install` ran.
+    if !matches!(a, HookCmd::Uninstall) {
+        if let Ok(files) = hook::refresh() {
+            if !files.is_empty() && g.output != Output::Json {
+                ptxp_ui::note("shell hook updated to this build (it opens Platinum only in its folders)");
+            }
+        }
+    }
     match a {
         HookCmd::Install => {
             for f in hook::install()? {
                 step_ok(g, "Shell hook", tilde(&f), None);
             }
+            hook_scope_note(g);
         }
         HookCmd::Uninstall => {
             for f in hook::uninstall()? {
@@ -504,27 +521,138 @@ fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
         }
         HookCmd::On => {
             hook::set_enabled(true)?;
-            step_ok(g, "Shell hook", "new windows open on your box", None);
+            let n = hook::scope().paths.len();
+            if n == 0 {
+                step_ok(g, "Shell hook", "on · no folders yet, so every window stays local: ptxp hook add <folder>", None);
+            } else {
+                step_ok(g, "Shell hook", format!("on · new windows in {} open on your computer on Platinum", hook_folders(&hook::scope().paths)), None);
+            }
+            hook_scope_note(g);
         }
         HookCmd::Off => {
             hook::set_enabled(false)?;
-            step_ok(g, "Shell hook", "new windows stay local (ptxp hook on to undo)", None);
+            step_ok(g, "Shell hook", "off · every new window stays local (ptxp hook on to undo)", None);
         }
-        HookCmd::Status => {
-            let s = hook::state();
-            let word = match s {
+        HookCmd::Add { paths } => {
+            for p in here(paths) {
+                let r = hook::scope::add_at(&hook::scope_toml(), &hook::scope_file(), &home, &cwd, &p).map_err(|e| CliError::new(e).hint("ptxp hook add ~/work/app   or   ptxp hook add '~/code/*'").code(2))?;
+                let (word, n) = match r {
+                    hook::scope::Added::New(n) => ("Hook folder", n),
+                    hook::scope::Added::Already(n) => ("Already", n),
+                };
+                let missing = !hook::scope::is_glob(&n) && !std::path::Path::new(&hook::scope::expand(&n, &home)).exists();
+                step_ok(g, word, if missing { format!("{n} (not there yet)") } else { n }, None);
+            }
+            hook_scope_note(g);
+        }
+        HookCmd::Rm { paths, all } => {
+            if all {
+                let had = hook::scope().paths;
+                hook::scope::write_at(&hook::scope_toml(), &hook::scope_file(), &home, &[])?;
+                step_ok(g, "Removed", format!("{} · every new window stays local", if had.is_empty() { "no folders".to_string() } else { hook_folders(&had) }), None);
+            } else {
+                for p in here(paths) {
+                    match hook::scope::rm_at(&hook::scope_toml(), &hook::scope_file(), &home, &cwd, &p).map_err(|e| CliError::new(e).code(2))? {
+                        Some(n) => step_ok(g, "Removed", n, None),
+                        None => return Err(CliError::new(format!("{p} is not a hook folder")).hint("ptxp hook list").code(2).into()),
+                    }
+                }
+            }
+        }
+        HookCmd::List | HookCmd::Status => {
+            let s = hook::scope();
+            let word = match hook::state() {
                 hook::HookState::On => "on",
                 hook::HookState::Off => "off",
                 hook::HookState::Absent => "absent",
             };
+            let m = hook::scope::matching(&s.paths, &home, &cwd);
             if g.output == Output::Json {
-                json(&json!({ "hook": word }))?;
+                json(&json!({ "hook": word, "paths": s.paths, "here": m.is_some(), "here_matches": m }))?;
+            } else if matches!(a, HookCmd::List) {
+                out(&s.paths.iter().map(|p| format!("{p}\n")).collect::<String>())?;
+                if s.paths.is_empty() {
+                    ptxp_ui::note("no hook folders: every new window stays local (ptxp hook add <folder>)");
+                }
             } else {
-                out(&format!("{word}\n"))?;
+                let mut t = format!("{word}\n");
+                for p in &s.paths {
+                    t.push_str(&format!("  {p}\n"));
+                }
+                if s.paths.is_empty() {
+                    t.push_str("  no folders: every new window stays local (ptxp hook add <folder>)\n");
+                }
+                let opens = word == "on" && m.is_some();
+                t.push_str(&format!("here: {}\n", if opens { "a new window opens on your computer on Platinum" } else { "a new window stays local" }));
+                out(&t)?;
             }
         }
     }
     Ok(0)
+}
+
+/// A window the hook started, outside every hook folder: an older build's
+/// block (it fired in every window) still in the rc files. It is brought to
+/// this build (scoped; the migration line once) and the window stays local.
+fn hook_fires_here(cwd: Option<&str>) -> bool {
+    use ptxp_term::hook;
+    let home = ptxp_api::paths::home();
+    let dir = cwd.map(std::path::PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| home.clone());
+    let migrated = hook::migrate().ok().flatten();
+    if hook::scope::matching(&hook::scope().paths, &home, &dir).is_some() {
+        return true;
+    }
+    let _ = hook::refresh();
+    if let Some(m) = migrated {
+        ptxp_ui::note(hook::migrated_line(m));
+    }
+    false
+}
+
+/// `~/a`, `~/a and ~/b`, `~/a and 2 more`.
+fn hook_folders(p: &[String]) -> String {
+    match p {
+        [] => "no folders".into(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, rest @ ..] => format!("{a} and {} more", rest.len()),
+    }
+}
+
+/// After a change: one line when the switch or the block keeps the folders from firing.
+fn hook_scope_note(g: &Global) {
+    if g.output == Output::Json || ptxp_term::hook::scope().paths.is_empty() {
+        return;
+    }
+    match ptxp_term::hook::state() {
+        ptxp_term::hook::HookState::Off => ptxp_ui::note("the hook is off: ptxp hook on to open these folders on Platinum"),
+        ptxp_term::hook::HookState::Absent => ptxp_ui::note("the hook is not in your shell: ptxp hook install"),
+        ptxp_term::hook::HookState::On => {}
+    }
+}
+
+/// Moved projects' local folders as hook folders, so a window opened in one
+/// lands on the box and everything else stays local. One line; never fails
+/// the move.
+pub fn register_hook_folders(ui: &Ui, folders: &[std::path::PathBuf]) {
+    use ptxp_term::hook;
+    let home = ptxp_api::paths::home();
+    let _ = hook::migrate();
+    let mut added = Vec::new();
+    for f in folders {
+        if let Ok(hook::scope::Added::New(n)) = hook::scope::add_at(&hook::scope_toml(), &hook::scope_file(), &home, &home, &f.to_string_lossy()) {
+            added.push(n);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let tail = match hook::state() {
+        hook::HookState::On => "new windows there open on your computer on Platinum",
+        hook::HookState::Off => "the hook is off: ptxp hook on to open them on Platinum",
+        hook::HookState::Absent => "the hook is not in your shell: ptxp hook install",
+    };
+    ui.note(&format!("hook folder {} · {tail} (ptxp hook rm to undo)", hook_folders(&added)));
 }
 
 fn config_cmd(g: &Global, a: Option<&ConfigCmd>) -> anyhow::Result<i32> {
@@ -605,7 +733,21 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
     // command's own error, as before.
     if networked {
         if let Ok(c) = ctx(&g) {
-            auth::require_ptxp(&c).await?;
+            let hooked = matches!(&cmd, Command::Attach(a) if a.from_hook);
+            if hooked {
+                // A new window never waits on this (offline, an API that hangs:
+                // it took 10 s) and says why in the hook's one line.
+                let r = match tokio::time::timeout(HOOK_GATE, auth::require_ptxp(&c)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(CliError::new("cannot reach Platinum").hint("ptxp status").into()),
+                };
+                if let Err(e) = r {
+                    eprintln!("{}", paint(Tone::Dim, hook_line(&e)));
+                    return Ok(1);
+                }
+            } else {
+                auth::require_ptxp(&c).await?;
+            }
         }
     }
     let span = ptxp_metrics::span(op);
@@ -641,13 +783,23 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             let c = ctx(g)?;
             let b = boxes::must(&c, name.as_deref()).await?;
             let t0 = Instant::now();
-            boxes::stop(&c, &b).await?;
+            // A box that does not answer stops all the same (the host saves its
+            // disk as it stands); what was saved is said as it is.
+            let was_silent = crate::restart::known_silent(&b);
+            let ui = Ui::new(silent(g) || g.output == Output::Json, false, None);
+            let tk = ui.task(format!("Stopping {}", ptxp_api::primary::label(&b.name)));
+            tk.set("saving its disk and stopping");
+            let r = crate::restart::stop_and_report(&c, &tk, &b).await;
+            tk.clear();
+            ui.finish();
+            let after = r?;
             if g.output == Output::Json {
-                json(&json!({ "name": b.name, "state": "stopped", "ms": t0.elapsed().as_millis() as u64 }))?;
+                json(&json!({ "name": b.name, "state": after.state.as_str(), "was_answering": !was_silent, "ms": t0.elapsed().as_millis() as u64 }))?;
             }
-            step_ok(g, &ptxp_api::primary::label(&b.name), "asleep: its disks are saved (your next window wakes it)", Some(t0.elapsed()));
+            step_ok(g, &ptxp_api::primary::label(&b.name), crate::restart::stop_text(was_silent, &after), Some(t0.elapsed()));
             Ok(0)
         }
+        Command::Restart { name, force, elsewhere } => crate::restart::run(g, name, force, elsewhere).await,
         Command::Use { name } => use_box(g, name).await,
         Command::Rm { name, yes } => {
             let c = ctx(g)?;
@@ -827,11 +979,14 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
             return Ok(0);
         }
         let b = primary.unwrap_or_else(|| list[0].clone());
-        if ptxp_ui::prompt::confirm("Open a terminal on your computer now?", true)? {
+        // In a hook folder (the switch on) a window here opens on the box
+        // anyway: no question. It opens in this folder's box path.
+        let hooked = ptxp_term::hook::state() == ptxp_term::hook::HookState::On && std::env::current_dir().is_ok_and(|d| ptxp_term::hook::scope::matching(&ptxp_term::hook::scope().paths, &ptxp_api::paths::home(), &d).is_some());
+        if hooked || ptxp_ui::prompt::confirm("Open a terminal on your computer now?", true)? {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
                 let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
             }
-            return attach_box(&c, b, ptxp_term::AttachOpts::default()).await;
+            return attach_box(&c, b, ptxp_term::AttachOpts { dir: start_dir(None), ..Default::default() }).await;
         }
         return Ok(0);
     }
@@ -842,6 +997,9 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
 /// the shell hook's block (an older build's at the end of ~/.zshrc, without
 /// --cwd) and the skill's local copies (stale or in places agents list twice).
 fn upgrade_here() {
+    if let Ok(Some(m)) = ptxp_term::hook::migrate() {
+        ptxp_ui::note(ptxp_term::hook::migrated_line(m));
+    }
     if let Ok(files) = ptxp_term::hook::refresh() {
         if !files.is_empty() {
             ptxp_ui::note(&format!("shell hook updated to this build, at the top of {}", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")));
@@ -852,11 +1010,14 @@ fn upgrade_here() {
     }
 }
 
-fn hook_word() -> &'static str {
+/// `on in ~/work/app`, `on in ~/a and 2 more`, `on, no folders`, `off`, `not installed`.
+fn hook_word() -> String {
+    let p = ptxp_term::hook::scope().paths;
     match ptxp_term::hook::state() {
-        ptxp_term::hook::HookState::On => "on",
-        ptxp_term::hook::HookState::Off => "off",
-        ptxp_term::hook::HookState::Absent => "not installed",
+        ptxp_term::hook::HookState::On if p.is_empty() => "on, no folders".into(),
+        ptxp_term::hook::HookState::On => format!("on in {}", hook_folders(&p)),
+        ptxp_term::hook::HookState::Off => "off".into(),
+        ptxp_term::hook::HookState::Absent => "not installed".into(),
     }
 }
 
@@ -1016,12 +1177,18 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         let mut p = if ptxp_api::paths::link_policy().exists() { ptxp_link::policy::read() } else { onboard::default_link() };
         if let Some(f) = &a.link_files {
             p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+            p.choose("files");
         }
-        p.write = a.link_write || (p.write && a.link_files.is_none());
+        // Allow-only flags over the defaults (write and exec are on already).
         if a.link_write {
+            p.write = true;
             p.write_files.clear(); // asked for: anywhere under `files`
+            p.choose("write");
         }
-        p.exec = a.link_exec;
+        if a.link_exec {
+            p.exec = true;
+            p.choose("exec");
+        }
         policy = Some(p);
     } else if !ptxp_api::paths::link_policy().exists() {
         policy = Some(onboard::default_link());
@@ -1114,7 +1281,7 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
         let rows: Vec<Value> = list.iter().map(|b| with_role(b, &list, primary)).collect();
-        json(&json!({ "computer": pc, "home": spec::home_volume(), "hook": hook, "boxes": rows, "work": work }))?;
+        json(&json!({ "computer": pc, "home": spec::home_volume(), "hook": hook, "hook_paths": ptxp_term::hook::scope().paths, "boxes": rows, "work": work }))?;
         return Ok(0);
     }
     if pc.state == "none" {
@@ -1124,6 +1291,13 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
     out(&format!("{}  {}\n", paint(Tone::Strong, "your computer"), computer_line(&pc)))?;
     for w in computer_warnings(&list, primary) {
         ptxp_ui::warn(&w);
+    }
+    // Not answering, restarting, healed: what it is and the next step.
+    for b in list.iter().filter(|b| !b.is_retired()) {
+        if let Some(l) = crate::restart::health_line(b, ptxp_metrics::time::now_ms()) {
+            let l = if primary.is_some_and(|p| p.id == b.id) || l.starts_with(&ptxp_api::primary::label(&b.name)) { l } else { format!("{}: {l}", b.name) };
+            ptxp_ui::warn(&l);
+        }
     }
     if let Some(w) = primary.and_then(|p| box_build_lag(&p.name, crate::setup::recorded_box_build(&p.name).as_ref(), &ptxp_api::build::Build::this())) {
         ptxp_ui::warn(&w);
@@ -1194,7 +1368,7 @@ async fn status_machines(g: &Global, wide: bool, all: bool) -> anyhow::Result<i3
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
         let primary = ptxp_api::primary::resolve(&list);
-        json(&json!({ "home": spec::home_volume(), "hook": hook, "primary": primary.map(|p| p.name.clone()), "boxes": list.iter().map(|b| with_role(b, &list, primary)).collect::<Vec<_>>(), "work": work }))?;
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "hook_paths": ptxp_term::hook::scope().paths, "primary": primary.map(|p| p.name.clone()), "boxes": list.iter().map(|b| with_role(b, &list, primary)).collect::<Vec<_>>(), "work": work }))?;
         return Ok(0);
     }
     if drawn > 0 {
@@ -1247,6 +1421,32 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
     let mut woke = false;
     let r = async {
         let b = match existing {
+            Some(b) if b.is_running() && (crate::restart::known_silent(&b) || !crate::restart::answers(&c, &b).await) => {
+                // Up means usable: a box that runs but does not answer is restarted
+                // (its disk saved from the host first), never waited on.
+                tk.set("running but not answering: restarting it (its disk is saved first)");
+                woke = true;
+                match boxes::restart(&c, &b, false).await? {
+                    Some(_) => {
+                        let t = Instant::now();
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let nb = boxes::get(&c, &b.id).await?;
+                            let rec = nb.health.as_ref().and_then(|h| h.restart.clone());
+                            match rec.as_ref().map(|r| r.phase.as_str()) {
+                                Some("done") => break nb,
+                                Some("failed") => return Err(CliError::new(format!("the restart did not finish: {}", rec.and_then(|r| r.error).unwrap_or_default())).hint(ptxp_api::primary::cmd("restart", &b.name)).into()),
+                                _ if t.elapsed() > Duration::from_secs(900) => return Err(CliError::new("still restarting").hint("ptxp status").into()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    None => {
+                        boxes::stop(&c, &b).await?;
+                        boxes::wake(&c, boxes::get(&c, &b.id).await?).await?
+                    }
+                }
+            }
             Some(b) => {
                 tk.set(if b.is_running() { "running" } else { "waking" });
                 woke = !b.is_running();
@@ -1309,6 +1509,9 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         }
         return Err(CliError::new(spec::on_machine_text()).hint("ptxp status   (what runs where); on your own computer: ptxp attach").code(2).into());
     }
+    if a.from_hook && !hook_fires_here(a.cwd.as_deref()) {
+        return Ok(1);
+    }
     if a.from_hook {
         // The hook path never prints a stack or waits on a broken setup:
         // exit 1 and the local shell takes over.
@@ -1324,7 +1527,11 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
                     }
                     b
                 }
-                None => boxes::find(&c, a.name.as_deref()).await?.ok_or_else(|| anyhow::anyhow!("your computer is not set up yet"))?,
+                // Bounded: an API that hangs never holds a new window.
+                None => tokio::time::timeout(HOOK_LOOKUP, boxes::find(&c, a.name.as_deref()))
+                    .await
+                    .map_err(|_| CliError::new("cannot reach Platinum").hint("ptxp status"))??
+                    .ok_or_else(|| anyhow::anyhow!("your computer is not set up yet"))?,
             };
             let b = warn_disk_on_attach(&c, b).await;
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
@@ -1341,7 +1548,7 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         return Ok(match r {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("{}", paint(Tone::Dim, format!("ptxp: {}", short(&e))));
+                eprintln!("{}", paint(Tone::Dim, hook_line(&e)));
                 1
             }
         });
@@ -1367,6 +1574,22 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
+}
+
+/// The PTXP gate a hooked window checks (once a day: a yes is remembered).
+const HOOK_GATE: Duration = Duration::from_secs(3);
+
+/// The box lookup a hooked window makes when nothing is cached.
+const HOOK_LOOKUP: Duration = Duration::from_secs(5);
+
+/// The one line a hooked window leaves before the local shell: what is
+/// wrong and the command that fixes it (the hook then says "staying local").
+pub(crate) fn hook_line(e: &anyhow::Error) -> String {
+    let hint = e.downcast_ref::<CliError>().and_then(|c| c.hint.clone());
+    match hint {
+        Some(h) => format!("ptxp: {} · {h}", short(e)),
+        None => format!("ptxp: {}", short(e)),
+    }
 }
 
 /// How old the primary record may be before a window lists the machines
@@ -1463,16 +1686,24 @@ async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts)
 }
 
 /// The box path of `cwd` (else this process's directory): a new window opens
-/// where the last one was, as local terminals do.
+/// where the last one was, as local terminals do (`~/Projects/x` is
+/// `/work/Projects/x`; the holder falls back to its nearest existing parent).
+/// Used by the hook, `ptxp attach` and bare `ptxp`.
 fn start_dir(cwd: Option<&str>) -> Option<String> {
     let here = cwd.map(std::path::PathBuf::from).or_else(|| std::env::current_dir().ok())?;
-    ptxp_term::box_dir(&here, &ptxp_api::paths::home())
+    let home = ptxp_api::paths::home();
+    ptxp_term::box_dir(&here, &home).or_else(|| {
+        // A home reached through a symlink (or a cwd given by its real path).
+        let real_home = std::fs::canonicalize(&home).ok()?;
+        let real_here = std::fs::canonicalize(&here).ok()?;
+        ptxp_term::box_dir(&real_here, &real_home)
+    })
 }
 
 /// A box that restarted (or became a new sandbox) took its link agent and
 /// secret with it: a running daemon is replaced, so the link prepares at
 /// once instead of waiting for its heartbeat to run out.
-fn relink(g: &Global, box_name: &str) {
+pub(crate) fn relink(g: &Global, box_name: &str) {
     if ptxp_link::daemon::running(box_name) {
         let _ = ptxp_link::daemon::stop(box_name);
         let _ = ptxp_link::daemon::ensure_with(box_name, g.profile.as_deref());
@@ -1532,7 +1763,15 @@ async fn attach_box_gated(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts, gate: Op
 async fn tabs(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::must(&c, name.as_deref()).await?;
-    let t = if b.is_running() { ptxp_term::list_tabs(&c, &b).await? } else { Vec::new() };
+    let t = if b.is_running() {
+        match ptxp_term::list_tabs(&c, &b).await {
+            Ok(t) => t,
+            Err(_) if !crate::restart::answers(&c, &b).await => return Err(crate::restart::not_answering(&b)),
+            Err(e) => return Err(e),
+        }
+    } else {
+        Vec::new()
+    };
     if g.output == Output::Json {
         json(&t)?;
         return Ok(0);
@@ -2097,6 +2336,7 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
             }
         }
         onboard::register_worktrees(&c, &b, &ok, &ui).await;
+        register_hook_folders(&ui, &moved.iter().map(|m| m.from.clone()).collect::<Vec<_>>());
         let _ = ptxp_move::repos::rekey(&c, &b, &moved).await;
         if let Ok(vol) = ptxp_api::volumes::Volume::open(&c.client, &b.home_volume()).await {
             let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
@@ -2216,19 +2456,82 @@ async fn move_secret(g: &Global, a: MoveSecretArgs) -> anyhow::Result<i32> {
 async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::wake(&c, boxes::must(&c, Some(name)).await?).await?;
-    // One argument is a script; several are a command line (each word as given).
-    let script = if command.len() == 1 { command[0].clone() } else { command.iter().map(|w| if w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) { w.clone() } else { exec::sh_quote(w) }).collect::<Vec<_>>().join(" ") };
+    // A box the platform knows is not answering: say so now, never a 504 minutes later.
+    if crate::restart::known_silent(&b) && !crate::restart::answers(&c, &b).await {
+        return Err(crate::restart::not_answering(&b));
+    }
+    let script = command_line(command);
+    // Both streams arrive here line by line, as they are written; the
+    // result's stderr is the same lines again, so it is not printed twice.
+    let said = std::sync::atomic::AtomicBool::new(false);
     let print = |l: &str| {
+        said.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = out(&format!("{l}\n"));
     };
-    let r = exec::run_long(&c, &b, &exec::as_dev(&script), &print, Duration::from_secs(6 * 3600)).await?;
-    if !r.stderr.is_empty() {
-        eprint!("{}", r.stderr);
-        if !r.stderr.ends_with('\n') {
-            eprintln!();
+    let as_dev = exec::as_dev(&script);
+    let run = exec::run_long(&c, &b, &as_dev, &print, Duration::from_secs(6 * 3600));
+    tokio::pin!(run);
+    // A box that hung before the platform saw it: a second, tiny exec beside
+    // this one; when that does not come back and this one said nothing, the
+    // box does not answer (a quiet command keeps running: its box answers).
+    tokio::select! {
+        r = &mut run => return Ok(r?.code),
+        ok = crate::restart::answers(&c, &b) => {
+            if !ok && !said.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::restart::not_answering(&b));
+            }
         }
     }
-    Ok(r.code)
+    Ok(run.await?.code)
+}
+
+/// [`command_line`] for the local computer: the box's shell already turned
+/// `~/x` into `/home/dev/x`, a path the computer never has, so a word there
+/// is the computer's own home (`"$HOME"'/x'`). `ptxp local exec -- ls
+/// ~/Projects` lists the user's Projects, not the box's.
+pub fn local_command_line(command: &[String]) -> String {
+    if command.len() == 1 {
+        return command[0].clone();
+    }
+    let home = ptxp_api::spec::HOME_MOUNT;
+    command
+        .iter()
+        .map(|w| match w.strip_prefix(home).filter(|r| r.is_empty() || r.starts_with('/')) {
+            Some("") => "\"$HOME\"".to_string(),
+            Some(rest) => format!("\"$HOME\"{}", exec::sh_quote(rest)),
+            None => quote_word(w),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `--cwd` for the local computer: the box's `/home/dev/…` (what `~/…`
+/// became on the box) is `~/…` there.
+pub fn local_cwd(c: &str) -> String {
+    match c.strip_prefix(ptxp_api::spec::HOME_MOUNT).filter(|r| r.is_empty() || r.starts_with('/')) {
+        Some(rest) => format!("~{rest}"),
+        None => c.to_string(),
+    }
+}
+
+/// The shell line for `ptxp exec … -- <command…>` and `ptxp local exec --
+/// <command…>`: one argument is a script as it is; several are a command
+/// line, each word quoted as given (`zsh -lc 'supabase stop'` stays three
+/// words, a path with spaces one).
+pub fn command_line(command: &[String]) -> String {
+    if command.len() == 1 {
+        return command[0].clone();
+    }
+    command.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// One word for a shell line: as it is when nothing in it is special, else quoted.
+fn quote_word(w: &str) -> String {
+    if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) {
+        w.to_string()
+    } else {
+        exec::sh_quote(w)
+    }
 }
 
 // ── link ─────────────────────────────────────────────────────────────────────
@@ -2249,6 +2552,7 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         let mut p = ptxp_link::policy::read();
         if let Some(f) = &a.allow_files {
             p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+            p.choose("files");
         }
         if a.allow_write {
             p.write = true;
@@ -2281,6 +2585,12 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         }
         if a.deny_paste_images {
             p.paste_images = false;
+        }
+        // What the user set by hand: a later change of defaults leaves it alone.
+        for (key, set) in [("write", a.allow_write || a.deny_write), ("exec", a.allow_exec || a.deny_exec), ("paste", a.allow_paste || a.deny_paste), ("temp", a.allow_temp || a.deny_temp), ("paste_images", a.allow_paste_images || a.deny_paste_images)] {
+            if set {
+                p.choose(key);
+            }
         }
         ptxp_link::policy::write(&p)?;
     }
@@ -2447,7 +2757,7 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::Url { port } => return crate::ports_cmd::local_url(port).await,
         LocalCmd::Share { port, ttl } => return crate::ports_cmd::local_share(g, port, ttl.as_deref()).await,
         LocalCmd::Exec { cwd, command } => {
-            let r = l::exec(&command.join(" "), cwd.as_deref()).await?;
+            let r = l::exec(&local_command_line(&command), cwd.as_deref().map(local_cwd).as_deref()).await?;
             out(&r.stdout)?;
             eprint!("{}", r.stderr);
             return Ok(r.code);
@@ -2463,6 +2773,7 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::Xclip { args } => return shim_out(ptxp_link::shims::xclip(&shim_args(args)).await),
         LocalCmd::WlPaste { args } => return shim_out(ptxp_link::shims::wl_paste(&shim_args(args)).await),
         LocalCmd::WlCopy { args } => return shim_out(ptxp_link::shims::wl_copy(&shim_args(args)).await),
+        LocalCmd::NotifySend { args } => return shim_out(ptxp_link::shims::notify_send(&shim_args(args)).await),
     }
     Ok(0)
 }
@@ -3115,6 +3426,31 @@ async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ptxp local exec -- zsh -lc 'supabase stop'` ran `zsh -lc supabase stop`:
+    /// the words were joined unquoted. Each word now reaches the shell as given.
+    #[test]
+    fn a_command_line_keeps_each_word() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::command_line(&w(&["supabase stop --all"])), "supabase stop --all", "one argument is a script");
+        assert_eq!(super::command_line(&w(&["zsh", "-lc", "supabase stop"])), "zsh -lc 'supabase stop'");
+        assert_eq!(super::command_line(&w(&["ls", "/tmp/a b", "it's", ""])), "ls '/tmp/a b' 'it'\\''s' ''");
+        let out = std::process::Command::new("sh").arg("-c").arg(super::command_line(&w(&["printf", "%s|", "a b", "c"]))).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|c|");
+    }
+
+    /// `ptxp local exec -- ls ~/Projects` on a box: the box's shell made it
+    /// /home/dev/Projects. On the computer it is its own home.
+    #[test]
+    fn the_box_home_in_a_local_command_is_the_computers() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::local_command_line(&w(&["ls", "/home/dev/Projects", "/home/dev", "/home/devx", "a b"])), "ls \"$HOME\"'/Projects' \"$HOME\" /home/devx 'a b'");
+        let line = super::local_command_line(&w(&["printf", "%s|", "/home/dev/My Files", "/home/dev"]));
+        let out = std::process::Command::new("sh").arg("-c").arg(&line).env("HOME", "/Users/me").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/Users/me/My Files|/Users/me|", "{line}");
+        assert_eq!(super::local_command_line(&w(&["ls ~/x"])), "ls ~/x", "a script is left to the computer's shell");
+        assert_eq!((super::local_cwd("/home/dev/app"), super::local_cwd("/home/dev"), super::local_cwd("/Users/me/app")), ("~/app".into(), "~".into(), "/Users/me/app".into()));
+    }
 
     #[test]
     fn status_warns_when_the_box_runs_an_older_ptxp() {

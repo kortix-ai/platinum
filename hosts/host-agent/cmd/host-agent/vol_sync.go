@@ -417,6 +417,13 @@ func volSyncStalled(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
 	}
+	// The guest writes faster than its device takes it, and its commit was
+	// not taken rather than freezing it (vold.ErrCodeGuestWritingHard): the
+	// same wait-and-retry as a commit that ran out of time.
+	var ce *vold.CodedError
+	if errors.As(err, &ce) && ce.Code == vold.ErrCodeGuestWritingHard {
+		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
+	}
 	return nil
 }
 

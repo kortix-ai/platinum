@@ -105,7 +105,7 @@ jobs:
       pull-requests: write # sticky coverage comment
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -221,7 +221,7 @@ jobs:
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum

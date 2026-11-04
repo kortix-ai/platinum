@@ -275,3 +275,67 @@ class CommentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GATE_METRICS = {"verdict": "PASS",
+                "meta": {"sha": "6758f8861c25e3fa9aa205891bc81db019ef1fd9", "sha12": "6758f8861c25", "run_id": "6758f8861c25-20261103T224242Z", "giga": "5a7f32487f34"},
+                "ref_meta": {"run_id": "cd2379a780d7-20261103T221036Z"},
+                "tiers": {"light": {"checks": 142, "pass": 142, "fail": 0, "skip": 0}, "heavy": {"checks": 68, "pass": 67, "fail": 0, "skip": 1}},
+                "counts": {"pass": 209}, "fails": {}, "not_run": [], "skipped": 1,
+                "latency": [{"key": "client.start", "candidate": 112, "reference": 115, "state": "steady"}]}
+
+
+class ReleaseGateTests(unittest.TestCase):
+    """A PR whose own head was not gated shows the dynamic tests of the release gate that carried it."""
+
+    def test_a_release_gate_is_the_prs_dynamic_tests(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g",
+                              release_gates=[pr_report.gate_eval(GATE_METRICS)])
+        self.assertIn("evidence valid · release gate PASS", md.splitlines()[1])
+        self.assertIn("✅ PASS · 209/210 dynamic · latency 1/1 steady · release `6758f8861` carrying this PR", md)
+        self.assertIn("xychart-beta", md.split("<details>")[0])
+
+    def test_without_one_the_report_still_says_no_gate_run(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertIn("no gate run", md.splitlines()[1])
+
+    def test_a_gate_of_a_build_without_the_pr_is_refused(self):
+        import json, tempfile
+        from unittest import mock
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(GATE_METRICS, f)
+        fake = mock.MagicMock()
+        fake.pr.return_value = dict(PR, merged_at=None)
+        fake.contains.return_value = False
+        with mock.patch.object(pr_report, "GitHub", return_value=fake), \
+             mock.patch.object(pr_report, "build", return_value=(dict(PR, merged_at=None), RUN, [job("api-int")], [])):
+            with self.assertRaises(SystemExit) as e:
+                pr_report.main(["--repo", "x/y", "--pr", "2487", "--gate", f.name])
+        self.assertIn("does not contain PR #2487", str(e.exception))
+        fake.contains.assert_called_once_with("6758f8861c25e3fa9aa205891bc81db019ef1fd9", PR["head"]["sha"])
+
+
+class PickRunTests(unittest.TestCase):
+    def test_the_run_that_ran_the_most_jobs_wins_over_a_label_runs_one(self):
+        from unittest import mock
+        gh = mock.MagicMock(repo="x/y")
+        gh._req.return_value = {"workflow_runs": [
+            {"id": 1, "status": "completed", "conclusion": "success"},   # label event: 1 job, 12 skipped
+            {"id": 2, "status": "completed", "conclusion": "success"},   # the real run: 15 jobs
+            {"id": 3, "status": "completed", "conclusion": "skipped"}]}
+        gh.jobs.side_effect = lambda rid: ([job("pr-report")] + [job(f"s{i}", "skipped", tests={}) for i in range(12)] if rid == 1
+                                           else [job(f"j{i}") for i in range(15)])
+        run, jobs = pr_report.pick_run(gh, "abc")
+        self.assertEqual(run["id"], 2)
+        self.assertEqual(len(jobs), 15)
+
+    def test_a_given_run_id_is_used_as_is(self):
+        from unittest import mock
+        gh = mock.MagicMock(repo="x/y")
+        gh.tests_run.return_value = {"id": 9}
+        gh.jobs.return_value = [job("a")]
+        run, jobs = pr_report.pick_run(gh, "abc", 9)
+        self.assertEqual(run["id"], 9)
+        gh._req.assert_not_called()

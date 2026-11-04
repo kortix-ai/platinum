@@ -543,3 +543,21 @@ dbTest('a commit in flight on a required or healthy volume does not make the pro
   expect(by('/req')).toMatchObject({ code: null, required: true });
   expect((await bootMounts(body.id)).map((m) => m.mountPath).sort()).toEqual(['/ok', '/req']);
 });
+
+dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_writer, carved out of w_mount_rows', async () => {
+  // Prod 2026-11-03: one tenant's creates spent 116-160 ms in w_mount_rows where
+  // its round trips account for ~60 ms; the parts say which statement holds the rest.
+  const data = await volume();
+  const lines: string[] = [];
+  const log = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+  let res: Response;
+  try {
+    res = await quiet(() => create({ '/data': { volume: data.name } }));
+  } finally {
+    log.mockRestore();
+  }
+  expect(res.status, await res.clone().text()).toBe(201);
+  const line = lines.find((l) => l.startsWith('[create-timing]'));
+  expect(line).toBeTruthy();
+  expect(line!).toMatch(/ wm_insert=\d+ wm_writer=\d+ w_mount_rows=\d+/);
+});
