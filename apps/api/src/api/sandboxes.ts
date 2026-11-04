@@ -42,6 +42,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
@@ -2619,6 +2620,10 @@ type SandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
+// Keyed by sandbox id. A row read before a write committed must not be stored
+// after invalidateSbx() ran for that write (loadFence.ts) — the stale-row exec
+// below would otherwise come back for a full TTL.
+const sbxFence = newLoadFence<string>();
 
 // A sandbox's env, cached per id and VERSION. env_version is bumped by the
 // sandboxes_env_derived trigger on every env change, and the version a caller
@@ -2637,10 +2642,14 @@ export async function sandboxEnvCached(
   const version = sbx.envVersion ?? -1;
   const hit = envCache.get(sbx.id);
   if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
-  const [r] = await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
-    .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+  const r = await sbxFence.load(sbx.id,
+    async () => (await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
+      .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1))[0],
+    (r) => {
+      envCache.set(sbx.id, { version: r?.envVersion ?? version, env: (r?.envVars ?? {}) as Record<string, string>,
+        expires: Date.now() + ENV_CACHE_TTL_MS });
+    });
   const env = (r?.envVars ?? {}) as Record<string, string>;
-  envCache.set(sbx.id, { version: r?.envVersion ?? version, env, expires: Date.now() + ENV_CACHE_TTL_MS });
   if (envCache.size > 10_000) {
     for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
   }
@@ -2747,6 +2756,7 @@ export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
   envCache.delete(id);
+  sbxFence.invalidate(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -2788,8 +2798,8 @@ async function loadSbxCached(c: any) {
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
   // Same org scope as the key above (orgScope/isCrossOrgActor), every column but
   // env_vars.
-  const sbx = await sandboxLiteRowById(auth, id);
-  sbxCache.set(key, { row: sbx, expires: Date.now() + CACHE_TTL_MS });
+  const sbx = await sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+    (row) => sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }));
   // Bound the map; 10k entries is plenty for any realistic burst.
   if (sbxCache.size > 10_000) {
     for (const [k, v] of sbxCache) { if (v.expires < Date.now()) sbxCache.delete(k); if (sbxCache.size < 5_000) break; }
