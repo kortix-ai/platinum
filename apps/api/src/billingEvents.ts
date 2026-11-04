@@ -32,12 +32,54 @@ export type BillingEventResource = {
 };
 
 /**
+ * The meters too busy for billing_events_org_type_ts_idx
+ * (migrations/2026-11-05-billing-events-org-type-ts-index.sql): the index
+ * holds every other event type. A filter on any other type states this
+ * predicate verbatim, a literal, so the planner can prove the partial index
+ * applies, a prepared statement's generic plan included. inference.tokens has
+ * an index of its own (billing_events_inference_org_ts_idx), reached with the
+ * type as a literal; sandbox.uptime is most of an org's events, so the org's
+ * (org_id, ts) range finds a page of it at once.
+ */
+export const TYPE_INDEX_EXCLUDES = `event_type NOT IN ('sandbox.uptime', 'inference.tokens')`;
+
+/** The sandbox side's type filter: each type reaches an index that holds it in (ts, id) order. */
+export function eventTypeFilter(eventType: string | undefined) {
+  if (!eventType) return sql``;
+  if (eventType === 'inference.tokens') return sql`AND be.event_type = 'inference.tokens'`;
+  if (eventType === 'sandbox.uptime') return sql`AND be.event_type = 'sandbox.uptime'`;
+  return sql`AND be.event_type = ${eventType} AND be.${sql.raw(TYPE_INDEX_EXCLUDES)}`;
+}
+
+/**
  * The org's billing events after `after`, oldest first, ordered by (ts, id) with
  * ts compared as exact microseconds. Events younger than two minutes are held
  * back: a settlement stamps ts inside its transaction, so one committing late
  * could otherwise land behind a cursor that already passed it.
  */
 export async function listBillingEvents(orgId: string, opts: { eventType?: string; limit: number; after: EventCursor | null }) {
+  const { limit } = opts;
+  const rows = await db.execute(billingEventsQuery(orgId, opts)) as unknown as any[];
+  const page = rows.slice(0, limit);
+  return {
+    events: page.map((r) => ({
+      id: String(r.id),
+      cursor: encodeEventCursor(r.ts_us, r.id),
+      sandbox_id: r.sandbox_id as string | null,
+      event_type: String(r.event_type),
+      size_class: r.size_class as string | null,
+      quantity: Number(r.quantity),
+      unit_price_micros: Number(r.unit_price_micros),
+      amount_micros: Math.round(Number(r.amount_micros)),
+      ts: new Date(r.ts).toISOString(),
+      resource: r.resource ? resourceOf(typeof r.resource === 'string' ? JSON.parse(r.resource) : r.resource) : null,
+    })),
+    next_cursor: rows.length > limit ? encodeEventCursor(page[page.length - 1].ts_us, page[page.length - 1].id) : null,
+  };
+}
+
+/** The feed's one statement (listBillingEvents): exported so its plan can be tested. */
+export function billingEventsQuery(orgId: string, opts: { eventType?: string; limit: number; after: EventCursor | null }) {
   const { eventType, limit, after } = opts;
   const window = (alias: string) => {
     const ts = sql.raw(`${alias}.ts`);
@@ -56,7 +98,7 @@ export async function listBillingEvents(orgId: string, opts: { eventType?: strin
            NULL::jsonb AS resource
       FROM billing_events be
      WHERE be.org_id = ${orgId} AND ${window('be')}
-       ${eventType ? sql`AND be.event_type = ${eventType}` : sql``}
+       ${eventTypeFilter(eventType)}
      ORDER BY be.ts, be.id
      LIMIT ${limit + 1})`);
   if (volumeSide) parts.push(sql`(
@@ -72,26 +114,10 @@ export async function listBillingEvents(orgId: string, opts: { eventType?: strin
      WHERE ve.org_id = ${orgId} AND ${window('ve')}
      ORDER BY ve.ts, ve.id
      LIMIT ${limit + 1})`);
-  const rows = await db.execute(sql`
+  return sql`
     SELECT * FROM (${sql.join(parts, sql` UNION ALL `)}) e
      ORDER BY e.ts_us, e.id
-     LIMIT ${limit + 1}`) as unknown as any[];
-  const page = rows.slice(0, limit);
-  return {
-    events: page.map((r) => ({
-      id: String(r.id),
-      cursor: encodeEventCursor(r.ts_us, r.id),
-      sandbox_id: r.sandbox_id as string | null,
-      event_type: String(r.event_type),
-      size_class: r.size_class as string | null,
-      quantity: Number(r.quantity),
-      unit_price_micros: Number(r.unit_price_micros),
-      amount_micros: Math.round(Number(r.amount_micros)),
-      ts: new Date(r.ts).toISOString(),
-      resource: r.resource ? resourceOf(typeof r.resource === 'string' ? JSON.parse(r.resource) : r.resource) : null,
-    })),
-    next_cursor: rows.length > limit ? encodeEventCursor(page[page.length - 1].ts_us, page[page.length - 1].id) : null,
-  };
+     LIMIT ${limit + 1}`;
 }
 
 function resourceOf(j: any): BillingEventResource {
