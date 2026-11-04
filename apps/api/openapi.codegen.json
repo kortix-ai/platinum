@@ -1470,6 +1470,17 @@
               }
             ],
             "description": "The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved."
+          },
+          "home_disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sandbox's writable mount of a shared volume under /home (PTXP's /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
           }
         },
         "required": [
@@ -1527,7 +1538,11 @@
           },
           "backpressure": {
             "type": "boolean",
-            "description": "The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org."
+            "description": "The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org."
+          },
+          "rpo_target_s": {
+            "type": "integer",
+            "description": "The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org."
           }
         },
         "required": [
@@ -1580,7 +1595,7 @@
       },
       "WorkDisk": {
         "type": "object",
-        "description": "Whether a sandbox's exclusive work volume is saving (its single-writer data volume).",
+        "description": "Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving.",
         "properties": {
           "volume_id": {
             "type": "string"
@@ -1628,6 +1643,10 @@
           "backpressure": {
             "type": "boolean",
             "description": "The host is slowing its writes until a save lands. Present only where the RPO is on for the org."
+          },
+          "rpo_target_s": {
+            "type": "integer",
+            "description": "The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org."
           }
         },
         "required": [

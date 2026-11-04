@@ -1672,6 +1672,8 @@ export interface components {
             scratch_disk?: components["schemas"]["ScratchDisk"] | null;
             /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
             work_disk?: components["schemas"]["WorkDisk"] | null;
+            /** @description The sandbox's writable mount of a shared volume under /home (PTXP's /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
+            home_disk?: components["schemas"]["WorkDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
         RootDisk: {
@@ -1687,8 +1689,10 @@ export interface components {
             warning: components["schemas"]["RootDiskWarning"] | null;
             /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org. */
             unsaved_age_s?: number | null;
-            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org. */
+            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org. */
             backpressure?: boolean;
+            /** @description The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org. */
+            rpo_target_s?: number;
         };
         /** @description A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it. */
         ScratchDisk: {
@@ -1703,7 +1707,7 @@ export interface components {
             /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
             expires_at: string | null;
         };
-        /** @description Whether a sandbox's exclusive work volume is saving (its single-writer data volume). */
+        /** @description Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving. */
         WorkDisk: {
             volume_id: string;
             mount_id: string;
@@ -1721,6 +1725,8 @@ export interface components {
             unsaved_age_s?: number | null;
             /** @description The host is slowing its writes until a save lands. Present only where the RPO is on for the org. */
             backpressure?: boolean;
+            /** @description The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org. */
+            rpo_target_s?: number;
         };
         RootDiskWarning: {
             /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */

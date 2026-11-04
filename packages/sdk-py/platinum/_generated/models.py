@@ -1061,12 +1061,13 @@ class RootDisk(BaseModel):
     unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
     warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
     unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
-    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.")
+    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org.")
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org.')
 
 
 class WorkDisk(BaseModel):
     """
-    Whether a sandbox's exclusive work volume is saving (its single-writer data volume).
+    Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving.
     """
     volume_id: str
     mount_id: str
@@ -1077,6 +1078,7 @@ class WorkDisk(BaseModel):
     warning: RootDiskWarning | None = Field(..., description='Non-null when it is not being saved, or has not finished saving.')
     unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org.')
     backpressure: bool | None = Field(None, description='The host is slowing its writes until a save lands. Present only where the RPO is on for the org.')
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org.')
 
 
 class SandboxCreated(BaseModel):
@@ -1130,3 +1132,4 @@ class SandboxState(BaseModel):
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
     work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")
+    home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a shared volume under /home (PTXP's /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")
