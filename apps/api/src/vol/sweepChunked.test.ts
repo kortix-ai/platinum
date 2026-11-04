@@ -201,6 +201,42 @@ describe('recipePacksRaw', () => {
   });
 });
 
+describe('the dedup figure never changes or stops the sweep', () => {
+  const keys = (w: World) => [...w.store.keys()].sort();
+  const run = async (faults: { chunks?: boolean; segment?: boolean } | null) => {
+    const w = world();
+    if (faults) w.vols[0]!.head = { commitId: 'vc_volA', logicalBytes: 3 << 20, fork: false };
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    const readRecipe = io.readRecipe!;
+    // A chunk table that will not parse: only the figure asks for it.
+    io.readRecipe = async (s) => {
+      const packs = await readRecipe(s) as Uint8Array | null;
+      return packs && { packs, chunks: () => { if (faults?.chunks) throw new Error('recipe: truncated'); return Buffer.alloc(0); } };
+    };
+    // A segment that fails after the walk read it: only the head's read sees it.
+    const readMap = io.readMap.bind(io);
+    let reads = 0;
+    io.readMap = async (s) => { if (faults?.segment && s === sha('segA') && reads++ > 0) throw new Error('torn'); return readMap(s); };
+    const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4, mapCacheShas: 0 });
+    return { w, out };
+  };
+
+  test('a corrupt chunk table or segment in the figure\'s path: the same live set, deletes and bill', async () => {
+    const base = await run(null);
+    expect(base.out.heads!.own.volumes).toBe(0);
+    for (const faults of [{ chunks: true }, { segment: true }, { chunks: true, segment: true }]) {
+      const got = await run(faults);
+      expect(got.out.complete).toBe(true);
+      expect(keys(got.w)).toEqual(keys(base.w));
+      expect(got.out.bill).toEqual(base.out.bill);
+      expect(got.out.quarantined).toBe(base.out.quarantined);
+      if (faults.segment) expect(got.out.heads!.own.volumes).toBe(0); // left out, not failed
+      else expect(got.out.heads!.own).toEqual({ volumes: 1, logical: 3 << 20, raw: 3 << 20 }); // b1, b2 counted whole, b3 whole
+    }
+  });
+});
+
 describe('the dedup figure\'s chunk count', () => {
   const recs = (from: number, n: number, own: boolean) => {
     const b = Buffer.alloc(n * 36);

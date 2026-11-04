@@ -12,6 +12,7 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 
 type Obj = { body: Uint8Array; mtime: number };
 const store = new Map<string, Obj>();
+const gets: string[] = [];
 const server = Bun.serve({
   port: 0,
   async fetch(req) {
@@ -25,6 +26,7 @@ const server = Bun.serve({
       return new Response(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
     }
     const o = store.get(key);
+    if (req.method === 'GET') gets.push(key);
     if (req.method === 'GET') return o ? new Response(o.body, { headers: { 'last-modified': new Date(o.mtime).toUTCString() } }) : nf();
     if (req.method === 'HEAD') return o ? new Response(null, { headers: { 'last-modified': new Date(o.mtime).toUTCString(), 'content-length': String(o.body.length) } }) : new Response(null, { status: 404 });
     if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
@@ -183,4 +185,12 @@ dbTest('the dedup ratio counts head bytes once, leaves out history, compression,
   expect(v.dedup_ratio).toBe(1.72);
   // The old figure fell under the new one: C's history and format 1 drag it down.
   expect(Number(old!.ratio)).toBeLessThan(1.2);
+
+  // The next run: unchanged heads come from their records, not their images.
+  gets.length = 0;
+  const r2 = await sweepOrg(org, { now: Date.now() + 1000 });
+  expect(r2.reason).toBeUndefined();
+  expect(gets.filter((k) => k.endsWith('/image.json'))).toEqual([]);
+  const [row2] = await pg`SELECT value FROM region_state WHERE key = ${sweepDedupKey(org)}`;
+  expect((row2!.value as typeof d).own).toEqual(d.own);
 }, 60_000);
