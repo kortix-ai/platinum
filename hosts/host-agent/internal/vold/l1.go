@@ -235,6 +235,10 @@ func (l *L1) lookup(key string) *l1Entry {
 func (l *L1) adopt(key string, size int64) *l1Entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.adoptLocked(key, size)
+}
+
+func (l *L1) adoptLocked(key string, size int64) *l1Entry {
 	if e := l.entries[key]; e != nil {
 		l.lru.MoveToFront(e.elem)
 		return e
@@ -465,16 +469,54 @@ func (l *L1) removeLocked(key string) *l1Entry {
 func (l *L1) Evict(org, sha string) bool {
 	key := l1Key(org, sha)
 	l.mu.Lock()
-	if l.pinned[key] > 0 || l.removeLocked(key) == nil {
+	if l.pinned[key] > 0 {
 		l.mu.Unlock()
 		return false
 	}
+	e := l.removeLocked(key)
 	l.mu.Unlock()
-	if err := os.Remove(l.path(key)); err != nil && !os.IsNotExist(err) {
-		log.Printf("[vold] l1 evict %s: %v", key, err)
+	if e == nil {
+		return false
 	}
-	l.Evictions.Add(1)
+	l.Evictions.Add(l.unlinkVictims([]*l1Entry{e}))
 	return true
+}
+
+// unlinkBatch is how many files unlinkVictims removes per hold of l.mu.
+const unlinkBatch = 64
+
+// unlinkVictims deletes the files of entries already taken out of the index
+// and returns how many it removed. A victim's file is unlinked under l.mu,
+// after checking again that nothing re-claimed it: a fast ack pins a block and
+// InsertDurable then renames a fresh, fsynced file over the same path, which
+// an unlink made after the victim was chosen would remove while the block is
+// pinned (the cache is then not one of its two copies). A victim that is
+// pinned or back in the index is kept, and indexed again if it is not.
+func (l *L1) unlinkVictims(victims []*l1Entry) int64 {
+	var n int64
+	for len(victims) > 0 {
+		b := victims
+		if len(b) > unlinkBatch {
+			b = b[:unlinkBatch]
+		}
+		victims = victims[len(b):]
+		l.mu.Lock()
+		for _, e := range b {
+			if l.entries[e.key] != nil {
+				continue
+			}
+			if l.pinned[e.key] > 0 {
+				l.adoptLocked(e.key, e.size)
+				continue
+			}
+			if err := os.Remove(l.path(e.key)); err != nil && !os.IsNotExist(err) {
+				log.Printf("[vold] l1 evict %s: %v", e.key, err)
+			}
+			n++
+		}
+		l.mu.Unlock()
+	}
+	return n
 }
 
 // Demote moves the blocks present among shas to the eviction end of the LRU
@@ -530,7 +572,7 @@ func (l *L1) maybeEvict() {
 // EvictTo removes least-recently-used blocks until the cache is at most
 // target bytes. It returns the bytes freed. Disk-pressure reclaim calls it too.
 func (l *L1) EvictTo(target int64) int64 {
-	var victims []string
+	var victims []*l1Entry
 	l.mu.Lock()
 	var freed int64
 	for el := l.lru.Back(); l.bytes > target && el != nil; {
@@ -540,16 +582,11 @@ func (l *L1) EvictTo(target int64) int64 {
 			continue
 		}
 		l.removeLocked(e.key)
-		victims = append(victims, e.key)
+		victims = append(victims, e)
 		freed += e.size
 	}
 	l.mu.Unlock()
-	for _, k := range victims {
-		if err := os.Remove(l.path(k)); err != nil && !os.IsNotExist(err) {
-			log.Printf("[vold] l1 evict %s: %v", k, err)
-		}
-	}
-	l.Evictions.Add(int64(len(victims)))
+	l.Evictions.Add(l.unlinkVictims(victims))
 	return freed
 }
 
