@@ -312,9 +312,15 @@ export async function ensureSubimage(
    * the wait, not only one at or after `commit` (a sync whose mount needs no
    * more than that).
    */
-  opts: { reuseFailureS?: number; follow?: boolean; atLeastSeq?: number } = {},
+  /**
+   * `known`: this (commit, folder)'s image, read a moment ago by the caller
+   * (a mount's prepare reads it beside the head). Only a hit is passed; a
+   * caller that found none lets this look again, as before.
+   */
+  opts: { reuseFailureS?: number; follow?: boolean; atLeastSeq?: number; known?: CommitRef | null } = {},
 ): Promise<CommitRef | null> {
-  const hit = await subimageOf(vol.id, commit.id, subPath);
+  const hit = opts.known && opts.known.commitId === commit.id && opts.known.subPath === subPath
+    ? opts.known : await subimageOf(vol.id, commit.id, subPath);
   if (hit) {
     // Keeps it (and the commit it derives from) retained while it is in use.
     void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
@@ -751,6 +757,11 @@ export async function prepareOne(
   const headAt = vol.headCommitId;
   const headRead = commitById(headAt);
   headRead.catch(() => {});
+  // The folder's image at that head goes out with it too: in steady state it
+  // is there, and the derivation below then starts from the answer instead of
+  // asking again (only a hit is used; a miss is asked again as before).
+  const subRead = s.subdir ? subimageOf(vol.id, headAt, s.subdir) : null;
+  subRead?.catch(() => {});
   await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
   mark('pm_checks');
   if (s.subdir) {
@@ -767,7 +778,8 @@ export async function prepareOne(
   if (s.subdir) {
     // An optional mount takes no derivation's failure twice in a minute, and
     // never waits past its short bound: it opens on what is there or is held.
-    const sub = opts.optional ? { reuseFailureS: DERIVE_RETRY_S, noLateWait: true } : {};
+    const known = head.id === headAt ? await subRead!.catch(() => null) : null;
+    const sub = { ...(opts.optional ? { reuseFailureS: DERIVE_RETRY_S, noLateWait: true } : {}), ...(known ? { known } : {}) };
     const derived = opts.openBehindHead && catchesUp(vol, s)
       ? await driveSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub)
       : await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub);
@@ -844,7 +856,7 @@ async function driveSubimage(
    * After the settle wait it opens on an earlier image, of any age when
    * vol.subimage_failed_fallback allows, or the caller holds it.
    */
-  opts: { reuseFailureS?: number; noLateWait?: boolean } = {},
+  opts: { reuseFailureS?: number; noLateWait?: boolean; known?: CommitRef | null } = {},
 ): Promise<CommitRef | null> {
   // A derivation that FAILED answers 503 from inside the wait. It is handled
   // like one that did not finish in time; the 503 surfaces only when there is
@@ -852,7 +864,7 @@ async function driveSubimage(
   let failed: unknown = null;
   const attempt = async (ms: number): Promise<CommitRef | null> => {
     try {
-      return await ensureSubimage(vol, head, subPath, ms, { reuseFailureS: opts.reuseFailureS });
+      return await ensureSubimage(vol, head, subPath, ms, { reuseFailureS: opts.reuseFailureS, known: opts.known });
     } catch (e) {
       if (!(e instanceof VolConflict && e.status === 503)) throw e;
       failed = e;
