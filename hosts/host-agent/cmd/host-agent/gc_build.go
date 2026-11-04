@@ -385,18 +385,13 @@ func podmanGraphRoot() string {
 // than from anything the scheduler believes it handed out. ok=false means "we
 // could not measure it", and the control plane treats it as absent telemetry.
 func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
+	// to a guest. Min over the loop image's host filesystem too (realdisk.go).
+	total, avail, ok := realDisk(sysDiskProbe, dataRoot)
+	if !ok {
 		return 0, 0, false
 	}
 	const giB = 1 << 30
-	total := int64(st.Blocks) * int64(st.Bsize)
-	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
-	// to a guest.
-	avail := int64(st.Bavail) * int64(st.Bsize)
-	if total <= 0 || avail < 0 {
-		return 0, 0, false
-	}
 	return avail / giB, total / giB, true
 }
 

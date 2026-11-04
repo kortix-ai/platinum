@@ -293,6 +293,7 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	go d.requeueMetaFlush()
 	d.wb = newWriteBehind(d)
+	go d.mapGCLoop()
 	return d, nil
 }
 

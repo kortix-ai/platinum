@@ -537,18 +537,19 @@ func voldMemoryLimit(env string, memTotal int64) int64 {
 	return memTotal / voldMemoryShare
 }
 
-// volL1Max is PT_VOL_L1_MAX_BYTES, default 20% of the data filesystem.
+// volL1Max is PT_VOL_L1_MAX_BYTES, default derived from the data filesystem's
+// real free space (realdisk.go), never its apparent size.
 func volL1Max() int64 {
 	if v := os.Getenv("PT_VOL_L1_MAX_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			return n
 		}
 	}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	total, avail, ok := realDisk(sysDiskProbe, dataRoot)
+	if !ok {
 		return 20 << 30
 	}
-	return int64(st.Blocks) * int64(st.Bsize) / 5
+	return l1DefaultMax(total, avail)
 }
 
 // ---- supervisor (in host-agent) ----
