@@ -57,16 +57,27 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
     const wrapRaw = postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any });
     wrapped0 = wrapRaw;
     const wrapped = withReadOnlyRetry(wrapRaw);
-    const wpid = Number(((await wrapped.unsafe('SELECT pg_backend_pid() AS pid')) as any)[0].pid);
+    await wrapped.unsafe('SELECT 1');
     await Bun.sleep(1200);
-    // Long on the backend that is killed, instant on the fresh one the retry
-    // gets: the kill always lands mid-statement, however slow the runner (a
-    // 1.5 s sleep finished before the kill on a loaded deploy runner, so
-    // nothing was retried or logged, 2026-11-04).
     await admin`SELECT 1`;
-    const read = wrapped.unsafe(`SELECT pg_sleep(CASE WHEN pg_backend_pid() = ${wpid} THEN 30 ELSE 0 END), 1 AS x`);
-    await Bun.sleep(300);
-    await admin`SELECT pg_terminate_backend(${wpid}::int)`;
+    // Long on a backend older than a second (the one killed below), instant
+    // on the fresh connection the retry opens. The kill finds the backend
+    // that really runs the read in pg_stat_activity: a pid read beforehand
+    // was not always the read's, and a fixed sleep could end before a slow
+    // runner's kill (staging deploys, 2026-11-04: no retry, no line).
+    // A query runs once something awaits it: started now, so it is running
+    // when the kill comes.
+    const read = wrapped.unsafe(
+      "SELECT pg_sleep(CASE WHEN (SELECT now() - backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()) > interval '1 second' THEN 30 ELSE 0 END), 1 AS x",
+    ).then((r: unknown) => r);
+    let victim: number | undefined;
+    for (const end = Date.now() + 10_000; victim === undefined && Date.now() < end; await Bun.sleep(50)) {
+      const rows = await admin`SELECT pid FROM pg_stat_activity
+        WHERE application_name = ${app} AND state = 'active' AND query LIKE '%backend_start%' AND pid <> pg_backend_pid()`;
+      victim = rows[0]?.pid;
+    }
+    expect(victim, 'the read never showed up as active').toBeDefined();
+    await admin`SELECT pg_terminate_backend(${victim!}::int)`;
     expect(((await read) as any)[0].x).toBe(1);
     // Either recovery path is legitimate (the kill can land on the sent
     // statement or race a pipelined one); both must carry the fields.
