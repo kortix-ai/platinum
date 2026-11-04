@@ -87,6 +87,11 @@ type mountState struct {
 	// base: the device no longer holds the bytes a paused guest's memory
 	// expects, so the mount can never back a memory resume again.
 	Replayed bool `json:"replayed,omitempty"`
+	// SealedChains are the generations of this mount whose flush chains this
+	// generation's replay sealed. Once a commit of this generation is head
+	// they are pruned (pruneSealedChains): an empty one entirely, the one it
+	// took over down to its seal, which keeps the lost host refused.
+	SealedChains []sealedChain `json:"sealedChains,omitempty"`
 	// Synced is set when a closed mount's overlays were made durable: they
 	// survive a host reboot and keep retrying their commit after it.
 	Synced bool `json:"synced,omitempty"`
@@ -280,6 +285,8 @@ type Mount struct {
 	// never retired (the reopen loads its directory), and no commit starts
 	// on it. Set and cleared under d.mu.
 	reopened atomic.Bool
+	// pruning is set while pruneSealedChains runs.
+	pruning atomic.Bool
 	// superseded: past its last commit, this Mount's directory belongs to
 	// the reopen loading it. Nothing of this Mount writes there any more
 	// (saveStateLocked, persistBase, mergeDown).

@@ -10,7 +10,7 @@ import { decodeTime } from 'ulid';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
@@ -1054,6 +1054,37 @@ export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<H
   try {
     const b = MergeBody.parse(raw);
     return ok(await withRetry(() => completeMerge(hostId, b), SUBMIT_RETRY));
+  } catch (e) { return fail(e); }
+}
+
+const ExtendMergeBody = z.object({ seconds: z.number().int().positive().max(MERGE_VISIBILITY_MAX_S) });
+
+/**
+ * A running merge that is still making progress asks for `seconds` more from
+ * now. Its deadline was a guess from its side commits' size, and a merge onto
+ * a large head, or one that compares many files with head, can outrun it while
+ * healthy: killed there, it was retried from the start and every new job of
+ * the volume began at the same deadline again. The gateway asks only while the
+ * merge's reads, writes and applies keep moving, so a stalled one still ends
+ * at its deadline (and is retried with more). Never shortens it, and never
+ * past MERGE_VISIBILITY_MAX_S from the pick. 409 not_running: the command is no
+ * longer this host's running merge (reaped or finished), and the run stops.
+ */
+export async function hostExtendMerge(hostId: string, commandId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = ExtendMergeBody.parse(raw);
+    const rows = await db.execute(sql`
+      UPDATE ${hostCommands}
+         SET visibility_timeout_s = GREATEST(visibility_timeout_s,
+               LEAST(${MERGE_VISIBILITY_MAX_S}::int, CEIL(EXTRACT(EPOCH FROM now() - picked_at))::int + ${b.seconds}::int))
+       WHERE id = ${commandId} AND host_id = ${hostId} AND op = 'volume.gateway.merge'
+         AND status = 'in_progress' AND picked_at IS NOT NULL
+       RETURNING visibility_timeout_s,
+         GREATEST(0, FLOOR(EXTRACT(EPOCH FROM picked_at + make_interval(secs => visibility_timeout_s) - now())))::int AS remaining_s`) as unknown as Array<{ visibility_timeout_s: number; remaining_s: number }>;
+    const r = rows[0];
+    if (!r) return { status: 409, body: { error: `merge command ${commandId} is not running on this host`, code: 'not_running' } };
+    console.log(`[vol] merge ${commandId} on ${hostId} extended: deadline ${r.visibility_timeout_s}s after its pick, ${r.remaining_s}s left`);
+    return ok({ visibilityTimeoutS: Number(r.visibility_timeout_s), remainingS: Number(r.remaining_s) });
   } catch (e) { return fail(e); }
 }
 

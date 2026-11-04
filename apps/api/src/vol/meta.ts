@@ -95,6 +95,15 @@ export const VOL_V_ASYNC_INDEX = 12;
  */
 export const VOL_V_DRIVE_LOG_INLINE = 14;
 /**
+ * Hosts from this vol_v on keep a `peer` mount's flush chain in object
+ * storage (create-only links, a commit marker before each submit) and replay
+ * the generation a mount's `replay` names before the guest boots
+ * (vold/flushchain.go, vold/replay.go). Only they get durability `peer` and
+ * `replay`: a volume with durability `fsync` mounted on an older host runs at
+ * `commit` and says so (docs/internal/shared-volumes.md, milestone A).
+ */
+export const VOL_V_FSYNC = 15;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those

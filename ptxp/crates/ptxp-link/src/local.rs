@@ -711,15 +711,25 @@ pub async fn port_add(port: u16, box_port: Option<u16>) -> anyhow::Result<Value>
     if let Some(b) = box_port {
         a["box_port"] = json!(b);
     }
-    call(Op::LocalPort, a).await
+    call(Op::LocalPort, a).await.map_err(older_agent)
+}
+
+/// This machine's link agent predates what was asked (its ptxp is newer: the agent moves to it by itself).
+pub const OLDER_AGENT: &str = "this machine's link agent runs an older ptxp than this command: it moves to the new one by itself once no window is open on it, or when your computer's link next starts";
+
+fn older_agent(e: anyhow::Error) -> anyhow::Error {
+    if predates_streams(&e.to_string()) {
+        return anyhow::Error::new(CliError::new(OLDER_AGENT).hint("ptxp local status shows when it is connected again"));
+    }
+    e
 }
 
 pub async fn port_stop(port: u16) -> anyhow::Result<Value> {
-    call(Op::LocalPort, json!({ "port": port, "stop": true })).await
+    call(Op::LocalPort, json!({ "port": port, "stop": true })).await.map_err(older_agent)
 }
 
 pub async fn port_list() -> anyhow::Result<Vec<super::agent::Forward>> {
-    let v = call(Op::LocalPort, json!({})).await?;
+    let v = call(Op::LocalPort, json!({})).await.map_err(older_agent)?;
     Ok(v.get("ports").cloned().and_then(|p| serde_json::from_value(p).ok()).unwrap_or_default())
 }
 

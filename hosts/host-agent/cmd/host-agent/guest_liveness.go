@@ -146,7 +146,12 @@ func stopTakesHungPath(sandboxID string, running bool) (hung bool, why string) {
 // ── what the stop kept, for its completion ─────────────────────────────────
 
 // hungStopBudget bounds the hung path end to end: kill, commit, close.
-var hungStopBudget = 45 * time.Second
+// 10 s: the founder's bar after main2's ptxp restart took 58 s (2026-11-04
+// 19:09, sync 13 s + freeze-commit 45 s in a write storm). A commit that has
+// not landed by then keeps its overlay and goes on uploading from the closed
+// mount; the next start waits for it (root_volume_flushing), so nothing that
+// reached the disk is lost, only the stop stops waiting.
+var hungStopBudget = 10 * time.Second
 
 // stopOutcomes holds, per sandbox, how its last stop went, read once by the
 // stop completion (stopCompletionResult).
