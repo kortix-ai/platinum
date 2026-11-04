@@ -88,6 +88,7 @@ dbTest('bootReads returns exactly what drizzle\'s own selects return, every colu
   const want = await db.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, SBX), isNull(volumeMounts.unmountedAt)));
   expect(want.length).toBe(3);
   expect(byId(got.rows)).toEqual(byId(want));
+  expect(got.rows.map((r) => r.mountPath)).toEqual(['/mnt/folder', '/mnt/full', '/mnt/plain']);
   const full = got.rows.find((r) => r.mountPath === '/mnt/full')!;
   expect(full.unsavedSince).toBeInstanceOf(Date);
   expect(full.syncedHeadSeq).toBe(9007199254740);
@@ -124,7 +125,8 @@ dbTest('a create\'s mount list reads its mounts, volumes, host, sandbox and fold
     // The plain mount and the folder drive. The third has retry_at set: a held
     // optional mount, attached later by the retry loop, never in a boot's list
     // (isHeld), as before.
-    expect(out.volMounts!.map((m: any) => m.mountPath)).toEqual(['/mnt/plain', '/mnt/folder']);
+    // In mount_path order (the live (sandbox_id, mount_path) index's), whatever order they were made in.
+    expect(out.volMounts!.map((m: any) => m.mountPath)).toEqual(['/mnt/folder', '/mnt/plain']);
     expect(out.hasRw).toBe(true);
     // One statement for the boot's reads, and one for the folder drive's served
     // commit (it is not the head, so it was not read with the volume). The five

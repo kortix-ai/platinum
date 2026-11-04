@@ -1818,13 +1818,19 @@ const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) a
  * create: prod 2026-11-04, Kortix creates with one mount spent 173-227 ms in
  * enq_vol against reads of under a millisecond; at a 14 ms round trip, 176 ms
  * cold and 22 ms warm (bootReads.int). One statement is one Parse+Describe.
+ *
+ * The mounts come back in mount_path order, the order of the index the
+ * separate read walked (volume_mounts_live_sandbox_path_uq): the payload's
+ * slots follow it. Ordered by created_at instead, two mounts made in one
+ * create (same timestamp) came back in id order, and a create's /opt and /req
+ * swapped places (optionalMounts.int).
  */
 export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Promise<{
   rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
 }> {
   const [r] = await ex.execute(sql`
     SELECT
-      (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.id), '[]'::json)
+      (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.mount_path), '[]'::json)
          FROM ${volumeMounts} m WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
       (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format,
