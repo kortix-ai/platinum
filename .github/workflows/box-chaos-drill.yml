@@ -93,9 +93,10 @@ jobs:
           HOST_CASES_INPUT: ${{ inputs.host_cases }}
           SECONDS_INPUT: ${{ inputs.seconds }}
           ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
-          # A key of an org with PTXP in this environment; read by run.py from
-          # the environment only, never printed or put in argv.
-          PTXP_DRILL_KEY: ${{ inputs.environment == 'Staging' && secrets.PTXP_SMOKE_STAGING_TOKEN || secrets.PTXP_SMOKE_DEV_TOKEN }}
+          # A key of an org with PTXP in this environment (Staging: its smoke key
+          # unless PTXP_SMOKE_STAGING_TOKEN is set); read by run.py from the
+          # environment only, never printed or put in argv.
+          PTXP_DRILL_KEY: ${{ inputs.environment == 'Staging' && (secrets.PTXP_SMOKE_STAGING_TOKEN || secrets.PT_SMOKE_TOKEN) || secrets.PTXP_SMOKE_DEV_TOKEN }}
         run: |
           set -euo pipefail
           [ -n "$PTXP_DRILL_KEY" ] || { echo "::error::no PTXP key for $ENVIRONMENT_INPUT (PTXP_SMOKE_DEV_TOKEN / PTXP_SMOKE_STAGING_TOKEN)"; exit 1; }
