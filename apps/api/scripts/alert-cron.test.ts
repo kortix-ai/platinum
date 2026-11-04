@@ -477,6 +477,7 @@ const CHECK_KEYS = [
   'volLiveSaveStalled',
   // A running guest its host cannot reach (2026-11-02).
   'guestUnreachable',
+  'chStuckExits',
   // The block sweep's pause switch, and who set it (2026-11-01).
   'volSweepPausedSec', 'volSweepPausedDetail',
   // Why the last sweep run's aborted orgs aborted.
