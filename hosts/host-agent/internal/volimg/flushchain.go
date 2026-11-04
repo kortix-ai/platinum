@@ -44,6 +44,10 @@ type FlushChainStore interface {
 	GetFlushCommit(ctx context.Context, org, volumeID, mountID string, gen int, commitID string) ([]byte, error)
 	// DeleteFlushChain removes a settled generation's whole chain.
 	DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error
+	// PruneFlushChain removes every object of a generation's chain except the
+	// link at keepSeq (0: keeps nothing). A replay keeps the seal of the chain
+	// it took over, so the lost host stays refused.
+	PruneFlushChain(ctx context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error
 }
 
 func flushChainPrefix(org, volumeID, mountID string, gen int) string {
@@ -96,13 +100,27 @@ func (s *S3Store) GetFlushCommit(ctx context.Context, org, volumeID, mountID str
 
 // DeleteFlushChain removes every object under the generation's chain.
 func (s *S3Store) DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error {
+	return s.PruneFlushChain(ctx, org, volumeID, mountID, gen, 0)
+}
+
+// PruneFlushChain removes every object under the generation's chain but the link at keepSeq.
+func (s *S3Store) PruneFlushChain(ctx context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error {
 	prefix := s.key(flushChainPrefix(org, volumeID, mountID, gen))
+	keep := ""
+	if keepSeq > 0 {
+		keep = s.key(FlushLinkKey(org, volumeID, mountID, gen, keepSeq))
+	}
 	objs := make(chan minio.ObjectInfo)
+	var listErr error
 	go func() {
 		defer close(objs)
 		for o := range s.mc.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 			if o.Err != nil {
+				listErr = o.Err
 				return
+			}
+			if o.Key == keep {
+				continue
 			}
 			select {
 			case objs <- o:
@@ -116,6 +134,10 @@ func (s *S3Store) DeleteFlushChain(ctx context.Context, org, volumeID, mountID s
 		if r.Err != nil && first == nil {
 			first = r.Err
 		}
+	}
+	if first == nil {
+		// RemoveObjects has drained objs, so the lister has returned.
+		first = listErr
 	}
 	return first
 }
@@ -300,12 +322,21 @@ func (m *MemStore) GetFlushCommit(_ context.Context, org, volumeID, mountID stri
 	return nil, ErrNotFound
 }
 
-func (m *MemStore) DeleteFlushChain(_ context.Context, org, volumeID, mountID string, gen int) error {
+func (m *MemStore) DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error {
+	return m.PruneFlushChain(ctx, org, volumeID, mountID, gen, 0)
+}
+
+// PruneFlushChain removes every object under the generation's chain but the link at keepSeq.
+func (m *MemStore) PruneFlushChain(_ context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error {
 	prefix := flushChainPrefix(org, volumeID, mountID, gen)
+	keep := ""
+	if keepSeq > 0 {
+		keep = FlushLinkKey(org, volumeID, mountID, gen, keepSeq)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for k := range m.objs {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(k, prefix) && k != keep {
 			delete(m.objs, k)
 		}
 	}

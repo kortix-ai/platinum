@@ -814,11 +814,10 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		return sqliteSame(bImg, oneImage(s.img), be, live)
 	}
 	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
-		if int64(a.E.Size) > maxSameBytesCompare {
-			return false, nil
-		}
 		// Head's version is read where the batch has it now: an earlier job
-		// of the batch may have written it, in the session's own image.
+		// of the batch may have written it, in the session's own image. Its
+		// clean blocks carry their shas, so a version an earlier job shared
+		// in compares with this job's by sha, not by a read.
 		file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
 			if r.Side {
 				return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
@@ -827,7 +826,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
 				return nil, err
 			}
-			return &volimg.ImageFile{Img: s.img, Entry: e}, nil
+			return s.imageSource(e), nil
 		}
 		fa, err := file(a)
 		if err != nil || fa == nil {
@@ -837,7 +836,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		if err != nil || fb == nil {
 			return false, nil
 		}
-		return volimg.SameFileBytes(fa, fb)
+		return volimg.SameFileBytes(fa, fb, maxSameBytesRead)
 	}
 	var sameBytesOpt func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error)
 	var removed []volimg.RemovedCopy
@@ -1016,9 +1015,11 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 // database a mount changed is taken as written (last write wins decides it).
 const maxSQLiteCompare = 256 << 20
 
-// maxSameBytesCompare caps the file a merge reads twice to tell two
-// versions apart: a bigger one is kept as a conflict copy unread.
-const maxSameBytesCompare = 64 << 20
+// maxSameBytesRead caps what a merge reads of each of two versions to tell
+// them apart: the blocks both store are compared by sha first, and only the
+// rest counts. Past it the versions are taken as different and both are
+// kept. A var for the tests that lower it.
+var maxSameBytesRead int64 = 64 << 20
 
 // oneImage is an image every entry of a side lives in.
 func oneImage(l *volimg.Layered) func(*volimg.Entry) *volimg.Layered {

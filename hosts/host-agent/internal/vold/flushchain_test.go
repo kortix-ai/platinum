@@ -137,3 +137,7 @@ func TestFlushWithoutChainStoreUnchanged(t *testing.T) {
 		t.Fatalf("flush %d", rc)
 	}
 }
+
+func (c chainedStore) PruneFlushChain(ctx context.Context, org, vol, mount string, gen int, keep int64) error {
+	return c.chain.PruneFlushChain(ctx, org, vol, mount, gen, keep)
+}

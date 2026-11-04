@@ -223,9 +223,14 @@ func TestVolLogApplyFailedRunRunsAgain(t *testing.T) {
 // else runs that sync when head does not move again. Each such run starts
 // the wait again, and one that applied everything arms nothing.
 func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
+	// The second conflicting run must restart the first run's wait before it
+	// expires, or that wait's sync starts during the run and the run, ending
+	// after it started, rightly owes a second one (synced twice: Dev deploy of
+	// 8565a0382). The wait is long next to any scheduler stall, and the
+	// restart is asserted on the timer's wait number, not on a clock margin.
 	prevAfter := volLogSettleAfter
-	volLogSettleAfter = 150 * time.Millisecond
 	t.Cleanup(func() { volLogSettleAfter = prevAfter })
+	volLogSettleAfter = 150 * time.Millisecond
 	const sbx, mount = "sbx_logmerge", "vm_logmerge"
 	var conflict atomic.Bool
 	newVolLogRig(t, mount, func(after int64) volLogPage {
