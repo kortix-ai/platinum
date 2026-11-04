@@ -216,7 +216,7 @@ func TestRootVolumeHungStopKillsBeforeCommitAndNeverCallsTheGuest(t *testing.T) 
 	}
 	// The root-volume stop takes the hung path before its guest sync.
 	body := funcBody(t, srcOf(t, "vol_root.go"), "func stopRootVolume(sandboxID string) error {")
-	if i, j := strings.Index(body, "stopTakesHungPath("), strings.Index(body, `guestExec(sandboxID, []string{"sh", "-c", "sync"}`); i < 0 || j < 0 || i > j {
+	if i, j := strings.Index(body, "stopTakesHungPath("), strings.Index(body, "n.sync(sandboxID"); i < 0 || j < 0 || i > j {
 		t.Fatal("stopRootVolume must decide the hung path before the guest sync")
 	}
 }
