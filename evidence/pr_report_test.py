@@ -368,3 +368,61 @@ class PickRunTests(unittest.TestCase):
         run, jobs = pr_report.pick_run(gh, "abc", 9)
         self.assertEqual(run["id"], 9)
         gh._req.assert_not_called()
+
+
+class BlobTests(unittest.TestCase):
+    """Job logs come from GitHub's signed blob storage, which refuses at times
+    (2026-11-04: HTTP 503 "Egress is over the account limit"): retried, then a
+    RuntimeError that build() turns into "log unavailable" for that job."""
+
+    def _urlopen(self, outcomes):
+        import urllib.error
+        calls = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(url, timeout=None):
+            calls.append(url)
+            o = outcomes.pop(0)
+            if isinstance(o, int):
+                raise urllib.error.HTTPError(url, o, "Egress is over the account limit.", {}, io.BytesIO(b""))
+            return Resp(o)
+        return fake, calls
+
+    def test_a_refusal_that_clears_is_retried(self):
+        from unittest import mock
+        fake, calls = self._urlopen([503, 503, b"log body"])
+        with mock.patch("urllib.request.urlopen", fake):
+            self.assertEqual(pr_report._blob("https://blob/x", wait=0), b"log body")
+        self.assertEqual(len(calls), 3)
+
+    def test_a_refusal_that_stays_is_a_runtime_error(self):
+        from unittest import mock
+        fake, calls = self._urlopen([503, 503, 503])
+        with mock.patch("urllib.request.urlopen", fake):
+            with self.assertRaises(RuntimeError):
+                pr_report._blob("https://blob/x", wait=0)
+        self.assertEqual(len(calls), 3)
+
+    def test_a_missing_log_is_not_retried(self):
+        from unittest import mock
+        fake, calls = self._urlopen([404])
+        with mock.patch("urllib.request.urlopen", fake):
+            with self.assertRaises(RuntimeError):
+                pr_report._blob("https://blob/x", wait=0)
+        self.assertEqual(len(calls), 1)
+
+    def test_build_reports_without_the_log_it_could_not_read(self):
+        from unittest import mock
+        gh = mock.Mock()
+        gh.pr.return_value = {"head": {"sha": "abc"}}
+        gh.evidence.return_value = []
+        gh.job_log.side_effect = RuntimeError("job log blob: 503")
+        with mock.patch.object(pr_report, "pick_run", return_value=({"id": 1}, [{"id": 7, "status": "completed", "conclusion": "success", "name": "api-int"}])):
+            _, _, jobs, _ = pr_report.build(gh, 1)
+        self.assertIn("log unavailable", jobs[0]["tests"]["notes"][0])
