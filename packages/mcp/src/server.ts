@@ -279,8 +279,19 @@ function idlePhrase(minutes: number, approx = false): string {
     : 'auto-stop disabled (stopped only by the platform idle cap, ~7d fully idle)';
 }
 
+/** How many array elements and object keys the SDK walks in ONE tool call
+ *  before it refuses the call (GHSA-46jr-4wx8-v453). Field schemas bound each
+ *  value, but a schema such as the env map's "≤ 64 keys" refine only runs after
+ *  zod has walked every key, so a request inside the body cap could still make
+ *  the server validate millions of entries. The largest legitimate input is a
+ *  few hundred (≤ 100 delete ids, ≤ 64 cidrs, ≤ 64 env vars, small maps). */
+export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
+
 export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpServer {
-  const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
+  const server = new McpServer(
+    { name: 'platinum-mcp', version: VERSION },
+    { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
+  );
   const defaults = new DefaultSandboxManager(client, {
     template: opts.defaultTemplate,
     autoStopMinutes: opts.autoStopMinutes,

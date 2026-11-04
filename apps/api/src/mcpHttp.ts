@@ -5,10 +5,10 @@
 // published @platinum-dev/mcp package and all control-plane calls still travel
 // through @platinum-dev/sdk, so stdio and HTTP expose one tool contract.
 
-import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { buildServer, mcpFetch, Platinum } from '../../../packages/mcp/src/server.ts';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
+import { newMcpTransport } from './mcpTransport';
 
 const RESOURCE_METADATA = 'https://api.platinum.dev/.well-known/oauth-protected-resource';
 
@@ -47,10 +47,7 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
     ?? (process.env.PT_PRODUCTION === '1' ? 'https://api.platinum.dev' : requestOrigin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
   const server = buildServer(client);
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-  });
+  const transport = newMcpTransport();
 
   await server.connect(transport);
   return transport.handleRequest(request);

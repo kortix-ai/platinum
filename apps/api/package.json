@@ -24,7 +24,7 @@
   "dependencies": {
     "@better-auth/oauth-provider": "1.6.24",
     "@bufbuild/protobuf": "^2.12.1",
-    "@modelcontextprotocol/sdk": "1.29.0",
+    "@modelcontextprotocol/sdk": "1.32.0",
     "@sentry/bun": "^10.65.0",
     "aws4fetch": "^1.0.20",
     "better-auth": "1.6.24",
