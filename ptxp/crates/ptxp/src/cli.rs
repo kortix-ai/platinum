@@ -241,7 +241,7 @@ pub enum Command {
     Ports(PortsArgs),
     /// A link to one of your computer's ports for someone else (private with a token by default).
     Share(ShareArgs),
-    /// On a machine: reach the local computer you are working from.
+    /// On a machine: use the local computer you work from: its commands, files, clipboard, browser and notifications (all on by default).
     Local {
         #[command(subcommand)]
         action: LocalCmd,
@@ -660,19 +660,21 @@ pub struct LinkArgs {
     /// Folders your computer on Platinum may read, comma separated (~ = home); "none" to stop.
     #[arg(long, value_delimiter = ',')]
     pub allow_files: Option<Vec<String>>,
-    /// It may write anywhere under the folders they read. Writing into a
-    /// repository is running code here (its scripts, hooks, package.json);
-    /// shell, agent and editor configs and `.git` stay refused.
+    /// It may write anywhere under the folders it reads (on by default).
+    /// Shell, agent and editor configs, `.git` and other files that run code
+    /// by themselves stay refused.
     #[arg(long)]
     pub allow_write: bool,
     #[arg(long)]
     pub deny_write: bool,
+    /// It may run commands on this computer (`ptxp local exec`). On by
+    /// default; each command is in this computer's link log.
     #[arg(long)]
     pub allow_exec: bool,
     #[arg(long)]
     pub deny_exec: bool,
     /// It may read this computer's clipboard (`ptxp local paste`); each
-    /// read shows a notification. Off by default.
+    /// read shows a notification. On by default.
     #[arg(long)]
     pub allow_paste: bool,
     #[arg(long)]
@@ -782,7 +784,7 @@ pub enum LocalCmd {
     Open { url: String },
     /// Put stdin on the local computer's clipboard.
     Copy,
-    /// Print the local computer's clipboard.
+    /// Print the local computer's clipboard (on by default; each read is announced there).
     Paste,
     /// Show a notification on the local computer.
     Notify {
@@ -790,7 +792,7 @@ pub enum LocalCmd {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Run a command on the local computer (only if you allowed it there).
+    /// Run a command on the local computer (on by default; logged there, `ptxp link --deny-exec` there turns it off).
     Exec {
         #[arg(long)]
         cwd: Option<String>,

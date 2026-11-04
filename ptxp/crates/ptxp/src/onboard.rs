@@ -487,22 +487,12 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     ptxp_move::repos::repo_root(dir, &home())
 }
 
-/// Ports forwarded, links open here, clipboard shared, boxes read `~` and
-/// write to Desktop and Downloads; exec off. Writing all of `~` is
-/// `ptxp link --allow-write`.
+/// Everything `ptxp local` offers (founder, 2026-11-04): ports forwarded,
+/// links open here, the clipboard both ways (images too), boxes read `~`
+/// and the temp folder and write anywhere under `~`, and run commands here.
+/// Logins, keys, held-back secrets and files that run code stay refused.
 pub fn default_link() -> LinkPolicy {
-    LinkPolicy {
-        files: vec!["~".into()],
-        write: true,
-        write_files: vec!["~/Desktop".into(), "~/Downloads".into()],
-        open: true,
-        clipboard: true,
-        paste: false,
-        exec: false,
-        read_only: vec![ptxp_link::protocol::TMPDIR_ROOT.into()],
-        paste_images: true,
-        deny: Vec::new(),
-    }
+    LinkPolicy::default()
 }
 
 /// Every repository secret a plan keeps on this computer (`--skip-prod`,
@@ -785,15 +775,17 @@ pub fn kind_text(label: &str) -> (&str, &str) {
     label.split_once(": ").unwrap_or((label, ""))
 }
 
-/// What boxes may do with this computer's files, as a sentence.
+/// What boxes may do with this computer's files and commands, as a sentence.
 pub fn link_text(p: &LinkPolicy) -> String {
     let files = if p.files.is_empty() { "nothing".to_string() } else { p.files.join(", ") };
-    match (p.files.is_empty(), p.write, p.write_files.is_empty()) {
-        (true, _, _) => "your box cannot reach files on this computer".into(),
-        (false, false, _) => format!("your box can read files in {files} on this computer"),
-        (false, true, true) => format!("your box can read and write files in {files} on this computer"),
-        (false, true, false) => format!("your box can read files in {files} and write to {} on this computer", p.write_files.join(", ")),
-    }
+    let reach = match (p.files.is_empty(), p.write, p.write_files.is_empty()) {
+        (true, _, _) => "your box cannot reach files".to_string(),
+        (false, false, _) => format!("your box can read files in {files}"),
+        (false, true, true) => format!("your box can read and write files in {files}"),
+        (false, true, false) => format!("your box can read files in {files} and write to {}", p.write_files.join(", ")),
+    };
+    let run = if p.exec { " and run commands" } else { "" };
+    format!("{reach}{run} on this computer")
 }
 
 /// `3 env files: 1 dev, 1 with credentials, 1 production-grade (…)`, by
@@ -1877,7 +1869,7 @@ mod tests {
         let p = RepoPlan { path: PathBuf::from("/Users/me/Projects/r"), env_held: vec![f("apps/api/.env.keys", false), f(".vercel/.env.production.local", false), f("apps/api/.env.keys", true)], ..Default::default() };
         assert_eq!(held_paths([&p, &p]), ["/Users/me/Projects/r/apps/api/.env.keys", "/Users/me/Projects/r/.vercel/.env.production.local"]);
         let mut l = default_link();
-        assert!(!l.paste && l.clipboard, "copy on, paste off by default");
+        assert!(l.paste && l.clipboard && l.exec && l.write && l.write_files.is_empty(), "everything on by default");
         assert!(l.deny_paths(held_paths([&p])) && l.deny.len() == 2);
     }
 
@@ -1945,7 +1937,7 @@ mod tests {
         };
         let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
         let text = lines.join("\n");
-        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "16 cpu · 64 GB, eu-west (nearest)", "Enter to start", "timings shared", "write to ~/Desktop, ~/Downloads"] {
+        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "16 cpu · 64 GB, eu-west (nearest)", "Enter to start", "timings shared", "read and write files in ~ and run commands on this computer"] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
         // One value column for every row and item.

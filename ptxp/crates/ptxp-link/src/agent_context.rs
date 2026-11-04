@@ -214,7 +214,10 @@ pub struct Link {
 pub const NO_LINK_HERE: &str = "Never run `ptxp attach` or `ptxp link` on a machine: this shell is already the user's computer on Platinum, and the user's local computer runs the link.\n";
 
 /// The line agents act on when a user pastes a path from their computer.
-pub const MAC_FS: &str = "Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem; write only where the user allowed (`ptxp local fs status`).\n";
+pub const MAC_FS: &str = "Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem (`ptxp local fs status`).\n";
+
+/// What an agent here may do on the linked computer: all of it, by default.
+pub const LOCAL_USE: &str = "Use it without asking (all on by default): `ptxp local exec -- <cmd>` (its docker, supabase, gh), `ptxp local cp mac:~/x .` or `f mac:~/Desktop/`, `open <url>`, `copy`, `paste`, `notify \"done\"`. Its logins, keys and held-back secrets stay unreadable. A refusal means the user turned it off: say so, do not retry.\n";
 
 /// `3000 → http://localhost:3000, 54321 → http://localhost:54325 (54321 is taken there)`, at most 12.
 fn forwarded_list(rows: &[super::table::PortRow]) -> String {
@@ -649,6 +652,9 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     }
     if let Some(c) = &link.competing {
         let _ = writeln!(s, "Link: {c}.");
+    }
+    if link.connected {
+        s.push_str(LOCAL_USE);
     }
     s.push_str(NO_LINK_HERE);
     if link.mac_fs && link.connected {
@@ -1193,8 +1199,9 @@ Running now: 2 machines ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spe
 
 ## The user's local computer
 Local computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; ports here are on its localhost).
+Use it without asking (all on by default): `ptxp local exec -- <cmd>` (its docker, supabase, gh), `ptxp local cp mac:~/x .` or `f mac:~/Desktop/`, `open <url>`, `copy`, `paste`, `notify "done"`. Its logins, keys and held-back secrets stay unreadable. A refusal means the user turned it off: say so, do not retry.
 Never run `ptxp attach` or `ptxp link` on a machine: this shell is already the user's computer on Platinum, and the user's local computer runs the link.
-Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem; write only where the user allowed (`ptxp local fs status`).
+Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem (`ptxp local fs status`).
 
 ## Where work runs
 - Light work (edits, one test, git): this machine.

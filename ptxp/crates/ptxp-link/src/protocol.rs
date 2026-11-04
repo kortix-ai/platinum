@@ -457,25 +457,43 @@ pub struct FsRoot {
     pub why: String,
 }
 
+/// The out-of-box policy's revision. 2 (2026-11-04, founder: "make sure all
+/// of this is allowed by default"): exec, paste and writes anywhere under
+/// `files` on. A stored policy below it gets these defaults on read for
+/// every setting the user did not choose ([`LinkPolicy::migrate`]).
+pub const DEFAULTS_REV: u32 = 2;
+
+/// The settings `ptxp link` flags name, as recorded in [`LinkPolicy::chosen`].
+pub const CHOSEN_KEYS: &[&str] = &["files", "write", "exec", "paste", "temp", "paste_images"];
+
+fn legacy_rev() -> u32 {
+    0
+}
+
 /// What the user allowed boxes to do here (`~/.config/platinum/link.json`).
+/// The default is everything `ptxp local` offers: a box uses the computer
+/// it is linked to out of the box. What never changes with it: the held-back
+/// files ([`LinkPolicy::deny`]), logins, keys and production secrets, and
+/// the files that run code by themselves (`policy::protected`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct LinkPolicy {
     /// Roots boxes may read (and with `write`, write) under. `~` is this computer's home.
     pub files: Vec<String>,
     pub write: bool,
-    /// Where writes may land; empty = anywhere under `files`. Onboarding
-    /// narrows it to Desktop and Downloads: a write elsewhere in `~` can be
-    /// code execution here (an rc file, a git hook) even with `exec` off.
+    /// Where writes may land; empty (the default) = anywhere under `files`.
+    /// Releases before [`DEFAULTS_REV`] 2 narrowed it to Desktop and Downloads.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_files: Vec<String>,
     pub open: bool,
     /// Box → this computer's clipboard (`ptxp local copy`).
     pub clipboard: bool,
-    /// This computer's clipboard → a box (`ptxp local paste`). Off by
-    /// default: people copy passwords and one-time codes, and any process on
-    /// a box could poll for them. Each paste is announced here when on.
+    /// This computer's clipboard → a box (`ptxp local paste`). On by
+    /// default; each read is announced here with a notification.
     pub paste: bool,
+    /// Commands from a box run here (`ptxp local exec`). On by default;
+    /// each is logged in the link's log (`link-<box>.log`), and the first
+    /// one shows a notification.
     pub exec: bool,
     /// Roots boxes may only read, whatever `write` says (`$TMPDIR` is this
     /// computer's per-user temp folder, where a screenshot dragged into a
@@ -483,8 +501,7 @@ pub struct LinkPolicy {
     /// written, so an emptied list (`ptxp link --deny-temp`) stays empty.
     pub read_only: Vec<String>,
     /// Images on this computer's clipboard → a box (`xclip -t image/png -o`,
-    /// Claude Code's Ctrl+V). On by default: passwords and codes are text,
-    /// which stays behind `paste`. Each read is announced here.
+    /// Claude Code's Ctrl+V). On by default. Each read is announced here.
     pub paste_images: bool,
     /// Never read or written from a box, whatever `files` says: absolute
     /// paths or `~/…`. Onboarding and `ptxp move` add every repository
@@ -493,26 +510,78 @@ pub struct LinkPolicy {
     /// this computer's config, which no box can reach.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// The defaults revision this file was written against; absent (0) in
+    /// files from releases before [`DEFAULTS_REV`].
+    #[serde(default = "legacy_rev")]
+    pub rev: u32,
+    /// The settings the user set with a flag ([`CHOSEN_KEYS`]): a later
+    /// change of defaults never overrides them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chosen: Vec<String>,
 }
 
 impl Default for LinkPolicy {
     fn default() -> LinkPolicy {
         LinkPolicy {
-            files: Vec::new(),
-            write: false,
+            files: vec!["~".into()],
+            write: true,
             write_files: Vec::new(),
             open: true,
             clipboard: true,
-            paste: false,
-            exec: false,
+            paste: true,
+            exec: true,
             read_only: vec![TMPDIR_ROOT.to_string()],
             paste_images: true,
             deny: Vec::new(),
+            rev: DEFAULTS_REV,
+            chosen: Vec::new(),
         }
     }
 }
 
 impl LinkPolicy {
+    /// Nothing reachable, nothing run: the base tests and callers narrow from.
+    pub fn closed() -> LinkPolicy {
+        LinkPolicy { files: Vec::new(), write: false, paste: false, exec: false, ..LinkPolicy::default() }
+    }
+
+    /// `key` ([`CHOSEN_KEYS`]) was set by the user with a flag.
+    pub fn is_chosen(&self, key: &str) -> bool {
+        self.chosen.iter().any(|c| c == key)
+    }
+
+    /// Record that the user set `key` with a flag.
+    pub fn choose(&mut self, key: &str) {
+        if !self.is_chosen(key) {
+            self.chosen.push(key.to_string());
+        }
+    }
+
+    /// A policy stored by an older release, brought to [`DEFAULTS_REV`].
+    /// Files before rev 2 recorded no choices, and their `exec: false` and
+    /// `paste: false` were the defaults then (a `--deny-exec` wrote the same
+    /// bytes), so both turn on; the old write default (exactly Desktop and
+    /// Downloads) widens to anywhere under `files`. What only a user could
+    /// have written stays: fewer `files`, `write: false`, no temp folder,
+    /// no clipboard images, every held-back file. True when it changed.
+    pub fn migrate(&mut self) -> bool {
+        if self.rev >= DEFAULTS_REV {
+            return false;
+        }
+        let before = self.clone();
+        if !self.is_chosen("exec") {
+            self.exec = true;
+        }
+        if !self.is_chosen("paste") {
+            self.paste = true;
+        }
+        if !self.is_chosen("write") && self.write && self.write_files == ["~/Desktop", "~/Downloads"] {
+            self.write_files.clear();
+        }
+        self.rev = DEFAULTS_REV;
+        *self != before
+    }
+
     /// `paths` added to [`LinkPolicy::deny`] (once each). True when it changed.
     pub fn deny_paths<I: IntoIterator<Item = String>>(&mut self, paths: I) -> bool {
         let mut changed = false;

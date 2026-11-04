@@ -184,7 +184,7 @@ fn computer_errors_map_to_errnos() {
     assert_eq!(a("EACCES: /etc is outside what boxes may reach (~)"), libc::EACCES);
     assert_eq!(a("ENOTEMPTY: ~/d: directory not empty"), libc::ENOTEMPTY);
     assert_eq!(a("this computer's ptxp does not know that request: update ptxp here"), libc::EIO);
-    assert_eq!(a("writing to this computer is not allowed (ptxp link --allow-write)"), libc::EACCES);
+    assert_eq!(a("writing to this computer is not allowed: the user turned it off (ptxp link --allow-write there turns it back on)"), libc::EACCES);
     assert_eq!(errno_of(&RemoteError::Link(crate::agent::AskError::Gone)), libc::EIO);
     assert_eq!(errno_of(&RemoteError::Link(crate::agent::AskError::Timeout)), libc::EIO);
 }
@@ -216,10 +216,10 @@ fn tmpdir_in_the_policy_is_this_users_temp_folder() {
     assert_eq!(crate::policy::expand("$TMPDIR", home), crate::policy::expand(&s(&crate::policy::temp_dir()), home));
     assert_eq!(crate::policy::expand("$TMPDIR/TemporaryItems", home), crate::policy::expand(&s(&crate::policy::temp_dir().join("TemporaryItems")), home));
     assert_eq!(crate::policy::expand("$TMPDIRx", home), Path::new("/nowhere/$TMPDIRx"), "only the whole word");
-    // Defaults: the temp folder read-only, images on the clipboard readable, text not.
+    // Defaults: the temp folder read-only, the clipboard readable (images and text).
     let d = LinkPolicy::default();
     assert_eq!(d.read_only, vec!["$TMPDIR".to_string()]);
-    assert!(d.paste_images && !d.paste);
+    assert!(d.paste_images && d.paste);
     // An older link.json has neither field: it gets the defaults; an emptied list stays empty.
     let old: LinkPolicy = serde_json::from_str(r#"{"files":["~"],"write":true}"#).unwrap();
     assert_eq!(old.read_only, vec!["$TMPDIR".to_string()]);

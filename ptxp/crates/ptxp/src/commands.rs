@@ -1016,12 +1016,18 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         let mut p = if ptxp_api::paths::link_policy().exists() { ptxp_link::policy::read() } else { onboard::default_link() };
         if let Some(f) = &a.link_files {
             p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+            p.choose("files");
         }
-        p.write = a.link_write || (p.write && a.link_files.is_none());
+        // Allow-only flags over the defaults (write and exec are on already).
         if a.link_write {
+            p.write = true;
             p.write_files.clear(); // asked for: anywhere under `files`
+            p.choose("write");
         }
-        p.exec = a.link_exec;
+        if a.link_exec {
+            p.exec = true;
+            p.choose("exec");
+        }
         policy = Some(p);
     } else if !ptxp_api::paths::link_policy().exists() {
         policy = Some(onboard::default_link());
@@ -2249,6 +2255,7 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         let mut p = ptxp_link::policy::read();
         if let Some(f) = &a.allow_files {
             p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+            p.choose("files");
         }
         if a.allow_write {
             p.write = true;
@@ -2281,6 +2288,12 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         }
         if a.deny_paste_images {
             p.paste_images = false;
+        }
+        // What the user set by hand: a later change of defaults leaves it alone.
+        for (key, set) in [("write", a.allow_write || a.deny_write), ("exec", a.allow_exec || a.deny_exec), ("paste", a.allow_paste || a.deny_paste), ("temp", a.allow_temp || a.deny_temp), ("paste_images", a.allow_paste_images || a.deny_paste_images)] {
+            if set {
+                p.choose(key);
+            }
         }
         ptxp_link::policy::write(&p)?;
     }

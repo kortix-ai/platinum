@@ -249,7 +249,7 @@ async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Opt
         }
         "image/png" | "image" => {
             if !policy.paste_images {
-                return Err("boxes may not read images from this computer's clipboard (ptxp link --allow-paste-images)".into());
+                return Err("boxes may not read images from this computer's clipboard: the user turned it off (ptxp link --allow-paste-images there turns it back on)".into());
             }
             let png = clipboard_png().await?;
             let Some(png) = png.filter(|b| !b.is_empty()) else { return Err("no image on this computer's clipboard".into()) };
@@ -258,7 +258,7 @@ async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Opt
         }
         _ if t.starts_with("text") || matches!(t.as_str(), "utf8_string" | "string" | "compound_text") => {
             if !policy.paste {
-                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+                return Err("boxes may not read this computer's clipboard: the user turned it off (ptxp link --allow-paste there turns it back on)".into());
             }
             let text = clipboard_paste().await?;
             notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
@@ -523,10 +523,10 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             Ok(json!({}))
         }
         Op::ClipboardPaste => {
-            // Its own switch: this computer's clipboard often holds a
-            // password or a one-time code, and any process on a box can ask.
+            // Its own switch (on by default): this computer's clipboard can
+            // hold a password, so every read is announced here.
             if !policy.paste {
-                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+                return Err("boxes may not read this computer's clipboard: the user turned it off (ptxp link --allow-paste there turns it back on)".into());
             }
             let text = clipboard_paste().await?;
             notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
@@ -544,7 +544,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
         Op::Scale => Err("this computer cannot scale for a box here: update ptxp there".into()),
         Op::Exec => {
             if !policy.exec {
-                return Err("running commands on this computer is not allowed (ptxp link --allow-exec)".into());
+                return Err("running commands on this computer is not allowed: the user turned it off (ptxp link --allow-exec there turns it back on)".into());
             }
             let cwd = match arg(a, "cwd") {
                 // exec may run anywhere the files policy reaches, home when that is empty.
@@ -569,6 +569,39 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 "stderr": String::from_utf8_lossy(&out.stderr),
             }))
         }
+    }
+}
+
+/// A box's command as the link's log shows it: one line, at most 300
+/// characters, the value of every `NAME=value` word and of every flag that
+/// names a secret (`--token x`, `--password=x`) replaced with `…`. A box
+/// sends no environment with a command; this keeps one typed inline out too.
+pub fn command_for_log(cmd: &str) -> String {
+    const SECRET: &[&str] = &["token", "secret", "password", "passwd", "key", "auth", "credential", "cookie"];
+    let secret_flag = |w: &str| w.starts_with('-') && SECRET.iter().any(|s| w.to_ascii_lowercase().contains(s));
+    let mut out: Vec<String> = Vec::new();
+    let mut hide_next = false;
+    for w in cmd.split_whitespace() {
+        if std::mem::take(&mut hide_next) && !w.starts_with('-') {
+            out.push("…".into());
+            continue;
+        }
+        let ident = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        // `NAME=value` (an env assignment) always; `--flag=value` when the flag names a secret.
+        let hide = w.split_once('=').filter(|(n, v)| !v.is_empty() && ident(n.trim_start_matches('-')) && (!n.starts_with('-') || secret_flag(n)));
+        match hide {
+            Some((n, _)) => out.push(format!("{n}=…")),
+            None => {
+                hide_next = secret_flag(w) && !w.contains('=');
+                out.push(w.to_string());
+            }
+        }
+    }
+    let line = out.join(" ");
+    if line.chars().count() > 300 {
+        format!("{}…", line.chars().take(299).collect::<String>())
+    } else {
+        line
     }
 }
 

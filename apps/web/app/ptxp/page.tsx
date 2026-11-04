@@ -132,7 +132,7 @@ const SEC = [
   },
   {
     t: 'A link policy you set',
-    d: 'Which folders the box may read or write, whether it may open links or use the clipboard. Running commands on your computer is off by default. Every request carries a per-link secret.',
+    d: 'Everything is on by default: your files, clipboard, browser, notifications and commands on your computer, never your logins, keys or held-back secrets. Turn any part off with ptxp link. Every request carries a per-link secret.',
     icon: <path d="M9 7H6a4 4 0 0 0 0 8h3M15 7h3a4 4 0 0 1 0 8h-3M8 11h8" />,
   },
 ];

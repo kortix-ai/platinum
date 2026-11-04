@@ -181,7 +181,7 @@ mount (E2E R4: 24 uploads under an open shell, all 24 seen and kept).
 | R7 | **Preinstalled.** Claude Code, Codex, opencode, pi, gh, aws, node, bun, python, uv, git, tmux, zsh | `ptxp doctor` |
 | R8 | **Every terminal is on the box, and feels local.** The shell hook opens each new window on the box; native scrollback, no Esc delay, extended keys, truecolor, clipboard (OSC 52), titles, live resize, reconnect to the same session, instant open | keystroke echo p50 within ~1 RTT of the region; never locks the user out of a local shell |
 | R9 | **Ports like VS Code Remote.** Anything listening on the box is on the user's `localhost:<same port>` within a second, with a notification; `localhost` links are clickable; preview URLs as the web fallback | `curl localhost:3000` on the computer reaches the box's dev server with `Host: localhost:3000`, including WebSocket/HMR |
-| R10 | **The box reaches the computer.** Files (read; write and exec when allowed), open links in the local browser (`BROWSER`), clipboard, notifications; no extra setup | `ptxp local cp mac:~/x .`, `ptxp local open`, `gh auth login` opens the local browser |
+| R10 | **The box reaches the computer.** Files (read and write), commands (`exec`), open links in the local browser (`BROWSER`), clipboard both ways, notifications; all on by default, no extra setup | `ptxp local cp mac:~/x .`, `ptxp local open`, `gh auth login` opens the local browser |
 | R11 | **Web.** `platinum.dev/ptxp`: a public page that advertises PTXP; `platinum.dev/ptxp/app`: boxes, Desktop/files, terminals, ports, setup | phone and desktop, light/dark, no horizontal scroll |
 | R12 | **One skill** for agents, used locally for onboarding and on boxes for operations | the skill names only commands that exist |
 | R13 | **Proven.** A live end-to-end suite and a benchmark that moves the author's kortix repos | green suite, a benchmark report with numbers |
@@ -591,7 +591,7 @@ Decisions it makes, each overridable by a flag:
 | Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
 | Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
 | Terminal | shell hook installed (`ptxp hook off` undoes it) | `--no-hook` |
-| Link | ports forwarded, links open here, clipboard shared, boxes read `~` and write to `~/Desktop` and `~/Downloads`; never this computer's Platinum login, ssh keys or anything that runs on its own (shell startup, login items, `~/.local/bin`, git hooks), whatever the policy says; exec off | `ptxp link --allow-write` (all of `~`), `--allow-exec` |
+| Link | everything `ptxp local` offers (2026-11-04): ports forwarded, links open here, clipboard both ways (text and images), boxes read and write `~`, read `$TMPDIR`, and run commands here (`exec`); never this computer's Platinum login, ssh keys, other logins and keys, held-back secrets, and never a write to anything that runs on its own (shell startup, login items, `~/.local/bin`, git hooks), whatever the policy says | `ptxp link --deny-exec`, `--deny-paste`, `--deny-write`, `--allow-files <roots>\|none` |
 | Metrics | recorded locally; shared to the org's store for the author's org | `PTXP_TELEMETRY=0` |
 | Agent-guided | on when an agent is installed (the migration prompt); off otherwise | `--no-agent`, `--agent claude\|codex\|opencode\|pi` |
 
@@ -1362,15 +1362,30 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
 - **The box reaches this computer** through `ptxp local`: `ls`, `cat`, `cp`
   (`mac:` paths both ways; over 4 MiB in chunks, so `/link` keeps answering
   during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
-  `pbpaste` on the box), `notify`, and `exec` only when allowed. What is
-  allowed is `~/.config/platinum/link.json`, by default:
-  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": false, "paste_images": true, "exec": false }`.
+  `pbpaste` on the box), `notify`, and `exec`, all on by default (founder,
+  2026-11-04: "make sure all of this is allowed by default … for whatever
+  computer is running the ptxp … out of box"). What is allowed is
+  `~/.config/platinum/link.json`; absent, it is the default:
+  `{ "files": ["~"], "write": true, "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": true, "paste_images": true, "exec": true, "rev": 2 }`.
   `clipboard` is box → this computer (`copy`); `paste` (this computer's
-  clipboard text read by a box) is off by default, since people copy
-  passwords and one-time codes, and when on (`ptxp link --allow-paste`) every
-  read shows a notification here. `paste_images` (an image on this computer's
-  clipboard, as PNG) is on by default (`--deny-paste-images`), each read
-  announced. `read_only` roots are readable and never writable, whatever
+  clipboard text read by a box) and `paste_images` (an image, as PNG) show a
+  notification here on every read. `exec` runs `/bin/sh -lc <cmd>` in the
+  home (or `--cwd` under `files`); every command is one line in
+  `link-<box>.log` (`NAME=value` words and secret-named flags elided; a box
+  sends no environment), and the first one on a computer shows a
+  notification saying so. The user's opt-outs are `--deny-exec`,
+  `--deny-paste`, `--deny-paste-images`, `--deny-write`, `--deny-temp` and
+  `--allow-files`; each flag is recorded in `chosen`. **Migration:** a file
+  with `rev` below 2 (every file before 2026-11-04) is brought to the new
+  defaults on read, in memory, for each setting not in `chosen`: `exec` and
+  `paste` turn on (their `false` was the old default; a `--deny-exec` then
+  wrote the same bytes, so the two cannot be told apart, and the founder's
+  rule is new defaults for every computer), and a write list of exactly
+  `~/Desktop`, `~/Downloads` (the old default) widens to all of `files`.
+  What only a user could have written stays: fewer `files`, `write: false`,
+  no `$TMPDIR`, `paste_images: false`, a narrower write list, every held-back
+  file. The file is rewritten (at `rev` 2) only when the user next changes a
+  setting, and a later default change never overrides a `chosen` setting. `read_only` roots are readable and never writable, whatever
   `write` says: `$TMPDIR` is this user's temp folder (`$TMPDIR`, else macOS's
   per-user `confstr` folder, `/var/folders/<..>/<..>/T`), where a screenshot
   dragged into a terminal lives (`…/T/TemporaryItems/NSIRD_screencaptureui_…/`);
@@ -1465,8 +1480,9 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
     `p99_ms`); never a path or a name.
   - **Agents know.** `/run/pt/context.md` says "paths from the user's computer
     work here as-is (/Users/…, /var/folders/… screenshots); /mac is the
-    computer's filesystem; write only where the user allowed" while `/mac` is
-    mounted and linked, and the skill says how.
+    computer's filesystem" while `/mac` is mounted and linked, and while
+    linked that every `ptxp local` command is on by default, to use without
+    asking (a refusal means the user turned it off); the skill says how.
 - **Clipboard images on a box.** Coding agents on Linux read a pasted image
   with `xclip`/`wl-paste` (Claude Code 2.1.310 runs `xclip -selection
   clipboard -t TARGETS -o | grep -E "image/(png|…)"`, then `xclip -selection
@@ -1617,7 +1633,7 @@ three parts:
 | R7 | Preinstalled | v1 | met | E2E R7 (14), `ptxp doctor` |
 | R8 | Terminals on the box, feel local | v1 | met | E2E R8 (13): scrollback, resize, reconnect, hook for zsh/bash/ZDOTDIR + uninstall; echo p50 64 ms / p90 66 ms (RTT 105 ms) |
 | R9 | Ports like VS Code Remote | v1 | met | E2E R9 6/6 in both full runs after the lost-SYN redial fix (`[::1]` 260 ms) and in 10 of 10 R9-only runs: `Host: localhost:P`, `[::1]`, WebSocket/HMR, new port, notification. Port on `localhost` in 0.26–0.39 s. Ports you can see (table, 1:1 first, stable shifts, no ephemeral noise, the mux, share links): R9-only run `e2e-2026-10-26T14-12-42.md` 31/0 |
-| R10 | The box reaches the computer | v1 | met | E2E R10 (14): `local cp` both ways, `open`, `BROWSER`, clipboard (paste off by default), symlink-escape and denylist refusals |
+| R10 | The box reaches the computer | v1 | met | E2E R10 (14): `local cp` both ways, `open`, `BROWSER`, clipboard (paste on by default since 2026-11-04), symlink-escape and denylist refusals |
 | R11 | Web (without Metrics) | v1; Metrics v1.1 | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); Metrics behind `NEXT_PUBLIC_PTXP_METRICS`; typecheck, lint (0 errors, 33 warnings) and `next build` pass on `c66e080bc`. Not deployed; signed-in app screenshots predate the review fixes |
 | R12 | One skill | v1 | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` |
 | R13 | Proven | v1 | partial | E2E 237/0 on `2dc101fda`, 236/1 on `7c97d00e7` (R29 Docker repair); `benchmark.md` 42/42; parity round 6 115/0 |

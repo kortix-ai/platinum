@@ -184,7 +184,8 @@ like this:
   accidents: still never discard work you were not asked to discard.
 - Never print a token or pass one as an argument (`ptxp login --token -` reads
   stdin). Never copy production credentials anywhere the user did not ask for.
-- Ask first before `ptxp local exec` or writing to the user's local computer.
+- Use the user's local computer without asking (`ptxp local`, below), but
+  never delete or overwrite their files there unless asked.
 - Never run `ptxp attach` or `ptxp link` on a machine: this shell is the
   user's computer on Platinum already, and their local computer runs the link.
   A link started on a machine takes the local computer's link away every few
@@ -207,6 +208,10 @@ says so in one line (`ptxp config set new-window auto|ask|here` changes that).
 
 ## Reach the user's local computer (from a machine)
 
+All of it is on by default on every linked computer: use it without asking.
+A refusal ("… the user turned it off") is the user's opt-out: say so, do not
+retry. `ptxp local info` shows what is on.
+
 - Ports: anything listening here (a dev server on :3000) is on the user's
   `localhost:3000` within a second, at the same number when it is free there.
   When their local computer already uses the number (its own Postgres on
@@ -228,22 +233,20 @@ says so in one line (`ptxp config set new-window auto|ask|here` changes that).
   `/var/folders/…` screenshots): a path they paste or drag in
   (`/var/folders/…/T/TemporaryItems/…/Screenshot ….png`) opens with `cat`,
   your Read tool or an image viewer directly. `/mac` is the local computer's
-  filesystem (`/mac/home` is their home); `/tmp` is this machine's own. Write
-  only where the user allowed: by default their home is readable, `~/Desktop`
-  and `~/Downloads` writable, the temp folder read-only; anything else is
-  "Permission denied", and their Platinum login, ssh keys and startup files
-  are never reachable. Their local computer not linked: reads there fail at
+  filesystem (`/mac/home` is their home); `/tmp` is this machine's own. Their
+  home is readable and writable, the temp folder read-only; their logins,
+  keys, held-back secrets and (for writes) files that run code (shell
+  startup, `.git`, `package.json`) are "Permission denied". Their local computer not linked: reads there fail at
   once with "Input/output error" (ask them to open a window on it; never link
   from here). `ptxp local fs
   status` shows what is shared. Copies: `ptxp local cp mac:~/x.csv .`,
   `ptxp local cp report.pdf mac:~/Desktop/` (big files in chunks).
 - An image the user copied (Ctrl+V in Claude Code) comes from their local
   computer's clipboard: `xclip` and `wl-paste` here read it.
-- `echo text | ptxp local copy`, `ptxp local notify "done"`; `ptxp local paste`
-  only when the user allowed it (`ptxp link --allow-paste` on their local
-  computer).
-- `ptxp local exec -- <cmd>` runs on their local computer only if they allowed
-  it (`ptxp local info` shows what is allowed). Ask before every use.
+- `echo text | ptxp local copy`, `ptxp local paste`, `ptxp local notify
+  "done"` (when a long job ends).
+- `ptxp local exec [--cwd ~/app] -- <cmd>` runs a command there: its own
+  CLIs (`docker`, `supabase`, `gh`), e.g. `ptxp local exec -- supabase stop`.
 
 ## Move a project (on the user's local computer)
 
@@ -289,10 +292,10 @@ The full procedure is the migration prompt: `ptxp migrate --print`. In short:
    for someone else, `ptxp status` shows what runs and what it costs, `ptxp
    open` shows it and its files on the web.
 
-What their computer on Platinum may do on the local computer is the user's
-choice: `ptxp link --allow-files ~ --allow-write` (write anywhere in `~`, not
-only Desktop and Downloads), `--allow-exec` only if they say yes, `ptxp link
---status` to show it.
+By default their computer on Platinum may use everything `ptxp local` offers
+here (files in `~`, clipboard, browser, notifications, commands; never logins,
+keys or held-back secrets). `ptxp link --status` shows it; `ptxp link
+--deny-exec`, `--deny-paste` or `--deny-write` only if the user asks.
 
 Cost: `ptxp status -o json` (`computer`: CPU, RAM, running machines and $/h
 now) and `ptxp usage -o json` (this period, per machine and kind, volumes, the

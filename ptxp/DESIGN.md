@@ -320,10 +320,12 @@ ptxp scan [--history 30|all|none]
 ptxp repos <folder> [--no-worktrees]
 ptxp onboard [-y] [--only k,k] [--repos DIR] [--no-worktrees] [--history] [--box] [--hook]
              [--skip-prod] [--region R] [--link-files ~,…] [--link-write] [--link-exec] [--cpu --ram --disk]
+                             (write and exec are on by default; the two flags only re-allow)
 ptxp move-secret --keychain SVC [--account A] | --env NAME | --list | --rm NAME
 ptxp hook install | uninstall | on | off | status
 ptxp link [name] [--allow-files ~,…|none] [--allow-write|--deny-write] [--allow-exec|--deny-exec]
-                 [--allow-temp|--deny-temp] [--allow-paste-images|--deny-paste-images]
+                 [--allow-paste|--deny-paste] [--allow-temp|--deny-temp] [--allow-paste-images|--deny-paste-images]
+                 (all on by default; each flag is recorded as the user's choice)
                  [--stop] [--status] (--daemon)
 ptxp local info | status | ls [path] | cat <path> | cp <src> <dst> | open <url>
            | copy | paste | notify <msg> [--title] | exec [--cwd] -- <cmd…> | fs status
@@ -401,8 +403,10 @@ the port (the owning crate in brackets).
     login and link files, `~/.ssh` and the Keychains are never reachable, and
     nothing that runs on its own (shell startup, login items, `~/.local/bin`,
     this binary, git config and hooks) is writable: a write there is code
-    execution with `exec` off. The default writes only to Desktop and
-    Downloads. [link]
+    execution with `exec` off. The default (rev 2, 2026-11-04) is everything
+    `ptxp local` offers: write anywhere under `~`, exec, paste; an older
+    link.json migrates on read for each setting the user did not choose
+    (`LinkPolicy::migrate`). [link]
 
 Fixed in the port (the prototype got these wrong):
 

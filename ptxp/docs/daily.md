@@ -15,7 +15,10 @@
 - A server listening on your computer on Platinum (a dev server on `:3000`) is on this computer's `localhost:3000` within a second.
 - When this computer already uses the number (its own Postgres on 5432), the port is shifted (to `localhost:5433`) and moves back once the number is free. `ptxp ports` lists every port with its local URL and why one is shifted; `ptxp ports --watch` keeps the list on screen; `ptxp ports --take 5432` names what holds 5432 here and moves your port there once it is free.
 - Links opened on your computer on Platinum (`gh auth login`, OAuth) open in your browser here.
-- `ptxp link --status` shows the link and what your computer on Platinum may do on this one. By default it reads your home, writes only to `~/Desktop` and `~/Downloads`, and never reaches your Platinum login, SSH keys or shell startup files. Widen it with `ptxp link --allow-files ~ --allow-write`; `--allow-exec` and `--allow-paste` are off until you turn them on.
+- Your computer on Platinum can use this computer out of the box, with no setup: `ptxp local exec -- <cmd>` runs a command here (your `docker`, `supabase`, `gh`), `ptxp local cp` copies files either way, `ptxp local paste` and `copy` share the clipboard (images too), `ptxp local open` and `notify` reach your browser and notifications. It reads and writes your home and reads the temp folder (dragged-in screenshots).
+- What stays protected: it never reaches your Platinum login, SSH keys, other logins and keys (`~/.aws`, `~/.config/gh`, browser cookies, …), production secrets and the env files a move held back, and it never writes files that run code by themselves (shell startup, `.git`, `package.json`, agent and editor configs).
+- Every command a box runs here is listed in `~/.config/platinum/link-<machine>.log`, and the first one shows a notification; every clipboard read shows one too.
+- `ptxp link --status` shows what is on. Turn any of it off with `ptxp link --deny-exec`, `--deny-paste`, `--deny-paste-images`, `--deny-write`, `--deny-temp` or `--allow-files none` (and back on with `--allow-…`); an update never turns back on what you turned off.
 
 ## Share a port
 
