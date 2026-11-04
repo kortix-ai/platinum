@@ -313,14 +313,38 @@ func (m *Mount) rpoCheck(now time.Time) {
 }
 
 // setRate sets the backpressure rate (0 lifts it).
+//
+// The throttle stops at once; the backpressure flag (which also lets the
+// commit loop skip a guest FLUSH's pacing) is kept bpLiftAfter longer. A
+// commit landing clears the unsaved age for a moment while the guest keeps
+// writing: checked every rpoCheckEvery, the flag dropped in that gap and the
+// next FLUSH was paced as if nothing pressed (go-volfs-trixie flake,
+// TestFlushPaceSkippedUnderBackpressure, 2026-11-04).
 func (m *Mount) setRate(rate int64, age time.Duration) {
 	m.bpRate.Store(rate)
+	now := time.Now().UnixNano()
 	if rate > 0 {
+		m.bpZeroAt.Store(0)
 		m.bp.Store(true)
-	} else if m.bp.CompareAndSwap(true, false) {
+		return
+	}
+	if !m.bp.Load() {
+		return
+	}
+	z := m.bpZeroAt.Load()
+	if z == 0 {
+		m.bpZeroAt.Store(now)
+		return
+	}
+	if now-z >= int64(bpLiftAfter) && m.bp.CompareAndSwap(true, false) {
+		m.bpZeroAt.Store(0)
 		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s)", m.key(), age.Round(time.Second))
 	}
 }
+
+// bpLiftAfter is how long the backpressure flag outlives the last check that
+// asked for it (the old once-a-second check's granularity).
+const bpLiftAfter = time.Second
 
 // alertOnce raises where at most once an hour per mount (last).
 func (m *Mount) alertOnce(last *atomic.Int64, now time.Time, where string, err error, age time.Duration) {

@@ -294,8 +294,36 @@ func TestRpoCheckProportionalAndAlerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.rpoCheck(time.Now())
-	if m.bpRate.Load() != 0 || m.bp.Load() {
-		t.Fatalf("after the commit: rate %d, want lifted", m.bpRate.Load())
+	// The throttle stops at once; the flag (flush pacing) a second later.
+	if m.bpRate.Load() != 0 || !m.bp.Load() {
+		t.Fatalf("after the commit: rate %d bp %v, want no throttle and the flag kept", m.bpRate.Load(), m.bp.Load())
+	}
+	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
+	m.rpoCheck(time.Now())
+	if m.bp.Load() {
+		t.Fatal("backpressure flag kept past bpLiftAfter")
+	}
+}
+
+// Between a commit landing and the next write's check, the flag stays up:
+// a FLUSH in that gap is not paced (TestFlushPaceSkippedUnderBackpressure
+// flaked once the check ran every 100 ms).
+func TestRpoBackpressureFlagOutlivesAGap(t *testing.T) {
+	g := &fakeGuest{caps: []string{GuestCap}}
+	m, _ := rpoMount(t, g, GuestCap)
+	m.setRate(bpRateFloor, time.Minute)
+	for range 5 {
+		m.setRate(0, 0)
+		if !m.bp.Load() || m.bpRate.Load() != 0 {
+			t.Fatalf("within the grace: bp %v rate %d", m.bp.Load(), m.bpRate.Load())
+		}
+	}
+	m.setRate(bpRateFloor, time.Minute) // pressing again: the grace resets
+	m.setRate(0, 0)
+	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
+	m.setRate(0, 0)
+	if m.bp.Load() {
+		t.Fatal("not lifted after the grace")
 	}
 }
 
