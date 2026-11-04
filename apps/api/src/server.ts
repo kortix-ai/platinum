@@ -463,6 +463,18 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
     fs.copyFileSync(invmAgentBin, p.join(binStage, 'invm-agent'));
     fs.chmodSync(p.join(binStage, 'host-agent'), 0o755);
     fs.chmodSync(p.join(binStage, 'invm-agent'), 0o755);
+    // pt-volfs (the volume helper) and pt-ka (the guest RX keepalive that
+    // template builds bake in). Optional so a CP whose dist/ predates them
+    // still serves an installer; a host without pt-volfs takes no volumes.
+    for (const extra of ['pt-volfs', 'pt-ka']) {
+      const src = p.join(distDir, extra);
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, p.join(binStage, extra));
+        fs.chmodSync(p.join(binStage, extra), 0o755);
+      } else {
+        console.warn(`[install-bundle] dist/${extra} missing — installed hosts go without it`);
+      }
+    }
     const vmlinuxBin = p.join(distDir, 'vmlinux');
     if (fs.existsSync(vmlinuxBin)) {
       fs.copyFileSync(vmlinuxBin, p.join(binStage, 'vmlinux'));
@@ -521,6 +533,7 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
 //   ./VERSION                   one-line text version stamp
 //   ./bin/host-agent            statically-linked, linux/amd64
 //   ./bin/invm-agent            statically-linked, linux/amd64
+//   ./bin/pt-volfs, ./bin/pt-ka  volume helper + guest keepalive (when the CP has them)
 //   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
 //   ./infra/systemd/            platinum-*.service unit templates
 //   ./infra/scripts/            template-from-docker.sh + helpers
@@ -1011,6 +1024,14 @@ echo "[install] version: \$(sed -n '1p' /etc/platinum/install-version)"
 # host-agent goes to /usr/local/bin — outside the XFS mount, install it now.
 install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
 echo "[install] host-agent installed at /usr/local/bin/host-agent"
+# pt-volfs: the agent probes it at startup and a host without it reports no
+# volume support, so the CP never places a sandbox with a volume here.
+if [ -s "$INSTALL_DIR/bin/pt-volfs" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-volfs" /usr/local/bin/pt-volfs
+  echo "[install] pt-volfs installed at /usr/local/bin/pt-volfs"
+else
+  echo "[install] WARNING: bundle has no pt-volfs; this host will not take sandboxes with volumes"
+fi
 
 cd "$INSTALL_DIR"
 
@@ -1031,6 +1052,12 @@ PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
 mkdir -p /var/platinum/data/builds
 install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/platinum/data/builds/invm-agent
 echo "[install] invm-agent installed at /var/platinum/data/builds/invm-agent (inside XFS mount)"
+# pt-ka: baked into templates built on this host; without it a restored guest
+# falls back to a slower in-guest keepalive. Same XFS-mount ordering as above.
+if [ -s "$INSTALL_DIR/bin/pt-ka" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-ka" /var/platinum/data/builds/pt-ka
+  echo "[install] pt-ka installed at /var/platinum/data/builds/pt-ka"
+fi
 # Phase 2: bridge + NAT + persistent systemd unit
 stage "3/10 network (bridge + NAT)"
 bash infra/03-network.sh
@@ -1188,7 +1215,11 @@ umask 022
 ${migrateStage}${edgeStage}${deployKeyStage}# Install the shipped unit. No drop-in override needed — the unit already
 # points at /etc/platinum/host.env.
 stage "7/10 systemd unit + enable"
+# pt-vms.slice / pt-builds.slice: the agent puts each VM and build in these. It
+# only probes for them, and without them VMs run with no memory or CPU limits.
 install -m 0644 \
+  infra/systemd/pt-vms.slice \
+  infra/systemd/pt-builds.slice \
   infra/systemd/platinum-host-agent.service \
   infra/systemd/platinum-host-agent-alert.service \
   /etc/systemd/system/

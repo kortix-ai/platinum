@@ -79,7 +79,7 @@ apt-get install -y -q --no-install-recommends \
   golang-1.22 nftables qemu-utils podman netavark aardvark-dns uidmap zstd squashfs-tools \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
-  build-essential ca-certificates curl unzip 2>&1 | tail -3
+  build-essential libext2fs-dev ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
 go version
 
@@ -228,6 +228,19 @@ mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
 (cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/platinum/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
+(cd hosts/pt-ka && CGO_ENABLED=0 go build -o /var/platinum/data/builds/pt-ka .)
+# pt-volfs: the volume helper (C, libext2fs linked statically). The agent probes
+# it at startup, and a host without it reports no volume support, so the CP
+# never places a sandbox with a volume on it. A failed build costs this host
+# volumes only, so it warns rather than abort the install.
+if make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs \
+    && install -m 0755 /tmp/pt-volfs /usr/local/bin/pt-volfs \
+    && /usr/local/bin/pt-volfs --version >/dev/null 2>&1; then
+  log "   pt-volfs: installed (volumes enabled)"
+else
+  log "   WARNING: pt-volfs did not build; this host will not take sandboxes with volumes"
+fi
+rm -f /tmp/pt-volfs
 
 # Guest kernel. The host-agent self-test refuses to go 'ready' without it, so
 # fetch it HERE (was missing → every fresh host stuck in 'verifying'). Default =
