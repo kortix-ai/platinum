@@ -991,6 +991,7 @@ func doProcStart(r req) resp {
 		}
 		p.cmd = cmd
 		p.pid = cmd.Process.Pid
+		toWorkCgroup(p.pid) // control.go
 		p.cols, p.rows = cols, rows
 		// One fd plays three roles in PTY mode: the master IS stdin, IS the
 		// output source, and IS the resize target. stderr stays empty by
@@ -1019,6 +1020,7 @@ func doProcStart(r req) resp {
 			// Shell convention: 127 = command not found, matching doExec.
 			return resp{OK: false, Error: err.Error(), ExitCode: 127}
 		}
+		toWorkCgroup(cmd.Process.Pid) // control.go
 		// Drop the ends the child owns. If the parent kept the write ends, the
 		// read ends would never EOF and the pumps would run forever.
 		_ = inR.Close()

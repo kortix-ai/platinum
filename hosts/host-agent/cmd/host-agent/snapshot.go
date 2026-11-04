@@ -1505,7 +1505,7 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	defer conn.Close()
 	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
 	script := fmt.Sprintf("printf '%%s' '%s' | base64 -d > /etc/pt-env", enc)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		return fmt.Errorf("exec write: %w", err)
 	}
 	var r guestResp
@@ -1783,7 +1783,7 @@ func setGuestMAC(sandboxID, mac string) {
 	script := fmt.Sprintf(`cur=$(cat /sys/class/net/eth0/address 2>/dev/null); `+
 		`if [ "$cur" != %q ]; then ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
 		`printf '%%s' "$(cat /sys/class/net/eth0/address 2>/dev/null)"`, mac, mac)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s set-mac write: %v", sandboxID, err)
 		return
 	}
@@ -1845,20 +1845,29 @@ func startGuestNetKeepalive(sandboxID string) {
 	// Singleton via `flock -n` — NOT pgrep: a pgrep for a marker self-matches this
 	// launcher's OWN cmdline (the marker string is in the script), so it always
 	// thought a keepalive was already running and never launched (the ka=0-
-	// everywhere bug). flock holds /tmp/pt-ka.lock for the keepalive's whole
+	// everywhere bug). flock holds /run/pt/ka.lock for the keepalive's whole
 	// lifetime; a redundant launch (e.g. the 30s ensurer) fails to acquire it and
 	// exits without starting a duplicate. The `# pt-netkeepalive` marker is kept
 	// only for ps/verification visibility, no longer load-bearing.
-	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
+	//
+	// The lock is on /run/pt, a tmpfs (guest_guard.go), not /tmp: /tmp is a
+	// loop file on the guest's root disk, and the 30 s ensurer's open of it
+	// blocked with everything else on that disk under a write storm (prod
+	// 2026-11-04 19:06, main2). A running pt-ka is found by its comm with
+	// shell builtins first, so a keepalive started under the old /tmp lock is
+	// not doubled.
+	script := strings.ReplaceAll(guestRunTmpfs, "\n", "; ") +
+		`for c in /proc/[0-9]*/comm; do n=; read -r n 2>/dev/null < "$c"; [ "$n" = pt-ka ] && { echo running-ka; exit 0; }; done; ` +
+		`GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
 		// Prefer the static pt-ka binary (baked into templates by
 		// template-from-docker.sh) — it has no python3 dependency, which slim
 		// images (debian-slim, alpine) don't ship; their stateful forks used
 		// to run with NO keepalive. Same flock singleton + setsid escape as
 		// the python fallback below; ` + "`# pt-netkeepalive`" + ` marker kept for
 		// ps visibility.
-		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /tmp/pt-ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
+		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /run/pt/ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
-		`setsid flock -n /tmp/pt-ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
+		`setsid flock -n /run/pt/ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
 def ck(d):
  s=0
  for i in range(0,len(d)-1,2): s+=(d[i]<<8)+d[i+1]
@@ -1881,7 +1890,7 @@ while 1:
 		// always wins, THEN report. (This is why an un-slept launch vanished ~half
 		// the time, leaving spares uncovered.)
 		`sleep 0.05; echo started`
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s net-keepalive write: %v", sandboxID, err)
 		return
 	}

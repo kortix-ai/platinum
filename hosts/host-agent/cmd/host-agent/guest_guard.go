@@ -1,0 +1,107 @@
+package main
+
+// The in-guest pressure guard (pt-guard.sh) and the tmpfs it runs from.
+//
+// The guest's control path (the agent's exec, the network keepalive, the
+// terminal holder) shared everything with the user's work: one cgroup, one
+// page cache, one disk, and files on that disk (/tmp is a loop file on the
+// root disk). Under a write storm it blocked with the rest (prod 2026-11-04
+// 19:06, main2). The guard puts the control path in a cgroup of its own with
+// CPU and memory protection, and slows the work's writes (never the control
+// path's) once the disk stays saturated; see pt-guard.sh.
+//
+// It is installed by the baseline exec (guest_baseline.go) after every boot,
+// restore and resume, and once per running guest when the host agent starts:
+// the same live path every other guest fix-up takes. It runs from /run/pt, a
+// small tmpfs, with its own copy of sleep, so once started it never reads the
+// guest's disk. A second install of the same version changes nothing; a new
+// version replaces the running one.
+
+import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"fmt"
+	"strings"
+)
+
+//go:embed pt-guard.sh
+var ptGuardScript string
+
+// ptGuardVersion names this build's guard: an install of another replaces it.
+func ptGuardVersion() string {
+	s := sha256.Sum256([]byte(ptGuardScript))
+	return hex.EncodeToString(s[:6])
+}
+
+// guestPathPrefix starts a host-internal exec's script: the PATH a login
+// shell would set, without the login shell. `sh -lc` read /etc/profile and
+// every profile.d script from the guest's disk before the script ran, so each
+// such exec blocked on a stalled disk (prod 2026-11-04 19:06, main2).
+const guestPathPrefix = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}; export PATH; "
+
+// guestRunTmpfs mounts /run/pt (a tmpfs) when it is not: what the control
+// path keeps on it never waits on the guest's disk.
+const guestRunTmpfs = `mkdir -p /run/pt 2>/dev/null
+grep -qs ' /run/pt tmpfs ' /proc/mounts || mount -t tmpfs -o size=16m,mode=0755 pt-run /run/pt 2>/dev/null
+`
+
+// guestScratchCaches routes rebuildable caches onto /scratch, the box's
+// never-saved disk, when it has one: what a package manager or compiler
+// caches there costs no RPO, no commit bandwidth and no write-back on the
+// saved disks. Only caches that are pure caches, only where the user set
+// nothing (a profile.d file the box's own settings come before or override),
+// and never the pnpm store or cargo's target dirs: pnpm hard-links from its
+// store into node_modules, so a store on another disk turns every install
+// into copies on the saved one, and a shared CARGO_TARGET_DIR mixes repos.
+const guestScratchCaches = `if [ -z "$R" ] && grep -qs ' /scratch ' /proc/mounts && [ -d /etc/profile.d ] && [ ! -e /etc/profile.d/pt-scratch-caches.sh ]; then
+  cat > /etc/profile.d/pt-scratch-caches.sh <<'PTSCRATCH'
+# Rebuildable caches on /scratch, the never-saved disk (host-agent guest_guard.go).
+if [ -d /scratch ] && [ -w /scratch ]; then
+  for kv in XDG_CACHE_HOME=/scratch/.cache npm_config_cache=/scratch/.cache/npm YARN_CACHE_FOLDER=/scratch/.cache/yarn \
+            PIP_CACHE_DIR=/scratch/.cache/pip GOCACHE=/scratch/.cache/go-build BUN_INSTALL_CACHE_DIR=/scratch/.cache/bun \
+            UV_CACHE_DIR=/scratch/.cache/uv; do
+    k=${kv%%=*}
+    eval "[ -n \"\${$k:-}\" ]" || export "$kv"
+  done
+  unset kv k
+fi
+PTSCRATCH
+  echo "scratch caches on"
+fi
+`
+
+// guestGuardInstall is the install, appended to the baseline script. Only in
+// a real guest ($R empty): the baseline's tests run on a fake root.
+func guestGuardInstall(lim vmRateLimits) string {
+	bps := int64(lim.diskBytesPerSec())
+	if bps <= 0 {
+		bps = guestDirtyAssumeBps
+	}
+	if strings.Contains(ptGuardScript, "\nPTGUARD\n") {
+		panic("pt-guard.sh contains its own heredoc delimiter")
+	}
+	return guestScratchCaches + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+%s  if grep -qs ' /run/pt tmpfs ' /proc/mounts; then
+    v=%s gp=
+    read -r have 2>/dev/null < /run/pt/guard.version || have=
+    read -r gp 2>/dev/null < /run/pt/guard.pid || gp=
+    gc=
+    [ -n "$gp" ] && read -r gc 2>/dev/null < /proc/$gp/comm
+    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ]; then
+      cat > /run/pt/pt-guard.new <<'PTGUARD'
+%s
+PTGUARD
+      chmod 755 /run/pt/pt-guard.new && mv -f /run/pt/pt-guard.new /run/pt/pt-guard
+      s=$(command -v sleep) && cp -L "$s" /run/pt/sleep 2>/dev/null
+      echo "PT_GUARD_DISK_BPS=%d" > /run/pt/guard.conf
+      [ "$gc" = pt-guard ] && kill "$gp" 2>/dev/null
+      setsid /run/pt/pt-guard </dev/null >/dev/null 2>&1 &
+      echo "$v" > /run/pt/guard.version
+      sleep 0.3
+      echo "guard $have -> $v"
+    fi
+  fi
+fi
+`, guestRunTmpfs, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
+}
