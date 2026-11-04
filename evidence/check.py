@@ -22,6 +22,11 @@ EVAL_KINDS = {"preprod-gate", "live-prod", "live-staging", "live-dev", "bench", 
 HEX = re.compile(r"^[0-9a-f]{12,40}$")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
 GATE_RUN = re.compile(r"^[0-9a-f]{12}-\d{8}T\d{6}Z$")
+# From this PR on, a feature carries a DYNAMIC test: a check in verify/giga that drives it against a
+# live API. The pre-prod gate runs the release's own verify/giga on the load lane and the release-gate
+# comment reports it on every PR in the release. Evidence before this PR is grandfathered.
+DYNAMIC_FROM_PR = 2683
+GIGA_FILE = re.compile(r"verify/giga/[\w./-]+\.py")
 # Words that stand in for a fact. A placeholder is never evidence; a hedge says the author
 # did not check; a bare comparative ("faster") says nothing until a number stands beside it.
 PLACEHOLDER = re.compile(r"\b(TBD|TODO|FIXME|XXX|lorem|ipsum|placeholder)\b|\?\?\?|<[a-z][a-z _-]*>", re.I)
@@ -196,6 +201,10 @@ def check_git(r, doc):
         return r.err("commit", f"{sha} is not in this repository (fetch full history, or the SHA is wrong)")
     if _git("merge-base", "--is-ancestor", sha, "HEAD").returncode != 0:
         r.err("commit", f"{sha} is not in HEAD's history: the evidence was measured on another branch")
+    for i, t in enumerate(doc.get("tests") or []):
+        m = GIGA_FILE.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+        if m and _git("cat-file", "-e", f"HEAD:{m.group(0)}").returncode != 0:
+            r.err(f"tests[{i}].id", f"{m.group(0)} is not in HEAD: the dynamic test must ship with the feature")
     for i, e in enumerate(doc.get("eval") or []):
         c = e.get("commit") if isinstance(e, dict) else None
         if isinstance(c, str) and HEX.match(c) and _git("cat-file", "-e", f"{c}^{{commit}}").returncode != 0:
@@ -246,6 +255,15 @@ def check_doc(doc, name="evidence", *, git=False):
                 continue
             _text(r, f"not_measured[{i}].what", g["what"], 5, 200)
             _text(r, f"not_measured[{i}].why", g["why"], 10, 300, prose=True)
+    if isinstance(pr, int) and not isinstance(pr, bool) and pr >= DYNAMIC_FROM_PR:
+        tests = doc.get("tests") if isinstance(doc.get("tests"), list) else []
+        dynamic = [t for t in tests if isinstance(t, dict) and t.get("kind") == "giga" and GIGA_FILE.search(str(t.get("id", "")))]
+        waived = isinstance(gaps, list) and any(
+            isinstance(g, dict) and str(g.get("what", "")).strip().lower().startswith("dynamic test") for g in gaps)
+        if not dynamic and not waived:
+            r.err("tests", "a feature needs a dynamic test: a tests[] entry with kind \"giga\" whose id names its check "
+                           "in verify/giga/<file>.py (the pre-prod gate runs the release's own verify/giga on the lane), "
+                           "or a not_measured entry whose what starts with \"dynamic test\" and says why none is possible")
     links = doc.get("links", [])
     if not isinstance(links, list) or not all(isinstance(x, str) and x.strip() for x in links):
         r.err("links", "must be a list of non-empty strings (URLs or repo paths)")

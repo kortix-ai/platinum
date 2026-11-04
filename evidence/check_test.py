@@ -101,6 +101,39 @@ class RulesTests(unittest.TestCase):
         self.assertTrue(any("must be named 2482-expose-noop-no-audit.json" in e for e in errs), errs)
 
 
+class DynamicTestRuleTests(unittest.TestCase):
+    """From DYNAMIC_FROM_PR on, a feature names its verify/giga check or says why there can be none."""
+    def new(self):
+        d = copy.deepcopy(BASE)
+        d["pr"] = check.DYNAMIC_FROM_PR
+        return d
+
+    def test_new_feature_without_a_dynamic_test_is_refused(self):
+        self.assertTrue(any("dynamic test" in e for e in errors(self.new())))
+
+    def test_a_giga_check_satisfies_it(self):
+        d = self.new()
+        d["tests"].append({"id": "verify/giga/test_expose.py::test_noop_expose_writes_no_audit_row", "kind": "giga",
+                           "command": "python3 verify/giga/giga.py run --only test_expose", "result": "pass",
+                           "fails_without_change": True, "without_change": "the lane wrote 6 extra audit rows"})
+        self.assertEqual([e for e in errors(d) if "dynamic test" in e], [])
+
+    def test_a_giga_test_without_its_file_does_not_count(self):
+        d = self.new()
+        d["tests"].append({"id": "lane check of the expose path", "kind": "giga", "command": "python3 giga.py run",
+                           "result": "pass", "fails_without_change": False, "without_change": "passes either way"})
+        self.assertTrue(any("dynamic test" in e for e in errors(d)))
+
+    def test_a_stated_reason_waives_it(self):
+        d = self.new()
+        d["not_measured"] = [{"what": "dynamic test of the billing cutover",
+                              "why": "the lane has no Stripe account, so the cutover cannot run there"}]
+        self.assertEqual([e for e in errors(d) if "dynamic test" in e], [])
+
+    def test_older_evidence_is_grandfathered(self):
+        self.assertEqual([e for e in errors(copy.deepcopy(BASE)) if "dynamic test" in e], [])
+
+
 class GateEvalTests(unittest.TestCase):
     def doc_with(self, m):
         d = copy.deepcopy(BASE)
