@@ -55,6 +55,11 @@ fn hm(iso: &str) -> String {
     iso.get(11..16).map(|t| format!("{t} UTC")).unwrap_or_else(|| iso.to_string())
 }
 
+/// `HH:MM:SS UTC` of an ISO time (a loss is said to the second).
+fn hms(iso: &str) -> String {
+    iso.get(11..19).map(|t| format!("{t} UTC")).unwrap_or_else(|| iso.to_string())
+}
+
 fn ago_ms(iso: &str, now_ms: u64) -> Option<u64> {
     ptxp_metrics::time::parse_iso(iso).map(|t| now_ms.saturating_sub(t))
 }
@@ -89,6 +94,17 @@ pub fn health_line(b: &DevBox, now_ms: u64) -> Option<String> {
         }
         if r.phase == "failed" && age < RESTARTED_SHOWN_MS {
             return Some(format!("the last restart of {who} did not finish ({}) · {}", r.error.as_deref().unwrap_or("unknown"), cmd("restart", &b.name)));
+        }
+        // Its host went silent: Platinum started it on another host with
+        // the same volumes, by itself (the platform's `host_lost`).
+        if r.phase == "done" && r.reason == "host_lost" && age < HEALED_SHOWN_MS && h.answering != Some(false) {
+            let since = r.hung_since.as_deref().map(|t| format!(" at {}", hm(t))).unwrap_or_default();
+            let lost = r.lost_after().map(|t| format!(" (changes after {} were lost)", hms(t))).unwrap_or_else(|| " (everything written to disk is kept)".into());
+            return Some(format!("moved at {}: its host stopped answering{since}, so Platinum started it on another host{lost}", r.finished_at.as_deref().map(hm).unwrap_or_default()));
+        }
+        if r.phase == "done" && r.fenced && age < HEALED_SHOWN_MS && h.answering != Some(false) {
+            let lost = r.lost_after().map(|t| format!("; changes after {} were lost", hms(t))).unwrap_or_default();
+            return Some(format!("restarted {}: it could not be stopped on its host, so it was moved to another one{lost}", r.finished_at.as_deref().map(hm).unwrap_or_default()));
         }
         if r.phase == "done" && r.reason == "heal" && age < HEALED_SHOWN_MS && h.answering != Some(false) {
             let at = r.finished_at.as_deref().map(hm).unwrap_or_default();
@@ -309,6 +325,32 @@ mod tests {
     #[test]
     fn an_answering_box_says_nothing() {
         assert_eq!(health_line(&b(Health { answering: Some(true), ..Default::default() }), now()), None);
+    }
+
+    #[test]
+    fn a_box_moved_off_a_lost_host_says_so_and_what_was_lost() {
+        let mut r = rec("done", "host_lost");
+        r.data = Some("lost".into());
+        r.losses = vec![
+            ptxp_api::boxes::Loss { mount_path: "/work".into(), saved_at: Some("2026-11-04T03:48:31Z".into()) },
+            ptxp_api::boxes::Loss { mount_path: "/home/dev".into(), saved_at: Some("2026-11-04T03:48:52Z".into()) },
+        ];
+        let l = health_line(&b(Health { answering: Some(true), restart: Some(r.clone()), ..Default::default() }), now()).unwrap();
+        assert_eq!(l, "moved at 03:58 UTC: its host stopped answering at 03:49 UTC, so Platinum started it on another host (changes after 03:48:31 UTC were lost)");
+        r.losses.clear();
+        r.data = Some("saved".into());
+        let l = health_line(&b(Health { answering: Some(true), restart: Some(r.clone()), ..Default::default() }), now()).unwrap();
+        assert!(l.ends_with("(everything written to disk is kept)"), "{l}");
+        let mut f = rec("done", "user");
+        f.fenced = true;
+        let l = health_line(&b(Health { answering: Some(true), restart: Some(f), ..Default::default() }), now()).unwrap();
+        assert_eq!(l, "restarted 03:58 UTC: it could not be stopped on its host, so it was moved to another one");
+    }
+
+    #[test]
+    fn an_older_restart_record_still_reads() {
+        let r: ptxp_api::boxes::Restart = serde_json::from_value(serde_json::json!({"reason": "heal", "phase": "done"})).unwrap();
+        assert!(!r.fenced && r.losses.is_empty() && r.lost_after().is_none());
     }
 
     fn rec(phase: &str, reason: &str) -> Restart {

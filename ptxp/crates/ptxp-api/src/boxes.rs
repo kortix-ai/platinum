@@ -123,9 +123,37 @@ pub struct Restart {
     pub note: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// It could not be stopped on its host (a hypervisor that would not
+    /// exit, a host that went silent): taken off it and started elsewhere.
+    #[serde(default)]
+    pub fenced: bool,
+    /// Mounts released without their last writes (`data` is then `lost`).
+    #[serde(default)]
+    pub losses: Vec<Loss>,
+    /// What the host said it saved: `saved` or `crash_consistent`.
+    #[serde(default)]
+    pub host_saved: Option<String>,
+}
+
+/// A mount a restart released without its last writes: kept up to `saved_at`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Loss {
+    #[serde(default)]
+    pub mount_path: String,
+    #[serde(default)]
+    pub saved_at: Option<String>,
 }
 
 impl Restart {
+    /// The earliest save a lost mount was kept at (what "changes after" means).
+    pub fn lost_after(&self) -> Option<&str> {
+        let from_losses = self.losses.iter().filter_map(|l| l.saved_at.as_deref()).min();
+        match (self.data.as_deref(), from_losses) {
+            (_, Some(t)) => Some(t),
+            (Some("lost"), None) => self.saved_at.as_deref(),
+            _ => None,
+        }
+    }
     pub fn active(&self) -> bool {
         matches!(self.phase.as_str(), "stopping" | "starting")
     }
