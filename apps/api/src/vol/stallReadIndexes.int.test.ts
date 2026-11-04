@@ -117,6 +117,8 @@ dbTest('the stuck-transition pass finds each box\'s latest lifecycle command in 
   expect(plan).toContain('host_commands_sbx_lifecycle_latest_idx');
   // In the index's order: the newest lifecycle command is the first entry, no sort.
   expect(plan).not.toContain('"Node Type":"Sort"');
+});
+
 dbTest('a boot reads each folder drive\'s images by their full key, never every image of the volume (subimagesOfSandbox)', async () => {
   // vol/mounts.ts subimagesOfSandbox, verbatim. Prod 2026-11-04: written with
   // commit_id IN (head, mounted) as a join filter, the key was probed on
