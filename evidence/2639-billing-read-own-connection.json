@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "billing-read-own-connection",
+ "pr": 2639,
+ "commit": "c2e1ecf3721b539c1f3a11bf12f08b4bb9b7e99e",
+ "claim": "The billing sampler's per-minute candidate scan reads on a one-connection client of its own, so a slow scan no longer holds up request statements.",
+ "metrics": [
+  {
+   "name": "prod: GET /v1/sandboxes/:id over 5 s in the 27 min after #2632/#2633, all within the one billing scan",
+   "unit": "count",
+   "before": 4,
+   "n": 7572,
+   "where": "prod",
+   "window": "2026-11-04T12:24:40Z/12:51Z",
+   "source": "pt-cp journal (read-only) via tick-scan.py: 4 GETs > 5 s, all 12:34:08-12:34:19, the same seconds as 10 [db.silent] reports of the sampleUptime candidate scan (5,971 ms into it, IPC/MessageQueueReceive)"
+  },
+  {
+   "name": "prod: [db.silent] reports in the window, all one billing scan",
+   "unit": "count",
+   "before": 11,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T12:24:40Z/12:51Z",
+   "source": "pt-cp journal (read-only): 11 db.silent lines 12:34:08-12:34:19, every one naming the billing candidate scan"
+  }
+ ],
+ "tests": [
+  {
+   "id": "billingReadOwnConnection.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingReadOwnConnection.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the waiting scan is platinum-cp-<pid> (the request pool), not platinum-cp-billing-<pid>"
+  },
+  {
+   "id": "billingResumeGeneration.int.test.ts (hook moved to the read client)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingResumeGeneration.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes on main with its hook on db; with the read moved and the hook not moved it fails 'the test must actually transition after the candidate snapshot', so the hook moved with the read"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c2e1ecf3721b539c1f3a11bf12f08b4bb9b7e99e",
+   "result": "pass",
+   "detail": "59 billing/db/status int files 366 pass (+ resume generation 5/5 after the hook move), billingFence unit 4/4, tsc clean",
+   "source": "local run-int.sh (postgres:16) + bun test"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod db.silent and GET > 5 s after the deploy",
+   "why": "measured from the pt-cp journal once live"
+  }
+ ],
+ "rollback": "Revert the PR: the scan reads on the request pool again."
+}
