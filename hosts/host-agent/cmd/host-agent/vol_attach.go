@@ -404,6 +404,9 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 	if id == "" {
 		return result
 	}
+	// A root-volume box gets the host's agent once its boot has settled
+	// (guest_agent_update.go), whatever its disk was made with.
+	guestAgentAfterBootCheck(id)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	caps, err := (volGuest{}).nativeCaps(ctx, id)
 	cancel()

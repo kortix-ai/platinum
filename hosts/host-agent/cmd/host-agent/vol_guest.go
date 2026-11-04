@@ -76,6 +76,10 @@ type volGuestResp struct {
 	Caps    []string      `json:"caps,omitempty"`
 	// agent_info: the digest of the binary the guest is running.
 	ImageSHA256 string `json:"image_sha256,omitempty"`
+	// agent_info: its build's version ("<unix>-<sha12>", "dev" when unstamped)
+	// and pid (guest_agent_update.go).
+	AgentVersion string `json:"agent_version,omitempty"`
+	Pid          int    `json:"pid,omitempty"`
 }
 
 func volGuestCall(ctx context.Context, sandboxID string, r volGuestReq, timeout time.Duration) (volGuestResp, error) {

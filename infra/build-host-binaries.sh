@@ -18,6 +18,14 @@ SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 DIRTY=""
 if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"; fi
 VERSION="${VERSION:-git:${SHA}${DIRTY}}"
+# The in-VM agent's version orders builds, so a host never puts an older agent
+# into a guest than the one it runs (guest_agent_update.go): the commit time
+# and sha of the last change to hosts/invm-agent, "<unix>-<sha12>". Tied to the
+# agent's own source, not HEAD, so a commit that does not touch it builds the
+# same bytes and moves no guest. Unstamped builds report "dev".
+AGENT_TS=$(git log -1 --format=%ct -- hosts/invm-agent 2>/dev/null || true)
+AGENT_SHA=$(git log -1 --format=%h --abbrev=12 -- hosts/invm-agent 2>/dev/null || true)
+AGENT_VERSION="${AGENT_VERSION:-${AGENT_TS:-0}-${AGENT_SHA:-unknown}}"
 
 echo "▶ building host binaries (linux/amd64, static) @ $VERSION"
 mkdir -p dist
@@ -33,12 +41,13 @@ docker run --rm \
   -v "$BUILD_OUT":/out \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
   -e VERSION="$VERSION" \
+  -e AGENT_VERSION="$AGENT_VERSION" \
   -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
   public.ecr.aws/docker/library/golang:1.26.10 bash -euo pipefail -c '
     git config --global --add safe.directory /src || true
     cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/host-agent ./cmd/host-agent
     cd /src/hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/cache-agent ./cmd/cache-agent
-    cd /src/hosts/invm-agent && go build -buildvcs=false -ldflags="-s -w" -o /out/invm-agent ./cmd/invm-agent
+    cd /src/hosts/invm-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${AGENT_VERSION}" -o /out/invm-agent ./cmd/invm-agent
     cd /src/hosts/pt-ka && go build -buildvcs=false -ldflags="-s -w" -o /out/pt-ka .
   '
 

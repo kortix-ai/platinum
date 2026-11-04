@@ -1181,6 +1181,8 @@ func main() {
 	// Every CH this agent owns runs with a high open-file limit, adopted ones
 	// included, and one close to its limit anyway is reported (ch_nofile.go).
 	go func() { defer guard("chFDGuard"); chFDGuardLoop() }()
+	// Root-volume boxes keep the host's in-VM agent (guest_agent_update.go).
+	go func() { defer guard("guestAgentCurrent"); guestAgentLoop() }()
 	// A CH from before this start that never finished exiting is reported, never
 	// touched (ch_stuck_exit.go). After recoverRunningVMs, so owned VMs are known.
 	go func() {
@@ -4626,6 +4628,8 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
 		noteStopGuestHung(p.SandboxID, p.GuestHung)
+		// No in-VM agent update starts while it stops (guest_agent_update.go).
+		defer noteStopForAgentUpdate(p.SandboxID)()
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
