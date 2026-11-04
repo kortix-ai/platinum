@@ -1,26 +1,19 @@
-name: Box chaos drill — host-side faults (Development, Staging)
+name: Box chaos drill (Development, Staging)
 
-# The host half of verify/experience/chaos/run.py: injects one host-side fault
-# under ONE throwaway box and prints what the host did about it, with times.
-# run.py dispatches it, then judges the box from the control plane's side
-# (detection, the restart record, the data statement, `ptxp status`).
+# Every way a box can wedge, live, on ONE throwaway box (docs/internal/box-failure-matrix.md):
+# verify/experience/chaos/run.py creates `e2e-chaos-<id>` with its own home
+# volume, runs each case and measures detection, remediation, the time it took,
+# whether a marker synced before the fault is kept, and what `ptxp status` said;
+# then deletes the box and its home volume (also on failure).
 #
-# Cases (each bounded; each leaves the host as it found it):
-#   host_agent_restart  restart platinum-host-agent while the box runs (and,
-#                       with phase=mid_stop, 3 s after its stop starts)
-#   vold_restart        kill -9 vold: its devices are recovered by the next
-#                       daemon (USER_RECOVERY), the guest sees only latency
-#   vold_stall          SIGSTOP vold for `seconds` (a hung block server): the
-#                       guest's I/O stalls, then resumes on SIGCONT
-#   ch_kill             kill -9 the box's cloud-hypervisor (a VMM crash)
-#   cp_partition        drop this host's traffic to the control plane for
-#                       `seconds` (the host goes silent; boxes keep running)
-#   guest_hang_host     SIGSTOP the box's CH vCPU threads (a guest kernel hang
-#                       as the host sees it: CH alive, guest silent)
+# Guest-side cases run through the box's own exec. Host-side cases run
+# verify/experience/chaos/host-inject.sh on the box's host over SSH (the host is
+# found among this environment's HOSTS by the box's jail): each fault is bounded
+# and leaves the host as it found it.
 #
-# Never Production: the drill breaks a host's daemons on purpose. Only a host
-# listed in the environment's HOSTS variable, and only a sandbox whose jail is
-# on it. The operator (run.py) names a throwaway e2e-chaos box.
+# Never Production: host-side cases break a host's daemons on purpose. (A
+# production run of the guest-side cases is run.py --allow-prod from an
+# operator's machine, on a throwaway e2e box the founder approved.)
 
 on:
   workflow_dispatch:
@@ -31,24 +24,21 @@ on:
         options: [Development, Staging]
         default: Development
         required: true
-      host:
-        description: The host's public IP the box runs on
-        required: true
-      sandbox:
-        description: The throwaway sandbox id (sbx_...)
-        required: true
-      case:
-        description: The fault
-        type: choice
-        options: [host_agent_restart, vold_restart, vold_stall, ch_kill, cp_partition, guest_hang_host]
-        required: true
+      cases:
+        description: Guest-side cases (comma-separated; blank for none)
+        required: false
+        default: guest_hang,agent_dead,fs_frozen,write_storm,guest_disk_full,guest_oom,kernel_panic
+      host_cases:
+        description: Host-side cases (comma-separated; blank for none)
+        required: false
+        default: host_agent_restart,vold_restart,vold_stall,ch_kill,cp_partition,guest_hang_host
       seconds:
         description: How long a stall or partition lasts
         required: false
         default: '60'
 
 concurrency:
-  group: box-chaos-drill-${{ inputs.host }}
+  group: box-chaos-drill-${{ inputs.environment }}
   cancel-in-progress: false
 
 permissions:
@@ -58,92 +48,73 @@ jobs:
   drill:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
-    timeout-minutes: 20
+    timeout-minutes: 300
+    env:
+      TOOLCHAIN: 1.95.0
+      CARGO_TERM_COLOR: never
     steps:
+      - uses: actions/checkout@v4
+
       - name: Validate and configure host access
         env:
-          HOST_INPUT: ${{ inputs.host }}
-          SANDBOX_INPUT: ${{ inputs.sandbox }}
+          CASES_INPUT: ${{ inputs.cases }}
+          HOST_CASES_INPUT: ${{ inputs.host_cases }}
           SECONDS_INPUT: ${{ inputs.seconds }}
           ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
-          [[ "$SANDBOX_INPUT" =~ ^sbx_[0-9A-HJKMNP-TV-Z]{26}$ ]] || { echo "::error::sandbox must look like sbx_01M5..."; exit 1; }
-          [[ "$HOST_INPUT" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "::error::host must be an IPv4 address"; exit 1; }
+          [[ "$CASES_INPUT" =~ ^[a-z_,]*$ ]] && [[ "$HOST_CASES_INPUT" =~ ^[a-z_,]*$ ]] || { echo "::error::cases are names separated by commas"; exit 1; }
           [[ "$SECONDS_INPUT" =~ ^[0-9]{1,3}$ ]] && [ "$SECONDS_INPUT" -le 600 ] || { echo "::error::seconds must be 0..600"; exit 1; }
-          case " $ENVIRONMENT_HOSTS " in *" $HOST_INPUT "*) ;; *) echo "::error::$HOST_INPUT is not in this environment's HOSTS"; exit 1 ;; esac
+          [ -n "$(printf %s "$ENVIRONMENT_HOSTS" | tr -d ' ')" ] || { echo "::error::HOSTS is empty in this environment"; exit 1; }
           [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
-          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' > ~/.ssh/config
+          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 10\n  ServerAliveInterval 10\n' > ~/.ssh/config
           chmod 600 ~/.ssh/config
-          ssh-keyscan -T 10 -t ed25519 "$HOST_INPUT" 2>/dev/null >> ~/.ssh/known_hosts || true
+          for h in $ENVIRONMENT_HOSTS; do ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true; done
           chmod 600 ~/.ssh/known_hosts
 
-      - name: Inject the fault and record what the host did
-        env:
-          HOST_INPUT: ${{ inputs.host }}
-          SANDBOX_INPUT: ${{ inputs.sandbox }}
-          CASE_INPUT: ${{ inputs.case }}
-          SECONDS_INPUT: ${{ inputs.seconds }}
+      - name: Build ptxp
         run: |
-          ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 "$HOST_INPUT" \
-            "PT_SBX='$SANDBOX_INPUT' PT_CASE='$CASE_INPUT' PT_SECS='$SECONDS_INPUT' sudo -E bash -s" <<'REMOTE'
-          set -uo pipefail
-          data=$(sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"' | tail -1); data=${data:-/var/platinum/data}
-          jail="$data/vms/$PT_SBX"
-          [ -S "$jail/vsock.sock" ] || { echo "::error::no running VM for $PT_SBX on this host"; exit 1; }
-          ts() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
-          # comm and cgroup only: /proc/<pid>/cmdline blocks behind a task in D state.
-          chpid() { for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] && grep -q "$PT_SBX" "$p/cgroup" 2>/dev/null && { echo "${p#/proc/}"; return; }; done; }
-          voldpid() { for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = vold ] && { echo "${p#/proc/}"; return; }; done; }
-          state() {
-            echo "--- $(ts) state"
-            echo "ch_pid=$(chpid) vold_pid=$(voldpid) host_agent=$(systemctl is-active platinum-host-agent 2>/dev/null)"
-            echo "d_state_tasks=$(timeout 10 sh -c 'for t in /proc/[0-9]*/task/[0-9]*; do [ "$(sed "s/.*) //" "$t/stat" 2>/dev/null | cut -d" " -f1)" = D ] && echo x; done' | wc -l)"
-            echo "ublk_devices=$(ls -d /sys/block/ublkb* 2>/dev/null | wc -l)"
-          }
-          state
-          ch0=$(chpid)
-          echo "=== $(ts) inject $PT_CASE"
-          case "$PT_CASE" in
-            host_agent_restart) systemctl restart platinum-host-agent ;;
-            vold_restart) v=$(voldpid); [ -n "$v" ] && kill -9 "$v" ;;
-            vold_stall) v=$(voldpid); kill -STOP "$v"; sleep "$PT_SECS"; kill -CONT "$v" ;;
-            ch_kill) [ -n "$ch0" ] && kill -9 "$ch0" ;;
-            cp_partition)
-              cp=$(sed -n 's#^CONTROL_PLANE_URL=https\?://##p' /etc/platinum/host.env | tr -d '"' | cut -d/ -f1 | tail -1)
-              ips=$(getent ahostsv4 "$cp" | awk '{print $1}' | sort -u)
-              for ip in $ips; do iptables -I OUTPUT -d "$ip" -j DROP -m comment --comment pt-chaos-drill; done
-              trap 'for ip in $ips; do iptables -D OUTPUT -d "$ip" -j DROP -m comment --comment pt-chaos-drill 2>/dev/null; done' EXIT
-              sleep "$PT_SECS"
-              for ip in $ips; do iptables -D OUTPUT -d "$ip" -j DROP -m comment --comment pt-chaos-drill; done
-              trap - EXIT ;;
-            guest_hang_host)
-              # Every vCPU thread stopped: the guest freezes as a hung kernel does,
-              # CH's own threads (vsock, block, API) keep running.
-              for t in /proc/"$ch0"/task/*; do case "$(cat "$t/comm")" in vcpu*) kill -STOP "${t##*/}" 2>/dev/null || true ;; esac; done ;;
-            *) echo "::error::unknown case"; exit 1 ;;
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --proto '=https' https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          cd ptxp && cargo build -p ptxp --locked
+
+      - name: Run the drill
+        env:
+          ENVIRONMENT_INPUT: ${{ inputs.environment }}
+          CASES_INPUT: ${{ inputs.cases }}
+          HOST_CASES_INPUT: ${{ inputs.host_cases }}
+          SECONDS_INPUT: ${{ inputs.seconds }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          # A key of an org with PTXP in this environment; read by run.py from
+          # the environment only, never printed or put in argv.
+          PTXP_DRILL_KEY: ${{ inputs.environment == 'Staging' && secrets.PTXP_SMOKE_STAGING_TOKEN || secrets.PTXP_SMOKE_DEV_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$PTXP_DRILL_KEY" ] || { echo "::error::no PTXP key for $ENVIRONMENT_INPUT (PTXP_SMOKE_DEV_TOKEN / PTXP_SMOKE_STAGING_TOKEN)"; exit 1; }
+          case "$ENVIRONMENT_INPUT" in
+            Development) api=https://api-dev.platinum.dev ;;
+            Staging) api=https://api-staging.platinum.dev ;;
           esac
-          echo "=== $(ts) injected"
-          # Watch the host's reaction for up to 15 min: CH replaced or gone, the
-          # agent and vold back, D-state tasks drained.
-          end=$(( $(date +%s) + 900 ))
-          last=""
-          while [ "$(date +%s)" -lt "$end" ]; do
-            now="ch=$(chpid) vold=$(voldpid) agent=$(systemctl is-active platinum-host-agent 2>/dev/null)"
-            [ "$now" != "$last" ] && { echo "$(ts) $now"; last=$now; }
-            # A remediated box no longer runs here, or runs under a new CH.
-            c=$(chpid)
-            if [ "$PT_CASE" != guest_hang_host ] && [ -n "$c" ] && [ "$c" != "$ch0" ]; then echo "=== $(ts) new CH $c"; break; fi
-            if [ -z "$c" ] && [ "$PT_CASE" != ch_kill ]; then echo "=== $(ts) CH gone from this host"; break; fi
-            if [ "$PT_CASE" = host_agent_restart ] || [ "$PT_CASE" = vold_restart ] || [ "$PT_CASE" = vold_stall ] || [ "$PT_CASE" = cp_partition ]; then
-              [ "$(systemctl is-active platinum-host-agent)" = active ] && [ -n "$(voldpid)" ] && [ -n "$c" ] && { echo "=== $(ts) host back, box still running (same CH $c)"; break; }
-            fi
-            sleep 2
-          done
-          state
-          echo "journal (since the inject, this sandbox and vold):"
-          timeout 30 journalctl -u platinum-host-agent --since "-16 min" --no-pager -o short-iso 2>/dev/null \
-            | grep -E "$PT_SBX|\[vold\].*(recover|orphan|reap|stuck|dev [0-9]+)|ch_stuck|stopPath|rootVolumeStop" | tail -n 80 || true
-          REMOTE
+          python3 -I verify/experience/chaos/run.py --bin ptxp/target/debug/ptxp --api "$api" --key-env PTXP_DRILL_KEY \
+            --cases "$CASES_INPUT" --host-cases "$HOST_CASES_INPUT" --seconds "$SECONDS_INPUT" \
+            --ssh-hosts "$ENVIRONMENT_HOSTS" --out "$RUNNER_TEMP/chaos-evidence.json"
+
+      - name: Evidence
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/chaos-evidence.json" ] && cat "$RUNNER_TEMP/chaos-evidence.json" || echo "no evidence file"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chaos-evidence-${{ inputs.environment }}
+          path: ${{ runner.temp }}/chaos-evidence.json
+          if-no-files-found: ignore
+          retention-days: 30

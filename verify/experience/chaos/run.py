@@ -21,9 +21,11 @@ Guest-side cases run through the box's own exec (no host access):
   guest_oom       allocate past the machine's RAM (the OOM killer, not a hang)
   kernel_panic    sysrq-c: the guest kernel dies; CH stays up
 
-Host-side cases (Development or Staging only) dispatch box-chaos-drill.yml for
-the injection: host_agent_restart, vold_restart, vold_stall, ch_kill,
-cp_partition, guest_hang_host.
+Host-side cases (Development or Staging only) run host-inject.sh on the box's
+host over SSH (--ssh-hosts: the environment's hosts; the one holding the box's
+jail is used), alongside the control-plane watch: host_agent_restart,
+vold_restart, vold_stall, ch_kill, cp_partition, guest_hang_host. CI runs all
+of it as box-chaos-drill.yml.
 
 The ptxp under test runs with a temporary HOME and config. The operator's key
 is read in-process from ~/.config/platinum/credentials (--profile) and reaches
@@ -126,13 +128,25 @@ def watch(lane, sid, t0, expect, budget_s):
             "status": seen_status, "record": {k: rec.get(k) for k in ("reason", "phase", "data", "note", "fenced", "losses", "requested_at", "finished_at", "error")}}
 
 
-def host_inject(env, host, sid, case, seconds):
-    subprocess.run(["gh", "workflow", "run", "box-chaos-drill.yml", "--ref", os.environ.get("PT_DRILL_REF", "main"),
-                    "-f", f"environment={env}", "-f", f"host={host}", "-f", f"sandbox={sid}", "-f", f"case={case}", "-f", f"seconds={seconds}"], check=True)
-    time.sleep(8)
-    rid = subprocess.run(["gh", "run", "list", "--workflow", "box-chaos-drill.yml", "-L", "1", "--json", "databaseId", "-q", ".[0].databaseId"],
-                         capture_output=True, text=True).stdout.strip()
-    return rid
+def find_host(hosts, sid):
+    """The host (of `hosts`) that holds the box's running jail."""
+    for h in hosts:
+        probe = ('d=$(sed -n "s/^DATA_ROOT=//p" /etc/platinum/host.env 2>/dev/null | tr -d \'"\' | tail -1)\n'
+                 f'test -S "${{d:-/var/platinum/data}}/vms/{sid}/vsock.sock"\n')
+        try:
+            p = subprocess.run(["ssh", "-o", "BatchMode=yes", h, "sudo bash -s"], input=probe, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            continue
+        if p.returncode == 0:
+            return h
+    return None
+
+
+def host_inject(host, sid, case, seconds):
+    """Starts host-inject.sh on `host`; the caller watches the box meanwhile and reads the output after."""
+    script = open(os.path.join(HERE, "host-inject.sh"), "rb")
+    return subprocess.Popen(["ssh", "-o", "BatchMode=yes", host, f"PT_SBX='{sid}' PT_CASE='{case}' PT_SECS='{int(seconds)}' sudo -E bash -s"],
+                            stdin=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 def main():
@@ -140,6 +154,8 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--api", default="https://api-dev.platinum.dev")
     ap.add_argument("--profile", default="dev")
+    ap.add_argument("--key-env", default="", help="read the key from this environment variable instead of ~/.config/platinum/credentials")
+    ap.add_argument("--ssh-hosts", default="", help="space-separated hosts to find the box's host among (host cases)")
     ap.add_argument("--cases", default="guest_hang,fs_frozen,write_storm,guest_disk_full,guest_oom,kernel_panic,agent_dead")
     ap.add_argument("--host-cases", default="")
     ap.add_argument("--env", default="Development", choices=["Development", "Staging"])
@@ -156,7 +172,10 @@ def main():
         raise SystemExit("host-side cases never run on production")
     tag = secrets.token_hex(3)
     name = f"e2e-chaos-{tag}"
-    lane = Lane(a.api, token(a.profile), a.bin, f"home-e2e-chaos-{tag}")
+    key = os.environ.get(a.key_env, "") if a.key_env else token(a.profile)
+    if not key:
+        raise SystemExit(f"no key in ${a.key_env}")
+    lane = Lane(a.api, key, a.bin, f"home-e2e-chaos-{tag}")
     sid = None
     try:
         code, out, took = lane.ptxp("up", name, "--fresh", "--cpu", "2", "--ram", "4g", timeout=1200)
@@ -186,13 +205,22 @@ def main():
                 run_id = None
             else:
                 expect = HOST[case]
-                host_ip = a.host_ip
+                host_ip = a.host_ip or find_host(a.ssh_hosts.split(), sid)
                 if not host_ip:
-                    record(case, ok=False, why="host cases need --host-ip (a tenant key cannot see host addresses)")
+                    record(case, ok=False, why="the box's host is not among --ssh-hosts (or --host-ip)")
                     continue
-                run_id = host_inject(a.env, host_ip, sid, case, a.seconds)
+                run_id = host_inject(host_ip, sid, case, a.seconds)
             budget = 25 * 60 if expect == "heal" else 8 * 60
             w = watch(lane, sid, t0, expect, budget)
+            host_log = None
+            if run_id is not None:
+                try:
+                    host_log, _ = run_id.communicate(timeout=20 * 60)
+                except subprocess.TimeoutExpired:
+                    run_id.kill()
+                    host_log, _ = run_id.communicate()
+                print(host_log, flush=True)
+                run_id = {"host": host_ip, "exit": run_id.returncode, "events": [l for l in host_log.splitlines() if l.startswith(("===", "---", "ch_pid", "d_state", "ublk_"))][:40]}
             st, c, o = root_exec(lane, sid, "cat /work/e2e-chaos-marker", timeout_ms=15000)
             kept = c == 0 and o.strip() == m
             rec = w["record"]
@@ -200,7 +228,7 @@ def main():
                 ok = w["heal_s"] is not None and (kept or rec.get("data") == "lost")
             else:
                 ok = w["worst_gap_s"] < 60 and kept
-            record(case, ok=ok, side=side, expect=expect, data_kept=kept, host_run=run_id, **w)
+            record(case, ok=ok, side=side, expect=expect, data_kept=kept, host=run_id, **w)
     finally:
         if sid and not a.keep:
             code, out, _ = lane.ptxp("rm", name, "--yes", timeout=600)
