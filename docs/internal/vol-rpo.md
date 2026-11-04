@@ -140,6 +140,53 @@ with a commit every 10 s, over 10 minutes.
   incident switch. The control plane then sends `rpoTargetS: -1`, which
   turns it off on the host.
 
+## The guest's side: dirty memory and a control path that never stalls
+
+The host's bound starts when a write reaches the host's device. A write that
+is still dirty in the guest's page cache is RPO the host cannot see. Under the
+kernel's defaults (`vm.dirty_ratio=20`, 30 s before writeback) a 64 GB guest
+held up to 12.6 GB of it, in front of a disk rate-limited to 200 MB/s. On prod
+2026-11-04 19:06–19:09 (main2) a burst filled it: the guest's sync and freeze
+outran their deadlines, writers hit the hard limit, jbd2 stalled, the in-guest
+agent's exec stalled with everything else, and the box was restarted by hand
+with those gigabytes lost.
+
+Layers, from cheapest to last resort (host-agent `guest_writeback.go`,
+`guest_guard.go`, `pt-guard.sh`; invm-agent `control.go`). Each applies at every
+cold boot, and live to every running guest after each restore, resume and host
+agent start (the baseline exec):
+
+1. **Bounded dirty memory.** `vm.dirty_bytes` = 2 s of the disk's rate,
+   `dirty_background_bytes` = 0.25 s, expire 5 s, flusher every 1 s (at
+   200 MB/s: 400 MB and 50 MB). A sync or freeze has at most ~2 s to write
+   back, writers are throttled one by one (balance_dirty_pages) instead of the
+   filesystem stalling, and guest-side RPO is ≤ ~6 s on top of the host's.
+2. **Isolation.** cgroup v2 `pt-control` (invm-agent, pt-ka, the terminal
+   holder, sshd, the guard) and `pt-work` (everything else; invm-agent puts its
+   exec, process and terminal children there as they start, and the guard
+   sweeps every second). `cpu.weight` 1000 vs 100, `memory.min` 256 MiB for
+   control. The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
+   lock and the guard live on `/run/pt` (tmpfs). Host-internal execs use
+   `sh -c` with an explicit PATH, not a login shell that reads profile files
+   from the disk.
+3. **Pressure guard (throttle first).** `pt-guard` reads PSI. Once io "full"
+   stays ≥ 30 % for 10 s it caps `pt-work`'s writes on every virtio disk at
+   half the disk's rate (`io.max`); control is never capped. It lifts after
+   30 s under 10 %. Each step is a line in `/run/pt/events`, the kernel log and
+   a tmux message naming the top writer and its rate. Only if the box stays
+   ≥ 80 % stalled for 180 s while capped does it stop the top writer (SIGTERM,
+   then SIGKILL), with a line saying so. Tunable in `/run/pt/guard.conf`.
+4. **Churn off the saved disk.** Where the box has a `/scratch` disk, pure
+   caches default there (`XDG_CACHE_HOME`, npm, yarn, pip, Go, bun, uv), unless
+   the user set them. Not the pnpm store (it hard-links into `node_modules`;
+   on another disk every install becomes copies on the saved one), not cargo
+   `target/` (a shared `CARGO_TARGET_DIR` mixes repos), not `/tmp` (needs a
+   remount at boot). Those need per-repo binds: a follow-up for the PTXP image.
+5. **The device cap.** `PT_VM_DISK_MBPS=200`, `PT_VM_DISK_IOPS=10000` per guest
+   disk. Raising it for PTXP boxes is a host-capacity decision (see the report).
+6. **The last line.** Box auto-heal, and a bounded restart (#2710: sync 2 s,
+   freeze-commit 4 s, then kill and a crash-consistent commit).
+
 ## How to see it
 
 | Where | What |

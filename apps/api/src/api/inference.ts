@@ -960,6 +960,29 @@ const audioCostUsd = (model: AudioModel, quantity: number) =>
   chargeMicros(quantity, model.kind === 'transcription' ? model.pricePerHour : model.pricePerMillionChars,
     model.kind === 'transcription' ? 'audio_seconds' : 'tts_mchars') / 1e6;
 
+/**
+ * An audio request that got no answer from its upstream. Logged with its cause:
+ * prod 2026-11-04, 25 transcription 502s in 40 minutes (14-85 ms) left no line
+ * saying why. A caller that went away is 499, as on the chat path, not a 502
+ * of ours; a timeout and a refused connection are named.
+ */
+function audioFailed(c: any, orgId: string, what: string, model: string, e: unknown): Response {
+  if (c.req.raw.signal?.aborted) {
+    console.warn(`[inference] ${what} org=${orgId} model=${model}: client closed request`);
+    return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+  }
+  const err = e as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } } | null;
+  const why = err?.name === 'TimeoutError' ? `no answer in ${AUDIO_TIMEOUT_MS} ms`
+    : `${err?.name ?? 'Error'}: ${err?.message ?? String(e)}${err?.code ? ` code=${err.code}` : ''}${err?.cause ? ` cause=${err.cause.code ?? err.cause.message}` : ''}`;
+  console.warn(`[inference] ${what} failed org=${orgId} model=${model}: ${why}`.slice(0, 400));
+  return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+}
+
+/** An upstream that answered with an error: the status and the start of its body. */
+function noteAudioRefusal(orgId: string, what: string, model: string, status: number, raw: string): void {
+  console.warn(`[inference] ${what} upstream status=${status} org=${orgId} model=${model}: ${raw.replace(/\s+/g, ' ').slice(0, 200)}`);
+}
+
 // Whisper on Groq. The upstream always answers verbose_json (its `duration` is
 // what is billed: whole seconds, at least the model's minimum, as Groq bills);
 // the caller gets the format it asked for, with `usage` on the JSON ones.
@@ -984,16 +1007,21 @@ async function transcription(c: any): Promise<Response> {
       method: 'POST', headers: { authorization: upstreamAuth(model.upstream, access.key) }, body: out,
       signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
     });
-  } catch {
-    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  } catch (e) {
+    return audioFailed(c, auth.orgId, 'transcription', model.id, e);
   }
-  const raw = await res.text();
+  let raw: string;
+  try { raw = await res.text(); } catch (e) { return audioFailed(c, auth.orgId, 'transcription', model.id, e); }
   if (!res.ok) {
+    noteAudioRefusal(auth.orgId, 'transcription', model.id, res.status, raw);
     const requestError = res.status >= 400 && res.status < 500 && res.status !== 429;
     return new Response(errorBody(res.status, raw, requestError), { status: res.status, headers: { 'content-type': 'application/json' } });
   }
   let j: Record<string, any>;
-  try { j = JSON.parse(raw); } catch { return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } }); }
+  try { j = JSON.parse(raw); } catch {
+    noteAudioRefusal(auth.orgId, 'transcription', model.id, res.status, `not JSON (${raw.length} bytes)`);
+    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
   const seconds = Math.max(model.minSeconds, Math.ceil(Number(j.duration) || 0));
   meterAudio(auth, model, seconds);
   if (wanted === 'text') return new Response(String(j.text ?? ''), { headers: { 'content-type': 'text/plain; charset=utf-8' } });
@@ -1039,11 +1067,12 @@ async function speech(c: any): Promise<Response> {
       }),
       signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
     });
-  } catch {
-    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  } catch (e) {
+    return audioFailed(c, auth.orgId, 'speech', model.id, e);
   }
   if (!res.ok || !res.body) {
     const raw = await res.text().catch(() => '');
+    noteAudioRefusal(auth.orgId, 'speech', model.id, res.status, raw || '(no body)');
     const requestError = res.status >= 400 && res.status < 500 && res.status !== 429;
     return new Response(errorBody(res.status || 502, raw, requestError), { status: res.ok ? 502 : res.status, headers: { 'content-type': 'application/json' } });
   }
@@ -1101,10 +1130,13 @@ async function voices(c: any): Promise<Response> {
       headers: { authorization: upstreamAuth(model.upstream, access.key) },
       signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(10_000)]),
     });
-  } catch {
-    return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+  } catch (e) {
+    return audioFailed(c, auth.orgId, 'voices', model.id, e);
   }
-  if (!res.ok) return new Response(errorBody(res.status, ''), { status: res.status, headers: { 'content-type': 'application/json' } });
+  if (!res.ok) {
+    noteAudioRefusal(auth.orgId, 'voices', model.id, res.status, await res.text().catch(() => ''));
+    return new Response(errorBody(res.status, ''), { status: res.status, headers: { 'content-type': 'application/json' } });
+  }
   const j = (await res.json().catch(() => ({}))) as { voices?: Array<Record<string, any>> };
   const data = (j.voices ?? []).filter((v) => typeof v?.voiceId === 'string').map((v) => ({
     id: v.voiceId, name: typeof v.displayName === 'string' ? v.displayName : v.voiceId,

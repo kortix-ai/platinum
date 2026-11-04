@@ -1328,14 +1328,21 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
     if !g.quiet {
         let mut lines = Vec::new();
         if let Some(d) = primary.and_then(|p| p.root_disk.as_ref()?.size_line()) {
-            lines.push(format!("disk   {d}"));
+            lines.push(format!("disk   {}", machine_disk_text(&d)));
         }
         if let Some(p) = primary.and_then(|p| crate::ports_cmd::ports_line(&p.name)) {
             lines.push(format!("ports  {p}"));
         }
         lines.push(status_footer(&list).replacen("home  ", "home   ", 1));
-        if let Some(w) = crate::work::status_line(&c).await {
-            lines.push(w.replacen("work  ", "work   ", 1));
+        // A machine with a work volume: /work is that volume, with only what
+        // the API says about it (never the machine disk's size or growth).
+        match primary.and_then(|p| p.work_disk.as_ref()) {
+            Some(w) => lines.push(format!("work   {}", work_volume_text(w))),
+            None => {
+                if let Some(w) = crate::work::status_line(&c).await {
+                    lines.push(w.replacen("work  ", "work   ", 1));
+                }
+            }
         }
         let others = list.iter().filter(|b| !b.is_retired() && primary.is_none_or(|p| p.id != b.id)).count();
         if others > 0 {
@@ -1346,6 +1353,20 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
         }
     }
     Ok(0)
+}
+
+/// The machine disk's row (OS, tools, caches): said to be the machine's,
+/// so its size and growth are never read as /work's.
+pub(crate) fn machine_disk_text(size_line: &str) -> String {
+    format!("machine (OS and tools) {size_line}")
+}
+
+/// The `work` row of a machine with a work volume: the volume at /work and
+/// what is known about its size; nothing about growth until the API
+/// reports it for /work itself.
+pub(crate) fn work_volume_text(w: &ptxp_api::root_disk::RootDisk) -> String {
+    let usage = w.usage_line().map(|u| format!(" · {u}")).unwrap_or_default();
+    format!("{} at {}, this machine's own volume{usage}", w.volume_id, spec::WORK)
 }
 
 /// The box runs an older ptxp than this computer: a warning (the link
@@ -3587,6 +3608,21 @@ async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn work_never_borrows_the_machine_disks_size_or_growth() {
+        let root = ptxp_api::root_disk::RootDisk::from_sandbox(&serde_json::json!({ "root_disk": { "volume_id": "vol_r", "mount_id": "m", "state": "mounted", "saved_at": null, "unsaved_bytes": 0, "warning": null, "size_gb": 300, "autogrow_max_gb": 500, "free_bytes": 206_000_000_000u64 } })).unwrap();
+        let d = super::machine_disk_text(&root.size_line().unwrap());
+        assert!(d.starts_with("machine (OS and tools) 300 GB") && d.contains("grows by itself"), "{d}");
+        // /work as the API reports it today: no size, no growth.
+        let bare = ptxp_api::root_disk::RootDisk::from_sandbox(&serde_json::json!({ "root_disk": { "volume_id": "vol_w", "mount_id": "m", "state": "mounted", "saved_at": null, "unsaved_bytes": 0, "warning": null } })).unwrap();
+        let w = super::work_volume_text(&bare);
+        assert_eq!(w, "vol_w at /work, this machine's own volume");
+        // With its own figures: those, and still no growth sentence.
+        let sized = ptxp_api::root_disk::RootDisk::from_sandbox(&serde_json::json!({ "root_disk": { "volume_id": "vol_w", "mount_id": "m", "state": "mounted", "saved_at": null, "unsaved_bytes": 0, "warning": null, "size_gb": 98, "free_bytes": 7_800_000_000u64, "autogrow_max_gb": 500 } })).unwrap();
+        let w = super::work_volume_text(&sized);
+        assert!(w.ends_with("· 98 GB, 7.8 GB free") && !w.contains("grows") && !w.contains("300"), "{w}");
+    }
+
     use super::*;
 
     /// `ptxp local exec -- zsh -lc 'supabase stop'` ran `zsh -lc supabase stop`:

@@ -13,6 +13,7 @@ import { AUDIO_MODELS, INFERENCE_MODELS } from '../inferenceModels';
 type Hit = { path: string; headers: Headers; json?: any; form?: any };
 let hits: Hit[] = [];
 let groqStatus = 200;
+let groqDelayMs = 0;
 let duration = 2.4;
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const PCM = [new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6])];
@@ -34,6 +35,7 @@ beforeAll(() => {
     if (path === '/audio/transcriptions') {
       const form = await req.formData();
       hits.push({ path, headers: req.headers, form });
+      if (groqDelayMs) await Bun.sleep(groqDelayMs);
       if (groqStatus !== 200) return Response.json({ error: { message: 'Groq rejected the file' } }, { status: groqStatus });
       return Response.json({ task: 'transcribe', language: 'english', duration, text: ' Hello there.', segments: [{ text: ' Hello there.', avg_logprob: -0.2 }], x_groq: { id: 'req_groq_1' } });
     }
@@ -65,7 +67,7 @@ afterAll(() => {
   for (const n of ['GROQ', 'INWORLD', 'GOOGLE']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
   for (const n of LISTED_ONLY) delete process.env[`PT_INFERENCE_${n}_API_KEY`];
 });
-beforeEach(() => { hits = []; groqStatus = 200; duration = 2.4; __resetBreakersForTest(); });
+beforeEach(() => { hits = []; groqStatus = 200; groqDelayMs = 0; duration = 2.4; __resetBreakersForTest(); });
 
 const appAs = (role: 'org' | 'admin') => new Hono<{ Variables: { auth: any } }>()
   .use('*', async (c, next) => { c.set('auth', { orgId: 'org_plain', userId: 'u1', role }); await next(); })
@@ -175,6 +177,54 @@ test("an upstream's refusal reaches the caller without the vendor's name", async
   const text = await res.text();
   expect(text).not.toMatch(/groq/i);
   expect(text).toContain('the provider rejected the file');
+});
+
+// Prod 2026-11-04: 25 transcription 502s in 40 minutes (14-85 ms), and not one
+// line in the log saying why. Each way an audio call can fail now says so, and
+// a caller that went away is 499 (as on the chat path), not a 502 of ours.
+test('an audio call that gets no answer says why in the log, and a caller that left is 499', async () => {
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+  try {
+    // The caller closes the request while Groq is still working on it.
+    groqDelayMs = 2_000;
+    const ac = new AbortController();
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(64)], { type: 'audio/wav' }), 'turn.wav');
+    form.append('model', 'whisper-large-v3');
+    const pending = admin.request(new Request('http://x/v1/inference/audio/transcriptions', { method: 'POST', body: form, signal: ac.signal }));
+    setTimeout(() => ac.abort(), 100);
+    expect((await pending).status).toBe(499);
+    expect(lines.some((l) => /transcription org=org_plain model=whisper-large-v3: client closed request/.test(l))).toBe(true);
+    groqDelayMs = 0;
+
+    // Groq cannot be reached: 502, and the line names the refused connection.
+    const url = process.env.PT_INFERENCE_GROQ_URL;
+    const closed = Bun.serve({ port: 0, fetch: () => new Response('') });
+    const port = closed.port;
+    closed.stop(true);
+    process.env.PT_INFERENCE_GROQ_URL = `http://127.0.0.1:${port}`;
+    try {
+      lines.length = 0;
+      const res = await transcribe(admin, 'whisper-large-v3');
+      expect(res.status).toBe(502);
+      expect(await res.text()).not.toMatch(/groq/i);
+      const line = lines.find((l) => l.includes('[inference] transcription failed org=org_plain model=whisper-large-v3'));
+      expect(line, lines.join('\n')).toBeDefined();
+      expect(line!).toMatch(/ConnectionRefused|ECONNREFUSED|Unable to connect/i);
+    } finally {
+      process.env.PT_INFERENCE_GROQ_URL = url;
+    }
+
+    // Groq answers with an error: passed on as before, and logged with its status and words.
+    lines.length = 0;
+    groqStatus = 503;
+    expect((await transcribe(admin, 'whisper-large-v3')).status).toBe(503);
+    expect(lines.some((l) => l.includes('[inference] transcription upstream status=503 org=org_plain model=whisper-large-v3: {"error":{"message":"Groq rejected the file"}}'))).toBe(true);
+  } finally {
+    console.warn = warn;
+  }
 });
 
 test('speech streams the audio itself (PCM), sent to Inworld with its Basic credential, priced per character', async () => {

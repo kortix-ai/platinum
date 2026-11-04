@@ -340,8 +340,8 @@ func runVoldChild() {
 	// M0, the bounded RPO of every writable mount whose policy names none
 	// (docs/internal/vol-rpo.md): mounts opened before the control plane
 	// sent rpoTargetS get it the moment this host rolls. 0 turns it off.
-	vold.DefaultRpoTargetS = int64(parseEnvInt("PT_VOL_RPO_TARGET_S", int(vold.DefaultRpoTargetS)))
-	log.Printf("[vold] default RPO target %ds", vold.DefaultRpoTargetS)
+	vold.SetDefaultRpoTargetS(int64(parseEnvInt("PT_VOL_RPO_TARGET_S", int(vold.DefaultRpoTargetS()))))
+	log.Printf("[vold] default RPO target %ds", vold.DefaultRpoTargetS())
 	cfg := vold.Config{
 		DataDir:     volDataDir(),
 		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),

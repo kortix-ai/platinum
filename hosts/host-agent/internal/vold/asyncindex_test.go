@@ -410,6 +410,8 @@ func TestRPOBackpressureAndAlert(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.rpoCheck(time.Now())
+	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano()) // past the flag's grace
+	m.rpoCheck(time.Now())
 	if m.bp.Load() {
 		t.Fatal("backpressure stayed after the commit")
 	}

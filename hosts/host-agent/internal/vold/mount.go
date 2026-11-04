@@ -307,6 +307,10 @@ type Mount struct {
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
+	// putOff: why the last cadence commit was put off without failing (a
+	// guest writing hard), until a commit goes ahead; nil: none was. The
+	// RPO alerts name it when there is no commit error.
+	putOff atomic.Pointer[string]
 	// noFreezeSince / noFreezeLast / noFreezeTries: the run of commits
 	// whose guest did not freeze, from its first failure to its last (crash
 	// fallback); noFreezeStall: the run was told the host is stalled. Under
@@ -355,6 +359,9 @@ type Mount struct {
 	// bucket's clock).
 	bpRate atomic.Int64
 	bpNext int64
+	// bpZeroAt: when the rate first went to 0 while bp was still set (unix
+	// nanos; 0: not lifting). setRate keeps bp until bpLiftAfter later.
+	bpZeroAt atomic.Int64
 	// drainBps is an EWMA of how fast this mount's commits drain their
 	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
 	drainBps atomic.Int64

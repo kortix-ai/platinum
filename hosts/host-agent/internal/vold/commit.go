@@ -391,6 +391,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 				return m.rpoCrashCut(errNoFreeze("the guest's own sync timed out (it writes faster than its device takes it): " + serr.Error()))
 			}
 			if isTimeout(serr) && m.deferCommit(o, tSync, true) {
+				// The guest did not answer in time: a put-off try counts
+				// toward the crash fallback like a freeze that failed.
+				m.noFreezeTry(time.Now())
 				return nil, 0, nil
 			}
 			// Past the deferral, a cadence commit still does not freeze a
@@ -422,6 +425,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		} else if m.activeClean(true) {
 			m.guestBack("synced")
 			m.deferSince = time.Time{}
+			m.putOff.Store(nil)
 			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
 		} else if m.deferCommit(o, tSync, false) {
@@ -429,6 +433,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		}
 	}
 	m.deferSince = time.Time{}
+	m.putOff.Store(nil)
 	t0 := time.Now()
 	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err != nil {
 		if m.activeClean(true) {
@@ -544,15 +549,7 @@ func (m *Mount) rpoBudget(o CommitOpts) (cut, age time.Duration, ok bool) {
 // half the target.
 func (m *Mount) noFreezeAs(err error, force, bounded bool) (*epoch, time.Duration, error) {
 	now := time.Now()
-	if !m.noFreezeLast.IsZero() && now.Sub(m.noFreezeLast) > CrashFallbackAfter {
-		m.noFreezeSince, m.noFreezeTries, m.noFreezeStall = time.Time{}, 0, false // a new run
-	}
-	if m.noFreezeSince.IsZero() {
-		m.noFreezeSince = now
-	}
-	m.noFreezeTries++
-	m.noFreezeLast = now
-	failing := m.d.noteNoFreeze(m, now)
+	failing := m.noFreezeTry(now)
 	stuck := now.Sub(m.noFreezeSince)
 	ceilingOver := stuck >= crashFallbackCeiling
 	if t := m.st.Policy.rpoTarget(); bounded && t > 0 && m.d.cfg.Journal != nil {
@@ -584,6 +581,21 @@ func (m *Mount) noFreezeAs(err error, force, bounded bool) (*epoch, time.Duratio
 	log.Printf("[vold] %s commit %s: crash-consistent, without a freeze: the guest has not frozen for %s (%d tries; %v)",
 		m.key(), e.commitID, stuck.Round(time.Second), m.noFreezeTries, err)
 	return e, 0, nil
+}
+
+// noFreezeTry counts a commit try the guest did not answer in time into
+// the run noFreeze falls back from, and returns how many mounts of this
+// host are failing theirs (noteNoFreeze). Callers hold freezeMu.
+func (m *Mount) noFreezeTry(now time.Time) int {
+	if !m.noFreezeLast.IsZero() && now.Sub(m.noFreezeLast) > CrashFallbackAfter {
+		m.noFreezeSince, m.noFreezeTries, m.noFreezeStall = time.Time{}, 0, false // a new run
+	}
+	if m.noFreezeSince.IsZero() {
+		m.noFreezeSince = now
+	}
+	m.noFreezeTries++
+	m.noFreezeLast = now
+	return m.d.noteNoFreeze(m, now)
 }
 
 // guestBack ends a run of commits without a freeze: the guest answered
@@ -914,11 +926,13 @@ func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration, timedOut bool) bo
 		log.Printf("[vold] %s guest still writing hard (sync %s); committed %s late", m.key(), tSync.Round(time.Millisecond), now.Sub(m.deferSince).Round(time.Second))
 		return false
 	}
+	why := fmt.Sprintf("guest writing hard (sync %s > %s)", tSync.Round(time.Millisecond), budget)
 	if timedOut {
-		log.Printf("[vold] %s guest writing hard (sync timed out after %s); commit put off", m.key(), tSync.Round(time.Millisecond))
-	} else {
-		log.Printf("[vold] %s guest writing hard (sync %s > %s); commit put off", m.key(), tSync.Round(time.Millisecond), budget)
+		why = fmt.Sprintf("guest writing hard (sync timed out after %s)", tSync.Round(time.Millisecond))
 	}
+	log.Printf("[vold] %s %s; commit put off", m.key(), why)
+	why = fmt.Sprintf("%s, put off for %s", why, now.Sub(m.deferSince).Round(time.Second))
+	m.putOff.Store(&why)
 	return true
 }
 
@@ -1751,6 +1765,12 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
+	// A peer mount records which epoch this commit id is cut from before
+	// the commit can land, so a replay after a host loss always finds the
+	// head among its own commits (flushchain.go).
+	if err := m.putCommitMarker(ctx, e); err != nil {
+		return fail(err)
+	}
 	// The records as the epoch was taken, on every attempt: a commit that
 	// failed (the control plane away, S3 down) is retried with its image
 	// unchanged while syncs and the change log go on placing newer copies.
@@ -2455,6 +2475,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		m.noteRecent(newMap, dirty)
 	}
 	m.lastErr.Store(nil)
+	m.putOff.Store(nil)
 	if m.closed.Load() {
 		go m.reportClosed()
 	} else if wasUnflushed {
@@ -4325,6 +4346,11 @@ func (m *Mount) activeClean(noise bool) bool {
 func (m *Mount) onlyThawNoise() bool {
 	ls := m.acquire()
 	defer m.release(ls)
+	return m.thawNoiseIn(ls)
+}
+
+// thawNoiseIn is onlyThawNoise for the active epoch of ls (held).
+func (m *Mount) thawNoiseIn(ls *layerSet) bool {
 	e := ls.active
 	if e == nil {
 		return false
@@ -4572,6 +4598,7 @@ func (d *Daemon) retire(m *Mount) bool {
 	m.gone.Store(true)
 	m.stashAdopt()
 	m.dropFlushHead()
+	m.dropFlushChain()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())
 	}

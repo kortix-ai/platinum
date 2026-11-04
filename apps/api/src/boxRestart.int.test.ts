@@ -3,6 +3,7 @@
 // guest (and never of an answering or non-PTXP one), and how a restart finishes.
 // The start itself is the route's (POST /:id/start, covered by its own tests).
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { newCommitId, newMountId, newVolumeId } from './vol/paths';
@@ -16,6 +17,13 @@ const vols: string[] = [];
 const made: string[] = [];
 const FP = 'b'.repeat(64);
 const sha = (c: string) => c.repeat(64).slice(0, 64);
+// The heal, restart and lost-host passes scan every box in the database. CI's
+// integration database is shared: other api-int jobs (other PRs, deploys) run
+// this file at the same time, and an unscoped pass of theirs healed, fenced or
+// restarted this file's fixtures, and ours theirs (#2667: a box marked hung
+// 400 s before its own restart; a fence test that found its box already
+// restarted, 2026-11-04, three runs in a row). Every pass here sees this org only.
+const mine = () => sql`s.org_id = ${orgId}`;
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -127,21 +135,21 @@ dbTest('a restart that reaches running is done, with what happened to the data',
 
 dbTest('the heal restarts a PTXP box whose guest has been silent past the threshold, once', async () => {
   const id = await box({ silentS: 400 });
-  await healTick();
+  await healTick(Date.now(), mine());
   const r = await row(id);
   expect(r.state).toBe('stopping');
   expect(restartOf(r.metadata)).toMatchObject({ reason: 'heal', phase: 'stopping', hung: true });
   expect(r.metadata.heals).toHaveLength(1);
-  await healTick();
+  await healTick(Date.now(), mine());
   expect(await stops(id)).toBe(1);
 });
 
 dbTest('the heal leaves alone an answering guest, a short silence, a freeze storm still draining, and boxes that are not PTXP', async () => {
   const answering = await box({ silentS: 0 });
   const short = await box({ silentS: 90 });
-  const storm = await box({ silentS: 400, mountError: 'the guest could not be frozen: an earlier thaw never answered' });
+  const storm = await box({ silentS: 400, mountError: "guest_writing_hard: the guest's own sync timed out (it writes faster than its device takes it)" });
   const plain = await box({ silentS: 400, ptxp: false });
-  await healTick();
+  await healTick(Date.now(), mine());
   for (const id of [answering, short, storm, plain]) {
     expect((await row(id)).state).toBe('running');
     expect(restartOf((await row(id)).metadata)).toBeNull();
@@ -152,7 +160,7 @@ dbTest('the heal leaves alone an answering guest, a short silence, a freeze stor
 dbTest('a box healed recently is not healed again: it pages once and leaves it to its user', async () => {
   const id = await box({ silentS: 400 });
   await pg`UPDATE sandboxes SET metadata = metadata || jsonb_build_object('heals', jsonb_build_array(${new Date(Date.now() - 10 * 60_000).toISOString()}::text)) WHERE id = ${id}`;
-  await healTick();
+  await healTick(Date.now(), mine());
   const r = await row(id);
   expect(r.state).toBe('running');
   expect(r.metadata.healExhaustedAt).toBeTruthy();
@@ -183,7 +191,9 @@ dbTest('a hung box whose stop has not finished after STOP_FENCE_S is fenced off 
   const [c] = await pg`SELECT status, error_message FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
   expect((c as any).status).toBe('failed');
   expect((c as any).error_message).toContain('fenced');
-});
+  // The fence settles the bill too (finalizeInterval), which a contended CI
+  // database made take ~5 s: the bound is sized for the work.
+}, 30_000);
 
 dbTest("a fenced restart's root mount is released at its last commit without waiting for the host, and the loss is on the record", async () => {
   const id = await box({ silentS: 400 });
@@ -212,7 +222,7 @@ dbTest('a PTXP box on a lost host comes back elsewhere by itself; a non-PTXP one
   const plain = await box({ ptxp: false });
   await pg`UPDATE sandboxes SET host_id = ${dead} WHERE id IN (${ptxp}, ${plain})`;
   await pg`UPDATE volume_mounts SET host_id = ${dead} WHERE sandbox_id IN (${ptxp}, ${plain})`;
-  const n = await recoverLostHostBoxes(10 * 60_000, undefined, { kick: false });
+  const n = await recoverLostHostBoxes(10 * 60_000, mine(), { kick: false });
   expect(n).toBeGreaterThanOrEqual(1);
   const p = await row(ptxp);
   expect(p.state).toBe('stopped');

@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -300,4 +301,57 @@ func TestMountBookkeepingIsNotACommit(t *testing.T) {
 			t.Fatalf("%d commits of the recorded error at the close, want 1", n)
 		}
 	})
+}
+
+// The first real write after a long idle is as old as itself, not as the
+// bookkeeping the last commit's thaw left in the active epoch. Prod
+// 2026-11-04: a box idle since its last commit wrote 40 KiB (an hourly
+// fstrim of /tmp) and vold.rpo_backpressure fired at once with "unsaved
+// 25m19s", the age of that thaw, and "no commit error": none had been tried,
+// because nothing but bookkeeping had been there to commit.
+func TestFirstWriteAfterIdleBookkeepingIsNotOld(t *testing.T) {
+	read := journalUnits(t)["read"]
+	m, _, _ := newFastMount(t, 4232*BlockSize, true) // the fixture's journal is at 4224 MiB
+	var alerts []string
+	m.d.cfg.Alert = func(err error, tags map[string]string) { alerts = append(alerts, tags["where"]+": "+err.Error()) }
+	writeUnits(t, m, map[int64][]byte{0: read.base})
+	if _, err := m.commitEpoch(context.Background(), takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	m.st.Policy.RpoAlertS, m.st.Policy.BackpressureS, m.st.Policy.BackpressureBytes = 300, 900, 4<<30
+
+	// The bookkeeping, written 25 minutes ago; the box has been idle since,
+	// with the commit loop's RPO check looking every second.
+	writeUnits(t, m, read.units)
+	if !m.onlyThawNoise() {
+		t.Fatal("the fixture's bookkeeping does not read as bookkeeping")
+	}
+	m.ls.Load().active.firstWrite.Store(time.Now().Add(-25 * time.Minute).UnixNano())
+	m.rpoCheck(time.Now())
+
+	// Then a real write.
+	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+	m.rpoCheck(time.Now())
+	if m.bp.Load() || len(alerts) != 0 {
+		t.Fatalf("the first write after an idle 25 minutes reads as unsaved since %s: backpressure %v, alerts %q",
+			m.UnsavedSince().Format(time.TimeOnly), m.bp.Load(), alerts)
+	}
+	if age := time.Since(m.UnsavedSince()); age > 5*time.Second {
+		t.Fatalf("the write reads as unsaved for %s", age.Round(time.Second))
+	}
+
+	// Left unsaved past the limit, it is a breach, and the alert says no
+	// commit was tried rather than that commits are slow.
+	m.rpoCheck(time.Now().Add(20 * time.Minute))
+	if !m.bp.Load() || len(alerts) != 2 {
+		t.Fatalf("20 minutes unsaved: backpressure %v, alerts %q", m.bp.Load(), alerts)
+	}
+	if !strings.Contains(alerts[0], "no commit tried since the oldest unsaved write") {
+		t.Fatalf("the alert does not name why: %s", alerts[0])
+	}
+	// Taken for a commit that has not landed: in flight, not "none tried".
+	takeEpoch(t, m).cut = time.Now().Add(-90 * time.Second).UnixNano()
+	if s := m.lastErrText(); !strings.Contains(s, "a commit is in flight (uploading for 1m30s)") {
+		t.Fatalf("a commit in flight reads as %q", s)
+	}
 }

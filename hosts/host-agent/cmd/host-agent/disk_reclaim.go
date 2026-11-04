@@ -27,6 +27,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
 	"os"
 	"path/filepath"
@@ -291,6 +292,7 @@ func evictDeprecatedTemplateRootfs() int {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		cas.RemoveTemplateSeed(rootfsPath)
 		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s DEPRECATED (absent from CP live-set) → rootfs.ext4 removed immediately (chunks kept for re-materialize)", name)

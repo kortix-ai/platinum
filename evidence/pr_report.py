@@ -128,6 +128,25 @@ def parse_log(text):
 
 
 # ── GitHub ────────────────────────────────────────────────────────────────────
+def _blob(url, tries=3, wait=2.0):
+    """A job log from GitHub's signed blob storage. That storage refuses at
+    times (2026-11-04: "HTTP 503: Egress is over the account limit" while a gate
+    posted reports on 18 PRs): try again, then fail as RuntimeError, which
+    build() turns into "log unavailable" for that one job instead of a report
+    that never posts."""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                return r.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+            last = e
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429:
+                break
+            if i + 1 < tries:
+                time.sleep(wait * (i + 1))
+    raise RuntimeError(f"job log blob: {getattr(last, 'code', '')} {str(last)[:80]}")
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
@@ -163,8 +182,7 @@ class GitHub:
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
                 # Job logs redirect to signed blob storage: fetch it without our token.
-                with urllib.request.urlopen(e.headers["Location"], timeout=120) as r:
-                    payload = r.read()
+                payload = _blob(e.headers["Location"])
             else:
                 raise RuntimeError(f"GitHub {method} {path}: HTTP {e.code} {e.read()[:200]!r}") from None
         return payload.decode("utf-8", "replace") if raw else json.loads(payload or b"null")

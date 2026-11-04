@@ -31,10 +31,15 @@ describe('healDecision', () => {
     expect(d).toEqual({ heal: false, why: 'waiting', inS: 180 });
   });
 
-  test('a freeze storm drains by itself (11-04: 9 min): the heal waits 15 min then', () => {
-    const storm = { mountErrors: ['the guest could not be frozen: an earlier thaw never answered'] };
+  test('a write storm drains by itself (11-04: 9 min): the heal waits 15 min then', () => {
+    const storm = { mountErrors: ["guest_writing_hard: the guest's own sync timed out (it writes faster than its device takes it)"] };
     expect(healDecision(hung(600, storm), NOW)).toMatchObject({ heal: false, why: 'waiting' });
     expect(healDecision(hung(901, storm), NOW)).toMatchObject({ heal: true, storm: true });
+  });
+
+  test("a hung guest's failed freezes are not a storm: it heals at 5 min (prod e2e 11-04: 1025 s before)", () => {
+    const frozen = { mountErrors: ['the guest could not be frozen: an earlier thaw never answered', 'freeze: read unix vsock.sock: i/o timeout'] };
+    expect(healDecision(hung(301, frozen), NOW)).toMatchObject({ heal: true, storm: false });
   });
 
   test('an answering guest, a single miss, or a host that stopped reporting is never healed', () => {
@@ -69,9 +74,10 @@ describe('healDecision', () => {
 });
 
 describe('isFreezeTrouble', () => {
-  test('names vold freeze and thaw failures, not storage errors', () => {
-    expect(isFreezeTrouble('the guest could not be frozen: vsock i/o timeout')).toBe(true);
-    expect(isFreezeTrouble('an earlier thaw of this volume may still be queued in the guest')).toBe(true);
+  test('names a write storm (the guest writes faster than its device), not a hung guest\'s failed freezes or storage errors', () => {
+    // A hung agent or kernel fails every freeze and thaw: that is the 5 min heal, not the storm wait.
+    expect(isFreezeTrouble('the guest could not be frozen: vsock i/o timeout')).toBe(false);
+    expect(isFreezeTrouble('an earlier thaw of this volume may still be queued in the guest')).toBe(false);
     expect(isFreezeTrouble("guest_writing_hard: the guest's own sync timed out (it writes faster than its device takes it)")).toBe(true);
     expect(isFreezeTrouble('guest still writing hard (sync timed out after 30s); committed 12 s late')).toBe(true);
     expect(isFreezeTrouble('S3 PUT failed: 503 slow down')).toBe(false);

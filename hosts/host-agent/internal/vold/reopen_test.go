@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,6 +102,22 @@ func newReopenRig(t *testing.T) *reopenRig {
 	d.mounts[m.key()] = m
 	d.mu.Unlock()
 	m.startLoop()
+	// Cleanups run last-registered first: the gate opens, then the closed
+	// generation's loop is stopped and any retire it started has removed its
+	// directories, and only then do the temp dirs go. Left running, the loop
+	// kept committing and retiring into a directory being removed (CI
+	// 2026-11-04: "TempDir RemoveAll cleanup: ... mounts/vm_rt: directory not
+	// empty" in TestReopenedUnflushedGenerationKeepsItsWritesThroughAClose).
+	t.Cleanup(func() {
+		m.stopLoop()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if left, _ := filepath.Glob(dir + ".retired.*"); len(left) == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 	t.Cleanup(func() {
 		select {
 		case <-r.cp.release:

@@ -460,7 +460,15 @@ jobs:
           # A control-plane blue/green rollout can take several minutes. Fail
           # closed before host mutation, but wait long enough for the matching
           # main deployment to finish rather than racing it on the same push.
-          PT_MANIFEST_VERIFY_ATTEMPTS: '180'
+          #
+          # 60 min, not 15: deploy-cp never cancels a running deploy, so the
+          # one for this push can queue behind one in flight (~25 min each with
+          # its test gate). 15 min gave up just before the control plane that
+          # would satisfy it landed, on push after push: Development hosts went
+          # hours without a roll on 2026-11-04 (41871773849, 41881865668:
+          # control-plane-behind-on-protocol-change). Any later control plane
+          # passes too (the candidate is its ancestor), so the wait converges.
+          PT_MANIFEST_VERIFY_ATTEMPTS: '720'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
         run: |
           set -euo pipefail

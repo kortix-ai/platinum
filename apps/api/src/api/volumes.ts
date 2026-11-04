@@ -423,10 +423,13 @@ export const volumesRoute = new Hono<Env>()
   .patch('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    if (body.name === undefined && body.sync_mode === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name and/or sync_mode');
+    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode and/or durability');
     // One validated update: a refused rename no longer leaves the sync_mode
     // of the same request applied.
-    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode });
+    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability });
+    if (r.durabilityChanged) {
+      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });
+    }
     if (r.syncModeChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { sync_mode: r.row.syncMode } });
       if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
