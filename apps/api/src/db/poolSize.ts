@@ -37,7 +37,9 @@ export const SWEEP_DB_MAX = 4;
  * its 7-day reads run there, never on the request pool. Counted in the server
  * budget the same way as the sweep's.
  */
-export const STATUS_DB_MAX = 1;
+// Two: the minute sampler's component reads must not wait behind the
+// 10-minute performance read (seconds on a cold host_commands).
+export const STATUS_DB_MAX = 2;
 
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {

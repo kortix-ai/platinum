@@ -68,7 +68,13 @@ export async function computeComponents(): Promise<Component[]> {
   // about the same question, with only one of them authoritative. The cure is
   // to have one predicate, not two that must be kept in sync by hand — the
   // scheduler is the authority on what it will actually place on.
-  const f = ((await db.execute(sql`
+  // The SLI reads below run on the status page's own client (statusDb): the
+  // provisioning count reads 15 minutes of host_commands with each command's
+  // sandbox, and on prod 2026-11-04 12:57:19 one such read sat 5 s in
+  // IO/DataFileRead on a request connection, three request statements queued
+  // behind it. The liveness SELECT 1 above stays on the request pool: what it
+  // measures is that pool.
+  const f = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
@@ -89,7 +95,7 @@ export async function computeComponents(): Promise<Component[]> {
   // no-junk guarantee aborts them) and during template-generation rollovers.
   // Counting them painted a fake multi-day "major_outage" on the public page
   // (53% on 2026-06-11) while user-facing provisioning was 100% healthy.
-  const prov = ((await db.execute(sql`
+  const prov = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE hc.status IN ('done','failed','timeout','cancelled')) AS attempts,
            count(*) FILTER (WHERE hc.status = 'done')                                   AS ok
       FROM host_commands hc
@@ -144,7 +150,8 @@ export function overall(components: Component[]): Level {
 // downtime = major×1 + partial×0.3 (degraded is shown but not counted), matching
 // the Statuspage model. Days with no samples render gray (honest "no data").
 async function getUptime(component: string, days = 90): Promise<{ uptime_pct: number | null; days: any[] }> {
-  const rows = (await db.execute(sql`
+  // 90 days of samples: a status-page read, on the status page's own client.
+  const rows = (await statusDb().execute(sql`
     SELECT date_trunc('day', ts) AS day,
            count(*)                                          AS n,
            count(*) FILTER (WHERE status = 'major_outage')   AS major,

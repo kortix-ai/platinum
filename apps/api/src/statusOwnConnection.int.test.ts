@@ -73,3 +73,24 @@ for (const c of [
     await blocked;
   }, 30_000);
 }
+
+// The page's live components and its 90-day uptime read the same way. Prod
+// 2026-11-04 12:57:19: the provisioning SLI (15 minutes of host_commands with
+// each command's sandbox) sat 5 s in IO/DataFileRead on a request connection,
+// with three request statements queued behind it.
+for (const c of [
+  { name: 'provisioning SLI', table: 'host_commands', fragment: 'AS attempts', read: async () => (await import('./status')).computeComponents() },
+  { name: '90-day uptime', table: 'status_samples', fragment: 'FROM status_samples', read: async () => (await import('./status')).getStatus() },
+]) {
+  dbTest(`the ${c.name} read waits on the status page's client, not on a request connection`, async () => {
+    let blocked: Promise<unknown> | null = null;
+    await pg!.begin(async (tx) => {
+      await tx.unsafe(`LOCK TABLE ${c.table} IN ACCESS EXCLUSIVE MODE`);
+      blocked = c.read().catch(() => null);
+      const backend = await waitingOn(c.fragment);
+      expect(backend, `the ${c.name} read never reached the lock`).not.toBeNull();
+      expect(backend!.application_name).toBe(`platinum-cp-status-${process.pid}`);
+    });
+    await blocked;
+  }, 30_000);
+}
