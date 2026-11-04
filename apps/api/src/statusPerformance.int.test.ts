@@ -130,3 +130,24 @@ dbTest('the performance query never rescans a subquery per command, whatever wor
   expect(plan).not.toContain('SubPlan');
   expect(plan).toMatch(/Anti Join/);
 });
+
+// Prod 2026-11-04 10:30: with the general-pool and warm-pool filters inside the
+// host_commands scan, the planner took the general hosts for one row and read
+// host_commands once PER HOST through cmd_host_status_idx (a bitmap heap scan
+// each), and the query ran into the 30 s statement_timeout on every try. The
+// table is read once, in a CTE of its own, whatever join the planner prefers:
+// here every join is forced to a nested loop, and the scan still sits directly
+// under its CTE.
+dbTest('host_commands is read once, in its own CTE, never once per host', async () => {
+  const firstBucket = Math.floor(Date.now() / 1000 / (3 * 3600)) - 55;
+  const plan = await db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL enable_hashjoin = off`);
+    await tx.execute(sql`SET LOCAL enable_mergejoin = off`);
+    const r = (await tx.execute(sql`EXPLAIN ${performanceSql(firstBucket)}`)) as any[];
+    return r.map((row) => String(row['QUERY PLAN'] ?? Object.values(row)[0]));
+  });
+  expect(plan.filter((l) => / on host_commands\b/.test(l))).toHaveLength(1);
+  const cte = plan.findIndex((l) => /CTE cmds/.test(l));
+  expect(cte).toBeGreaterThanOrEqual(0);
+  expect(plan[cte + 1], plan.join('\n')).toMatch(/Scan (using \S+ )?on host_commands/);
+});

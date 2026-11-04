@@ -32,6 +32,13 @@ let poolMax = (() => {
  */
 export const SWEEP_DB_MAX = 4;
 
+/**
+ * Connections of the public status page's own client (status.ts statusDb):
+ * its 7-day reads run there, never on the request pool. Counted in the server
+ * budget the same way as the sweep's.
+ */
+export const STATUS_DB_MAX = 1;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

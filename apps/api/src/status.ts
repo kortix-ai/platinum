@@ -6,7 +6,9 @@
 // every 60s into status_samples; 90-day uptime is check-based and accrues from
 // launch (we never backfill uptime we didn't measure).
 
+import * as dbClient from './db/client';
 import { db } from './db/client';
+import { STATUS_DB_MAX } from './db/poolSize';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatioSql } from './scheduler';
@@ -188,12 +190,19 @@ async function getUptime(component: string, days = 90): Promise<{ uptime_pct: nu
 // creates on the general fleet were 0.53 -> 0.56 s. The admin Metrics tab
 // leaves dedicated pools out for the same reason (#2038). One host_commands scan feeds both (the CTE); a second scan
 // would double the ~1.9 s this query takes on prod.
-// The warm pool is left out with NOT EXISTS (an anti-join on the sandboxes
-// primary key), never `sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id
-// = warm)`: once the warm pool's sandbox ids outgrow work_mem Postgres can no
-// longer hash that subquery and rescans it for every command, and on prod
-// 2026-11-04 the query stopped finishing inside the 30 s statement_timeout, so
-// /status.json served `performance: null` and every prod deploy's smoke failed.
+// The warm pool is left out with NOT EXISTS (an anti-join), never
+// `sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = warm)`: once the
+// warm pool's sandbox ids outgrow work_mem Postgres can no longer hash that
+// subquery and rescans it for every command, and on prod 2026-11-04 the query
+// stopped finishing inside the 30 s statement_timeout, so /status.json served
+// `performance: null` and every prod deploy's smoke failed.
+// host_commands is read ONCE, in a CTE of its own, and only the rows it returns
+// meet the hosts and warm-pool filters (small CTEs, hash joins). With those
+// filters inside the scan, the planner took the general-pool hosts for one row
+// and read host_commands once PER HOST through cmd_host_status_idx (a bitmap
+// heap scan each, every page of the table again for every host). On prod
+// 2026-11-04 10:30 that ran into the 30 s timeout on every try. Read once, the
+// same rows took 6.2 s (68.6k pages, a cold read under load).
 const PERF_BUCKET_S = 3 * 3600;
 const PERF_BUCKETS = (7 * 86_400) / PERF_BUCKET_S; // 56 × 3 h, all inside the 7-day purge window
 const PERF_METRICS = [
@@ -230,9 +239,35 @@ export function buildPerformance(rows: any[], firstBucket: number, list: readonl
   return { from: new Date(firstBucket * PERF_BUCKET_S * 1000).toISOString(), bucket_hours: PERF_BUCKET_S / 3600, metrics };
 }
 
+/**
+ * The status page's own database client. Its 7-day reads run here, never on
+ * the request pool.
+ *
+ * postgres.js puts a new statement on a BUSY connection once every connection
+ * in the pool is in use, so a slow statement on the request pool holds up the
+ * requests queued behind it. Prod 2026-11-04 00:48: queryPerformance read all
+ * of host_commands (463 MB, mostly from disk) and ran into the 30 s statement
+ * timeout. In that window, 19 request statements queued behind it on the same
+ * connection, and GET /v1/sandboxes/:id answered in more than 5 s (each
+ * statement waited for the 5 s hedge to send it again). On a client of its own,
+ * only the status page waits for its reads, and it already serves the last
+ * good result in the meantime (staleWhileRevalidate below).
+ */
+let statusClient: typeof db | null = null;
+function statusDb(): typeof db {
+  if (!statusClient) {
+    // A test's partial stub of db/client has no makeClient: share its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    statusClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, STATUS_DB_MAX, `platinum-cp-status-${process.pid}`).db
+      : db;
+  }
+  return statusClient;
+}
+
 export async function queryPerformance(nowMs = Date.now()): Promise<Performance> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
-  const rows = (await db.execute(performanceSql(firstBucket))) as any[];
+  const rows = (await statusDb().execute(performanceSql(firstBucket))) as any[];
   return buildPerformance(rows, firstBucket);
 }
 
@@ -241,19 +276,22 @@ export function performanceSql(firstBucket: number) {
   return sql`
     WITH cmds AS MATERIALIZED (
       SELECT CASE hc.op WHEN 'sandbox.start' THEN 'resume' WHEN 'sandbox.stop' THEN 'stop' ELSE 'create' END AS metric,
-             hc.sandbox_id, hc.created_at, hc.finished_at
+             hc.host_id, hc.sandbox_id, hc.created_at, hc.finished_at
         FROM host_commands hc
        WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
-         AND hc.status = 'done' AND hc.finished_at IS NOT NULL
-         AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
-         AND hc.sandbox_id IS NOT NULL
-         AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = hc.host_id AND COALESCE(h.pool, 'general') = 'general')
-         AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = hc.sandbox_id AND s.org_id = 'org_pool_warm_internal'))
+         AND hc.status = 'done' AND hc.finished_at IS NOT NULL AND hc.sandbox_id IS NOT NULL
+         AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})),
+    general AS MATERIALIZED (SELECT id FROM hosts WHERE COALESCE(pool, 'general') = 'general'),
+    warm AS MATERIALIZED (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal'),
+    kept AS MATERIALIZED (
+      SELECT c.metric, c.sandbox_id, c.created_at, c.finished_at FROM cmds c
+       WHERE EXISTS (SELECT 1 FROM general g WHERE g.id = c.host_id)
+         AND NOT EXISTS (SELECT 1 FROM warm w WHERE w.id = c.sandbox_id))
     SELECT metric, floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - created_at)) AS median
-      FROM (SELECT metric, created_at, finished_at FROM cmds
+      FROM (SELECT metric, created_at, finished_at FROM kept
             UNION ALL
-            SELECT metric || '_volume', created_at, finished_at FROM cmds c
+            SELECT metric || '_volume', created_at, finished_at FROM kept c
              WHERE metric <> 'stop' AND EXISTS (SELECT 1 FROM volume_mounts m
                      WHERE m.sandbox_id = c.sandbox_id AND m.mount_path <> '/' AND m.created_at <= c.finished_at
                        AND (m.unmounted_at IS NULL OR m.unmounted_at > c.created_at))) x
@@ -273,7 +311,7 @@ export function performanceSql(firstBucket: number) {
 // ratio, for the same inventory reason as above.
 export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
-  const rows = (await db.execute(sql`
+  const rows = (await statusDb().execute(sql`
     SELECT CASE WHEN forked_from_volume_id IS NULL THEN 'create' ELSE 'fork' END AS metric,
            floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY create_ms / 1000.0) AS median
@@ -282,7 +320,7 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
        AND created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
   `)) as any[];
-  const [d] = (await db.execute(sql`
+  const [d] = (await statusDb().execute(sql`
     SELECT sum(logical_bytes)::float8 / nullif(sum(unique_bytes), 0) AS ratio
       FROM volumes
      WHERE driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/' AND swept_at IS NOT NULL
@@ -293,18 +331,27 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
 // Stale-while-revalidate, single-flight. A failing or slow query can never take
 // the status page down with it: the first-ever load waits at most 2 s, after
 // that the page always answers from the last good result.
+//
+// A load STARTS at most once per PERF_CACHE_MS, whether the last one succeeded
+// or not. Keyed on the last SUCCESS alone, a load that failed was started again
+// by the very next request: on prod 2026-11-04 the performance read timed out
+// at 30 s from 04:00 on (39 times by 10:30), and every timeout was followed at
+// once by another full read of host_commands. That kept the database's disk
+// busy and made every request's cold read slower.
 const PERF_CACHE_MS = 10 * 60_000;
-function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
-  let last: { at: number; data: T } | null = null;
+export function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
+  let last: { data: T } | null = null;
   let inflight: Promise<void> | null = null;
+  let startedAt = -Infinity;
   return async () => {
-    if (!last || Date.now() - last.at > PERF_CACHE_MS) {
-      inflight ??= load()
-        .then((data) => { last = { at: Date.now(), data }; })
+    if (!inflight && Date.now() - startedAt > PERF_CACHE_MS) {
+      startedAt = Date.now();
+      inflight = load()
+        .then((data) => { last = { data }; })
         .catch((e: any) => console.warn(`[status] ${name} err: ${e?.message ?? e}`))
         .finally(() => { inflight = null; });
-      if (!last) await Promise.race([inflight, Bun.sleep(2_000)]);
     }
+    if (!last && inflight) await Promise.race([inflight, Bun.sleep(2_000)]);
     return last?.data ?? null;
   };
 }
