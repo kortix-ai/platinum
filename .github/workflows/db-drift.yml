@@ -55,7 +55,7 @@ jobs:
       SHADOW_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
       LIVE_DB_URL: ${{ matrix.env == 'prod' && secrets.PROD_DATABASE_URL || secrets.DEV_DATABASE_URL }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: is this environment configured?
         id: gate
         run: |
@@ -66,7 +66,7 @@ jobs:
             echo "::notice::${{ matrix.env }}: no DB URL secret set — skipping drift check (no-op)."
           fi
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: steps.gate.outputs.run == '1'
         with: { bun-version: 1.4.2 }
 
@@ -108,7 +108,7 @@ jobs:
 
       - name: upload drift diff
         if: failure() && steps.gate.outputs.run == '1'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: db-drift-${{ matrix.env }}
           path: /tmp/drift.diff

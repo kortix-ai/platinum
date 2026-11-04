@@ -62,7 +62,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: migration files are well-formed
         run: |
           set -euo pipefail
@@ -95,7 +95,7 @@ jobs:
       # writers for its whole duration, and CONCURRENTLY is illegal in there. This
       # routes hot-table indexes to apps/api/migrations/ instead. No DB needed:
       # the linter reads the .sql files and opens no connection.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: hot-table index builds are routed correctly
         run: bun apps/api/src/db/lint-migrations.ts
@@ -111,7 +111,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 0 } # need the merge-base to diff against
       - name: merged migrations are immutable
         run: |
@@ -150,9 +150,9 @@ jobs:
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 0 } # the base tree is checked out below
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: bun install
         working-directory: apps/api
@@ -220,8 +220,8 @@ jobs:
     if: *pr_checks
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: schema.ts ↔ committed migrations drift
         working-directory: apps/api

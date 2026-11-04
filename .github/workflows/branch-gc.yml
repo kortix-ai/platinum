@@ -37,7 +37,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Every branch's full history, so the backup bundle is cut locally.
           fetch-depth: 0
@@ -49,7 +49,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
         run: python3 infra/scripts/branch-gc.py --out "$RUNNER_TEMP/branch-gc" --days "$DAYS" $DRY_RUN
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: branch-gc-${{ github.run_id }}

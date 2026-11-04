@@ -177,7 +177,7 @@ jobs:
     outputs:
       superseded_by: ${{ steps.check.outputs.superseded_by }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Is a newer host-path commit already on main?
@@ -208,7 +208,7 @@ jobs:
     # cancelled between a restart and its authoritative CP readback.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # build-host-binaries.sh stamps the version from `git rev-parse`
 
