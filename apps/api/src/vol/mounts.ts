@@ -1895,11 +1895,13 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // this host's overlay), then private rows, then node rows: a node row that
   // falls back to private takes a disk only while one is left.
   const rank = (r: MountRow) => (r.mountPath === '/' || r.exclusive ? 0 : r.state === 'unflushed' ? 1 : runsPrivate(r) ? 2 : 3);
-  // Within a rank, in the order the mounts were made: the rows come in
-  // whatever order they were read, so the boot's volMounts (and the guest's
-  // device order) varied, and optionalMounts.int flaked on it (2026-11-04).
+  // Within a rank, in the order the mounts were made, then by path (mounts
+  // made in one create share created_at, and their ids are not ordered, so
+  // the id is the last resort only): the rows come in whatever order they
+  // were read, and the boot's volMounts (the guest's device order) varied.
   const made = (r: MountRow) => new Date(r.createdAt as any).getTime() || 0;
-  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || cmp(a.mountPath, b.mountPath) || cmp(a.id, b.id));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
   const repoints: Promise<void>[] = [];
