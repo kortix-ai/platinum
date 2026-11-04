@@ -101,3 +101,34 @@ dbTest('a create opens two folder drives at their head images in one round trip 
   console.log(`[bootrt] create: ${rt} round trips, ${stmts.length} statements`);
   expect(rt, stmts.map((s) => `${s.depth} ${s.sql}`).join('\n')).toBe(1);
 });
+
+// A stopped Kortix box's optional drives are PARKED and held (retry_at set):
+// prod 2026-11-04, 282 of its stopped boxes' live mounts. The start makes them
+// due again (state pending), one UPDATE per drive: after the folder-image
+// prefetch, the Kortix start enqueue still measured 96 ms (n=21) because those
+// UPDATEs were awaited one at a time.
+async function sandboxWithTwoHeldDrives(): Promise<string> {
+  const sandboxId = `sbx_bootrt_held_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  const paths = [['/drives/company', '/company'], ['/drives/me', '/me']];
+  for (let i = 0; i < 2; i++) {
+    const [mountPath, subPath] = paths[i]!;
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, state, generation,
+                                        base_commit_id, mounted_commit_id, share_requested, share_effective, required, retry_at)
+             VALUES (${`vm_bootrt_h${i}_${sandboxId}`}, ${vols[i]}, ${orgId}, ${sandboxId}, ${hostId}, ${mountPath}, ${subPath},
+                     'parked', 1, ${heads[i]}, ${heads[i]}, 'private', 'private', false, now())`;
+  }
+  return sandboxId;
+}
+
+dbTest('a start makes two held (parked optional) drives due in one round trip, not one per drive', async () => {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const { roundTrips } = await import('../test/roundTrips');
+  await volMountsForCommand(db, await sandboxWithTwoHeldDrives(), hostId, 'sandbox.start', true);
+  const sbx = await sandboxWithTwoHeldDrives();
+  const { rt, stmts } = await roundTrips(() => volMountsForCommand(db, sbx, hostId, 'sandbox.start', true));
+  const rows = await pg`SELECT state, host_id FROM volume_mounts WHERE sandbox_id = ${sbx}`;
+  expect(rows.every((r: any) => r.state === 'pending' && r.host_id === hostId)).toBe(true);
+  console.log(`[bootrt] held start: ${rt} round trips, ${stmts.length} statements`);
+  expect(rt, stmts.map((s) => `${s.depth} ${s.sql}`).join('\n')).toBeLessThanOrEqual(2);
+});

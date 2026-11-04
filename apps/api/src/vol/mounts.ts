@@ -1836,12 +1836,20 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // loop attaches it once the sandbox runs, through the attach path
     // (optionalMounts.ts). A stop parked it; this boot makes it due now.
     if (isHeld(row)) {
-      // Parked by a stop, or lost with a host: pending again, due now.
-      if (row.state !== 'pending' && row.state !== 'failed') {
-        await ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
-          .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)));
-      } else if (row.hostId !== hostId) {
-        await ex.update(volumeMounts).set({ hostId, updatedAt: new Date() }).where(eq(volumeMounts.id, row.id));
+      // Parked by a stop, or lost with a host: pending again, due now. Sent
+      // with the other mounts' re-points, not awaited one at a time: a stopped
+      // Kortix box's optional drives are all held (prod 2026-11-04: 282 parked
+      // optional mounts), and each awaited UPDATE was a round trip of its own
+      // in every start's enqueue.
+      const held = row.state !== 'pending' && row.state !== 'failed'
+        ? ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
+            .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)))
+        : row.hostId !== hostId
+          ? ex.update(volumeMounts).set({ hostId, updatedAt: new Date() }).where(eq(volumeMounts.id, row.id))
+          : null;
+      if (held) {
+        repoints.push(startQuery(held as unknown as PromiseLike<unknown>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
       }
       continue;
     }
