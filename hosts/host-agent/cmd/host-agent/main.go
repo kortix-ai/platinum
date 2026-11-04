@@ -7342,7 +7342,9 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	markAdoptedUnhydrated(sandboxID)
 	trackVM(sandboxID, v)
+	rehydrateAdoptedVM(sandboxID)
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
 		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
