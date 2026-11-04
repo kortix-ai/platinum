@@ -2894,6 +2894,19 @@ func handle(ctx context.Context, c hostCommand) {
 			Scratch *scratchSpec `json:"scratch,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// A redelivered create (agent restart, or past inflightCmds' grace)
+		// for a sandbox already running here reports it, and builds nothing
+		// over it: see create_admit.go.
+		admission := admitCreate(p.SandboxID)
+		defer admission.release()
+		if admission.verdict == createTracked {
+			result, stateUpdate, errMsg = trackedCreateOutcome(p.SandboxID, admission)
+			break
+		}
+		if admission.verdict == createRefused {
+			errMsg = "sandbox.create refused: " + admission.reason
+			break
+		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
