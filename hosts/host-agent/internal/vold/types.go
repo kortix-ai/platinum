@@ -8,6 +8,7 @@ package vold
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -143,7 +144,7 @@ type Policy struct {
 	//   - vold.rpo_at_risk past three quarters of it, and vold.rpo_breach
 	//     past it (RpoAlertS, when the control plane sends none).
 	// Zero (a policy from before M0: a mount opened before the roll, or an
-	// older control plane) takes the host's DefaultRpoTargetS; negative is
+	// older control plane) takes the host's default (SetDefaultRpoTargetS); negative is
 	// the control plane's off switch for the org.
 	RpoTargetS int64 `json:"rpoTargetS,omitempty"`
 	// ReportSave puts the mount in the heartbeat's volSave list (its dirty
@@ -152,22 +153,34 @@ type Policy struct {
 	ReportSave bool `json:"reportSave,omitempty"`
 }
 
-// DefaultRpoTargetS is the bounded RPO of a writable mount whose policy
+// defaultRpoTargetS is the bounded RPO of a writable mount whose policy
 // names none (Policy.RpoTargetS zero): the host agent sets it from
 // PT_VOL_RPO_TARGET_S (0 turns the default off). It makes the bound hold for
 // every mount a host serves the moment the host rolls, not only for mounts
-// opened since.
-var DefaultRpoTargetS int64 = 60
+// opened since. Atomic: every stats call (heartbeats, reports, the commit
+// loop's rpoCheck) reads it while the agent may set it.
+var defaultRpoTargetS atomic.Int64
+
+func init() { defaultRpoTargetS.Store(60) }
+
+// SetDefaultRpoTargetS sets the host's default bounded RPO (seconds; 0: off).
+func SetDefaultRpoTargetS(s int64) { defaultRpoTargetS.Store(max(s, 0)) }
+
+// DefaultRpoTargetS is the host's default bounded RPO (seconds; 0: off).
+func DefaultRpoTargetS() int64 { return defaultRpoTargetS.Load() }
 
 // rpoTarget is the mount's bounded RPO in seconds (0: none).
-func (p Policy) rpoTarget() int64 {
+func (p Policy) rpoTarget() int64 { return p.rpoTargetWith(defaultRpoTargetS.Load()) }
+
+// rpoTargetWith is rpoTarget with the host default def.
+func (p Policy) rpoTargetWith(def int64) int64 {
 	switch {
 	case p.RpoTargetS > 0:
 		return p.RpoTargetS
 	case p.RpoTargetS < 0:
 		return 0
 	}
-	return max(DefaultRpoTargetS, 0)
+	return max(def, 0)
 }
 
 // Flush durability levels (Policy.Durability).

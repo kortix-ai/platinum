@@ -15,7 +15,7 @@ import (
 // The host default would give those policies a 60 s bound; it is set here
 // to off, and every M0 test below names its target itself.
 func TestMain(m *testing.M) {
-	DefaultRpoTargetS = 0
+	SetDefaultRpoTargetS(0)
 	os.Exit(m.Run())
 }
 
@@ -72,19 +72,18 @@ func TestRpoRateIsProportional(t *testing.T) {
 // The policy's target: its own, the host default for a policy from before
 // M0, and off when the control plane says off.
 func TestRpoTargetDefaultAndOptOut(t *testing.T) {
-	defer func(d int64) { DefaultRpoTargetS = d }(DefaultRpoTargetS)
-	DefaultRpoTargetS = 60
-	if got := (Policy{}).rpoTarget(); got != 60 {
+	// rpoTargetWith, not the host default: other tests' background reports
+	// read that while this runs.
+	if got := (Policy{}).rpoTargetWith(60); got != 60 {
 		t.Fatalf("a policy without a target on a host with the default: %d, want 60", got)
 	}
-	if got := (Policy{RpoTargetS: 30}).rpoTarget(); got != 30 {
+	if got := (Policy{RpoTargetS: 30}).rpoTargetWith(60); got != 30 {
 		t.Fatalf("its own target: %d, want 30", got)
 	}
-	if got := (Policy{RpoTargetS: -1}).rpoTarget(); got != 0 {
+	if got := (Policy{RpoTargetS: -1}).rpoTargetWith(60); got != 0 {
 		t.Fatalf("the org's off switch: %d, want 0", got)
 	}
-	DefaultRpoTargetS = 0
-	if got := (Policy{}).rpoTarget(); got != 0 {
+	if got := (Policy{}).rpoTargetWith(0); got != 0 {
 		t.Fatalf("PT_VOL_RPO_TARGET_S=0: %d, want 0", got)
 	}
 	if got := rpoCutAfter(60); got != 15*time.Second {
