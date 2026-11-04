@@ -32,6 +32,8 @@ package main
 
 import (
 	"fmt"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,6 +41,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -302,4 +305,37 @@ func agentOwnsSandbox(sandboxID string) bool {
 	_, ok := vms[sandboxID]
 	vmsMu.Unlock()
 	return ok || isPendingRecovery(sandboxID)
+}
+
+// ── never depend on the control plane's rollout order ─────────────────────
+//
+// The heartbeat parser is strict: a key it does not know rejects the whole
+// beat with a 400, and a host whose beats are rejected ages to `lost`. A CP
+// older than chStuckExits (one rolled back below it) would do that to every
+// host that has a stuck exit to report. So a beat that carried chStuckExits
+// and got a 400 is sent again at once without it, and the field is not sent
+// again for the life of this process. wedgedSandboxes, which every CP knows,
+// still lists the box, so /start still relocates or refuses it.
+
+// chStuckExitsRefused: a CP refused a beat that carried chStuckExits.
+var chStuckExitsRefused atomic.Bool
+
+// heartbeatPost sends one beat; a test stands in a CP.
+var heartbeatPost = postJSON
+
+// postHeartbeat is heartbeatPost with the one-time fallback above. One resend
+// at most: never a loop.
+func postHeartbeat(path string, body map[string]any, out any) error {
+	err := heartbeatPost(path, body, out)
+	if err == nil || !isHTTPStatus(err, http.StatusBadRequest) {
+		return err
+	}
+	if _, carried := body["chStuckExits"]; !carried {
+		return err
+	}
+	delete(body, "chStuckExits")
+	if !chStuckExitsRefused.Swap(true) {
+		log.Printf("[ch-stuck] the control plane refused a heartbeat carrying chStuckExits (%v): resending without it, and not sending it again until this agent restarts; wedgedSandboxes still lists the boxes", err)
+	}
+	return heartbeatPost(path, body, out)
 }

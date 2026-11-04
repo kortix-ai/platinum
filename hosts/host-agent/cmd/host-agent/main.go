@@ -1799,7 +1799,7 @@ func heartbeatLoop(ctx context.Context) {
 		body["wedgedSandboxes"] = wedgedSandboxIDs()
 		// Every CH that has not finished exiting a minute after it was killed
 		// (ch_stuck_exit.go), with what it waits on. Only when there is one.
-		if stuck := chStuckExitsReport(); len(stuck) > 0 {
+		if stuck := chStuckExitsReport(); len(stuck) > 0 && !chStuckExitsRefused.Load() {
 			body["chStuckExits"] = stuck
 		}
 		// Observed data-disk capacity. hosts.disk_allocated_gb is what the
@@ -2225,7 +2225,7 @@ func heartbeatLoop(ctx context.Context) {
 		if buildMs > 10_000 {
 			log.Printf("[host-agent] WARN heartbeat took %dms to build (tick %d): a probe is stalling the beat", buildMs, tick)
 		}
-		if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+		if err := postHeartbeat(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 			// A silently dropped heartbeat is indistinguishable from a
 			// healthy agent: the loop keeps ticking, the process keeps
 			// logging everything else, and the only symptom is the host
