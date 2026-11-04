@@ -71,7 +71,8 @@ fn storm(b: &DevBox) -> bool {
         .into_iter()
         .flatten()
         .filter_map(|d| d.warning.as_ref())
-        .any(|w| w.detail.as_deref().unwrap_or(&w.message).to_lowercase().contains("frozen") || w.detail.as_deref().unwrap_or("").to_lowercase().contains("thaw"))
+        .map(|w| w.detail.as_deref().unwrap_or(&w.message).to_lowercase())
+        .any(|d| ["frozen", "thaw", "writing hard", "writing_hard", "writes faster than its device"].iter().any(|k| d.contains(k)))
 }
 
 /// The line `ptxp status` shows for a box that does not answer, is being
