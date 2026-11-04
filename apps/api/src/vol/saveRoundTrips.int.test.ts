@@ -36,6 +36,7 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
+  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_meta WHERE volume_id = ${v}`;
@@ -187,7 +188,6 @@ dbTest('a claim and a report that run out of time answer nothing and keep nothin
   // The gone pack's row is still there, and the report recorded nothing.
   expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c[0]!}`)[0]!.n).toBe(1);
   expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c[1]!}`)[0]!.n).toBe(0);
-  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
 });
 
 // ── the catalog calls carry their authority check in their own statements ──
@@ -239,11 +239,9 @@ dbTest('a host that does not serve the volume is refused, and its call changes n
     await pg`UPDATE volumes SET vol_format = 1 WHERE id = ${v.id}`;
     expect((await hostClaimChunks(gatewayId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(409);
     await pg`UPDATE volumes SET vol_format = 2 WHERE id = ${v.id}`;
-    await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
     // A volume that does not exist.
     expect((await hostClaimChunks(hostId, { volumeId: 'vol_nope', upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(404);
     await chunksStored(orgId, 'vc_unserved_direct', [refOf(keep, pack)]);
-    await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
   } finally {
     await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
     await pg`DELETE FROM hosts WHERE id = ${stranger}`;
