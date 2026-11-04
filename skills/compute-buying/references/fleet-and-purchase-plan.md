@@ -1,20 +1,30 @@
-# Fleet and purchase plan (as of 2026-11-03)
+# Fleet and purchase plan (as of 2026-11-04)
 
 The current prod fleet, what to buy next and why, and every open item from the 2026-11-02/03 capacity work. Update this file when a host is bought, onboarded or retired.
 
-## Prod fleet today (7 hosts)
+## Prod fleet today (8 hosts)
 
 | Region / pool | Hosts | Vendor, location | SKU / CPU | Per host | Cost per host |
 |---|---|---|---|---|---|
 | eu-west `general` | 5 | Scaleway Elastic Metal, **Amsterdam AMS-2 (`nl-ams-2`)**, IPs `51.158.248.121/.122/.124/.125/.126` | EM-I520E-NVMe, AMD EPYC 8434P 48c (Siena, family `amd-siena-eu-west`) | 240 vCPU, 384 GB, 2×3.84 TB NVMe | list EUR 569.99/month + 569.99 setup; one host records EUR 0.83/h (~606), the other four record nothing. Check the invoice. |
+| eu-west `general` | 1 (node-7, 2026-11-04) | Scaleway Elastic Metal, `nl-ams-2`, `51.158.248.138`, private `172.16.4.14`, server `1c1f287b-8eab-4d31-9a7c-cbabcfdb7cf6`, host `host_3V62TN4D1X5QXRK6DV9J344972` | EM-I620E-NVMe, AMD EPYC 8534P 64c (Siena, `amd-siena-eu-west`), Dell PowerEdge C6615 | 320 vCPU, 566 GB, 2×3.84 TB NVMe (6.9 TB `pt-data`) | EUR 679.99/month + 679.99 setup, monthly |
 | eu-west `fast` | 1 | Redfox Cloud (AS212853), `45.81.254.124`, hostname `rfc-i22` | AMD Ryzen 9 9950X 16c (Zen 5 desktop), custom 186 GB | 80 vCPU, 186 GB, 1.7 TB | not recorded; Redfox's public 9950X tops out at 128 GB (EUR 218.99). Custom build, probably on the VULCAN owner's account. |
 | us-east `general` | 1 | Hivelocity | 32 cores | 160 vCPU, 512 GB, 7.5 TB | not recorded |
 
-Totals: 288 physical cores, 1,440 sellable vCPU, ~2.6 TB RAM (3,431 GB allocatable at the ratios), ~44 TB NVMe. The control plane (`pt-cp`, `51.158.243.127`) is in Amsterdam too.
+Totals: 352 physical cores, 1,760 sellable vCPU, ~3.2 TB RAM, ~51 TB NVMe. eu-west placeable supply after node-7 (capacity plan 2026-11-04 03:41 UTC): general 1,520 vCPU / 3,188 GB, fast 80 vCPU / 326 GB, total 1,600 vCPU / 3,514 GB; `hosts_to_buy` general = 0. The control plane (`pt-cp`, `51.158.243.127`) is in Amsterdam too.
 
 `eu-west` lists the datacenter codes `eu-west`, `fr-par`, `nl-ams` (`apps/api/src/regionsDefault.ts`); the prod cluster is `nl-ams` (Scaleway AMS-2). Paris (`fr-par`) was the old EU dev box.
 
-## Next buy: 1× Scaleway EM-I620E-NVMe in `nl-ams-1` (decided 2026-11-03, NOT ordered yet)
+## Bought 2026-11-04: node-7 (EM-I620E-NVMe, `nl-ams-2`)
+
+- Ordered 01:08 UTC by an agent with Marko's approval, into the prod project `fb547a3d-7fd0-43a3-9180-092c502060c9`; it was the last unit in `nl-ams-2` (a second order answered "Server stock is empty").
+- Schedulable 03:40 UTC. The full procedure and its pitfalls: `references/scaleway-host-onboarding.md`.
+- Stock on 2026-11-04: EM-I520E empty in all 9 zones; EM-I620E empty in `nl-ams-2` after the order. `fr-par-2` reported `low` but every order answered `400 No server available` (an agent retried every 5 min for 12 h, approved hash `f75846c5c904`). The stock feed lags reality.
+- Org caps after node-7 (`limits.org_overrides`, share `limits.org_max_fleet_share_pct` = 55): Kortix 864 vCPU / 1,920 GB, Kortix Dev 224 / 512 GB, VULCAN 160 / 480 GB, Kubet 32 / 96 GB. Sum 1,280 vCPU / 3,008 GB against supply 1,600 / 3,514: about one host of slack. Rollback of the 11-04 changes: share 40, VULCAN 384 / 1,048,576 MB, unset the other three.
+- 14-day eu-west RAM demand (2026-11-04): p50 632, p95 1,381, p99 1,980, peak 2,824 GB; vCPU peak 1,010.
+- `cm.ts` scans 5 Scaleway zones and misses `nl-ams-2`; it reported no stock there while the API showed it. Query `/baremetal/v1/zones/<zone>/offers` directly until it is fixed.
+
+## Earlier plan (2026-11-03): 1× Scaleway EM-I620E-NVMe in `nl-ams-1` (superseded by node-7) (decided 2026-11-03, NOT ordered yet)
 
 - **What:** EM-I620E-NVMe, AMD EPYC 8534P 64c (Siena, same family as the fleet, so stopped sandboxes resume and migrate across), 576 GB DDR5, 2×3.84 TB NVMe. EUR 679.99/month + EUR 679.99 setup (one month), monthly billing, about EUR 22.40/day.
 - **Why this SKU:** EUR 2.12/slot against 2.37 for our EM-I520E (11% cheaper per slot, 20% cheaper per GB RAM); EM-I520E is out of stock in every zone on 2026-11-03.

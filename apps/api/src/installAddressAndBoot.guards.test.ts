@@ -67,6 +67,27 @@ test('HOST_IP reaches the cert SAN, registration and host.env — and nothing ch
   expect(envAppend).toBeLessThan(INSTALL.indexOf('chmod 0600 /etc/platinum/host.env'));
 });
 
+test('an operator-exported PT_INTERNAL_IP lands in host.env, so registration matches the cert SAN', () => {
+  const start = INSTALL.indexOf(String.raw`if [ -n "\$PT_HOST_IP" ]; then
+  printf 'PUBLIC_IP=`);
+  const end = INSTALL.indexOf('chmod 0600 /etc/platinum/host.env');
+  expect(start).toBeGreaterThan(-1);
+  // Render the block as bash sees it, then run it against a temp host.env.
+  const block = INSTALL.slice(start, end).replace(/\\\$/g, '$').replace(/\\\\n/g, '\\n');
+  const run = (env: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'hostenv-'));
+    const file = join(dir, 'host.env');
+    writeFileSync(file, '');
+    Bun.spawnSync(['bash', '-c', block.replaceAll('/etc/platinum/host.env', file)], { env: { PATH: process.env.PATH ?? '', ...env } });
+    const out = readFileSync(file, 'utf8');
+    rmSync(dir, { recursive: true, force: true });
+    return out;
+  };
+  expect(run({ PT_HOST_IP: '', PT_INTERNAL_IP: '172.16.4.14' })).toBe('PT_INTERNAL_IP=172.16.4.14\n');
+  expect(run({ PT_HOST_IP: '100.64.0.7', PT_INTERNAL_IP: '172.16.4.14' })).toBe('PUBLIC_IP=100.64.0.7\nPT_INTERNAL_IP=100.64.0.7\n');
+  expect(run({ PT_HOST_IP: '' })).toBe('');
+});
+
 test('the /boot preflight runs before the first apt-get of the one-command installer', () => {
   const body = INSTALL.slice(INSTALL.indexOf('const body = `'));
   const stageAt = body.indexOf('stage "0b/10 /boot space preflight"');

@@ -1159,6 +1159,11 @@ ${vsockEnv}EOF
 # of auto-detecting (PUBLIC_IP), and the CP dials :18048 on it (PT_INTERNAL_IP).
 if [ -n "\$PT_HOST_IP" ]; then
   printf 'PUBLIC_IP=%s\\nPT_INTERNAL_IP=%s\\n' "\$PT_HOST_IP" "\$PT_HOST_IP" >> /etc/platinum/host.env
+# An operator-exported PT_INTERNAL_IP (a private network next to the public IP)
+# is already in the :18048 cert SAN; without it here the host registers with no
+# internal_ip and the CP rejects that cert (node-7, 2026-11-04).
+elif [ -n "\${PT_INTERNAL_IP:-}" ]; then
+  printf 'PT_INTERNAL_IP=%s\\n' "\$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
 chmod 0600 /etc/platinum/host.env
 umask 022
