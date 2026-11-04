@@ -2686,3 +2686,18 @@ fn a_command_in_the_link_log_keeps_its_secrets_out() {
     let long = "x ".repeat(400);
     assert_eq!(answer::command_for_log(&long).chars().count(), 300);
 }
+
+#[tokio::test]
+async fn exec_runs_in_the_users_login_shell() {
+    let h = home();
+    let sh = answer::login_shell();
+    assert!(sh.is_absolute() && sh.exists(), "{}", sh.display());
+    let p = policy(&["~"], false, true);
+    let r = answer::answer(&p, &req(Op::Exec, json!({ "cmd": "echo \"$0|$PT_LOCAL\"" })), &PortMap::new(), &h.path).await.unwrap();
+    let out = r["stdout"].as_str().unwrap().trim().to_string();
+    let (zero, local) = out.split_once('|').unwrap();
+    // A login shell names itself `-zsh` or `zsh` (or the full path).
+    let name = sh.file_name().unwrap().to_str().unwrap();
+    assert!(zero.trim_start_matches('-').ends_with(name), "{out} vs {}", sh.display());
+    assert_eq!(local, "1", "the window hook stays out of a command run here");
+}

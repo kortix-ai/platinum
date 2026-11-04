@@ -1369,8 +1369,10 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   `{ "files": ["~"], "write": true, "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": true, "paste_images": true, "exec": true, "rev": 2 }`.
   `clipboard` is box → this computer (`copy`); `paste` (this computer's
   clipboard text read by a box) and `paste_images` (an image, as PNG) show a
-  notification here on every read. `exec` runs `/bin/sh -lc <cmd>` in the
-  home (or `--cwd` under `files`); every command is one line in
+  notification here on every read. `exec` runs `<login shell> -lc <cmd>` (the
+  account's shell, so Homebrew's and mise's PATH from its profile apply;
+  `PT_LOCAL=1` keeps the window hook out) in the home (or `--cwd` under
+  `files`), each word of `ptxp local exec -- a 'b c'` quoted as given; every command is one line in
   `link-<box>.log` (`NAME=value` words and secret-named flags elided; a box
   sends no environment), and the first one on a computer shows a
   notification saying so. The user's opt-outs are `--deny-exec`,

@@ -557,8 +557,13 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 }
                 None => home.to_path_buf(),
             };
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-lc").arg(arg(a, "cmd").unwrap_or("")).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+            // The user's login shell, as a new terminal tab has it: Homebrew,
+            // mise and the like put their CLIs on PATH in its profile, which
+            // `/bin/sh -l` never reads (gh, supabase, brew were "not found"
+            // when the link started outside a terminal). PT_LOCAL keeps the
+            // window hook in an rc file from sending it back to a box.
+            let mut cmd = Command::new(login_shell());
+            cmd.arg("-lc").arg(arg(a, "cmd").unwrap_or("")).env("PT_LOCAL", "1").current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
             let out = tokio::time::timeout(EXEC_TIMEOUT, cmd.output())
                 .await
                 .map_err(|_| "the command ran over 14 minutes and was stopped".to_string())?
@@ -570,6 +575,24 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             }))
         }
     }
+}
+
+/// The shell `ptxp local exec` runs a command in: this user's login shell
+/// (the account's, else `$SHELL`) when it is an executable absolute path,
+/// else `/bin/sh`.
+pub fn login_shell() -> PathBuf {
+    let ok = |p: &Path| p.is_absolute() && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    // SAFETY: getpwuid returns a pointer into static storage or NULL; the
+    // shell string is copied out at once, before any other passwd call.
+    let account = unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned()))
+        }
+    };
+    account.into_iter().chain(std::env::var_os("SHELL").map(PathBuf::from)).find(|p| ok(p)).unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
 /// A box's command as the link's log shows it: one line, at most 300

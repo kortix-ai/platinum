@@ -244,9 +244,10 @@ retry. `ptxp local info` shows what is on.
 - An image the user copied (Ctrl+V in Claude Code) comes from their local
   computer's clipboard: `xclip` and `wl-paste` here read it.
 - `echo text | ptxp local copy`, `ptxp local paste`, `ptxp local notify
-  "done"` (when a long job ends).
-- `ptxp local exec [--cwd ~/app] -- <cmd>` runs a command there: its own
-  CLIs (`docker`, `supabase`, `gh`), e.g. `ptxp local exec -- supabase stop`.
+  "done"` (when a long job ends; `notify-send` here does the same).
+- `ptxp local exec [--cwd ~/app] -- <cmd>` runs a command there in the
+  user's login shell (their PATH): its `docker`, `supabase`, `gh`, e.g.
+  `ptxp local exec -- supabase stop`.
 
 ## Move a project (on the user's local computer)
 

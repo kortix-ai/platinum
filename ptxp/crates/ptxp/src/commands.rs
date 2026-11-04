@@ -2222,19 +2222,25 @@ async fn move_secret(g: &Global, a: MoveSecretArgs) -> anyhow::Result<i32> {
 async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::wake(&c, boxes::must(&c, Some(name)).await?).await?;
-    // One argument is a script; several are a command line (each word as given).
-    let script = if command.len() == 1 { command[0].clone() } else { command.iter().map(|w| if w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) { w.clone() } else { exec::sh_quote(w) }).collect::<Vec<_>>().join(" ") };
+    let script = command_line(command);
+    // Both streams arrive here line by line, as they are written; the
+    // result's stderr is the same lines again, so it is not printed twice.
     let print = |l: &str| {
         let _ = out(&format!("{l}\n"));
     };
     let r = exec::run_long(&c, &b, &exec::as_dev(&script), &print, Duration::from_secs(6 * 3600)).await?;
-    if !r.stderr.is_empty() {
-        eprint!("{}", r.stderr);
-        if !r.stderr.ends_with('\n') {
-            eprintln!();
-        }
-    }
     Ok(r.code)
+}
+
+/// The shell line for `ptxp exec … -- <command…>` and `ptxp local exec --
+/// <command…>`: one argument is a script as it is; several are a command
+/// line, each word quoted as given (`zsh -lc 'supabase stop'` stays three
+/// words, a path with spaces one).
+pub fn command_line(command: &[String]) -> String {
+    if command.len() == 1 {
+        return command[0].clone();
+    }
+    command.iter().map(|w| if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) { w.clone() } else { exec::sh_quote(w) }).collect::<Vec<_>>().join(" ")
 }
 
 // ── link ─────────────────────────────────────────────────────────────────────
@@ -2460,7 +2466,7 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::Url { port } => return crate::ports_cmd::local_url(port).await,
         LocalCmd::Share { port, ttl } => return crate::ports_cmd::local_share(g, port, ttl.as_deref()).await,
         LocalCmd::Exec { cwd, command } => {
-            let r = l::exec(&command.join(" "), cwd.as_deref()).await?;
+            let r = l::exec(&command_line(&command), cwd.as_deref()).await?;
             out(&r.stdout)?;
             eprint!("{}", r.stderr);
             return Ok(r.code);
@@ -2476,6 +2482,7 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         LocalCmd::Xclip { args } => return shim_out(ptxp_link::shims::xclip(&shim_args(args)).await),
         LocalCmd::WlPaste { args } => return shim_out(ptxp_link::shims::wl_paste(&shim_args(args)).await),
         LocalCmd::WlCopy { args } => return shim_out(ptxp_link::shims::wl_copy(&shim_args(args)).await),
+        LocalCmd::NotifySend { args } => return shim_out(ptxp_link::shims::notify_send(&shim_args(args)).await),
     }
     Ok(0)
 }
@@ -3128,6 +3135,18 @@ async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ptxp local exec -- zsh -lc 'supabase stop'` ran `zsh -lc supabase stop`:
+    /// the words were joined unquoted. Each word now reaches the shell as given.
+    #[test]
+    fn a_command_line_keeps_each_word() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::command_line(&w(&["supabase stop --all"])), "supabase stop --all", "one argument is a script");
+        assert_eq!(super::command_line(&w(&["zsh", "-lc", "supabase stop"])), "zsh -lc 'supabase stop'");
+        assert_eq!(super::command_line(&w(&["ls", "/tmp/a b", "it's", ""])), "ls '/tmp/a b' 'it'\\''s' ''");
+        let out = std::process::Command::new("sh").arg("-c").arg(super::command_line(&w(&["printf", "%s|", "a b", "c"]))).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|c|");
+    }
 
     #[test]
     fn status_warns_when_the_box_runs_an_older_ptxp() {

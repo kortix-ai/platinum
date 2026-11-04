@@ -833,6 +833,12 @@ pub enum LocalCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// (box setup's notify-send) a notification on the local computer
+    #[command(hide = true, name = "notify-send")]
+    NotifySend {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
