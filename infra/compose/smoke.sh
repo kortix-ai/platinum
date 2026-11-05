@@ -86,8 +86,8 @@ bash -n "$WORK/install.sh" || fail "served install.sh does not parse"
 echo "smoke: /install.sh served and parses"
 
 HDRS="$WORK/bundle.h"
-curl -fsS -D "$HDRS" -H "Authorization: Bearer $HTOK" "$API/install/source.tar.gz" -o "$WORK/bundle.tgz" \
-  || fail "/install/source.tar.gz"
+curl -fsS -D "$HDRS" -H "Authorization: Bearer $HTOK" -H "X-Platinum-Expected-Version: $SRC_VERSION" \
+  "$API/install/source.tar.gz" -o "$WORK/bundle.tgz" || fail "/install/source.tar.gz"
 BUNDLE_VERSION="$(awk -F': ' 'tolower($1)=="x-platinum-version"{gsub("\r","",$2); print $2}' "$HDRS")"
 [ "$BUNDLE_VERSION" = "$SRC_VERSION" ] || fail "bundle version $BUNDLE_VERSION != server $SRC_VERSION"
 mkdir -p "$WORK/bundle" && tar -xzf "$WORK/bundle.tgz" -C "$WORK/bundle"
