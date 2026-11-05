@@ -132,9 +132,6 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
   const ended = promo.status === 'ended';
   const scheduled = promo.status === 'scheduled';
   const struck = step.kind === 'claimed';
-  // What the credit buys, only where the sum is true: the free pools (4 vCPU, 8 GB,
-  // 40 GB) running flat out for 7 days cost ~$37 at list price.
-  const week = promo.credit_ttl_seconds === 604_800 && promo.credit_usd >= 37;
 
   return (
     <>
@@ -142,10 +139,7 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
 
       <div className="pt-claim-copy">
         <h1 className="tabular-nums">{usd(promo.credit_usd)} of compute,<br />on us.</h1>
-        <p className="pt-claim-sub">
-          {week ? 'Small, powerful computers for AI agents. Run four sandboxes around the clock for a week.'
-            : `Small, powerful computers for AI agents.${life ? ` The credit is yours for ${life} once you claim it.` : ''}`}
-        </p>
+        <p className="pt-claim-sub">Small, powerful computers for AI agents.</p>
 
         <div className="pt-claim-act" aria-live="polite">
           {ended ? (
