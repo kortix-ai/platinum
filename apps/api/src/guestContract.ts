@@ -36,7 +36,9 @@
 // 4 (2026-11-04): /tmp is mounted without discard and trimmed hourly. Its
 // discards reached / as punch holes that skip freeze protection, writing into
 // / while vold held it frozen for a commit (prod main2, ext4 WARNING).
-export const GUEST_CONTRACT = 4;
+// 5 (2026-11-05): pt-init prefetches the in-VM agent during guest preparation;
+// rebuild default templates so they receive the updated boot path.
+export const GUEST_CONTRACT = 5;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
@@ -61,7 +63,7 @@ export const GUEST_CONTRACT = 4;
  *  templates.inline_guest_contract on a bump rebuilds every org's default
  *  template. Named templates get it on their next build; default templates get
  *  it with the next real GUEST_CONTRACT bump. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '99e5e50a4ebf3969584f9939b22338ae5effa9d2e0ac5939b20117d6288bbed4';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '6377342edcf34c34883bb50049bbeb6806071c634532e5942e3518ca39378eb6';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
