@@ -13,6 +13,8 @@
 # everything where a checkout has it (repo root = /app):
 #   /app/dist/host-agent, /app/dist/invm-agent   statically linked linux/amd64
 #       agents served to new sandbox hosts by GET /install/source.tar.gz
+#   /app/dist/pt-volfs, /app/dist/pt-ka          the volume helper and the guest
+#       keepalive, in the same bundle
 #   /app/dist/vmlinux, /app/dist/modules-<kver>.tar.zst   the fleet guest kernel
 #       (stage 2), shipped in the same bundle so every host stages the same one
 #   /app/infra, /app/apps/edge                   host side of the bundle
@@ -28,7 +30,7 @@ ARG BUN_VERSION=1.4.2
 ARG GO_VERSION=1.26.10
 
 # ── 1. Go agents (shipped to sandbox hosts, never run in this container) ─────
-FROM golang:${GO_VERSION}-bookworm AS agents
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS agents
 # Must equal the control plane's PT_SOURCE_VERSION, in the exact form
 # git:<12 hex>: the server serves the host bundle only when the agent carries
 # that stamp, and the host installer checks it again after download.
@@ -42,10 +44,24 @@ RUN --mount=type=cache,target=/root/go/pkg/mod \
     (cd hosts/invm-agent && go mod download)
 COPY hosts/host-agent hosts/host-agent
 COPY hosts/invm-agent hosts/invm-agent
+COPY hosts/pt-ka hosts/pt-ka
 RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     mkdir -p /out && \
     (cd hosts/host-agent && go build -trimpath -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/host-agent ./cmd/host-agent) && \
-    (cd hosts/invm-agent && go build -trimpath -ldflags="-s -w" -o /out/invm-agent ./cmd/invm-agent)
+    (cd hosts/invm-agent && go build -trimpath -ldflags="-s -w" -o /out/invm-agent ./cmd/invm-agent) && \
+    (cd hosts/pt-ka && go build -trimpath -ldflags="-s -w" -o /out/pt-ka .)
+
+# ── 1b. pt-volfs, the volume helper (C, libext2fs linked statically) ─────────
+# Shipped to sandbox hosts; a host without it takes no sandboxes with volumes.
+# Debian trixie: it needs libext2fs >= 1.47.2 (ext2fs_set_dtime), which Ubuntu
+# 24.04 does not have. Static, so it runs on any amd64 host.
+FROM --platform=linux/amd64 debian:trixie-slim AS volfs
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc make libc6-dev libext2fs-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY hosts/host-agent/cmd/pt-volfs/main.c hosts/host-agent/cmd/pt-volfs/Makefile ./
+RUN make -s OUT=/out/pt-volfs && /out/pt-volfs --version
 
 # ── 2. Fleet guest kernel (shipped to sandbox hosts, never run here) ─────────
 # One pinned Ubuntu generic kernel for every guest. Without it each host stages
@@ -127,10 +143,11 @@ COPY --chown=root:root apps/api /app/apps/api
 # Host side of the install bundle; never run in this container.
 COPY --chown=root:root infra /app/infra
 COPY --chown=root:root apps/edge /app/apps/edge
-COPY --from=agents --chown=root:root /out/host-agent /out/invm-agent /app/dist/
+COPY --from=agents --chown=root:root /out/host-agent /out/invm-agent /out/pt-ka /app/dist/
+COPY --from=volfs --chown=root:root /out/pt-volfs /app/dist/
 COPY --from=guest-kernel --chown=root:root /out/ /app/dist/
 
-RUN chmod 0755 /app/dist/host-agent /app/dist/invm-agent /app/infra/scripts/migrate-all.sh \
+RUN chmod 0755 /app/dist/host-agent /app/dist/invm-agent /app/dist/pt-ka /app/dist/pt-volfs /app/infra/scripts/migrate-all.sh \
  && install -d -o bun -g bun -m 0750 /var/lib/platinum
 
 ENV NODE_ENV=production \

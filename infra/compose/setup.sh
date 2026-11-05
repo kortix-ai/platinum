@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # Writes infra/compose/.env for the Platinum control plane.
 #
-#   ./setup.sh --domain api.example.com [--email you@example.com] [--sbx-domain sbx.example.com]
-#              [--console-domain app.example.com] [--private-ip 10.0.0.5] [--no-s3] [--force]
+#   ./setup.sh --domain api.example.com --version 1.2.3 [--email you@example.com]
+#              [--sbx-domain sbx.example.com] [--console-domain app.example.com]
+#              [--private-ip 10.0.0.5] [--no-s3] [--build] [--force]
+#
+# --version picks the published images (ghcr.io/kortix-ai/platinum-api and
+# platinum-web): a release such as 1.2.3, `edge` for the latest main build, or
+# sha-<12 hex> for one exact main commit. Both images always use the same one.
+# Defaults to the release a vX.Y.Z checkout is at, else the value already in .env.
+# --build builds both images from this checkout instead (docker-compose.build.yml);
+# --no-build goes back to the published images.
 #
 # Safe to re-run. Every secret is generated once and kept on later runs, so an
 # upgrade never rotates one. Flags you pass replace the matching setting; settings
@@ -10,12 +18,12 @@
 # itself (the API URLs from PT_DOMAIN, the Postgres and S3 addresses from
 # PT_PRIVATE_IP) are not written, which keeps .env short. --force regenerates
 # every secret: only for a fresh install, since a new POSTGRES_PASSWORD no longer
-# opens an existing database. PT_VERSION is set from the checkout's commit on
-# every run, so re-run this after pulling, before `docker compose up -d --build`.
+# opens an existing database. With --build, PT_VERSION is set from the checkout's
+# commit on every run, so re-run this after pulling, before `docker compose up -d --build`.
 set -euo pipefail
 
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -24,8 +32,8 @@ die() { echo "setup.sh: $*" >&2; exit 1; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${PT_ENV_FILE:-$HERE/.env}"
 
-DOMAIN="" EMAIL="" SBX_DOMAIN="" CONSOLE_DOMAIN="" PRIVATE_IP="" VERSION=""
-SERVER_IMAGE="" SET_IMAGE=0 SET_SBX=0 SET_CONSOLE=0 NO_S3=0 FORCE=0 QUIET=0
+DOMAIN="" EMAIL="" SBX_DOMAIN="" CONSOLE_DOMAIN="" PRIVATE_IP="" VERSION="" SOURCE_VERSION=""
+BUILD="" SET_SBX=0 SET_CONSOLE=0 NO_S3=0 FORCE=0 QUIET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="${2:?--domain needs a value}"; shift 2 ;;
@@ -34,7 +42,9 @@ while [ $# -gt 0 ]; do
     --console-domain) CONSOLE_DOMAIN="${2-}"; SET_CONSOLE=1; shift 2 ;;
     --private-ip) PRIVATE_IP="${2:?--private-ip needs a value}"; shift 2 ;;
     --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
-    --server-image) SERVER_IMAGE="${2-}"; SET_IMAGE=1; shift 2 ;;
+    --build) BUILD=1; shift ;;
+    --no-build) BUILD=0; shift ;;
+    --source-version) SOURCE_VERSION="${2:?--source-version needs a value}"; shift 2 ;;
     --no-s3) NO_S3=1; shift ;;
     --force) FORCE=1; shift ;;
     --quiet) QUIET=1; shift ;;
@@ -212,21 +222,47 @@ elif [ -z "$OLD_IP" ]; then
 fi
 PRIVATE_IP="$(env_get PT_PRIVATE_IP)"
 
-# The version stamped into the image and the host agent, as git:<12 hex>: the
-# server serves the host bundle only when the agent carries exactly this stamp,
-# and each build from a new commit shows up as a new agent_version on the hosts.
-if [ -z "$VERSION" ] && command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
-  VERSION="git:$(git -C "$HERE" rev-parse --short=12 HEAD)"
+# ── Images ────────────────────────────────────────────────────────────────
+# Build mode is remembered as COMPOSE_FILE, so plain `docker compose` commands
+# pick up docker-compose.build.yml with no -f flags.
+BUILD_FILES="docker-compose.yml:docker-compose.build.yml"
+if [ -z "$BUILD" ]; then
+  if [ "$(env_get COMPOSE_FILE)" = "$BUILD_FILES" ]; then BUILD=1; else BUILD=0; fi
 fi
-[ -z "$VERSION" ] || case "$VERSION" in
-  git:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-  *) die "--version: must be git:<12 hex digits> (got $VERSION)" ;;
-esac
-if [ -n "$VERSION" ]; then env_set PT_VERSION "$VERSION"
-elif [ -z "$(env_get PT_VERSION)" ]; then die "not a git checkout: pass --version git:<12 hex commit>"; fi
-
-if [ "$SET_IMAGE" = 1 ]; then
-  if [ -n "$SERVER_IMAGE" ]; then env_set PT_SERVER_IMAGE "$SERVER_IMAGE"; else env_del PT_SERVER_IMAGE; fi
+if [ "$BUILD" = 1 ]; then
+  env_set COMPOSE_FILE "$BUILD_FILES"
+  env_set PLATINUM_VERSION local
+  # The stamp for the image and its host agent, as git:<12 hex>: the server
+  # serves the host bundle only when the agent carries exactly this stamp.
+  if [ -z "$SOURCE_VERSION" ] && command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
+    SOURCE_VERSION="git:$(git -C "$HERE" rev-parse --short=12 HEAD)"
+  fi
+  [ -z "$SOURCE_VERSION" ] || case "$SOURCE_VERSION" in
+    git:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) die "--source-version: must be git:<12 hex digits> (got $SOURCE_VERSION)" ;;
+  esac
+  if [ -n "$SOURCE_VERSION" ]; then env_set PT_VERSION "$SOURCE_VERSION"
+  elif [ -z "$(env_get PT_VERSION)" ]; then die "not a git checkout: pass --source-version git:<12 hex commit>"; fi
+else
+  env_del COMPOSE_FILE
+  env_del PT_VERSION
+  if [ -z "$VERSION" ] && command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
+    t="$(git -C "$HERE" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    case "$t" in v[0-9]*.[0-9]*.[0-9]*) VERSION="${t#v}" ;; esac
+  fi
+  [ -n "$VERSION" ] || VERSION="$(env_get PLATINUM_VERSION)"
+  [ "$VERSION" != local ] || VERSION=""
+  [ -n "$VERSION" ] || die "--version is required: a release such as 1.2.3, or edge (see README.md)"
+  VERSION="${VERSION#v}"
+  # A release number is checked strictly; anything else must be a valid image
+  # tag (edge, sha-<12 hex>, or your own build pushed to a mirror).
+  case "$VERSION" in
+    [0-9]*) printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              || die "--version: not a release number (X.Y.Z): $VERSION" ;;
+    *) printf '%s' "$VERSION" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' \
+              || die "--version: not an image tag: $VERSION" ;;
+  esac
+  env_set PLATINUM_VERSION "$VERSION"
 fi
 
 set_if_absent PT_PRODUCTION 1
@@ -293,7 +329,13 @@ say "  domain:     $DOMAIN"
 say "  previews:   $(or_else PT_SBX_DOMAIN '(off: pass --sbx-domain)')"
 say "  console:    $(or_else PT_CONSOLE_DOMAIN '(off: pass --console-domain)')"
 say "  private IP: $PRIVATE_IP${IP_NOTE:+ ($IP_NOTE)}"
-say "  version:    $(env_get PT_VERSION)"
+if [ "$BUILD" = 1 ]; then
+  say "  images:     built from this checkout ($(env_get PT_VERSION))"
+else
+  say "  images:     $(or_else PT_API_IMAGE ghcr.io/kortix-ai/platinum-api), $(or_else PT_WEB_IMAGE ghcr.io/kortix-ai/platinum-web) at :$(env_get PLATINUM_VERSION)"
+  printf '%s' "$(env_get PLATINUM_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+    || say "              (not a pinned release: pass --version X.Y.Z for production)"
+fi
 say "  profiles:   $(or_else COMPOSE_PROFILES '(none)')"
 [ -z "$GENERATED" ] || say "  generated:  ${GENERATED# }"
 [ -z "$KEPT" ] || say "  kept:       ${KEPT# }"

@@ -5,8 +5,12 @@
 # /install.sh (mint a bootstrap token with the admin API first).
 #
 #   cd infra/compose
-#   ./setup.sh --domain api.example.com --email you@example.com   # writes .env
-#   docker compose up -d --build
+#   ./setup.sh --domain api.example.com --email you@example.com --version 1.2.3
+#   docker compose up -d
+#
+# The images are pulled from GHCR (ghcr.io/kortix-ai/platinum-api and
+# platinum-web), both at PLATINUM_VERSION. To build them from this checkout
+# instead, run setup.sh with --build (it adds docker-compose.build.yml).
 #
 # .env stays short: the API URLs default to https://$PT_DOMAIN, and the addresses
 # sandbox hosts use (Postgres, the bundled S3 store, the control-channel allowlist)
@@ -20,14 +24,9 @@
 name: platinum
 
 x-server-image: &server-image
-  image: ${PT_SERVER_IMAGE:-platinum-server:local}
-  build:
-    context: ../..
-    dockerfile: apps/api/Dockerfile
-    args:
-      # git:<12 hex>. The host agent in the image is stamped with it, and the
-      # server only serves the host bundle when the two match. setup.sh sets it.
-      VERSION: ${PT_VERSION:?run setup.sh (it sets PT_VERSION)}
+  # The image carries its own PT_SOURCE_VERSION (git:<12 hex>), the stamp its
+  # bundled host agent was built with, so the two can never disagree.
+  image: ${PT_API_IMAGE:-ghcr.io/kortix-ai/platinum-api}:${PLATINUM_VERSION:?run setup.sh (it sets PLATINUM_VERSION)}
 
 services:
   postgres:
@@ -73,7 +72,6 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-platinum}
       PORT: "3000"
-      PT_SOURCE_VERSION: ${PT_VERSION}
       # Derived unless set in .env (see env.example).
       PT_PUBLIC_API_URL: ${PT_PUBLIC_API_URL:-https://${PT_DOMAIN}}
       PT_AUTH_BASE_URL: ${PT_AUTH_BASE_URL:-${PT_PUBLIC_API_URL:-https://${PT_DOMAIN}}}
@@ -157,13 +155,10 @@ services:
 
   # Optional web console, with the `console` profile. Caddy serves it on
   # PT_CONSOLE_DOMAIN. The image reads the API URL from NEXT_PUBLIC_API_ORIGIN
-  # when it starts. The build needs about 2 GB of RAM.
+  # when it starts.
   console:
     profiles: ["console"]
-    image: ${PT_CONSOLE_IMAGE:-platinum-console:local}
-    build:
-      context: ../..
-      dockerfile: apps/web/Dockerfile
+    image: ${PT_WEB_IMAGE:-ghcr.io/kortix-ai/platinum-web}:${PLATINUM_VERSION:?run setup.sh (it sets PLATINUM_VERSION)}
     environment:
       NEXT_PUBLIC_API_ORIGIN: ${PT_PUBLIC_API_URL:-https://${PT_DOMAIN}}
     restart: unless-stopped

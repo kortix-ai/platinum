@@ -6,6 +6,7 @@
 !apps/edge
 !hosts/host-agent
 !hosts/invm-agent
+!hosts/pt-ka
 !packages/sdk-ts
 !packages/mcp
 !infra
