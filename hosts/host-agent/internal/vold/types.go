@@ -87,7 +87,11 @@ type Policy struct {
 	// blocks, volimg/chunked.go): its blocks are mostly recipes, so reads
 	// look for one first. Absent: the store guesses (either way both kinds
 	// read).
-	Format        int   `json:"format,omitempty"`
+	Format int `json:"format,omitempty"`
+	// DenseRecipes: every host a volume may move to reads recipes above 4096
+	// spans (heartbeat volRecipeSpansV), so a format 2 commit may cut git packs
+	// at entry boundaries. Absent, a commit's recipes stay within 4096 spans.
+	DenseRecipes  bool  `json:"denseRecipes,omitempty"`
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
 	L2            bool  `json:"l2"`
@@ -274,6 +278,12 @@ const VolCapability = 15
 // commits its changed blocks whole into packs, with a locator per changed
 // segment.
 const VolChunkV = 3
+
+// VolRecipeSpansV is the heartbeat's volRecipeSpansV: 1 once the host reads
+// recipes of up to 32768 spans (volimg.maxRecipeSpans). The control plane sends
+// Policy.DenseRecipes only while every host that can mount volumes advertises
+// it, so no host is handed a recipe it would reject.
+const VolRecipeSpansV = 1
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.
@@ -955,6 +965,9 @@ type ChunkedReq struct {
 	// Whole (format 3): each block is stored whole, one chunk, packed in
 	// block order; Files is not needed.
 	Whole bool
+	// DenseRecipes (Policy.DenseRecipes): the write may produce recipes above
+	// 4096 spans. False: it plans within that bound.
+	DenseRecipes bool
 	// ClaimBase: the write runs after the commit was acknowledged (a behind
 	// job), so the base commit no longer holds the packs the new recipes
 	// inherit from it. The writer claims each pack of a base recipe it

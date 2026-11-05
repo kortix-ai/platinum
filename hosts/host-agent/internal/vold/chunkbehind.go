@@ -131,11 +131,13 @@ type behindJob struct {
 	Blocks   []behindBlock `json:"blocks"`
 	// Dirty are the units the commit changed; AllDirty: they were too many
 	// to keep, so every unit of a changed block counts as changed.
-	Dirty    []Extent  `json:"dirty,omitempty"`
-	AllDirty bool      `json:"allDirty,omitempty"`
-	L2       bool      `json:"l2,omitempty"`
-	Format   int       `json:"format"`
-	QueuedAt time.Time `json:"queuedAt"`
+	Dirty    []Extent `json:"dirty,omitempty"`
+	AllDirty bool     `json:"allDirty,omitempty"`
+	L2       bool     `json:"l2,omitempty"`
+	Format   int      `json:"format"`
+	// DenseRecipes is the mount policy's at the time of the commit.
+	DenseRecipes bool      `json:"denseRecipes,omitempty"`
+	QueuedAt     time.Time `json:"queuedAt"`
 	// HasFiles: <commit>.files beside the job file holds the changed files.
 	HasFiles bool `json:"hasFiles,omitempty"`
 
@@ -429,7 +431,7 @@ func (p *behindPlan) release(d *Daemon, org string) {
 // before the epoch merges down: the changed units come from its bitmap.
 func (m *Mount) behindJobFor(st mountState, e *epoch, ref CommitRef, p *behindPlan, files []FileExtents) *behindJob {
 	j := &behindJob{Org: m.org(), VolumeID: st.VolumeID, MountID: st.MountID, Ref: ref, Blocks: p.pinned(),
-		L2: st.Policy.L2, Format: st.Policy.Format, QueuedAt: time.Now(), gate: &m.behind, Prepared: p.prepared}
+		L2: st.Policy.L2, Format: st.Policy.Format, DenseRecipes: st.Policy.DenseRecipes, QueuedAt: time.Now(), gate: &m.behind, Prepared: p.prepared}
 	if ex := e.dirtyExtents(); len(ex) <= behindMaxExtents {
 		j.Dirty = ex
 	} else {
@@ -646,7 +648,7 @@ func (d *Daemon) behindWrite(j *behindJob) (ChunkedResult, error) {
 		var werr error
 		res, werr = d.cfg.Chunks.WriteChunked(d.format(hctx, FormatChunked), ChunkedReq{
 			Org: j.Org, VolumeID: j.VolumeID, CommitID: j.Ref.CommitID,
-			Image: v, Dirty: dirty, Blocks: blocks, Base: bases, Files: j.Files, ClaimBase: true, Prepared: j.Prepared,
+			Image: v, Dirty: dirty, Blocks: blocks, Base: bases, Files: j.Files, ClaimBase: true, Prepared: j.Prepared, DenseRecipes: j.DenseRecipes,
 		})
 		return werr
 	})

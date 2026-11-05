@@ -70,7 +70,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete } from '../vol/mounts';
+import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
@@ -609,6 +609,9 @@ const HeartbeatBody = z.object({
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
+  // Recipes above 4096 spans (vol/denseRecipes.ts): 1 once the host reads them.
+  // Heartbeat-owned: the control plane lets mounts write them only while every host has it.
+  volRecipeSpansV: z.number().int().min(0).max(1_000_000).optional(),
   volL1Bytes: z.number().min(0).optional(),
   // The L1 cache's limit and the bytes in read/write overlays; placement
   // counts both as committed disk (scheduler.ts diskOverProvisionGate).
@@ -1955,7 +1958,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1969,6 +1972,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       else if (body.volV !== undefined) delete md.volChunkV;
       if (body.volConvertV !== undefined) md.volConvertV = body.volConvertV;
       else if (body.volV !== undefined) delete md.volConvertV;
+      if (body.volRecipeSpansV !== undefined) md.volRecipeSpansV = body.volRecipeSpansV;
+      else if (body.volV !== undefined) delete md.volRecipeSpansV;
       // Heartbeat-owned, and it must be able to go DOWN as well as up: a host
       // that stops advertising a runner has to stop attracting that runtime's
       // work. The merge below writes only what changed, so a stable value is a
@@ -5045,6 +5050,33 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ v: CLAIMED_IPS_VERSION, hash: set.hash, count: set.count, unchanged: true });
     }
     return c.json({ v: CLAIMED_IPS_VERSION, ...set });
+  })
+
+  // The caps of a create's guest, sent after its completion (host-agent
+  // volBootCapsAfterComplete). The completion used to wait for this guest RPC,
+  // on every create's critical path: prod 2026-11-05 node-5, guest ready to
+  // finished_at p50 53 ms for creates against 1-2 ms for stops, which carry no
+  // caps. Taken only for this host's own sandbox.create of this sandbox: the one
+  // boot the CP takes as evidence of a template's guest (capsEvidenceTemplate).
+  .post('/:id/sandboxes/:sbxId/guest-caps', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | { commandId?: unknown; guestCaps?: unknown };
+    const caps = body?.guestCaps;
+    if (!body || typeof body.commandId !== 'string' || !/^cmd_[A-Za-z0-9_]{1,80}$/.test(body.commandId)
+      || !Array.isArray(caps) || caps.length > 64 || caps.some((x) => typeof x !== 'string' || x.length > 64)) {
+      return c.json({ error: 'commandId and guestCaps (up to 64 strings) are required' }, 400);
+    }
+    const [cmd] = await db.select({ op: hostCommands.op }).from(hostCommands)
+      .where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId), eq(hostCommands.sandboxId, sbxId))).limit(1);
+    if (!cmd || cmd.op !== 'sandbox.create') {
+      return c.json({ error: 'no create of this sandbox by this host', code: 'not_a_create' }, 404);
+    }
+    await recordSandboxGuestCaps(sbxId, caps);
+    return c.json({ ok: true });
   })
 
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {

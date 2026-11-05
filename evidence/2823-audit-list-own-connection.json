@@ -1,0 +1,78 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "audit-list-own-connection",
+ "pr": 2823,
+ "commit": "8246e89dc86ca41b0aea5483634caadc852ee881",
+ "claim": "A page of /v1/audit no longer holds other requests' reads behind its count: slowest concurrent read 4009 ms on main, 28 ms with the change.",
+ "metrics": [
+  {
+   "name": "int: slowest concurrent read behind a stuck audit page (pool warm, saturated)",
+   "unit": "ms",
+   "before": 4009,
+   "after": 28,
+   "n": 16,
+   "where": "local",
+   "window": "2026-11-05T12:50Z/2026-11-05T12:58Z",
+   "source": "audit.list.int.test.ts isolation test, Postgres 16, pool max 8; before = gh/main audit.ts, after = this branch"
+  },
+  {
+   "name": "prod: Kortix GET /v1/sandboxes/:id held behind audit counts (before only)",
+   "unit": "ms",
+   "before": 5030,
+   "n": 9,
+   "where": "prod",
+   "window": "2026-11-05T12:32Z/2026-11-05T12:34Z",
+   "source": "CP journal: 9 GETs at 5030-5053 ms next to [db.hedge] re-sends at 5000 ms and [db.silent] on the audit count 5.5-6.2 s in; EXPLAIN ANALYZE of the count 5697 ms (14k heap pages)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "audit.list.int.test.ts::a stuck audit page does not hold other requests' reads behind it",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/audit.list.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "slowest concurrent read 4009 ms: reads were pipelined onto the connection running the stuck audit page"
+  },
+  {
+   "id": "audit.list.int.test.ts::a page cannot hold its connection past the deadline",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/audit.list.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the page waited on the lock until the 15 s test timeout"
+  },
+  {
+   "id": "audit.total.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/audit.total.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no auditTotal on main"
+  },
+  {
+   "id": "verify/giga/checks_deep_account.py::audit.page_bounded",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check audit.page_bounded",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Dev at main: FAIL no total_exact on an audit page (run 20261105T125954-891149)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "8246e89dc86ca41b0aea5483634caadc852ee881",
+   "result": "pass",
+   "detail": "audit.list int 5/5 (main 0/6); audit.total 4/4; audit-coverage + hostConfinement 68/68; tsc clean; unit runner 478 files, 4 unrelated failures (filesWatch env; 3 pass alone)",
+   "source": "local bun 1.4.2 + postgres:16"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod after-number",
+   "why": "measured after deploy: GET /v1/sandboxes/:id >5 s and [db.hedge] while audit pages run; the prod giga key is resource-scoped and cannot read /v1/audit, so the giga check runs on Dev"
+  }
+ ],
+ "rollback": "Revert the PR: audit pages run on the shared pool again with an uncapped count."
+}

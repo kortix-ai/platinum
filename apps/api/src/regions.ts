@@ -13,6 +13,7 @@
 // cycle) is the code fallback used when the key is unset or blanked to {}. Every
 // helper below reads the live map through the config cache (a cheap Map lookup)
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
+import { configuredPublicApiUrl } from './publicUrl';
 import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
 import { cfgJson, K } from './config';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
@@ -168,8 +169,9 @@ export function apiOriginForRegion(publicRegion: string | null | undefined): str
   // credentials) to the wrong environment after an otherwise successful create.
   // Regional mode retains its explicit map / apex contract: the node's public
   // URL may itself be regional and must not become the base for peer names.
-  if (process.env.PT_REGIONAL_API !== '1' && process.env.PT_PUBLIC_API_URL?.trim()) {
-    return new URL(process.env.PT_PUBLIC_API_URL.trim()).origin;
+  const configured = configuredPublicApiUrl()?.trim();
+  if (process.env.PT_REGIONAL_API !== '1' && configured) {
+    return new URL(configured).origin;
   }
   const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const scheme = process.env.PT_API_SCHEME ?? 'https';

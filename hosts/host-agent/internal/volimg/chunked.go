@@ -68,10 +68,15 @@ const (
 	FrameTarget = 256 << 10
 	// maxFrameRaw bounds a decoded frame.
 	maxFrameRaw = FrameTarget + MaxChunkRaw
-	// maxRecipeChunks bounds a decoded recipe's packs, chunks and spans: one
+	// maxRecipeChunks bounds a decoded recipe's packs and chunks: one
 	// per 256 bytes of the block, far above what FileCDC cuts (a span ends
 	// at a chunk cut or a 4 KiB unit) and still small.
 	maxRecipeChunks = BlockSize / 256
+	// maxRecipeSpans bounds a decoded recipe's spans: one per 32 bytes of
+	// the block. A git pack's ofs-delta entries each take two (packentry.go),
+	// and a block of small ones holds a few thousand; a block of pieces or
+	// file data stays under maxRecipeChunks.
+	maxRecipeSpans = BlockSize / 32
 )
 
 // ChunkRef locates one chunk: its sha, the frame that holds it (Stored
@@ -109,7 +114,7 @@ type Recipe struct {
 
 // Validate checks a recipe's internal consistency.
 func (r *Recipe) Validate() error {
-	if len(r.Chunks) > maxRecipeChunks || len(r.Spans) > maxRecipeChunks {
+	if len(r.Chunks) > maxRecipeChunks || len(r.Spans) > maxRecipeSpans {
 		return errors.New("volimg: recipe too large")
 	}
 	for _, c := range r.Chunks {
@@ -230,7 +235,7 @@ func DecodeRecipe(raw []byte) (*Recipe, error) {
 		rec.Chunks[i] = c
 	}
 	ns := r.u32()
-	if ns > maxRecipeChunks || uint64(ns)*recipeSpanLen > uint64(len(r.b)) {
+	if ns > maxRecipeSpans || uint64(ns)*recipeSpanLen > uint64(len(r.b)) {
 		return nil, errors.New("volimg: bad recipe span count")
 	}
 	rec.Spans = make([]RecipeSpan, ns)

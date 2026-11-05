@@ -93,10 +93,10 @@ dbTest('bootReads returns exactly what drizzle\'s own selects return, every colu
   expect(full.syncedHeadSeq).toBe(9007199254740);
   expect(full.errorDetail).toEqual({ why: 'test', n: [1, 2] });
   // Each volume with its head commit row.
-  const vs = await db.select({ id: volumes.id, syncMode: volumes.syncMode, durability: volumes.durability, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits })
+  const vs = await db.select({ id: volumes.id, syncMode: volumes.syncMode, durability: volumes.durability, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits, forkedFrom: volumes.forkedFromVolumeId })
     .from(volumes).leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId)).where(inArray(volumes.id, VOLS));
   expect(got.modes.size).toBe(3);
-  for (const v of vs) expect(got.modes.get(v.id)).toEqual({ syncMode: v.syncMode, durability: v.durability, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head });
+  for (const v of vs) expect(got.modes.get(v.id)).toEqual({ fork: v.forkedFrom != null, syncMode: v.syncMode, durability: v.durability, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head });
   // The host's capability and the sandbox's disk and org.
   expect(got.volV).toBe(14);
   expect(got.sbx).toEqual({ disk_gb: expect.any(Number), org_id: ORG });

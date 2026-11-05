@@ -81,13 +81,16 @@ func rememberTemplateSeed(src *os.File, before os.FileInfo, rootfsPath string, m
 	if err != nil {
 		return
 	}
-	record, err := json.Marshal(seedRecord{Version: seedFingerprint(info), Manifest: manifest})
+	captured := seedRecord{Version: seedFingerprint(info), Manifest: manifest}
+	record, err := json.Marshal(captured)
 	if err != nil {
 		return
 	}
 	// A crash or racing publisher can only leave an unmatched fingerprint,
 	// which is a miss, never permission to trust the new inode's old manifest.
-	_ = writeIdentitySidecar(seedPath+".json", record)
+	if writeIdentitySidecar(seedPath+".json", record) == nil {
+		scheduleSeedCompaction(seedPath, captured)
+	}
 }
 
 // seedTemplate tries at most 16 cached template records and only clones one

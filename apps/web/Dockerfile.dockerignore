@@ -1,0 +1,21 @@
+# Build context is the repository root (docker build -f apps/web/Dockerfile .).
+# The build also reads files outside apps/web: the docs site (docs/, skills/)
+# and a few pages that render repository files (ptxp/, reports/experience).
+*
+!apps/web
+!docs
+!skills
+!ptxp/docs
+!ptxp/prompts
+!ptxp/install.sh
+!reports/experience/numbers.json
+!apps/api/openapi.codegen.json
+
+**/node_modules
+**/.next
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/.DS_Store

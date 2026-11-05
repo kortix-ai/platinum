@@ -23,6 +23,16 @@ type volChunker struct {
 	cat func(volumeID string) volimg.ChunkCatalog // nil: no catalog
 }
 
+// splitSpans is ChunkPlanIn.SplitSpans for a commit: the planner cuts git packs
+// into more than 4096 spans a recipe only when the control plane said every
+// host reads them; otherwise it cuts them with FastCDC like any other file.
+func splitSpans(dense bool) int64 {
+	if dense {
+		return 0
+	}
+	return -1
+}
+
 func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.ChunkedResult, error) {
 	// Recipes a seed made ahead of the commit go first, each after the
 	// claims of its packs; only the blocks they do not cover are planned.
@@ -111,7 +121,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
 		OnStored: onStored, Prefetch: prefetch, Reported: r.Reported, Keep: r.Seed,
 		Plan: volimg.ChunkPlanIn{
-			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole,
+			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole, SplitSpans: splitSpans(r.DenseRecipes),
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
 				b := r.Base[blk]

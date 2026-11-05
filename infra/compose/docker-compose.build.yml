@@ -1,0 +1,26 @@
+# Builds the images from this checkout instead of pulling them from GHCR.
+# For contributors and for running unreleased changes; `setup.sh --build`
+# turns it on (COMPOSE_FILE in .env), after which:
+#
+#   docker compose up -d --build
+#
+# PT_VERSION (git:<12 hex>, the checkout's commit) is stamped into the image and
+# its host agent; setup.sh refreshes it on every run, so re-run it after pulling.
+# The console build needs about 2 GB of RAM.
+
+x-server-build: &server-build
+  image: platinum-api:local
+  build:
+    context: ../..
+    dockerfile: apps/api/Dockerfile
+    args:
+      VERSION: ${PT_VERSION:?run setup.sh --build (it sets PT_VERSION)}
+
+services:
+  migrate: *server-build
+  server: *server-build
+  console:
+    image: platinum-web:local
+    build:
+      context: ../..
+      dockerfile: apps/web/Dockerfile

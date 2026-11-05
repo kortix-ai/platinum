@@ -5419,9 +5419,6 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg = "unknown op: " + c.Op
 	}
 
-	if errMsg == "" {
-		result = volBootResult(c.Op, result, stateUpdate)
-	}
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
@@ -5524,6 +5521,11 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		time.Sleep(backoff)
+	}
+	// The guest's caps go out after the completion, never in front of it
+	// (volBootCapsAfterComplete).
+	if status == "done" {
+		go volBootCapsAfterComplete(c.Op, c.ID, stateUpdate)
 	}
 	if cerr == nil {
 		delivered()
