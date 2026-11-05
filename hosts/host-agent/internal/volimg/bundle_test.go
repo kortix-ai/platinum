@@ -746,13 +746,28 @@ func TestBundlesFilledByReaders(t *testing.T) {
 	read(rest) // misses in the bundle the first fill wrote
 	waitFor(t, "the second fill", func() bool { return rd.BundleStats().Fills >= 2 })
 
-	fresh := newReader(t, w)
-	fresh.HintImage(org, len(im.shas), im.at)
-	fake.recipeGets.Store(0)
-	readAll(t, ctx, fresh, im)
-	// The bundle holds what was read before its last fill: all but the tail
-	// of the last reads (a later reader's fill adds those).
-	if got := fake.recipeGets.Load(); got > 12 {
-		t.Fatalf("%d recipe GETs of 55 blocks after the readers filled the bundle", got)
+	// The bundle holds what was read before its last fill: all but the tail of
+	// the last reads, and that tail has no fixed size. Measured over 15 runs: a
+	// fresh reader made 0-3 recipe GETs in 13 and 15 and 17 in the others, and a
+	// bound of 12 failed three Dev host rolls on 2026-11-05. What holds is the
+	// rule: a reader that misses at least bundleFillMin recipes fills them
+	// itself, so the readers converge (after the run of 17, the next made 0).
+	var got int64
+	for round := 0; round < 4; round++ {
+		fresh := newReader(t, w)
+		fresh.HintImage(org, len(im.shas), im.at)
+		fake.recipeGets.Store(0)
+		readAll(t, ctx, fresh, im)
+		got = fake.recipeGets.Load()
+		// The first fill ran after 20 reads, so it holds at least bundleFillMin
+		// of the 55: more GETs than that leaves means the fills bundled nothing.
+		if round == 0 && got > 55-bundleFillMin {
+			t.Fatalf("%d recipe GETs of 55 blocks: the readers' fills bundled nothing", got)
+		}
+		if got < bundleFillMin {
+			return
+		}
+		waitFor(t, "a later reader's fill", func() bool { return fresh.BundleStats().Fills >= 1 })
 	}
+	t.Fatalf("%d recipe GETs of 55 blocks after the readers filled the bundle: they did not converge", got)
 }
