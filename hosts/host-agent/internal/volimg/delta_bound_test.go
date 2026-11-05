@@ -213,7 +213,7 @@ func TestDirentScanWithinColdBytesStaysADelta(t *testing.T) {
 func TestDirentScanSurvivesAFailingStatFS(t *testing.T) {
 	r := newDeltaRig(t)
 	r.commit("populate", func(fs *Volfs) { populate(r, fs) })
-	withStatFS(t, func() (StatFS, error) { return StatFS{}, errors.New("helper gone") }, 64<<20)
+	withStatFS(t, func() (StatFS, error) { return StatFS{}, errors.New("helper gone") }, 0)
 	r.commit("mv a/f1 b/moved", func(fs *Volfs) { r.must(fs.Rename("a/f1", "b/moved")) })
 	st := r.stats[len(r.stats)-1]
 	if st.FullRescan || st.DirentBlocks == 0 {
@@ -239,5 +239,113 @@ func TestDirentScanBoundsTheDataWalk(t *testing.T) {
 	st := r.stats[len(r.stats)-1]
 	if !st.FullRescan || st.Why != "data_cap" {
 		t.Fatalf("not the full walk past the data bound: %+v", st)
+	}
+}
+
+// imgDelayIO delays the first read of each 1 MiB region by cold, as a cold
+// image does; a warm image has cold = 0.
+type imgDelayIO struct {
+	ImageIO
+	cold time.Duration
+	mu   sync.Mutex
+	seen map[int64]bool
+}
+
+func (g *imgDelayIO) ReadAt(p []byte, off int64) (int, error) {
+	g.mu.Lock()
+	if g.seen == nil {
+		g.seen = map[int64]bool{}
+	}
+	first := !g.seen[off/imageWarmRegion]
+	g.seen[off/imageWarmRegion] = true
+	g.mu.Unlock()
+	if first && g.cold > 0 {
+		time.Sleep(g.cold)
+	}
+	return g.ImageIO.ReadAt(p, off)
+}
+
+func TestImageColdMeasuresTheReads(t *testing.T) {
+	const bs = 4096
+	var blocks []uint64
+	for r := uint64(0); r < 40; r++ {
+		blocks = append(blocks, r*256)
+	}
+	for _, c := range []struct {
+		cold time.Duration
+		want bool
+	}{{0, false}, {20 * time.Millisecond, true}} {
+		d := &deltaRun{ctx: context.Background(), fs: &Volfs{img: &imgDelayIO{ImageIO: &recordIO{}, cold: c.cold}}}
+		if got := d.imageCold(blocks, bs); got != c.want {
+			t.Fatalf("cold %v: imageCold=%v", c.cold, got)
+		}
+	}
+	// Too few regions to sample is not cold, and reads nothing.
+	rec := &recordIO{}
+	d := &deltaRun{ctx: context.Background(), fs: &Volfs{img: rec}}
+	if d.imageCold(blocks[:coldProbeSamples-1], bs) || len(rec.offs) != 0 {
+		t.Fatal("a short scan was probed")
+	}
+	if len(hostWarm) != 0 {
+		t.Fatal("probe leaked warm slots")
+	}
+}
+
+// Over the cold bound, a warm image stays a delta: the regions are in the
+// cache, so nothing the bound prices is fetched. The same commit on a cold
+// image falls back.
+func TestDirentScanColdBoundIsForColdImages(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		cold time.Duration
+		full bool
+	}{{"warm", 0, false}, {"cold", 15 * time.Millisecond, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			r, paths := scatteredRig(t, 12)
+			withStatFS(t, smallFS, 2<<20)
+			r.wrap = func(io ImageIO) ImageIO { return &imgDelayIO{ImageIO: io, cold: c.cold} }
+			writeInPlace(r, paths, 1)
+			r.commit("a block in each of 12 files, in place; mv a/f1", func(fs *Volfs) { r.must(fs.Rename("a/f1", "b/moved")) })
+			st := r.stats[len(r.stats)-1]
+			if st.FullRescan != c.full {
+				t.Fatalf("%s: %+v", c.name, st)
+			}
+			if c.full && st.Why != "dirent_cold" {
+				t.Fatalf("%s: why=%q", c.name, st.Why)
+			}
+		})
+	}
+}
+
+// The data bound is an input bound: the scan stops after the batch that
+// takes it past the bound (the later check on the unowned set is not what
+// stops it).
+func TestDirentScanStopsAtTheDataBound(t *testing.T) {
+	r := newDeltaRigSized(t, 256<<20, 20_000)
+	r.commit("populate, one big file", func(fs *Volfs) {
+		populate(r, fs)
+		mkfilled(r, fs, "b/huge", 20480, 7)
+	})
+	withStatFS(t, func() (StatFS, error) {
+		return StatFS{Inodes: 2_000_000, FreeInodes: 0, FirstIno: 11, BlockSize: 4096}, nil
+	}, 1<<40)
+	writeInPlace(r, []string{"b/huge"}, 20480)
+	r.commit("all of b/huge, in place; mv a/f1", func(fs *Volfs) { r.must(fs.Rename("a/f1", "b/moved")) })
+	st := r.stats[len(r.stats)-1]
+	if !st.FullRescan || st.Why != "data_cap" {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// A failing StatFS disables the cold bound (it is not a 64 MiB bound):
+// scattered blocks over many cache blocks stay a delta on a cold image.
+func TestFailingStatFSDisablesTheColdBound(t *testing.T) {
+	r, paths := scatteredRig(t, 12)
+	withStatFS(t, func() (StatFS, error) { return StatFS{}, errors.New("helper gone") }, 2<<20)
+	r.wrap = func(io ImageIO) ImageIO { return &imgDelayIO{ImageIO: io, cold: 15 * time.Millisecond} }
+	writeInPlace(r, paths, 1)
+	r.commit("12 in-place blocks; mv a/f1", func(fs *Volfs) { r.must(fs.Rename("a/f1", "b/moved")) })
+	if st := r.stats[len(r.stats)-1]; st.FullRescan {
+		t.Fatalf("%+v", st)
 	}
 }

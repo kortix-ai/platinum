@@ -182,6 +182,7 @@ func TestIndexSizedImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	took := time.Since(t0)
 	t.Logf("image reads=%d bytes=%.1f MiB distinct_1MiB_blocks=%d index_page_reads=%d (%.1f MiB)", cv.reads, float64(cv.bytes)/(1<<20), len(cv.blocks), ncalls, float64(nbytes)/(1<<20))
 	if os.Getenv("PT_VN_VERIFY") != "" {
 		// The oracle: the delta's index must equal a full walk of the image
@@ -219,5 +220,5 @@ func TestIndexSizedImage(t *testing.T) {
 			t.Logf("page reads %5d  %s", e.n, e.k)
 		}
 	}
-	t.Logf("DELTA index: %s changed=%d deleted=%d files=%d", time.Since(t0).Round(time.Millisecond), res2.ChangedPaths, res2.DeletedPaths, res2.FileCount)
+	t.Logf("DELTA index: %s changed=%d deleted=%d files=%d", took.Round(time.Millisecond), res2.ChangedPaths, res2.DeletedPaths, res2.FileCount)
 }

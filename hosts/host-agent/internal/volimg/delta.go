@@ -61,10 +61,13 @@ type DeltaStats struct {
 // On a filesystem with many files that bound is the smaller of the two costs:
 // the full walk it falls back to reads the inode of every file in use, so
 // scanning as many dirty blocks as the in-use inodes fill (itableBlocksInUse)
-// is the most it allows. The scan is also bounded in cold bytes: a cold read
-// fetches a whole 1 MiB cache block, so the 1 MiB regions the dirty blocks
-// touch may not exceed the walk's own bytes (walkColdBytes, at least
-// minColdBudget), or the delta falls back ("dirent_cold"). A commit that
+// is the most it allows. On a cold image the scan is also bounded in cold
+// bytes: a cold read fetches a whole 1 MiB cache block, so the 1 MiB regions
+// the dirty blocks touch may not exceed coldBoundFactor times the walk's own bytes
+// (walkColdBytes, at least minColdBudget), or the delta falls back ("dirent_cold"). Whether
+// the image is cold is measured (imageCold), only once the regions pass the
+// bound; a warm image keeps the count bound alone. Data no directory can
+// hold is bounded as the scan reads it ("data_cap"). A commit that
 // dirties ~1 GiB of data under unlinked or unchanged inodes (a container
 // runtime's temp files and database pages) stays a delta on a disk of
 // millions of files.
@@ -1141,20 +1144,35 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	// StatFS that fails leaves the bound as it was.
 	limit := maxDirentScan
 	coldCap := int64(-1)
+	dataCap := -1 // blocks the scan may find that no directory can be
 	if limit >= defaultMaxDirentScan {
-		sfs, err := d.statFS()
-		if err != nil {
-			sfs = StatFS{}
-		} else {
+		// A StatFS that fails leaves both bounds as they were: the count
+		// limit, and no cold bound.
+		if sfs, err := d.statFS(); err == nil {
 			limit = max(limit, itableBlocksInUse(g, sfs))
+			coldCap = max(coldBoundFactor*walkColdBytes(g, sfs), minColdBudget)
 		}
-		coldCap = max(walkColdBytes(g, sfs), minColdBudget)
+		dataCap = defaultMaxDirentScan + len(cands)
 	}
 	if limit > 0 {
 		limit += len(cands)
 	}
+	// The cold bound is for an image that is cold: it prices the regions
+	// as fetches. Over the bound, a few of the regions are read and timed
+	// first (once), and a warm image (the regions in the mount's cache or
+	// L1) keeps the count bound alone, as a warm commit always had.
+	probed, cold := false, false
 	over := func() bool {
-		return len(todo) > limit || (coldCap >= 0 && coldRegions(todo, bs)*imageWarmRegion > coldCap)
+		if len(todo) > limit {
+			return true
+		}
+		if coldCap < 0 || coldRegions(todo, bs)*imageWarmRegion <= coldCap {
+			return false
+		}
+		if !probed {
+			probed, cold = true, d.imageCold(todo, bs)
+		}
+		return cold
 	}
 	var meta blockRanges
 	metaRead := false
@@ -1189,6 +1207,23 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		dot       uint32
 	}
 	var maybe []uint64
+	// The data bound as an input bound: a scan of more blocks than the
+	// bound first sets aside what the inodes in use with no link hold (an
+	// unlinked-open file's data is accounted for and feeds no data walk),
+	// and then counts the blocks that parse as no directory's among the
+	// rest as it reads them.
+	var unacct map[uint64]struct{}
+	if dataCap >= 0 && len(todo) > dataCap && bm.ok {
+		raw := newRawInodes(d.fs.img, g)
+		orphans := orphanInodes(d.fs.img, raw, orphanFile)
+		sort.Slice(orphans, func(i, j int) bool { return orphans[i] < orphans[j] })
+		rest := raw.unowned(todo, orphans)
+		unacct = make(map[uint64]struct{}, len(rest))
+		for _, b := range rest {
+			unacct[b] = struct{}{}
+		}
+	}
+	nonDir := 0
 	owners := map[uint32]bool{}
 	buf := make([]byte, bs)
 	for i := 0; i < len(todo); i += direntBatch {
@@ -1216,6 +1251,9 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 			// inode in use with no link; see unownedData.
 			maybe = append(maybe, b)
 			if !ok {
+				if _, in := unacct[b]; in {
+					nonDir++
+				}
 				continue
 			}
 			blocks = append(blocks, dirBlock{live, old, dot})
@@ -1227,6 +1265,16 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 			case len(old) > 0:
 				plan = append(plan, d.base.inoPageOf(uint64(old[0].Ino)))
 			}
+		}
+		// Blocks that are no directory's and no orphan's are data no
+		// inode accounts for, bar the few extent nodes and xattr blocks of
+		// the changed inodes: past the data bound the full walk is cheaper
+		// than the data walk they would feed, so the scan stops here
+		// rather than after reading every block. A fallback is always the
+		// right index; this one is only the cheaper.
+		if unacct != nil && nonDir > dataCap {
+			d.resid, d.why = nil, "data_cap"
+			return 0, false, nil
 		}
 		at, stop := warmAhead(d.ctx, pagePlan(plan), d.base.loadInoPage)
 		at(math.MaxInt)
@@ -1254,7 +1302,7 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		// What no inode accounts for goes to the data walk, which reads
 		// the base's pages for the files that hold it: past a bound it
 		// is the full walk that is cheaper than that.
-		if coldCap >= 0 && len(d.resid) > defaultMaxDirentScan+len(cands) {
+		if dataCap >= 0 && len(d.resid) > dataCap {
 			d.resid, d.why = nil, "data_cap"
 			return 0, false, nil
 		}
@@ -1321,6 +1369,8 @@ func (d *deltaRun) unownedData(g Geometry, bm *blockMap, meta blockRanges, maybe
 // dirent scan may touch: what the walk costs on a small filesystem is
 // smaller than that, and so is what the scan is worth.
 const (
+	// coldBoundFactor: see walkColdBytes.
+	coldBoundFactor   = 4
 	imageWarmRegion   = 1 << 20
 	imageWarmMin      = 8
 	warmWindowRegions = 64
@@ -1348,6 +1398,12 @@ func (d *deltaRun) statFS() (StatFS, error) {
 func walkColdBytes(g Geometry, s StatFS) int64 {
 	return s.Files() * int64(uint64(g.InodeSize)+direntBytes)
 }
+
+// coldBoundFactor is how many times the walk's bytes a cold scan may fetch.
+// The scan's fetches are warmed readAheadPages wide, side by side, where the
+// walk reads the inode tables a batch at a time, so a byte of the scan costs
+// less than a byte of the walk: measured on the 800-region case below, a
+// cold scan of 1.3x the walk's bytes took a sixth of the walk's time.
 
 // coldRegions counts the 1 MiB cache blocks blocks (sorted) touch.
 func coldRegions(blocks []uint64, bs uint64) int64 {
@@ -1397,6 +1453,53 @@ func takeWarm(ctx context.Context) bool {
 
 func giveWarm() { <-hostWarm }
 
+// coldProbeSamples is how many cache blocks imageCold times, and
+// coldReadMin the median read time that calls the image cold: a cache hit
+// is memory, a fetch of a 1 MiB block from the store is not.
+const (
+	coldProbeSamples = 8
+	coldReadMin      = 2 * time.Millisecond
+)
+
+// imageCold reads a block in each of up to coldProbeSamples cache blocks the
+// scan will touch, spread over blocks and side by side, and reports whether
+// the median read took coldReadMin or more. The reads are the scan's own
+// first reads of those blocks, so a warm image loses nothing and a cold one
+// has fetched them. An ended context, or too few regions to sample, is not
+// cold.
+func (d *deltaRun) imageCold(blocks []uint64, bs uint64) bool {
+	var heads []uint64
+	last := int64(-1)
+	for _, b := range blocks {
+		if r := int64(b * bs / imageWarmRegion); r != last {
+			heads = append(heads, b)
+			last = r
+		}
+	}
+	if len(heads) < coldProbeSamples {
+		return false
+	}
+	took := make([]time.Duration, coldProbeSamples)
+	var wg sync.WaitGroup
+	for i := range took {
+		if !takeWarm(d.ctx) {
+			break
+		}
+		b := heads[i*len(heads)/coldProbeSamples]
+		wg.Add(1)
+		go func() {
+			defer func() { giveWarm(); wg.Done() }()
+			buf := make([]byte, 512)
+			t0 := time.Now()
+			_, _ = d.fs.img.ReadAt(buf, int64(b*bs))
+			took[i] = time.Since(t0)
+		}()
+	}
+	wg.Wait()
+	sort.Slice(took, func(i, j int) bool { return took[i] < took[j] })
+	return d.ctx.Err() == nil && took[len(took)/2] >= coldReadMin
+}
+
 // warmImage reads one block in every cache block the scan of blocks will
 // touch, readAheadPages at a time (and within hostWarm), so a cold image
 // fetches them side by side where the scan would fetch them one after
@@ -1432,8 +1535,15 @@ func (d *deltaRun) warmImage(blocks []uint64, bs uint64) {
 			_, _ = d.fs.img.ReadAt(buf, int64(b*bs))
 		}()
 	}
-	wg.Wait()
-	Progressed(d.ctx)
+	// An ended context stops the wait; a read still in flight finishes on
+	// its own (ReadAt takes no context) and then frees its slot.
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		Progressed(d.ctx)
+	case <-d.ctx.Done():
+	}
 }
 
 const (
