@@ -519,8 +519,12 @@ jobs:
     # cas, cmd/host-agent ~5 min each, -race, 4 packages at a time), and the job
     # 22-23.5 min whole: at 25 the reflink cas step after it was cancelled
     # (2026-11-02: PR 2514's run at 25m28s, another at 25m18s, every package passing).
-    # The per-package `go test -timeout 18m` below still bounds a hung package.
-    timeout-minutes: 40
+    # The per-package `go test -timeout 25m` below still bounds a hung package.
+    # 2026-11-05: volimg alone was 1,040 s on Dev runners (1,042 and 1,040 s in two
+    # green runs, 700 s on 11-02) and three runs that day failed at the old 18 min
+    # with every test passing up to the cut ("panic: test timed out after 18m0s",
+    # TestPlanParallelMatchesSerial 115 s, 184 top-level tests run in series).
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -565,9 +569,9 @@ jobs:
           # past the timeout, name every test binary still alive (its cwd is its
           # package) with the kernel stack of each task in D state.
           (
-            # Past any package's 18 min timeout even when it started late (one starting at
-            # minute 9 ends near 21), and before the job's 40 min limit cuts the log.
-            sleep 1800 </dev/null >/dev/null 2>&1
+            # Past any package's 25 min timeout even when it started late (one starting at
+            # minute 9 ends near 34), and before the job's 45 min limit cuts the log.
+            sleep 2160 </dev/null >/dev/null 2>&1
             for d in /proc/[0-9]*; do
               exe=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -1)
               case "$exe" in *.test) ;; *) continue ;; esac
@@ -586,7 +590,7 @@ jobs:
           trap "kill $! 2>/dev/null || true" EXIT
           # Bound each package below the job limit (timeout-minutes). Timeouts are failures;
           # a stalled guest /proc inventory must be fixed, not given more time.
-          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          GOMAXPROCS=$p go test -json -race -timeout 25m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
