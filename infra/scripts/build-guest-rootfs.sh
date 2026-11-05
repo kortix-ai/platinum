@@ -49,6 +49,12 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+# Read the agent image beside the mandatory guest preparation, not after it.
+# Best-effort only: a read failure must not prevent the normal exec attempt.
+# The worker never runs the agent, so /tmp and all boot env are still ready
+# before anything can reach the sandbox. Joined before the agent starts.
+cat /usr/local/bin/invm-agent >/dev/null 2>&1 &
+PT_AGENT_READ_PID=$!
 # >>> pt-tmp — keep byte-identical in build-guest-rootfs.sh and
 # template-from-docker.sh (infra/test/guest-tmp-on-disk.test.sh enforces it).
 #
@@ -215,6 +221,7 @@ fi
 
 # Hand off to invm-agent (it logs to its own file; no tee fork)
 # /tmp is ready before anything can reach the sandbox (pt-tmp block).
+wait "$PT_AGENT_READ_PID" 2>/dev/null || :
 wait "$PT_TMP_PID" 2>/dev/null
 exec /usr/local/bin/invm-agent
 EOF
