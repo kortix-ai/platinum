@@ -623,10 +623,11 @@ export async function followOrgsIntoRegion(
   // Only a template this control plane can copy is worth reading. EU prod
   // holds no peer bucket, so it can copy nothing in: every pass found the
   // same five us-east templates, requestResidency answered 'unavailable' for
-  // each, and the scan behind them (EXISTS over each org's sandboxes) ran
-  // every reconciler tick on the request pool: over 1 s 72 times in a day,
-  // p50 1.8 s, up to 7.9 s with cold pages (2026-11-05, [db.background.slow]).
-  // Uncopyable templates also filled the LIMIT ahead of any copyable one.
+  // each, and the scan behind them (EXISTS over each org's sandboxes, 8.7k
+  // buffers) ran every reconciler tick on the request pool for nothing:
+  // [db.background.slow] timed it over 1 s 72 times in a day, up to 7.9 s,
+  // send to answer (2026-11-05). Uncopyable templates also filled the LIMIT
+  // ahead of any copyable one.
   const homes = copyableHomes(regional);
   if (!homes.length) return 0;
   const { resident, home } = residencySql(sql`t`);

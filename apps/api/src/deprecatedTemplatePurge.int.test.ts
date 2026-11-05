@@ -1,9 +1,9 @@
 // THE DEPRECATED-TEMPLATE PURGE RUNS HOURLY, ON THE CONTROL POOL.
 //
 // Prod 2026-11-05: every 30 reconciler ticks it probed 2,009 deprecated
-// templates against sandboxes on a request-pool connection, 1.2-6.4 s in
-// IO/DataFileRead, deleting nothing, while user reads queued behind it hedged
-// at 5 s. Here the templates table is locked so the purge cannot finish, and
+// templates against sandboxes on a request-pool connection, deleting nothing;
+// at 00:26 one pass sat 6.1 s in IO/DataFileRead while user reads queued
+// behind it hedged at 5 s. Here the templates table is locked so the purge cannot finish, and
 // the test asks Postgres which client the waiting DELETE came from.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';

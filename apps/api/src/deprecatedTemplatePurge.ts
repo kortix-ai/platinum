@@ -11,9 +11,9 @@
 // It ran every 30 reconciler ticks through dbGlobal, which in the home region
 // IS the request pool. Prod 2026-11-05: 2,009 deprecated templates, every one
 // still referenced, so each pass probed the sandboxes index 2,009 times and
-// deleted nothing: 162 ms warm, 1.2-6.4 s in IO/DataFileRead (36 passes over
-// 1 s in a day), on a request connection that user reads were queued behind
-// (00:26: seven reads hedged at 5 s behind one pass). A template becomes
+// deleted nothing: 162 ms warm, over 1 s 36 times in a day (send to answer).
+// At 00:26 the backend sat 6.1 s in IO/DataFileRead on one pass while seven
+// user reads queued behind it on the same connection hedged at 5 s. A template becomes
 // deletable only when the sandbox purge hard-deletes its last reference, so
 // once an hour is plenty, and it waits on the control pool, where no request
 // queues. A control plane outside the home region still writes the global

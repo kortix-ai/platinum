@@ -6,7 +6,7 @@
  "claim": "The template follow pass reads only templates it can copy (no query when none); the deprecated-template purge runs hourly on the control pool, off the request pool.",
  "metrics": [
   {
-   "name": "prod: follow-pass runs over 1 s on the request pool, 24 h",
+   "name": "prod: follow-pass [db.background.slow] lines (send to answer, includes queueing), 24 h",
    "unit": "count",
    "before": 72,
    "n": 72,
@@ -15,13 +15,13 @@
    "source": "[db.background.slow] lines for 'SELECT t.id, t.manifest_s3_key, t.manifest_s3_bucket, t.region FROM templates t': p50 1,848 ms, max 7,909 ms"
   },
   {
-   "name": "prod: deprecated-template purge runs over 1 s on the request pool, 24 h",
+   "name": "prod: purge [db.background.slow] lines (send to answer, includes queueing), 24 h",
    "unit": "count",
    "before": 36,
    "n": 36,
    "where": "prod",
    "window": "2026-11-04T01:40Z/2026-11-05T01:40Z",
-   "source": "[db.background.slow] lines for 'DELETE FROM templates t WHERE t.state = 'deprecated'': p50 1,607 ms, max 6,440 ms; 2,009 deprecated templates, all referenced, 0 deleted"
+   "source": "[db.background.slow] lines for 'DELETE FROM templates t WHERE t.state = 'deprecated'': p50 1,607 ms, max 6,440 ms; 2,009 deprecated templates, all referenced, 0 deleted; [db.silent] 00:26 caught the backend itself 6,090 ms into a pass in IO/DataFileRead with 7-8 user reads hedged behind it"
   },
   {
    "name": "prod: follow-pass query, warm, buffers touched",
