@@ -5108,10 +5108,15 @@ export async function reconcileStuckArchive(): Promise<void> {
              ELSE 'stopped'
            END,
            -- DESTROY(reconciler-archive-source-gone): guarded by RESTORABLE_S. Tombstone
-           -- only when nothing can restore the box: no CAS stop-snapshot and no
-           -- completed S3 backup. "Unrecoverable" is a claim about the LOCAL files.
+           -- only when nothing can restore the box: no CAS stop-snapshot, no
+           -- completed S3 backup, and no archive tarball from an earlier archive
+           -- (a failed-start row with archive_s3_key is unarchived by /start;
+           -- storageLeakReap.ts reaps the backup of an archived box that holds
+           -- one, so the tarball must count here on its own).
+           -- "Unrecoverable" is a claim about the LOCAL files.
            deleted_at = CASE
-             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S} THEN NOW()
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S}
+                  AND s.archive_s3_key IS NULL THEN NOW()
              ELSE s.deleted_at END,
            stopped_at = COALESCE(s.stopped_at, NOW()),
            error_message = CASE
@@ -5119,6 +5124,8 @@ export async function reconcileStuckArchive(): Promise<void> {
                THEN 'archive source gone on host; kept as archived — restorable from its CAS stop-snapshot'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${RESTORABLE_S}
                THEN 'archive source gone on host; kept (not deleted) — restorable from its completed S3 backup'
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND s.archive_s3_key IS NOT NULL
+               THEN 'archive source gone on host; kept (not deleted) — restorable from its earlier archive tarball'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%'
                THEN 'archive failed: sandbox files no longer exist on host (data lost) — terminalized to stop the retry loop'
              ELSE s.error_message END

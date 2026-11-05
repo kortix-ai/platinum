@@ -156,7 +156,8 @@ export const DESTROY_SITES = {
   // ── SAFE: the 08-01 predicate, applied ────────────────────────────────────
   'sweep-failed-start': {
     file: 'sweepFailed.ts', sites: 1, safety: 'restorable-checked',
-    why: 'the 08-01 fix itself: UPDATE … AND NOT RESTORABLE, and reports what it spared.',
+    why: 'the 08-01 fix itself: UPDATE … AND NOT RESTORABLE AND archive_s3_key IS NULL (a failed-start row with a '
+       + 'tarball is unarchived by /start), and reports what it spared.',
   },
 
   // ── SAFE: the user asked ──────────────────────────────────────────────────
@@ -251,10 +252,11 @@ export const DESTROY_SITES = {
   'reconciler-archive-source-gone': {
     file: 'reconciler.ts', sites: 1, safety: 'restorable-checked',
     why: 'Archive failing "cannot stat" (local jaildir gone) tombstones the row ONLY when NOT RESTORABLE '
-       + '(no complete CAS stop-snapshot, no completed S3 backup). With a snapshot the row converges to '
-       + "'archived' (unarchive rebuilds from the refs); with only a completed backup it is kept as "
-       + "'failed-start' without deleted_at. Prod 2026-10-11..14: all 21 rows the old unguarded branch "
-       + 'tombstoned held a complete stop-snapshot. Original loop fix: #218.',
+       + 'and it holds no earlier archive tarball (no complete CAS stop-snapshot, no completed S3 backup, no '
+       + "archive_s3_key). With a snapshot the row converges to 'archived' (unarchive rebuilds from the refs); "
+       + "with only a completed backup or a tarball it is kept as 'failed-start' without deleted_at. Prod "
+       + '2026-10-11..14: all 21 rows the old unguarded branch tombstoned held a complete stop-snapshot. '
+       + 'Original loop fix: #218.',
   },
 
   'reconciler-drifted-tombstone': {

@@ -129,6 +129,12 @@ export function validateTierMode(v: unknown): string | null {
   return null;
 }
 
+/** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
+export function validateReapMode(v: unknown): string | null {
+  if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
+  return null;
+}
+
 /** billing.tier_eligibility_started_at — "" (no cutoff) or an ISO-8601 timestamp. */
 export function validateEligibilityStartedAt(v: unknown): string | null {
   if (typeof v !== 'string') return `must be a string ("" for no cutoff, else an ISO-8601 timestamp), got ${j(v)}`;
@@ -717,6 +723,23 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing byte ledger, reservations and automatic reclamation are shipped.
   'stopsnap.local_ttl_min': { type: 'number', default: 60, min: 5, max: 1440, category: 'storage', description: 'Minutes a stopped sandbox keeps its pushed memory image on its host before the steady-state sweep drops it (POST /internal/hosts/:id/evictable-stop-snaps with steady: true). The host only lets this apply while its data disk is below 75%; above that it falls back to 15 min by itself, and at 85% the pressure path drops anything pushed and older than 5 min. 15 (the old constant) sent ~96% of starts through the S3 fetch; 60 keeps 91% of next-starts local at +195-245 GiB average per host (24 h replay, 2026-10-16). Lower it to shed disk in seconds, no host roll. Read per call.' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
+  // The storage-leak reapers (storageLeakReap.ts), run by the hourly
+  // storage-reclaim loop on the leader. Each has its own mode so one can be
+  // started or stopped without the others: off (the shipped default) = do not
+  // even list, dry_run = log exactly what it would delete (counts, bytes,
+  // sample keys) and delete nothing, apply = delete, at most
+  // storage.leak_reap_max_objects_per_pass objects per reaper per pass.
+  // Deletion is IRREVERSIBLE (the prod bucket has no versioning).
+  'storage.unrestorable_backup_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/backups/<id>.tar.zst and prod/archives/<id>.tar.zst of a soft-deleted sandbox whose tombstone is NOT recoverable (no error_message on the row or in its deletion ledger, isRecoverableTombstone false), storage.unrestorable_backup_grace_h after the delete, then null its key columns. POST /restore-from-backup refuses such a row, so the objects were unreachable until the 30-day purge. A recoverable (system-destroyed) tombstone keeps its objects for the full purge window. Measured 2026-11-05: 6,727 objects, 12.4 TB.' },
+  'storage.unrestorable_backup_grace_h': { type: 'number', default: 24, min: 1, max: 720, category: 'storage', description: 'Hours after deleted_at before storage.unrestorable_backup_reap deletes the backup and archive of an unrecoverable tombstone (and before storage.snapshot_generation_reap deletes its snapshot generations).' },
+  'storage.archived_backup_behind_tarball_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete the backup of an ARCHIVED sandbox that also holds an archive tarball, once a HEAD proves the tarball is there, non-empty, matches archive_s3_etag, and was written after the last backup. sandbox.unarchive restores from the refs or the tarball, never the backup, and the tarball is newer and carries RAM. The tarball is never touched. Measured 2026-11-05: 1,224 legacy-ref archived boxes, 2.69 TB of backups.' },
+  'storage.snapshot_generation_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Sweep prod/vms/<sbx>/generations/ once a day and delete (a) a generation OLDER than the row\'s current snap_refs generation, (b) every generation of a soft-deleted, unrecoverable sandbox past storage.unrestorable_backup_grace_h, (c) every generation of a sandbox hard-deleted from this database (proved by its deletion ledger). Never the current generation of a live row, never one named by an unfinished host command, never one younger than storage.snapshot_generation_min_age_h. Anything it cannot parse is kept. Measured 2026-11-05: 1.25 M objects, 0.69 TB.' },
+  'storage.snapshot_generation_min_age_h': { type: 'number', default: 48, min: 24, max: 720, category: 'storage', description: 'Hours a snapshot generation (by its own timestamp AND every object\'s LastModified) must be old before storage.snapshot_generation_reap may delete it.' },
+  'storage.build_context_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete build-contexts/<ulid>.tar.gz (bucket root, written by POST /v1/templates/from-build/presign) older than storage.build_context_max_age_days that no unfinished host command and no live app or its deployments reference. Nothing else ever deletes them. Measured 2026-11-05: 13,396 objects, 1.0 TB. In a bucket shared by two control planes the age floor is the only protection for the other one\'s references.' },
+  'storage.build_context_max_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days a build context (by its ULID AND its LastModified) is kept before storage.build_context_reap may delete it.' },
+  'storage.orphan_template_dir_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/templates/<tpl>/ objects whose template row no longer exists, once every object is older than storage.orphan_template_dir_min_age_days. Home region only (the catalogue is global). Measured 2026-11-05: 8,132 dirs, 7.4 GB.' },
+  'storage.leak_reap_max_objects_per_pass': { type: 'number', default: 200, min: 1, max: 100000, category: 'storage', description: 'The most S3 objects ONE storage-leak reaper may delete in one hourly pass when its mode is apply. Small on purpose, so turning a reaper on can never delete in bulk by surprise: read a dry_run plan, apply with this cap, check, then raise it.' },
+  'storage.orphan_template_dir_min_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days every object of a row-less template directory must be old before storage.orphan_template_dir_reap may delete it.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -1260,6 +1283,16 @@ export const K = {
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
   ARCHIVED_BACKUP_REAP: 'flags.archived_backup_reap_enabled',
+  UNRESTORABLE_BACKUP_REAP:        'storage.unrestorable_backup_reap',
+  UNRESTORABLE_BACKUP_GRACE_H:     'storage.unrestorable_backup_grace_h',
+  BACKUP_BEHIND_TARBALL_REAP:      'storage.archived_backup_behind_tarball_reap',
+  SNAPSHOT_GENERATION_REAP:        'storage.snapshot_generation_reap',
+  SNAPSHOT_GENERATION_MIN_AGE_H:   'storage.snapshot_generation_min_age_h',
+  BUILD_CONTEXT_REAP:              'storage.build_context_reap',
+  BUILD_CONTEXT_MAX_AGE_DAYS:      'storage.build_context_max_age_days',
+  ORPHAN_TEMPLATE_DIR_REAP:        'storage.orphan_template_dir_reap',
+  ORPHAN_TEMPLATE_DIR_MIN_AGE_DAYS: 'storage.orphan_template_dir_min_age_days',
+  LEAK_REAP_MAX_OBJECTS_PER_PASS:  'storage.leak_reap_max_objects_per_pass',
   BILL_VOLUMES:     'flags.bill_volumes',
   VOLUME_PRICE:     'billing.volume_gib_hour_micros',
   VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',

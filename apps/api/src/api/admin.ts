@@ -51,6 +51,7 @@ import { adminReadDb } from '../adminReadDb';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
+import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
@@ -3527,6 +3528,48 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // answers the refusal rather than a plan.
   .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
   .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
+
+  // POST /internal/admin/storage-leaks/reap
+  //   body: { reaper, dryRun?: true, maxObjects?: 200, budgetMs?: 60000 }
+  // The operator's handle on the storage-leak reapers (storageLeakReap.ts),
+  // which the hourly storage-reclaim loop runs by their mode knobs. dryRun
+  // defaults TRUE and works whatever the knob says (it deletes nothing). An
+  // apply needs that reaper's knob to be 'apply' already, and is capped at
+  // storage.leak_reap_max_objects_per_pass. A listing reaper walks from the top
+  // of its prefix and keeps no cursor, so this never moves the loop's place.
+  .post('/storage-leaks/reap', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const names = Object.keys(LEAK_REAPERS) as [LeakReaper, ...LeakReaper[]];
+    const Body = z.object({
+      reaper: z.enum(names),
+      dryRun: z.boolean().default(true),
+      maxObjects: z.number().int().positive().optional(),
+      budgetMs: z.number().int().positive().max(10 * 60_000).default(60_000),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const knob = reapMode(LEAK_MODE_KEY[body.reaper]);
+    if (!body.dryRun && knob !== 'apply') {
+      return c.json({ error: `${LEAK_MODE_KEY[body.reaper]} is '${knob}': set it to 'apply' before an apply run` }, 409);
+    }
+    const cap = Math.max(1, Math.floor(cfgNumber(K.LEAK_REAP_MAX_OBJECTS_PER_PASS)));
+    const maxObjects = Math.min(body.maxObjects ?? cap, cap);
+    let res: Awaited<ReturnType<(typeof LEAK_REAPERS)[LeakReaper]>>;
+    try {
+      res = await (LEAK_REAPERS[body.reaper] as any)({
+        mode: body.dryRun ? 'dry_run' : 'apply', maxObjects, budgetMs: body.budgetMs, cursor: 'none',
+      });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: `admin.storage_leak_${body.reaper}_reaped`, resourceType: 'storage', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res, samples: res.samples.slice(0, 20) },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, knob, ...res, gib: +(res.bytes / 1024 ** 3).toFixed(3) });
+  })
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup
