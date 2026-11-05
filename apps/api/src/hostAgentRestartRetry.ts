@@ -104,6 +104,14 @@ export function isConnectionRefused(e: unknown): boolean {
   return (e as { code?: unknown } | null | undefined)?.code === 'ConnectionRefused';
 }
 
+/** A connection the host agent cut mid-request ("The socket connection was
+ *  closed unexpectedly"): during a restart, the in-flight requests. NOT safe
+ *  to retry in general (the op may have run); a caller whose op is idempotent
+ *  opts in with `alsoRetry`. */
+export function isConnectionReset(e: unknown): boolean {
+  return (e as { code?: unknown } | null | undefined)?.code === 'ECONNRESET';
+}
+
 /** 12s covers all 72 measured restarts (max 11.492s). */
 export const RESTART_RETRY_BUDGET_MS = 12_000;
 /** A refused connect returns in ~1ms, so the wait is the entire cost of an
@@ -170,7 +178,12 @@ function hostSilent(last: unknown, what: string, budgetMs: number): Error {
  */
 export async function retryWhileHostAgentRestarts<T>(
   attempt: () => Promise<T>,
-  opts: { what: string; hostHeartbeating: boolean; budgetMs: number; delayMs: number },
+  opts: {
+    what: string; hostHeartbeating: boolean; budgetMs: number; delayMs: number;
+    /** Also ride out these errors. Only for an op that is safe to send again
+     *  whole (a file write from a complete spool), never for exec. */
+    alsoRetry?: (e: unknown) => boolean;
+  },
 ): Promise<T> {
   const started = Date.now();
   const deadline = started + opts.budgetMs;
@@ -189,7 +202,7 @@ export async function retryWhileHostAgentRestarts<T>(
       }
       return out;
     } catch (e) {
-      if (!isConnectionRefused(e)) throw e;
+      if (!isConnectionRefused(e) && !opts.alsoRetry?.(e)) throw e;
       if (!opts.hostHeartbeating) throw hostSilent(e, opts.what, opts.budgetMs);
       // Check the deadline INCLUDING the sleep we are about to take, so the
       // budget is a ceiling on the caller's wait and not merely on when we stop

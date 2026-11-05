@@ -32,7 +32,8 @@ import { audit as writeAudit } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating } from '../invmAgent';
+import { retryWhileHostAgentRestarts, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -3215,8 +3216,20 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // destination before copying, so replaying an interrupted client body
     // would corrupt an existing file.
     spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-    upload = await spool.openReadable();
-    await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal, {}, { atomic });
+    const whole = spool;
+    // A host-agent restart (every host roll) refuses new connections and cuts
+    // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
+    // uploads in the second the fast host's agent restarted; lane: 25 of 853).
+    // The write is sent again from the complete spool, so the guest's file
+    // ends whole either way: a cut write is replaced by the full one. Only
+    // while the host heartbeats, within the restart budget.
+    await retryWhileHostAgentRestarts(async () => {
+      upload = await whole.openReadable();
+      await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic });
+    }, {
+      what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
+      budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
+    });
     return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
