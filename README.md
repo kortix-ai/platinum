@@ -18,7 +18,7 @@
 
 Platinum runs AI-generated and other untrusted code in sandboxes on your own hardware. Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a shared-kernel container. You drive it from the TypeScript or Python SDK, the CLI, or an MCP server.
 
-- **Fast:** claiming a pre-booted sandbox takes 10 to 14 ms, and its first command runs about 22 ms later on a single box ([numbers](#performance)).
+- **Fast:** creates are served from a warm pool of pre-booted VMs, and new disks are copy-on-write clones of a template.
 - **Stateful:** snapshot, fork, stop and resume sandboxes, and attach persistent volumes.
 - **Batteries included:** secrets, preview URLs for exposed ports, templates built from Linux container images (any image with `/bin/sh`), and a terminal over WebSocket.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
@@ -137,26 +137,6 @@ Under the hood:
 - **Object storage** (any S3-compatible store) is optional. It enables archive, cross-host moves, backups, persistent volumes, builds from an uploaded context, and sharing templates between hosts.
 
 Clients and dashboards live in [`packages/`](packages) (TypeScript and Python SDKs, CLI, MCP server) and [`apps/web`](apps/web).
-
-## Performance
-
-Historical P50 results from [`verify/`](verify) on a 6-core AMD EPYC host with NVMe (Scaleway EM-B130E), measured with `curl -w` on the control plane itself, so they exclude your network. Single-box puts the control plane and the sandbox host on one machine; split-box puts them on separate machines in one datacenter.
-
-| What | Single-box | Split-box |
-|---|---:|---:|
-| Claim a pre-booted sandbox from the warm pool | 14 ms | 10 ms |
-| First exec on a warm sandbox, end to end | 22 ms | 32 ms |
-| Exec round trip (control plane to guest and back) | 4 ms | 14 ms |
-| Cold boot of the base template (rootfs copy, network, VM boot, agent up) | 98 ms | 98 ms |
-| Resume a stopped sandbox | ~0.3 s | ~1.2 s |
-| Snapshot (disk, point in time) | ~0.2 s | ~0.2 s |
-| Fork from a snapshot | ~3.5 s | ~3.5 s |
-
-Cold boot is 313 ms at P95, and the first command after a cold boot runs at about 133 ms. Creates run at about 26 per second while the warm pool lasts and drop to about 1 per second once it is empty. Larger images take longer. [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) has the full numbers and their limits.
-
-**Capacity.** Two knobs decide how much a host takes on. `PT_CPU_OVERCOMMIT` (host agent, default `5`) sets how many vCPUs are sold per logical CPU (SMT threads count). `PT_HOST_CPU_REFUSE_PCT` (control plane, default `85`) stops placing new sandboxes on a host whose measured CPU use is above that percentage. Most agent workloads sit idle most of the time, so the ticket ceiling and the real-CPU guard are kept separate.
-
-GPU sandboxes (a real NVIDIA card passed through to the VM) are in preview.
 
 ## Working on the code
 
