@@ -7,7 +7,7 @@
 //   PT_API_URL=... PT_TOKEN=... S=10 FILES=20000 MODE=shuffled bun depot-indep.ts
 //
 // Every session saves at the same moment, as independent sessions do: with
-// volume format 2 (flags.vol_chunked_format, or the org's volChunked) they
+// volume format 2 (every new volume) they
 // share the files' chunks through the chunk catalog even then. Measured per
 // session: the save's time in the guest and its uploaded bytes (commit
 // history). Then the org's block sweep runs and RESULT.stored has what the

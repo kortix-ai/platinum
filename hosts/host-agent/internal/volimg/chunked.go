@@ -326,14 +326,6 @@ func newPackBuilder(frame int) *PackBuilder {
 	return &PackBuilder{seen: map[SHA]bool{}, target: max(frame, 1)}
 }
 
-// NewWholePackBuilder starts an empty format 3 pack: each chunk (a whole
-// block) is a frame of its own, and the footer says so (PackFlagWhole).
-func NewWholePackBuilder() *PackBuilder {
-	p := newPackBuilder(1)
-	p.flags = PackFlagWhole
-	return p
-}
-
 // Add stores raw, whose sha256 is sha; a chunk already in the pack is not
 // stored twice.
 func (p *PackBuilder) Add(sha SHA, raw []byte) {

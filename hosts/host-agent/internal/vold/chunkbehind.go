@@ -168,10 +168,9 @@ func (d *Daemon) behindFilesPath(commitID string) string {
 
 // behindEligible reports whether a format 2 commit of this mount may be
 // acknowledged before its chunk write: the policy's fast ack (the operator
-// flag and the L2), a host that can write chunks, and a format 2 mount
-// (format 3 stores whole blocks into packs with locators).
-func (m *Mount) behindEligible(st mountState, chunked, packed bool) bool {
-	return chunked && !packed && st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
+// flag and the L2) and a host that can write chunks.
+func (m *Mount) behindEligible(st mountState, chunked bool) bool {
+	return chunked && st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
 }
 
 // behindAdmit reports whether a commit of n blocks may go behind: the mount

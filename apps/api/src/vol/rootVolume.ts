@@ -191,6 +191,10 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
       // A root filesystem is never synced into from head: one writer, explicit pulls only.
       syncMode: 'git',
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
+      // The one volume still made as format 1 (the new-volume guard,
+      // service.ts assertNewVolumeFormat, is for data volumes): a root disk is a
+      // single writer with an async index and fast ack, which a format 2 mount
+      // does not have. Retiring format 1's whole-block write path waits on this.
       temporary: false, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
     }).returning();
     init = await appendHead(tx, v, {

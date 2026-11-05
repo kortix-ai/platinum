@@ -33,7 +33,8 @@ dbTest('a ready host on another namespace cannot authorize a CP empty-image copy
   const { createVolume, recordEmptyImage } = await import('./service');
   const { volLimits } = await import('../config');
   const foreign = volStorageFingerprint({ ...volS3()!.cfg, prefix: 'prod' });
-  await pg`UPDATE hosts SET vol_v=2, vol_config_fingerprint=${foreign} WHERE id=${host}`;
+  // A new volume is format 2, so its gateway host reads chunked blocks (volChunkV >= 1).
+  await pg`UPDATE hosts SET vol_v=2, vol_config_fingerprint=${foreign}, metadata=${pg.json({ volChunkV: 2 })} WHERE id=${host}`;
   receiptKey = `vol.empty.${foreign}.${volLimits(org).volMaxGiB}`;
   await recordEmptyImage(foreign, volLimits(org).volMaxGiB, 'a'.repeat(64), 'b'.repeat(64), host);
   await expect(createVolume(org, { name: 'mismatched', author: { kind: 'system', id: null } }))

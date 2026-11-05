@@ -89,7 +89,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
 		OnStored: onStored, Prefetch: prefetch, Reported: r.Reported,
 		Plan: volimg.ChunkPlanIn{
-			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole,
+			Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
 				b := r.Base[blk]
@@ -130,15 +130,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			},
 		},
 	})
-	var placed map[int64]vold.ChunkRef
-	if res.Placed != nil {
-		placed = make(map[int64]vold.ChunkRef, len(res.Placed))
-		for blk, k := range res.Placed {
-			placed[blk] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
-		}
-	}
 	return vold.ChunkedResult{
-		Placed:  placed,
 		Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs,
 		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
 		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
@@ -252,7 +244,7 @@ func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, re
 	return nil
 }
 
-// volPacks is the daemon's vold.PackStore (format 3, volimg/locator.go).
+// volPacks is the daemon's vold.PackStore: the read side of format 3 (volimg/locator.go).
 type volPacks struct{ st *volimg.S3Store }
 
 func (p volPacks) GetLocator(ctx context.Context, org string, seg vold.Sha) (*vold.Locator, error) {
@@ -265,14 +257,6 @@ func (p volPacks) GetLocator(ctx context.Context, org string, seg vold.Sha) (*vo
 		out.Entries[i] = vold.LocEntry{Pack: vold.Sha(e.Pack), Off: e.Off, Stored: e.Stored}
 	}
 	return out, nil
-}
-
-func (p volPacks) PutLocator(ctx context.Context, org string, seg vold.Sha, l *vold.Locator) error {
-	in := &volimg.Locator{Entries: make([]volimg.LocEntry, len(l.Entries))}
-	for i, e := range l.Entries {
-		in.Entries[i] = volimg.LocEntry{Pack: volimg.SHA(e.Pack), Off: e.Off, Stored: e.Stored}
-	}
-	return p.st.PutLocator(ctx, org, volimg.SHA(seg), in)
 }
 
 func (p volPacks) ReadBlocks(ctx context.Context, org string, refs []vold.ChunkRef) ([][]byte, error) {

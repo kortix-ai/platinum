@@ -1723,10 +1723,8 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     // acknowledges a commit once its changed blocks are on its NVMe and the
     // L2, and the chunk write (claims, packs, recipes) goes behind, bounded
     // per mount (vold chunkbehind.go). A host without it ignores fastAck on
-    // a chunked mount and commits as before. Format 3 stores whole blocks in
-    // packs with locators, and keeps neither.
+    // a chunked mount and commits as before.
     policy.writeBehind = false;
-    if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).

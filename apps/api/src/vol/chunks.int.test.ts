@@ -245,24 +245,9 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   expect((await hostChunksStored(hostB, { volumeId: v2, upload: 'vc_x', refs: [{ ...ref(sha('bad'), sha('rp')), at: 900 }] })).status).toBe(400);
 });
 
-dbTest('new volumes are format 2 behind the org override; a format 2 volume needs a reader host', async () => {
-  const { K, patchOrgOverride, setConfig, volChunkedEnabled } = await import('../config');
-  const { newVolumeFormat, volumeFormat } = await import('./service');
+dbTest('a format 2 volume needs a reader host', async () => {
+  const { volumeFormat } = await import('./service');
   const { pickGatewayHost } = await import('./gateway');
-  // The org's own override, so no other file's volumes change format. The
-  // namespace switch is on as every vol int file leaves it.
-  await setConfig(K.VOLUMES_ENABLED, true, 'chunks.int');
-  try {
-    await patchOrgOverride(orgId, { set: { volV1: true, volChunked: false } }, 'chunks.int');
-    expect(newVolumeFormat(orgId)).toBe(1);
-    await patchOrgOverride(orgId, { set: { volChunked: true } }, 'chunks.int');
-    expect(volChunkedEnabled(orgId)).toBe(true);
-    expect(newVolumeFormat(orgId)).toBe(2);
-    await patchOrgOverride(orgId, { set: { volV1: false } }, 'chunks.int');
-    expect(newVolumeFormat(orgId)).toBe(1); // volumes off for the org: nothing new at all
-  } finally {
-    await patchOrgOverride(orgId, { unset: ['volChunked', 'volV1'] }, 'chunks.int');
-  }
   expect(volumeFormat({ volFormat: null })).toBe(1);
   expect(volumeFormat({ volFormat: 2 })).toBe(2);
   // Only hostA reads chunked blocks (volChunkV 2): a format 2 gateway is never hostB.

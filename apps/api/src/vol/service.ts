@@ -9,7 +9,7 @@
 import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, volChunkedEnabled, volChunkedFormat, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
@@ -221,13 +221,19 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  */
 export type SyncMode = 'drive' | 'git';
 
-/** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
+/**
+ * Volume format 1 stores each block whole; format 2 as a recipe of chunks
+ * (vol/chunks.ts). Format 2 is the only format a new data volume has: format
+ * 1 survives in root disks (vol/rootVolume.ts), and in a data volume only
+ * until the converter (vol/convert.ts) has moved it.
+ */
 export const VOL_FORMAT_CHUNKED = 2;
 /**
  * Format 3 (packed blocks, volimg/locator.go): each block whole, in packs,
  * with a locator per map segment so a cold reader fetches a pack range at a
  * time. Its blocks have recipes like format 2's, so every format 2 reader and
- * the GC handle it as format 2.
+ * the GC handle it as format 2. Nothing creates or commits one any more; the
+ * constant stays for the read path of any that remain.
  */
 export const VOL_FORMAT_PACKED = 3;
 
@@ -239,13 +245,14 @@ export function volumeFormat(v: { volFormat?: number | null }): number {
 }
 
 /**
- * The format of an org's new volume: 3 when the org's volChunked override is
- * 3, 2 behind flags.vol_chunked_format (or the org's volChunked = true),
- * else 1.
+ * The guard on every insert of a new data volume (createVolume, forkVolume):
+ * only format 2 is created. A root disk is the one volume still made as
+ * format 1, and it does not pass through here (vol/rootVolume.ts).
  */
-export function newVolumeFormat(orgId: string): number {
-  if (!volChunkedEnabled(orgId)) return 1;
-  return volChunkedFormat(orgId) === VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
+export function assertNewVolumeFormat(format: number): void {
+  if (format !== VOL_FORMAT_CHUNKED) {
+    throw new VolConflict(409, 'volume_format_retired', `new volumes are format ${VOL_FORMAT_CHUNKED}; format ${format} is no longer created`, { format });
+  }
 }
 
 /** A sync_mode from a request: absent is drive, the default for new volumes. */
@@ -268,15 +275,12 @@ export async function createVolume(orgId: string, opts: {
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
   // any healthy host turned namespace drift into a CopyObject 500.
-  // A format 2 volume's gateway must read chunked blocks; with none, the
-  // volume is made format 1 rather than not at all.
-  let format = newVolumeFormat(orgId);
+  // A format 2 volume's gateway must read chunked blocks: with none, the
+  // create waits (503) rather than making a volume of a retired format.
+  const format = VOL_FORMAT_CHUNKED;
+  assertNewVolumeFormat(format);
   // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
-  let gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0, false);
-  if (!gw && format >= VOL_FORMAT_CHUNKED) {
-    format = 1;
-    gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 0, false);
-  }
+  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
   const sizeGiB = volLimits(orgId).volMaxGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
@@ -325,6 +329,11 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   const nameProblem = volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   const s3 = requireS3();
+  // A fork of a data volume is format 2 whatever its source is: its head
+  // shares the source's blocks, whole ones included, which a format 2 volume
+  // reads as it reads recipes. A root disk fork stays its source's format.
+  const forkFormat = opts.root ? volumeFormat(src) : VOL_FORMAT_CHUNKED;
+  if (!opts.root) assertNewVolumeFormat(forkFormat);
   const id = newVolumeId();
   const commitId = newCommitId();
   // A just-made commit's image.json and index.bin may still be held in
@@ -363,8 +372,8 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // A fork shares its source's blocks, recipes included: it is read,
-        // and swept, as its source is (vol/sweep.ts SweepVolume.chunked).
-        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: volumeFormat(src), createdBy: author.userId ?? null, updatedAt: now,
+        // and swept, as a format 2 volume is (vol/sweep.ts SweepVolume.chunked).
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: forkFormat, createdBy: author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0,
       }).returning();
       head = await appendHead(tx, v, {

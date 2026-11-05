@@ -17,7 +17,7 @@ const FormatChunked = 2
 // journal keeps (chunkjournal.go), and the writer claims each one's pack
 // again before it reuses it: after a restart, the journal's packs are
 // claimed ahead of the plan, in parallel.
-func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents, whole bool, reported func(wait func() int)) (ChunkedResult, error) {
+func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents, reported func(wait func() int)) (ChunkedResult, error) {
 	blocks := map[int64]Sha{}
 	bases := map[int64]Sha{}
 	for _, blk := range dirty {
@@ -39,13 +39,8 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 		return ChunkedResult{}, err
 	}
 	pin := &layerSet{frozen: []*epoch{e}, base: base, commit: true}
-	format := FormatChunked
-	if whole {
-		format = FormatPacked
-	}
-	res, err := m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, format), ChunkedReq{
-		Whole: whole,
-		Org:   m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
+	res, err := m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, FormatChunked), ChunkedReq{
+		Org: m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
 		Image:  view{ls: pin, br: commitReader{m}},
 		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.rp().Has(u) },
 		Blocks: blocks, Base: bases, Files: files,

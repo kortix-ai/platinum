@@ -14,10 +14,12 @@ import (
 	"time"
 )
 
-// Volume format 3: packed blocks (volimg/locator.go).
+// Volume format 3: packed blocks (volimg/locator.go). Read side only: no
+// volume is created or committed as format 3 any more, and the objects that
+// remain are read until the GC has retired them.
 //
-// A format 3 commit stores its changed blocks whole, in packs, in block
-// order, and writes a locator per changed map segment: where each of the
+// A format 3 commit stored its changed blocks whole, in packs, in block
+// order, and wrote a locator per changed map segment: where each of the
 // segment's blocks sits in a pack. A format 3 mount that misses a block in
 // L1 (and the L2) asks its segment's locator, reads the block's frame with
 // one ranged GET, and starts reading the rest of that pack's blocks the
@@ -75,7 +77,6 @@ type PackStore interface {
 	// GetLocator returns segment seg's locator; an fs.ErrNotExist error
 	// when it has none.
 	GetLocator(ctx context.Context, org string, seg Sha) (*Locator, error)
-	PutLocator(ctx context.Context, org string, seg Sha, l *Locator) error
 	// ReadBlocks reads whole blocks out of packs (refs as LocEntry.ref
 	// makes them), each verified; a pack that is gone is an fs.ErrNotExist
 	// error and is never brought back from the trash.
@@ -465,100 +466,4 @@ func (d *Daemon) readGroup(ctx context.Context, org string, grp []groupBlock) {
 	}
 	close(res.done)
 	wg.Wait()
-}
-
-// ---- writing ----
-
-// writeLocators writes the locator of each segment of next that this commit
-// changed: its new blocks from placed (where the chunk writer stored them),
-// the blocks it kept from the base's locator of the same segment. A block
-// neither places is left out (its recipe still finds it). A locator is only
-// ever a hint: one that fails to go up costs reads their speed, not the
-// commit. It runs after the blocks' recipes are stored, so every entry names
-// a pack that is there.
-func (m *Mount) writeLocators(ctx context.Context, base, next *ImageMap, desc *ImageDesc, placed map[int64]ChunkRef) (wrote, entries int) {
-	d := m.d
-	if d.cfg.Packs == nil {
-		return 0, 0
-	}
-	org := m.org()
-	nb := int64(len(next.Blocks))
-	for s, segp := range desc.Segments {
-		if segp == nil || (s < len(base.segShas) && base.segShas[s] != nil && *base.segShas[s] == *segp) {
-			continue
-		}
-		seg, err := ParseSha(*segp)
-		if err != nil {
-			continue
-		}
-		lo := int64(s) * SegmentBlocks
-		hi := min(lo+SegmentBlocks, nb)
-		var baseLoc *Locator
-		var baseLo int64
-		if lo < int64(len(base.Blocks)) {
-			baseLoc, baseLo = d.segLocator(ctx, org, base, lo)
-		}
-		l := &Locator{Entries: make([]LocEntry, hi-lo)}
-		n := 0
-		for blk := lo; blk < hi; blk++ {
-			sha := next.Blocks[blk]
-			if sha.IsZero() {
-				continue
-			}
-			if r, ok := placed[blk]; ok && r.Sha == sha {
-				if e, ok := locEntryOf(r); ok {
-					l.Entries[blk-lo] = e
-					n++
-					continue
-				}
-			}
-			if baseLoc != nil && blk < int64(len(base.Blocks)) && base.Blocks[blk] == sha {
-				if e := baseLoc.at(blk - baseLo); e.known() {
-					l.Entries[blk-lo] = e
-					n++
-				}
-			}
-		}
-		if n == 0 {
-			continue
-		}
-		// The segment's content may already have a locator (another
-		// commit made the same segment): keep every block it places that
-		// this one does not, so a locator never loses an entry.
-		if old := d.locator(ctx, org, seg); old != nil && len(old.Entries) == len(l.Entries) {
-			more := 0
-			for i, e := range old.Entries {
-				if !l.Entries[i].known() && e.known() {
-					l.Entries[i] = e
-					more++
-				}
-			}
-			n += more
-			if sameLocator(old, l) {
-				wrote++
-				entries += n
-				continue
-			}
-		}
-		if err := d.cfg.Packs.PutLocator(ctx, org, seg, l); err != nil {
-			log.Printf("[vold] %s locator of segment %d (%s): %v; its blocks read through their recipes", m.key(), s, seg, err)
-			continue
-		}
-		d.rememberLocator(org, seg, l)
-		wrote++
-		entries += n
-	}
-	return wrote, entries
-}
-
-func sameLocator(a, b *Locator) bool {
-	if len(a.Entries) != len(b.Entries) {
-		return false
-	}
-	for i := range a.Entries {
-		if a.Entries[i] != b.Entries[i] {
-			return false
-		}
-	}
-	return true
 }

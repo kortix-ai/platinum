@@ -44,9 +44,8 @@ type Config struct {
 	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
 	// such a mount commits whole blocks, which its volume reads as well.
 	Chunks ChunkWriter
-	// Packs reads and writes format 3 locators and reads blocks out of
-	// packs (packed.go). Without it a format 3 mount reads its blocks
-	// through their recipes and writes no locators.
+	// Packs reads format 3 locators and blocks out of packs (packed.go).
+	// Without it a format 3 mount reads its blocks through their recipes.
 	Packs       PackStore
 	Journal     JournalReplayer
 	Backend     string // "ublk"
@@ -98,10 +97,8 @@ type HoldReq struct {
 	Since time.Time
 	// Need is the most the commit's earlier tries held.
 	Need int64
-	// Blocks are the dirty blocks a format 2 or 3 commit will chunk.
+	// Blocks are the dirty blocks a format 2 commit will chunk.
 	Blocks int
-	// Whole: they are stored whole (format 3), one chunk each.
-	Whole bool
 }
 
 // startMountDevice brings up a mount's block device (Mount.startDevice); a
