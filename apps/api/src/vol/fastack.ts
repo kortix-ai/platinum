@@ -18,7 +18,7 @@
 // then the gateway reads through L2). Only that job waits: the batch goes up
 // to it (pendingBlockWaits).
 
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingBlocks } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -90,7 +90,7 @@ export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promis
  * UPDATE: `seq` itself when nothing of the volume is pending, else unchanged.
  * Costs one index probe on a table that is empty unless fast ack is on.
  */
-export const durableSeqOnAdvance = (volumeId: string, seq: number, ownPending: boolean) => ownPending
+export const durableSeqOnAdvance = (volumeId: string, seq: number | SQL, ownPending: boolean) => ownPending
   ? sql`durable_seq`
   : sql`CASE WHEN EXISTS (SELECT 1 FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL) THEN durable_seq ELSE ${seq}::bigint END`;
 

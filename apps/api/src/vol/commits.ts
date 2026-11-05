@@ -91,6 +91,43 @@ export async function beginIntent(args: {
   return { intentId: id, leaseExpiresAt };
 }
 
+/**
+ * beginIntent for the host that owns `mountId`, in one round trip instead of
+ * the four that look up its authority, the volume and an earlier intent
+ * before writing: the checks the route makes ride in the statements, which
+ * write only when they hold. Null when they do not (or the mount's host is
+ * another: a departing host, a stranger, a fenced generation, a deleted
+ * volume): the caller then takes the long way, which answers why.
+ *  - the mount is on this host, and the volume is not deleted;
+ *  - a root disk or an exclusive mount is in the generation the host holds.
+ * An intent of the commit that is active is renewed; one that ended is
+ * answered as it is; otherwise one opens (the org is the volume's own).
+ */
+export async function beginIntentGuarded(args: {
+  volumeId: string; hostId: string; mountId: string; commitId: string; baseCommitId?: string | null; generation?: number | null;
+}): Promise<{ intentId: string; leaseExpiresAt: Date } | null> {
+  const lease = new Date(Date.now() + intentLeaseMs());
+  const id = newIntentId();
+  const served = sql`EXISTS (SELECT 1 FROM volume_mounts m JOIN volumes v ON v.id = m.volume_id
+      WHERE m.id = ${args.mountId} AND m.volume_id = ${args.volumeId} AND m.host_id = ${args.hostId} AND v.deleted_at IS NULL
+        AND ((m.mount_path <> '/' AND NOT m.exclusive) OR m.generation = ${args.generation ?? null}))`;
+  const mine = sql`i.commit_id = ${args.commitId} AND i.volume_id = ${args.volumeId}`;
+  const [renewed, opened, existing] = await pipelinedTransaction<any[]>(db, (tx) => tx.send([
+    sql`UPDATE volume_commit_intents i SET lease_expires_at = ${lease.toISOString()}::timestamptz WHERE ${mine} AND i.state = 'active' AND ${served} RETURNING i.id`,
+    sql`INSERT INTO volume_commit_intents (id, volume_id, org_id, host_id, mount_id, commit_id, base_commit_id, lease_expires_at)
+        SELECT ${id}, v.id, v.org_id, ${args.hostId}, ${args.mountId}, ${args.commitId}, ${args.baseCommitId ?? null}, ${lease.toISOString()}::timestamptz
+          FROM volumes v
+         WHERE v.id = ${args.volumeId} AND ${served}
+           AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE ${mine})
+        RETURNING id`,
+    sql`SELECT i.id, i.lease_expires_at FROM volume_commit_intents i WHERE ${mine} AND ${served} LIMIT 1`,
+  ], { commit: true }));
+  if (renewed[0]) return { intentId: renewed[0].id as string, leaseExpiresAt: lease };
+  if (opened[0]) return { intentId: id, leaseExpiresAt: lease };
+  if (existing[0]) return { intentId: existing[0].id as string, leaseExpiresAt: new Date(existing[0].lease_expires_at as string | Date) };
+  return null;
+}
+
 export async function finishIntent(intentId: string, state: 'done' | 'released', ex: Tx = db): Promise<void> {
   await finishIntentQuery(ex, intentId, state);
 }
@@ -181,6 +218,12 @@ export type SubmitArgs = {
    * refuse (the transaction then rolls back having written nothing).
    */
   authorize?: { read: (tx: Tx) => any; decide: (rows: any[]) => Partial<Omit<SubmitArgs, 'authorize'>> };
+  /**
+   * With `authorize`: what the host's body says of the commit, which `decide`
+   * would otherwise turn into the arguments above. Only a head move sent in
+   * one round trip reads it (soleWriterHint), before any decide has run.
+   */
+  hostFlags?: { foreignOnly: boolean; foldersOnly: boolean; unchanged: boolean };
   /**
    * The volume.commit host commands this commit answers, and the result the
    * host would complete them with (vold's CommitResult for a fast-forward).
@@ -622,6 +665,76 @@ export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: stri
  * Then the intent is marked done and the mount's base advances. commit.json is
  * written after the transaction and the merge actor is dispatched on `queued`.
  */
+// ── a sole writer's head move in one round trip ────────────────────────────
+
+/**
+ * What a submit knows of a mount that was its volume's only writer (a root
+ * disk or an exclusive mount) when it last committed, so the next one need
+ * not read the volume, the mount, the base and the merge queue before it
+ * decides: it sends its writes in the same batch as the reads, behind a guard
+ * that holds every one of those decisions in SQL (soleWriterGuard). The hint
+ * only says which submits to try this for; every fact in it is checked again.
+ */
+type SoleWriterHint = { orgId: string; sandboxId: string };
+/** Hints remembered at most; past it the oldest go (their next submit takes the long way once). */
+export const SOLE_WRITERS_MAX = 20_000;
+const soleWriters = new Map<string, SoleWriterHint>();
+function rememberSoleWriter(mountId: string, h: SoleWriterHint): void {
+  soleWriters.delete(mountId);
+  soleWriters.set(mountId, h);
+  if (soleWriters.size > SOLE_WRITERS_MAX) soleWriters.delete(soleWriters.keys().next().value!);
+}
+/** Tests: forget every mount known to be a sole writer. */
+export function resetSoleWriters(): void { soleWriters.clear(); }
+/** The SQLSTATE of the guard's own failure (division_by_zero): the batch wrote nothing and the submit takes the long way. */
+const GUARD_FAILED = '22012';
+const guardFailed = (e: any): boolean => (e?.code ?? e?.cause?.code) === GUARD_FAILED;
+
+/** The hint for a submit that may take the short way: a plain fast-forward of the mount's own tree, nothing for the long way to decide. */
+function soleWriterHint(a: SubmitArgs): SoleWriterHint | null {
+  if (!a.mountId || !a.authorize || !a.hostFlags || !a.hostId || a.generation == null || !a.baseCommitId) return null;
+  if (isReplica(a.mountId) || a.finish || a.requireHead || a.requireActiveIntent || a.hostFlags.foreignOnly) return null;
+  if (removedCopiesOf(a.stats).length) return null;
+  return soleWriters.get(a.mountId) ?? null;
+}
+
+/**
+ * The checks the long way makes before a sole writer's commit lands on the
+ * head, as one statement that fails (division by zero) unless all of them
+ * hold, so that nothing behind it in the batch is written. It runs after the
+ * volume row lock, so it reads what is true once the lock is held. Row by
+ * row what the long way refuses or does otherwise:
+ *  - the volume exists, is a vold volume of the hinted org, is not deleted,
+ *    and its head is the commit's base;
+ *  - the commit id is not recorded yet (a retry answers what it landed);
+ *  - the base is a commit of this volume with another image (an unchanged
+ *    image is a noop);
+ *  - no merge is pending or running (the commit would be queued, not fast);
+ *  - the mount is the volume's one live sole writer, on this host, in this
+ *    generation, writable, with no sub_path, of the hinted sandbox;
+ *  - no other live mount of the volume is a sole writer.
+ * Returns the base's index sha, which decides whether the head's file tree
+ * changed.
+ */
+function soleWriterGuard(a: SubmitArgs, h: SoleWriterHint): SQL {
+  const vol = a.volumeId, mount = a.mountId!;
+  return sql`
+    SELECT 1 / (CASE WHEN
+      EXISTS (SELECT 1 FROM volumes v WHERE v.id = ${vol} AND v.driver = 'vold' AND v.org_id = ${h.orgId}
+                 AND v.deleted_at IS NULL AND v.head_commit_id = ${a.baseCommitId})
+      AND NOT EXISTS (SELECT 1 FROM volume_commits WHERE id = ${a.commitId})
+      AND EXISTS (SELECT 1 FROM volume_commits b WHERE b.id = ${a.baseCommitId} AND b.volume_id = ${vol} AND b.image_sha <> ${a.imageSha})
+      AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${vol} AND state IN ('pending', 'running'))
+      AND EXISTS (SELECT 1 FROM volume_mounts m
+                   WHERE m.id = ${mount} AND m.volume_id = ${vol} AND m.host_id = ${a.hostId} AND m.generation = ${Number(a.generation)}
+                     AND m.unmounted_at IS NULL AND (m.mount_path = '/' OR m.exclusive) AND m.sub_path = '' AND NOT m.read_only
+                     AND m.sandbox_id = ${h.sandboxId})
+      AND NOT EXISTS (SELECT 1 FROM volume_mounts m
+                       WHERE m.volume_id = ${vol} AND m.id <> ${mount} AND m.unmounted_at IS NULL AND (m.mount_path = '/' OR m.exclusive))
+    THEN 1 ELSE 0 END) AS ok,
+    (SELECT index_sha FROM volume_commits WHERE id = ${a.baseCommitId}) AS base_index_sha`;
+}
+
 export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   // With `authorize`, completed inside the transaction (its decide).
   let args: SubmitArgs = argsIn;
@@ -641,8 +754,64 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   // waiters once it commits.
   let finishedRows: HostCommandRow[] = [];
   let finishedIds: string[] = [];
-  const result: SubmitResult = await pipelinedTransaction(db, async (tx: Tx) => {
-    clamped = null; droppedCopies = 0; queuedUnsettled = false; sameTreeFrom = null; // a retried transaction decides again
+  // Set when the long way found the mount to be its volume's only writer.
+  let learned: SoleWriterHint | null = null;
+  // The short way: a sole writer's fast-forward is guarded and written in the
+  // batch that would only have read for it, and committed with it. One round
+  // trip instead of two. A guard that fails wrote nothing (the batch aborts
+  // and rolls back); the long way then decides, and says what is wrong.
+  const hint = soleWriterHint(argsIn);
+  let shortWay: SubmitResult | null = null;
+  if (hint) {
+    try {
+      shortWay = await pipelinedTransaction(db, async (tx: Tx): Promise<SubmitResult> => {
+        const a = argsIn, f = a.hostFlags!, base = a.baseCommitId!;
+        const now = new Date();
+        const meta = a.meta ?? [];
+        const pending = a.pendingBlocks ?? [];
+        const next = sql`commit_seq + 1`;
+        const sent = await tx.send([
+          tx.select({ id: volumes.id }).from(volumes).where(eq(volumes.id, a.volumeId)).limit(1).for('no key update'),
+          soleWriterGuard(a, hint),
+          tx.insert(volumeCommits).values({
+            id: a.commitId, volumeId: a.volumeId, orgId: hint.orgId, baseId: base,
+            authorKind: 'sandbox', authorId: hint.sandboxId, sandboxId: hint.sandboxId, mountId: a.mountId!,
+            subPath: '', imageSha: a.imageSha, indexSha: a.indexSha, sizeBytes: a.sizeBytes,
+            logicalBytes: a.logicalBytes, fileCount: a.fileCount, generation: Number(a.generation),
+            stats: statsOf(a.stats, null, null), createdAt: now, metaFlushed: meta.length === 0,
+            seq: sql`(SELECT commit_seq + 1 FROM volumes WHERE id = ${a.volumeId})`, onHead: true, kind: a.headKind ?? 'fast', parentId: base,
+          }).returning(),
+          tx.update(volumes).set({
+            headCommitId: a.commitId, commitSeq: next, logicalBytes: a.logicalBytes, fileCount: a.fileCount,
+            lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(a.volumeId, next, pending.length > 0),
+          }).where(eq(volumes.id, a.volumeId)),
+          ...commitMetaQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId }, meta),
+          ...(pending.length ? pendingBlockQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId, hostId: a.hostId!, l2Node: a.l2Node ?? null }, pending, a.pendingNodes) : []),
+          ...(a.intentId ? [finishIntentQuery(tx, a.intentId, 'done')] : []),
+          sql`
+            UPDATE volume_merge_jobs j SET superseded_at = now()
+              FROM volume_commits s
+             WHERE j.volume_id = ${a.volumeId} AND j.state = 'failed' AND j.superseded_at IS NULL
+               AND s.id = j.side_commit_id AND s.mount_id = ${a.mountId} AND s.base_id = ${base}
+               AND s.id <> ${a.commitId}`,
+          tx.update(volumeMounts).set({ baseCommitId: a.commitId, lastCommitId: a.commitId, lastCommitAt: now, updatedAt: now })
+            .where(and(eq(volumeMounts.id, a.mountId!), eq(volumeMounts.volumeId, a.volumeId))),
+        ], { commit: true });
+        written = sent[2]?.[0] ?? null;
+        const baseIndexSha = (sent[1]?.[0] as { base_index_sha: string | null } | undefined)?.base_index_sha ?? null;
+        // The same files as the head it replaced (see the long way).
+        sameTreeFrom = (a.indexSha != null && baseIndexSha === a.indexSha) || (f.unchanged && removedCopiesOf(a.stats).length === 0) ? base : null;
+        return { outcome: 'fast', headCommitId: a.commitId, seq: Number(written!.seq), commitId: a.commitId };
+      });
+    } catch (e) {
+      if (!guardFailed(e)) throw e;
+      // Not what the hint said: forget it (the long way learns it again if it holds).
+      soleWriters.delete(argsIn.mountId!);
+      written = null; sameTreeFrom = null;
+    }
+  }
+  const result: SubmitResult = shortWay ?? await pipelinedTransaction(db, async (tx: Tx) => {
+    clamped = null; droppedCopies = 0; queuedUnsettled = false; sameTreeFrom = null; learned = null; // a retried transaction decides again
     finishedRows = []; finishedIds = [];
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
     // not the FK KEY SHARE each insert of a volume's child row takes. Under
@@ -874,8 +1043,15 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     }
     const answers = await tx.send(writes as Array<SQL | PromiseLike<unknown>>, { commit: true });
     landed.forEach((f, i) => f?.(answers[i]));
+    // The mount is its volume's only writer, and this commit went on the head
+    // as it moved: its next submit may take the short way.
+    if (out.outcome === 'fast' && root && args.mountId && root.id === args.mountId && subPath === '' && args.hostId && args.generation != null && args.sandboxId) {
+      learned = { orgId: vol.orgId, sandboxId: args.sandboxId };
+    }
     return out;
   });
+  const sole = learned as SoleWriterHint | null;
+  if (sole && !shortWay && argsIn.mountId) rememberSoleWriter(argsIn.mountId, sole);
   // Committed: wake whatever waits on those commands, as their completion
   // would have (api/hosts.ts notifyCommand, notifySandbox).
   for (const row of finishedRows) {

@@ -12,7 +12,7 @@ import { withRetry } from '../db/retry';
 import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
 import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
-import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
+import { beginIntent, beginIntentGuarded, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage } from './mounts';
 
@@ -341,6 +341,13 @@ export async function hostBeginIntent(hostId: string, raw: unknown): Promise<Hos
   try {
     const b = IntentBody.parse(raw);
     if (isReplicaId(b.mountId)) return await replicaBeginIntent(hostId, b);
+    // The usual case, a mount's own host: one round trip. Anything it cannot
+    // vouch for (a stranger, a fenced generation, a deleted volume, the host a
+    // sandbox just left) falls through to the checks below, which say why.
+    if (b.mountId) {
+      const r = await beginIntentGuarded({ volumeId: b.volumeId, hostId, mountId: b.mountId, commitId: b.commitId, baseCommitId: b.baseCommitId, generation: b.generation });
+      if (r) return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });
+    }
     const auth = await authority(hostId, b.volumeId, b.mountId);
     if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     const [vol] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
@@ -485,6 +492,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
             return from(auth);
           },
         } : undefined,
+        hostFlags: mountId && !known ? { foreignOnly: b.foreignOnly === true, foldersOnly: b.foldersOnly === true, unchanged: b.unchanged === true } : undefined,
         meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
         pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
         generation: b.generation ?? null, finish: mountId ? commandOf(b.command) : undefined,
