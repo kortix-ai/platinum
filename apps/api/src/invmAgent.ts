@@ -142,21 +142,54 @@ function viaProxy(sandboxId: string): boolean {
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
 
 // In-flight exec counter per sandbox. The phantom-running reaper in
-// reconciler.ts queries this to skip sandboxes that are mid-call (e.g.
-// long CUDA inference, multi-GB pip install) — invm-agent legitimately
-// can't answer a fresh ping while a heavy exec is hogging vsock.
+// reconciler.ts skips sandboxes that are mid-call (e.g. long CUDA inference,
+// multi-GB pip install) — invm-agent legitimately can't answer a fresh ping
+// while a heavy exec is hogging vsock.
+//
+// The map only answers for execs THIS process serves, and the reaper runs on
+// the region leader while the exec may be served by any CP process. So a call
+// that outlives the reaper's 90 s last_activity_at window also refreshes that
+// column while it runs: the reaper's own query then excludes the sandbox no
+// matter which process holds the call. One write per EXEC_HEARTBEAT_MS per busy
+// sandbox, and none at all for calls that finish sooner.
+export const EXEC_HEARTBEAT_MS = 30_000;
 const _inFlightExecs = new Map<string, number>();
+const _execHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
 export function hasInFlightExec(sandboxId: string): boolean {
   return (_inFlightExecs.get(sandboxId) ?? 0) > 0;
 }
 
+export function execHeartbeat(sandboxId: string): Promise<unknown> {
+  return db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
+    .catch((e: any) => console.warn(`[invm] exec heartbeat ${sandboxId} failed: ${e?.message ?? e}`));
+}
+
+export function beginExec(sandboxId: string): () => void {
+  const n = (_inFlightExecs.get(sandboxId) ?? 0) + 1;
+  _inFlightExecs.set(sandboxId, n);
+  if (n === 1) {
+    const t = setInterval(() => { void execHeartbeat(sandboxId); }, EXEC_HEARTBEAT_MS);
+    t.unref?.();
+    _execHeartbeats.set(sandboxId, t);
+  }
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const c = (_inFlightExecs.get(sandboxId) ?? 1) - 1;
+    if (c > 0) { _inFlightExecs.set(sandboxId, c); return; }
+    _inFlightExecs.delete(sandboxId);
+    const t = _execHeartbeats.get(sandboxId);
+    if (t) { clearInterval(t); _execHeartbeats.delete(sandboxId); }
+  };
+}
+
 export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
-  _inFlightExecs.set(sandboxId, (_inFlightExecs.get(sandboxId) ?? 0) + 1);
+  const end = beginExec(sandboxId);
   try {
     return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
   } finally {
-    const c = (_inFlightExecs.get(sandboxId) ?? 1) - 1;
-    if (c <= 0) _inFlightExecs.delete(sandboxId); else _inFlightExecs.set(sandboxId, c);
+    end();
   }
 }
 

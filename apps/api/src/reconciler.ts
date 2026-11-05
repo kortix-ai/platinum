@@ -976,7 +976,7 @@ const PAST_PURGE_DAYS = sql`(
 
 /** Past retention: past 30 days, and past 90 when the exemption covers the row.
  *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
- *  half-written backup or snap ref, and the old CASE sent a NULL to its ELSE
+ *  half-written snap ref, and the old CASE sent a NULL to its ELSE
  *  (30 days). Plain NOT would hold those rows to 90 days. */
 const PURGE_ELIGIBLE = sql`(
   ${PAST_PURGE_DAYS}
@@ -4177,7 +4177,8 @@ export async function restorePhantomReaped(): Promise<void> {
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
-       AND s.backup_state = 'completed'
+       -- The key alone: it is written only by a completed backup, while
+       -- backup_state is the latest attempt's (destruction.ts).
        AND s.backup_s3_key IS NOT NULL
        AND s.last_backup_at IS NOT NULL
        -- The marks that mean "we freed the resource on suspicion" — one shared
@@ -5946,9 +5947,11 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
 //       inflightBuilders set from the dead process is gone too, so the
 //       new CP's reconciler safely sweeps.
 // Active builds in *this* process are excluded via inflightBuilders so we
-// don't race a healthy build during the microsecond gap between its two
-// cmd enqueues.
-async function reconcileSnapshotBuilderRows(): Promise<void> {
+// don't race a healthy build during the gap between its two cmd enqueues;
+// builds driven by ANY process are excluded by their metadata.builderAliveAt
+// heartbeat (seedBaker.ts stampBuilderAlive), which stops when that process
+// dies. 90 s = three missed BUILDER_HEARTBEAT_MS beats.
+export async function reconcileSnapshotBuilderRows(): Promise<void> {
   const active = [...inflightBuilders];
   const activeArr = active.length ? `{${active.join(',')}}` : '{}';
   // DESTROY(reconciler-snapshot-builder): scoped to snapshotBuilder='true' — a
@@ -5962,6 +5965,7 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND s.id <> ALL(${activeArr}::text[])
+       AND COALESCE((s.metadata->>'builderAliveAt')::timestamptz < NOW() - INTERVAL '90 seconds', true)
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} hc
           WHERE hc.sandbox_id = s.id

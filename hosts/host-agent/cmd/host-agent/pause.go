@@ -2241,6 +2241,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if pre != nil {
 		defer pre.abort() // every exit before the release; a no-op after it
 	}
+	// Sync a PRIVATE consumed-metadata replacement beside network setup. The
+	// original is untouched on network failure. Cleanup joins before the caller
+	// releases its lifecycle fence, even when preparation is still in flight.
+	pendingConsume := prepareConsumedStopSnapAsync(snapDir)
+	defer pendingConsume.discard()
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches,
 	// clearing any zombie of the previous life first, and re-apply the network
 	// policy onto it before CH is relaunched (prepareTapNetwork, side by side).
@@ -2286,7 +2291,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// image. Every failure below this point therefore leaves a disk-only stop
 	// snapshot, and a retry cold-boots the kept rootfs. Failures above it never
 	// launched the guest and keep the image resumable.
-	undoConsume, cerr := consumeStopSnapMemoryImage(snapDir)
+	undoConsume, cerr := pendingConsume.publish()
 	if cerr != nil {
 		teardownTAP(meta.Tap)
 		if ipIdx >= 0 {

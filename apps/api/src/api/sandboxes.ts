@@ -43,6 +43,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
@@ -2572,11 +2573,10 @@ async function loadSbxLite(c: any) {
  *
  * Two halves. Dropping either one is a different bug:
  *
- *   RESTORABLE — `backup_s3_key IS NOT NULL AND backup_state = 'completed'`,
- *   the predicate sweepFailed.ts adopted after the 2026-08-01 loss, kept
- *   character-for-character so "the sweep spared it" and "restore reaches it"
- *   cannot disagree. Both halves matter: the key is written when a backup is
- *   ENQUEUED; only 'completed' means the object finished uploading.
+ *   RESTORABLE — `backup_s3_key IS NOT NULL`, the backup half of the
+ *   predicate in destruction.ts, so "the sweep spared it" and "restore reaches
+ *   it" cannot disagree. The key is written only by a completed backup;
+ *   backup_state is the latest attempt's status and says nothing about it.
  *
  *   SYSTEM-DESTROYED — a non-empty error_message. This is what stops the route
  *   becoming a general undelete. `error_message` on `sandboxes` is written only
@@ -2603,7 +2603,7 @@ async function loadSbxLite(c: any) {
  */
 export function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
-    && !!sbx.backupS3Key && sbx.backupState === 'completed'
+    && !!sbx.backupS3Key
     && String(sbx.errorMessage ?? '').trim() !== '';
 }
 
@@ -2629,6 +2629,10 @@ type SandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
+// Keyed by sandbox id. A row read before a write committed must not be stored
+// after invalidateSbx() ran for that write (loadFence.ts) — the stale-row exec
+// below would otherwise come back for a full TTL.
+const sbxFence = newLoadFence<string>();
 /** GET /v1/sandboxes at or past this logs [list-slow] with its parameters. */
 export const LIST_SLOW_MS = 5_000;
 
@@ -2649,10 +2653,14 @@ export async function sandboxEnvCached(
   const version = sbx.envVersion ?? -1;
   const hit = envCache.get(sbx.id);
   if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
-  const [r] = await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
-    .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+  const r = await sbxFence.load(sbx.id,
+    async () => (await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
+      .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1))[0],
+    (r) => {
+      envCache.set(sbx.id, { version: r?.envVersion ?? version, env: (r?.envVars ?? {}) as Record<string, string>,
+        expires: Date.now() + ENV_CACHE_TTL_MS });
+    });
   const env = (r?.envVars ?? {}) as Record<string, string>;
-  envCache.set(sbx.id, { version: r?.envVersion ?? version, env, expires: Date.now() + ENV_CACHE_TTL_MS });
   if (envCache.size > 10_000) {
     for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
   }
@@ -2759,6 +2767,7 @@ export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
   envCache.delete(id);
+  sbxFence.invalidate(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -2800,8 +2809,8 @@ async function loadSbxCached(c: any) {
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
   // Same org scope as the key above (orgScope/isCrossOrgActor), every column but
   // env_vars.
-  const sbx = await sandboxLiteRowById(auth, id);
-  sbxCache.set(key, { row: sbx, expires: Date.now() + CACHE_TTL_MS });
+  const sbx = await sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+    (row) => sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }));
   // Bound the map; 10k entries is plenty for any realistic burst.
   if (sbxCache.size > 10_000) {
     for (const [k, v] of sbxCache) { if (v.expires < Date.now()) sbxCache.delete(k); if (sbxCache.size < 5_000) break; }
@@ -7152,7 +7161,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
     //
-    // backup_s3_key + backup_state='completed' is a CLAIM the row makes about
+    // backup_s3_key is a CLAIM the row makes about
     // an object it does not own the lifetime of: reapS3Keys (reconciler.ts)
     // deletes the object 30 days after deleted_at while the columns stay set
     // forever. Un-tombstoning on the strength of that claim alone would take a

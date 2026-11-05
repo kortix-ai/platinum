@@ -1413,11 +1413,21 @@ describe('backup_stale', () => {
     // two queries are the same WHERE clause; assert they stay that way rather
     // than trusting a comment.
     const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
-    const pred = /state = 'running' AND deleted_at IS NULL\s+AND runtime IN \$\{sql\(\[\.\.\.BACKUP_ELIGIBLE_RUNTIMES\]\)\}\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND runtime IN \$\{sql\(\[\.\.\.BACKUP_ELIGIBLE_RUNTIMES\]\)\}\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND NOT EXISTS \(SELECT 1 FROM volume_mounts rm WHERE rm\.sandbox_id = sandboxes\.id AND rm\.mount_path = '\/' AND rm\.unmounted_at IS NULL\)\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
     const hits = src.match(pred) ?? [];
     if (hits.length !== 2) {
       throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);
     }
+  });
+
+  test('the detail query filters BEFORE its per-sandbox lateral (OFFSET 0 fence)', () => {
+    // Unfenced, the planner joined the host_commands lateral first and the
+    // root-volume anti-join after it: prod 2026-11-05, 3.9-12.7 s and 18.5k
+    // pages per 2-minute run for a box the predicate then dropped. Fenced,
+    // 2.95 ms. The fence is easy to "simplify" away; this pins it.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const detail = src.slice(src.indexOf("['staleBackupDetail'"));
+    expect(detail).toMatch(/FROM \(SELECT \* FROM sandboxes\s+WHERE state = 'running'[\s\S]*?OFFSET 0\) sandboxes\s+LEFT JOIN LATERAL/);
   });
 
   test('MUTANT: the threshold is not an env knob', () => {

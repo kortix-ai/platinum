@@ -297,7 +297,11 @@ def effect_chart(doc):
     # One metric per unit: one bar says little. Every pair then draws as after relative to its
     # own before (the line is 100 %), so different units share one axis.
     rel = [m for g in by.values() for m in g if m["before"] != 0]
-    if len(group) < 2 and len(rel) >= 2:
+    # Or when one unit's metrics are too far apart for one axis: #2797 drew 18,573 -> 0 pages
+    # beside 1 -> 0 sandboxes, and the second pair was invisible. Relative, every pair shows.
+    peaks = [max(abs(m["before"]), abs(m["after"])) for m in group]
+    flat = len(group) >= 2 and max(peaks) > SCALE_SPREAD_MAX * max(min(peaks), 1e-9)
+    if (len(group) < 2 or flat) and len(rel) >= 2:
         rel = rel[:6]
         pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
         top = max(pct)
@@ -311,6 +315,8 @@ def effect_chart(doc):
 
 # A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
 RELATIVE_CAP = 400
+# Two metrics of one unit further apart than this share no axis: the smaller draws as nothing.
+SCALE_SPREAD_MAX = 20
 
 
 def tiers_chart(gate):
