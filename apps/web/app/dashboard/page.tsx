@@ -32,7 +32,14 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 const h = React.createElement as any;
 // Where an email-verification link returns: absolute and fragment-free (the
 // relative-callback allowlist has no '#'; see sendVerification below).
-const verifyReturnUrl = () => `${location.origin}/dashboard?verified=1&tab=billing`;
+// Sent here from another page (?next=, e.g. a promo claim page at /<code>): the
+// verification link returns THERE, flagged ?verified=1, so the visitor lands on
+// the step they were on instead of the dashboard's Billing tab.
+const verifyReturnUrl = () => {
+  const next = safeNext();
+  if (next) return `${location.origin}${next}${next.includes('?') ? '&' : '?'}verified=1`;
+  return `${location.origin}/dashboard?verified=1&tab=billing`;
+};
 // Fired on window when the org's balance changes in this tab (a redeemed promo),
 // so the out-of-credits banner re-reads it instead of waiting for its poll.
 const BALANCE_CHANGED = 'pt:balance-changed';

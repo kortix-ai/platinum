@@ -10,6 +10,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { auditRaw } from '../audit';
@@ -53,8 +54,20 @@ function present(p: any) {
     created_by: p.created_by ?? null,
     created_at: p.created_at,
     disabled_at: p.disabled_at ?? null,
+    // The credit's life after each redemption (null = never expires), the offer
+    // it belongs to (one per person across the group), and whether it is a
+    // printed code with a claim page at platinum.dev/<code>.
+    credit_ttl_seconds: p.credit_ttl_seconds == null ? null : Number(p.credit_ttl_seconds),
+    claim_group: p.claim_group ?? null,
+    public: p.is_public === true,
   };
 }
+
+// 60 s .. 10 years. Days arrive from the form; seconds let a test expire a code
+// in a minute.
+const TTL_MIN_S = 60;
+const TTL_MAX_S = 3650 * 86_400;
+const CLAIM_GROUP_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -79,6 +92,10 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       max_redemptions: z.number().int().positive().max(10_000_000),
       notes: z.string().trim().max(2000).optional(),
       enabled: z.boolean().default(true),
+      credit_ttl_days: z.number().finite().positive().optional(),
+      credit_ttl_seconds: z.number().int().positive().optional(),
+      claim_group: z.string().trim().toLowerCase().regex(CLAIM_GROUP_RE, 'claim_group must be 1–64 chars of a-z, 0-9, . _ -').optional(),
+      public: z.boolean().default(false),
     });
     let body: z.infer<typeof Body>;
     try { body = Body.parse(await c.req.json()); } catch (e: any) { return bad(c, zodMsg(e)); }
@@ -86,13 +103,21 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const starts = new Date(body.starts_at);
     const ends = new Date(body.ends_at);
     if (!(ends.getTime() > starts.getTime())) return bad(c, 'ends_at must be after starts_at');
+    if (body.credit_ttl_days !== undefined && body.credit_ttl_seconds !== undefined) {
+      return bad(c, 'give credit_ttl_days or credit_ttl_seconds, not both');
+    }
+    const ttlS = body.credit_ttl_seconds ?? (body.credit_ttl_days !== undefined ? Math.round(body.credit_ttl_days * 86_400) : null);
+    if (ttlS !== null && (ttlS < TTL_MIN_S || ttlS > TTL_MAX_S)) return bad(c, 'credit lifetime must be between 1 minute and 10 years');
+    if (body.public && !(body.code && body.code.trim() !== '')) return bad(c, 'a public code needs a custom code (it is printed)');
 
     // Resolve the code. Custom codes are validated + normalized; generated codes
     // retry on the vanishingly rare collision.
     let codeNorm: string;
     if (body.code && body.code.trim() !== '') {
-      if (!isValidCustomCode(body.code)) {
-        return bad(c, 'code must be 6–48 chars of A-Z, 0-9, - or _ (case-insensitive)');
+      if (!isValidCustomCode(body.code, { public: body.public })) {
+        return bad(c, body.public
+          ? 'a public code must be 4–48 chars of A-Z, 0-9, - or _ and not a site page name (it becomes platinum.dev/<code>)'
+          : 'code must be 6–48 chars of A-Z, 0-9, - or _ (case-insensitive)');
       }
       codeNorm = normalizeCode(body.code);
     } else {
@@ -106,14 +131,16 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const id = `promo_${ulid()}`;
     try {
-      await db.execute(sql`
+      await dbGlobal.execute(sql`
         INSERT INTO billing_promotions
           (id, name, code_normalized, credit_micros, starts_at, ends_at,
-           max_redemptions, redemption_count, enabled, notes, created_by, created_at, updated_at)
+           max_redemptions, redemption_count, enabled, notes, created_by, created_at, updated_at,
+           credit_ttl_seconds, claim_group, is_public)
         VALUES (${id}, ${body.name}, ${codeNorm}, ${toMicros(body.credit_usd)},
                 ${starts.toISOString()}::timestamptz, ${ends.toISOString()}::timestamptz,
                 ${body.max_redemptions}, 0, ${body.enabled}, ${body.notes ?? null},
-                ${auth.userId ?? 'admin-token'}, now(), now())
+                ${auth.userId ?? 'admin-token'}, now(), now(),
+                ${ttlS}, ${body.claim_group ?? null}, ${body.public})
       `);
     } catch (e: any) {
       if (String(e?.code ?? e?.cause?.code) === '23505') return c.json({ error: 'code already exists', code: 'code_taken' }, 409);
@@ -125,10 +152,11 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorType: 'admin_token', actorUserId: auth.userId ?? null, status: 'ok',
       metadata: { code: codeNorm, credit_usd: body.credit_usd, max_redemptions: body.max_redemptions,
                   exposure_max_usd: body.credit_usd * body.max_redemptions,
-                  starts_at: body.starts_at, ends_at: body.ends_at },
+                  starts_at: body.starts_at, ends_at: body.ends_at,
+                  credit_ttl_seconds: ttlS, claim_group: body.claim_group ?? null, public: body.public },
     }, { sync: true });
 
-    const [row] = await db.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
+    const [row] = await dbGlobal.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
     return c.json({ promotion: present(row) }, 201);
   })
 
@@ -157,7 +185,7 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // transaction as the UPDATE. Redemption takes the same row lock to count, so
     // a redemption committing between an unlocked read and the write can no
     // longer slip under a cap that was validated against the older count.
-    const outcome = await db.transaction(async (tx: any): Promise<{ error: string; status: 400 | 404 } | null> => {
+    const outcome = await dbGlobal.transaction(async (tx: any): Promise<{ error: string; status: 400 | 404 } | null> => {
       const [cur] = await tx.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id} FOR UPDATE`) as any[];
       if (!cur) return { error: 'not found', status: 404 };
 
@@ -203,7 +231,7 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { changes: Object.keys(body) },
     }, { sync: true });
 
-    const [after] = await db.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
+    const [after] = await dbGlobal.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
     return c.json({ promotion: present(after) });
   })
 
@@ -211,7 +239,7 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (!adminOnly(auth)) return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
-    const rows = await db.execute(sql`
+    const rows = await dbGlobal.execute(sql`
       UPDATE billing_promotions
          SET enabled = false, disabled_at = COALESCE(disabled_at, now()), updated_at = now()
        WHERE id = ${id}
@@ -222,7 +250,7 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: null, action: 'promotion.disabled', resourceType: 'promotion', resourceId: id,
       actorType: 'admin_token', actorUserId: auth.userId ?? null, status: 'ok',
     }, { sync: true });
-    const [after] = await db.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
+    const [after] = await dbGlobal.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
     return c.json({ promotion: present(after) });
   })
 
@@ -231,6 +259,7 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const rows = await db.execute(sql`
       SELECT r.id, r.org_id, r.actor_user_id, r.amount_micros, r.ledger_id, r.redeemed_at,
+             r.expires_at, r.expired_at, r.expired_micros,
              o.name AS org_name
         FROM billing_promotion_redemptions r
         LEFT JOIN bauth_organization o ON o.id = r.org_id
@@ -244,6 +273,8 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         actor_user_id: r.actor_user_id ?? null,
         amount_usd: Number(r.amount_micros) / 1_000_000,
         ledger_id: r.ledger_id ?? null, redeemed_at: r.redeemed_at,
+        expires_at: r.expires_at ?? null, expired_at: r.expired_at ?? null,
+        expired_usd: r.expired_micros == null ? null : Number(r.expired_micros) / 1_000_000,
       })),
     });
   });

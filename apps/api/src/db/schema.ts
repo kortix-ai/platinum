@@ -4337,8 +4337,9 @@ export const orgSuspensions = pgTable('org_suspensions', {
 // A promo code grants a FIXED amount of prepaid wallet credit, redeemed through
 // the same applyCreditAdjustment primitive every other grant uses (atomic,
 // idempotent). It is NOT a Stripe Checkout discount: the credit lands in the
-// wallet and, once redeemed, never expires. The campaign's start/end window
-// controls only WHEN a code may be redeemed.
+// wallet. The campaign's start/end window controls only WHEN a code may be
+// redeemed; credit_ttl_seconds, when set, makes the CREDIT itself expire that
+// long after each redemption (promotionExpiry.ts takes back what is unspent).
 //
 // FINANCIAL-RETENTION RULE (same as the other billing tables): org_id/promotion_id
 // are NO ACTION, never CASCADE, and a campaign is archived (disabled_at), never
@@ -4364,6 +4365,20 @@ export const billingPromotions = pgTable('billing_promotions', {
   createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   disabledAt:      timestamp('disabled_at', { withTimezone: true }),   // archive marker, never DELETE
+  // The credit expires this long after each redemption; NULL = never (the
+  // original behaviour, and what every pre-existing campaign keeps). Bounding
+  // the credit's life is what bounds a campaign's real cost: a free org's pools
+  // (limits.tiers.free) burn at most ~$37 of compute in 7 days, whatever the
+  // face value.
+  creditTtlSeconds: integer('credit_ttl_seconds'),
+  // Promotions sharing a claim group are ONE offer: a person (user, org or
+  // verified mailbox) redeems at most one of them. The roll-up and the flyer
+  // carry different codes for the same $100.
+  claimGroup:      text('claim_group'),
+  // A public code is printed (a QR on a banner): the claim page may look it up
+  // without signing in (GET /v1/auth/promotions/:code/preview) and its refusals
+  // may say why. A private code keeps the uniform, non-enumerable error.
+  isPublic:        boolean('is_public').notNull().default(false),
 }, (t) => ({
   // Admin list orders by recency; the window/status is computed, not indexed.
   createdIdx: index('billing_promotions_created_idx').on(t.createdAt.desc().nullsFirst()),
@@ -4381,6 +4396,18 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // The credit_ledger row this redemption created, for reconciliation.
   ledgerId:     text('ledger_id'),
   redeemedAt:   timestamp('redeemed_at', { withTimezone: true }).defaultNow().notNull(),
+  // The redeemer's verified mailbox, folded the way the trial folds it (no
+  // +tag, no Gmail dots) and hashed: mailboxHash in credits.ts. NULL for a
+  // system redemption (actor_user_id NULL).
+  mailboxKey:   text('mailbox_key'),
+  // Copied from the promotion at redemption, so the group uniques below can
+  // bind across campaigns without a join.
+  claimGroup:   text('claim_group'),
+  // When the credit expires (redeemed_at + credit_ttl_seconds); NULL = never.
+  expiresAt:    timestamp('expires_at', { withTimezone: true }),
+  // Set once the expiry has run: when, and how much unspent credit it took back.
+  expiredAt:    timestamp('expired_at', { withTimezone: true }),
+  expiredMicros: bigint('expired_micros', { mode: 'number' }),
 }, (t) => ({
   oncePerOrg: unique('billing_promo_redemption_once').on(t.promotionId, t.orgId),
   // Once per USER as well as once per org. Orgs are free and uncapped, so
@@ -4392,6 +4419,16 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // credential can already move credit directly, so it is not an escalation.
   oncePerUser: unique('billing_promo_redemption_user').on(t.promotionId, t.actorUserId),
   orgIdx:     index('billing_promo_redemption_org_idx').on(t.orgId),
+  // NOT declared here, built CONCURRENTLY in the hand lane
+  // (migrations/2026-11-05-promo-claim-indexes.sql, lint-migrations R1/R5):
+  //   billing_promo_redemption_mailbox_uniq (promotion_id, mailbox_key)
+  //   billing_promo_group_user_uniq         (claim_group, actor_user_id)
+  //   billing_promo_group_org_uniq          (claim_group, org_id)
+  //   billing_promo_group_mailbox_uniq      (claim_group, mailbox_key)
+  //   billing_promo_redemption_expiry_due_idx (expires_at) WHERE unexpired
+  // Postgres treats NULLs as distinct, so a NULL group or mailbox binds nothing
+  // and every pre-existing campaign behaves as before. redeemPromotion refuses
+  // (billing_not_ready) until the four uniques exist and are valid.
 }));
 
 // ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────

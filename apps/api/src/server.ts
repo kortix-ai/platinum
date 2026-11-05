@@ -67,6 +67,7 @@ import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
+import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
@@ -1573,6 +1574,8 @@ const PUBLIC_AUTH_PATHS = new Set([
 // visitor authenticates. Returns only fields the recipient already knows.
 const PUBLIC_AUTH_PATTERNS: RegExp[] = [
   /^\/v1\/auth\/orgs\/invites\/[A-Za-z0-9_-]+\/preview$/,
+  // A printed promo code's claim page (promotions.ts publicPromotionPreview).
+  /^\/v1\/auth\/promotions\/[A-Za-z0-9_-]{1,64}\/preview$/,
 ];
 const authMiddleware = async (c: any, next: any) => {
   const path = new URL(c.req.url).pathname;
@@ -3329,6 +3332,9 @@ startCacheNodeStaleWatch(() => globalLeader.isLeader());
 // Leader-only: keeps the residential proxy sub-user of this deployment topped up
 // from the provider account pool, and pages when it cannot. See residentialRefill.ts.
 startResidentialRefill(() => globalLeader.isLeader());
+// Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
+// back what is left unspent once it expires. Global tables, so the global leader.
+startPromotionExpiry(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving

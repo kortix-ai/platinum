@@ -5892,13 +5892,16 @@ const PromoRedemptions = ({ token, promo }) => {
     <div class="px-3 pb-3 table-scroll">
       <table class="w-full text-[11px] data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-          <th>org</th><th>amount</th><th>redeemed</th>
+          <th>org</th><th>amount</th><th>redeemed</th><th>credit</th>
         </tr></thead>
         <tbody class="divide-y divide-zinc-900">${rows.map((r, i) => html`
           <tr key=${r.id ?? i}>
             <td class="text-zinc-300">${r.org_name || r.org_id || '—'}</td>
             <td class="tabular-nums text-emerald-300">${usdCommas(r.amount_usd)}</td>
             <td class="text-zinc-500 whitespace-nowrap">${r.redeemed_at ? ageStr(r.redeemed_at) + ' ago' : '—'}</td>
+            <td class="text-zinc-500 whitespace-nowrap tabular-nums">${r.expired_at
+              ? `expired · ${usdCommas(r.expired_usd ?? 0)} unspent taken back`
+              : r.expires_at ? `expires ${new Date(r.expires_at).toLocaleString()}` : 'never expires'}</td>
           </tr>`)}
         </tbody>
       </table>
@@ -5919,6 +5922,12 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
   const [maxRedemptions, setMaxRedemptions] = useState('');
   const [notes, setNotes] = useState('');
   const [enabled, setEnabled] = useState(true);
+  // The credit's life after each claim (blank = never expires), the offer it
+  // belongs to (one per person across every code in the group), and whether it
+  // is a printed code with a claim page at platinum.dev/<code>.
+  const [ttlDays, setTtlDays] = useState('7');
+  const [claimGroup, setClaimGroup] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
@@ -5940,6 +5949,9 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
     if (!Number.isFinite(new Date(startIso).getTime()) || !Number.isFinite(new Date(endIso).getTime())) return setErr('start/expiry must be valid dates');
     if (new Date(endIso).getTime() <= new Date(startIso).getTime()) return setErr('expiry must be after the start');
     if (!Number.isFinite(capNum) || capNum < 1 || !Number.isInteger(capNum)) return setErr('max redemptions must be a whole number of at least 1');
+    const ttlNum = ttlDays.trim() === '' ? null : Number(ttlDays);
+    if (ttlNum !== null && (!Number.isFinite(ttlNum) || ttlNum <= 0)) return setErr('credit lifetime must be a number of days above 0, or blank for never');
+    if (isPublic && codeMode !== 'custom') return setErr('a public code is printed: give it a custom code');
 
     const body = {
       name: nm,
@@ -5950,6 +5962,9 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
       enabled,
       ...(notes.trim() ? { notes: notes.trim() } : {}),
       ...(codeMode === 'custom' ? { code: code.trim().toUpperCase() } : {}),
+      ...(ttlNum !== null ? { credit_ttl_days: ttlNum } : {}),
+      ...(claimGroup.trim() ? { claim_group: claimGroup.trim().toLowerCase() } : {}),
+      public: isPublic,
     };
     setBusy(true);
     try {
@@ -6002,6 +6017,24 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
               placeholder="pick an expiry" aria-label="promotion expiry" align="end" />
           <//>
         </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <${Field} label="credit lifetime (days)" hint="after each claim; blank = never expires">
+            <${Input} type="number" min="0" step="1" value=${ttlDays}
+              onChange=${(e) => setTtlDays(e.target.value)} placeholder="7"
+              className="tabular-nums" style=${{ width: '140px' }} />
+          <//>
+          <${Field} label="claim group" hint="codes in one group = one offer per person">
+            <${Input} value=${claimGroup} onChange=${(e) => setClaimGroup(e.target.value.toLowerCase())}
+              placeholder="field-kit-01" className="font-mono" />
+          <//>
+        </div>
+        <label class="flex items-center gap-2.5 cursor-pointer select-none">
+          <button type="button" onClick=${() => setIsPublic((v) => !v)}
+            class=${'badge ' + (isPublic ? 'b-run' : 'b-mut')}>${isPublic ? 'public' : 'private'}</button>
+          <span class="text-zinc-500">${isPublic
+            ? html`printed code: claim page at <span class="font-mono text-zinc-300">platinum.dev/${(code || 'CODE').toLowerCase()}</span>, 4+ chars`
+            : 'typed into Billing → promo code; refusals stay uniform'}</span>
+        </label>
         <${Field} label="max total redemptions">
           <${Input} type="number" min="1" step="1" value=${maxRedemptions}
             onChange=${(e) => setMaxRedemptions(e.target.value)} placeholder="500"
@@ -6079,7 +6112,12 @@ const PromotionsView = ({ token }) => {
                     <${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${expandedId === p.id ? 'rotate-90' : ''}`} strokeWidth=${1.5}/>
                   </button>
                 </td>
-                <td class="font-mono text-zinc-200">${p.code || '—'}</td>
+                <td class="font-mono text-zinc-200">${p.code || '—'}
+                  <div class="text-[10px] text-zinc-500 font-sans">${[
+                    p.public ? 'public' : null,
+                    p.credit_ttl_seconds ? `credit ${Math.round(p.credit_ttl_seconds / 86400 * 10) / 10} d` : 'credit never expires',
+                    p.claim_group ? `group ${p.claim_group}` : null,
+                  ].filter(Boolean).join(' · ')}</div></td>
                 <td class="tabular-nums text-zinc-300">${usdCommas(p.credit_usd)}</td>
                 <td class="text-zinc-400 whitespace-nowrap">${fmtPromoDate(p.starts_at)} to ${fmtPromoDate(p.ends_at)}</td>
                 <td class="tabular-nums text-zinc-400">${numStr(p.redemption_count)}/${numStr(p.max_redemptions)}</td>
