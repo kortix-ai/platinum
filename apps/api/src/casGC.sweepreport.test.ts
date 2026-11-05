@@ -219,7 +219,9 @@ describe('the report a run leaves', () => {
   // The report is a side effect: a sweep that finished must not become a failed
   // unit and a page because of it, whatever is wrong with the row.
   test('a report that cannot be built costs the run nothing', async () => {
-    reportRow = { v: 1, behindAlertAt: 7, passStartedAt: new Date(Date.now() - 30 * DAY).toISOString(), finishedAt: new Date(Date.now() - DAY).toISOString() };
+    // passCompletedAt, not passStartedAt: this run starts a new pass, which resets
+    // the start, and with no age there is no reason to reach behindAlertAt at all.
+    reportRow = { v: 1, behindAlertAt: 7, passCompletedAt: new Date(Date.now() - 30 * DAY).toISOString(), finishedAt: new Date(Date.now() - DAY).toISOString() };
     stopAfterLists = 80;
     const r = await casGC.runCasChunkGc({ dryRun: false });
     expect(r.ran).toBe(true);
