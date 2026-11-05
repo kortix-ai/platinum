@@ -230,15 +230,28 @@ func (d *Daemon) diskFree() (int64, bool) {
 	if at := d.diskAt.Load(); at != 0 && now-at < int64(time.Second) {
 		return d.diskFreeB.Load(), true
 	}
-	var st unix.Statfs_t
-	if err := unix.Statfs(d.cfg.DataDir, &st); err != nil {
+	stat := d.statDisk
+	if stat == nil {
+		stat = statDataDisk
+	}
+	total, avail, err := stat(d.cfg.DataDir)
+	if err != nil {
 		return 0, false
 	}
-	total, avail := int64(st.Blocks)*st.Bsize, int64(st.Bavail)*st.Bsize
 	free := max(avail-total/20, 0)
 	d.diskFreeB.Store(free)
 	d.diskAt.Store(now)
 	return free, true
+}
+
+// statDataDisk reads a disk's size and the space left on it. A var: the
+// package's tests give every daemon a disk of their own (TestMain).
+var statDataDisk = func(dir string) (total, avail int64, err error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return 0, 0, err
+	}
+	return int64(st.Blocks) * st.Bsize, int64(st.Bavail) * st.Bsize, nil
 }
 
 // behindUsed is the host's unsaved bytes and those commits admitted.

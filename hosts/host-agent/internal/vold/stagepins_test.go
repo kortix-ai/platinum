@@ -295,14 +295,31 @@ func TestBehindReserveSharesTheBound(t *testing.T) {
 	if s := &m.d.behindS; s.reserved != 0 || m.behind.reserved.Load() != 0 {
 		t.Fatalf("reservations left: host %d, mount %d", s.reserved, m.behind.reserved.Load())
 	}
-	// The data disk bounds the host too.
+}
+
+// The host's unsaved bound never passes what the data disk can still take:
+// what is already unsaved and staged, plus half of the free space less a
+// twentieth of the disk.
+func TestBehindBoundsFollowTheDisk(t *testing.T) {
+	old := behindHostMax
 	behindHostMax = 1 << 50
-	free, ok := m.d.diskFree()
-	if !ok {
-		t.Skip("no statfs")
+	t.Cleanup(func() { behindHostMax = old })
+	m := newTestMount(t, BlockSize)
+	m.d.statDisk = func(string) (int64, int64, error) { return 100 << 30, 25 << 30, nil }
+	m.d.diskAt.Store(0)
+	if _, host := m.d.behindBounds(); host != 10<<30 {
+		t.Fatalf("host bound %d MiB on a disk with 20 GiB usable, want 10240", host>>20)
 	}
-	if _, host := m.d.behindBounds(); host > free/2+BlockSize {
-		t.Fatalf("host bound %d past half the free disk %d", host, free)
+	m.d.stagedBytes.Add(2 << 30)
+	defer m.d.stagedBytes.Add(-2 << 30)
+	if _, host := m.d.behindBounds(); host != 12<<30 {
+		t.Fatalf("host bound %d MiB with 2 GiB staged, want 12288", host>>20)
+	}
+	// A disk that cannot be read leaves the bound as derived.
+	m.d.statDisk = func(string) (int64, int64, error) { return 0, 0, errors.New("statfs") }
+	m.d.diskAt.Store(0)
+	if _, host := m.d.behindBounds(); host != 1<<50 {
+		t.Fatalf("unreadable disk: host bound %d", host)
 	}
 }
 

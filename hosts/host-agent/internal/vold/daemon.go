@@ -220,8 +220,10 @@ type Daemon struct {
 	lingerMu sync.Mutex
 	linger   map[string]time.Time
 	lingerQ  lingerQueue
-	// diskAt, diskFreeB: the data disk's free space, read at diskAt.
+	// diskAt, diskFreeB: the data disk's free space, read at diskAt;
+	// statDisk (tests) reads it instead of statDataDisk.
 	diskAt, diskFreeB atomic.Int64
+	statDisk          func(dir string) (total, avail int64, err error)
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string

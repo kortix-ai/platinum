@@ -14,8 +14,13 @@ import (
 // crash fallback, the binary backpressure) on policies without a target.
 // The host default would give those policies a 60 s bound; it is set here
 // to off, and every M0 test below names its target itself.
+//
+// The unsaved bounds are capped by the data disk's free space: every test
+// daemon sees a disk with plenty left, whatever the machine running it has,
+// and TestBehindBoundsFollowTheDisk gives one a small disk.
 func TestMain(m *testing.M) {
 	SetDefaultRpoTargetS(0)
+	statDataDisk = func(string) (int64, int64, error) { return 1 << 50, 1 << 50, nil }
 	os.Exit(m.Run())
 }
 
