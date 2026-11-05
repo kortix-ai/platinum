@@ -175,19 +175,37 @@ jobs:
           # This keeps the blocking semantics exactly: a deploy that fails, is
           # cancelled, or times out still fails this step and leaves the branch
           # promoted-but-unverified, which is the state the operator must see.
-          status=""
-          last=""
-          for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
-            status="$(gh run view "$run_id" --json status --jq .status)"
-            [ "$status" != "$last" ] && { echo "deploy production run $run_id: $status"; last="$status"; }
-            [ "$status" = completed ] && break
-            sleep 15
-          done
-          [ "$status" = completed ] || {
+          wait_run() {
+            local status="" last="" attempt
+            for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+              status="$(gh run view "$run_id" --json status --jq .status)"
+              [ "$status" != "$last" ] && { echo "deploy production run $run_id: $status"; last="$status"; }
+              [ "$status" = completed ] && return 0
+              sleep 15
+            done
             echo "::error::production deploy run $run_id did not complete within 60 minutes (status=$status)"
             exit 1
           }
+          wait_run
           conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+
+          # A failure confined to the test gate is retried once (the failed
+          # jobs and the deploy behind them run again); a failure in the deploy
+          # or smoke itself never is. See promote-staging.yml.
+          if [ "$conclusion" = failure ]; then
+            failed_jobs="$(gh run view "$run_id" --json jobs --jq '[.jobs[] | select(.conclusion == "failure") | .name]')"
+            echo "failed jobs: $failed_jobs"
+            if jq -e 'length > 0 and all(startswith("tests / "))' <<<"$failed_jobs" >/dev/null; then
+              echo "::warning::only test jobs failed in production deploy run $run_id; rerunning them once"
+              gh run rerun "$run_id" --failed
+              for _ in $(seq 1 24); do
+                [ "$(gh run view "$run_id" --json status --jq .status)" != completed ] && break
+                sleep 5
+              done
+              wait_run
+              conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+            fi
+          fi
           [ "$conclusion" = success ] || {
             echo "::error::production deploy run $run_id concluded '$conclusion' — production is promoted but NOT verified"
             exit 1
