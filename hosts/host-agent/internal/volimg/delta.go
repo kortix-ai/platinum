@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -55,7 +56,16 @@ type DeltaStats struct {
 // delta reads to look for directory blocks. Past it the delta diffs a full
 // walk instead: the placement check alone cannot see a rename or a new link
 // of an inode that stays at its old path too.
-var maxDirentScan = 16384 // a var for the tests that lower it
+//
+// On a filesystem with many files that bound is the smaller of the two costs:
+// the full walk it falls back to reads the inode of every file in use, so
+// scanning as many dirty blocks as the in-use inodes fill (itableBlocksInUse)
+// never costs more than the walk it avoids. A commit that dirties ~1 GiB of
+// data under unlinked or unchanged inodes (a container runtime's temp files
+// and database pages) stays a delta on a disk of millions of files.
+var maxDirentScan = defaultMaxDirentScan // a var for the tests that lower it
+
+const defaultMaxDirentScan = 16384
 
 // BuildDelta turns the fs blocks a commit dirtied into index ops against the
 // base index (contract 7.3 step 6). fs is a read-only helper over the new
@@ -590,7 +600,12 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 	if err != nil {
 		return err
 	}
-	baseKids, err := d.base.Children(d.ctx, dir, "", 0)
+	// A directory that holds subtrees (a data root's layers) has its base
+	// children on many pages: the ones a listing is likely to read go ahead
+	// of it, side by side.
+	before, stop := d.warmPages(d.base.childPages(dir))
+	baseKids, err := d.base.children(d.ctx, dir, "", 0, before)
+	stop()
 	if err != nil {
 		return err
 	}
@@ -1108,6 +1123,13 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	// (an image layer unpacked) dirties a directory block for each, and
 	// each is a candidate too. A bound of 0 or less (tests) reads none.
 	limit := maxDirentScan
+	if limit >= defaultMaxDirentScan {
+		sfs, err := d.fs.StatFS()
+		if err != nil {
+			return 0, false, err
+		}
+		limit = max(limit, itableBlocksInUse(g, sfs))
+	}
 	if limit > 0 {
 		limit += len(cands)
 	}
@@ -1129,6 +1151,7 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	if len(todo) > limit {
 		return 0, false, nil
 	}
+	d.warmImage(todo, bs)
 	// The blocks go a batch at a time: each batch's blocks are parsed, the
 	// ino pages their owners are most likely read off (".", else the first
 	// entry) read ahead together, and then the blocks decided one by one as
@@ -1196,6 +1219,15 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	return len(todo), true, nil
 }
 
+// itableBlocksInUse is how many fs blocks the inodes in use fill: the least
+// a full walk of the filesystem reads of its inode tables.
+func itableBlocksInUse(g Geometry, s StatFS) int {
+	if g.BlockSize == 0 {
+		return 0
+	}
+	return int((uint64(s.Files())*uint64(g.InodeSize) + uint64(g.BlockSize) - 1) / uint64(g.BlockSize))
+}
+
 // unownedData returns the blocks of maybe (dirty, in use, sorted) that no
 // inode accounts for, so file data an unchanged inode holds: not the
 // superblock, a group's descriptor or bitmaps (an allocation anywhere in the
@@ -1237,6 +1269,47 @@ func (d *deltaRun) unownedData(g Geometry, bm *blockMap, meta blockRanges, maybe
 	inos := append(append([]uint32(nil), cands...), orphanInodes(d.fs.img, raw, orphanFile)...)
 	sort.Slice(inos, func(i, j int) bool { return inos[i] < inos[j] })
 	return raw.unowned(kept, inos)
+}
+
+// imageWarmRegion is the span one cold read of the image fetches whole (a
+// mount's cache block), and imageWarmMin how many such spans a scan must
+// touch before they are read ahead.
+const (
+	imageWarmRegion = 1 << 20
+	imageWarmMin    = 8
+)
+
+// warmImage reads one block in every cache block the scan of blocks will
+// touch, readAheadPages at a time, so a cold image fetches them side by
+// side where the scan would fetch them one after another. The reads change
+// no result: a failed one is the scan's own read to report.
+func (d *deltaRun) warmImage(blocks []uint64, bs uint64) {
+	var heads []uint64
+	last := int64(-1)
+	for _, b := range blocks {
+		if r := int64(b * bs / imageWarmRegion); r != last {
+			heads = append(heads, b)
+			last = r
+		}
+	}
+	if len(heads) < imageWarmMin {
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, readAheadPages)
+	for _, b := range heads {
+		if d.ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			buf := make([]byte, 512)
+			_, _ = d.fs.img.ReadAt(buf, int64(b*bs))
+		}()
+	}
+	wg.Wait()
 }
 
 const (
