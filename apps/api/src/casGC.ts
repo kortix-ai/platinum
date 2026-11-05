@@ -752,6 +752,11 @@ export const MANIFEST_READ_ATTEMPTS = 6;
 // Live-manifest reads in flight during the fill. Each is a bounded (64 MiB cap,
 // typically 1-4 MB) body, and memory is checked before every one.
 export const MANIFEST_FILL_CONCURRENCY = 16;
+/** New manifests one revalidation reads at once (the chunk pass's batches all wait on it). */
+export const REVALIDATE_READ_CONCURRENCY = 8;
+let revalidateReadConcurrency = REVALIDATE_READ_CONCURRENCY;
+/** Test seam (null = the default). */
+export function __setRevalidateReadConcurrency(n: number | null): void { revalidateReadConcurrency = n ?? REVALIDATE_READ_CONCURRENCY; }
 let manifestFillConcurrency = MANIFEST_FILL_CONCURRENCY;
 // Manifests the fill may set aside after exhausting their retries, to re-read
 // one at a time once it drains. One more failure than this aborts on the spot,
@@ -2167,16 +2172,36 @@ async function runCasChunkGcInner(
     // seal(), no other task can observe the set half-built. ingestedAt moves in
     // the same block, so a revalidation that fails part way records nothing and
     // the next one re-reads every manifest it did not finish.
+    // The new manifests are READ concurrently, REVALIDATE_READ_CONCURRENCY at a
+    // time; nothing is applied until every one has arrived (below). Prod
+    // 2026-11-05: one at a time, a revalidation read 4-27 new ~0.8 MB memory
+    // manifests serially, and every shard worker's next batch waited on it, so
+    // the chunk pass held at ~40 objects/s per worker whatever the copy
+    // concurrency. Any failure stops the other readers and throws, exactly as
+    // the serial loop did; the memory guard still runs before every read.
+    const todo = now.filter((m) => !(m.bucket && m.bucket !== cfg.bucket) && isNewReference(m, ingestedAt));
     const fresh: Array<{ key: string; publishedAt: number | null; shas: string[] }> = [];
-    for (const m of now) {
-      if (m.bucket && m.bucket !== cfg.bucket) continue;
-      if (!isNewReference(m, ingestedAt)) continue;
-      const memoryStop = sweepMemoryAbort(await readOwnMemory());
-      if (memoryStop) throw new Error(memoryStop);
-      const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
-      if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
-      fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
-    }
+    let nextRead = 0;
+    let readFailure: unknown = null;
+    const reader = async () => {
+      while (readFailure === null) {
+        const i = nextRead++;
+        if (i >= todo.length) return;
+        const m = todo[i]!;
+        try {
+          const memoryStop = sweepMemoryAbort(await readOwnMemory());
+          if (memoryStop) throw new Error(memoryStop);
+          const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
+          if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
+          fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
+        } catch (e) {
+          readFailure ??= e;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(revalidateReadConcurrency, todo.length) }, reader));
+    if (readFailure !== null) throw readFailure;
     let added = 0;
     for (const f of fresh) { for (const sha of f.shas) relive.add(sha); added += f.shas.length; }
     if (added) relive.seal();
