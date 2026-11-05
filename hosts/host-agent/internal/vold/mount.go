@@ -741,7 +741,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 // readBaseOf is readBase; traced says the read is the guest's, which the
 // boot trace records (a commit's own reads of its image are not).
 func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
-	miss, err := m.d.readBlockAt(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
+	miss, err := m.d.readBlockAt(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)

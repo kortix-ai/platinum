@@ -227,7 +227,7 @@ const VOLUME_METRICS = [
 export type PerfPoint = { t: string; median_s: number };
 export type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
 export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
-export type Volumes = Performance & { dedup_ratio: number | null; storage_ratio: number | null };
+export type Volumes = Performance & { dedup_ratio: number | null; storage_ratio: number | null; bill_ratio: number | null };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -320,9 +320,13 @@ export function performanceSql(firstBucket: number) {
 // that is the bill (compressed, history included) and stays as it is. A
 // figure older than two weeks (an org no longer swept) is left out. No bytes
 // shown, only the ratio, for the same inventory reason as above.
-// Storage ratio: the same file bytes ÷ the bytes they are stored in, each
-// chunk's share of its compressed frame, so compression counts. Only orgs
-// whose figure carries stored bytes (a sweep since it was added) are in it.
+// Storage ratio: the file bytes of every live head, forks at full size, ÷ the
+// bytes those heads are stored in, each chunk's share of its compressed frame,
+// so compression counts. Only orgs whose figure carries stored bytes (a sweep
+// since it was added) are in it.
+// Bill ratio: the file bytes of every live volume ÷ everything the org is
+// billed for (history, maps, index pages and whole blocks included), from the
+// sweep's census. Only orgs with a census are in it.
 export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
   const rows = (await statusDb().execute(sql`
@@ -336,12 +340,14 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   `)) as any[];
   const [d] = (await statusDb().execute(sql`
     SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio,
-           sum((value->'own'->>'logical')::float8) FILTER (WHERE value->'own'->>'stored' IS NOT NULL)
-             / nullif(sum((value->'own'->>'stored')::float8), 0) AS storage_ratio
+           sum((value->'all'->>'logical')::float8) FILTER (WHERE value->'all'->>'stored' IS NOT NULL)
+             / nullif(sum((value->'all'->>'stored')::float8), 0) AS storage_ratio,
+           sum((value->'census'->>'logical')::float8) FILTER (WHERE (value->'census'->>'billed')::float8 > 0)
+             / nullif(sum((value->'census'->>'billed')::float8), 0) AS bill_ratio
       FROM region_state
      WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'
   `)) as any[];
-  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)), storage_ratio: d?.storage_ratio == null ? null : r2(Number(d.storage_ratio)) };
+  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)), storage_ratio: d?.storage_ratio == null ? null : r2(Number(d.storage_ratio)), bill_ratio: d?.bill_ratio == null ? null : r2(Number(d.bill_ratio)) };
 }
 
 // Stale-while-revalidate, single-flight. A failing or slow query can never take
@@ -473,9 +479,13 @@ function renderPerformance(p: Performance | null | undefined, title = 'Performan
       ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}${extra}</div>`;
 }
 
-const DEDUP_TITLE = 'File bytes at the heads of volumes ÷ the bytes they reference, each stored once. Version history, compression and forks are left out.';
-const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v ? `<div class=c>
-      <div class=h><span class=n title="${DEDUP_TITLE}">Dedup ratio</span><span class=u title="${DEDUP_TITLE}"><b>${fmtRatio(v.dedup_ratio)}</b><small> files ÷ stored</small></span></div></div>` : '');
+const STORAGE_TITLE = 'File bytes of every live volume head, forks at full size, ÷ the bytes those heads are stored in. Deduplication and compression counted; version history left out.';
+const BILL_TITLE = 'File bytes of every live volume ÷ everything the volumes are billed for: version history, metadata and whole blocks included.';
+const ratioCard = (name: string, title: string, r: number | null) => `<div class=c>
+      <div class=h><span class=n title="${title}">${name}</span><span class=u title="${title}"><b>${fmtRatio(r)}</b><small> files ÷ stored</small></span></div></div>`;
+const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v
+  ? ratioCard('Storage ratio', STORAGE_TITLE, v.storage_ratio) + ratioCard('Bill ratio', BILL_TITLE, v.bill_ratio).replace('files ÷ stored', 'files ÷ billed')
+  : '');
 
 export function renderStatusHtml(data: any): string {
   const ov: Level = data.overall;

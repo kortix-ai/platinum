@@ -65,6 +65,10 @@ type Config struct {
 	// (volimg.WithFormat), so a format 2 volume's look for recipes first.
 	// Optional.
 	Format func(ctx context.Context, format int) context.Context
+	// Seed tags a chunked root disk's reads (volimg.WithSeed): a block with
+	// no recipe in the org is looked up as the template seed's whole block
+	// next. Optional.
+	Seed func(ctx context.Context) context.Context
 	// Progress has fn called for each storage request under ctx that gets
 	// its answer (volimg.WithProgress): a commit's deadline follows it.
 	// Optional.
@@ -145,6 +149,16 @@ func (d *Daemon) format(ctx context.Context, format int) context.Context {
 		return ctx
 	}
 	return d.cfg.Format(ctx, format)
+}
+
+// readCtx tags ctx for the mount's own reads of its image: its format, and
+// for a chunked root disk the seed hint (Config.Seed).
+func (m *Mount) readCtx(ctx context.Context) context.Context {
+	ctx = m.d.format(ctx, m.st.Policy.Format)
+	if m.st.MountPath == "/" && m.st.Policy.Format >= FormatChunked && m.d.cfg.Seed != nil {
+		ctx = m.d.cfg.Seed(ctx)
+	}
+	return ctx
 }
 
 // hold gives ctx a hold of the host's commit memory (Config.Hold).

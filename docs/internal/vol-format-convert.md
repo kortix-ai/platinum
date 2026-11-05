@@ -56,11 +56,13 @@ the sha of its bytes whichever way it is stored. So converting never touches a c
 
 ## Root disks
 
-Root disks are format 1 by construction: `createRootVolume` (vol/rootVolume.ts) inserts
-`volFormat: 1`, and forks inherit the source's format (vol/service.ts `forkVolume`). The default
-is unchanged. They are refused here unless `allow_root`, because a format 2 mount turns off the
-async file index and fast-ack that a root disk relies on (vol/mounts.ts `mountPolicy`), and the
-flip needs the box stopped. Converting them is a later step with its own decision.
+A new root disk takes the org's format for a new volume, at most 2, while the L2 and fast ack
+are on (vol/rootVolume.ts `rootVolumeFormat`); with either off, or with no host that reads
+chunked blocks, it is format 1. Forks inherit the source's format (vol/service.ts `forkVolume`),
+and a root disk that exists keeps its format. A format 2 root keeps the fast ack and the RPO of a
+format 1 root, and its host saves it when its file index cannot be built (vold `softIndexOK`).
+Existing format 1 roots are refused here unless `allow_root`: the flip needs the box stopped, and
+converting one is a decision of its own.
 
 ## Throughput
 

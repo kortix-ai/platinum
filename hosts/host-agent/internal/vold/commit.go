@@ -2093,6 +2093,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// A single-writer mount's commit needs no index to be saved: it goes
 	// without one and the index follows (asyncindex.go).
 	async := m.asyncIndexOK(st, e, chunked, adoptSent)
+	// A format 2 single writer (a root disk) builds its index inline, for
+	// its chunk plan, but a failed build does not fail the save.
+	soft := m.softIndexOK(st, e, chunked, packed, adoptSent)
 	indexPending := false
 	// What this try builds is kept should it fail, for the next try of the
 	// same epoch over the same base (idxkeep.go); idxStored is the index
@@ -2158,6 +2161,16 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		return nil
 	}()
 	m.refreshBaseIndex(ctx, st, idxErr)
+	if idxErr != nil && soft && ctx.Err() == nil {
+		// The 2026-10-27 shape on a chunked root: the index could not be
+		// built, and the save must not fail with it. The commit goes without
+		// its index and without file extents (its changed blocks are cut as
+		// pieces, which only costs dedup); the late index follows.
+		log.Printf("[vold] %s commit %s: index not built (%v); saving without it, the late index follows", m.key(), e.commitID, idxErr)
+		idx, idxErr = IndexResult{}, nil
+		indexSha, indexPending = "", true
+		logical, files = st.LastLogical, st.LastFiles
+	}
 	if idxErr == nil && keepRecorded && indexSha != recorded.IndexSha {
 		// The try that landed stored its index (or left it to the late
 		// index, ""): this one's bytes, of another build, never go over it.
@@ -2937,7 +2950,7 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 	if !full {
 		if sha := base.Blocks[blk]; sha.IsZero() {
 			clear(buf)
-		} else if _, err := m.d.readBlock(m.d.format(ctx, m.st.Policy.Format), m.org(), sha, buf, 0, m.st.Policy.L2); err != nil {
+		} else if _, err := m.d.readBlock(m.readCtx(ctx), m.org(), sha, buf, 0, m.st.Policy.L2); err != nil {
 			return Sha{}, err
 		}
 	}

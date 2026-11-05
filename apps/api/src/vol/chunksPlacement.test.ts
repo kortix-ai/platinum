@@ -51,8 +51,12 @@ describe('format 2 mount policy', () => {
     expect(p1.writeBehind).toBe(true);
   });
 
-  test('a root disk keeps format 1 behaviour', () => {
-    expect(mountPolicy('org_x', 9, true, 2).format).toBeUndefined();
+  test('a root disk is told its format too; a format 1 root is unchanged', () => {
+    expect(mountPolicy('org_x', 9, true, 2).format).toBe(2);
+    expect(mountPolicy('org_x', 9, true, 2).writeBehind).toBe(false);
+    expect(mountPolicy('org_x', 9, true, 2).prewarm).toBeUndefined();
+    expect(mountPolicy('org_x', 9, true, 1).format).toBeUndefined();
+    expect(mountPolicy('org_x', 9, true, 1).writeBehind).toBe(true);
   });
 
   test('an explicit-commit mount of a format 2 volume stores whole blocks on the fast path', () => {
