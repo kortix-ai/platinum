@@ -79,11 +79,15 @@ async function diskOnlyArchive(hostId: string): Promise<{ id: string; gen: strin
   return { id, gen, base };
 }
 
-const complete = (hostId: string, body: any) => {
+const complete = async (hostId: string, body: any): Promise<Response> => {
   hostAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] };
-  return app.request(`/internal/hosts/${hostId}/commands/complete`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-  }).finally(() => { hostAuth = null; });
+  try {
+    return await app.request(`/internal/hosts/${hostId}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+  } finally {
+    hostAuth = null;
+  }
 };
 
 /**
