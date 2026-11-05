@@ -586,6 +586,18 @@ func TestShrinkStopsAtWhatTheGuestUses(t *testing.T) {
 	if target, _ := liveShrinkTarget(big, &liveGuestCompute{MemTotalKB: 32581 << 10, MemAvailableKB: (32581 - 2970) << 10}, 4096); target != 4096 {
 		t.Fatalf("32 -> 4 GiB with 2.9 GiB counted in use: target %d", target)
 	}
+	// Swapped out (zram) counts as in use, whole: 6 GiB resident plus 4 GiB
+	// in swap is 10 GiB. 10240 - 192 memmap = 10048 + 185 + 1256 margin =
+	// 11489 -> 11520.
+	sw := &liveGuestCompute{MemTotalKB: 16199 << 10, MemAvailableKB: (16199 - 6144) << 10, SwapTotalKB: 4096 << 10, SwapFreeKB: 0}
+	if target, inUse := liveShrinkTarget(c, sw, 4096); inUse != 10048 || target != 11520 {
+		t.Fatalf("with 4 GiB swapped out: target %d, in use %d", target, inUse)
+	}
+	// An empty swap changes nothing.
+	sw0 := &liveGuestCompute{MemTotalKB: 16199 << 10, MemAvailableKB: (16199 - 12288) << 10, SwapTotalKB: 4096 << 10, SwapFreeKB: 4096 << 10}
+	if target, inUse := liveShrinkTarget(c, sw0, 4096); inUse != 12096 || target != 13824 {
+		t.Fatalf("empty swap: target %d, in use %d", target, inUse)
+	}
 	// An idle guest goes all the way down.
 	if target, _ := liveShrinkTarget(c, &liveGuestCompute{MemTotalKB: 16199 << 10, MemAvailableKB: 15500 << 10}, 4096); target != 4096 {
 		t.Fatalf("idle target %d", target)
