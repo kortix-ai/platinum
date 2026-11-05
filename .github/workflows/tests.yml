@@ -636,10 +636,19 @@ jobs:
   # of recipe-bundle tests since #2836; the same tests ran at about twice
   # those times when the go job's other packages shared the runner. Same
   # -race and the same 18 min bound as every other package.
+  #
+  # Alone it ran 885 s (PR 2851, 294 tests), 82% of the bound: still too close.
+  # So two shards by test name, each a complement of the other (-run / -skip
+  # of one pattern, so no test is in neither): the chunk-write, bundle and
+  # warm tests (~500 s alone) and everything else (~390 s).
   go-volimg:
     if: *pr_checks
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [chunk-bundle, rest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -653,16 +662,18 @@ jobs:
           command -v mke2fs >/dev/null
           bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
           echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
-      - name: test internal/volimg (race)
+      - name: test internal/volimg (race, ${{ matrix.shard }})
         working-directory: hosts/host-agent
         run: |
           set -o pipefail
-          go test -json -race -timeout 18m ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
+          pat='^Test(Chunk|Bundle|Warm)'
+          if [ "${{ matrix.shard }}" = chunk-bundle ]; then sel=(-run "$pat"); else sel=(-skip "$pat"); fi
+          go test -json -race -timeout 18m "${sel[@]}" ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: go-volimg-logs
+          name: go-volimg-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/go-volimg.log
           retention-days: 14
 
