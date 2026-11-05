@@ -43,7 +43,7 @@ func TestMountCheckAfterRestoreRunsTogether(t *testing.T) {
 		}
 	}
 	snap := writeVolMetas(t, []volMeta{meta("a", "/a"), meta("b", "/b")})
-	if err := volEnsureMountedAfterRestore("sbx_par", snap); err != nil {
+	if err := volEnsureMountedAfterRestore("sbx_par", snap, true); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -63,7 +63,7 @@ func TestMountCheckAfterRestoreReportsFirstFailureInOrder(t *testing.T) {
 		return "", errors.New("no such disk " + req.Serial)
 	}
 	snap := writeVolMetas(t, []volMeta{meta("a", "/a"), meta("b", "/b")})
-	err := volEnsureMountedAfterRestore("sbx_par", snap)
+	err := volEnsureMountedAfterRestore("sbx_par", snap, true)
 	var ce *vold.CodedError
 	if !errors.As(err, &ce) || ce.Msg == "" || !strings.Contains(ce.Msg, "/a") {
 		t.Fatalf("err = %v, want the failure of /a", err)
@@ -79,6 +79,9 @@ func nativeGuest(t *testing.T) {
 	volGuestSupportFn = func(context.Context, string, bool) (bool, []string, error) {
 		return true, []string{vold.GuestCap}, nil
 	}
+	oldCaps := volResumeCapsFn
+	t.Cleanup(func() { volResumeCapsFn = oldCaps })
+	volResumeCapsFn = func(context.Context, string) ([]string, error) { return []string{vold.GuestCap}, nil }
 }
 
 // overlapTracker records the most calls in flight at once and the order they began.
@@ -104,19 +107,25 @@ func (o *overlapTracker) enter(id string) func() {
 func TestResumeWithExecGuestNeverOverlaps(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		caps func(context.Context, string, bool) (bool, []string, error)
+		caps func(context.Context, string) ([]string, error)
 	}{
-		{"exec cap", func(context.Context, string, bool) (bool, []string, error) {
-			return true, []string{vold.GuestCap, volExecCap}, nil
+		{"exec cap", func(context.Context, string) ([]string, error) {
+			return []string{vold.GuestCap, volExecCap}, nil
 		}},
-		{"probe fails", func(context.Context, string, bool) (bool, []string, error) {
-			return false, nil, errors.New("no answer")
+		{"probe fails", func(context.Context, string) ([]string, error) {
+			return nil, errors.New("no answer")
+		}},
+		{"no volume verbs", func(context.Context, string) ([]string, error) {
+			return []string{"upgrade"}, nil
+		}},
+		{"unknown caps", func(context.Context, string) ([]string, error) {
+			return nil, nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldS, oldM, oldT := volGuestSupportFn, volGuestMountFn, volPreThawFn
-			t.Cleanup(func() { volGuestSupportFn, volGuestMountFn, volPreThawFn = oldS, oldM, oldT })
-			volGuestSupportFn = tc.caps
+			oldC, oldM, oldT := volResumeCapsFn, volGuestMountFn, volPreThawFn
+			t.Cleanup(func() { volResumeCapsFn, volGuestMountFn, volPreThawFn = oldC, oldM, oldT })
+			volResumeCapsFn = tc.caps
 			var tr overlapTracker
 			volGuestMountFn = func(_ context.Context, _ string, req vold.GuestMountReq) (string, error) {
 				defer tr.enter("mount " + req.Serial)()
@@ -127,8 +136,12 @@ func TestResumeWithExecGuestNeverOverlaps(t *testing.T) {
 				return nil
 			}
 			snap := writeVolMetas(t, []volMeta{meta("a", "/a"), meta("b", "/b"), meta("c", "/c")})
-			volThawBeforeMountCheck("sbx_exec", snap)
-			if err := volEnsureMountedAfterRestore("sbx_exec", snap); err != nil {
+			together := volResumeTogether("sbx_exec", volReadMetas(snap))
+			if together {
+				t.Fatal("a guest not known to carry the volume verbs itself must be served one at a time")
+			}
+			volThawBeforeMountCheck("sbx_exec", snap, together)
+			if err := volEnsureMountedAfterRestore("sbx_exec", snap, together); err != nil {
 				t.Fatal(err)
 			}
 			if tr.max != 1 {
@@ -139,6 +152,58 @@ func TestResumeWithExecGuestNeverOverlaps(t *testing.T) {
 				t.Fatalf("order %v, want %v", tr.order, want)
 			}
 		})
+	}
+}
+
+// The resume's probe only reads the guest's caps: it never runs the upgrade or
+// swap ensureGuestAgent may (the root disk is still frozen, and a wake must
+// not pay for a move), and it asks once however many volumes there are.
+func TestResumeProbeIsReadOnlyAndOnce(t *testing.T) {
+	oldC, oldS, oldMove, oldProbe := volResumeCapsFn, volGuestSupportFn, ensureGuestMove, ensureGuestProbe
+	t.Cleanup(func() {
+		volResumeCapsFn, volGuestSupportFn, ensureGuestMove, ensureGuestProbe = oldC, oldS, oldMove, oldProbe
+	})
+	var asked atomic.Int32
+	volResumeCapsFn = func(context.Context, string) ([]string, error) {
+		asked.Add(1)
+		return []string{}, nil // an agent too old for the volume verbs
+	}
+	volGuestSupportFn = func(context.Context, string, bool) (bool, []string, error) {
+		t.Error("the resume ran the probe that may swap the guest's agent")
+		return false, nil, nil
+	}
+	ensureGuestProbe = func(context.Context, string) (bool, []string, error) {
+		t.Error("the resume reached ensureGuestAgent")
+		return false, nil, nil
+	}
+	ensureGuestMove = func(context.Context, string, time.Duration, bool, bool) (bool, []string, error) {
+		t.Error("the resume moved the guest's agent")
+		return false, nil, nil
+	}
+	oldM, oldT := volGuestMountFn, volPreThawFn
+	t.Cleanup(func() { volGuestMountFn, volPreThawFn = oldM, oldT })
+	volGuestMountFn = func(context.Context, string, vold.GuestMountReq) (string, error) { return "/dev/vdb", nil }
+	volPreThawFn = func(context.Context, string, string) error { return nil }
+	snap := writeVolMetas(t, []volMeta{meta("a", "/a"), meta("b", "/b")})
+	together := volResumeTogether("sbx_ro", volReadMetas(snap))
+	volThawBeforeMountCheck("sbx_ro", snap, together)
+	if err := volEnsureMountedAfterRestore("sbx_ro", snap, together); err != nil {
+		t.Fatal(err)
+	}
+	if together || asked.Load() != 1 {
+		t.Fatalf("together=%v, probes=%d, want serial and one probe", together, asked.Load())
+	}
+}
+
+// Two volumes at one path are nested for ordering: the later mount would hide
+// the earlier one if they were asked at once.
+func TestResumeSamePathVolumesAreNotTogether(t *testing.T) {
+	nativeGuest(t)
+	if volResumeTogether("sbx_same", []volMeta{meta("a", "/data"), meta("b", "/data/")}) {
+		t.Fatal("two volumes at one path were asked together")
+	}
+	if !volResumeTogether("sbx_same", []volMeta{meta("a", "/data"), meta("b", "/database")}) {
+		t.Fatal("siblings sharing a name prefix should go together")
 	}
 }
 
@@ -155,7 +220,7 @@ func TestResumeMountsNestedVolumesParentFirst(t *testing.T) {
 		return "/dev/vdb", nil
 	}
 	snap := writeVolMetas(t, []volMeta{meta("a", "/work"), meta("b", "/work/data"), meta("c", "/other")})
-	if err := volEnsureMountedAfterRestore("sbx_nest", snap); err != nil {
+	if err := volEnsureMountedAfterRestore("sbx_nest", snap, volResumeTogether("sbx_nest", volReadMetas(snap))); err != nil {
 		t.Fatal(err)
 	}
 	if tr.max != 1 || !slices.Equal(tr.order, []string{"/work", "/work/data", "/other"}) {

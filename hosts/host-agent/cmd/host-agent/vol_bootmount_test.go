@@ -251,7 +251,7 @@ func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
 	}
 	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
 	t0 := time.Now()
-	volAfterRestore("sbx_restore_par", snap)
+	volAfterRestore("sbx_restore_par", snap, true)
 	took := time.Since(t0)
 	for range metas {
 		select {

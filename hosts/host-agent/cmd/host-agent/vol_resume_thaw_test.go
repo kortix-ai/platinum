@@ -76,8 +76,8 @@ func TestResumeThawsVolumesBeforeTheMountCheck(t *testing.T) {
 	g := installFrozenGuest(t, "s1")
 	snap := writeVolMetas(t, []volMeta{meta("s1", "/drives/company")})
 
-	volThawBeforeMountCheck("sbx_A", snap)
-	if err := volEnsureMountedAfterRestore("sbx_A", snap); err != nil {
+	volThawBeforeMountCheck("sbx_A", snap, true)
+	if err := volEnsureMountedAfterRestore("sbx_A", snap, true); err != nil {
 		t.Fatalf("mount check: %v", err)
 	}
 	if want := []string{"thaw s1", "mount s1"}; !slices.Equal(g.events, want) {
@@ -91,7 +91,7 @@ func TestFrozenVolumeFailsTheMountCheckWithoutTheThaw(t *testing.T) {
 	g := installFrozenGuest(t, "s1")
 	snap := writeVolMetas(t, []volMeta{meta("s1", "/drives/company")})
 
-	if err := volEnsureMountedAfterRestore("sbx_A", snap); err == nil {
+	if err := volEnsureMountedAfterRestore("sbx_A", snap, true); err == nil {
 		t.Fatal("mount check passed on a frozen volume")
 	}
 	if g.mounts != 1+len(volMountRetryDelays) {
@@ -116,7 +116,7 @@ func TestThawBeforeMountCheckSkips(t *testing.T) {
 		meta("sibling", "/database"), {Mount: vold.VolMount{MountPath: "/noserial"}},
 	})
 
-	volThawBeforeMountCheck("sbx_A", snap)
+	volThawBeforeMountCheck("sbx_A", snap, true)
 	// The volumes thaw together, so the order they were asked in is not fixed.
 	got := slices.Clone(g.events)
 	slices.Sort(got)

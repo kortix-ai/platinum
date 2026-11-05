@@ -2642,11 +2642,11 @@ var volPreThawFn = func(ctx context.Context, sandboxID, serial string) error {
 // A volume with another volume mounted beneath it stays frozen for the same
 // reason, and so does a root mount. A failed thaw costs only the wait it was
 // meant to save; volAfterRestore thaws every volume again.
-func volThawBeforeMountCheck(sandboxID, snapDir string) {
+func volThawBeforeMountCheck(sandboxID, snapDir string, together bool) {
 	metas := volReadMetas(snapDir)
 	// Each volume is its own device and its own guest request, so they thaw
 	// together: with N volumes the resume waits for the slowest, not the sum.
-	volEachN(volResumeTogether(sandboxID, metas), len(metas), func(i int) {
+	volEachN(together, len(metas), func(i int) {
 		m := metas[i]
 		if m.Serial == "" || m.Mount.Root || (m.ReadOnly && !m.View) || volHasMountBeneath(m, metas) {
 			return
@@ -2679,12 +2679,23 @@ func volEachN(together bool, n int, fn func(i int)) {
 	wg.Wait()
 }
 
+// volResumeCapsFn is the read-only caps probe of a resume (replaced in tests):
+// the agent's own answer, never the upgrade or swap volEnsureGuestSupport may
+// run. A resume keeps the agent its memory image carries and must not pay for
+// moving it, least of all while the root disk is still frozen.
+var volResumeCapsFn = func(ctx context.Context, sandboxID string) ([]string, error) {
+	return volGuest{}.nativeCaps(ctx, sandboxID)
+}
+
 // volResumeTogether reports whether a resume may ask the guest about its
-// volumes at the same moment. Not when one mounts beneath another (the outer
-// must be in place before the inner, as the image has them in order), and not
-// when the guest is served through exec: each call there may stage the host's
-// agent at the same path in the guest. A guest that cannot be asked is served
-// one at a time too.
+// volumes at the same moment. Not when one mounts beneath another or at the
+// same path (the outer must be in place before the inner, as the image has
+// them in order), and not unless the guest's own agent answered with the
+// volume verbs: a guest served through exec (each call may stage the host's
+// agent at the same path in the guest), one with no volume verbs, one that
+// cannot be asked, and one whose answer is unknown are all served one at a
+// time. It asks once, and the caller passes the answer to every step of the
+// resume.
 func volResumeTogether(sandboxID string, metas []volMeta) bool {
 	var vols []volMeta
 	for _, m := range metas {
@@ -2702,15 +2713,16 @@ func volResumeTogether(sandboxID string, metas []volMeta) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, caps, err := volGuestSupportFn(ctx, sandboxID, false)
-	return err == nil && !slices.Contains(caps, volExecCap)
+	caps, err := volResumeCapsFn(ctx, sandboxID)
+	return err == nil && slices.Contains(caps, vold.GuestCap) && !slices.Contains(caps, volExecCap)
 }
 
 // volHasMountBeneath reports whether another volume in metas mounts below m.
 func volHasMountBeneath(m volMeta, metas []volMeta) bool {
 	parent := strings.TrimSuffix(filepath.Clean(m.Mount.MountPath), "/") + "/"
 	for _, o := range metas {
-		if o.Serial != m.Serial && strings.HasPrefix(filepath.Clean(o.Mount.MountPath), parent) {
+		op := filepath.Clean(o.Mount.MountPath)
+		if o.Serial != m.Serial && (op+"/" == parent || strings.HasPrefix(op, parent)) {
 			return true
 		}
 	}
@@ -2724,10 +2736,10 @@ func volHasMountBeneath(m volMeta, metas []volMeta) bool {
 // into an empty directory on its root disk. vol_mount is a no-op when the
 // volume is already mounted where asked. An error means a volume is not
 // mounted: the caller must not let the guest run.
-func volEnsureMountedAfterRestore(sandboxID, snapDir string) error {
+func volEnsureMountedAfterRestore(sandboxID, snapDir string, together bool) error {
 	metas := volReadMetas(snapDir)
 	errs := make([]error, len(metas))
-	volEachN(volResumeTogether(sandboxID, metas), len(metas), func(i int) {
+	volEachN(together, len(metas), func(i int) {
 		m := metas[i]
 		if m.Serial == "" {
 			return
@@ -2750,7 +2762,7 @@ func volEnsureMountedAfterRestore(sandboxID, snapDir string) error {
 
 // volAfterRestore thaws what the pause froze. The guest's own watchdog may
 // have thawed it already; the verb is idempotent.
-func volAfterRestore(sandboxID, snapDir string) {
+func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// Node shares resume on their own (their sessions outlived the VM); a
 	// relay that gave up meanwhile is mounted again. Either way each is
 	// reported mounted (the start left its row pending).
@@ -2770,12 +2782,12 @@ func volAfterRestore(sandboxID, snapDir string) {
 		return
 	}
 	// Each mount is thawed, then reported, in that order. The thaws go at once
-	// when the guest can take them so (volResumeTogether); the reports always
+	// when the guest can take them so (together, from volResumeTogether); the reports always
 	// go at once, instead of one ~40 ms round trip after another (the CP's
 	// reportMount touches only its own row), and the resume returns only once
 	// every one has landed. Same shape as volAfterBoot (#2377).
 	var reports sync.WaitGroup
-	volEachN(volResumeTogether(sandboxID, metas), len(metas), func(i int) {
+	volEachN(together, len(metas), func(i int) {
 		m := metas[i]
 		if !m.ReadOnly || m.View {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
