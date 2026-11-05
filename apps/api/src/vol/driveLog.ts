@@ -1274,12 +1274,16 @@ function inlineOut(r: { op: string; inlineMeta: unknown; inlineData: Uint8Array 
  * Drop rows past the TTL, a bounded batch per run. A volume's newest row is
  * kept so its next seq never reuses one a receiver's cursor is past; rows of
  * a deleted volume all go. Never throws.
+ *
+ * `ex` is the client it runs on. The reaper passes the sweep's own client
+ * (gc.ts reapDriveLog): a batch is a 1.7-3 s DELETE on prod, and on the shared
+ * request pool requests were pipelined behind it.
  */
-export async function compactDriveLog(batches = 10, batch = 5000): Promise<number> {
+export async function compactDriveLog(batches = 10, batch = 5000, ex: Pick<typeof db, 'execute'> = db): Promise<number> {
   let total = 0;
   try {
     for (let i = 0; i < batches; i++) {
-      const res = await db.execute(sql`
+      const res = await ex.execute(sql`
         DELETE FROM volume_drive_log d
          WHERE (d.volume_id, d.seq) IN (
            SELECT l.volume_id, l.seq FROM volume_drive_log l
@@ -1294,7 +1298,7 @@ export async function compactDriveLog(batches = 10, batch = 5000): Promise<numbe
     }
     // The newest row a volume keeps past the TTL needs no bytes: a reader
     // that late reads the writer's commit.
-    await db.execute(sql`
+    await ex.execute(sql`
       UPDATE volume_drive_log SET inline_data = NULL, inline_meta = NULL
        WHERE inline_meta IS NOT NULL AND created_at < now() - make_interval(mins => ${DRIVE_LOG_TTL_MIN})
     `);

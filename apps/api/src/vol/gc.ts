@@ -1639,6 +1639,16 @@ export function loopDue(st: LoopState, now: number, intervalMs: number, retryMs:
 
 // ── reapers (every minute) ────────────────────────────────────────────────
 
+// The reapers' two long statements run on the sweep's own client, not the
+// shared request pool. Prod 2026-11-05: in one hour, nine late-index reads
+// (1.7-2.0 s) and four drive-log DELETE batches (1.8-3.0 s) were logged as
+// [db.background.slow] "on the request pool, outside any request". postgres.js
+// pipelines a request's statement onto a busy connection when none is idle,
+// so a request could wait the whole statement. On the sweep client only the
+// sweep waits (see sweepDb).
+export const reapDriveLog = () => compactDriveLog(10, 5000, sweepDb());
+export const reconcileLateIndexes = async () => (await import('./lateIndex')).reconcilePendingIndexes(sweepDb());
+
 export async function runReapers(): Promise<void> {
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }
@@ -1678,9 +1688,9 @@ export async function runReapers(): Promise<void> {
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
-  await step('drive-log-compact', compactDriveLog);
+  await step('drive-log-compact', reapDriveLog);
   await step('commit-json', () => flushPendingCommitJson());
-  await step('late-index', async () => (await import('./lateIndex')).reconcilePendingIndexes());
+  await step('late-index', reconcileLateIndexes);
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
 }
