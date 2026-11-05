@@ -187,6 +187,9 @@ func scatteredRig(t *testing.T, files int) (*deltaRig, []string) {
 func TestDirentScanIsBoundedInColdBytes(t *testing.T) {
 	r, paths := scatteredRig(t, 8)
 	withStatFS(t, smallFS, 2<<20)
+	// The bound applies to a cold image, which the probe measures: make
+	// the image cold rather than rely on the runner's disk and page cache.
+	r.wrap = func(io ImageIO) ImageIO { return &imgDelayIO{ImageIO: io, cold: 15 * time.Millisecond} }
 	writeInPlace(r, paths, 1)
 	r.commit("a block in each of 8 files, in place; mv a/f1", func(fs *Volfs) { r.must(fs.Rename("a/f1", "b/moved")) })
 	st := r.stats[len(r.stats)-1]
