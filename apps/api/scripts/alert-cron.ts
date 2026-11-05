@@ -1052,11 +1052,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // copy is genuinely 7 h unprotected, and starting a backup does not
     // retroactively protect those hours. Suppressing it would blind the alert at
     // the exact moment the deficit is being remedied.
+    //
+    // A ROOT-VOLUME SANDBOX IS NOT UNPROTECTED. Its root disk is a volume that
+    // commits continuously and IS the off-host copy, so claimDueBackups
+    // (reconciler.ts) never backs it up: it excludes a live volume_mounts row
+    // at mount_path '/'. Without the same clause here, every root-volume box
+    // pages from FIRST_BACKUP_AFTER_MIN onward, for ever. Prod 2026-11-05: the
+    // only "stale" sandbox was one, re-paging hourly since 11-04 22:08, and its
+    // detail lateral read all 27,569 of its host_commands (18,572 pages, 3.9 s)
+    // every 2 minutes, the largest disk read on the database.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
           AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
+          AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = sandboxes.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
           AND GREATEST(COALESCE(last_backup_at, created_at),
                        COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                 GREATEST(${BACKUP_STALE_MIN}::int,
@@ -1325,6 +1335,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
          AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
+         AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = sandboxes.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
          AND GREATEST(COALESCE(last_backup_at, created_at),
                       COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                GREATEST(${BACKUP_STALE_MIN}::int,
