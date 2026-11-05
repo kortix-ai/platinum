@@ -3247,7 +3247,7 @@ export async function setBillingMode(target: BillingMode, updatedBy: string): Pr
  *   - no Stripe key, so this control plane cannot charge anyone;
  *   - no billing.write_mode and no flags.billing_enforced row, so no mode was
  *     ever chosen (an explicit choice always wins);
- *   - nothing has been metered and no sandbox exists, so the database is fresh.
+ *   - no sandbox exists (rows are never deleted), so the database is fresh.
  *     An install that has been running is never switched under its feet.
  */
 export function freshInstallBillingDefault(s: {
@@ -3262,7 +3262,7 @@ async function defaultFreshInstallBillingOff(tx: Ex): Promise<boolean> {
   if (stripeConfigured) return false;
   const [r] = await tx.execute(sql`
     SELECT EXISTS (SELECT 1 FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})) AS chosen,
-           (EXISTS (SELECT 1 FROM billing_events) OR EXISTS (SELECT 1 FROM sandboxes)) AS history
+           EXISTS (SELECT 1 FROM sandboxes) AS history
   `) as Array<{ chosen: boolean; history: boolean }>;
   if (freshInstallBillingDefault({ stripeConfigured, modeChosen: !!r?.chosen, hasHistory: !!r?.history }) !== 'off') return false;
   await upsertRow(tx, K.BILLING_WRITE_MODE, 'disabled', 'billing.default:no-stripe');
