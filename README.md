@@ -54,55 +54,20 @@ const pt = new Platinum();  // reads PT_API_URL and PT_TOKEN
 const sbx = await pt.sandboxes.create({}, { waitForRunning: true, waitTimeoutMs: 600_000 });
 const res = await sbx.exec(['uname', '-r']);
 console.log(res.stdout);  // the guest's own kernel
+await sbx.delete();
 ```
 
 ```python
 from platinum import Platinum
 
-sbx = Platinum().sandboxes.create(wait_for_running=True)
+sbx = Platinum().sandboxes.create(wait_for_running=True, wait_timeout_ms=600_000)
 print(sbx.exec(["uname", "-r"]).stdout)  # the guest's own kernel
 sbx.delete()
 ```
 
-The rest of the walkthrough is TypeScript. The Python SDK has the same calls in snake_case, takes keyword arguments, and returns plain dicts from calls such as `fork()` and `expose()`.
+Files, processes, preview URLs, volumes, snapshots and forks each have a [guide](https://sandbox.platinum.dev/guides/), in TypeScript and Python.
 
-### 4. Files and preview URLs
-
-```ts
-await sbx.files.write('/tmp/hello.txt', 'hello from a VM');
-console.log((await sbx.exec(['cat', '/tmp/hello.txt'])).stdout);
-
-// A server listening on port 3000 inside the sandbox gets a signed URL
-// (needs a preview domain: setup.sh --sbx-domain):
-const { url } = await sbx.expose(3000);
-```
-
-### 5. Keep data in a volume
-
-```ts
-const vol = await pt.volumes.open('data');   // get or create
-const worker = await pt.sandboxes.create(
-  { volumes: { '/data': vol } },
-  { waitForRunning: true },
-);
-await worker.exec(['sh', '-c', 'echo kept > /data/note.txt']);
-await worker.delete();                       // /data/note.txt stays in the volume
-```
-
-Volumes need object storage and are off on a new install; [`infra/compose/README.md`](infra/compose/README.md#enroll-a-sandbox-host) shows how to create the bucket and turn them on. More in the [volumes guide](https://sandbox.platinum.dev/guides/volumes).
-
-### 6. Fork, stop and resume
-
-```ts
-const child = await sbx.fork();   // a new sandbox booted from this one's disk
-await sbx.stop();                 // stopped; memory is kept when the host can save it
-await sbx.resume();               // back where it left off
-
-await pt.sandboxes.delete(child.id);
-await sbx.delete();
-```
-
-### 7. CLI and MCP
+### 4. CLI and MCP
 
 ```bash
 npm i -g @platinum-dev/cli
