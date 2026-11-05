@@ -29,6 +29,9 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { applyCreditAdjustment, mailboxHash } from './credits';
 import { ledgerDedupReady } from './billingGuard';
+import { isDisposableEmail, velocityAllows } from './promoAbuse';
+import { cfgNumber, K } from './config';
+import { captureMessage } from './observability';
 
 // Ambiguous glyphs removed: no O/0, I/1. 30 symbols, 4x4 body = ~20 bits/group,
 // 3 groups = ~60 bits of entropy, far beyond guessing a live code.
@@ -102,12 +105,14 @@ export class BillingNotReadyError extends Error {
 // (email_unverified, sign_in_required) or about a PUBLIC code, whose existence
 // is printed (already_claimed, ended). A private code still answers every
 // code-side failure with PromotionUnavailableError.
-export type PromotionRefusal = 'email_unverified' | 'sign_in_required' | 'already_claimed' | 'ended';
+export type PromotionRefusal = 'email_unverified' | 'email_not_eligible' | 'sign_in_required' | 'already_claimed' | 'ended' | 'busy';
 const REFUSAL_TEXT: Record<PromotionRefusal, string> = {
   email_unverified: 'Verify your email address to claim this offer.',
+  email_not_eligible: 'Use a permanent email address to claim this offer; disposable addresses are not eligible.',
   sign_in_required: 'Sign in to claim this offer.',
   already_claimed: 'This offer has already been claimed by you, your organization or your email address.',
   ended: 'This offer has ended.',
+  busy: 'This offer is taking many claims right now. Try again in an hour.',
 };
 export class PromotionRefusedError extends Error {
   constructor(public readonly code: PromotionRefusal) { super(REFUSAL_TEXT[code]); }
@@ -152,6 +157,18 @@ export async function promoGuardsReady(): Promise<boolean> {
 /** Test seam: forget the cached answer. */
 export function _resetPromoGuardsForTest(): void { guardsOk = false; guardsCheckedAt = 0; }
 
+// One alert per group per hour: the breaker refuses every claim past the limit,
+// and each refusal must not page.
+const breakerAlertedAt = new Map<string, number>();
+function alertBreaker(group: string, n: number, max: number): void {
+  const last = breakerAlertedAt.get(group) ?? 0;
+  if (Date.now() - last < 3_600_000) return;
+  breakerAlertedAt.set(group, Date.now());
+  const msg = `promotion velocity breaker: ${group} took ${n} claims in the last hour (limit ${max}); further claims refused 'busy'`;
+  console.warn(`[promotions] ${msg}`);
+  try { captureMessage(msg, 'warning', { alertKey: 'promo.velocity_breaker', group, claims: n, limit: max }); } catch { /* alerting must not fail a claim */ }
+}
+
 /** The redeemer's folded mailbox hash, or the refusal. Null for a system redemption. */
 async function redeemerMailbox(actorUserId: string | null): Promise<string | null> {
   if (!actorUserId) return null;
@@ -159,6 +176,8 @@ async function redeemerMailbox(actorUserId: string | null): Promise<string | nul
     SELECT email, email_verified FROM bauth_user WHERE id = ${actorUserId} LIMIT 1
   `) as any[];
   if (!u?.email || u.email_verified !== true) throw new PromotionRefusedError('email_unverified');
+  // A throwaway inbox is a new person for free (promoAbuse.ts).
+  if (isDisposableEmail(String(u.email))) throw new PromotionRefusedError('email_not_eligible');
   return mailboxHash(String(u.email));
 }
 
@@ -219,6 +238,23 @@ export async function redeemPromotion(args: {
     const creditMicros = Number(promo.credit_micros);
     const ttlS = promo.credit_ttl_seconds == null ? null : Number(promo.credit_ttl_seconds);
     const claimGroup = promo.claim_group ?? null;
+
+    // Velocity breaker (promoAbuse.ts): a person redeems, never a script. Counted
+    // under the promotion's row lock, so concurrent claims see each other. A
+    // grouped campaign counts the whole group (each code's row is its own lock,
+    // so two codes racing can each pass once at the edge: off by one, not by many).
+    const maxPerHour = cfgNumber(K.PROMO_MAX_CLAIMS_PER_HOUR);
+    if (maxPerHour > 0) {
+      const [v] = await tx.execute(claimGroup
+        ? sql`SELECT count(*)::int AS n FROM billing_promotion_redemptions
+               WHERE claim_group = ${claimGroup} AND redeemed_at > now() - interval '1 hour'`
+        : sql`SELECT count(*)::int AS n FROM billing_promotion_redemptions
+               WHERE promotion_id = ${promo.id} AND redeemed_at > now() - interval '1 hour'`) as any[];
+      if (!velocityAllows(Number(v?.n ?? 0), maxPerHour)) {
+        alertBreaker(claimGroup ?? promo.code_normalized, Number(v?.n ?? 0), maxPerHour);
+        throw isPublic ? new PromotionRefusedError('busy') : new PromotionUnavailableError();
+      }
+    }
     const idempotencyKey = `promo:${promo.id}:org:${args.orgId}`;
 
     // Claim the slot. Any of the uniques (promotion × org | user | mailbox, and

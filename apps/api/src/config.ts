@@ -1137,6 +1137,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // UNIQUE idempotency key. 0 disables the grant.
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
+  'promotions.max_claims_per_hour': { type: 'number', default: 30, min: 0, max: 100000, category: 'billing', description: 'Velocity breaker for promotion codes: at most this many redemptions per claim group (or per promotion without a group) in any rolling hour. Past it, redemptions answer 429 busy and promo.velocity_breaker alerts, so a scripted farm cannot drain a printed code in minutes. 0 = off.' },
   'billing.trial_credit_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
   // Prices for the egress, template build and snapshot meters. Unlike the
   // BILLING_POLICY prices these are operator settings: each settlement reads
@@ -1427,6 +1428,7 @@ export const K = {
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',
+  PROMO_MAX_CLAIMS_PER_HOUR: 'promotions.max_claims_per_hour',
   LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
   GRANT_EMAIL_VERIFIED_USD: 'billing.grant_email_verified_usd',
   GRANT_CARD_LINKED_USD:    'billing.grant_card_linked_usd',

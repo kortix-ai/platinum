@@ -1435,7 +1435,11 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     } catch (e: any) {
       if (e instanceof BillingNotReadyError) return err(c, 503, 'billing_not_ready', e.message);
-      if (e instanceof PromotionRefusedError) return err(c, e.code === 'email_unverified' || e.code === 'sign_in_required' ? 403 : 409, e.code, e.message);
+      if (e instanceof PromotionRefusedError) {
+        const status = e.code === 'busy' ? 429
+          : (e.code === 'email_unverified' || e.code === 'email_not_eligible' || e.code === 'sign_in_required') ? 403 : 409;
+        return err(c, status, e.code, e.message);
+      }
       if (e instanceof PromotionUnavailableError) return err(c, 400, 'promotion_unavailable', e.message);
       throw e;
     }

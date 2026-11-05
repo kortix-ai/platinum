@@ -112,6 +112,10 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
       if (code === 'forbidden') {
         return setStep({ kind: 'refused', title: 'Ask an owner to claim.', body: 'Only an owner or admin of this organization can add credit. Switch to your own workspace in the dashboard, then come back.', dashboard: true });
       }
+      if (code === 'email_not_eligible') {
+        return setStep({ kind: 'refused', title: 'Use a permanent email.', body: 'Disposable email addresses are not eligible for this offer. Sign in with a permanent address to claim it.', dashboard: true });
+      }
+      if (code === 'busy') return setNote('This offer is taking many claims right now. Try again in an hour.');
       if (r.status === 429) return setNote('Too many attempts. Wait a minute and try again.');
       setNote(j?.error || 'Something went wrong. Try again shortly.');
     } catch {

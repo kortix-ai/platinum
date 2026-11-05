@@ -7,6 +7,7 @@ import { isValidCustomCode, RESERVED_PUBLIC_CODES } from './promotions';
 import { unspentPromoMicros } from './promotionExpiry';
 import { inferencePayAllows } from './inferencePaid';
 import { mailboxHash, trialEmailKey } from './credits';
+import { isDisposableEmail, velocityAllows } from './promoAbuse';
 
 const USD = 1_000_000;
 
@@ -57,4 +58,20 @@ test('the trial key is byte-for-byte what production wrote before the fold was s
   // mailbox a second trial.
   expect(trialEmailKey('a.b+x@googlemail.com'))
     .toBe('trial-email:86ca2ad27318696b41cfc650acfad97bb32194c43e119e465a16359ea74c7105');
+});
+
+test('a throwaway inbox is refused, subdomains included; a real provider is not', () => {
+  for (const e of ['a@yopmail.com', 'A@MAILINATOR.COM', 'x@mail.tm', 'y@foo.mailinator.com', ' z@guerrillamail.com ']) {
+    expect(isDisposableEmail(e)).toBe(true);
+  }
+  for (const e of ['a@gmail.com', 'a@outlook.com', 'a@proton.me', 'a@kortix.ai', 'a@company.co.uk', 'delivered@resend.dev', 'not-an-email']) {
+    expect(isDisposableEmail(e)).toBe(false);
+  }
+});
+
+test('the velocity breaker allows up to the limit in an hour; 0 turns it off', () => {
+  expect(velocityAllows(0, 30)).toBe(true);
+  expect(velocityAllows(29, 30)).toBe(true);
+  expect(velocityAllows(30, 30)).toBe(false);
+  expect(velocityAllows(5000, 0)).toBe(true);
 });

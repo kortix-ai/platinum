@@ -24,6 +24,7 @@ import {
 import { expireRedemption, expireDuePromotions } from './promotionExpiry';
 import { useCredits, applyCreditAdjustment } from './credits';
 import { inferencePaidFor, _resetInferencePaidCache } from './inferencePaid';
+import { K, setConfig, resetConfig } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const ORGS: string[] = [];
@@ -219,3 +220,34 @@ dbTest('a promo org is still a free org: no cash on the ledger, so no inference'
   const internal = await makeOrg(pg!, { internal: true }); ORGS.push(internal);
   expect(await inferencePaidFor(internal)).toBe(true);
 });
+
+dbTest('a verified throwaway inbox is refused before the code is read, and nothing moves', async () => {
+  const o = await org(); const u = await user(mail('dsp', 'yopmail.com'));
+  const c = code('DS'); await promo({ code: c, isPublic: true });
+  expect(await refusal(redeemPromotion({ code: c, orgId: o, actorUserId: u }))).toBe('email_not_eligible');
+  expect(await refusal(redeemPromotion({ code: code('DSNONE'), orgId: o, actorUserId: u }))).toBe('email_not_eligible');
+  expect(await balance(o)).toBe(0);
+});
+
+dbTest('the velocity breaker stops a group past its hourly limit, across its codes; a private code stays uniform', async () => {
+  await setConfig(K.PROMO_MAX_CLAIMS_PER_HOUR, 2, 'promo.claim');
+  try {
+    const g = group('fast'); const a = code('VA'); const b = code('VB');
+    await promo({ code: a, group: g, isPublic: true }); await promo({ code: b, group: g, isPublic: true });
+    const claim = async (c: string) => refusal(redeemPromotion({ code: c, orgId: await org(), actorUserId: await user(mail('vel')) }));
+    expect(await claim(a)).toBe('ok');
+    expect(await claim(b)).toBe('ok');
+    expect(await claim(a)).toBe('busy');
+    expect(await claim(b)).toBe('busy');
+    // An hour later the window has moved on.
+    await pg!`UPDATE billing_promotion_redemptions SET redeemed_at = now() - interval '61 minutes' WHERE claim_group = ${g}`;
+    expect(await claim(a)).toBe('ok');
+
+    const priv = code('VP'); await promo({ code: priv });
+    expect(await refusal(redeemPromotion({ code: priv, orgId: await org(), actorUserId: await user(mail('vp')) }))).toBe('ok');
+    expect(await refusal(redeemPromotion({ code: priv, orgId: await org(), actorUserId: await user(mail('vq')) }))).toBe('ok');
+    expect(await refusal(redeemPromotion({ code: priv, orgId: await org(), actorUserId: await user(mail('vr')) }))).toBe('unavailable');
+  } finally {
+    await resetConfig(K.PROMO_MAX_CLAIMS_PER_HOUR, 'promo.claim').catch(() => {});
+  }
+}, 30_000);
