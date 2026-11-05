@@ -3819,6 +3819,12 @@ func (m *Mount) report(ctx context.Context) error {
 		r.DirtyBytes = 0
 	default:
 		r.State = "mounted"
+		if s.Clean {
+			// The superblock bookkeeping of the last thaw, which no commit
+			// takes (onlyThawNoise): reported, it read as unsaved bytes
+			// that never drain, and a commit asked for them answers noop.
+			r.DirtyBytes = 0
+		}
 	}
 	err := m.d.cfg.CP.ReportMount(ctx, m.st.MountID, r)
 	if err != nil {
