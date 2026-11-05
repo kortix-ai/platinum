@@ -391,53 +391,68 @@ var volBootOps = map[string]bool{
 	"sandbox.resize_boot":         true,
 }
 
-// volBootResult adds guestCaps to the result of a boot op that left the
-// guest running, so the CP knows the template's volume support before the
-// first mount. sandbox.resize_boot reports before its guest is up, so its
-// result has none: the mount reports of that boot carry the caps instead.
-// A probe that gets no answer adds nothing (no evidence either way).
-func volBootResult(op string, result any, stateUpdate map[string]any) any {
+// volBootCapsAfterComplete asks a guest a boot op left running for its caps
+// AFTER the op's completion has gone out, not before it. The completion used to
+// wait for this RPC on every create and start: prod 2026-11-05 node-5, guest
+// ready to the CP's finished_at p50 53 ms (p90 85) for creates and 24 ms (p90
+// 91) for starts, against 1-2 ms for stops, which ask nothing.
+//
+// The CP takes a boot's caps as evidence about the template from a create only
+// (capsEvidenceTemplate), so a create's caps are posted to it once known
+// (POST /internal/hosts/:id/sandboxes/:sbxId/guest-caps). A start's caps only
+// drive the old-agent upgrade below. sandbox.resize_boot reports before its
+// guest is up: its mount reports carry the caps instead. A probe that gets no
+// answer reports nothing (no evidence either way), as before. A CP without the
+// route answers 404: the caps stay unknown, exactly as when the probe failed.
+func volBootCapsAfterComplete(op, commandID string, stateUpdate map[string]any) {
 	if !volBootOps[op] || op == "sandbox.resize_boot" || stateUpdate == nil || stateUpdate["state"] != "running" {
-		return result
+		return
 	}
 	id, _ := stateUpdate["sandboxId"].(string)
 	if id == "" {
-		return result
+		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	caps, err := (volGuest{}).nativeCaps(ctx, id)
-	cancel()
+	caps, err := volBootCapsFn(id)
 	if err != nil {
 		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
-		return result
+		return
 	}
-	// A guest restored from memory (a resume, or a create from a captured
-	// template) runs whatever agent it had. Bring it onto the host's agent now,
-	// so what the CP records for it is what a mount here would find, and a
-	// stale negative never refuses a mount this host would have upgraded for.
+	if op != "sandbox.create" {
+		return
+	}
+	if caps == nil {
+		caps = []string{}
+	}
+	if err := volPostGuestCapsFn(id, commandID, caps); err != nil {
+		log.Printf("[host-agent] %s: guest caps of %s not reported: %v", id, commandID, err)
+	}
+}
+
+// volBootCapsFn asks the guest for its caps and, when it lacks volume verbs,
+// brings it onto the host's agent. A guest restored from memory (a resume, or a
+// create from a captured template) runs whatever agent it had; upgrading it
+// here means what the CP records is what a mount on this host would find.
+var volBootCapsFn = func(sandboxID string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
 	if (platformAgentEnabled() || legacyVolEnabled()) && !slices.Contains(caps, vold.GuestCap) {
 		uctx, ucancel := context.WithTimeout(context.Background(), 40*time.Second)
-		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, id); uerr == nil {
+		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, sandboxID); uerr == nil {
 			caps = upgraded
 		}
 		ucancel()
 	}
-	return volWithCaps(result, caps)
+	return caps, nil
 }
 
-// volWithCaps sets guestCaps on a command result (a nil result becomes one).
-func volWithCaps(result any, caps []string) any {
-	if caps == nil {
-		caps = []string{}
-	}
-	switch r := result.(type) {
-	case nil:
-		return map[string]any{"guestCaps": caps}
-	case map[string]any:
-		r["guestCaps"] = caps
-		return r
-	}
-	return result
+// volPostGuestCapsFn reports a create's guest caps to the CP.
+var volPostGuestCapsFn = func(sandboxID, commandID string, caps []string) error {
+	return postJSON(fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/guest-caps", hostID, sandboxID),
+		map[string]any{"commandId": commandID, "guestCaps": caps}, nil)
 }
 
 // volBootRefused is volAfterBoot's answer when the boot must not go on with
