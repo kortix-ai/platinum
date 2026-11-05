@@ -721,6 +721,12 @@ PT_VSOCK_RPC_TOKEN=${vsockToken}
   // 404 no-such-sandbox — the first US node, where the CP's DATABASE_URL was
   // a loopback address the host could not follow.
   const edgeHint = process.env.EDGE_HINT_SECRET ?? '';
+  // Who may reach a host's :80 (apps/edge/src/peerGate.ts): this lane's CP
+  // addresses, public as a host sees them. Set, a new host starts gated. Unset,
+  // its edge serves any peer, and a request sent straight to the host skips the
+  // CP's metering and admission. That is how node-7 and the fast host ran until
+  // 2026-11-06. deploy-hosts' fleet profile gate refuses such a Production host.
+  const edgeTrustedPeers = process.env.EDGE_TRUSTED_PEERS ?? '';
   const edgeDbUrl = process.env.PT_EDGE_DATABASE_URL ?? process.env.DATABASE_URL ?? '';
   const edgeEnabled = !!edgeHmac && !!edgeDbUrl;
   if (!edgeEnabled) {
@@ -752,7 +758,7 @@ umask 077
 cat > /etc/platinum/edge-proxy.env <<EOF
 DATABASE_URL=${heredocLiteral(edgeDbUrl)}
 EDGE_HMAC_SECRET=${heredocLiteral(edgeHmac)}
-${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}EDGE_PORT=80
+${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\nEDGE_PEER_GATE=enforce\n` : ''}EDGE_PORT=80
 ${onFailureUrl ? `PT_ONFAILURE_URL=${heredocLiteral(onFailureUrl)}\n` : ''}EOF
 chmod 0600 /etc/platinum/edge-proxy.env
 umask 022

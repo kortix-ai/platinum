@@ -168,6 +168,7 @@ unaffected. Keys that belong there, and only these:
 | `DATABASE_URL` | US regional application role | hosts, sandboxes and regional state live in the US database |
 | `PT_DATABASE_URL_GLOBAL` | home database writer role | global writes use the authoritative home database |
 | `PT_EDGE_DATABASE_URL` | US regional application role | a newly installed US edge must read the same regional sandbox index |
+| `EDGE_TRUSTED_PEERS` | the US CP's public address | a newly installed US edge must trust the CP that proxies to it, not the profile's EU address |
 | `PT_DB_POOL_MIN`, `PT_DB_POOL_MAX`, `PT_DB_POOL_GLOBAL_MAX` | regional connection budget | sized for that database and CP count |
 | `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
 | `PT_S3_PREFIX`, `PT_S3_PEER_*` | regional namespace and home object store | regional objects and explicit template replication |

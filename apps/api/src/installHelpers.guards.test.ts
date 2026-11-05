@@ -9,6 +9,14 @@ import { join } from 'node:path';
 const SRC = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
 const REPO = join(import.meta.dir, '..', '..', '..');
 
+test('/install.sh gates a new host\'s edge to this lane\'s CP when EDGE_TRUSTED_PEERS is set', () => {
+  expect(SRC).toContain("const edgeTrustedPeers = process.env.EDGE_TRUSTED_PEERS ?? '';");
+  const edgeEnv = SRC.slice(SRC.indexOf('cat > /etc/platinum/edge-proxy.env <<EOF'));
+  const body = edgeEnv.slice(0, edgeEnv.indexOf('chmod 0600 /etc/platinum/edge-proxy.env'));
+  // Both or neither: enforce with no trusted peer would refuse the CP itself.
+  expect(body).toContain('${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\\nEDGE_PEER_GATE=enforce\\n` : \'\'}');
+});
+
 test('the /install bundle carries pt-volfs and pt-ka when the CP has them', () => {
   expect(SRC).toContain("for (const extra of ['pt-volfs', 'pt-ka'])");
   const ship = readFileSync(join(REPO, 'infra', 'deploy-bundle.sh'), 'utf8');

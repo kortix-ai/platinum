@@ -152,7 +152,7 @@ fleet_profile() {  # → KEY=value lines of host-install.sh's fleet_default
   ( eval "$fn"; for k in $keys; do printf '%s=%s\n' "$k" "$(PT_FLEET_PROFILE=1 fleet_default "$k")"; done )
 }
 fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
-  local h ip want keys got exc missing k kver kknown
+  local h ip want keys got exc missing k kver kknown edge_gate
   h=$1; ip=${h##*@}
   want=$(fleet_profile) || { warn "$h: fleet profile gate: no fleet_default in infra/scripts/host-install.sh"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
   keys=$(printf '%s\n' "$want" | cut -d= -f1 | paste -sd'|' -)
@@ -160,6 +160,14 @@ fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
     warn "$h: fleet profile gate: could not read its host.env"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
   exc=$(sed -e 's/#.*//' "$REPO_ROOT/infra/fleet-profile-exceptions" 2>/dev/null | awk -v ip="$ip" '$1 == ip { print $2 }' | tr ',' ' ')
   missing=""
+  # The edge's peer gate lives in edge-proxy.env, not host.env. Off, anyone can
+  # send a preview straight to this host and skip the CP's metering and
+  # admission: node-7 and the fast host ran that way until 2026-11-06. Only this
+  # one key is read from that file: the rest of it is secrets.
+  edge_gate=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n sed -n 's/^EDGE_PEER_GATE=//p' /etc/platinum/edge-proxy.env | tail -1" || true)
+  if [ "$edge_gate" != enforce ]; then
+    case " $exc " in *" EDGE_PEER_GATE "*) ;; *) missing="$missing EDGE_PEER_GATE" ;; esac
+  fi
   for k in $(printf '%s\n' "$want" | cut -d= -f1); do
     grep -q "^$k=" <<<"$got" && continue
     case " $exc " in *" $k "*) continue ;; esac
@@ -176,7 +184,7 @@ fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
     return 0
   fi
   warn "$h lacks fleet-profile keys:$missing"
-  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default), or name them in infra/fleet-profile-exceptions with the reason"
+  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default; EDGE_PEER_GATE=enforce + EDGE_TRUSTED_PEERS go in edge-proxy.env), or name them in infra/fleet-profile-exceptions with the reason"
   [ "$FLEET_PROFILE_GATE" = enforce ] && return 1
   return 0
 }
