@@ -23,7 +23,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -873,14 +873,58 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   if (vol.gw !== hostId) {
     if (!m && !(await hostHasReplica(hostId, volumeId))) return deny('this host neither mounts that volume nor is its gateway');
   }
-  if (Number(vol.format ?? 1) < 2) return { status: 409, body: { error: 'the volume stores whole blocks (format 1)', code: 'conflict' } };
+  if (Number(vol.format ?? 1) < 2) return formatOne;
+  rememberVolumeOrg(volumeId, vol.orgId);
   return { orgId: vol.orgId };
+}
+
+const formatOne: HostReply = { status: 409, body: { error: 'the volume stores whole blocks (format 1)', code: 'conflict' } };
+
+/**
+ * The org of a volume a host has asked the catalog about: a volume's org never
+ * changes, so the next call carries its authority check in its own statements
+ * (chunks.ts ChunkServes) instead of reading the volume first. A call whose
+ * statements find the org is not the one remembered reads it again.
+ */
+const volumeOrgs = new Map<string, string>();
+const VOLUME_ORGS_MAX = 20_000;
+function rememberVolumeOrg(volumeId: string, orgId: string): void {
+  volumeOrgs.delete(volumeId);
+  volumeOrgs.set(volumeId, orgId);
+  if (volumeOrgs.size > VOLUME_ORGS_MAX) volumeOrgs.delete(volumeOrgs.keys().next().value!);
+}
+
+/** The answer for a host the catalog refused: what chunkAuthority would have said. */
+function chunkRefusal(why: 'missing' | 'denied' | 'format'): HostReply {
+  if (why === 'missing') return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
+  if (why === 'denied') return deny('this host neither mounts that volume nor is its gateway');
+  return formatOne;
+}
+
+/**
+ * A catalog call for a volume whose org is remembered, its authority checked
+ * by its own statements: the answer, or null when the call is to go the long
+ * way (the org is not known, or is not the one remembered). A call with
+ * nothing to look up or record takes the long way: it has no statement to
+ * carry the check.
+ */
+async function servedCall(hostId: string, volumeId: string, busy: boolean, call: (orgId: string) => Promise<HostReply>): Promise<HostReply | null> {
+  const orgId = volumeOrgs.get(volumeId);
+  if (!orgId || !busy) return null;
+  try { return await call(orgId); } catch (e) {
+    if (!(e instanceof ChunkRefused)) throw e;
+    if (e.why === 'stale') { volumeOrgs.delete(volumeId); return null; }
+    return chunkRefusal(e.why);
+  }
 }
 
 /** POST /vol/chunks/claim: the catalog's answer for a batch of a commit's new chunks (vol/chunks.ts). */
 export async function hostClaimChunks(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = ChunkClaimBody.parse(raw);
+    const served = await servedCall(hostId, b.volumeId, b.chunks.length + b.gone.length > 0, async (orgId) =>
+      ok({ chunks: await claimChunks(orgId, b.upload, b.chunks, b.gone, { serves: { hostId, volumeId: b.volumeId } }) }));
+    if (served) return served;
     const auth = await chunkAuthority(hostId, b.volumeId);
     if ('status' in auth) return auth;
     return ok({ chunks: await claimChunks(auth.orgId, b.upload, b.chunks, b.gone) });
@@ -891,6 +935,9 @@ export async function hostClaimChunks(hostId: string, raw: unknown): Promise<Hos
 export async function hostChunksStored(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = ChunkStoredBody.parse(raw);
+    const served = await servedCall(hostId, b.volumeId, b.refs.length > 0, async (orgId) =>
+      ok({ recorded: await chunksStored(orgId, b.upload, b.refs, { serves: { hostId, volumeId: b.volumeId } }) }));
+    if (served) return served;
     const auth = await chunkAuthority(hostId, b.volumeId);
     if ('status' in auth) return auth;
     return ok({ recorded: await chunksStored(auth.orgId, b.upload, b.refs) });

@@ -1794,6 +1794,9 @@ app.use('/v1/*', async (c: any, next: any) => {
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
+    // A handler that finds its write changed nothing may hand this token back
+    // (orgMutationRefund); only a request that was actually charged may.
+    if (d.ok && d.class === 'mutation') c.set('orgMutCharged' as any, true);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));

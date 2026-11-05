@@ -24,6 +24,10 @@ import { hostA_CERT, hostA_KEY } from './orgSecrets/testCerts';
 const err = (message: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(message), extra);
 // Fast enough to run the REAL loop, not a mocked one.
 const fast = { budgetMs: 60, delayMs: 5 };
+// For "it never slept": a retry delay no scheduler hiccup reaches. With
+// delayMs 5 a 10 ms wall-clock bound failed on a loaded CI runner (24 ms,
+// Dev deploy 41959450645) without any sleep taken; a real sleep here is 2 s.
+const noSleep = { budgetMs: 60_000, delayMs: 2_000 };
 
 // ───────────────────────────────────────────────────────────────────────────
 // The runtime contract. These call bun's fetch for real, so an upgrade that
@@ -221,9 +225,9 @@ describe('riding out a restart', () => {
     let n = 0;
     const started = Date.now();
     await retryWhileHostAgentRestarts(async () => { n++; return 'ok'; },
-      { what: 'stat_file sbx_x', hostHeartbeating: true, ...fast });
+      { what: 'stat_file sbx_x', hostHeartbeating: true, ...noSleep });
     expect(n).toBe(1);
-    expect(Date.now() - started).toBeLessThan(fast.delayMs * 2);
+    expect(Date.now() - started).toBeLessThan(noSleep.delayMs / 2);
   });
 });
 
@@ -254,9 +258,9 @@ describe('a host that is gone for good', () => {
     let n = 0;
     const started = Date.now();
     const caught = await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
-      { what: 'exec sbx_x', hostHeartbeating: false, ...fast }).then(() => null, (e) => e);
+      { what: 'exec sbx_x', hostHeartbeating: false, ...noSleep }).then(() => null, (e) => e);
     expect(n).toBe(1);
-    expect(Date.now() - started).toBeLessThan(fast.delayMs * 2);
+    expect(Date.now() - started).toBeLessThan(noSleep.delayMs / 2);
     expect(caught.message).toContain('has not heartbeated');
     expect(caught.cause).toBeInstanceOf(Error);
   });

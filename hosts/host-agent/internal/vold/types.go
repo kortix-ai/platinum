@@ -61,6 +61,26 @@ type CommitRef struct {
 	SubPath   string `json:"subPath,omitempty"`
 }
 
+// cpRefusesZstd is set once the control plane has refused a zstd commit body
+// as unsupported (a control plane rolled back to a build without it), so the
+// commits after it go out plain at once instead of failing first. A mount
+// policy that advertises zstdBody, applied next, clears it: that policy came
+// from a control plane that takes it.
+var cpRefusesZstd atomic.Bool
+
+// SetCPRefusesZstd records the refusal; it reports whether this call set it.
+func SetCPRefusesZstd() bool { return cpRefusesZstd.CompareAndSwap(false, true) }
+
+// policyApplied is called wherever a mount takes a policy from the control plane.
+func policyApplied(p Policy) {
+	if p.ZstdBody {
+		cpRefusesZstd.Store(false)
+	}
+}
+
+// sendZstd is whether this mount's commit bodies may go out compressed.
+func (p Policy) sendZstd() bool { return p.ZstdBody && !cpRefusesZstd.Load() }
+
 // Policy is the per-mount commit policy from the control plane.
 type Policy struct {
 	// Format is the volume's storage format, sent for format 2 (chunked
@@ -83,6 +103,10 @@ type Policy struct {
 	// flushed it to S3, and accepts a commit without an intent. Sent only to
 	// hosts that advertise volV >= VolCapability.
 	InlineMeta bool `json:"inlineMeta,omitempty"`
+	// ZstdBody: the control plane takes a commit request body sent with
+	// Content-Encoding: zstd. The host compresses a large body only when this
+	// is set, so a control plane without it never receives one.
+	ZstdBody bool `json:"zstdBody,omitempty"`
 	// WriteBehind allows the write-behind uploads for this mount; the host
 	// runs them only where it has them enabled (writebehind.go).
 	WriteBehind bool `json:"writeBehind,omitempty"`
@@ -468,6 +492,9 @@ type CommitReq struct {
 	// policy.inlineMeta). The host flushes them to S3 after the ack and reports
 	// meta-flushed.
 	Meta []MetaObject `json:"meta,omitempty"`
+	// Zstd (Policy.ZstdBody) lets the CP client send this request zstd
+	// compressed. Not part of the body.
+	Zstd bool `json:"-"`
 	// PendingBlocks are the blocks a fast-acked commit wrote to the host's L1
 	// and the L2 but not yet to S3 (reported flushed as they land). L2Node is
 	// the cache node the first of them went to.

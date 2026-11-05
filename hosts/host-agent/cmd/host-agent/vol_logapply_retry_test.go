@@ -223,18 +223,14 @@ func TestVolLogApplyFailedRunRunsAgain(t *testing.T) {
 // else runs that sync when head does not move again. Each such run starts
 // the wait again, and one that applied everything arms nothing.
 func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
-	// The second conflicting run starts `gap` after the first and must END
-	// before the first run's wait does (after - gap later), or that wait's
-	// sync starts during the run and the run, ending after it started, rightly
-	// owes a second one. 150 ms and 100 ms left the run 50 ms, and on a loaded
-	// runner it took longer (synced twice: Dev deploy of 8565a0382). A sync
-	// the restarted wait did not hold up comes after - gap after the second
-	// run starts; a held one, a full `after` past its end: the bound below
-	// sits between the two.
-	const after, gap = 600 * time.Millisecond, 300 * time.Millisecond
+	// The second conflicting run must restart the first run's wait before it
+	// expires, or that wait's sync starts during the run and the run, ending
+	// after it started, rightly owes a second one (synced twice: Dev deploy of
+	// 8565a0382). The wait is long next to any scheduler stall, and the
+	// restart is asserted on the timer's wait number, not on a clock margin.
 	prevAfter := volLogSettleAfter
-	volLogSettleAfter = after
 	t.Cleanup(func() { volLogSettleAfter = prevAfter })
+	volLogSettleAfter = 150 * time.Millisecond
 	const sbx, mount = "sbx_logmerge", "vm_logmerge"
 	var conflict atomic.Bool
 	newVolLogRig(t, mount, func(after int64) volLogPage {
@@ -268,21 +264,27 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 	case <-time.After(400 * time.Millisecond):
 	}
 	conflict.Store(true)
+	// The wait is long next to anything the scheduler can stall the test
+	// for, so the first run's wait can only be replaced, never expire.
+	volLogSettleAfter = 2 * time.Second
 	if r := run(); r["skipped"] != 1 {
 		t.Fatalf("run = %v, want the path left to the merge", r)
 	}
-	time.Sleep(gap)
+	firstWait := settleWait(mount)
 	t0 := time.Now()
 	run() // another before the wait is over: it starts again
+	if w := settleWait(mount); w == firstWait || w == 0 {
+		t.Fatalf("wait %d after a second run, want a new one (was %d)", w, firstWait)
+	}
 	select {
 	case s := <-synced:
 		if s != sbx+"/"+mount {
 			t.Fatalf("synced %s", s)
 		}
-		if d := time.Since(t0); d < after-gap/2 {
+		if d := time.Since(t0); d < volLogSettleAfter {
 			t.Fatalf("synced %s after the last run, want the full wait after it", d)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("no sync after a run that left entries to the merge")
 	}
 	select {
@@ -291,6 +293,7 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 	case <-time.After(400 * time.Millisecond):
 	}
 	// A mount that ended drops the wait.
+	volLogSettleAfter = 150 * time.Millisecond
 	run()
 	volLogSettle(sbx, mount, false)
 	select {
@@ -298,4 +301,14 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 		t.Fatalf("synced an ended mount: %s", s)
 	case <-time.After(400 * time.Millisecond):
 	}
+}
+
+// settleWait is which wait the mount's settle timer is (0: none armed).
+func settleWait(mount string) uint64 {
+	volLogSettleMu.Lock()
+	defer volLogSettleMu.Unlock()
+	if s := volLogSettles[mount]; s != nil {
+		return s.wait
+	}
+	return 0
 }

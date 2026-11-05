@@ -1077,6 +1077,12 @@ func (m *Mount) noteBaseRead(blk int64) {
 		r.high = to
 	}
 	r.mu.Unlock()
+	if from <= to {
+		if bb := m.d.batcher(m.st.Policy.Format, false); bb != nil {
+			m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1])
+			return
+		}
+	}
 	for b := from; b <= to; b++ {
 		sha := ls.base.Blocks[b]
 		if sha.IsZero() {
