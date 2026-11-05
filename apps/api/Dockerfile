@@ -61,7 +61,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY hosts/host-agent/cmd/pt-volfs/main.c hosts/host-agent/cmd/pt-volfs/Makefile ./
-RUN make -s OUT=/out/pt-volfs && /out/pt-volfs --version
+RUN mkdir -p /out && make -s OUT=/out/pt-volfs && /out/pt-volfs --version
 
 # ── 2. Fleet guest kernel (shipped to sandbox hosts, never run here) ─────────
 # One pinned Ubuntu generic kernel for every guest. Without it each host stages
