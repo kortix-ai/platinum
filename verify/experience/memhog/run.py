@@ -13,6 +13,9 @@ throwaway machine `e2e-memhog-<id>` and measures whether the box answers:
            page cache squeezed out, as on main2
   probe    an exec of `true` every 2 s through the API for --seconds: the
            worst answer time and the misses
+  live     with --zram-live, zram is turned on a minute in, under the load and
+           the hog, as the next host-agent start does on a running box; the
+           probes must keep answering through it
   guard    with --guard, this checkout's pt-guard.sh is installed in the box
            first (as the host agent installs it), and with --zram the host's
            zram swap snippet is run too; pass means the hog alone was slowed,
@@ -67,8 +70,11 @@ cat > /run/e2e-hog.pl <<'PL'
 my $t = 0;
 open(my $f, '<', '/proc/meminfo') or die;
 while (<$f>) { if (/^MemAvailable:\s+(\d+)/) { $t = $1 * 1024; } }
+# Pages of random bytes (one random MiB repeated): zram cannot compress them,
+# as a real heap of strings and buffers mostly cannot be squeezed to nothing.
+open(my $r, '<', '/dev/urandom') or die; my $blk; read($r, $blk, 1 << 20);
 my ($step, $got, @held) = (128 << 20, 0);
-while ($got < $t - (1024 << 20)) { my $s = ""; vec($s, $step - 1, 8) = 1; push @held, \$s; $got += $step; select(undef, undef, undef, 0.1); }
+while ($got < $t - (1024 << 20)) { my $s = $blk x 128; push @held, \$s; $got += $step; select(undef, undef, undef, 0.05); }
 sleep SECS;
 PL
 echo $$ > /run/e2e-hog.pid
@@ -109,12 +115,13 @@ def main():
     ap.add_argument("--api", default="https://api-dev.platinum.dev")
     ap.add_argument("--profile", default="dev")
     ap.add_argument("--ram", default="4g")
-    ap.add_argument("--seconds", type=int, default=180, help="probe span; at most 200 (an exec lasts at most 300 s)")
+    ap.add_argument("--seconds", type=int, default=180, help="probe span")
     ap.add_argument("--max-gap", type=float, default=15.0)
     ap.add_argument("--readers", type=int, default=16)
     ap.add_argument("--cpu", default="2")
     ap.add_argument("--guard", action="store_true")
     ap.add_argument("--zram", action="store_true")
+    ap.add_argument("--zram-live", action="store_true", help="turn zram on mid-run, under the load and the hog, as the next host-agent start does on a running box")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--allow-prod", action="store_true", help="the founder approved throwaway e2e-* boxes on production")
@@ -138,14 +145,14 @@ def main():
         if a.zram:
             st, c, o = hang.root_exec(lane, sid, zram_snippet() + "\ncat /proc/swaps", timeout_ms=30000)
             hang.check("zram", c == 0 and "zram0" in o, out=o.strip()[-200:])
-        a.seconds = min(a.seconds, 200)
         span = a.seconds + 60
         if a.guard:
             st, _v = bg(lane, sid, guard_script(span + 20), span + 30)
             hang.check("guard_started", st in (200, 201, 202), status=st)
             time.sleep(4)
             st, c, o = hang.root_exec(lane, sid, "cat /sys/fs/cgroup/pt-work/memory.high; cat /run/pt/guard.pid", timeout_ms=30000)
-            hang.check("guard_installed", c == 0 and o.split()[0].isdigit(), out=o.strip())
+            # memory.high is a number with swap, "max" without (pt-guard.sh work_high).
+            hang.check("guard_installed", c == 0 and len(o.split()) == 2, out=o.strip())
         st, _v = bg(lane, sid, LOAD.replace("SECS", str(span)).replace("READERS", str(a.readers)), span + 60)
         time.sleep(20)
         st2, _v = bg(lane, sid, HOG.replace("SECS", str(span)), span + 60)
@@ -160,7 +167,11 @@ def main():
             worst = max(worst, dt)
             if not (st == 200 and c == 0):
                 misses += 1
-            if n in (20, 45, 70):
+            if a.zram_live and n == 30:
+                t1 = time.time()
+                st, c, o = hang.root_exec(lane, sid, zram_snippet() + "\ncat /proc/swaps", timeout_ms=60000)
+                hang.check("zram_live", c == 0 and "zram0" in o, took_s=round(time.time() - t1, 1), out=o.strip()[-200:])
+            if n in (20, 45, 70, 100, 130, 160):
                 st, c, o = hang.root_exec(lane, sid, "grep full /proc/pressure/memory; grep full /proc/pressure/io; grep -E 'MemAvailable|^Cached' /proc/meminfo; cat /proc/loadavg; grep VmRSS /proc/$(cat /run/e2e-hog.pid)/status 2>/dev/null || echo hog-gone", timeout_ms=int(a.max_gap * 1000))
                 hang.check(f"sample_{n}", True, out=o.strip())
             time.sleep(max(0, 2 - dt))
