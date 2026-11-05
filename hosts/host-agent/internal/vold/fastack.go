@@ -130,7 +130,7 @@ func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []b
 	if l1err != nil || l2err != nil {
 		d.l1.Unpin(org, sha)
 		if l2err == nil {
-			go d.l2.unpin(org, sha)
+			go d.releaseL2(org, sha, false, until)
 		}
 		return "", false
 	}
@@ -183,11 +183,11 @@ func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
 // putPendingNow stores fast-acked blocks in S3 before the commit goes on,
 // when their marker could not be written. The pins go either way: a retry of
 // the commit pins them again.
-func (d *Daemon) putPendingNow(ctx context.Context, org string, shas []string) error {
+func (d *Daemon) putPendingNow(ctx context.Context, org string, shas []string) (err error) {
 	defer func() {
 		for _, s := range shas {
 			d.l1.Unpin(org, s)
-			go d.l2.unpin(org, s)
+			go d.releaseL2(org, s, err == nil, time.Now().Add(fastAckPinFor))
 		}
 	}()
 	var wg sync.WaitGroup
@@ -278,7 +278,7 @@ func (d *Daemon) fastAckLoop() {
 // fastDone records one fast-acked block's S3 copy.
 func (d *Daemon) fastDone(p fastAckPut) {
 	d.l1.Unpin(p.org, p.sha)
-	go d.l2.unpin(p.org, p.sha)
+	go d.releaseL2(p.org, p.sha, true, time.Time{})
 	d.noteFlushed(p.commit, p.sha)
 	if p.commit == "" {
 		_ = os.Remove(d.pendingPath(p.org, p.sha))
@@ -361,6 +361,11 @@ func (d *Daemon) requeueFastAck() {
 				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
 				continue
 			}
+			// The earlier process's L2 pins: held here until stored, as
+			// many times as they will be let go.
+			for _, s := range shas {
+				d.l2.hold(mk.Org, s)
+			}
 			if mk.Behind {
 				if d.recoverBehind(id, mk, shas) {
 					continue
@@ -375,6 +380,7 @@ func (d *Daemon) requeueFastAck() {
 		if !ok || validSha(sha) != nil {
 			continue
 		}
+		d.l2.hold(org, sha)
 		select {
 		case d.s3Queue <- fastAckPut{org: org, sha: sha, at: time.Now()}:
 		case <-d.ctx.Done():

@@ -276,7 +276,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/readyz", s.ready)
 	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
-	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.unpin))
+	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.pinsAPI))
 	mux.HandleFunc("/v1/stats", s.requireDataAuth(s.stats))
 	mux.HandleFunc("/v1/cold", s.requireDataAuth(s.cold))
 	mux.HandleFunc("/v1/has", s.requireDataAuth(s.has))
@@ -467,25 +467,73 @@ func (s *Server) chunk(w http.ResponseWriter, r *http.Request) {
 // the given unix time (at most MaxPinFor ahead).
 const PinUntilHeader = "X-Platinum-Pin-Until"
 
-// unpin serves DELETE /v1/pins/<sha>: the writer's S3 copy exists, so the
-// object may be evicted like any other.
-func (s *Server) unpin(w http.ResponseWriter, r *http.Request) {
+// PinHolderHeader names the holder of a pin (the writing host) on a pinned
+// PUT, an unpin and an extend: each holder's pin is its own, and an unpin
+// releases only its holder's. A request without it is the legacy holder's.
+const PinHolderHeader = "X-Platinum-Pin-Holder"
+
+// PinCapsHeader is the node's answer to a pinned PUT, an unpin or an
+// extend: what its pins support (PinCaps). A node that does not send it
+// keeps one pin per object, whoever took it, and has no extend.
+const PinCapsHeader = "X-Platinum-Pin-Caps"
+
+// PinCaps: pins are held per holder, and POST /v1/pins/<sha> extends one.
+const PinCaps = "holder,extend"
+
+const maxPinHolderLen = 128
+
+// pinHolder is the request's pin holder ("" for the legacy holder).
+func pinHolder(r *http.Request) (string, bool) {
+	h := strings.TrimSpace(r.Header.Get(PinHolderHeader))
+	return h, len(h) <= maxPinHolderLen
+}
+
+// pinsAPI serves /v1/pins/<sha>:
+//   - DELETE: the holder's S3 copy exists (or it gave up), so its pin goes;
+//     other holders' pins stay.
+//   - POST with PinUntilHeader: the holder's pin of an object already here
+//     is extended, without a write; 404 when the object is not here (the
+//     holder writes it again).
+func (s *Server) pinsAPI(w http.ResponseWriter, r *http.Request) {
 	sha := strings.TrimPrefix(r.URL.Path, "/v1/pins/")
 	if !ValidSHA256(sha) || strings.Contains(sha, "/") {
 		http.Error(w, "invalid chunk id", http.StatusBadRequest)
 		return
 	}
-	if r.Method != http.MethodDelete {
-		w.Header().Set("Allow", "DELETE")
+	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "DELETE, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set(PinCapsHeader, PinCaps)
 	if !isVolClass(r) {
 		http.Error(w, "only volume blocks are pinned", http.StatusBadRequest)
 		return
 	}
-	s.store.Unpin(sha)
-	w.WriteHeader(http.StatusNoContent)
+	holder, ok := pinHolder(r)
+	if !ok {
+		http.Error(w, "bad pin holder", http.StatusBadRequest)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		s.store.UnpinAs(sha, holder)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	sec, err := strconv.ParseInt(r.Header.Get(PinUntilHeader), 10, 64)
+	if err != nil || sec <= 0 {
+		http.Error(w, "bad pin time", http.StatusBadRequest)
+		return
+	}
+	switch err := s.store.ExtendPin(sha, holder, time.Unix(sec, 0)); {
+	case errors.Is(err, ErrNotFound):
+		http.Error(w, "not here", http.StatusNotFound)
+	case err != nil:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func isVolClass(r *http.Request) bool { return r.Header.Get(cacheClassHeader) == VolCacheClass }
@@ -573,12 +621,14 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 			http.Error(w, "only volume blocks can be pinned", http.StatusBadRequest)
 			return
 		}
+		w.Header().Set(PinCapsHeader, PinCaps)
 		sec, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || sec <= 0 {
-			http.Error(w, "bad pin time", http.StatusBadRequest)
+		holder, hok := pinHolder(r)
+		if err != nil || sec <= 0 || !hok {
+			http.Error(w, "bad pin time or holder", http.StatusBadRequest)
 			return
 		}
-		if err := s.store.Pin(sha, time.Unix(sec, 0)); err != nil {
+		if err := s.store.PinAs(sha, holder, time.Unix(sec, 0)); err != nil {
 			s.rejectPut(&s.rejectedVolPuts)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)

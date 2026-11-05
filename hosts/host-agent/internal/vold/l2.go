@@ -455,26 +455,82 @@ func (t *l2Tier) putPinnedHold(ctx context.Context, org, sha string, raw []byte,
 	return node, err
 }
 
-// unpin lets go of one hold of a pinned block (once its S3 copy exists, or
-// its holder gave up). The node is asked to unpin only when no other holder
-// on this host is left; a block nobody here holds (pinned by an earlier
-// process) is unpinned at once. Best effort: the pin runs out on its own.
-// It reports whether the pin is released or still legitimately held.
-func (t *l2Tier) unpin(org, sha string) bool {
+// hold counts one more holder of a block pinned by an earlier process
+// (recovered at start), released with unpin like any other.
+func (t *l2Tier) hold(org, sha string) {
+	t.mu.Lock()
+	if t.holds == nil {
+		t.holds = map[string]int{}
+	}
+	t.holds[org+"/"+sha]++
+	t.mu.Unlock()
+}
+
+// unpinResult is what unpin did to the node's pin.
+type unpinResult int
+
+const (
+	pinHeld     unpinResult = iota // another holder on this host still pins it
+	pinReleased                    // the node let go of this host's pin
+	pinLeft                        // left to run out on the node
+)
+
+// pinCaps reports what the pins of the node holding the block support:
+// holder (each host's pin is its own) and extend. Both false for a node
+// that has not said, or an L2 that cannot tell.
+func (t *l2Tier) pinCaps(org, sha string) (holder, extend bool) {
+	c, ok := t.c.(interface {
+		PinCapsFor(sha string) (bool, bool)
+	})
+	if !ok {
+		return false, false
+	}
+	return c.PinCapsFor(regionalcache.VolKey(org, sha))
+}
+
+// extendPin moves this host's pin of a block on the node to until without
+// writing it again. regionalcache.ErrMiss: the node does not have it.
+func (t *l2Tier) extendPin(ctx context.Context, org, sha string, until time.Time) error {
+	c, ok := t.c.(interface {
+		ExtendPin(ctx context.Context, sha string, until time.Time) error
+	})
+	if !ok {
+		return regionalcache.ErrUnsupported
+	}
+	return c.ExtendPin(ctx, regionalcache.VolKey(org, sha), until)
+}
+
+// unpin lets go of one hold of a pinned block: stored, its copy is in S3
+// (or stored as a recipe); else its holder gave up on it. The node is asked
+// to unpin only when no other holder on this host is left. A node without
+// holder pins keeps one pin per block, whoever took it, and another host's
+// acknowledged commit may lean on it: there a block not stored is never
+// unpinned, its pin runs out instead (pinLeft). Best effort: a failed unpin
+// is pinLeft as well.
+func (t *l2Tier) unpin(org, sha string, stored bool) unpinResult {
 	k := org + "/" + sha
 	t.mu.Lock()
 	if n := t.holds[k]; n > 1 {
 		t.holds[k] = n - 1
 		t.mu.Unlock()
-		return true
+		return pinHeld
 	}
 	delete(t.holds, k)
 	t.mu.Unlock()
-	return t.unpinNode(org, sha)
+	if holder, _ := t.pinCaps(org, sha); !stored && !holder {
+		if _, ok := t.c.(pinningL2); ok {
+			return pinLeft
+		}
+	}
+	if !t.unpinNode(org, sha) {
+		return pinLeft
+	}
+	return pinReleased
 }
 
-// unpinForeign releases a pin another host took (volume.flush_l2), unless a
-// holder on this host pins the same block.
+// unpinForeign releases a pin of a stored block another host took
+// (volume.flush_l2), unless a holder on this host pins the same block. On a
+// node with holder pins this releases only this host's own.
 func (t *l2Tier) unpinForeign(org, sha string) {
 	t.mu.Lock()
 	held := t.holds[org+"/"+sha] > 0

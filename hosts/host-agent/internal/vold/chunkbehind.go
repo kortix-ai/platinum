@@ -421,7 +421,7 @@ func (p *behindPlan) release(d *Daemon, org string) {
 	shas, _, _ := p.fa.list()
 	for _, s := range shas {
 		d.l1.Unpin(org, s)
-		go d.l2.unpin(org, s)
+		go d.releaseL2(org, s, false, time.Now().Add(fastAckPinFor))
 	}
 }
 
@@ -735,7 +735,7 @@ func (d *Daemon) finishBehind(r *behindRun) {
 	for sha, n := range r.pins {
 		for i := 0; i < n; i++ {
 			d.l1.Unpin(j.Org, sha)
-			go d.l2.unpin(j.Org, sha)
+			go d.releaseL2(j.Org, sha, true, time.Time{})
 		}
 	}
 	for _, b := range j.Blocks {
@@ -794,6 +794,9 @@ func (d *Daemon) recoverBehind(commitID string, mk fastAckMarker, shas []string)
 	}
 	j.QueuedAt = time.Now()
 	d.trackBehind(&j, shas)
+	// The node may have lost its pins meanwhile (a restart): the blocks go
+	// to it again, pinned for the job.
+	go d.repinBehind(&j)
 	return true
 }
 

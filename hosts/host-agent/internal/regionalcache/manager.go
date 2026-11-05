@@ -373,6 +373,34 @@ func (m *Manager) Unpin(ctx context.Context, sha string) error {
 	return c.Unpin(ctx, sha)
 }
 
+// ExtendPin extends this host's pin of a PutPinned object (Client.ExtendPin).
+func (m *Manager) ExtendPin(ctx context.Context, sha string, until time.Time) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.ExtendPin(ctx, sha, until)
+}
+
+// PinCapsFor is Client.PinCapsFor of the selected client.
+func (m *Manager) PinCapsFor(sha string) (holder, extend bool) {
+	if m == nil {
+		return false, false
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return false, false
+	}
+	return c.PinCapsFor(sha)
+}
+
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {
 		return Metrics{}

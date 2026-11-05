@@ -4,11 +4,14 @@ package vold
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 )
 
 // Format 2 write-behind: a mount whose saves go behind the ack
@@ -38,11 +41,20 @@ import (
 // epoch waits stageRestageIdle before it is staged again, so a block the
 // guest rewrites every few seconds costs few pins.
 //
+// A node with holder pins (regionalcache.PinCaps) keeps each host's pin of
+// a block apart. On an older node a block has one pin, whoever took it, and
+// another host's acknowledged commit may lean on it: there a staged block
+// let go is never unpinned (it is not stored), its pin runs out and counts
+// against the bounds meanwhile (linger).
+//
 // Freshness: an L2 node that restarts drops its pins, so a commit takes
 // only a stage pinned (or pinned again) within stageFresh; the write-behind
 // pins a staged block again before then, for up to stageTakeMax after it
-// was staged. A stage pin is held stageFresh longer than an ack's, so the
-// job that takes one has fastAckPinFor of it, as for a block the ack pins.
+// was staged: by extending its pin without a write where the node can (a
+// node that lost the block says so, and it is written again), else by
+// writing it again, less often (stageFreshLegacy). A stage pin is held
+// stageFreshLegacy longer than an ack's, so the job that takes one has
+// fastAckPinFor of it, as for a block the ack pins.
 //
 // Bound: staged bytes count with the mount's and the host's unsaved bytes
 // (behindBounds); past them the write-behind stages nothing more and the
@@ -78,6 +90,10 @@ var (
 	// ago; stageRefreshAfter: the write-behind pins one again past this age.
 	stageFresh        = 60 * time.Second
 	stageRefreshAfter = 40 * time.Second
+	// The same for a node that cannot extend a pin, where pinning one again
+	// is a 1 MiB write.
+	stageFreshLegacy        = 5 * time.Minute
+	stageRefreshAfterLegacy = 4 * time.Minute
 	// stageTakeMax: a block staged longer ago than this is not pinned again
 	// (the ack pins it), and not seeded past half of it.
 	stageTakeMax = 15 * time.Minute
@@ -90,8 +106,8 @@ var (
 )
 
 // stageUntil is how long a stage's L2 pin is asked for: the ack's pin plus
-// the freshness window, inside the node's MaxPinFor.
-func stageUntil(now time.Time) time.Time { return now.Add(fastAckPinFor + stageFresh) }
+// the longest freshness window, inside the node's MaxPinFor.
+func stageUntil(now time.Time) time.Time { return now.Add(fastAckPinFor + stageFreshLegacy) }
 
 // stagePin is one staged sha of a mount.
 type stagePin struct {
@@ -109,6 +125,69 @@ type stagePin struct {
 	// the seed ends. recipe is what a seed made of it (encoded).
 	seeding, dropped, refreshing bool
 	recipe                       []byte
+	// legacy: the node cannot extend its pin (stageFreshLegacy).
+	legacy bool
+}
+
+// fresh is how long after its last pin a stage may be taken.
+func (p *stagePin) fresh() time.Duration {
+	if p.legacy {
+		return stageFreshLegacy
+	}
+	return stageFresh
+}
+
+// refreshAfter is how long after its last pin a stage is pinned again.
+func (p *stagePin) refreshAfter() time.Duration {
+	if p.legacy {
+		return stageRefreshAfterLegacy
+	}
+	return stageRefreshAfter
+}
+
+// releaseL2 lets go of one hold of an L2 pin (l2Tier.unpin). A pin left on
+// the node counts against the bounds until until (linger); one the node let
+// go clears an earlier entry of it.
+func (d *Daemon) releaseL2(org, sha string, stored bool, until time.Time) {
+	switch d.l2.unpin(org, sha, stored) {
+	case pinReleased:
+		d.unlinger(org, sha)
+	case pinLeft:
+		d.lingerUntil(org, sha, until)
+	}
+}
+
+// releaseStrayL2 lets go of a pin this host took again for a stage let go
+// meanwhile (no hold of its own), unless a holder here pins the block.
+func (d *Daemon) releaseStrayL2(org, sha string, until time.Time) {
+	if d.l2.held(org, sha) > 0 {
+		return
+	}
+	if holder, _ := d.l2.pinCaps(org, sha); holder && d.l2.unpinNode(org, sha) {
+		d.unlinger(org, sha)
+		return
+	}
+	d.lingerUntil(org, sha, until)
+}
+
+func (d *Daemon) lingerUntil(org, sha string, until time.Time) {
+	if until.IsZero() || !time.Now().Before(until) {
+		return
+	}
+	d.lingerMu.Lock()
+	if d.linger == nil {
+		d.linger = map[string]time.Time{}
+	}
+	if until.After(d.linger[org+"/"+sha]) {
+		d.linger[org+"/"+sha] = until
+	}
+	d.lingerMu.Unlock()
+}
+
+func (d *Daemon) unlinger(org, sha string) {
+	d.lingerMu.Lock()
+	delete(d.linger, org+"/"+sha)
+	d.lingerMu.Unlock()
 }
 
 // stageOK reports whether the write-behind stages this mount's blocks
@@ -207,11 +286,12 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		// Staged meanwhile for another block: one hold is enough.
 		p.n++
 		m.d.l1.Unpin(org, key)
-		go m.d.l2.unpin(org, key)
+		go m.d.releaseL2(org, key, false, stageUntil(now))
 		m.d.stagedBytes.Add(-BlockSize)
 		return true, false
 	}
-	s.pins[key] = &stagePin{key: key, n: 1, node: node, first: now, at: now, epoch: epoch, blk: blk, hole: hole}
+	_, ext := m.d.l2.pinCaps(org, key)
+	s.pins[key] = &stagePin{key: key, n: 1, node: node, first: now, at: now, epoch: epoch, blk: blk, hole: hole, legacy: !ext}
 	w.staged.Add(1)
 	return true, false
 }
@@ -232,17 +312,7 @@ func (m *Mount) dropPinLocked(p *stagePin) {
 	m.d.stagedBytes.Add(-BlockSize)
 	org := m.org()
 	m.d.l1.Unpin(org, p.key)
-	until := stageUntil(p.at)
-	go func() {
-		if !m.d.l2.unpin(org, p.key) {
-			m.d.lingerMu.Lock()
-			if m.d.linger == nil {
-				m.d.linger = map[string]time.Time{}
-			}
-			m.d.linger[org+"/"+p.key] = until
-			m.d.lingerMu.Unlock()
-		}
-	}()
+	go m.d.releaseL2(org, p.key, false, stageUntil(p.at))
 }
 
 // unstageLocked drops one record's hold on a staged sha (s.mu held).
@@ -290,15 +360,16 @@ func (m *Mount) stagedFirst(blocks []behindBlock) {
 
 // takeStaged hands the pins of the staged blocks among blocks to a commit:
 // the sha's node, for each one taken, and the recipes seeds made of them.
-// Only a stage pinned on the L2 within stageFresh is taken (a node that
-// restarted since dropped older pins); the ack pins the others again.
+// Only a stage pinned on the L2 within its freshness window is taken (a
+// node that restarted since dropped older pins); the ack pins the others
+// again.
 func (m *Mount) takeStaged(blocks []behindBlock) (nodes map[string]string, recipes map[Sha][]byte) {
 	s := &m.wb
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, b := range blocks {
 		p := s.pins[b.Sha]
-		if p == nil || p.refreshing || time.Since(p.at) > stageFresh {
+		if p == nil || p.refreshing || time.Since(p.at) > p.fresh() {
 			continue
 		}
 		if nodes == nil {
@@ -326,7 +397,7 @@ func (w *writeBehind) refreshStaged(m *Mount) {
 	s.mu.Lock()
 	var todo []*stagePin
 	for _, p := range s.pins {
-		if !p.refreshing && time.Since(p.at) > stageRefreshAfter && time.Since(p.first) < stageTakeMax {
+		if !p.refreshing && time.Since(p.at) > p.refreshAfter() && time.Since(p.first) < stageTakeMax {
 			p.refreshing = true
 			todo = append(todo, p)
 		}
@@ -346,22 +417,37 @@ func (w *writeBehind) refreshStaged(m *Mount) {
 			ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), 5*time.Second)
 			defer cancel()
 			now := time.Now()
-			buf := make([]byte, BlockSize)
-			ok := false
-			var node string
-			if _, err := m.d.l1.ReadAt(ctx, org, p.key, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err == nil {
-				node, err = m.d.l2.putPinned(ctx, org, p.key, buf, stageUntil(now))
+			until := stageUntil(now)
+			ok, failed := false, false
+			s.mu.Lock()
+			node := p.node
+			s.mu.Unlock()
+			if _, ext := m.d.l2.pinCaps(org, p.key); ext {
+				// No write: the node extends this host's pin of the block it
+				// has. One it lost is written again below.
+				err := m.d.l2.extendPin(ctx, org, p.key, until)
 				ok = err == nil
+				// Not reached (or refused): no write either, the next pass
+				// tries again.
+				failed = !ok && !errors.Is(err, regionalcache.ErrMiss) && !errors.Is(err, regionalcache.ErrUnsupported)
 			}
+			if !ok && !failed {
+				buf := make([]byte, BlockSize)
+				if _, err := m.d.l1.ReadAt(ctx, org, p.key, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err == nil {
+					node, err = m.d.l2.putPinned(ctx, org, p.key, buf, until)
+					ok = err == nil
+				}
+			}
+			_, ext := m.d.l2.pinCaps(org, p.key)
 			s.mu.Lock()
 			p.refreshing = false
 			if ok {
-				p.at, p.node = now, node
+				p.at, p.node, p.legacy = now, node, !ext
 			}
 			gone := s.pins[p.key] != p // let go meanwhile (a take skips a stage being refreshed)
 			s.mu.Unlock()
 			if ok && gone {
-				m.d.l2.unpinForeign(org, p.key)
+				m.d.releaseStrayL2(org, p.key, until)
 			}
 		}(p)
 	}

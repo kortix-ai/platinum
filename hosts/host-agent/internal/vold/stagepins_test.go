@@ -14,18 +14,41 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// pinL2 is a regional cache node that keeps one pin per key, as the real
-// one does (not refcounted).
+// pinL2 is a regional cache node seen from one host: one pin per key for
+// this host (holder pins, with extend), or, legacy, one pin per key for
+// every host, without extend.
 type pinL2 struct {
 	memL2
 	pmu      sync.Mutex
 	pins     map[string]time.Time
 	pinPuts  map[string]int
+	extends  map[string]int
 	unpinErr bool
+	legacy   bool
 }
 
 func newPinL2() *pinL2 {
-	return &pinL2{memL2: memL2{m: map[string][]byte{}}, pins: map[string]time.Time{}, pinPuts: map[string]int{}}
+	return &pinL2{memL2: memL2{m: map[string][]byte{}}, pins: map[string]time.Time{}, pinPuts: map[string]int{}, extends: map[string]int{}}
+}
+
+func (l *pinL2) PinCapsFor(string) (bool, bool) {
+	l.pmu.Lock()
+	defer l.pmu.Unlock()
+	return !l.legacy, !l.legacy
+}
+
+func (l *pinL2) ExtendPin(ctx context.Context, key string, until time.Time) error {
+	l.pmu.Lock()
+	defer l.pmu.Unlock()
+	if l.legacy {
+		return regionalcache.ErrUnsupported
+	}
+	if _, err := l.memL2.Get(ctx, key); err != nil {
+		return regionalcache.ErrMiss
+	}
+	l.pins[key] = until
+	l.extends[key]++
+	return nil
 }
 
 func (l *pinL2) PutPinned(ctx context.Context, key string, blob []byte, until time.Time) (string, error) {
@@ -185,6 +208,17 @@ func TestStaleStageIsPinnedAgainAtTheAck(t *testing.T) {
 	}
 	m.wb.mu.Unlock()
 	m.d.wb.refreshStaged(m)
+	l2.pmu.Lock()
+	extended, rewritten := len(l2.extends), 0
+	for _, n := range l2.pinPuts {
+		if n > 1 {
+			rewritten++
+		}
+	}
+	l2.pmu.Unlock()
+	if extended != 16 || rewritten != 0 {
+		t.Fatalf("refresh extended %d pins and wrote %d blocks again, want 16 and none", extended, rewritten)
+	}
 	stale := 0
 	m.wb.mu.Lock()
 	for _, p := range m.wb.pins {
@@ -280,14 +314,156 @@ func TestL2PinsAreHeldPerHolder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tier.unpin("org", sha)
+	if r := tier.unpin("org", sha, false); r != pinHeld {
+		t.Fatalf("first of two holders: %v", r)
+	}
 	tier.unpinForeign("org", sha)
 	if _, ok := l2.pinned("org", sha); !ok {
 		t.Fatal("unpinned while a holder is left")
 	}
-	tier.unpin("org", sha)
+	if r := tier.unpin("org", sha, false); r != pinReleased {
+		t.Fatalf("last holder: %v", r)
+	}
 	if _, ok := l2.pinned("org", sha); ok || tier.held("org", sha) != 0 {
 		t.Fatal("still pinned after the last holder")
+	}
+}
+
+// On a node without holder pins one pin serves every host, and another
+// host's acknowledged commit may lean on it: a block not stored is never
+// unpinned there. Its pin lingers against the bounds until it runs out, and
+// a later unpin of the stored block releases it and clears the entry.
+func TestLegacyNodeNeverUnpinsAnUnstoredBlock(t *testing.T) {
+	const size = 48 * BlockSize
+	r, l2 := newPinStageRig(t, size)
+	l2.legacy = true
+	m := r.m
+	if err := m.writeAt(context.Background(), behindTextBytes(rand.New(rand.NewSource(59)), 33*BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	stageIdle(t, m)
+	var one string
+	m.wb.mu.Lock()
+	for k, p := range m.wb.pins {
+		if !p.legacy {
+			t.Error("a stage on a legacy node not marked legacy")
+		}
+		one = k
+	}
+	m.wb.mu.Unlock()
+	m.releaseStaged(0, true)
+	eventually(t, "33 lingering pins", func() bool { return m.d.lingerBytes() == 33*BlockSize })
+	if n := l2.count(); n != 33 {
+		t.Fatalf("a legacy node unpinned %d unstored stages", 33-n)
+	}
+	// The same block pinned and stored later (a commit): its unpin goes to
+	// the node, and the lingering entry with it.
+	raw := behindTextBytes(rand.New(rand.NewSource(60)), BlockSize)
+	if _, err := m.d.l2.putPinnedHold(context.Background(), "org", one, raw, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	m.d.releaseL2("org", one, true, time.Time{})
+	if _, ok := l2.pinned("org", one); ok {
+		t.Fatal("a stored block stayed pinned")
+	}
+	if m.d.lingerBytes() != 32*BlockSize {
+		t.Fatalf("lingering %d blocks, want 32", m.d.lingerBytes()/BlockSize)
+	}
+	// A failed fast-ack write of an unstored block leaves its pin too.
+	if r := m.d.l2.unpin("org", sum([]byte("x")).String(), false); r != pinLeft {
+		t.Fatalf("unstored unpin on a legacy node: %v", r)
+	}
+}
+
+// Refresh on a node that can extend: a pin is extended without a write, and
+// only a block the node lost is written again. On a legacy node a stage is
+// written again, and only past the longer legacy window.
+func TestRefreshExtendsAndRewritesOnlyWhatTheNodeLost(t *testing.T) {
+	const size = 48 * BlockSize
+	r, l2 := newPinStageRig(t, size)
+	m := r.m
+	if err := m.writeAt(context.Background(), behindTextBytes(rand.New(rand.NewSource(61)), 33*BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	stageIdle(t, m)
+	var lost string
+	m.wb.mu.Lock()
+	for k, p := range m.wb.pins {
+		p.at = p.at.Add(-stageFresh)
+		lost = k
+	}
+	m.wb.mu.Unlock()
+	l2.mu.Lock()
+	delete(l2.m, regionalcache.VolKey("org", lost))
+	l2.mu.Unlock()
+	m.d.wb.refreshStaged(m)
+	l2.pmu.Lock()
+	if len(l2.extends) != 32 || l2.pinPuts[regionalcache.VolKey("org", lost)] != 2 {
+		t.Errorf("extended %d, the lost block written %d times", len(l2.extends), l2.pinPuts[regionalcache.VolKey("org", lost)])
+	}
+	l2.legacy = true
+	l2.pmu.Unlock()
+	puts := func() int {
+		l2.pmu.Lock()
+		defer l2.pmu.Unlock()
+		n := 0
+		for _, c := range l2.pinPuts {
+			n += c
+		}
+		return n
+	}
+	m.wb.mu.Lock()
+	for _, p := range m.wb.pins {
+		p.legacy = true
+		p.at = time.Now().Add(-stageFresh)
+	}
+	m.wb.mu.Unlock()
+	m.d.wb.refreshStaged(m) // inside the legacy window: nothing
+	if n := puts(); n != 34 {
+		t.Fatalf("%d pinned writes inside the legacy window, want 34", n)
+	}
+	m.wb.mu.Lock()
+	for _, p := range m.wb.pins {
+		p.at = time.Now().Add(-stageRefreshAfterLegacy - time.Second)
+	}
+	m.wb.mu.Unlock()
+	m.d.wb.refreshStaged(m)
+	if n := puts(); n != 67 {
+		t.Fatalf("%d pinned writes past the legacy window, want 67", n)
+	}
+}
+
+// A restarted daemon holds the L2 pins its markers name, so a stage of the
+// same block let go meanwhile cannot unpin what the recovered commit needs.
+func TestRecoveredPinsAreHeld(t *testing.T) {
+	r := newBehindRig(t, 8*BlockSize)
+	l2 := newPinL2()
+	r.m.d.cfg.L2 = l2
+	r.m.d.l2 = newL2Tier(r.m.d.ctx, l2)
+	r.m.d.behindS.manual = true // no job runs: the restart below plays it
+	if err := r.m.writeAt(context.Background(), behindTextBytes(rand.New(rand.NewSource(62)), 2*BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.commitEpoch(context.Background(), takeEpoch(t, r.m)); err != nil {
+		t.Fatal(err)
+	}
+	pending := r.cp.reqs[0].PendingBlocks
+	// A new process: no holds, no runs.
+	tier := r.m.d.l2
+	tier.mu.Lock()
+	tier.holds = nil
+	tier.mu.Unlock()
+	r.m.d.behindS.mu.Lock()
+	r.m.d.behindS.runs, r.m.d.behindS.bytes = nil, 0
+	r.m.d.behindS.mu.Unlock()
+	r.m.d.requeueFastAck()
+	if len(pending) == 0 {
+		t.Fatal("nothing pending")
+	}
+	for _, sha := range pending {
+		if tier.held("org", sha) < 1 {
+			t.Fatalf("block %s not held after the restart", sha)
+		}
 	}
 }
 

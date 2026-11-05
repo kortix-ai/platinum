@@ -245,10 +245,12 @@ type Store struct {
 	inflight map[string]*putCall
 	evicting map[string]chan struct{}
 	// pins holds volume blocks a fast-acked commit wrote here before their
-	// S3 copy exists, until the writer unpins them or the time passes.
-	// Eviction skips them. In memory only: a node restart forgets them, and
-	// the writer's L1 still holds a pinned copy of every one.
-	pins             map[string]time.Time
+	// S3 copy exists, by holder (the writing host; "" for a writer that
+	// names none), until each holder unpins or its time passes. Eviction
+	// skips a block any holder still pins. In memory only: a node restart
+	// forgets them, and the writer's L1 still holds a pinned copy of every
+	// one.
+	pins             map[string]map[string]time.Time
 	used             int64
 	reserved         int64
 	physicalReserved int64
@@ -418,7 +420,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		now:                 now,
 		entries:             make(map[string]entry),
 		inflight:            make(map[string]*putCall),
-		pins:                make(map[string]time.Time),
+		pins:                make(map[string]map[string]time.Time),
 		evicting:            make(map[string]chan struct{}),
 		remove:              os.Remove,
 		rename:              os.Rename,
@@ -1369,47 +1371,115 @@ func (s *Store) pinLimit() int {
 // ErrTooManyPins refuses a pin while the table is full.
 var ErrTooManyPins = errors.New("regional cache: too many pinned objects")
 
-// Pin keeps sha from eviction until until (at most MaxPinFor from now).
-func (s *Store) Pin(sha string, until time.Time) error {
+// maxPinHolders bounds the holders of one pinned object.
+const maxPinHolders = 64
+
+// Pin keeps sha from eviction until until (at most MaxPinFor from now), for
+// the legacy holder (a writer that names none).
+func (s *Store) Pin(sha string, until time.Time) error { return s.PinAs(sha, "", until) }
+
+// PinAs keeps sha from eviction until until (at most MaxPinFor from now) for
+// holder. Each holder's pin is its own: the object stays pinned while any
+// holder's has not run out.
+func (s *Store) PinAs(sha, holder string, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pinLocked(sha, holder, until)
+}
+
+func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 	now := s.now()
 	if until.After(now.Add(MaxPinFor)) {
 		until = now.Add(MaxPinFor)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.pins[sha]; !ok && len(s.pins) >= s.pinLimit() {
-		for k, u := range s.pins {
-			if !now.Before(u) {
-				delete(s.pins, k)
+	hs := s.pins[sha]
+	if !until.After(now) {
+		if hs != nil {
+			delete(hs, holder)
+			if len(hs) == 0 {
+				delete(s.pins, sha)
 			}
+		}
+		return nil
+	}
+	if hs == nil && len(s.pins) >= s.pinLimit() {
+		for k := range s.pins {
+			s.pinHeldLocked(k, now)
 		}
 		if len(s.pins) >= s.pinLimit() {
 			return ErrTooManyPins
 		}
 	}
-	if !until.After(now) {
-		delete(s.pins, sha)
-		return nil
+	if hs == nil {
+		hs = map[string]time.Time{}
+		s.pins[sha] = hs
 	}
-	if cur, ok := s.pins[sha]; !ok || until.After(cur) {
-		s.pins[sha] = until
+	if _, ok := hs[holder]; !ok && len(hs) >= maxPinHolders {
+		s.pinHeldLocked(sha, now)
+		if len(hs) >= maxPinHolders {
+			return ErrTooManyPins
+		}
+	}
+	if cur, ok := hs[holder]; !ok || until.After(cur) {
+		hs[holder] = until
 	}
 	return nil
 }
 
-// Unpin releases sha to ordinary eviction.
-func (s *Store) Unpin(sha string) {
+// ExtendPin moves holder's pin of sha to until (at most MaxPinFor from now)
+// without a write, the object being here. ErrNotFound: it is not (evicted,
+// or never written): the holder writes it again.
+func (s *Store) ExtendPin(sha, holder string, until time.Time) error {
 	s.mu.Lock()
-	delete(s.pins, sha)
+	defer s.mu.Unlock()
+	if _, ok := s.entries[sha]; !ok {
+		return ErrNotFound
+	}
+	if _, evicting := s.evicting[sha]; evicting {
+		return ErrNotFound
+	}
+	return s.pinLocked(sha, holder, until)
+}
+
+// pinHeldLocked reports whether any holder pins sha at now, and drops the
+// holders whose pins ran out (s.mu held).
+func (s *Store) pinHeldLocked(sha string, now time.Time) bool {
+	hs, ok := s.pins[sha]
+	if !ok {
+		return false
+	}
+	for h, until := range hs {
+		if !now.Before(until) {
+			delete(hs, h)
+		}
+	}
+	if len(hs) == 0 {
+		delete(s.pins, sha)
+		return false
+	}
+	return true
+}
+
+// Unpin releases the legacy holder's pin of sha.
+func (s *Store) Unpin(sha string) { s.UnpinAs(sha, "") }
+
+// UnpinAs releases holder's pin of sha; other holders' pins stay.
+func (s *Store) UnpinAs(sha, holder string) {
+	s.mu.Lock()
+	if hs := s.pins[sha]; hs != nil {
+		delete(hs, holder)
+		if len(hs) == 0 {
+			delete(s.pins, sha)
+		}
+	}
 	s.mu.Unlock()
 }
 
-// Pinned reports whether sha is pinned now.
+// Pinned reports whether sha is pinned now, by any holder.
 func (s *Store) Pinned(sha string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	until, ok := s.pins[sha]
-	return ok && s.now().Before(until)
+	return s.pinHeldLocked(sha, s.now())
 }
 
 func (s *Store) Ready() bool {
