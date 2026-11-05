@@ -163,3 +163,43 @@ dbTest('db/client.ts pools report into the process meter under their pool name',
   expect(mine[0]!.bytes).toBeGreaterThanOrEqual(2000 * (1 + 4 + 2 + 4 + 300));
   expect(w.pools.find((p) => p.pool === 'req')!.bytes).toBeGreaterThanOrEqual(mine[0]!.bytes);
 });
+
+// A child process's stdout belongs to whoever reads it: the request-meter
+// settlement tests spawn children that print one JSON line and parse it, and
+// an exit-time [db.egress] report on stdout broke them (PR #2831, first CI
+// run). Importing db/client.ts must print nothing about egress; a process
+// that opts in reports on stderr only.
+const CLIENT = new URL('./client.ts', import.meta.url).href;
+const METER = new URL('./egressMeter.ts', import.meta.url).href;
+
+async function child(optIn: boolean): Promise<{ exit: number; out: string; err: string }> {
+  const proc = Bun.spawn([process.execPath, '--eval', `
+    ${optIn ? `(await import(${JSON.stringify(METER)})).startEgressReporter();` : ''}
+    const c = await import(${JSON.stringify(CLIENT)});
+    const rows = await c.sql.unsafe("select repeat('z', 300) as pad from generate_series(1, 500) /* egress_child_probe */");
+    console.log(JSON.stringify({ rows: rows.length }));
+    await c.sql.end({ timeout: 2 });
+  `], { stdout: 'pipe', stderr: 'pipe', env: { ...process.env } });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { exit: await proc.exited, out, err };
+}
+
+/** stdout without db/client.ts's own boot lines ("[db] pool ...", "[db] prepared statements ..."), which predate the meter. */
+const payload = (out: string) => out.split('\n').filter((l) => !l.startsWith('[db] ')).join('\n');
+
+dbTest('a child process that imports db/client.ts and queries prints exactly its own stdout, and no egress line anywhere', async () => {
+  const r = await child(false);
+  expect(r.exit, r.err).toBe(0);
+  expect(payload(r.out)).toBe('{"rows":500}\n');
+  expect(r.out).not.toContain('db.egress');
+  expect(r.err).not.toContain('db.egress');
+}, 30_000);
+
+dbTest('a process that opts in reports its windows on stderr, never on stdout', async () => {
+  const r = await child(true);
+  expect(r.exit, r.err).toBe(0);
+  expect(payload(r.out)).toBe('{"rows":500}\n');
+  expect(r.out).not.toContain('db.egress');
+  expect(r.err).toMatch(/\[db\.egress\] window=\d+s \(exit, partial\) total=/);
+  expect(r.err).toContain('egress_child_probe');
+}, 30_000);

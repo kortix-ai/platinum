@@ -17,7 +17,7 @@ import { dirname } from 'node:path';
 import { cfgNumber, K, loadConfig } from '../src/config';
 import { runScheduledCasSweepOnce } from '../src/casGC';
 import { initObservability, flushSentry } from '../src/observability';
-import { setEgressBudgetSource } from '../src/db/egressMeter';
+import { startEgressReporter } from '../src/db/egressMeter';
 
 const STATE = process.env.PT_CAS_GC_STATE_FILE ?? '/var/lib/platinum-cas-gc/state.json';
 
@@ -35,9 +35,10 @@ initObservability({ release: 'cas-sweep' });
 
 try {
   await loadConfig();
-  // The sweep logs its own [db.egress] windows (db/client.ts starts them) and
-  // holds its own rate to the same app_config budget as the control plane.
-  setEgressBudgetSource(() => cfgNumber(K.DB_EGRESS_BUDGET_MBPS));
+  // The sweep logs its own [db.egress] windows (stderr) and holds its own rate
+  // to the same app_config budget as the control plane; its exit report's
+  // cum= is the whole run's database egress.
+  startEgressReporter(() => cfgNumber(K.DB_EGRESS_BUDGET_MBPS));
   const t0 = Date.now();
   const { result, memStreak } = await runScheduledCasSweepOnce(prior);
   try {

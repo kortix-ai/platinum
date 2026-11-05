@@ -6,7 +6,7 @@ import * as schema from './schema';
 import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { withBackgroundWatch } from './backgroundStatements';
-import { egressOption, poolLabel, startEgressReporter } from './egressMeter';
+import { egressOption, poolLabel } from './egressMeter';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -311,7 +311,9 @@ publishRequestPoolMax(poolMax);
 // they hold up the user statements queued behind them (db/backgroundStatements.ts).
 //
 // egressOption counts the bytes every statement receives, per pool, in the
-// driver: the database bills them as egress (db/egressMeter.ts, [db.egress]).
+// driver: the database bills them as egress (db/egressMeter.ts). Counting
+// only: this module prints nothing about it. The [db.egress] lines and the
+// budget alert belong to a process that calls startEgressReporter().
 export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
@@ -375,11 +377,6 @@ export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url,
   } as any,
 }), dbPrepare));
 export const dbControl = drizzle(sqlControl, { schema });
-
-// [db.egress] every PT_DB_EGRESS_WINDOW_MIN (default 5) minutes, and the
-// egress budget alert, in every process that uses this module: the control
-// plane and the scripts on it (cas-sweep logs its own). db/egressMeter.ts.
-startEgressReporter();
 
 /**
  * A client to ANOTHER database with exactly this file's options (retry proxy,

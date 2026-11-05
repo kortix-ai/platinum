@@ -30,6 +30,14 @@
 // (PT_DB_EGRESS_MAX_KEYS); past the cap, a new one is counted as "(other)"
 // until a window in which an old one went unused frees its slot.
 //
+// Counting is on in every process that uses db/client.ts. REPORTING is opt-in:
+// only a process that calls startEgressReporter() (server.ts as the control
+// plane, scripts/cas-sweep.ts) gets the timer, the budget alert and the exit
+// report, and it writes them to STDERR. Importing the client module stays
+// silent: scripts and child processes whose stdout is machine-read (the
+// request-meter settlement children print JSON) must never get a line in it.
+// journald keeps both streams.
+//
 // Every PT_DB_EGRESS_WINDOW_MIN minutes (default 5) the window closes and is
 // logged: one line of totals, then the top PT_DB_EGRESS_TOP statements (default
 // 10) by bytes:
@@ -443,11 +451,6 @@ export function poolLabel(applicationName: string): string {
   return applicationName.match(/^platinum-cp-(.+?)-\d+$/)?.[1] ?? applicationName;
 }
 
-/** Where the budget (MB/s) is read at each window close; server.ts and cas-sweep point it at app_config. */
-export function setEgressBudgetSource(fn: () => number): void {
-  budgetMBps = fn;
-}
-
 function currentBudgetBps(): number {
   try {
     const v = budgetMBps();
@@ -462,7 +465,8 @@ export function egressTick(tag = '', deps: {
   log?: (line: string) => void;
   alert?: (what: string, detail: string, context: Record<string, unknown>) => void;
 } = {}): EgressWindow {
-  const log = deps.log ?? ((line: string) => console.log(line));
+  // stderr: never in a stdout someone parses.
+  const log = deps.log ?? ((line: string) => console.warn(line));
   const w = egressMeter.roll(KEEP);
   if (w.bytes > 0) for (const line of formatWindow(w, TOP, tag)) log(line);
   if (tag) return w; // a partial window (the exit report) is not judged
@@ -486,11 +490,15 @@ export function egressTick(tag = '', deps: {
 }
 
 /**
- * Start the window timer, once per process (db/client.ts calls it at import,
- * so the control plane and every script on the client module, cas-sweep
- * included, log their own). The last partial window is logged at exit.
+ * Opt in to reporting, once per process: the [db.egress] window lines every
+ * PT_DB_EGRESS_WINDOW_MIN, the budget alert, and the last partial window at
+ * exit, all on stderr. `budgetMBps` is read at each window close (server.ts
+ * and cas-sweep pass app_config limits.db_egress_budget_mbps); without it the
+ * budget is EGRESS_BUDGET_MBPS_DEFAULT. A process that never calls this only
+ * counts (/metrics) and prints nothing.
  */
-export function startEgressReporter(): void {
+export function startEgressReporter(budgetSource?: () => number): void {
+  if (budgetSource) budgetMBps = budgetSource;
   if (started || !EGRESS_ENABLED) return;
   started = true;
   setInterval(() => {
