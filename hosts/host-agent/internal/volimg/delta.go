@@ -1361,19 +1361,20 @@ func coldRegions(blocks []uint64, bs uint64) int64 {
 	return n
 }
 
-// warmWindow is where the window of blocks that starts at from ends: after
-// warmWindowRegions cache blocks.
+// warmWindow is where the window of blocks that starts at from ends: whole
+// scan batches (direntBatch blocks), as many as touch at most
+// warmWindowRegions cache blocks, and at least one.
 func warmWindow(blocks []uint64, from int, bs uint64) int {
-	var n, last int64 = 0, -1
-	for i := from; i < len(blocks); i++ {
-		if r := int64(blocks[i] * bs / imageWarmRegion); r != last {
-			if n++; n > warmWindowRegions {
-				return i
-			}
-			last = r
+	end, regions := from, int64(0)
+	for end < len(blocks) {
+		next := min(end+direntBatch, len(blocks))
+		n := coldRegions(blocks[end:next], bs)
+		if end > from && regions+n > warmWindowRegions {
+			break
 		}
+		regions, end = regions+n, next
 	}
-	return len(blocks)
+	return end
 }
 
 // hostWarm bounds the speculative reads (the image's cache blocks and the

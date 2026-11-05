@@ -21,21 +21,29 @@ func TestColdRegionsAndWindow(t *testing.T) {
 	if n := coldRegions(nil, bs); n != 0 {
 		t.Fatalf("%d regions of none", n)
 	}
-	// One block in each of 3*warmWindowRegions regions: a window ends
-	// after warmWindowRegions of them.
+	// One block in each of many regions: windows are whole batches, no
+	// more than warmWindowRegions cache blocks, and together cover every
+	// block with no gap (a scan batch is never half outside its window).
 	var many []uint64
-	for r := uint64(0); r < 3*warmWindowRegions; r++ {
+	for r := uint64(0); r < 5*warmWindowRegions+17; r++ {
 		many = append(many, r*256)
 	}
-	end := warmWindow(many, 0, bs)
-	if end != warmWindowRegions {
-		t.Fatalf("window ends at %d, want %d", end, warmWindowRegions)
+	for i := 0; i < len(many); {
+		end := warmWindow(many, i, bs)
+		if end <= i {
+			t.Fatalf("empty window at %d", i)
+		}
+		if end != len(many) && (end-i)%direntBatch != 0 {
+			t.Fatalf("window [%d,%d) is not whole batches", i, end)
+		}
+		if n := coldRegions(many[i:end], bs); n > warmWindowRegions {
+			t.Fatalf("a window of %d cache blocks", n)
+		}
+		i = end
 	}
-	if e2 := warmWindow(many, end, bs); e2 != 2*warmWindowRegions {
-		t.Fatalf("second window ends at %d", e2)
-	}
-	if e3 := warmWindow(many, 2*warmWindowRegions, bs); e3 != len(many) {
-		t.Fatalf("last window ends at %d, want %d", e3, len(many))
+	// A batch touching more regions than a window holds is a window alone.
+	if end := warmWindow(many, 0, bs); end != direntBatch {
+		t.Fatalf("first window ends at %d, want %d", end, direntBatch)
 	}
 }
 
@@ -124,23 +132,6 @@ func TestWarmImageHonoursItsContext(t *testing.T) {
 	}
 	if io.peak.Load() != 0 {
 		t.Fatal("a warm read ran with no slot")
-	}
-}
-
-// Warm windows are bounded: a scan over many cache blocks never has more
-// than warmWindowRegions of them warmed ahead of the block it reads.
-func TestWarmWindowsStayAheadOfTheScanByAWindow(t *testing.T) {
-	const bs = 4096
-	var blocks []uint64
-	for r := uint64(0); r < 5*warmWindowRegions+3; r++ {
-		blocks = append(blocks, r*256)
-	}
-	for i := 0; i < len(blocks); {
-		j := warmWindow(blocks, i, bs)
-		if n := coldRegions(blocks[i:j], bs); n > warmWindowRegions {
-			t.Fatalf("a window of %d cache blocks", n)
-		}
-		i = j
 	}
 }
 
