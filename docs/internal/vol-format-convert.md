@@ -66,3 +66,32 @@ flip needs the box stopped. Converting them is a later step with its own decisio
 
 See the PR for the measured numbers. `TestConvertLive` (gated on `PT_CONVERT_LIVE=1`) builds
 volumes from a directory on a real object store and reports each phase.
+
+## Bulk runner
+
+`apps/api/scripts/vol-convert-bulk.ts` (library: `vol/convertBulk.ts`) walks the eligible format 1
+volumes and feeds them to the same conversion a few at a time. It writes `host_commands` directly, so
+run it where the control plane's `DATABASE_URL` is; the flip still happens in the control plane when the
+host answers. Dry run is the default.
+
+```
+bun scripts/vol-convert-bulk.ts --vulcan-org <id|slug> --kortix-org <id|slug>              # plan with sizes
+bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute \
+    --max-per-host 2 --max-in-flight 4 --budget-gib-per-hour 200 --state-file /var/tmp/bulk.json
+```
+
+- Order: Vulcan sticky-disk sources (non-fork volumes of the Vulcan orgs), then Kortix drive-mode
+  volumes. `--include` adds `vulcan_fork`, `kortix_other`, `other`; nothing else is touched. Within a class
+  the smallest volumes go first.
+- Eligible: still format 1, head durable, no live mount or node replica, not a root disk (unless
+  `--allow-root`), no conversion in flight, fewer than `--max-attempts` (2) failed or unverified
+  conversions in the last 24 h. Dry run prints the skipped counts by reason.
+- Limits: per-host and global in-flight counts, and a rolling-hour byte budget (the volume's logical
+  bytes, else its image size; a volume bigger than the budget starts alone in an empty hour). All three
+  are read from `host_commands`, so a restart or a second runner sees the same load.
+- Failures are reported (`host_failed`, `not_verified`, `stuck`, `not_flipped`) and skipped; the failed
+  command is the record, so there is no state to lose. Refusals that clear on their own (mounted,
+  head not durable) are skipped for the run and picked up by the next one.
+- Resume: run it again. Converted volumes are no longer candidates, in-flight ones are joined and counted
+  against the caps. `--state-file` is only a progress snapshot for the operator. SIGINT/SIGTERM stop
+  starting new ones; started conversions finish on their own.
