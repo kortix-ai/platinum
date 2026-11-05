@@ -774,6 +774,19 @@ const CompleteBody = z.object({
   }).optional(),
 });
 
+/** The sandbox a command was issued for: its column, or (for a row enqueued
+ * without one) the payload the host itself reads the id from. Both are written
+ * by the control plane, never by the host. */
+function commandSandboxId(cmd: { sandboxId: string | null; payload: unknown }): string | null {
+  if (cmd.sandboxId) return cmd.sandboxId;
+  const p = (cmd.payload as any)?.sandboxId;
+  return typeof p === 'string' && p ? p : null;
+}
+
+/** The ops whose completion may report their sandbox 'deleted' (host-agent
+ * main.go: the delete itself, and a template snapshot that consumes its source). */
+const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot']);
+
 type SnapshotStartRetryRefs = {
   rootfsManifestKey: string;
   rootfsSizeBytes: number;
@@ -3316,6 +3329,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // that already converged (e.g. the user /stop'd in the meantime).
     if (!origCmd && body.commandId.startsWith('synthetic-death-') && body.sandboxStateUpdate?.state === 'failed-start') {
       const u = body.sandboxStateUpdate;
+      // The id names the sandbox whose CH died. A report about any other one
+      // is not this notification, whoever sent it.
+      if (body.commandId !== `synthetic-death-${u.sandboxId}`) {
+        return c.json({ error: 'synthetic death report must name its own sandbox' }, 400);
+      }
       const flipped = await db.execute(sql`
         WITH prev AS (
           SELECT state FROM ${sandboxes} WHERE id = ${u.sandboxId}
@@ -3359,6 +3377,31 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       }
       return c.json({ ok: true, synthetic: true, applied: !!dead });
+    }
+
+    // A completion reports on the sandbox its command was issued for, and on
+    // nothing else. The state payload is the host's word, so it is bound here to
+    // the subject the control plane wrote when it enqueued the command: a state
+    // for any other sandbox is dropped and the command finalized without it.
+    // 'deleted' is bound to the two ops that end their sandbox; from any other
+    // op it would tombstone a row nobody asked to delete.
+    if (origCmd && body.sandboxStateUpdate) {
+      const u = body.sandboxStateUpdate;
+      const subject = commandSandboxId(origCmd);
+      const reason = u.sandboxId !== subject
+        ? `names ${u.sandboxId}, but ${origCmd.op} ${origCmd.id} was issued for ${subject ?? 'no sandbox'}`
+        : u.state === 'deleted' && !DELETING_OPS.has(origCmd.op)
+        ? `reports deleted from ${origCmd.op}, which does not delete a sandbox`
+        : null;
+      if (reason) {
+        console.warn(`[hosts] dropped state=${u.state} from host ${hostId}: ${reason}`);
+        recordHostEvent({
+          hostId, sandboxId: subject, kind: 'state_update_refused', severity: 'warn',
+          message: `completion state update refused: ${reason}`,
+          context: { commandId: origCmd.id, op: origCmd.op, reportedSandboxId: u.sandboxId, state: u.state },
+        });
+        body.sandboxStateUpdate = undefined;
+      }
     }
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
@@ -3778,8 +3821,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             latestStart?.id !== body.commandId;
         }
         sandboxStateUpdatePlacementOwned = lockedSandbox?.hostId === hostId;
+        // Every predicate the transition UPDATE below carries is decided here
+        // first, on the row this transaction holds locked. Capacity release and
+        // the billing flush run BEFORE that UPDATE, so a gate looser than its
+        // WHERE released capacity (and settled billing) for a transition that
+        // then matched no row: a late failed-start or stopped onto a tombstone.
         sandboxStateUpdateCausallyOwned = sandboxStateUpdatePlacementOwned
           && !staleSnapshotStartCompletion
+          && (body.sandboxStateUpdate.state === 'deleted' || !lockedSandbox?.deletedAt)
           && (origCmd?.op !== 'sandbox.stop'
             || lockedSandbox?.state === 'stopping'
             || lockedSandbox?.state === 'migrating');
@@ -4101,8 +4150,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
-        // DESTROY(host-reports-deleted): UNSAFE, tracked. Any host-reported
-        // state='deleted' becomes a tombstone here, with no RESTORABLE check.
+        // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
+        // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
+        // is bound to a sandbox.delete / sandbox.snapshot command for this same
+        // sandbox, on the host it is placed on (checked above), so it ratifies a
+        // control-plane decision; it does not re-check that decision.
         if (u.state === 'deleted') upd.deletedAt = new Date();
         if (u.state === 'archived' && origCmd?.op === 'sandbox.archive') {
           const r = (body.result ?? {}) as any;
@@ -4144,12 +4196,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // CH later finishes booting and posts 'running' here → two live CH for
         // one row. Guard run-transitions on the row STILL being on the reporting
         // host; if it moved, the stale completion is dropped (0 rows updated).
-        // Every running transition is host-authoritative, not only start and
-        // resume. A late clone/restore/restore-from-backup completion from a
-        // previous placement must never resurrect that host onto a row that
-        // has already moved elsewhere.
-        const runGuarded = u.state === 'running';
-        const stopGuarded = u.state === 'stopped' && origCmd?.op === 'sandbox.stop';
+        // Every transition is host-authoritative, not only start and resume. A
+        // late clone/restore/restore-from-backup completion from a previous
+        // placement must never resurrect that host onto a row that has already
+        // moved elsewhere, and a failed-start, archived or deleted from it must
+        // not end the box its new host is running. So host_id = the reporting
+        // host bounds every transition below. A migration moves host_id to the
+        // target before the target's start is enqueued (migration.ts), so the
+        // target's 'running' still lands.
         // A stop completion is causal only while the row is still waiting for a
         // stop (or a migration's source-stop).  In production two stop commands
         // raced: the first completed and wrote `stopped`; 68 seconds later the
@@ -4169,8 +4223,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // 'stopped'+deleted zombie that the auto-stop/reconciler then targeted.
         // 'deleted' itself is always allowed (it's the terminal the tombstone wants).
         const deletedClobberGuard = u.state !== 'deleted';
-        const conds = [eq(sandboxes.id, u.sandboxId)];
-        if (runGuarded || stopGuarded) conds.push(eq(sandboxes.hostId, hostId));
+        const conds = [eq(sandboxes.id, u.sandboxId), eq(sandboxes.hostId, hostId)];
         if (stopCausalGuard) conds.push(inArray(sandboxes.state, ['stopping', 'migrating']));
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);

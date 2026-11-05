@@ -1052,11 +1052,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // copy is genuinely 7 h unprotected, and starting a backup does not
     // retroactively protect those hours. Suppressing it would blind the alert at
     // the exact moment the deficit is being remedied.
+    //
+    // A ROOT-VOLUME SANDBOX IS NOT UNPROTECTED. Its root disk is a volume that
+    // commits continuously and IS the off-host copy, so claimDueBackups
+    // (reconciler.ts) never backs it up: it excludes a live volume_mounts row
+    // at mount_path '/'. Without the same clause here, every root-volume box
+    // pages from FIRST_BACKUP_AFTER_MIN onward, for ever. Prod 2026-11-05: the
+    // only "stale" sandbox was one, re-paging hourly since 11-04 22:08, and its
+    // detail lateral read all 27,569 of its host_commands (18,572 pages, 3.9 s)
+    // every 2 minutes, the largest disk read on the database.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
           AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
+          AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = sandboxes.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
           AND GREATEST(COALESCE(last_backup_at, created_at),
                        COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                 GREATEST(${BACKUP_STALE_MIN}::int,
@@ -1299,6 +1309,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // exhausted backup chains since the clock started and the last one's error.
     // An aggregate lateral always yields exactly one row, so it cannot change
     // the row set the shared predicate selects.
+    //
+    // THE PREDICATE RUNS FIRST, behind OFFSET 0. The lateral walks every
+    // command of its sandbox through host_commands_sbx_idx and filters op and
+    // status row by row; the planner prices that at ~9 rows and joined it
+    // BEFORE the volume_mounts anti-join. Prod 2026-11-05, one root-volume box
+    // with 27,569 commands: 3.9-12.7 s and 18.5k pages read per run, for a row
+    // the anti-join then discarded. Fenced: 2.95 ms, nothing read from disk.
+    // The subquery keeps the name `sandboxes`, so the lateral and the shared
+    // predicate read exactly as before.
     ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
             id || ' (' || COALESCE(host_id, 'host?') || ', '
               || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
@@ -1310,7 +1329,17 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                       ELSE '' END
               || ')', ', '
             ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
-        FROM sandboxes
+        FROM (SELECT * FROM sandboxes
+       WHERE state = 'running' AND deleted_at IS NULL
+         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
+         AND backup_interval_min > 0
+         AND (metadata->>'pool') IS DISTINCT FROM 'true'
+         AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = sandboxes.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
+         AND GREATEST(COALESCE(last_backup_at, created_at),
+                      COALESCE(started_at, created_at)) < now() - make_interval(mins =>
+               GREATEST(${BACKUP_STALE_MIN}::int,
+                        backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))
+             OFFSET 0) sandboxes
         LEFT JOIN LATERAL (
               SELECT count(*)::int AS n,
                      (array_agg(c.error_message ORDER BY c.finished_at DESC))[1] AS last_err
@@ -1320,15 +1349,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                  AND c.status = 'failed'
                  AND c.attempts >= c.max_attempts
                  AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
-                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
-       WHERE state = 'running' AND deleted_at IS NULL
-         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
-         AND backup_interval_min > 0
-         AND (metadata->>'pool') IS DISTINCT FROM 'true'
-         AND GREATEST(COALESCE(last_backup_at, created_at),
-                      COALESCE(started_at, created_at)) < now() - make_interval(mins =>
-               GREATEST(${BACKUP_STALE_MIN}::int,
-                        backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true`],
 
     // ── THE COMPACT-READ BOUNDARY: USAGE COUNTED BY NEITHER REPRESENTATION ──
     //
