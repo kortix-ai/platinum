@@ -171,6 +171,10 @@ func TestBackgroundFloodDoesNotStarveDemand(t *testing.T) {
 	s := newFairSem(64)
 	ctx := context.Background()
 	bg := WithLane(ctx, "pw/vol")
+	// One commit in flight is the foreground work the cap protects.
+	if err := s.acquire(WithLane(ctx, "c/first")); err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	for i := 0; i < 500; i++ {
@@ -204,9 +208,9 @@ func TestBackgroundFloodDoesNotStarveDemand(t *testing.T) {
 		t.Fatalf("background holds %d slots, want 8 of 64", got)
 	}
 	s.mu.Unlock()
-	// 56 slots are free for demand and commit: take all of them.
+	// 55 slots are free for demand and commit: take all of them.
 	granted := make(chan string, 64)
-	for i := 0; i < 56; i++ {
+	for i := 0; i < 55; i++ {
 		lane := DemandLanePrefix + "m"
 		if i%2 == 1 {
 			lane = "c/m"
@@ -217,11 +221,11 @@ func TestBackgroundFloodDoesNotStarveDemand(t *testing.T) {
 			}
 		}()
 	}
-	for i := 0; i < 56; i++ {
+	for i := 0; i < 55; i++ {
 		select {
 		case <-granted:
 		case <-time.After(2 * time.Second):
-			t.Fatalf("only %d of 56 demand and commit requests got a slot behind the background flood", i)
+			t.Fatalf("only %d of 55 demand and commit requests got a slot behind the background flood", i)
 		}
 	}
 	close(stop)
@@ -303,5 +307,50 @@ func TestBackgroundLeavesTheCommitFloor(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("commit waited behind background")
+	}
+}
+
+// On an idle store background may use every slot; once a commit or a cold
+// read arrives it is held to its cap and takes no new slot past it.
+func TestBackgroundUsesIdleStore(t *testing.T) {
+	s := newFairSem(64)
+	ctx := context.Background()
+	bg := WithLane(ctx, "pw/v")
+	for i := 0; i < 64; i++ {
+		if err := s.acquire(bg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	if got := s.classIn[classBackground]; got != 64 {
+		s.mu.Unlock()
+		t.Fatalf("idle background holds %d slots, want 64", got)
+	}
+	s.mu.Unlock()
+	// A cold read gets in at once through the reserve.
+	if err := s.acquire(WithLane(ctx, DemandLanePrefix+"m")); err != nil {
+		t.Fatal(err)
+	}
+	// A commit waits for background to drain below the cap, then is served
+	// ahead of further background.
+	done := make(chan error, 1)
+	go func() { done <- s.acquire(WithLane(ctx, "c/y")) }()
+	bgMore := make(chan error, 1)
+	go func() { bgMore <- s.acquire(bg) }()
+	time.Sleep(20 * time.Millisecond)
+	s.release(bg)
+	s.release(bg)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("commit not served ahead of waiting background")
+	}
+	select {
+	case <-bgMore:
+		t.Fatal("background took a slot past its cap with foreground work present")
+	case <-time.After(30 * time.Millisecond):
 	}
 }

@@ -75,6 +75,7 @@ type fairSem struct {
 	ring     []string // lanes with waiters, in service order
 	next     int
 	classIn  [numClasses]int
+	fgLanes  int // lanes in ring that are not background
 	grants   int
 }
 
@@ -105,12 +106,20 @@ func (s *fairSem) commitFloor() int {
 	return s.limit / 4
 }
 
+// foregroundLocked says whether demand or commit work is in flight or
+// waiting. Only then are background held to its cap and the commit floor
+// kept free; on an idle store background (prewarm, prefetch) may use every
+// slot, since there is nothing to protect.
+func (s *fairSem) foregroundLocked() bool {
+	return s.fgLanes > 0 || s.classIn[classDemand]+s.classIn[classCommit] > 0
+}
+
 // eligible says whether a request of lane may take a slot now.
 func (s *fairSem) eligible(lane string) bool {
 	if s.inflight >= s.capOf(lane) {
 		return false
 	}
-	if classOf(lane) == classBackground {
+	if classOf(lane) == classBackground && s.foregroundLocked() {
 		if s.classIn[classBackground] >= s.bgCap() {
 			return false
 		}
@@ -169,6 +178,9 @@ func (s *fairSem) acquire(ctx context.Context) error {
 	ch := make(chan struct{})
 	if len(s.queues[lane]) == 0 {
 		s.ring = append(s.ring, lane)
+		if classOf(lane) != classBackground {
+			s.fgLanes++
+		}
 	}
 	s.queues[lane] = append(s.queues[lane], ch)
 	// A waiter may be takeable at once: a request held back by its class
@@ -212,6 +224,9 @@ func (s *fairSem) dropLaneLocked(lane string) {
 	delete(s.queues, lane)
 	for i, l := range s.ring {
 		if l == lane {
+			if classOf(lane) != classBackground {
+				s.fgLanes--
+			}
 			s.ring = append(s.ring[:i], s.ring[i+1:]...)
 			if s.next > i {
 				s.next--
