@@ -404,6 +404,19 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
   return sqlExpr<string | null>`COALESCE((SELECT region FROM hosts WHERE id = ${sbx.hostId}), ${sbx.region ?? null})`;
 }
 
+/**
+ * env_var_keys of a row, derived from env_vars in the database exactly as the
+ * sandboxes_env_derived trigger (drizzle 0137) derives the column: the names of
+ * an object, '{}' for anything else. For a row whose column is NULL (the
+ * backfill skipped archived rows); only the names come back, not the values.
+ */
+export const ENV_VAR_KEYS_DERIVED = sqlExpr<string[]>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) = 'object'
+  THEN COALESCE((SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(${sandboxes.envVars}) AS k), '{}'::text[])
+  ELSE '{}'::text[] END`.mapWith(sandboxes.envVarKeys);
+/** env_vars when it is neither an object nor JSON null (no writer stores one), else NULL. */
+export const ENV_VARS_IF_NOT_OBJECT = sqlExpr<unknown>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) IN ('object', 'null') THEN NULL ELSE ${sandboxes.envVars} END`
+  .mapWith(sandboxes.envVars);
+
 // EVERY single-sandbox response goes through here (GET /:id, its tombstone and
 // host-edge paths, PATCH /:id), so this is where env_vars stops. The row holds
 // every value the owner injected (on Kortix, each project secret and connector
@@ -2064,6 +2077,19 @@ type ExposedPort = {
    *  control plane in the path. It follows the host: re-read it after a move. */
   direct?: boolean; direct_host?: string; direct_url?: string;
 };
+/**
+ * What exposePorts' unlocked fast path reads: metadata.exposures and
+ * metadata.revoked_generations (NULL when the key or the metadata is absent,
+ * which the path reads exactly as it read an absent key), exposed_ports and
+ * region. Exported for the test that pins the projection.
+ */
+export const EXPOSE_FAST_COLUMNS = {
+  exposures: sqlExpr<Record<string, any> | null>`${sandboxes.metadata} -> 'exposures'`.mapWith(sandboxes.metadata),
+  revokedGenerations: sqlExpr<Record<string, any> | null>`${sandboxes.metadata} -> 'revoked_generations'`.mapWith(sandboxes.metadata),
+  exposedPorts: sandboxes.exposedPorts,
+  region: sandboxes.region,
+};
+
 // Read, mint and write are ONE unit, under a row lock taken at the top.
 //
 // This used to accept `metadata` / `exposedPorts` as parameters — the caller's
@@ -2152,12 +2178,10 @@ async function exposePorts(
   // pre-revoke generation, which the edge already refuses: the same outcome as
   // a token minted a moment before the revoke.
   if (!reqs.some((r) => r.protocol === 'tcp')) {
-    const [cur] = await db.select({
-      metadata: sandboxes.metadata,
-      exposedPorts: sandboxes.exposedPorts,
-      region: sandboxes.region,
-    }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
-    const m: any = cur?.metadata ?? {};
+    // Only the two metadata keys this path reads (EXPOSE_FAST_COLUMNS), not
+    // the whole object: ~0.9 KB a call on prod 2026-11-05, ~0.13 KB of it these.
+    const [cur] = await db.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    const m: any = cur ? { exposures: cur.exposures, revoked_generations: cur.revokedGenerations } : {};
     const have = new Set<number>(cur?.exposedPorts ?? []);
     const unchanged = !!cur && reqs.every((req) => {
       const prev = m.exposures?.[String(req.port)];
@@ -2643,8 +2667,28 @@ export const LIST_SLOW_MS = 5_000;
 // for state changes. The TTL is a backstop against a lost bump, not the
 // mechanism. Callers must have authorised the row first (loadSbxCached is
 // org-scoped); the env read is by id.
-const envCache = new Map<string, { version: number; env: Record<string, string>; expires: number }>();
+//
+// A held entry the version or the TTL no longer vouches for is revalidated by
+// CONTENT: the read returns env_vars only when its hash differs from the held
+// one's, so an env that did not change is not sent again. The backstop is the
+// same (the bytes are compared, not the version), only the bytes are not. Prod
+// 2026-11-05: 158 TTL re-reads in 30 min of envs that had not changed, 127 KB
+// each, ~11 KB/s of billed database egress; invalidateSbx (every lifecycle
+// write) dropped the entry and added more.
+const envCache = new Map<string, { version: number; env: Record<string, string>; hash: string | null; expires: number }>();
 const ENV_CACHE_TTL_MS = 5 * 60_000;
+/** sha256 of env_vars as Postgres renders it (jsonb's text form is canonical), computed in the database. */
+export const ENV_VARS_HASH = sqlExpr<string | null>`encode(sha256(convert_to(${sandboxes.envVars}::text, 'UTF8')), 'hex')`;
+/** The env read: version, hash, and env_vars unless its hash is `known` (then NULL). */
+export function sandboxEnvReadQuery(id: string, known: { hash: string | null } | undefined) {
+  return db.select({
+    envVersion: sandboxes.envVersion,
+    hash: ENV_VARS_HASH,
+    envVars: known
+      ? sqlExpr<Record<string, string> | null>`CASE WHEN ${ENV_VARS_HASH} IS NOT DISTINCT FROM ${known.hash}::text THEN NULL ELSE ${sandboxes.envVars} END`.mapWith(sandboxes.envVars)
+      : sandboxes.envVars,
+  }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+}
 export async function sandboxEnvCached(
   sbx: { id: string; envVersion?: number | null; envVarKeys?: string[] | null },
 ): Promise<Record<string, string>> {
@@ -2654,13 +2698,18 @@ export async function sandboxEnvCached(
   const hit = envCache.get(sbx.id);
   if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
   const r = await sbxFence.load(sbx.id,
-    async () => (await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
-      .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1))[0],
+    async () => {
+      const [row] = await sandboxEnvReadQuery(sbx.id, hit);
+      if (!row) return undefined;
+      // Same hash, same bytes: the held env is what env_vars holds now.
+      const same = !!hit && row.hash === hit.hash;
+      return { version: row.envVersion, hash: row.hash, env: (same ? hit!.env : row.envVars ?? {}) as Record<string, string> };
+    },
     (r) => {
-      envCache.set(sbx.id, { version: r?.envVersion ?? version, env: (r?.envVars ?? {}) as Record<string, string>,
+      envCache.set(sbx.id, { version: r?.version ?? version, env: r?.env ?? {}, hash: r?.hash ?? null,
         expires: Date.now() + ENV_CACHE_TTL_MS });
     });
-  const env = (r?.envVars ?? {}) as Record<string, string>;
+  const env = r?.env ?? {};
   if (envCache.size > 10_000) {
     for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
   }
@@ -2766,7 +2815,10 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
-  envCache.delete(id);
+  // The env is no longer served from the cache, but its hash is kept: the next
+  // read sends env_vars only if it changed (sandboxEnvCached).
+  const heldEnv = envCache.get(id);
+  if (heldEnv) heldEnv.expires = 0;
   sbxFence.invalidate(id);
 }
 
@@ -5641,13 +5693,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const hostAuth = c.get('auth');
     // Without env_vars (~1M GETs a day; the response carries only the names, which
     // come from the trigger-derived env_var_keys). A row the backfill did not reach
-    // reads env_vars once more, so its names stay right.
+    // (archived ones: the backfill skipped them) has its names derived in the
+    // database, exactly as the trigger derives env_var_keys, instead of reading
+    // env_vars back to take its keys here: prod 2026-11-05, ~1.1 GETs a second of
+    // such rows, 19.4 KB of env_vars each, for names a few hundred bytes long.
     const { sbx } = hostAuth?.role === 'host'
       ? { sbx: (await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
       : await loadSbxLite(c);
     if (sbx && sbx.envVarKeys == null) {
-      const [r] = await db.select({ envVars: sandboxes.envVars }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
-      (sbx as any).envVars = r?.envVars ?? {};
+      const [r] = await db.select({ keys: ENV_VAR_KEYS_DERIVED, odd: ENV_VARS_IF_NOT_OBJECT }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+      // Object.keys of the value, as before, for a value that is not an object.
+      sbx.envVarKeys = r?.odd != null ? Object.keys(r.odd as any) : (r?.keys ?? []);
     }
     if (sbx?.deletedAt) {
       if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
@@ -10117,10 +10173,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const body = exposeReqSchema.parse(await c.req.json());
 
-    // Lite: the handler reads state and deletedAt, and exposePorts reads the row
-    // itself. The full row carried env_vars (prod: ~24 KB average) on every
-    // re-expose, which clients send every ~5 s.
-    const { sbx } = await loadSbxLite(c);
+    // The handler reads state and deletedAt, and exposePorts reads the row
+    // itself, so this is the narrow by-id read (id, state, internal_ip,
+    // deleted_at) under the same org scope as loadSbx. The full row carried
+    // env_vars (prod: ~24 KB average) on every re-expose, which clients send
+    // every ~5 s; the lite row after it was still 2.7 KB of columns nothing here
+    // reads, at ~9.8 exposes a second (prod 2026-11-05: ~26 KB/s of billed
+    // database egress).
+    const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
