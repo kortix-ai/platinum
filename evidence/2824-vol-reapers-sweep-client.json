@@ -6,6 +6,16 @@
  "claim": "The reapers' late-index read (460 ms cold) and drive-log compaction leave the shared request pool for the sweep client: on main both ran as platinum-cp-PID, here as platinum-cp-sweep-PID.",
  "metrics": [
   {
+   "name": "reaper statements waiting on the request pool (int, drive-log compaction + late-index read)",
+   "unit": "statements",
+   "before": 2,
+   "after": 0,
+   "n": 2,
+   "where": "local",
+   "window": "2026-11-05T13:02Z/2026-11-05T13:05Z",
+   "source": "reapers.pool.int.test.ts: pg_stat_activity application_name of the backend waiting on the held lock; gh/main both platinum-cp-PID, this change both platinum-cp-sweep-PID"
+  },
+  {
    "name": "prod: late-index read own execution, cold",
    "unit": "ms",
    "before": 460,
