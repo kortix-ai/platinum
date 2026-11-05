@@ -6,7 +6,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   COPY_THROTTLE_MIN_SAMPLES, COPY_THROTTLE_SLOW_MULTIPLE, COPY_THROTTLE_START, SWEEP_CATCHUP_KNOB, SWEEP_DAILY_HOUR_UTC,
-  catchupBackoffMs, encodeSweepRunState, endSweepRun, garbageArrivalPerSec, keyspaceSpan, medianCopyMs, newCopyThrottle,
+  SWEEP_RATE_MARGIN, catchupBackoffMs, encodeSweepRunState, endSweepRun, garbageArrivalPerSec, keyspaceSpan, medianCopyMs, newCopyThrottle,
   nextCopyThrottle, nextSweepReport, parseSweepRunState, s3ThrottleSignal, shardPosition, startSweepRun,
   sweepBehindAlertDue, sweepBehindMessage, sweepBehindReasons, sweepFiringDecision, sweepRunDied,
   type CopyThrottle, type SweepPassProgress, type SweepReport, type SweepRun, type SweepRunState,
@@ -92,6 +92,17 @@ describe('the run state', () => {
     expect(parseSweepRunState(text)).toEqual(s);
     expect(JSON.parse(text)).toMatchObject({ memStreak: 2, at: new Date(3_000_000).toISOString() });
   });
+
+  // The state written as a first run starts has no end, and its `at` holds the
+  // start. Reading that `at` as the end hid the death of exactly that run.
+  test('a first run killed before it ended reads as dead, through the file it really wrote', () => {
+    const written = encodeSweepRunState(startSweepRun(clean, 1000), 1000);
+    expect(sweepRunDied(parseSweepRunState(written))).toBe(true);
+  });
+
+  for (const t of ['7', '"x"', 'null', 'true']) {
+    test(`a state file holding ${t} is a fresh state`, () => expect(parseSweepRunState(t)).toEqual(clean));
+  }
 
   test('a run that started and never ended died; one that ended did not', () => {
     const started = startSweepRun(clean, 1000);
@@ -185,10 +196,16 @@ describe('the report', () => {
 
 describe('the rate new garbage arrives', () => {
   test('prod 2026-11-05: the sweep\'s own counts land next to the ~170/s the bucket measured', () => {
-    // 3,512,000 listed of a ~530 M store, 228,697 of them fresh and unreferenced.
-    const rate = garbageArrivalPerSec(228_697, 3_512_000 / 530_000_000, WINDOW)!;
-    expect(rate).toBeGreaterThan(170);
-    expect(rate).toBeLessThan(230);
+    // 3,512,000 listed of a ~530 M store, 228,697 of them fresh and unreferenced,
+    // over 48 h plus half of a ~655 min chunk pass.
+    const rate = garbageArrivalPerSec(228_697, 3_512_000 / 530_000_000, WINDOW + 5.46 * HOUR)!;
+    expect(Math.round(rate)).toBe(179);
+  });
+
+  // The cutoff is fixed when the listing starts, so 48 h alone reads 200/s here.
+  test('the report widens the window by half the chunk pass', () => {
+    const r = report({ skippedFresh: 3456, pass: pass({ keyspaceSwept: 0.01, moveMs: 24 * HOUR }) });
+    expect(r.arrivalChunksPerSec).toBe(3456 / 0.01 / (60 * 3600));
   });
 
   test('nothing listed is no estimate, not a rate of zero', () => {
@@ -242,6 +259,14 @@ describe('whether the sweep is behind', () => {
   test('moving less than arrives, with a pass open, is', () => {
     const [why] = sweepBehindReasons(r({ effectiveChunksPerSec: 100, chunksPerSec: 200, arrivalChunksPerSec: 170 }), 7);
     expect(why).toContain('moved 100 chunks/s over the last cycle (200/s while running) against ~170 chunks/s');
+  });
+
+  test('equal within the estimate\'s error is not behind: a sweep that has nearly caught up moves about what arrives', () => {
+    const at = (moved: number) => sweepBehindReasons(r({ effectiveChunksPerSec: moved, chunksPerSec: moved, arrivalChunksPerSec: 170 }), 7);
+    expect(SWEEP_RATE_MARGIN).toBe(0.9);
+    expect(at(170)).toEqual([]);
+    expect(at(154)).toEqual([]);
+    expect(at(152)).toHaveLength(1);
   });
 
   // The trap: a caught-up sweep can only move what arrived, so its two rates are

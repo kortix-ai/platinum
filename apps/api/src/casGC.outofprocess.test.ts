@@ -74,10 +74,39 @@ test('the timer fires the tick hourly, 04:00 stays the daily run, and a deploy r
   // re-reads it, so the reload has to sit between the install and the enable.
   const bundle = await read('../../../infra/deploy-bundle.sh');
   const installed = bundle.indexOf('/opt/platinum/infra/systemd/platinum-cas-gc-tick.service');
-  const timerFile = bundle.indexOf('/opt/platinum/infra/systemd/platinum-cas-gc.timer');
   const enable = bundle.indexOf('systemctl enable --now platinum-cas-gc.timer');
+  const timerFile = bundle.indexOf('/opt/platinum/infra/systemd/platinum-cas-gc.timer \\');
   expect(installed).toBeGreaterThan(-1);
   expect(timerFile).toBeGreaterThan(-1);
   expect(enable).toBeGreaterThan(Math.max(installed, timerFile));
   expect(bundle.slice(Math.max(installed, timerFile), enable)).toContain('systemctl daemon-reload');
+});
+
+// Real systemd 249 and 255, a minute standing in for an hour. Deployed over a
+// timer-started sweep, the reload alone left the timer in "running" with no next
+// elapse: 0 firings after the sweep ended, for good, and nothing said so. With the
+// restart: 4 firings, the sweep untouched. That window is 04:00-16:00 on prod.
+test('a changed timer is restarted after the reload, and an unchanged one is not', async () => {
+  const bundle = await read('../../../infra/deploy-bundle.sh');
+  const compare = bundle.indexOf('if cmp -s /opt/platinum/infra/systemd/platinum-cas-gc.timer /etc/systemd/system/platinum-cas-gc.timer');
+  const install = bundle.indexOf('/opt/platinum/infra/systemd/platinum-cas-gc.service');
+  const reload = bundle.indexOf('systemctl daemon-reload', install);
+  const enable = bundle.indexOf('systemctl enable --now platinum-cas-gc.timer');
+  const restart = bundle.indexOf('if [ "\\$cas_gc_timer_changed" = 1 ]; then systemctl restart platinum-cas-gc.timer; fi');
+  // Compared before the install overwrites what it is compared against.
+  expect(compare).toBeGreaterThan(-1);
+  expect(compare).toBeLessThan(install);
+  expect(reload).toBeLessThan(enable);
+  expect(restart).toBeGreaterThan(enable);
+  // Not unconditional: on systemd 249 a restart just after a slot opens lost that
+  // slot 6 times in 6, so on every deploy it could cost a night's sweep.
+  expect(bundle.match(/systemctl restart platinum-cas-gc\.timer/g)).toHaveLength(1);
+});
+
+// The deploy block is an UNQUOTED heredoc: an unescaped $ would be expanded by the
+// local shell, empty, and the restart would quietly never run.
+test('the changed-timer flag is escaped for the heredoc it sits in', async () => {
+  const bundle = await read('../../../infra/deploy-bundle.sh');
+  expect(bundle).toContain('"\\$cas_gc_timer_changed"');
+  expect(bundle).not.toMatch(/[^\\]\$cas_gc_timer_changed/);
 });

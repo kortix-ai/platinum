@@ -19,7 +19,7 @@ const cfg: Config = {
   dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
-  volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
+  volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
   volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
   volRpoTargetS: 60, volRpoPageX: 5,
 };
@@ -28,6 +28,18 @@ const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
     expect(evaluate(zero, cfg)).toHaveLength(0);
+  });
+
+  // cas.gc.behind is judged at the end of a run, so only this sees the runs stopping.
+  test('no finished CAS sweep for two days warns, naming the timer', () => {
+    const at = (h: number) => evaluate({ ...zero, casSweepStaleSec: h * 3600 } as Metrics, cfg).filter((a) => a.key === 'cas_sweep_stale');
+    expect(at(0)).toHaveLength(0); // no report yet, or one just written
+    expect(at(25)).toHaveLength(0); // a healthy day: one run, 12 h cap
+    expect(at(48)).toHaveLength(0);
+    const [a] = at(49);
+    expect(a!.severity).toBe('warning');
+    expect(a!.count).toBe(49);
+    expect(a!.message).toContain('platinum-cas-gc.timer');
   });
 
   // Prod runs max_slot_wal_keep_size = -1: a stalled logical slot fills the disk.
@@ -467,7 +479,7 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'volCommitJsonLag', 'volSweepAborted',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'casSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
   'heavyStalledHosts',
   'casGcStuckHosts',

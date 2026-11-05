@@ -2535,7 +2535,8 @@ async function runCasChunkGcInner(
       .finally(() => { revalidating = null; });
     return revalidating;
   };
-  // storage.cas_quarantine_copy_concurrency, re-read at every flush. With
+  // storage.cas_quarantine_copy_concurrency, as this process has it: the oneshot
+  // loads config once, so a change reaches the next run, not this one. With
   // storage.cas_sweep_autothrottle on it is a ceiling under one controller that
   // every shard worker shares: the throttle belongs to the bucket, not to a
   // worker, so one SlowDown slows them all. Off, nothing below reads a clock.

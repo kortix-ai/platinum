@@ -38,6 +38,7 @@ export function tickBox() {
     state,
     writeState: (o: unknown) => writeFileSync(state, JSON.stringify(o)),
     stateExists: () => existsSync(state),
+    removeState: () => rmSync(state, { force: true }),
     readState: () => JSON.parse(readFileSync(state, 'utf8')),
     remove: () => rmSync(dir, { recursive: true, force: true }),
     /** Started and left running, for a test that kills it. */

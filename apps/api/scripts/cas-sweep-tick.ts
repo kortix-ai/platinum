@@ -26,6 +26,7 @@ import { SWEEP_CATCHUP_KNOB, inSweepDailyHour, parseSweepRunState, sweepFiringDe
 
 const SWEEP_UNIT = 'platinum-cas-gc.service';
 const STATE = process.env.PT_CAS_GC_STATE_FILE ?? '/var/lib/platinum-cas-gc/state.json';
+const READ_BUDGET_MS = 15_000;
 const say = (msg: string) => console.log(`[cas-gc-tick] ${msg}`);
 
 if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
@@ -43,23 +44,30 @@ if (['active', 'activating', 'deactivating', 'reloading'].includes(unitState)) {
 }
 
 const nowMs = Date.now();
+const readCatchup = async () => {
+  const { default: postgres } = await import('postgres');
+  // TLS comes from the URL (sslmode=verify-full on prod), as it does for db/client.
+  const pg = postgres(process.env.DATABASE_URL!, {
+    max: 1, connect_timeout: 5, prepare: false, fetch_types: false,
+    connection: { application_name: 'platinum-cp-cas-tick' } as any,
+  });
+  const [row] = await pg<{ value: unknown }[]>`SELECT value FROM app_config WHERE key = ${SWEEP_CATCHUP_KNOB}`;
+  if (row?.value !== true) return { catchup: false, passIncomplete: false };
+  const { sweepPassIncomplete } = await import('../src/casGC');
+  return { catchup: true, passIncomplete: await sweepPassIncomplete() };
+};
+
 let catchup = false;
 let passIncomplete = false;
 // The daily hour asks nothing: see sweepFiringDecision.
 if (!inSweepDailyHour(nowMs)) {
   try {
-    const { default: postgres } = await import('postgres');
-    // TLS comes from the URL (sslmode=verify-full on prod), as it does for db/client.
-    const pg = postgres(process.env.DATABASE_URL!, {
-      max: 1, connect_timeout: 5, prepare: false, fetch_types: false,
-      connection: { application_name: 'platinum-cp-cas-tick' } as any,
-    });
-    const [row] = await pg<{ value: unknown }[]>`SELECT value FROM app_config WHERE key = ${SWEEP_CATCHUP_KNOB}`;
-    catchup = row?.value === true;
-    if (catchup) {
-      const { sweepPassIncomplete } = await import('../src/casGC');
-      passIncomplete = await sweepPassIncomplete();
-    }
+    // connect_timeout only bounds connecting. A read that stalls after that would
+    // run into the unit's TimeoutStartSec and page as a failed tick.
+    ({ catchup, passIncomplete } = await Promise.race([
+      readCatchup(),
+      Bun.sleep(READ_BUDGET_MS).then(() => { throw new Error(`no answer in ${READ_BUDGET_MS / 1000} s`); }),
+    ]));
   } catch (e: any) {
     // Exit 0: this hour's firing is a bonus, and a database blip at 14:00 must
     // not page as a failed sweep. The daily hour never comes through here.

@@ -47,9 +47,12 @@ const instant = (v: unknown): number | null => {
 export function parseSweepRunState(text: string | null): SweepRunState {
   let j: any = null;
   try { j = text ? JSON.parse(text) : null; } catch { /* first run, or a torn write */ }
+  const o = j && typeof j === 'object' ? j : {};
+  // Only a file with no endedAt at all falls back to `at`. A null endedAt is a
+  // first run still going or killed, and `at` then holds its start.
   return {
-    memStreak: count(j?.memStreak), failStreak: count(j?.failStreak),
-    startedAtMs: instant(j?.startedAt), endedAtMs: instant(j?.endedAt ?? j?.at),
+    memStreak: count(o.memStreak), failStreak: count(o.failStreak),
+    startedAtMs: instant(o.startedAt), endedAtMs: instant(o.endedAt === undefined ? o.at : o.endedAt),
   };
 }
 
@@ -218,11 +221,15 @@ export function keyspaceSpan(from: string | true | undefined, to: string | true 
  *
  * The sweep already counts it: skippedFresh is every unreferenced chunk younger
  * than the safety window in what it listed. SHAs are uniform, so that count over
- * the share of the keyspace listed is the store's, and it took one window to
- * accumulate. Checked against prod's run of 2026-11-05: 228,697 skippedFresh of
- * 3,512,000 scanned is 6.5%; of a ~530 M object store that is ~34 M in 48 h,
- * ~200/s, against the ~170/s the bucket's growth measured. It is a floor: a chunk
- * that outlives the window and dies later is not counted.
+ * the share of the keyspace listed is the store's, and it took `windowMs` to
+ * accumulate. That window is wider than the 48 h: the cutoff is fixed when the
+ * listing starts, so a key listed t later is judged against 48 h + t, 48 h + half
+ * the chunk pass on average.
+ *
+ * Checked against prod's run of 2026-11-05: 228,697 skippedFresh of 3,512,000
+ * scanned is 6.5%; of a ~530 M object store that is ~34 M in 53.5 h, ~179/s,
+ * against the ~170/s the bucket's growth measured. It reads ~5% high, because the
+ * live set is frozen at the fill and a manifest published since counts as garbage.
  */
 export function garbageArrivalPerSec(skippedFresh: number, keyspaceSwept: number, windowMs: number): number | null {
   if (!(keyspaceSwept > 0) || !(windowMs > 0)) return null;
@@ -264,11 +271,18 @@ export function nextSweepReport(prev: SweepReport | null, run: SweepRun, windowM
     liveChunks: run.liveChunks,
     chunksPerSec: pass ? perSec(run.freed, pass.moveMs) : null,
     effectiveChunksPerSec: pass ? perSec(run.freed, cycleMs) : null,
-    arrivalChunksPerSec: pass ? garbageArrivalPerSec(run.skippedFresh, pass.keyspaceSwept, windowMs) : null,
+    arrivalChunksPerSec: pass ? garbageArrivalPerSec(run.skippedFresh, pass.keyspaceSwept, windowMs + pass.moveMs / 2) : null,
     garbageFraction: run.scanned > 0 ? run.orphans / run.scanned : null,
     behindAlertAt: prev?.behindAlertAt ?? null,
   };
 }
+
+/**
+ * Moved has to fall this far under arriving to count. The arrival estimate reads
+ * ~5% high, and a sweep that has nearly caught up moves about what arrives, so
+ * without a margin the alert would be a coin flip on a healthy sweep.
+ */
+export const SWEEP_RATE_MARGIN = 0.9;
 
 /**
  * Why the sweep is behind, or nothing.
@@ -297,7 +311,7 @@ export function sweepBehindReasons(r: SweepReport, maxPassDays: number): string[
       + `${r.passCompletedAt ? `last completed ${r.passCompletedAt}` : `none recorded since ${r.passStartedAt}`})`);
   }
   const moved = r.effectiveChunksPerSec, arriving = r.arrivalChunksPerSec;
-  if (r.ran && !r.passComplete && moved !== null && arriving !== null && moved < arriving) {
+  if (r.ran && !r.passComplete && moved !== null && arriving !== null && moved < arriving * SWEEP_RATE_MARGIN) {
     reasons.push(`it moved ${Math.round(moved)} chunks/s over the last cycle (${
       Math.round(r.chunksPerSec ?? 0)}/s while running) against ~${Math.round(arriving)} chunks/s of new garbage`);
   }
@@ -362,10 +376,10 @@ export type CopyBatch = {
 
 /**
  * AIMD, one step per batch. Halve on any throttle signal or a slow batch, floor
- * 1; otherwise add 1. The ceiling is storage.cas_quarantine_copy_concurrency, and
- * nothing here can return more than it: it is re-applied first so a ceiling
- * lowered mid-run bites at once. Halving rounds down so a width of 1 stays at the
- * floor. A batch that copied nothing is no evidence of anything.
+ * 1; otherwise add 1. The ceiling is storage.cas_quarantine_copy_concurrency as
+ * the process has it, and nothing here can return more: it is re-applied first,
+ * so a lower ceiling bites on the next batch. Halving rounds down so a width of 1
+ * stays at the floor. A batch that copied nothing is no evidence of anything.
  */
 export function nextCopyThrottle(s: CopyThrottle, b: CopyBatch, ceiling: number): CopyThrottle {
   const concurrency = Math.max(1, Math.min(s.concurrency, ceiling));

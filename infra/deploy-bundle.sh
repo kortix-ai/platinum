@@ -398,14 +398,27 @@ systemctl enable --now platinum-alert-cron.timer
 # CAS chunk GC runs as its own unit, not inside the control plane: in-process it
 # pinned the API event loop at prod size (2026-09-29). The CP's scheduler is off
 # unless PT_CAS_GC_IN_PROCESS=1; this timer is what runs the nightly sweep, through
-# the hourly tick. The daemon-reload is what re-arms an already enabled timer on a
-# changed schedule; enable --now does nothing to one that is already running.
+# the hourly tick.
+#
+# A timer that fired a unit sits in running until that unit ends, and daemon-reload
+# restores that state. If the reload also changes the timer's Unit=, the old unit
+# ending no longer reaches it and it never arms again: 0 firings and no error,
+# measured on systemd 249 and 255. A restart re-arms it and leaves a sweep in
+# progress alone (same invocation, one start). Only when the file changed: on
+# systemd 249 a restart just after a slot opens lost that slot 6 times in 6, which
+# on every deploy would cost a night's sweep to one landing at 04:0x.
+if cmp -s /opt/platinum/infra/systemd/platinum-cas-gc.timer /etc/systemd/system/platinum-cas-gc.timer; then
+  cas_gc_timer_changed=0
+else
+  cas_gc_timer_changed=1
+fi
 install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
   /opt/platinum/infra/systemd/platinum-cas-gc-tick.service \
   /opt/platinum/infra/systemd/platinum-cas-gc.timer \
   /opt/platinum/infra/systemd/platinum-cas-gc-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now platinum-cas-gc.timer
+if [ "\$cas_gc_timer_changed" = 1 ]; then systemctl restart platinum-cas-gc.timer; fi
 
 # The volume block sweep runs as its own unit too: a big org's run lasts days
 # and the control plane is redeployed many times a day (prod 2026-10-30), so

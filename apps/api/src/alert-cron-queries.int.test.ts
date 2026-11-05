@@ -34,6 +34,21 @@ afterAll(async () => {
   await pg.end();
 });
 
+dbTest('a CAS sweep gone quiet reads from its report row; no row at all is quiet', async () => {
+  const key = 'cas.gc.sweep_report';
+  await pg!`DELETE FROM region_state WHERE key = ${key}`;
+  const cfg = readConfig({});
+  expect((await gather(pg!, cfg)).metrics.casSweepStaleSec).toBe(0);
+  await pg!`INSERT INTO region_state (key, value, updated_at) VALUES (${key}, '{"v":1}'::jsonb, now() - interval '3 days')`;
+  try {
+    const { metrics } = await gather(pg!, cfg);
+    expect(metrics.casSweepStaleSec).toBeGreaterThan(71 * 3600);
+    expect(evaluate(metrics, cfg).map((a) => a.key)).toContain('cas_sweep_stale');
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = ${key}`;
+  }
+});
+
 dbTest('every check executes against real Postgres', async () => {
   const g = await gather(pg!, readConfig({}));
   // The whole point: a query that does not type-check against the real schema

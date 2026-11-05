@@ -78,6 +78,20 @@ describe('storage.cas_sweep_catchup off', () => {
 });
 
 describe('storage.cas_sweep_catchup on', () => {
+  // connect_timeout stops at connecting. A statement held behind a lock would run
+  // into the unit's TimeoutStartSec, and OnFailure would page for a bonus firing.
+  dbTest('a read that stalls past its budget is treated as off, and the tick exits 0', async () => {
+    await setKnob(true);
+    cursor = PART_WAY;
+    await pg!.begin(async (tx) => {
+      await tx`LOCK TABLE app_config IN ACCESS EXCLUSIVE MODE`;
+      const r = await box.fire({ at: NOON, env: ENV });
+      expect(r.exitCode).toBe(0);
+      expect(r.out).toContain('no answer in 15 s');
+      expect(r.systemctl).not.toContain(START_SWEEP);
+    });
+  }, 40_000);
+
   dbTest('a pass part way: starts the sweep, for the price of one GET', async () => {
     await setKnob(true);
     cursor = PART_WAY;
@@ -176,8 +190,7 @@ describe('scripts/cas-sweep.ts, started by hand at noon', () => {
 
   // What an OOM kill looks like from outside: the process is gone, nothing ran
   // after it, and all that is left is what it wrote before it started working.
-  dbTest('killed mid-run, it leaves a start with no end, and the tick backs off for it', async () => {
-    box.writeState({ memStreak: 0, at: '2026-11-05T04:00:00Z' });
+  const killMidRun = async () => {
     s3Hang = new Promise((resolve) => { s3Release = resolve; });
     const run = box.spawn({ ...SWEEP, env: ENV }); // stuck in its first bucket read
     try {
@@ -188,13 +201,27 @@ describe('scripts/cas-sweep.ts, started by hand at noon', () => {
     } finally {
       s3Release(); s3Hang = null;
     }
-    const s = box.readState();
-    expect(new Date(s.startedAt).getTime()).toBe(Date.parse(NOON));
-    expect(Date.parse(s.startedAt)).toBeGreaterThan(Date.parse(s.endedAt));
-
     await pg!`DELETE FROM leader_lease WHERE scope = ${SWEEP_LEASE_SCOPE}`; // what its TTL would do
     await setKnob(true);
     cursor = PART_WAY;
+  };
+
+  // The very first run on a box, with no state file to go on.
+  dbTest('killed on its first run ever, it still reads as dead', async () => {
+    box.removeState();
+    await killMidRun();
+    expect(box.readState().endedAt).toBeNull();
+    const soon = await box.fire({ at: '2026-11-05T13:07:00Z', env: ENV });
+    expect(soon.systemctl).not.toContain(START_SWEEP);
+    expect(soon.out).toContain('backing off');
+  });
+
+  dbTest('killed mid-run, it leaves a start with no end, and the tick backs off for it', async () => {
+    box.writeState({ memStreak: 0, at: '2026-11-05T04:00:00Z' });
+    await killMidRun();
+    const s = box.readState();
+    expect(new Date(s.startedAt).getTime()).toBe(Date.parse(NOON));
+    expect(Date.parse(s.startedAt)).toBeGreaterThan(Date.parse(s.endedAt));
     const soon = await box.fire({ at: '2026-11-05T13:07:00Z', env: ENV });
     expect(soon.systemctl).not.toContain(START_SWEEP);
     expect(soon.out).toContain('backing off: 1 failed run(s), next try after 2026-11-05T14:07:00.000Z');
