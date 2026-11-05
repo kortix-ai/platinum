@@ -5,6 +5,14 @@ Status: design, October 2026. Owner: Marko. Read against platinum origin/main
 *derived* is arithmetic from measured figures, not a measurement; phase F0
 exists to replace them.
 
+Amended 2026-11-04 against origin/main 8b75c9803: the sequencer's engine
+rules E1–E12 ([volseqd engine](#volseqd-engine)), taken from Enroute's storage
+engine, and every place in this plan they change (one Raft group per cell,
+followers as stream sources, truncation decoupled from subscriber cursors,
+`peer` durability on two L2 nodes, never-reused pack names, Jepsen + Elle +
+LazyFS). The same engine serves `shared-volumes.md` §4.3 (PR #2688), where a
+shard is a group.
+
 PTXP's state model (`ptxp.md` "State model", R4, R24, R27, "Swarm
 benchmarks") points here. This page decides how `/work` and `/home/dev` become
 one live filesystem for 6 sessions of one user and for 10,000 agents of a team,
@@ -76,7 +84,9 @@ moves). Change three things:
 Sequencer: start in Postgres (today's drive log + group commit, good to ~1–2k
 agents *derived*), and move to **volseqd**, a quorum-NVMe Go service on the
 regional cache nodes, in phase F6. That move is planned, not optional: 10k
-needs it.
+needs it. volseqd runs **one Raft group per cell** on a shared engine (one log
+store and one group commit per node, quiet idle groups, hosts fed by
+followers): rules E1–E12 below.
 
 Grafted from the other proposals: OpCapture in the Hub and the
 `setxattr(user.pt.notify)` watch replay, worktree-as-fork and the bulk `jump`
@@ -97,9 +107,10 @@ audit, the "run it on today's layout" lost-update bench (git fabric).
  ┌──────────────────────────────────┴──────────────────────────────────────┐
  │ Regional cache nodes                                                    │
  │   L2 chunk cache (2nd NVMe copy before ack)                             │
- │   SEQUENCER per cell group: order · fence · lock table · conflict rule  │
+ │   SEQUENCER per cell: order · fence · lock table · conflict rule        │
  │     F2–F5: API shard in Postgres (group commit 5 ms)                    │
- │     F6+:   volseqd (multi-group Raft, 3–5 nodes) + stream relays        │
+ │     F6+:   volseqd (one Raft group per cell, 3 of 3–5 nodes; followers  │
+ │            serve host streams; E1–E12)                                  │
  └──────▲───────────────────────────────┬──────────────────────────────────┘
         │ Submit / Lock (gRPC, mTLS)    │ one multiplexed pull stream per host
         │                               ▼ (filtered by cell subscription)
@@ -190,14 +201,15 @@ cross-node writes without conflict rules: that is what the classes are for.
 | Level | Ack means |
 |---|---|
 | `node` | on the host ext4 (caches) |
-| `peer` (default) | op in the sequencer's durable log (Postgres commit in F2–F5; 2 of 3 volseqd NVMe logs in F6+) and its chunks on writer L1 + L2 NVMe |
+| `peer` (default) | op in the sequencer's durable log (Postgres commit in F2–F5; 2 of 3 volseqd NVMe logs in F6+) and its chunks fsynced on **two L2 nodes** (the journal of `shared-volumes.md` §4.4). The writer's L1 is a cache, never a durable copy (E8) |
 | `s3` | chunks in S3 before hand-over (+100–300 ms) |
 
 A guest `fsync` waits for `peer` for that inode's ops. Lock publishes are always
 at least `peer`. Cell checkpoints reach S3 every 5 s (multi-writer cells) or
-60 s (worktree cells). Losing writer L1 and L2 together before the S3 PUT loses
-that file version: the sequencer emits a revert to the prior vid on every node
-and pages, the same class as today's fast-ack rewind.
+60 s (worktree cells). Losing both L2 copies of a chunk before the S3 PUT
+loses that file version: the sequencer emits a revert to the prior vid on
+every node and pages, the same class as today's fast-ack rewind. Losing the
+writer's host never does (E8).
 
 **Fencing.** Every op carries (replica, epoch, boot); lock and append ops also
 carry the lease epoch. Stale epochs are refused inside the sequencer
@@ -212,6 +224,229 @@ vold-owned state for immutable-class packs and files over 1 MiB; nodefs
 hydrates by byte range on open/read. Invariant enforced in the commit index
 build: no placeholder ever enters a commit; any host-side reader that bypasses
 nodefs (fallback commit, P7 barrier, sync scripts) hydrates first or fails.
+
+## volseqd engine
+
+Amendment 2026-11-04. Source: Enroute (`github.com/enroute-sh/enroute`,
+Apache-2.0, v0.3.0, `docs/internals/{consensus,ledger-and-compute,
+write-path,maintenance,jepsen}.md`), a Git server that keeps one Raft log per
+repository over immutable layers in S3 and checks clients' histories with a
+Jepsen suite. We take its engine rules, not the product: Enroute is a Git
+remote that never puts `.git` on a disk, and our problem is the working copy.
+Enroute's figures are its own and unverified here. Each rule says what it
+replaces in this plan, its phase, and its gate.
+
+**E1. One Raft group per cell.** Group id = (cell, incarnation). This replaces
+"64–256 raft groups" with cells hashed into them. We promise order per cell
+only, so a shared group buys nothing and couples unrelated cells:
+- log truncation is per group, so one cell's stuck checkpointer or slow S3
+  PUT pins the log of every cell hashed with it;
+- a hot gitdir cell (560 ops/s, all hosts subscribed) shares its leader's
+  apply thread and fsync queue with random worktree cells.
+
+A 10k-agent team is ≈10–12k groups: ~10k worktree cells plus a gitdir per
+repo, the home and the workspace (*derived*). Each group has 3 replicas
+placed over the 3–5 nodes and moves like a CockroachDB range, as
+`shared-volumes.md` §4.3 places shards. Not every node votes in every group:
+Enroute's ledger "scales up, not out", and ours must scale out. Phase F6.
+Gate: a cell driven at 20k ops/s moves the p99 of the other cells on its
+nodes by ≤10%.
+
+**E2. One log store per node, one group commit across all groups.** One event
+loop drives every group. Each round it:
+1. takes the inputs (proposals, peer batches, read barriers, ticks);
+2. collects the ready work of the groups it touched;
+3. sends leader appends before its own fsync, as Raft allows;
+4. hands committed entries to the apply thread;
+5. persists the whole round with one log-store write and one fsync;
+6. then sends the messages that need durability (append acks, votes).
+
+Inputs that arrive during the fsync go into the next round. fsyncs per second
+on a node count rounds, not active groups. Without this, 10k small logs
+destroy group commit, and the `fsync` targets (p50 ≤1.5 ms, p99 ≤4 ms) rest
+on group commit. Phase F6. Gate: fsyncs/s per node flat from 10 to 10k
+active groups at equal op rate.
+
+**E3. One batched stream per peer pair.** Raft messages for every group
+between two nodes travel in one call per batch on one HTTP/2 connection.
+Heartbeats are coalesced into one per peer pair per tick (CockroachDB).
+Phase F6.
+
+**E4. Quiet groups, no leader leases.**
+- A group ticks only while it has real traffic (proposals, appends, votes);
+  heartbeats do not count.
+- Leaders keep heartbeating longer than followers keep their election timers,
+  with pre-vote on, so a group goes quiet without a spurious election.
+- A quiet group keeps its leader, and a proposal to it just resumes ticking.
+  A node that does not know the leader sends a *wake* frame. The node that
+  creates a cell campaigns at once, so the first op waits for no election
+  timeout.
+- Quiet after 2 s idle. A worktree cell at 0.2 ops/s is then quiet ~60% of
+  the time (*derived*).
+- A quiet leader cannot know it was deposed. So the `latestSeq` that a lock
+  reply carries (see Git and worktrees) comes from the lock's own log entry
+  or a ReadIndex confirmed by a quorum, never from a leader lease.
+
+Phase F6. Gate: 10k idle groups on 3 nodes exchange 0 messages and use no
+CPU. Memory is the state store's fixed budget, not a cost per group.
+
+**E5. The state store has no WAL of its own.** The state store is Pebble
+(the MVCC store of `shared-volumes.md` §4.3) with its WAL disabled: the Raft
+log is the WAL.
+- Apply runs on its own thread. Each run of entries is one batch, preceded
+  by one multi-get of every key the run touches.
+- The store syncs every 100 ms and reports its durably applied index.
+
+Rules:
+- a group's log is truncated only up to that index, and never past
+  unflushed inline bytes (E8);
+- a snapshot is durable in the state store before the log is reset to it;
+- a restart replays the committed entries after the applied index;
+- a state behind the start of its log refuses to start.
+
+Phase F6.
+
+**E6. Hosts subscribe; they are not learners.** A host follows a cell from
+any of its replicas, because followers apply committed entries too. It keeps
+one multiplexed stream per (host, volseqd node). Why not learners:
+- a learner joining or leaving is a membership change in every cell it
+  follows;
+- a learner needs a durable log of its own;
+- the leader alone would feed every learner.
+
+Followers replace the "~5 relays" up to ~1,000 hosts. At 300 hosts the
+gitdir's 50 MB/s splits over 3 replicas, ≈17 MB/s each (*derived*). Two
+rules:
+- **Lag cap.** A subscriber more than 256 batches or 64 MiB behind is dropped.
+  It resubscribes from the cell's last checkpoint plus the log tail
+  (ReadRange). Log truncation is gated on the checkpoint seq only, never on a
+  subscriber cursor. This replaces "min(checkpoint seq, slowest cursor)",
+  under which one partitioned host could pin a hot cell's log.
+- **Monotonic per host.** A resubscribe names the host's applied seq. A
+  replica behind it waits ≤1 s for its apply to pass it, or else refuses, and
+  the host tries another. A host never applies an older state than one it
+  already served.
+
+These rules hold for the F2 host-pull streams on the Postgres sequencer too:
+drive-log partitions drop when a checkpoint covers them, not when the last
+cursor passes. Phases F2 (rules) and F6 (followers). Gate: a host partitioned
+for 30 min leaves no retained log beyond the checkpoint bound, and on rejoin
+it resyncs with 0 regressions in its served seq.
+
+**E7. An incarnation ends only by a tombstone.**
+- Every op names (cell, incarnation), and the state machine refuses ops for
+  any other.
+- An incarnation ends only through a tombstone entry in its own log (cell
+  delete), never by a timeout.
+- A new incarnation starts on recreate, or when an operator recovers from a
+  checkpoint after a majority was lost. It is never automatic.
+- A node's Raft identity is its log-store id. A node that lost its disk
+  rejoins as a new id.
+- A node restored from an older copy of its disk must never start, because it
+  would forget votes and acknowledgements. volseqd refuses a log store whose
+  (store id, last persisted index) is behind the one recorded for it, and
+  refuses a store id that another address registered live.
+
+This is the sequencer-side counterpart of the writer epochs (replica, epoch,
+boot), which stay as they are. Phase F6.
+
+**E8. Durable in two places, no third.**
+- A byte is durable either inline in the replicated log (≤64 KiB here, ≤4 KiB
+  in `shared-volumes.md` §4.4), or as chunks fsynced on two L2 nodes until a
+  checkpoint in S3 covers them.
+- The writer's L1 is a cache, never the durable copy. That changes `peer`
+  from "chunks on writer L1 + L2" to "two L2 nodes", the same journal as
+  `shared-volumes.md` §4.4 and its milestone A: one component.
+- Inline bytes pin log truncation until a checkpoint covers them. Each cell
+  is capped at 64 MiB of pinned inline bytes and min(4 GiB, 60 s) of journal.
+  Past the cap, producers stage by reference first, then get M0's
+  proportional backpressure.
+
+This replaces "an S3 outage hour at peak ≈ 300 GB on sequencer NVMe" with a
+bound per cell. Phases F2 (`peer` definition) and F6. Gate: power off the
+writer's host mid-write, then lose one L2 node, and 0 acked fsyncs are lost.
+
+**E9. Names that are not content addresses are never reused.**
+- Per-node packs (F4) and checkpoint images and indexes get keys
+  `<prefix>/<128-bit random hex>-<upload gen>`. The random part comes first,
+  so deletes spread over prefixes.
+- The cell state machine accepts a reference to a pack only if the pack's
+  generation is at least the cell's upload generation − 2. A publish older
+  than that is refused as stale, and is copied in the store under the
+  current generation and proposed again.
+- A sweep deletes a pack only when all three hold:
+  1. the live cell manifest does not name it, and its generation is out of
+     the window;
+  2. the last checkpoint commit does not name it;
+  3. it has gone unnamed for 6 h by the object store's clock (the
+     LastModified of the sweep record).
+
+These are facts about the log. A skewed or lagging sweeper can delay a
+delete, but never remove a file that something names. Content-addressed
+chunks in the org store keep today's protocol: trash quarantine, refresh on a
+dedup hit, `TrashWireVersion` and the 48 h floor
+(`hosts/host-agent/internal/cas/upload.go:52-110`), because dedup across
+cells needs content addresses. Packs are cell-local and need none of it.
+Phase F4. Gate: the sweep runs every 5 min during the swarm ladder with
+`sweep_retention` cut to 1 min, and 0 reads of a missing pack.
+
+**E10. Maintenance is correct without its lease.**
+- Every checkpoint, pack merge and compaction lands as one compare-and-swap
+  entry in the cell log. A merge or compaction removes and adds against the
+  manifest version it read; a checkpoint commits against (incarnation, base
+  seq).
+- The checkpointer lease and the maintenance lease only stop two nodes doing
+  the same work. Two at once waste a merge and never lose data.
+- The node doing the work keeps its inputs marked in flight until its own
+  applied state shows the swap.
+
+This covers "any replica becomes checkpointer" and the gitdir maintenance
+owner. Checkpoint timing: each one fires at a random point between "the cell
+went quiet", "1000 entries" and the bound (5 s for multi-writer cells, 60 s
+for worktree cells), with ≤8 running at once per node, so a restart or a
+leader change does not burst S3. Phase F3 (rule), F6 (on volseqd). Gate: two
+checkpointers forced on one cell for 10 min, and its Merkle digests are
+equal.
+
+**E11. Object-store manners.**
+- ≤64 concurrent S3 requests per node. Uncapped bursts of TLS connects time
+  out.
+- Deletes in bulk requests of 200 keys, 200 ms apart (S3 throttles bursts of
+  deletes against one prefix with `503 SlowDown`).
+- Retry 405 like a 5xx (Scaleway, `shared-volumes.md` §4.4).
+- An `AbortIncompleteMultipartUpload` lifecycle rule on the bucket.
+
+Phase F2.
+
+**E12. Proven with Jepsen + Elle + LazyFS.** The suite checks recorded
+histories, not only end-state invariants.
+- gitdir refs: each branch is a list (its first-parent chain), a commit
+  appends to it, and `for-each-ref` reads every list. Elle checks reads that
+  take a lock or a read barrier as `:strict-serializable`, and unlocked reads
+  per host as `:strong-session-serializable`.
+- Append class: each `O_APPEND` record is a list append to its file (Elle
+  list-append).
+- Lock class: a counter incremented under `x.lock` equals the number of
+  increments.
+
+Faults:
+- partitions between volseqd nodes: one node alone, majority and minority,
+  ring, bridge;
+- a host that can reach only a lagging replica;
+- SIGKILL of volseqd nodes and hosts on LazyFS, so that a kill also drops
+  unsynced writes. This is the only honest test of "RPO 0 for acked fsync";
+  a plain `kill -9` keeps the page cache;
+- SIGSTOP of a cell's leader;
+- kill and pause of vold.
+
+Phases F3 (against the Postgres sequencer, with LazyFS under the vold
+journal) and F6 (volseqd). Gate: 0 Elle anomalies, 0 lost acked writes.
+
+**Not taken.**
+- Every node voting in every group.
+- Node registry and membership in S3: the control plane holds them, and
+  neither is on the F6 data path.
+- Enroute as a component: no on-disk `.git`, one contributor, v0.3.0.
 
 ## Git and worktrees
 
@@ -370,16 +605,22 @@ Builds and installs are node class: 0 ops.
 **Sequencer.** Postgres phase: 5 ms group commit → ≤200 txns/s per cell
 regardless of op rate; ~6.4k rows/s per team at ~1 KiB inline ≈ 6–10 MB/s WAL.
 One team fits; several 10k teams per region, or a far database, do not. Hence
-volseqd: 64–256 raft groups over 3–5 cache nodes, ≥150k ops/s, ≥20× headroom.
-Log retained before checkpoint: 5 min × 6.4k × 1.7 KB ≈ 3 GB; an S3 outage
-hour at peak ≈ 300 GB on 2 × 3.84 TB NVMe per sequencer node.
+volseqd: one Raft group per cell (E1), ≈10–12k groups per team over 3–5 cache
+nodes, ≥150k ops/s, ≥20× headroom. At most ~40% of groups tick at once
+(worktree cells quiet between ops, E4); their heartbeats travel coalesced, one
+per peer pair per tick (E3). Log retained before checkpoint: 5 min × 6.4k ×
+1.7 KB ≈ 3 GB. During an S3 outage each cell is capped (64 MiB pinned inline,
+min(4 GiB, 60 s) journal, E8), so a peak hour no longer means ≈300 GB of
+sequencer NVMe: writers get backpressure instead.
 
-**Fan-out.** Hosts pull one multiplexed stream per sequencer shard; the shard
-encodes each cell batch once (zstd) and writes the same bytes to every
-subscriber. Adaptive window: 20 ms for receivers with nothing urgent, flush
-immediately for lock publishes. 4 shards × 300 hosts × 50 frames/s = 60k frame
-writes/s fleet-wide, 15k/s per shard process. Today's design needs
-560 × 299 ≈ 170k HTTPS pushes/s from one Bun process for the gitdir alone.
+**Fan-out.** Hosts pull one multiplexed stream per volseqd node, from any
+replica of the cells they follow (E6). Each replica encodes a cell batch once
+(zstd) and writes the same bytes to every subscriber. Adaptive window: 20 ms
+for receivers with nothing urgent, flush at once for lock publishes. The
+gitdir's 50 MB/s is split over 3 replicas, ≈17 MB/s each; 300 hosts × 50
+frames/s = 15k frame writes/s per node (*derived*). Relays come back only past
+~1,000 hosts. Today's design needs 560 × 299 ≈ 170k HTTPS pushes/s from one
+Bun process for the gitdir alone.
 
 **Checkpoints.** Worktree cells: owner block commit every 60 s while dirty,
 batched per host (`POST /v1/vol/commits:batch`, one transaction per host per
@@ -411,14 +652,17 @@ beyond durability.
 | Failure | Behaviour | Recovery / bound |
 |---|---|---|
 | Box crash | its session ends; captured ops are submitted; locks drop after Linger 60 s or on VM destroy | as local crash |
-| Host loss | acked ops are in the log, chunks on L2; unsequenced ops (~10–50 ms, plus files open and never closed) lost; node-class outputs lost by design | its cells re-home after lease TTL 10 s from checkpoint + log; RTO ≤15 s per cell; stale `*.lock` broken and logged |
+| Host loss | acked ops are in the log, chunks on two L2 nodes (E8); unsequenced ops (~10–50 ms, plus files open and never closed) lost; node-class outputs lost by design | its cells re-home after lease TTL 10 s from checkpoint + log; RTO ≤15 s per cell; stale `*.lock` broken and logged |
 | Host partitioned from sequencer | same-node POSIX continues; lock-class writes `EIO` after validity; shared ops queue | on rejoin, stale-epoch ops become conflict copies, never silent loss; append ops past a lost owner lease become `x.jsonl (offline <node>)` |
 | Sequencer shard / raft leader loss | shared ops queue in producers (20k ops / 64 MiB per cell); lock ops and `fsync` block | ≤7 s (Postgres lease) / ≤3 s (raft); two owners cannot fork the order (term checked in the txn) |
 | Sequencer tier down, or Postgres down (F2–F5) | **degraded**: nodes journal on NVMe, `fsync` acks on the node journal, attachment marked `degraded`, PTXP shows it; replicas side-commit into today's merge (P2) | replay with original (epoch, clientSeq) on recovery; contested ops → conflict copies |
 | Control plane down (F6+) | data path (Hub, volseqd, L2, S3) does not need it; new attaches and cells stop | log retained longer (~30 GB/h steady) |
-| L2 node loss | the second copy covers it; writers re-stage | big-file `fsync` falls back to a sync S3 PUT (+50–150 ms) |
-| S3 slow or down | checkpoints queue; log retained ≥1 h at peak | alert at 50% of log budget |
-| Checkpointer host loss | log keeps growing | any replica becomes checkpointer; log truncation is gated on min(checkpoint seq, slowest cursor), not a fixed TTL |
+| L2 node loss | the second copy covers it; un-checkpointed chunks are re-replicated to another L2 node; writers re-stage | big-file `fsync` falls back to a sync S3 PUT (+50–150 ms) until two L2 copies are possible again |
+| S3 slow or down | checkpoints queue; each cell's pinned inline bytes and journal grow to their caps (E8), then that cell's writers get backpressure | alert at 50% of a cell's cap; no node-wide log budget to exhaust |
+| Checkpointer host loss | that cell's log keeps growing up to its cap | any replica becomes checkpointer; checkpoints are CAS entries, so two at once are safe (E10); truncation is gated on the checkpoint seq only (E6) |
+| Subscriber lags or is partitioned | it is dropped past 256 batches or 64 MiB behind; the log is not held for it | resubscribe from checkpoint + tail, from any replica not behind its applied seq (E6) |
+| One cell's checkpointer stuck | only that cell's log grows (one group per cell, E1) | other cells unaffected; alert at 50% of its cap |
+| volseqd node restored from an old disk copy | refused at start (store id and last persisted index behind the record, E7) | rejoin as a new store id; Raft catches it up |
 | vold daemon handoff (host roll) | relays end with `ENOTCONN` and remount (as today); leases survive (replica epoch unchanged); in-flight publish retried by op id | F7: pass FUSE fds over SCM_RIGHTS so relays survive |
 | Missed or overflowed invalidations | generation bump → `ESTALE` re-walk | correctness kept |
 | Poison op | rejected at Submit (path limits, class rules) | apply failure marks the cell `diverged`, reopens from checkpoint + log |
@@ -435,14 +679,14 @@ workspace volume; volseqd off → Postgres sequencer.
 | Component | Change | Reused as is |
 |---|---|---|
 | **nodefs Hub** (`hosts/host-agent/internal/nodefs`, in vold) | mount table of cell roots (RESOLVE_NO_XDEV relaxed only at registered cell roots); **OpCapture** of every mutating FUSE op (CREATE, WRITE off/len, SETATTR, TRUNCATE, UNLINK, RMDIR, RENAME(2), LINK, SYMLINK, SETXATTR, MKDIR, FALLOCATE, COPY_FILE_RANGE) with per-inode coalescing; **StrongOps** for `.git` lock protocol; class trie; per-box redirect; WatchRouter; ChangeJournal (1M entries/cell, overflow = "everything changed"); holder attr timeouts + generation bump; FSYNC waits for `peer`; range hydration of placeholders | sessions, exactly-once frames, openat2 confinement, guard_linux, fairness, O_APPEND handling, OFD locks, open-time stamp validation, notify groups |
-| **vold** | replica per (cell, host); placeholder state (vold-only) + commit invariant; owner checkpoint (fast append) and per-host batched commits; per-node packs; `jump` (swap a cell to a block commit under the mount, as pull/sync does); dep-layer assembly into L1; lease client with batched renew; incremental `adopt.json` (PR #1746 follow-up, prerequisite) | ublk + epoch overlays, freezeSwitch, commitEpoch delta index build, L1/L2/S3 read path, fast-ack bookkeeping |
-| **volseq** (producer/applier) | input from OpCapture, not observe + re-read; ops put (inline ≤64 KiB or by-ref recipe), del, mv (incl. trees), link, symlink, chmod/chown, append, lock/publish/release, jump; producer drain before strong ops; applier installs sequencer conflict decisions and placeholders; transport: pull stream | dedupe keys (replica, epoch, boot, clientSeq), guarded apply over exact base, AdoptEntry, cursor keyed by boot id, Hub.Changed |
+| **vold** | replica per (cell, host); placeholder state (vold-only) + commit invariant; owner checkpoint (fast append, a CAS entry, E10) and per-host batched commits; per-node packs under never-reused `<random>-<gen>` keys (E9); `peer` stages chunks on two L2 nodes, L1 is cache only (E8); ≤64 concurrent S3 requests (E11); `jump` (swap a cell to a block commit under the mount, as pull/sync does); dep-layer assembly into L1; lease client with batched renew; incremental `adopt.json` (PR #1746 follow-up, prerequisite) | ublk + epoch overlays, freezeSwitch, commitEpoch delta index build, L1/L2/S3 read path, fast-ack bookkeeping |
+| **volseq** (producer/applier) | input from OpCapture, not observe + re-read; ops put (inline ≤64 KiB or by-ref recipe), del, mv (incl. trees), link, symlink, chmod/chown, append, lock/publish/release, jump; producer drain before strong ops; applier installs sequencer conflict decisions and placeholders; transport: pull stream that resubscribes with its applied seq and never applies an older state (E6) | dedupe keys (replica, epoch, boot, clientSeq), guarded apply over exact base, AdoptEntry, cursor keyed by boot id, Hub.Changed |
 | **volimg** | sequencing function (R1–R12 + KeepBoth, append, keyed-JSON) in Go, property-tested against `mergeModel.ts`; pack format gains index pages as members | format 2 FastCDC/packs/recipes/ranged reads, merge planner, pt-volfs (checkpointer apply) |
 | **invm-agent** | watch-set scanner + event replay; `pt-fsmonitor` binary; system gitconfig for `/work`; `pt wt add`; dep-layer resolver and publisher; box-class bind mounts | nodefsrelay, FS_IMMUTABLE seal, reconnect window |
 | **guest kernel** | optional `pt_fsnotify.ko` on the pt-kmod disk | Platinum 6.8 guest kernel |
-| **API** (`apps/api/src/vol`) | `volume_cells` (workspace mount table, kind, owner host, lease epoch, seq group, checkpoint seq), `volumes.fs_policy`, `volume_path_leases`, `layers`, `seq_terms`; sequencer sharding + group commit in `seqStream.ts`; `seqPump` → host-pull stream server; sequencer conflict decisions instead of "contested, never served"; checkpoint commit kind with log seq; `POST /v1/vol/commits:batch`; drive-log partition by (cell hash, hour), drop instead of DELETE; held-recipe GC roots; remove or paginate LIMITs with stable ORDER BY; `mayReplicateOn` as one query; land service + upstream mirror (F7) | submitCommit fast append, commit.json, retention, tags, sweep safety rules (48 h floor, trash, mtime), fenceDecision, epochs, vol_v gating, org override chains |
+| **API** (`apps/api/src/vol`) | `volume_cells` (workspace mount table, kind, owner host, lease epoch, seq group, checkpoint seq), `volumes.fs_policy`, `volume_path_leases`, `layers`, `seq_terms`; sequencer sharding + group commit in `seqStream.ts`; `seqPump` → host-pull stream server; sequencer conflict decisions instead of "contested, never served"; checkpoint commit kind with log seq; `POST /v1/vol/commits:batch`; drive-log partition by (cell hash, hour), drop instead of DELETE once a checkpoint covers it, never held for a cursor (E6); per-cell upload generation and the three-condition pack sweep with paced bulk deletes (E9, E11); held-recipe GC roots; remove or paginate LIMITs with stable ORDER BY; `mayReplicateOn` as one query; land service + upstream mirror (F7) | submitCommit fast append, commit.json, retention, tags, sweep safety rules (48 h floor, trash, mtime), fenceDecision, epochs, vol_v gating, org override chains |
 | **Scheduler / placement** | affinity: cell owner host first (an agent lands where its worktree is, or the worktree's ownership moves with it), then home/gitdir replica hosts, then capacity; per-cell owner lookup replaces `volumeAffinityHosts` LIMIT 64 | soft preference model, replica cap as a hint, P7 moves + rebalancer (toward cell owners) |
-| **volseqd** (new, F6, `hosts/`) | Go, etcd-io/raft multi-group on cache nodes: log, path index, lock table, dedupe, subscriptions, relays, ReadRange catch-up | regionalcache auth and handoff, :18048 channel identity |
+| **volseqd** (new, F6, `hosts/`) | Go, etcd-io/raft, one group per cell (E1) on one engine per node: shared log store with group commit (E2), batched per-peer transport with coalesced heartbeats (E3), quiet groups and wake frames (E4), Pebble state store without its own WAL on a separate apply thread (E5), follower-served subscriptions with lag cap and per-host monotonic resubscribe (E6), incarnations and store-id fencing (E7), per-cell inline and journal caps (E8); path index, lock table, dedupe, ReadRange catch-up | regionalcache auth and handoff, :18048 channel identity |
 | **ptxp** | worktree create/open/close via cells; `ptxp who`; repo defaults; bench suites below; state-model table replaced by the layout above | |
 
 New `vol_v` steps: 12 OpCapture + full op set, 13 classes + locks,
@@ -466,14 +710,15 @@ author's go-ahead.
 |---|---|---|---|
 | **F0 Measure and unclip** | FS-op census of real Claude Code/Codex + deterministic agent (eBPF in guest + Hub counters, by class); remove/paginate LIMITs; `mayReplicateOn` one query; incremental `adopt.json`; group commit in `sequenceStream`; host simulator (one process = K fake hosts speaking replica/stream/commit protocols); baselines; take existing node share (P1d/P2/P3/P7) through Development and Staging | census within 3× of the scale-math inputs, or re-scope; `baselines.json` filled per lane; sequencer ≥200 txns/s per volume; 300 simulated hosts run; existing swarm green on Staging | 3–4 eng-wk |
 | **F1 Same-node product** | watch replay; `pt-fsmonitor` + ChangeJournal; holder attr caching; box/node classes + per-box SQLite redirect; repo git config | 6 sessions on one node: git status, tsc, dev start ≤1.5× local; HMR from another box p50 ≤10 ms; 0 missed watch events in 10k changes; no same-node regression | 4 eng-wk |
-| **F2 Capture and stream everything** | OpCapture; full op set incl. `.git`, links, renames, big files by reference; placeholders + commit invariant; sequencer decides conflicts; host-pull streams | xnode gate on 10 hosts: cross-node p50 ≤30 ms, p99 ≤250 ms; 0 lost, 0 duplicated; conflict copies = contested writes; 1 GB pack visible cross-node by range | 6–8 eng-wk |
-| **F3 Classes and git** | TLA+/P model of locks, drain, fencing first; fs_policy presets; lock class; append; keyed-JSON; immutable; single-node SQLite; checkpointer for multi-writer cells; replicas stop side-committing; maintenance owner | git consistency suite (below) 0 violations on 2 and 10 hosts incl. chaos; merge queue depth 0; lock publish p50 ≤60 ms on the Postgres path | 6–8 eng-wk |
-| **F4 Worktree cells** | `volume_cells`, admin-dir routing, `pt wt add` from cached checkout images, owner checkpoints batched per host, per-node packs, `jump`, cell subscriptions, owner-first placement, Merkle digests | `pt wt add` ≤2 s for 20k files; 640 agents on 10 hosts and 2,000 on ~32 meet visibility gates; ≤200 Postgres txns/s; ≤1k S3 PUT/s | 5–6 eng-wk |
+| **F2 Capture and stream everything** | OpCapture; full op set incl. `.git`, links, renames, big files by reference; placeholders + commit invariant; sequencer decides conflicts; host-pull streams with lag cap, checkpoint resync and per-host monotonic seq (E6); `peer` on two L2 nodes (E8); S3 manners (E11) | xnode gate on 10 hosts: cross-node p50 ≤30 ms, p99 ≤250 ms; 0 lost, 0 duplicated; conflict copies = contested writes; 1 GB pack visible cross-node by range; host partitioned 30 min retains no log past the checkpoint bound and resyncs with 0 seq regressions | 6–8 eng-wk |
+| **F3 Classes and git** | TLA+/P model of locks, drain, fencing first; fs_policy presets; lock class; append; keyed-JSON; immutable; single-node SQLite; checkpointer for multi-writer cells as CAS entries (E10); replicas stop side-committing; maintenance owner; Jepsen + Elle + LazyFS harness against the Postgres sequencer (E12) | git consistency suite (below) 0 violations on 2 and 10 hosts incl. chaos; 0 Elle anomalies; merge queue depth 0; lock publish p50 ≤60 ms on the Postgres path; two forced checkpointers 10 min, equal Merkle digests | 7–9 eng-wk |
+| **F4 Worktree cells** | `volume_cells`, admin-dir routing, `pt wt add` from cached checkout images, owner checkpoints batched per host, per-node packs under never-reused names with the generation window and three-condition sweep (E9), `jump`, cell subscriptions, owner-first placement, Merkle digests | `pt wt add` ≤2 s for 20k files; 640 agents on 10 hosts and 2,000 on ~32 meet visibility gates; ≤200 Postgres txns/s; ≤1k S3 PUT/s; sweep at 5 min with 1 min retention, 0 reads of a missing pack | 5–6 eng-wk |
 | **F5 Dependency layers** (parallel to F2–F4) | erofs layer builder, resolver, publisher; overlay with node-class upper; recipe `copy_file_range` | install on layer hit ≤2 s; `rm -rf node_modules && pnpm install` correct; layer storage ≤1.2× unique | 4 eng-wk |
-| **F6 volseqd** | raft multi-group on cache nodes, peer durability, relays, interest routing, degraded mode, shard failover | 10k emulated agents on 300 simulated + 20 real hosts: cross-node p99 ≤250 ms, fsync p99 ≤4 ms, fan-out within 2× of scale math; chaos RPO 0 for acked fsync | 8–10 eng-wk |
+| **F6 volseqd** | the engine E1–E8 and E10 on cache nodes: one group per cell, shared log store and group commit, batched transport, quiet groups, Pebble without WAL, follower-served subscriptions, incarnations and store-id fencing, per-cell caps; interest routing, degraded mode, group moves; Jepsen + Elle + LazyFS against volseqd (E12) | 10k emulated agents on 300 simulated + 20 real hosts: cross-node p99 ≤250 ms, fsync p99 ≤4 ms, fan-out within 2× of scale math; chaos RPO 0 for acked fsync on LazyFS; 10k idle groups on 3 nodes send 0 messages; fsyncs/s per node flat from 10 to 10k active groups; a 20k ops/s cell moves others' p99 ≤10%; 0 Elle anomalies | 9–11 eng-wk |
 | **F7 Swarm features and rollout** | land service, upstream mirror, ref drift audit, SCM_RIGHTS fd handoff on vold roll, public docs per kind of file | 1,000+ real agents on 16+ hosts on Staging; 10k-agent run; per-lane receipts | 4–5 eng-wk |
 
-Total ≈ 40–49 engineer-weeks (≈10–12 engineer-months), ≈5–6 calendar months
+Total ≈ 42–51 engineer-weeks (≈10–13 engineer-months; the 2026-11-04
+amendment adds the Jepsen harness to F3 and the engine gates to F6), ≈5–6 calendar months
 with 3 engineers (host/Go, sequencer/API, bench/guest). Critical path
 F0 → F2 → F3 → F4 → F6. F1 and F5 deliver value to today's node share in the
 first two months. The useful milestone (one user × 6 sessions native, a few
@@ -504,8 +749,10 @@ exclusive worktree mode. Default layout = fastest within 1.5× of (a).
 | 4 | Git consistency (gitfs) | N agents per repo across nodes: commit on own branches, rebase, `update-ref refs/heads/shared <new> <old>` CAS, pack-refs, fetch from a local bare remote, worktree add/remove, scheduled maintenance. After: `git fsck --full` clean on every node; every ref resolves everywhere; every acked commit reachable; CAS successes = commits on the shared branch; failures only genuine lock contention. Also run on layout (b) to record its lost updates and packed-refs conflict copies | 0 violations at 10 and 50 hosts and under chaos | F3 |
 | 5 | Shared home | N agents append sessions and memory into one home, rewrite `~/.claude.json`, use tool SQLite | 0 lost appends; resume on another node shows the latest tail; integrity_check ok; 0 conflict copies of JSON config | F3 |
 | 6 | Swarm ladder | PTXP scenarios (fan-out, shared home, build farm, burst, long run) at 64/1, 640/10, 2,000/32 real; 10k as 2,500 boxes × 4 agent processes + emulated subscriber hosts to 300 | per-class op rates, visibility p50/p99/p99.9, sequencer txns/s and rows/s, frame writes/s, bytes per host, Postgres CPU/WAL, S3 PUT/s, hydration hit rates, checkpoint duration, merge queue depth (0), placement time for 10k attachments, € per agent-hour | F4, F6 |
-| 7 | Chaos (during 4 and 6) | kill -9 vold; power off a host; kill the checkpointer host; kill sequencer owner, then 2 of 3 volseqd; pause Postgres 20 s; partition a host 30–60 s; L2 node loss; S3 +2 s and 15 min down; vold handoff; P7 move mid-write | RPO 0 for acked fsync; RTO per failure table; 0 git violations; degraded banner shown and cleared | F3, F6 |
+| 7 | Chaos (during 4 and 6) | kill -9 vold and volseqd **on LazyFS** (unsynced writes lost too); power off a host, then lose one L2 node; kill the checkpointer host; force two checkpointers; kill sequencer owner, then 2 of 3 volseqd; SIGSTOP a cell's leader; pause Postgres 20 s; partition a host 30–60 s and 30 min; partition volseqd nodes (lone, majority/minority, ring, bridge); a host that reaches only a lagging replica; start a volseqd node from an old disk copy; L2 node loss; S3 +2 s and 15 min down; vold handoff; P7 move mid-write | RPO 0 for acked fsync; RTO per failure table; 0 git violations; 0 served-seq regressions per host; old-copy node refused; degraded banner shown and cleared | F3, F6 |
 | 8 | Census | every swarm run re-measures the op mix by class | drift >3× from the model reopens scale math | all |
+| 9 | Histories (Jepsen + Elle, E12) | gitdir branches as first-parent lists (strict-serializable under lock or barrier, strong-session per host unlocked); `O_APPEND` records as list appends; counter under `x.lock`; run under the faults of 7 | 0 Elle anomalies; every acked push and append present at the end; no read returns a value no client wrote | F3, F6 |
+| 10 | Engine (E1–E4) | 10k idle groups on 3 nodes; 10 → 10k active groups at equal op rate; one cell at 20k ops/s beside 1k ordinary cells | 0 messages and 0 CPU idle; fsyncs/s per node flat; others' p99 moves ≤10% | F6 |
 
 Invariant checker for 3–7: per-agent sequence ledger of every acked write
 checked against the final checkpoints; Merkle digests equal on every node at
@@ -528,6 +775,14 @@ the final seq; every JSONL byte-identical to what its writer wrote.
 - **virtio-fs:** wedged restores, the reason nodefs exists.
 - **Keep the merge and add lanes (fanout plan D4):** parallel merges for
   disjoint subdirs still put every commit through head CAS and O(N) sync.
+- **Cells hashed into 64–256 Raft groups** (this plan's first volseqd shape):
+  truncation and leader load are per group, so one stuck or hot cell drags
+  every cell hashed with it; replaced by one group per cell on a shared engine
+  (E1–E4).
+- **Enroute as our Git server or storage layer:** a Git remote over S3 with no
+  on-disk `.git`, so it cannot serve a working copy; one contributor, v0.3.0,
+  no SSH, no collection of unreachable objects. Its engine rules are taken
+  (E1–E12).
 
 ## Open questions
 
@@ -555,3 +810,13 @@ the final seq; every JSONL byte-identical to what its writer wrote.
    or route it through the checkpointer?
 10. Sequencer placement must stay in region; what is the latency budget if the
     database moves (PlanetScale)?
+11. Quiet threshold and tick (E4): 2 s idle and coalesced 500 ms heartbeats
+    are guesses; F0's census of per-cell op gaps sets them. Too short wastes
+    elections on wake, too long keeps ~10k worktree groups ticking.
+12. Inline size: 64 KiB here, 4 KiB in `shared-volumes.md` §4.4. One volseqd
+    should have one cap. Larger inline saves an L2 round trip per file but
+    multiplies log and fan-out bytes for the gitdir (every host subscribes).
+13. Pack-level dedup (E9): a recipe in one cell referencing a chunk that lives
+    only in another cell's pack would bypass the generation window. Keep
+    cross-cell dedup in the content-addressed org store only, or let a cell
+    pin another cell's pack?

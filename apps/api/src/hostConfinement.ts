@@ -117,6 +117,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/log',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/log',
   'POST /internal/hosts/:hostId/vol/merges/complete',
+  // A running merge that makes progress extends its own deadline.
+  'POST /internal/hosts/:hostId/vol/merges/:commandId/extend',
   // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
   // flushed, and the metadata read fallback (a GET).
   'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',

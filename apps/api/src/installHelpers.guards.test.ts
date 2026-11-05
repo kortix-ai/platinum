@@ -31,3 +31,19 @@ test('host-install.sh builds pt-volfs and pt-ka from source', () => {
   expect(sh).toContain('make -s -C hosts/host-agent/cmd/pt-volfs');
   expect(sh).toContain('(cd hosts/pt-ka && CGO_ENABLED=0 go build -o /var/platinum/data/builds/pt-ka .)');
 });
+
+test('/install.sh writes the fleet profile from the one list the roll gate reads', () => {
+  expect(SRC).toContain('FLEET_ENV=\\$(bash infra/scripts/fleet-profile-env.sh)');
+  const script = join(REPO, 'infra', 'scripts', 'fleet-profile-env.sh');
+  const env = { ...process.env } as Record<string, string>;
+  for (const k of Object.keys(env)) if (k.startsWith('PT_')) delete env[k];
+  const on = Bun.spawnSync(['bash', script], { env }).stdout.toString();
+  for (const kv of ['PT_CH_PRIVDROP=1', 'PT_CH_UID=platinum-vmm', 'PT_VM_DISK_IOPS=10000', 'PT_BUILD_ROOTLESS=1',
+    'PT_GUEST_CMDLINE_EXTRA="8250.nr_uarts=1 initcall_blacklist=jent_mod_init"']) {
+    expect(on.split('\n')).toContain(kv);
+  }
+  // The installer env wins, an explicit 0 included; PT_FLEET_PROFILE=0 writes nothing.
+  const over = Bun.spawnSync(['bash', script], { env: { ...env, PT_GUEST_RAM_THP: '0' } }).stdout.toString();
+  expect(over.split('\n')).toContain('PT_GUEST_RAM_THP=0');
+  expect(Bun.spawnSync(['bash', script], { env: { ...env, PT_FLEET_PROFILE: '0' } }).stdout.toString()).toBe('');
+});

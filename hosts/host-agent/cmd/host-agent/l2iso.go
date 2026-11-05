@@ -472,15 +472,27 @@ func applyNftDeletes(dels []nftDelete) {
 // desiredBindings snapshots the running VMs. This is the truth the sets are
 // reconciled against.
 func desiredBindings() []l2iso.Binding {
+	// VMs held for recovery adoption are alive on the bridge too (see
+	// pendingBindings). Read BEFORE vms[] and never nested with it: adoption
+	// tracks the VM before it drops it from the pending set, so a VM adopted
+	// between the two reads is in vms[] by the second, and one cannot fall
+	// through both (an unaccounted port disarms the whole host).
+	held := pendingBindings()
 	vmsMu.Lock()
-	defer vmsMu.Unlock()
-	out := make([]l2iso.Binding, 0, len(vms))
+	out := make([]l2iso.Binding, 0, len(vms)+len(held))
 	for _, v := range vms {
 		if v == nil || v.tapName == "" {
 			continue
 		}
 		out = append(out, l2iso.Binding{Tap: v.tapName, IP: v.ip, MAC: v.mac})
 	}
+	for _, p := range held {
+		if _, tracked := vms[p.id]; tracked {
+			continue // adopted meanwhile: its entry above is the truth
+		}
+		out = append(out, l2iso.Binding{Tap: p.tap, IP: p.ip, MAC: p.mac})
+	}
+	vmsMu.Unlock()
 	return out
 }
 

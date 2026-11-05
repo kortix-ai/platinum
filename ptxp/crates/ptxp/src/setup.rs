@@ -467,6 +467,8 @@ pub async fn ensure_and_record(ctx: &Ctx, b: &DevBox) {
         Ok(BoxUpdate::Installed { from, to }) => {
             ptxp_link::daemon::log(&format!("{}: ptxp {from} → {to} (running sessions keep theirs; new windows get it)", b.name));
             let _ = std::fs::write(box_build_file(&b.name), format!("{to}\n"));
+            // Its link agent too (right after this daemon started; else when it is idle).
+            ptxp_link::daemon::box_build_installed();
             ev = ev.attr("from", from).attr("to", to);
         }
         Err(e) => {

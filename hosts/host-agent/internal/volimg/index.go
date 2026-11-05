@@ -326,6 +326,49 @@ func (x *Index) children(ctx context.Context, dir, after string, limit int, befo
 	}
 }
 
+// childPages lists the pages a listing of dir's children (children) is
+// likely to read, ascending. A listing seeks past each child's subtree, so it
+// reads the page the dir starts in, the pages direct children are in, and the
+// two pages around each subtree's end; a page that starts and ends inside one
+// child's subtree, with the pages on both sides in it too, is never read.
+// Page first keys are all it takes, so the plan costs no read. It is a hint
+// for a read-ahead: a page it misses the listing reads itself.
+func (x *Index) childPages(dir string) []int {
+	first := x.pageOf(childPrefix(dir))
+	if first < 0 {
+		return nil
+	}
+	prefix := childPrefix(dir)
+	pages := x.Root.Pages
+	// below names the child whose subtree key is in, "" for the dir's direct
+	// children and for keys outside the dir.
+	below := func(key string) string {
+		if !strings.HasPrefix(key, prefix) {
+			return ""
+		}
+		rest := key[len(prefix):]
+		if k := strings.IndexByte(rest, '/'); k >= 0 {
+			return rest[:k]
+		}
+		return ""
+	}
+	var out []int
+	for p := first; p < len(pages); p++ {
+		key := pages[p].FirstKey
+		if p > first && key > prefix && !strings.HasPrefix(key, prefix) {
+			// The page after the dir's last: the listing reads it to see
+			// where the dir ends.
+			out = append(out, p)
+			break
+		}
+		if c := below(key); c != "" && p > first && p+1 < len(pages) && below(pages[p-1].FirstKey) == c && below(pages[p+1].FirstKey) == c {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // Walk visits dir itself (when present) and every descendant in path order.
 // Returning false from fn stops the walk.
 func (x *Index) Walk(ctx context.Context, dir string, fn func(*Entry) bool) error {

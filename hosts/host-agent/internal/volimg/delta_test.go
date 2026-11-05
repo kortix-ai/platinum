@@ -41,6 +41,8 @@ type deltaRig struct {
 	// checkFullDiff also diffs every commit's image in full and requires
 	// an index equal to a full walk.
 	checkFullDiff bool
+	// wrap, when set, wraps the image a read-only open reads through.
+	wrap func(ImageIO) ImageIO
 }
 
 func newDeltaRig(t *testing.T) *deltaRig { return newDeltaRigSized(t, 64<<20, 0) }
@@ -124,7 +126,11 @@ func (r *deltaRig) commitID() string {
 
 func (r *deltaRig) open(rw bool) *Volfs {
 	r.t.Helper()
-	fs, err := StartVolfs(r.ctx, VolfsOptions{Helper: r.helper, RW: rw}, fileIO{r.f})
+	var io ImageIO = fileIO{r.f}
+	if r.wrap != nil && !rw {
+		io = r.wrap(io)
+	}
+	fs, err := StartVolfs(r.ctx, VolfsOptions{Helper: r.helper, RW: rw}, io)
 	r.must(err)
 	return fs
 }

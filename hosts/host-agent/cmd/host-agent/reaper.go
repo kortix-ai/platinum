@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
 	"os"
 	"os/exec"
@@ -428,6 +429,7 @@ func sweepUnusedTemplateRootfs() {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		cas.RemoveTemplateSeed(rootfsPath)
 		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s last-touched=%s (>%dh) → rootfs.ext4 removed (chunks kept for re-materialize)",

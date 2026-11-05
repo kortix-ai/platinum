@@ -566,6 +566,13 @@ func runSnapshotStartLifecycleBy(
 	if running != nil {
 		return snapshotStartLifecycleResult{IP: running.ip, AlreadyRunning: true, Restore: startRestoreRunning, release: unlock}, nil
 	}
+	// A create of this sandbox claimed it under this same fence and has not
+	// installed its VM yet (create_admit.go). Resuming now would put a second
+	// hypervisor on the jail the create is building.
+	if createInFlight(sandboxID) {
+		unlock()
+		return snapshotStartLifecycleResult{}, errors.New("a create of this sandbox is still running on this host")
+	}
 	if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
 		unlock()
 		return snapshotStartLifecycleResult{}, errors.New("cloud-hypervisor already exists without a recovered VM entry")

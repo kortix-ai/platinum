@@ -96,7 +96,15 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 				if b.IsZero() {
 					return nil, nil
 				}
-				rec, err := c.st.GetRecipe(ctx, r.Org, b.String())
+				// Fresh from the store, never from a recipe cache: the planner
+				// copies this recipe's chunk references into the new one.
+				var rec *volimg.Recipe
+				var err error
+				if fs, ok := c.st.(volimg.FreshRecipeStore); ok {
+					rec, err = fs.GetRecipeFresh(ctx, r.Org, b.String())
+				} else {
+					rec, err = c.st.GetRecipe(ctx, r.Org, b.String())
+				}
 				if err != nil {
 					if !errors.Is(err, volimg.ErrNotFound) {
 						// Only dedup is lost: the block's unchanged units are

@@ -644,7 +644,12 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return nil
 	}
 
-	for _, w := range writes {
+	for i, w := range writes {
+		if i%1024 == 1023 {
+			// A long plan over warm pages makes no storage request: its
+			// steps are progress too (a merge's lease, volgw/lease.go).
+			Progressed(ctx)
+		}
 		p := pre(w.Path)
 		plan.key = w.Path
 		if o.own(w.M.Vid) {

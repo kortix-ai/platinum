@@ -190,7 +190,14 @@ describe('a relocated memory resume keeps the copy it left', () => {
     expect(await keepableJailDirs([id], src)).toContain(id);
     expect(await keepableJailDirs([id], tgt)).not.toContain(id);
     for (const h of [src, tgt]) expect(await ops(h)).not.toContain('sandbox.delete_dir');
-    const [ev] = await pg!`SELECT kind, severity FROM host_events WHERE sandbox_id = ${id} AND kind = 'resume_returned_to_origin'`;
+    // recordHostEvent is fire-and-forget by design: the row lands after the
+    // completion has answered, so poll for it (staging deploy 41947675640 read
+    // it too early and found nothing).
+    let ev: any;
+    for (let i = 0; i < 80 && !ev; i++) {
+      [ev] = await pg!`SELECT kind, severity FROM host_events WHERE sandbox_id = ${id} AND kind = 'resume_returned_to_origin'` as any[];
+      if (!ev) await new Promise((r) => setTimeout(r, 25));
+    }
     expect(ev).toMatchObject({ severity: 'warn' });
   });
 

@@ -29,12 +29,18 @@ type Config struct {
 	DataDir    string // /var/platinum/data/vol (overlays, state)
 	L1Dir      string // /var/platinum/data/vol-blocks
 	L1MaxBytes int64
-	Store      BlockStore
-	Objects    ObjectStore
-	CP         CPClient
-	Guest      Guest // used by background commits
-	L2         L2    // optional; used per mount when policy.l2 is set
-	Index      IndexBuilder
+	// L1MaxFn, when set, derives the L1 limit instead of L1MaxBytes: it is
+	// asked every 30 s, once the start scan has run, with the cache's current
+	// size (first: this is the first answer). Until then the cache is unbounded.
+	L1MaxFn func(l1Bytes int64, first bool) int64
+	// L1EvictPassBytes, when set, caps the bytes one size-triggered eviction frees.
+	L1EvictPassBytes int64
+	Store            BlockStore
+	Objects          ObjectStore
+	CP               CPClient
+	Guest            Guest // used by background commits
+	L2               L2    // optional; used per mount when policy.l2 is set
+	Index            IndexBuilder
 	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
 	// such a mount commits whole blocks, which its volume reads as well.
 	Chunks ChunkWriter
@@ -273,10 +279,15 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	// Blocks a fast-ack commit acknowledged before their S3 PUT are pinned
 	// in L1 before the cache's first eviction can run.
-	l1, err := newL1(cfg.L1Dir, cfg.L1MaxBytes, pendingPins(cfg.DataDir))
+	maxBytes := cfg.L1MaxBytes
+	if cfg.L1MaxFn != nil {
+		maxBytes = 0
+	}
+	l1, err := newL1(cfg.L1Dir, maxBytes, pendingPins(cfg.DataDir))
 	if err != nil {
 		return nil, err
 	}
+	l1.passMax.Store(cfg.L1EvictPassBytes)
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
 		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
@@ -293,6 +304,10 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	go d.requeueMetaFlush()
 	d.wb = newWriteBehind(d)
+	go d.mapGCLoop()
+	if cfg.L1MaxFn != nil {
+		go l1.deriveMaxLoop(d.ctx, cfg.L1MaxFn)
+	}
 	return d, nil
 }
 
@@ -609,6 +624,11 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	if d.packed(spec.Policy.Format) {
 		go d.warmLocators(m.org(), m.ls.Load().base)
 	}
+	// Only a new mount's start is warmed: a reopened or recovered mount's
+	// reads are already warm, in its L1 and the recipe cache.
+	if serr != nil && spec.Policy.Format == FormatChunked && !spec.Root {
+		go d.warmRecipes(m.org(), m.key(), m.ls.Load().base, m.stopCh)
+	}
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
 		go d.prewarmOpened(spec.VolMount)
 	}
@@ -743,13 +763,50 @@ func validID(id string) error {
 	return nil
 }
 
+// mountParentMu orders the making of a generation's directory,
+// mounts/<id>/g<N>, against the removal of an empty mounts/<id> (an earlier
+// generation's retire, the unrecovered-mount reaper, Recover's sweep). Without
+// it a removal can land between MkdirAll making (or finding) the parent and
+// making g<N>, and the mkdir fails ENOENT: CI 2026-11-04,
+// TestFreshOpenOutlivingItsCallerIsPublished, "mkdir .../mounts/vm_rt/g3: no
+// such file or directory".
+//
+// A retry loop does not close that window (#2706 retried 50 times and still
+// lost, CI 41918407815): Linux marks a directory being removed dead before it
+// unhashes its name, so for that stretch stat still finds the parent while
+// mkdir inside it fails ENOENT, and the retries can all land inside one
+// removal. Holding an fd to the parent does not help either: rmdir takes an
+// empty directory whatever has it open, and mkdirat in it then fails the same.
+// Taking the parent's removal and the child's creation under one lock does:
+// each runs whole, so the mkdir sees either a live parent or none (and makes
+// it). Both are a few syscalls; one lock for the daemon is enough.
+var mountParentMu sync.Mutex
+
+// mkdirGeneration makes a generation's directory, mounts/<id>/g<N>, and its
+// parent if needed. See mountParentMu.
+func mkdirGeneration(dir string) error {
+	mountParentMu.Lock()
+	defer mountParentMu.Unlock()
+	return os.MkdirAll(dir, 0o700)
+}
+
+// removeMountParentIfEmpty removes mounts/<id> when no generation is left in
+// it (rmdir takes only an empty directory). See mountParentMu.
+func removeMountParentIfEmpty(parent string) {
+	mountParentMu.Lock()
+	defer mountParentMu.Unlock()
+	if err := unix.Rmdir(parent); err != nil && !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.ENOENT) {
+		log.Printf("[vold] remove empty mount dir %s: %v", parent, err)
+	}
+}
+
 // create builds fresh state for a mount from its commit.
 func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount, error) {
 	img, desc, err := d.loadImage(ctx, spec.OrgID, spec.VolumeID, spec.Commit)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
 	}
 	m := d.newMount(dir)
@@ -760,6 +817,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		BaseCommitID: spec.Commit.CommitID, BaseRef: spec.Commit, NextEpoch: 1, DevID: -1, BootID: d.bootID,
 		LocalWrites: spec.ReadOnly && spec.View, Drive: !spec.ReadOnly && spec.Drive && !spec.Root,
 	}
+	policyApplied(spec.Policy)
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID
 	}
@@ -791,6 +849,12 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if err := m.saveState(); err != nil {
 		m.closeFiles()
 		return nil, err
+	}
+	if spec.Replay != nil {
+		if _, err := m.replayLostGeneration(ctx, spec.Replay); err != nil {
+			m.closeFiles()
+			return nil, err
+		}
 	}
 	return m, nil
 }
@@ -971,7 +1035,10 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 	m.adoptSegments(desc)
 	var wg sync.WaitGroup
 	errs := make(chan error, len(desc.Segments))
-	sem := make(chan struct{}, 16)
+	// One wave for a 100 GiB image (25 segments of 4 GiB); 16 lanes took two,
+	// a second S3 round trip on a cold open. Each GET still takes a host-wide
+	// slot of the store, so concurrent opens do not widen the total.
+	sem := make(chan struct{}, 32)
 	for i, s := range desc.Segments {
 		if s == nil {
 			continue
@@ -1321,9 +1388,7 @@ func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 	}
 	wg.Wait()
 	for _, id := range ids {
-		if rest, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts", id.Name())); len(rest) == 0 {
-			_ = os.Remove(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
-		}
+		removeMountParentIfEmpty(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
 	return out, nil
@@ -1379,7 +1444,7 @@ func (d *Daemon) retireUnrecovered(dir string) {
 	}
 	log.Printf("[vold] %s/g%d: unrecovered mount retired", st.MountID, st.Generation)
 	_ = os.RemoveAll(dir)
-	_ = os.Remove(filepath.Dir(dir)) // only if empty
+	removeMountParentIfEmpty(filepath.Dir(dir))
 }
 
 func (d *Daemon) recoverOne(dir string) (*Mount, error) {

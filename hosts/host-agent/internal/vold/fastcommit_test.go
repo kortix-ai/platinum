@@ -173,6 +173,7 @@ func newFastMount(t *testing.T, size int64, inline bool) (*Mount, *fastCP, *memO
 	}
 	m.st.VolumeID = "vol_fast"
 	m.st.Policy.InlineMeta = inline
+	m.st.Policy.ZstdBody = inline
 	t.Cleanup(func() { stopLoopForCleanup(t, m) }) // before the temp dir goes
 	return m, cp, objs
 }
@@ -232,6 +233,9 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	}
 	if kinds[MetaImage] != 1 || kinds[MetaIndex] != 1 || kinds[MetaMaps] != 1 || kinds[MetaIdx] != 1 {
 		t.Fatalf("inline metadata kinds: %v", kinds)
+	}
+	if !req.Zstd {
+		t.Fatal("the commit request does not carry the policy's zstdBody")
 	}
 	if req.IntentID != "" || cp.intents != 0 {
 		t.Fatalf("a small inline commit opened an intent (%q, %d)", req.IntentID, cp.intents)
