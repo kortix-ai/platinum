@@ -83,10 +83,12 @@ export function recipePacksRaw(raw: Uint8Array): Buffer {
 
 /**
  * A format 2 recipe's packs (as recipePacksRaw) and its chunks, each as a
- * 36-byte record: u32 raw length, then the chunk's sha. After the pack table:
- * u32 nChunks, then per chunk sha(32) pack(u32) off(u64) stored(u32)
+ * 40-byte record: u32 raw length, u32 the chunk's share of its frame's stored
+ * bytes (stored x raw / frameRaw), then the chunk's sha. After the pack
+ * table: u32 nChunks, then per chunk sha(32) pack(u32) off(u64) stored(u32)
  * frameRaw(u32) at(u32) raw(u32) (volimg EncodeRecipe).
  */
+export const CHUNK_REC = 40;
 export function recipeRefsRaw(raw: Uint8Array): { packs: Buffer; chunks: Buffer } {
   const buf = Buffer.from(decodeEnvelope(raw));
   const packs = recipePacksRaw(buf);
@@ -95,10 +97,17 @@ export function recipeRefsRaw(raw: Uint8Array): { packs: Buffer; chunks: Buffer 
   const n = buf.readUInt32LE(at);
   at += 4;
   if (n > 4096 || at + n * 60 > buf.length) throw new Error('recipe: truncated');
-  const chunks = Buffer.allocUnsafe(n * 36);
+  const chunks = Buffer.allocUnsafe(n * CHUNK_REC);
   for (let i = 0; i < n; i++, at += 60) {
-    chunks.writeUInt32LE(buf.readUInt32LE(at + 56), i * 36);
-    buf.copy(chunks, i * 36 + 4, at, at + 32);
+    const rawLen = buf.readUInt32LE(at + 56);
+    const stored = buf.readUInt32LE(at + 44);
+    const frameRaw = buf.readUInt32LE(at + 48);
+    // A chunk's frame is stored once however many chunks share it, so the
+    // chunk carries its share. A frame that does not parse counts as raw.
+    const share = frameRaw > 0 ? Math.min(Math.round((stored * rawLen) / frameRaw), rawLen) : rawLen;
+    chunks.writeUInt32LE(rawLen, i * CHUNK_REC);
+    chunks.writeUInt32LE(share, i * CHUNK_REC + 4);
+    buf.copy(chunks, i * CHUNK_REC + 8, at, at + 32);
   }
   return { packs, chunks };
 }

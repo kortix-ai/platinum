@@ -1626,7 +1626,7 @@ export interface components {
             templateId?: string;
             hostId?: string | null;
             /** @enum {string} */
-            state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "archived" | "failed-provision" | "failed-start" | "lost" | "deleted";
+            state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "restoring" | "migrating" | "archiving" | "archived" | "unarchiving" | "failed-provision" | "failed-start" | "lost" | "deleted";
             /** @enum {string} */
             type?: "persistent" | "ephemeral";
             region?: string | null;

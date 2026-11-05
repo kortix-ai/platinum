@@ -76,6 +76,8 @@ function recipe(pack: string, chunks: string[]) {
   chunks.forEach((c, i) => {
     const at = 48 + i * 60;
     b.write(c, at, 32, 'hex');
+    b.writeUInt32LE(Math.round(CHUNK * STORED), at + 44); // the frame's stored bytes (one chunk a frame)
+    b.writeUInt32LE(CHUNK, at + 48);
     b.writeUInt32LE(CHUNK, at + 56);
   });
   return new Uint8Array(b);
@@ -168,11 +170,13 @@ dbTest('the dedup ratio counts head bytes once, leaves out history, compression,
     FROM volumes WHERE org_id = ${org} AND deleted_at IS NULL AND swept_at IS NOT NULL`;
   // New: from the sweep's figure.
   const [row] = await pg`SELECT value FROM region_state WHERE key = ${sweepDedupKey(org)}`;
-  const d = row!.value as { own: { volumes: number; logical: number; raw: number }; all: { volumes: number; logical: number; raw: number }; sampleLevel: number };
+  const d = row!.value as { own: { volumes: number; logical: number; raw: number; stored: number }; all: { volumes: number; logical: number; raw: number; stored: number }; sampleLevel: number };
   // Not forks: A + B1..B3 + C's head. A's 16 chunks, one block of each B, C's head's 8 chunks.
-  expect(d.own).toEqual({ volumes: 5, logical: 15.5 * MiB, raw: 9 * MiB });
+  // Stored: each chunk's share of its frame (compression leaves STORED of a chunk).
+  const stored = (chunks: number) => chunks * Math.round(CHUNK * STORED);
+  expect(d.own).toEqual({ volumes: 5, logical: 15.5 * MiB, raw: 9 * MiB, stored: stored(36) });
   // With forks: F adds its 4.5 MiB of files and one block.
-  expect(d.all).toEqual({ volumes: 6, logical: 20 * MiB, raw: 10 * MiB });
+  expect(d.all).toEqual({ volumes: 6, logical: 20 * MiB, raw: 10 * MiB, stored: stored(40) });
   expect(d.sampleLevel).toBe(0);
 
   const { queryVolumes } = await import('../status');
@@ -183,6 +187,8 @@ dbTest('the dedup ratio counts head bytes once, leaves out history, compression,
   }
   console.log(`[dedup fixture] old ${Number(old!.ratio).toFixed(2)}x -> new ${v.dedup_ratio}x (with forks ${(d.all.logical / d.all.raw).toFixed(2)}x)`);
   expect(v.dedup_ratio).toBe(1.72);
+  // File bytes over their stored bytes: the same files, compression included.
+  expect(v.storage_ratio).toBe(Math.round((15.5 * MiB / stored(36)) * 100) / 100);
   // The old figure fell under the new one: C's history and format 1 drag it down.
   expect(Number(old!.ratio)).toBeLessThan(1.2);
 

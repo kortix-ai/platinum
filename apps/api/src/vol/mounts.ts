@@ -1624,6 +1624,8 @@ export type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
+  /** This control plane takes a POST vol/commits body sent as Content-Encoding: zstd (vol/commitBody.ts). A host that predates it ignores the field and sends plain. */
+  zstdBody?: boolean;
   /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
   syncBudgetMs?: number; maxDeferMs?: number;
   /** A writable drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts); a sub_path one from VOL_V_DRIVE_LOG_SUBDIR. */
@@ -1641,9 +1643,10 @@ export type VolPolicy = {
    * blocks are mostly recipes, so the host looks for a recipe first when it
    * reads one, and a host that writes them (volChunkV >= VOL_CHUNK_WRITE_V)
    * commits changed blocks as recipes of chunks deduplicated through the
-   * chunk catalog. Such a mount has no write-behind and no fast ack: both
-   * store whole blocks. A host that predates it reads and writes whole
-   * blocks, which a format 2 volume holds as well.
+   * chunk catalog. Such a mount has no write-behind (it stores whole
+   * blocks); fast ack acknowledges the commit before that chunk write, as
+   * for format 1. A host that predates it reads and writes whole blocks,
+   * which a format 2 volume holds as well.
    */
   format?: number;
   /**
@@ -1703,6 +1706,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     minIntervalMs,
     l2,
     fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
     policy.inlineMeta = true;
@@ -1712,8 +1716,17 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
   if (format >= VOL_FORMAT_CHUNKED && !root) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
+    // Idle-block write-behind stores whole blocks early, and a chunked
+    // volume's sweep keeps a whole block live beside the recipe the commit
+    // writes for it: format 2 has none. Its save instead follows format 1's
+    // fast ack: with the flag on (and the L2) a host at the capability
+    // acknowledges a commit once its changed blocks are on its NVMe and the
+    // L2, and the chunk write (claims, packs, recipes) goes behind, bounded
+    // per mount (vold chunkbehind.go). A host without it ignores fastAck on
+    // a chunked mount and commits as before. Format 3 stores whole blocks in
+    // packs with locators, and keeps neither.
     policy.writeBehind = false;
-    policy.fastAck = false;
+    if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).

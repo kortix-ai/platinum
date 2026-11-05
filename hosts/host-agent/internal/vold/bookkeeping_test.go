@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -353,5 +354,71 @@ func TestFirstWriteAfterIdleBookkeepingIsNotOld(t *testing.T) {
 	takeEpoch(t, m).cut = time.Now().Add(-90 * time.Second).UnixNano()
 	if s := m.lastErrText(); !strings.Contains(s, "a commit is in flight (uploading for 1m30s)") {
 		t.Fatalf("a commit in flight reads as %q", s)
+	}
+}
+
+// The prod cycle (EU, 2026-11-04, host-agent ab21c79c4): a data volume
+// written a little every 30-90 s under the default 60 s RPO. Each small
+// write joined the bookkeeping the last commit's thaw left in the active
+// epoch and read as unsaved since that thaw: vold.rpo_at_risk ("projected
+// 57s, 57344 dirty bytes"), the backpressure, then the cadence commit taken
+// crash-consistently ("unsaved for 3m10s, past the RPO's cut deadline of
+// 15s"), and the next one frozen again five seconds later. With the commit
+// loop looking at the bookkeeping, the write is as old as itself: the
+// cadence freezes and saves it, with no alert, no brake and no cut.
+func TestThawBookkeepingNeverCutsOrAlertsASmallWrite(t *testing.T) {
+	fz := journalUnits(t)["freeze"]
+	for _, idle := range []time.Duration{50 * time.Second, 3*time.Minute + 10*time.Second} {
+		t.Run("idle "+idle.String(), func(t *testing.T) {
+			m, cp, _ := newFastMount(t, 4232*BlockSize, true) // the fixture's journal is at 4224 MiB
+			g := &fakeGuest{caps: []string{GuestCap}}
+			m.d.setGuest(g)
+			m.caps.Store(&g.caps)
+			m.d.cfg.Journal = &replayStub{}
+			hostDrainBps.Store(0)
+			var mu sync.Mutex
+			var alerts []string
+			m.d.cfg.Alert = func(err error, tags map[string]string) {
+				mu.Lock()
+				alerts = append(alerts, tags["where"]+": "+err.Error())
+				mu.Unlock()
+			}
+			writeUnits(t, m, map[int64][]byte{0: fz.base})
+			if _, err := m.commitEpoch(context.Background(), takeEpoch(t, m)); err != nil {
+				t.Fatal(err)
+			}
+			n0 := len(submits(cp))
+			m.st.Policy.RpoTargetS = 60
+			m.st.Policy.BackgroundMs = 1000
+			m.startLoop()
+
+			// The last commit's thaw, idle ago; the box has written nothing since.
+			writeUnits(t, m, fz.units)
+			m.ls.Load().active.firstWrite.Store(time.Now().Add(-idle).UnixNano())
+			time.Sleep(300 * time.Millisecond)
+
+			// A small write (14 units, 57344 bytes), saved by the cadence a
+			// second later; the RPO check looks ten times before that.
+			small := map[int64][]byte{}
+			for u := int64(5000); u < 5014; u++ {
+				small[u] = bytes.Repeat([]byte{'w'}, UnitSize)
+			}
+			writeUnits(t, m, small)
+			reqs := awaitSubmit(func() []CommitReq { return submits(cp)[n0:] })
+			if len(reqs) != 1 {
+				t.Fatalf("%d commits of the small write, want 1", len(reqs))
+			}
+			if reqs[0].Stats.CrashConsistent || m.rpoCuts.Load() != 0 {
+				t.Errorf("the small write was saved crash-consistently past the RPO's cut deadline (%d cuts)", m.rpoCuts.Load())
+			}
+			if g.freezes != 1 {
+				t.Errorf("%d freezes, want the cadence commit's one", g.freezes)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(alerts) != 0 {
+				t.Fatalf("a write seconds old raised RPO alerts: %q", alerts)
+			}
+		})
 	}
 }

@@ -390,6 +390,8 @@ type Mount struct {
 	// trace: the boot trace this mount records (boottrace.go).
 	trace bootTrace
 	wb    mountWB
+	// behind: this mount's acknowledged, unsaved format 2 bytes (chunkbehind.go).
+	behind behindGate
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -1077,6 +1079,12 @@ func (m *Mount) noteBaseRead(blk int64) {
 		r.high = to
 	}
 	r.mu.Unlock()
+	if from <= to {
+		if bb := m.d.batcher(m.st.Policy.Format, false); bb != nil {
+			m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1])
+			return
+		}
+	}
 	for b := from; b <= to; b++ {
 		sha := ls.base.Blocks[b]
 		if sha.IsZero() {

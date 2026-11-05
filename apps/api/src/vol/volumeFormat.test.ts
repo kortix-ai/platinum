@@ -66,6 +66,18 @@ describe('mountPolicy and format 3', () => {
     expect(p.writeBehind).toBe(false);
     expect(p.fastAck).toBe(false);
   });
+  test('fast ack follows the operator flag and the L2 for format 2, never for format 3', async () => {
+    await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
+    const f2 = mountPolicy(ORG, 12, false, 2);
+    expect(f2.format).toBe(2);
+    expect(f2.fastAck).toBe(true);
+    expect(f2.writeBehind).toBe(false);
+    expect(mountPolicy(ORG, 12, false, 1).fastAck).toBe(true);
+    expect(mountPolicy(ORG, 12, false, 3).fastAck).toBe(false);
+    await seed([{ key: K.VOL_FAST_COMMIT_ACK, value: true }]);
+    expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(false);
+    await seed([]);
+  });
   test('format 2 stays 2; a root disk gets no format', async () => {
     await seed([]);
     expect(mountPolicy(ORG, 12, false, 2).format).toBe(2);

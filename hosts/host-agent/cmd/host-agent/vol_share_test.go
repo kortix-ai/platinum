@@ -297,7 +297,7 @@ func TestVolShareMovedImageRemountsPromptly(t *testing.T) {
 	}
 	volReportFn = func(context.Context, string, vold.MountReport) error { return nil }
 	t0 := time.Now()
-	volAfterRestore("sbx_A", snap)
+	volAfterRestore("sbx_A", snap, false)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		mu.Lock()

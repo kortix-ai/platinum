@@ -976,7 +976,7 @@ const PAST_PURGE_DAYS = sql`(
 
 /** Past retention: past 30 days, and past 90 when the exemption covers the row.
  *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
- *  half-written backup or snap ref, and the old CASE sent a NULL to its ELSE
+ *  half-written snap ref, and the old CASE sent a NULL to its ELSE
  *  (30 days). Plain NOT would hold those rows to 90 days. */
 const PURGE_ELIGIBLE = sql`(
   ${PAST_PURGE_DAYS}
@@ -2106,26 +2106,15 @@ async function cycle(): Promise<void> {
   // See reconcileStalledTemplateBuilds() (bottom of file) for the full writeup.
   await reconcileStalledTemplateBuilds();
 
-  // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
-  // data path). The DB integrity migration scrubbed existing ones; this
-  // catches future drift so the count stays at 0 instead of growing.
-  // pg_stat_statements showed this query as the #1 by total exec time
-  // (56 ms × every 10 s cycle = 5 % of one core burned). Two fixes:
-  //   (a) Only check commands created in the last 7 days (older ones
-  //       were validated by a prior sweep and host_commands TTL purges
-  //       finalised ones at >7 d anyway).
-  //   (b) Only run every 30th cycle (~5 min). Ghost commands are a
-  //       legacy-drift safety net, not a hot path.
+  // 3.2) Reap ghost host_commands: their sandbox row was hard-deleted (the
+  // tombstone purge, the failed-start reapers). Every 30th cycle (~5 min).
+  // Each pass reads only the deletion ledger since the last one; the full
+  // 7-day scan runs on a process's first pass and once a day (ghostCommands.ts).
   if ((phantomTickCounter % 30) === 0) {
-    const ghosts = await db.execute(sql`
-      DELETE FROM ${hostCommands} c
-       WHERE c.sandbox_id IS NOT NULL
-         AND c.created_at > NOW() - INTERVAL '7 days'
-         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = c.sandbox_id)
-       RETURNING c.id
-    `);
-    if ((ghosts as any[]).length) {
-      console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+    const { reapGhostCommands } = await import('./ghostCommands');
+    const ghosts = await reapGhostCommands();
+    if (ghosts.deleted) {
+      console.log(`[reconciler] deleted ${ghosts.deleted} ghost host_commands (${ghosts.full ? 'full scan' : 'since the last pass'})`);
     }
   }
 
@@ -2315,23 +2304,9 @@ async function cycle(): Promise<void> {
       }
     }
 
-    // templates: hard-delete rows in state='deprecated' once zero sandboxes
-    // (live OR soft-deleted) reference them. By the time the sandbox purge
-    // above has drained, mock/inline/old-version templates have no FK refs
-    // left and can be dropped — keeping them around is just admin-view
-    // clutter and confusing for operators picking a template. On-disk
-    // rootfs.ext4 files stay until an operator runs the cleanup script;
-    // we don't auto-rm them from a reconciler because the wrong delete is
-    // unrecoverable.
-    const reapedTpls = await dbGlobal.execute(sql`
-      DELETE FROM templates t
-       WHERE t.state = 'deprecated'
-         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)
-       RETURNING id
-    `);
-    if ((reapedTpls as any[]).length > 0) {
-      console.log(`[reconciler] purged ${(reapedTpls as any[]).length} deprecated templates (0 sandbox refs)`);
-    }
+    // templates: hard-delete deprecated rows no sandbox references — hourly,
+    // on the control pool (deprecatedTemplatePurge.ts).
+    await (await import('./deprecatedTemplatePurge')).purgeDeprecatedTemplates();
   }
 
   // 3.5) Auto-lifecycle enforcement.
@@ -2467,17 +2442,23 @@ async function cycle(): Promise<void> {
   if ((vmPressureRows as any[]).length) {
     const { recordHostEvent } = await import('./hostEvents');
     const { freeTempSpaceInvm } = await import('./invmAgent');
+    const { vmHealStateFor, VM_HEAL_ERROR_STREAK } = await import('./vmDiskHeal');
     for (const r of (vmPressureRows as any[])) {
       const used = r.used_pct as number;
       const critical = used >= vmCritPct;
       // dedupeWithinMinutes=60: each band only emits once per hour per
-      // sandbox so a long-stuck guest doesn't bury the events feed.
+      // sandbox so a long-stuck guest doesn't bury the events feed. The row
+      // stays hourly; at critical the ERROR stops once the self-heal has
+      // freed nothing twice running (the disk is the tenant's own data), and
+      // the heal itself backs off (vmDiskHeal.ts).
+      const heal = critical ? await vmHealStateFor(r.id) : { streak: 0, waitMin: 60 };
+      const exhausted = heal.streak >= VM_HEAL_ERROR_STREAK;
       recordHostEvent({
         hostId: r.host_id,
         sandboxId: r.id,
         kind: 'vm_disk_pressure',
-        severity: critical ? 'error' : 'warn',
-        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}`,
+        severity: critical && !exhausted ? 'error' : 'warn',
+        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}${exhausted ? ', self-heal frees nothing' : ''}`,
         context: { usedPct: used, availBytes: r.avail_bytes, threshold: critical ? vmCritPct : vmWarnPct },
         dedupeWithinMinutes: 60,
       });
@@ -2489,7 +2470,7 @@ async function cycle(): Promise<void> {
         const recent = await db.execute(sql`
           SELECT 1 FROM host_events
            WHERE sandbox_id = ${r.id} AND kind = 'vm_disk_freed'
-             AND ts > NOW() - INTERVAL '1 hour' LIMIT 1
+             AND ts > NOW() - make_interval(mins => ${heal.waitMin}) LIMIT 1
         `);
         if (!(recent as any[]).length) {
           try {
@@ -4196,7 +4177,8 @@ export async function restorePhantomReaped(): Promise<void> {
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
-       AND s.backup_state = 'completed'
+       -- The key alone: it is written only by a completed backup, while
+       -- backup_state is the latest attempt's (destruction.ts).
        AND s.backup_s3_key IS NOT NULL
        AND s.last_backup_at IS NOT NULL
        -- The marks that mean "we freed the resource on suspicion" — one shared
@@ -5965,9 +5947,11 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
 //       inflightBuilders set from the dead process is gone too, so the
 //       new CP's reconciler safely sweeps.
 // Active builds in *this* process are excluded via inflightBuilders so we
-// don't race a healthy build during the microsecond gap between its two
-// cmd enqueues.
-async function reconcileSnapshotBuilderRows(): Promise<void> {
+// don't race a healthy build during the gap between its two cmd enqueues;
+// builds driven by ANY process are excluded by their metadata.builderAliveAt
+// heartbeat (seedBaker.ts stampBuilderAlive), which stops when that process
+// dies. 90 s = three missed BUILDER_HEARTBEAT_MS beats.
+export async function reconcileSnapshotBuilderRows(): Promise<void> {
   const active = [...inflightBuilders];
   const activeArr = active.length ? `{${active.join(',')}}` : '{}';
   // DESTROY(reconciler-snapshot-builder): scoped to snapshotBuilder='true' — a
@@ -5981,6 +5965,7 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND s.id <> ALL(${activeArr}::text[])
+       AND COALESCE((s.metadata->>'builderAliveAt')::timestamptz < NOW() - INTERVAL '90 seconds', true)
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} hc
           WHERE hc.sandbox_id = s.id

@@ -19,6 +19,7 @@ import { toast } from '@/lib/toast';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
@@ -94,11 +95,7 @@ const clearToken = () => { try { localStorage.removeItem('pt_org_token'); } catc
 const API = ''; // same-origin
 // Closed-beta access requests from the sign-in screen.
 const ACCESS_MAILTO = `mailto:marko@kortix.ai?subject=${encodeURIComponent('Platinum access request')}`;
-const stateColour = (s) => ({
-  running: 'b-run', creating: 'b-stop', starting: 'b-stop', stopping: 'b-stop',
-  stopped: 'b-mut', archived: 'b-arch', archiving: 'b-arch', unarchiving: 'b-arch',
-  'failed-start': 'b-err', failed: 'b-err', error: 'b-err',
-}[s] || 'b-mut');
+const stateColour = stateBadgeClass;
 
 function fmtBytes(n) {
   if (!n && n !== 0) return '';
@@ -2417,14 +2414,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // state transition (running → stopping → stopped) is host-driven and
     // takes 1-3s. The previous "pause ok" toast confused users into thinking
     // it had already paused while the row still showed "running".
-    const transitionVerb = { pause: 'pausing', resume: 'resuming', fork: 'forking', archive: 'archiving' }[op] ?? op;
+    const transitionVerb = { pause: 'pausing', resume: 'resuming', start: 'starting', fork: 'forking', archive: 'archiving' }[op] ?? op;
     try {
       await api.post(`/v1/sandboxes/${id}/${op}`, body);
       toast.success(`${transitionVerb} ${id.slice(0, 18)}…`);
       // Optimistically mark the row in a transition state so the badge updates
       // before the next 4 s poll tick. refresh() right after picks up reality.
       setData(d => ({ ...d, rows: d.rows.map(s => s.id === id
-        ? { ...s, state: op === 'pause' ? 'stopping' : op === 'resume' ? 'starting' : s.state }
+        ? { ...s, state: op === 'pause' ? 'stopping' : (op === 'resume' || op === 'start') ? 'starting' : s.state }
         : s) }));
       await refresh();
     } catch { /* toasted */ }
@@ -2509,7 +2506,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   };
 
   // State filter dropdown — common states; "all" first.
-  const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived', 'archiving'];
+  const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'resuming', 'restoring', 'stopping', 'migrating', 'archiving', 'archived', 'unarchiving', 'failed-start', 'lost'];
 
   // Per-sandbox modals
   const [portsFor, setPortsFor] = useState(null);
@@ -2713,7 +2710,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     // never shifts; terminal is disabled until the box is running.
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
-                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, 'resume') }),
+                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, s.state === 'archived' ? 'start' : 'resume') }),
                     // A cell has no terminal (501 by the runtime gate): its action is the log
                     // read, which opens the drawer on Logs — readable stopped or running.
                     (s.runtime === 'cell')
@@ -2956,10 +2953,11 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     // competing with Stop. Delete lives in the Settings tab's Danger zone.
     h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
       h('span', { className: 'flex items-center gap-2 text-[13px]' },
-        h('span', { className: 'w-2 h-2 rounded-full ' + ({ running: 'bg-emerald-500', stopped: 'bg-zinc-500', starting: 'bg-amber-500', stopping: 'bg-amber-500', restoring: 'bg-amber-500', archived: 'bg-zinc-600', error: 'bg-red-500', failed_start: 'bg-red-500' }[s.state] || 'bg-zinc-500') }),
+        h('span', { className: 'w-2 h-2 rounded-full ' + stateDotColour(s.state) }),
         h('span', { className: 'text-zinc-200 capitalize' }, (s.state || 'unknown').replace(/_/g, ' ')),
       ),
       stopped && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
+      s.state === 'archived' && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'start') }, 'Start'),
       running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement

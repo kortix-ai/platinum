@@ -191,3 +191,28 @@ func TestS3StoreClaimOfChunkedBlock(t *testing.T) {
 		t.Fatalf("claim stored no format 1 copy: %v", err)
 	}
 }
+
+// A block a format 2 commit acknowledged before its chunk write is on the
+// writer and the L2, then lands as a recipe: a reader waiting on it through
+// the fallback picks up the recipe when it appears, not only a whole block.
+func TestS3StoreWaitsForARecipeToLand(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newFakeStore(t)
+	org := uniqueOrg(t)
+	r := rand.New(rand.NewPCG(41, 42))
+	rec, bodies, block := randomRecipe(t, r, 2)
+	sha := Sum(block).String()
+	go func() {
+		time.Sleep(700 * time.Millisecond)
+		for _, b := range bodies {
+			_ = st.PutPack(ctx, org, Sum(b), b)
+		}
+		_ = st.PutRecipe(ctx, org, sha, rec)
+	}()
+	reader := NewS3Store(S3Config{Client: st.mc, Bucket: "bkt", Root: "vol", Parallelism: 4, BlockCache: -1})
+	reader.SetBlockFallback(func(context.Context, string, string) ([]byte, error) { return nil, ErrNotFound })
+	got, err := reader.Get(WithFormat(ctx, FormatChunked), org, sha)
+	if err != nil || !bytes.Equal(got, block) {
+		t.Fatalf("a block whose recipe landed while the reader waited: %v", err)
+	}
+}

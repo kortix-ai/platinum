@@ -125,7 +125,7 @@ test('fmtRatio: any value is shown, small ones with two decimals', () => {
 
 test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; none → no section', () => {
   const metric = (key: string, name: string, median_s: number | null) => ({ key, name, median_s, series: [] });
-  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 0.39 };
+  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 0.39, storage_ratio: null };
   const html = renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes });
   expect(html).toContain('Volumes · last 7 days');
   expect(html).toContain('<b>210ms</b><small> median</small>');

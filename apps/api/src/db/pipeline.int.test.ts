@@ -9,6 +9,7 @@ import { integer, pgTable, text } from 'drizzle-orm/pg-core';
 import { dbTest, DB_READY } from '../test/integration';
 import { url } from './client';
 import { inOrder } from './pipeline';
+import { withPreparedStatements } from './prepare';
 
 const probe = pgTable('pipeline_order_probe', { id: integer('id').primaryKey(), stepName: text('step_name').notNull(), at: integer('at').notNull() });
 
@@ -21,7 +22,7 @@ let db: ReturnType<typeof drizzle>;
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = postgres(url, { max: 1, prepare: true, onnotice() {}, debug: (_c: number, q: string) => { wire.push(q); } });
-  db = drizzle(pg);
+  db = drizzle(withPreparedStatements(pg, true));
   await pg`create table if not exists pipeline_order_probe (id int primary key, step_name text not null, at int not null)`;
   await pg`create sequence if not exists pipeline_order_seq`;
   await pg`truncate pipeline_order_probe`;

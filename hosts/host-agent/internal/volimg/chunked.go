@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Volume format 2: chunked block storage.
@@ -365,7 +367,10 @@ func (p *PackBuilder) Count() int { return len(p.entries) }
 // body, its sha and every chunk's ref in it.
 //
 //	frames · "PTPF" · u16 version=1 · u16 flags · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
-func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
+func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) { return p.FinishAt(frameLevelTail) }
+
+// FinishAt is Finish compressing the frames at a zstd level (see packLevel).
+func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef) {
 	p.seal()
 	type sealed struct {
 		off      uint64
@@ -375,7 +380,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	var body []byte
 	fr := make([]sealed, len(p.frames))
 	for i, f := range p.frames {
-		enc := Encode(f)
+		enc := EncodeFrame(f, level)
 		fr[i] = sealed{off: uint64(len(body)), stored: uint32(len(enc)), frameRaw: uint32(len(f))}
 		body = append(body, enc...)
 	}
@@ -489,10 +494,18 @@ type packRange struct {
 }
 
 // Coalescing bounds for chunk reads: frames of one pack closer than
-// coalesceGap are read in one request, up to coalesceMax bytes.
-const (
-	coalesceGap = 64 << 10
-	coalesceMax = 4 << 20
+// coalesceGap are read in one request, up to coalesceMax bytes. A gap is
+// worth reading through when its bytes cost less than a request's first-byte
+// wait (about 8 ms, or roughly 1 MiB at one stream's rate), so the gap is
+// well under that, and a range is large enough that the request's wait is a
+// small part of its time yet small enough that a batch still spreads over
+// many streams. They are variables only so a benchmark can sweep them.
+var (
+	coalesceGap uint64 = 512 << 10
+	coalesceMax uint64 = 12 << 20
+	// readWidth bounds the ranged GETs one ReadChunks has in flight. The
+	// store's request budget (fairSem) still bounds the host as a whole.
+	readWidth = 32
 )
 
 // planReads groups refs into ranged reads, pack by pack.

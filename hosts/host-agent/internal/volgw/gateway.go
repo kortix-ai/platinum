@@ -31,6 +31,9 @@ type Config struct {
 	ScratchLimit   int64  // copied-up bytes per mutation; default 2 GiB
 	SubdirMaxBytes int64  // default 10 GiB
 	CP             CPClient
+	// Catalog is the control plane's chunk catalog for one volume's writes
+	// (a conversion's); nil: chunks are deduplicated within the write only.
+	Catalog func(volumeID string) volimg.ChunkCatalog
 	// IndexCheckEvery: one drive merge in this many checks its indexes
 	// against full walks of their images (indexcheck.go); 0 is 32, below 0
 	// never. IndexCheckMaxEntries skips heads with more entries (0: 200k).

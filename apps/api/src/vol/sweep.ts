@@ -47,6 +47,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, mkdtemp, open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CHUNK_REC } from './format';
 import type { ObjKind } from './s3';
 import { captureMessage } from '../observability';
 
@@ -193,14 +194,17 @@ export type SweepOpts = {
 /**
  * The status page's dedup figure for one org, measured by a call's walk:
  * file bytes of live format 2 data volume heads ÷ the raw bytes those heads
- * reference, each distinct chunk (or whole block) once. History, compression,
- * map segments and index pages are left out. `own` counts volumes made
+ * reference, each distinct chunk (or whole block) once. History, map
+ * segments and index pages are left out. `stored` is the same bytes as they
+ * are stored: each chunk's share of its compressed frame (a whole block, its
+ * raw size), so file bytes ÷ stored is the end-to-end reduction, compression
+ * included; records written before it lack it. `own` counts volumes made
  * from scratch; `all` adds forks, which share their source's bytes by
  * construction (a fork of a fork too).
  */
 export type HeadDedup = {
-  own: { volumes: number; logical: number; raw: number };
-  all: { volumes: number; logical: number; raw: number };
+  own: { volumes: number; logical: number; raw: number; stored?: number };
+  all: { volumes: number; logical: number; raw: number; stored?: number };
   /** The chunk sample's level: raw counts 1 in 2^level distinct chunks, scaled up (0: exact). */
   sampleLevel: number;
   /** The run clock it was measured at. */
@@ -845,6 +849,8 @@ class ListCursor {
 
 /** A block a head reaches with no recipe is stored whole: its raw size. */
 const BLOCK_RAW = 1_048_576;
+/** The most a chunk's stored share can be in a HeadChunks entry: under 2^22, the most a chunk holds. */
+const STORED_SHARE_MAX = (1 << 22) - 1;
 /** Distinct chunks the dedup figure holds at once (about 30 MB). */
 const HEAD_CHUNKS_CAP = 1 << 18;
 /**
@@ -869,37 +875,49 @@ const REACH_VERSION_HEAD = 4;
  */
 export class HeadChunks {
   level = 0;
-  /** latin1 sha -> raw length * 2 + (1 when a non-fork head references it). */
+  /**
+   * latin1 sha -> ((raw length * 2^22 + stored share) * 2) + (1 when a
+   * non-fork head references it). A chunk is at most 4 MiB (2^22), and its
+   * stored share is clamped under 2^22, so the sum is exact in a double.
+   */
   private kept = new Map<string, number>();
   private top = (k: string) => ((k.charCodeAt(0) << 24) | (k.charCodeAt(1) << 16) | (k.charCodeAt(2) << 8) | k.charCodeAt(3)) >>> 0;
   private keeps = (top: number) => this.level === 0 || top >>> (32 - this.level) === 0;
-  /** `recs`: 36-byte records, u32 raw length then the sha (recipeRefsRaw). */
+  /** `recs`: CHUNK_REC-byte records: u32 raw length, u32 stored share, then the sha (recipeRefsRaw). */
   add(recs: Buffer, own: boolean): void {
-    for (let at = 0; at + 36 <= recs.length; at += 36) {
-      if (!this.keeps(recs.readUInt32BE(at + 4))) continue;
-      const k = recs.toString('latin1', at + 4, at + 36);
+    for (let at = 0; at + CHUNK_REC <= recs.length; at += CHUNK_REC) {
+      if (!this.keeps(recs.readUInt32BE(at + 8))) continue;
+      const k = recs.toString('latin1', at + 8, at + CHUNK_REC);
       const v = this.kept.get(k);
       const flag = own ? 1 : 0;
-      if (v === undefined) this.kept.set(k, recs.readUInt32LE(at) * 2 + flag);
-      else if (flag && !(v & 1)) this.kept.set(k, v + 1);
+      if (v === undefined) {
+        const stored = Math.min(recs.readUInt32LE(at + 4), STORED_SHARE_MAX);
+        this.kept.set(k, (recs.readUInt32LE(at) * (STORED_SHARE_MAX + 1) + stored) * 2 + flag);
+      } else if (flag && v % 2 === 0) this.kept.set(k, v + 1);
     }
     while (this.kept.size > HEAD_CHUNKS_CAP && this.level < 32) {
       this.level++;
       for (const k of this.kept.keys()) if (!this.keeps(this.top(k))) this.kept.delete(k);
     }
   }
-  /** Raw bytes, estimated past the cap: [non-fork heads, all heads]. */
-  raw(): [number, number] {
-    let own = 0;
-    let all = 0;
+  /** Raw and stored bytes, estimated past the cap: [non-fork heads, all heads] of each. */
+  totals(): { raw: [number, number]; stored: [number, number] } {
+    const raw: [number, number] = [0, 0];
+    const stored: [number, number] = [0, 0];
     for (const v of this.kept.values()) {
-      const raw = Math.floor(v / 2);
-      all += raw;
-      if (v & 1) own += raw;
+      const own = v % 2;
+      const q = (v - own) / 2;
+      const r = Math.floor(q / (STORED_SHARE_MAX + 1));
+      const s = q - r * (STORED_SHARE_MAX + 1);
+      raw[1] += r;
+      stored[1] += s;
+      if (own) { raw[0] += r; stored[0] += s; }
     }
     const scale = 2 ** this.level;
-    return [own * scale, all * scale];
+    return { raw: [raw[0] * scale, raw[1] * scale], stored: [stored[0] * scale, stored[1] * scale] };
   }
+  /** Raw bytes, estimated past the cap: [non-fork heads, all heads]. */
+  raw(): [number, number] { return this.totals().raw; }
 }
 
 /** What resolvePacks counts for the dedup figure: the heads' blocks (by partition) in, chunks and whole blocks out. */
@@ -1388,10 +1406,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       await resolvePacks(io, cblk, ages, toSpill, alive, par, (c) => { recipeReads += c.reads; recipeListed += c.listed; wholeBlocks += c.whole; }, tally?.failed ? null : tally);
       resolveMs = Date.now() - t0;
       if (tally && !tally.failed) {
-        const [own, all] = tally.chunks.raw();
+        const { raw: [own, all], stored: [ownStored, allStored] } = tally.chunks.totals();
+        // A block stored whole counts its raw size as stored: its object's size is not known here.
         heads = {
-          own: { ...headSum.own, raw: own + tally.whole[0] },
-          all: { ...headSum.all, raw: all + tally.whole[1] },
+          own: { ...headSum.own, raw: own + tally.whole[0], stored: ownStored + tally.whole[0] },
+          all: { ...headSum.all, raw: all + tally.whole[1], stored: allStored + tally.whole[1] },
           sampleLevel: tally.chunks.level,
           at: now,
         };
