@@ -355,19 +355,27 @@ const SANDBOX_INVENTORY_COLUMNS = {
  * statement timeout (503); at offset 5,000 the wide read was 1,666-2,429 ms
  * (3,915 buffers from disk), this shape 3.3 ms (5).
  */
-export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false) {
   const page = sqlExpr`(
     SELECT id FROM sandboxes WHERE ${where}
      ORDER BY created_at DESC, id DESC
      LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+  return connection.select(withTotal ? { ...SANDBOX_INVENTORY_COLUMNS, listTotal: listTotalColumn(where) } : SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
 
+/**
+ * The paginated list's total as a column of its page statement: an
+ * uncorrelated subquery, so Postgres runs it once (an InitPlan), and one
+ * statement is one snapshot, so the total and the rows agree without the
+ * repeatable-read transaction the two statements needed.
+ */
+const listTotalColumn = (where: SQL) => sqlExpr<number>`(SELECT count(*)::int FROM sandboxes WHERE ${where})`.mapWith(Number);
+
 /** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
-export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false) {
   const page = sqlExpr`(
     WITH child_keys AS MATERIALIZED (
       SELECT id, created_at FROM sandboxes WHERE ${where}
@@ -375,7 +383,7 @@ export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: S
     SELECT id FROM child_keys ORDER BY created_at DESC, id DESC
     LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+  return connection.select(withTotal ? { ...SANDBOX_INVENTORY_COLUMNS, listTotal: listTotalColumn(where) } : SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
@@ -5486,8 +5494,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
+    const childPage = !adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null';
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
-      const rows = await (!adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null'
+      const rows = await (childPage
         ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
         : sandboxPage(connection, where!, prefix, peers.length ? 0 : offset));
       const total = paginated
@@ -5495,28 +5504,46 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         : 0;
       return { rows, total };
     };
-    // One local MVCC snapshot: a concurrent create/delete cannot change the
-    // total after the rows were read. Release it before template/peer lookups.
-    const { rows, total: localTotal } = paginated
-      ? await db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' })
-      : await readLocalPage(db);
-    // Inline-resolve template name for the UI (avoids a separate round-trip per
-    // page render). One batched lookup covers the local page or regional prefix.
-    if (rows.length) {
-      const tplIds = [...new Set(rows.map(r => r.templateId).filter((v): v is string => !!v))];
-      if (tplIds.length) {
-        const tpls = await db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds));
-        const m = new Map(tpls.map(t => [t.id, t]));
-        for (const r of rows as any[]) {
-          const t = m.get(r.templateId);
-          r.templateName = t?.name ?? null;
-          // Not a response field: liveLimits below reads it and drops it.
-          r.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
-        }
+    // The page and its total in ONE statement: one snapshot, so a concurrent
+    // create/delete cannot make them disagree, and no transaction around them.
+    // As a repeatable-read transaction of two statements it was four round
+    // trips in a row (begin, page, count, commit); prod 2026-11-05, one org
+    // polling this list ~1/s answered p50 218 ms. A page past the end carries
+    // no row to read the total from: that one keeps the transaction.
+    const readPageWithTotal = async (): Promise<{ rows: any[]; total: number }> => {
+      const rows = await (childPage
+        ? sandboxChildPage(db, where!, prefix, peers.length ? 0 : offset, true)
+        : sandboxPage(db, where!, prefix, peers.length ? 0 : offset, true)) as any[];
+      if (!rows.length) return db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+      const total = Number(rows[0].listTotal);
+      for (const r of rows) delete r.listTotal;
+      return { rows, total };
+    };
+    const { rows, total: localTotal } = paginated ? await readPageWithTotal() : await readLocalPage(db);
+    // The page's lookups each read only the page's rows, so they go out
+    // together, one round trip instead of three in a row: the template name
+    // for the UI (one batched lookup for the local page or regional prefix),
+    // root_disk/work_disk/home_disk (vol/rootDisk.ts) and scratch_disk.
+    const tplIds = [...new Set((rows as any[]).map((r) => r.templateId).filter((v): v is string => !!v))];
+    const base = (rows as any[]).map(withPublicRegion) as any[];
+    const [tpls, rooted, scratched] = await Promise.all([
+      tplIds.length
+        ? db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds))
+        : Promise.resolve(null),
+      withRootDisks(base),
+      withScratchDisks(base),
+    ]);
+    const tplById = new Map((tpls ?? []).map((t) => [t.id, t]));
+    const out = rooted.map((r: any, i: number) => {
+      const row: any = { ...r, scratch_disk: scratched[i]!.scratch_disk };
+      if (tpls) {
+        const t = tplById.get(row.templateId);
+        row.templateName = t?.name ?? null;
+        // Not a response field: liveLimits below reads it and drops it.
+        row.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
       }
-    }
-    // root_disk: one batched lookup for the page (vol/rootDisk.ts).
-    const out = await withScratchDisks(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
+      return row;
+    });
     // live_resize: pure, from each row's own metadata (liveResize.ts), held to
     // what /resize would accept for it (liveLimits).
     { const { liveResizeView } = await import('../liveResize');

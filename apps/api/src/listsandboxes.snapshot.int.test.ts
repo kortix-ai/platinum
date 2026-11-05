@@ -17,14 +17,21 @@ const pageSchema = z.object({
 });
 let pg: Sql | undefined;
 let orgId = '', templateId = '', sandboxId = '';
-let armed = false, injections = 0;
+let armed = false, injections = 0, sawPage = false;
 let operation: 'delete' | 'insert' = 'delete';
 const loggerPrototype: Logger = NoopLogger.prototype;
 const originalLog = loggerPrototype.logQuery;
 
 // The logger changes only timing: both the route and the independent writer
-// execute real SQL. The synchronous child commits between row and count reads,
-// without sleeps, shared-table locks or mocked query results.
+// execute real SQL. The synchronous child commits between two of the route's
+// statements, without sleeps, shared-table locks or mocked query results.
+//
+// Deletion: right after the page statement, before whatever the route reads
+// next. The page carries its total in the same statement (one snapshot), so
+// the next statement is a page lookup; a route that counted in a statement of
+// its own, outside a snapshot, would count here and answer a total of 0 for a
+// page of 1. Insertion: before the count of an empty page (that one keeps its
+// repeatable-read transaction, so the count shares the page's snapshot).
 const writer = `import postgres from 'postgres';
 import { z } from 'zod';
 const env=z.object({DATABASE_URL:z.string().min(1),PAGINATION_TEST_ID:z.string().min(1),PAGINATION_TEST_DELETE:z.enum(['0','1'])}).parse(process.env);
@@ -46,7 +53,11 @@ beforeAll(async () => {
   templateId = await makeTemplate(pg);
   sandboxId = await makeSandbox(pg, { orgId, templateId });
   loggerPrototype.logQuery = function(query, params) {
-    if (armed && injections === 0 && /^select\s+count\(\*\)/i.test(query) && /\bfrom\s+"?sandboxes"?\b/i.test(query)) {
+    const isPage = /SELECT id FROM sandboxes WHERE/i.test(query);
+    const isCount = /^select\s+count\(\*\)/i.test(query) && /\bfrom\s+"?sandboxes"?\b/i.test(query);
+    const due = operation === 'insert' ? isCount : sawPage && !isPage;
+    if (isPage) sawPage = true;
+    if (armed && injections === 0 && due) {
       injections++;
       const child = Bun.spawnSync({
         cmd: [process.execPath, '-e', writer],
@@ -75,6 +86,7 @@ async function racedPage(action: 'delete' | 'insert') {
   operation = action;
   await pg`UPDATE sandboxes SET deleted_at=${action === 'delete' ? null : new Date()} WHERE id=${sandboxId}`;
   injections = 0;
+  sawPage = false;
   armed = true;
   try {
     const response = await app.request('/v1/sandboxes?paginated=true&regions=local&limit=200');
