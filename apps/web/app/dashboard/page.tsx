@@ -2380,7 +2380,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
   useEffect(() => { api.get('/v1/runtimes').then(r => setRuntimes(r?.runtimes || [])).catch(() => {}); }, [api, authedAt]);
 
+  // When the list last asked, and whether every row it got back had settled
+  // (refs: a change must not restart the poll, see below).
+  const listAskedAt = useRef(0);
+  const listSettled = useRef(false);
   const refresh = useCallback(async () => {
+    listAskedAt.current = Date.now();
     const params = new URLSearchParams({ paginated: 'true', limit: String(limit), offset: String(offset) });
     if (stateFilter !== 'all') params.set('state', stateFilter);
     if (runtimeFilter !== 'all') params.set('runtime', runtimeFilter);
@@ -2394,6 +2399,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
       // runtime explicitly in the filter to see them here anyway.
       const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
+      listSettled.current = rows.every((s) => SETTLED_SANDBOX_STATES.has(s?.state));
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
@@ -2413,13 +2419,21 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 
   // Initial load + filter change + a poll for the current page only.
   // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
-  // 4 s while any row on the page is between states (so a start or stop shows
-  // up promptly), 15 s once every row has settled. Each poll re-reads up to
-  // `limit` full sandbox rows from the database (~2.9 KB each), billed as
-  // PlanetScale egress; a dashboard left open on a settled page was ~36 KB/s
-  // of it (prod 2026-11-05). Actions refresh immediately (act, onSpawnCreated).
-  const listPollMs = (data.rows || []).some((s) => !SETTLED_SANDBOX_STATES.has(s?.state)) ? 4000 : 15000;
-  usePolling(refresh, listPollMs, [refresh, listPollMs]);
+  // A 4 s tick that asks every tick while any row on the page is between
+  // states (so a start or stop shows up promptly), and at most every 15 s once
+  // every row has settled. Each ask re-reads up to `limit` full sandbox rows
+  // from the database (~2.9 KB each), billed as PlanetScale egress; a dashboard
+  // left open on a settled page was ~36 KB/s of it (prod 2026-11-05). The
+  // interval itself never changes: a poll restarted on every settled/moving
+  // flip would ask again at once on each one. Actions refresh immediately.
+  // A new filter, page or org (a new `refresh`) asks at once; the tick then
+  // skips until its own spacing is due, so that is one ask, not two.
+  useEffect(() => { if (document.visibilityState === 'visible') refresh(); }, [refresh]);
+  const listTick = useCallback(() => {
+    if (Date.now() - listAskedAt.current < (listSettled.current ? 15_000 : 3_500)) return;
+    refresh();
+  }, [refresh]);
+  usePolling(listTick, 4000, [listTick]);
 
   // Wired into the shared modal. The modal owns the form's submitting state +
   // error rendering; our job is to refresh the list + toast on success.
