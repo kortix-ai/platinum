@@ -12,28 +12,40 @@
 
 Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) VM on stock KVM, with its own kernel. The isolation boundary is the hypervisor, not a shared-kernel container.
 
-- **Fast:** a cold sandbox boots in about 100 ms, and the first command on a warm one runs in about 22 ms.
+- **Fast:** claiming a pre-booted sandbox takes about 10 to 14 ms, and its first command runs about 22 ms later on a single box (see [Performance](#performance)).
 - **Stateful:** snapshot, fork, stop and resume sandboxes, and attach persistent volumes.
-- **Batteries included:** secrets, preview URLs for exposed ports, templates built from any Docker image, and a terminal over WebSocket.
+- **Batteries included:** secrets, preview URLs for exposed ports, templates built from Linux container images (any image with `/bin/sh`), and a terminal over WebSocket.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
 ## Quick start
 
-Platinum runs on two kinds of machine: a **control plane** (API, scheduler, Postgres) and one or more **sandbox hosts** (Linux with `/dev/kvm`). The [self-hosting guide](https://sandbox.platinum.dev/getting-started/quickstart) walks through both, step by step.
+Platinum runs on two kinds of machine: a **control plane** (API, scheduler, Postgres), which runs in Docker, and one or more **sandbox hosts** (Ubuntu 24.04 with `/dev/kvm`), which are not containers. Running both on one machine is not supported.
+
+**1. Start the control plane** on a Linux machine with Docker, with DNS for your API hostname pointing at it:
 
 ```bash
-# 1. On the control plane
-curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum-sandbox/main/install.sh \
-  | bash -s -- --domain api.example.com --email you@example.com
-
-# 2. On each sandbox host: run the line the installer prints, plus this host's IP
-curl -fsSL -H 'Authorization: Bearer htok_...' https://api.example.com/install.sh \
-  | sudo bash -s -- htok_... https://api.example.com default default-1 <host-ip>
+git clone https://github.com/kortix-ai/platinum.git && cd platinum/infra/compose
+./setup.sh --domain api.example.com --email you@example.com --version edge
+docker compose up -d
 ```
 
-Replace `api.example.com` with your own domain and point its DNS at the control plane first.
+`setup.sh` generates every secret into `.env` and pulls the published images (`ghcr.io/kortix-ai/platinum-api` and `platinum-web`). Pin a release (`--version X.Y.Z`) for production. [`infra/compose/README.md`](infra/compose/README.md) covers versions, upgrades, backups and building from source.
 
-Then create your first sandbox. Both SDKs read `PT_API_URL` and `PT_TOKEN`.
+**2. Enroll a sandbox host.** Mint a one-time install command, then run the `install_command` it prints as root on the host:
+
+```bash
+source .env
+curl -s -X POST "$PT_PUBLIC_API_URL/v1/admin/hosts/bootstrap-tokens" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"label":"host-1","region":"eu-west"}'
+```
+
+**3. Create your first sandbox.** Sign in to the dashboard with the email you gave `setup.sh` (start it with `--console-domain`), create a key on the **API Keys** tab, and point the SDKs at your control plane:
+
+```bash
+export PT_API_URL=https://api.example.com
+export PT_TOKEN=<your API key>
+```
 
 **TypeScript** (`npm i @platinum-dev/sdk`)
 
@@ -71,37 +83,39 @@ Under the hood:
 - **Disks** are XFS reflink copies of a template, so a new rootfs costs almost nothing. Volumes hot-attach as extra block devices.
 - **Networking** gives each VM a TAP device on a host bridge, with nftables egress rules per sandbox.
 - **Host to guest** traffic goes over vsock, and control-plane-to-host RPC uses mutual TLS behind a firewall allowlist.
-- **Object storage** (any S3-compatible store) is optional. It enables archive, cross-host moves, backups and template builds.
+- **Object storage** (any S3-compatible store) is optional. It enables archive, cross-host moves, backups, persistent volumes, builds from an uploaded context, and sharing templates between hosts.
 
 Clients and dashboards live in [`packages/`](packages) (TypeScript and Python SDKs, CLI, MCP server) and [`apps/web`](apps/web).
 
 ## Performance
 
-Measured on a 6-core AMD EPYC host with NVMe, with the control plane on its own machine. P50 values.
+Historical P50 results from [`verify/`](verify) on a 6-core AMD EPYC host with NVMe (Scaleway EM-B130E), measured with `curl -w` on the control plane itself, so they exclude your network. Single-box puts the control plane and the sandbox host on one machine; split-box puts them on separate machines in one datacenter.
 
-| What | Time |
-|---|---:|
-| Cold spawn (rootfs copy, network, VM boot, agent ready) | 98 ms |
-| First exec on a warm sandbox, end to end | 22 ms |
-| Exec round trip (control plane to guest and back) | 4 ms on one box, 14 ms split |
-| Resume a stopped sandbox | ~0.3 s on one box, ~1.2 s split |
-| Snapshot (disk, point in time) | ~0.2 s |
-| Fork from a snapshot | ~3.5 s |
-| Sustained creates | 26 sandboxes/s |
+| What | Single-box | Split-box |
+|---|---:|---:|
+| Claim a pre-booted sandbox from the warm pool | 14 ms | 10 ms |
+| First exec on a warm sandbox, end to end | 22 ms | 32 ms |
+| Exec round trip (control plane to guest and back) | 4 ms | 14 ms |
+| Cold boot of the base template (rootfs copy, network, VM boot, agent up) | 98 ms | 98 ms |
+| Resume a stopped sandbox | ~0.3 s | ~1.2 s |
+| Snapshot (disk, point in time) | ~0.2 s | ~0.2 s |
+| Fork from a snapshot | ~3.5 s | ~3.5 s |
 
-**Capacity.** Two knobs decide how much a host takes on. `PT_CPU_OVERCOMMIT` (host agent, default `5`) sets how many vCPUs are sold per physical core. `PT_HOST_CPU_REFUSE_PCT` (control plane, default `85`) stops placing new sandboxes on a host whose measured CPU use is above that percentage. Most agent workloads sit idle most of the time, so the ticket ceiling and the real-CPU guard are kept separate.
+Cold boot is 313 ms at P95, and the first command after a cold boot runs at about 133 ms. Creates run at about 26 per second while the warm pool lasts and drop to about 1 per second once it is empty. Larger images take longer. [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) has the full numbers and their limits.
+
+**Capacity.** Two knobs decide how much a host takes on. `PT_CPU_OVERCOMMIT` (host agent, default `5`) sets how many vCPUs are sold per logical CPU (SMT threads count). `PT_HOST_CPU_REFUSE_PCT` (control plane, default `85`) stops placing new sandboxes on a host whose measured CPU use is above that percentage. Most agent workloads sit idle most of the time, so the ticket ceiling and the real-CPU guard are kept separate.
 
 GPU sandboxes (a real NVIDIA card passed through to the VM) are in preview.
 
 ## Working on the code
 
-The control plane is the only part that runs on macOS. Sandbox hosts need Linux with `/dev/kvm`.
+The control plane, dashboard, SDKs and CLI run on macOS. Sandbox hosts need Linux with `/dev/kvm`.
 
 ```bash
 # Control plane
 cd apps/api
 bun install
-cp .env.example .env      # then fill in DATABASE_URL and friends
+cp .env.example .env.local   # then fill in DATABASE_URL and friends
 bun run db:migrate        # always db:migrate, never db:push
 bun run dev               # http://localhost:3000, hot reload
 bun test
@@ -115,6 +129,7 @@ Schema changes must be backward compatible and applied before the code that read
 
 ## Documentation
 
+- [Self-hosting with Docker](infra/compose/README.md): versions, install, upgrades, backups and migrations.
 - [Self-hosting guide](https://sandbox.platinum.dev/getting-started/quickstart): control plane, sandbox hosts and your first sandbox.
 - [Guides](https://sandbox.platinum.dev/guides/): one page per feature, in TypeScript and Python.
 - [Deployment](https://sandbox.platinum.dev/deployment/): upgrades, backups and running in production.
