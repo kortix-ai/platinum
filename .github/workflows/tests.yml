@@ -637,10 +637,11 @@ jobs:
   # those times when the go job's other packages shared the runner. Same
   # -race and the same 18 min bound as every other package.
   #
-  # Alone it ran 885 s (PR 2851, 294 tests), 82% of the bound: still too close.
-  # So two shards by test name, each a complement of the other (-run / -skip
-  # of one pattern, so no test is in neither): the chunk-write, bundle and
-  # warm tests (~500 s alone) and everything else (~390 s).
+  # Alone it ran 885 s (PR 2851, 294 tests), 82% of the bound: still too close,
+  # and two shards still left one at 731 s (68%). So three shards by test name:
+  # the chunk-write tests, the bundle/warm/plan tests, and everything else
+  # (-skip of both patterns, so no test is in none of them). Solo sums: about
+  # 260 s, 340 s and 290 s.
   go-volimg:
     if: *pr_checks
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
@@ -648,7 +649,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [chunk-bundle, rest]
+        shard: [chunk, bundle, rest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -666,8 +667,12 @@ jobs:
         working-directory: hosts/host-agent
         run: |
           set -o pipefail
-          pat='^Test(Chunk|Bundle|Warm)'
-          if [ "${{ matrix.shard }}" = chunk-bundle ]; then sel=(-run "$pat"); else sel=(-skip "$pat"); fi
+          chunk='^TestChunk' bundle='^Test(Bundle|Warm|Plan)'
+          case "${{ matrix.shard }}" in
+            chunk) sel=(-run "$chunk") ;;
+            bundle) sel=(-run "$bundle") ;;
+            *) sel=(-skip "$chunk|$bundle") ;;
+          esac
           go test -json -race -timeout 18m "${sel[@]}" ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
       - name: upload test log
         if: failure()
