@@ -174,15 +174,10 @@ export function metaKey(s3: VolS3, c: { orgId: string; volumeId: string; commitI
 
 /** Insert inline metadata rows; the caller's transaction also inserts the commit. */
 export async function insertCommitMeta(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]): Promise<void> {
-  for (const q of commitMetaQueries(tx, c, entries)) await q;
-}
-
-/** The statements insertCommitMeta runs, unsent, for a batch. */
-export function commitMetaQueries(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]) {
-  if (!entries.length) return [];
-  return [tx.insert(volumeCommitMeta).values(entries.map((e) => ({
+  if (!entries.length) return;
+  await tx.insert(volumeCommitMeta).values(entries.map((e) => ({
     commitId: c.commitId, volumeId: c.volumeId, orgId: c.orgId, kind: e.kind, sha: e.sha, body: e.body,
-  }))).onConflictDoNothing()];
+  }))).onConflictDoNothing();
 }
 
 /**

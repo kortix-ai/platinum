@@ -40,21 +40,14 @@ type Tx = any;
 
 /** Record a commit's not-yet-in-S3 blocks, inside the commit's transaction. */
 export async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]): Promise<void> {
-  for (const q of pendingBlockQueries(tx, c, shas, nodes)) await q;
-}
-
-/** The statements insertPendingBlocks runs (one per 5000 shas), unsent, for a batch. */
-export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {
   const node = new Map<string, string | null>();
   shas.forEach((sha, i) => { if (!node.has(sha)) node.set(sha, nodes?.[i] || c.l2Node); });
   const uniq = [...node.keys()];
-  const out = [];
   for (let i = 0; i < uniq.length; i += 5000) {
-    out.push(tx.insert(volumePendingBlocks).values(uniq.slice(i, i + 5000).map((sha) => ({
+    await tx.insert(volumePendingBlocks).values(uniq.slice(i, i + 5000).map((sha) => ({
       commitId: c.commitId, sha, orgId: c.orgId, volumeId: c.volumeId, hostId: c.hostId, l2Node: node.get(sha) ?? null,
-    }))).onConflictDoNothing());
+    }))).onConflictDoNothing();
   }
-  return out;
 }
 
 /**
