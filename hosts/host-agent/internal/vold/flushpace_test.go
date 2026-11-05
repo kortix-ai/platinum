@@ -54,9 +54,10 @@ func (g *freezeGuest) Thaw(context.Context, string, string) error {
 
 // flushStorm writes and FLUSHes every 10 ms for d (a guest running bolt or
 // docker load) with a freeze of hold and a head CAS of cas. It returns how
-// many commits ran and the shortest time the guest ran thawed between a
-// thaw and the next freeze.
-func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration) {
+// many commits ran, the shortest time the guest ran thawed between a thaw
+// and the next freeze, and the shortest time from a commit's head CAS
+// answering to the next commit's freeze.
+func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration, time.Duration) {
 	m, fcp, _ := newFastMount(t, 4*BlockSize, true)
 	cp := &slowSubmitCP{fastCP: fcp, delay: cas}
 	g := &freezeGuest{syncGuest: syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}, hold: hold}
@@ -79,7 +80,18 @@ func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration) {
 	for i := 1; i < len(g.froze) && i <= len(g.thawd); i++ {
 		run = min(run, g.froze[i].Sub(g.thawd[i-1]))
 	}
-	return len(g.froze), run
+	cp.tmu.Lock()
+	defer cp.tmu.Unlock()
+	gap := time.Hour
+	for _, end := range cp.end {
+		for _, f := range g.froze {
+			if f.After(end) {
+				gap = min(gap, f.Sub(end))
+				break
+			}
+		}
+	}
+	return len(g.froze), run, gap
 }
 
 // A guest that FLUSHes all the time is frozen again right after a thaw unless
@@ -88,7 +100,7 @@ func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration) {
 // wait, so unsaved data does not age by it.
 func TestFlushCommitsArePacedByFreezeTime(t *testing.T) {
 	const window = 3 * time.Second
-	n, run := flushStorm(t, 300*time.Millisecond, 0, window)
+	n, run, _ := flushStorm(t, 300*time.Millisecond, 0, window)
 	t.Logf("freeze 300ms: %d freezes, shortest unfrozen run %s", n, run)
 	if n < 2 {
 		t.Errorf("a guest writing all the time got %d freezes in %s", n, window)
@@ -96,11 +108,70 @@ func TestFlushCommitsArePacedByFreezeTime(t *testing.T) {
 	if run < 300*time.Millisecond*8/10 {
 		t.Errorf("the guest ran unfrozen %s between freezes; want >= ~300ms", run)
 	}
-	// A slow head CAS with a fast freeze: commits stay back to back.
-	n, _ = flushStorm(t, 0, 400*time.Millisecond, window)
-	t.Logf("freeze 0, head CAS 400ms: %d commits", n)
-	if n < 5 {
-		t.Errorf("a slow head CAS paced the flush commits: %d in %s", n, window)
+	// A slow head CAS with a fast freeze: commits stay back to back. Paced
+	// by the CAS, every next freeze would wait ~400ms after it; unpaced the
+	// next one follows within the debounce. The shortest gap says which,
+	// however slow the runner (a count of commits in the window does not).
+	const cas = 400 * time.Millisecond
+	n, _, gap := flushStorm(t, 0, cas, window)
+	t.Logf("freeze 0, head CAS %s: %d commits, shortest CAS-to-freeze gap %s", cas, n, gap)
+	if n < 2 {
+		t.Errorf("a guest writing all the time got %d commits in %s", n, window)
+	}
+	if gap >= cas/2 {
+		t.Errorf("a slow head CAS paced the flush commits: the next freeze came %s after the CAS (head CAS %s)", gap, cas)
+	}
+}
+
+// A wake with no FLUSH flag of its own while a paced FLUSH commit is
+// pending does not pull that commit in. signalGuestFlush sets the flag and
+// then sends, so the loop taking the wake before it can take its flag too;
+// that FLUSH's own wake then arrives flagless. Unpaced, it moved the commit
+// to the debounce and froze the guest again right after a thaw.
+func TestFlushPaceHoldsAgainstAFlaglessWake(t *testing.T) {
+	const hold = 300 * time.Millisecond
+	m, fcp, _ := newFastMount(t, 4*BlockSize, true)
+	g := &freezeGuest{syncGuest: syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}, hold: hold}
+	m.d.cfg.CP, m.d.cfg.Guest = fcp, g
+	m.st.Policy.MinIntervalMs = 100
+	m.st.Policy.BackgroundMs = 5000
+	m.startLoop()
+	defer m.stopLoop()
+	ctx := context.Background()
+	freezes := func() int {
+		g.fmu.Lock()
+		defer g.fmu.Unlock()
+		return len(g.thawd)
+	}
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	if err := m.writeAt(ctx, []byte("first"), 3*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	m.signalGuestFlush()
+	waitFor("the first freeze", func() bool { return freezes() >= 1 })
+	m.commitMu.Lock()
+	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+	if err := m.writeAt(ctx, []byte("second"), 5*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	// The FLUSH: the loop takes its flag and paces the commit to a hold
+	// after the thaw...
+	m.signalGuestFlush()
+	waitFor("the loop to take the FLUSH", func() bool { return !m.guestFlush.Load() })
+	// ...and then a wake arrives without one.
+	m.flushCh <- struct{}{}
+	waitFor("the second freeze", func() bool { return freezes() >= 2 })
+	g.fmu.Lock()
+	defer g.fmu.Unlock()
+	if run := g.froze[1].Sub(g.thawd[0]); run < hold*8/10 {
+		t.Errorf("a flagless wake froze the guest again %s after a %s freeze; want >= ~%s", run, hold, hold)
 	}
 }
 
