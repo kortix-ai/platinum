@@ -1,5 +1,13 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Changed
+- `pt sandbox create` waits on the server and answers the moment the sandbox is running, instead of polling every 1.5 s. On prod (2026-11-03, 5 runs each from Belgrade) the median create went from 2,436 ms with 0.7.0 to 1,205 ms.
+
+### Fixed
+- `pt sandbox start` and `resume` wait until the sandbox is running, and `stop` and `pause` wait until it is stopped. Before, `start` printed "started" while the sandbox was still starting, and the next `pt sandbox exec` could get 409 `sandbox_not_running`. The API holds the call for up to 60 s; a longer `--timeout` polls the rest. `--no-wait` returns at once, as before.
+
 ## 0.7.0
 
 ### Added

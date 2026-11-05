@@ -838,16 +838,54 @@ const metrics = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/metrics`), ctx.output)),
 });
 
-function lifecycle(name: string, verb: string, doneVerb = verb) {
+// The state each lifecycle verb settles in. /pause is the API's alias for /stop
+// and settles as `stopped`: there is no stored `paused` state to wait for.
+export const LIFECYCLE_TARGET = { start: 'running', resume: 'running', stop: 'stopped', pause: 'stopped' } as const;
+export type LifecycleVerb = keyof typeof LIFECYCLE_TARGET;
+// The API holds one lifecycle call for at most 60 s; a longer --timeout polls the rest.
+export const LIFECYCLE_SERVER_WAIT_MAX_MS = 60_000;
+
+// start/stop/pause/resume wait on the server like create does. Without the wait
+// the API answers with the box still `starting` and the CLI printed "started":
+// prod 2026-11-03, `pt sandbox start` answered after 229 ms with the box
+// `starting`, and the `pt sandbox exec` 376 ms later got 409 sandbox_not_running.
+export function lifecycleWaitQuery(verb: LifecycleVerb, args: { 'no-wait'?: unknown; timeout?: unknown }): Record<string, string | number> | undefined {
+  if (noWait(args as any)) return undefined;
+  return { wait_for_state: LIFECYCLE_TARGET[verb], wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, LIFECYCLE_SERVER_WAIT_MAX_MS) };
+}
+
+function lifecycle(name: string, verb: LifecycleVerb, doneVerb: string = verb) {
+  const target = LIFECYCLE_TARGET[verb];
   return defineCommand({
-    meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox.` },
-    args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+    meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox (waits until ${target} unless --no-wait).` },
+    args: {
+      ...GLOBAL_ARGS,
+      id: { type: 'positional', required: true },
+      'no-wait': { type: 'boolean', description: `Return immediately, do not wait for ${target}` },
+      timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
+    },
     run: handler(async (ctx, args) => {
-      await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {});
+      const deadline = Date.now() + Number(args.timeout || 120) * 1000;
+      const sp = noWait(args) ? undefined : spinner(`${verb} ${args.id}`);
+      let sb = await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {}, lifecycleWaitQuery(verb, args)).finally(() => sp?.stop());
+      // A server wait that ran out (202 wait_timed_out) or a timeout past the
+      // server's cap leaves the box on its way: poll for the rest of the deadline.
+      if (!noWait(args) && sb?.state !== target) sb = await waitFor(ctx, String(args.id), target, Math.max(0, deadline - Date.now()));
       note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
     }),
   });
 }
+
+// Archive moves a stopped box to cold storage in the background; the API has no
+// wait for it, so the command returns once the archive is queued.
+const archive = defineCommand({
+  meta: { name: 'archive', description: 'Archive a stopped sandbox to cold storage (runs in the background).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.post(`/v1/sandboxes/${args.id}/archive`, {});
+    note(ctx, paint.green('✓') + ` archived ${args.id}`);
+  }),
+});
 
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a sandbox.' },
@@ -1173,7 +1211,7 @@ export const sandboxCommand = defineCommand({
     fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
-    archive: lifecycle('archive', 'archive', 'archived'),
+    archive,
     rm, delete: rm,
   },
 });
