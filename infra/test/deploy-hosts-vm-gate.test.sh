@@ -35,6 +35,11 @@ if grep -q 'carrier_min_ch' "$remote"; then echo 'the count-only carrier check i
 
 # shellcheck disable=SC1090
 . "$fixture/vm_lost.sh"
+# As the host runs it: the remote script does not set pipefail. Under this file's
+# pipefail, vm_lost's printf | grep -q fails when grep exits at its first match
+# and printf is still writing, so a VM that is there counts as lost (test-guards
+# on fcd3546b4, 2026-11-05: "printf: write error: Broken pipe", lost=1).
+set +o pipefail
 A=sbx_01M6GHK1FARQP5S6P4ERJ292K4 B=sbx_01M6GHK5GCFX89Q8E6MJJZPENZ C=sbx_01M6GHNACRWKE0MTNKHWQANHVG D=sbx_01M6GHNC04BHY3YVTBD6SR3TNY
 pre="$(printf '%s\n' $A $B $C $D)"
 
