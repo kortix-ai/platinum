@@ -52,7 +52,7 @@ const list = (q: string) => app.request(`/v1/sandboxes?regions=local&${q}`);
 dbTest('a paginated page with its total is two round trips: the page, then its lookups together', async () => {
   const { roundTrips } = await import('./test/roundTrips');
   await list('paginated=true&limit=2');   // module loads and the first connection
-  const { result, rt, stmts } = await roundTrips(() => list('paginated=true&limit=2'));
+  const { result, rt, stmts } = await roundTrips(async () => list('paginated=true&limit=2'));
   const body = await (result as Response).json() as any;
   expect((result as Response).status).toBe(200);
   expect(body.total).toBe(3);
@@ -76,7 +76,7 @@ dbTest('a page past the end still answers its total (the snapshot transaction ke
 
 dbTest('the plain list (no total) is two round trips too', async () => {
   const { roundTrips } = await import('./test/roundTrips');
-  const { result, rt, stmts } = await roundTrips(() => list('limit=5'));
+  const { result, rt, stmts } = await roundTrips(async () => list('limit=5'));
   const rows = await (result as Response).json() as any[];
   expect(rows.map((r) => r.id).sort()).toEqual([...ids].sort());
   expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(2);
