@@ -1421,6 +1421,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
+      // Re-read the org's tier on the way out. A claimer who never deposited is a
+      // free org, whatever tier it held before t1 needed a deposit (reclaim lowers it).
+      void import('../tierUpgrade').then((m) => m.maybeEvaluateOrg(auth.orgId)).catch(() => {});
       void audit(c, 'promotion.redeemed', {
         resourceType: 'promotion', resourceId: res.promotionCode,
         metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000,

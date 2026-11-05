@@ -568,7 +568,10 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   'billing.tier_reclaim': true,
   'billing.tier_ladder': [
     { tier: 'free', rank: 0, requires: {} },
-    { tier: 't1',   rank: 1, requires: { emailVerified: true } },
+    // A free org is one that never deposited: a verified email alone is not a
+    // tier, or every promo claimer (verified by rule) sits on 10 vCPU instead of
+    // 4. $5 is the smallest deposit there is (billing.custom_amount.min_usd).
+    { tier: 't1',   rank: 1, requires: { emailVerified: true, cashPaidCents: 500, window: 'cumulative' } },
     { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
     { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
     { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },

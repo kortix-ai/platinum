@@ -74,12 +74,17 @@ describe('pickTier: the default ladder', () => {
     expect(pickTier(LADDER, sig())?.tier).toBe('free');
   });
 
-  test('email verified only → t1', () => {
-    expect(pickTier(LADDER, sig({ emailVerified: true }))?.tier).toBe('t1');
+  test('a verified email is not a tier: never deposited → free', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true }))?.tier).toBe('free');
   });
 
-  test('email + card but $0 paid → stays t1 (card alone is not enough)', () => {
-    expect(pickTier(LADDER, sig({ emailVerified: true, hasCard: true }))?.tier).toBe('t1');
+  test('email + card but $0 paid → free (a card is not a deposit)', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true, hasCard: true }))?.tier).toBe('free');
+  });
+
+  test('the smallest deposit there is ($5) → t1; $4.99 net of a refund → free', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true, cashCumCents: 500 }))?.tier).toBe('t1');
+    expect(pickTier(LADDER, sig({ emailVerified: true, cashCumCents: 499 }))?.tier).toBe('free');
   });
 
   test('email + card + $25 cumulative → t2', () => {
