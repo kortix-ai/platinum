@@ -5,8 +5,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { makeHost, makeHostCommand, makeOrg, makeTemplate } from './test/factories';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import {
-  planRepush, selectStaleStopSnaps, SNAP_REPUSH_OPEN_PER_HOST, SNAP_REPUSH_PER_HOST_PER_PASS, SNAP_REPUSH_PRESSURED_BOOST, SNAP_REPUSH_SELECT_PER_HOST, type StaleStopSnap,
+  planRepush, selectStaleStopSnaps, staleStopSnapsQuery, SNAP_REPUSH_OPEN_PER_HOST, SNAP_REPUSH_PER_HOST_PER_PASS, SNAP_REPUSH_PRESSURED_BOOST, SNAP_REPUSH_SELECT_PER_HOST, type StaleStopSnap,
 } from './snapRepush';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -116,6 +117,45 @@ describe('selectStaleStopSnaps', () => {
     await pg!`UPDATE hosts SET metadata = metadata - 'cordoned' - 'cordonReason' WHERE id = ${NEW}`;
   });
 });
+
+// It runs every 60 s outside any request: on a request connection it held up
+// the user queries pipelined behind it (prod 2026-11-05, 1-6.6 s all night).
+// Lock the table so the pass cannot finish, and ask Postgres which client the
+// waiting statement came from.
+dbTest('the re-push select waits on the control pool, not on a request connection', async () => {
+  let run: Promise<unknown> | null = null;
+  await pg!.begin(async (tx) => {
+    await tx.unsafe('LOCK TABLE host_commands IN ACCESS EXCLUSIVE MODE');
+    run = selectStaleStopSnaps().catch(() => null);
+    let hit: { application_name: string } | undefined;
+    for (const until = Date.now() + 10_000; !hit && Date.now() < until; await Bun.sleep(25)) {
+      [hit] = await pg!`SELECT application_name FROM pg_stat_activity
+                         WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                           AND query LIKE '%sandbox.push_snap%'
+                           AND application_name LIKE ${`%-${process.pid}`}` as any[];
+    }
+    expect(hit, 'the re-push select never reached the lock').toBeDefined();
+    expect(hit!.application_name).toBe(`platinum-cp-ctl-${process.pid}`);
+  });
+  await run;
+}, 30_000);
+
+// "Asked within the last two hours" is looked up per candidate. As a plain NOT
+// EXISTS, prod materialized every host command of the last two hours (2,430
+// pages) to check two candidates.
+dbTest('the asked-recently check is a per-candidate lookup through host_commands_sbx_idx', async () => {
+  const q = new PgDialect().sqlToQuery(staleStopSnapsQuery());
+  const args = q.params.map((p) => (typeof p === 'number' ? String(p) : `'${String(p)}'`));
+  let text = q.sql;
+  for (let i = args.length; i >= 1; i--) text = text.split(`$${i}`).join(args[i - 1]!);
+  const plan = await pg!.begin(async (tx) => {
+    await tx.unsafe('SET LOCAL enable_seqscan = off');
+    const rows = await tx.unsafe(`EXPLAIN ${text}`) as any[];
+    throw Object.assign(new Error('rollback'), { plan: rows.map((r) => r['QUERY PLAN']).join('\n') });
+  }).catch((e) => e.plan as string);
+  expect(plan).toMatch(/SubPlan[\s\S]*Limit[\s\S]*host_commands_sbx_idx/);
+  expect(plan).not.toContain('host_commands_finished_idx');
+}, 60_000);
 
 describe('planRepush', () => {
   const c = (id: string, host: string, open: number, pressured = false): StaleStopSnap => ({ id, host_id: host, snap_capture_token: STOP_CMD, open, pressured });
