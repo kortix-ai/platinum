@@ -281,7 +281,7 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
-	lockAgentMemory() // control.go
+	waitMemoryLock := startAgentMemoryLock(lockAgentMemory) // control.go
 	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -315,6 +315,10 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	// Preparation may overlap faulting in the control pages, but no request
+	// can run until the same best-effort lock as before has finished. This
+	// also covers the inherited-listener path during an agent upgrade.
+	waitMemoryLock()
 	if !hashEarly {
 		go currentAgentImageSHA256()
 	}
