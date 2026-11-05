@@ -586,7 +586,17 @@ jobs:
           trap "kill $! 2>/dev/null || true" EXIT
           # Bound each package below the job limit (timeout-minutes). Timeouts are failures;
           # a stalled guest /proc inventory must be fixed, not given more time.
-          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # host-agent's internal/volimg runs in its own job (go-volimg below):
+          # alone it is ~11 min of this step, and with the recipe-bundle tests
+          # (#2836) it no longer fit the 18 min package bound beside the other
+          # packages (2026-11-05: every PR's run timed out in volimg at 18m,
+          # its tests about twice their 14:56 durations under -p 4).
+          pkgs=./...
+          if [ "${{ matrix.module }}" = hosts/host-agent ]; then
+            pkgs=$(go list ./... | grep -v '/internal/volimg$')
+          fi
+          # shellcheck disable=SC2086 # one package path per word
+          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" $pkgs 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
@@ -617,6 +627,59 @@ jobs:
         with:
           name: go-test-logs-${{ env.MODULE_SLUG }}
           path: ${{ runner.temp }}/go-tests.log
+          retention-days: 14
+
+  # host-agent's internal/volimg on a runner of its own: the package is one
+  # test binary whose tests run one at a time (they share the store's global
+  # caches), so it gets nothing from -p and everything from not sharing the
+  # runner. Measured: 648 s inside the go job on 2026-11-05 14:56, plus ~300 s
+  # of recipe-bundle tests since #2836; the same tests ran at about twice
+  # those times when the go job's other packages shared the runner. Same
+  # -race and the same 18 min bound as every other package.
+  #
+  # Alone it ran 885 s (PR 2851, 294 tests), 82% of the bound: still too close,
+  # and two shards still left one at 731 s (68%). So three shards by test name:
+  # the chunk-write tests, the bundle/warm/plan tests, and everything else
+  # (-skip of both patterns, so no test is in none of them). Solo sums: about
+  # 260 s, 340 s and 290 s.
+  go-volimg:
+    if: *pr_checks
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [chunk, bundle, rest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: Build real ext4 test helper
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          command -v mke2fs >/dev/null
+          bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
+          echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
+      - name: test internal/volimg (race, ${{ matrix.shard }})
+        working-directory: hosts/host-agent
+        run: |
+          set -o pipefail
+          chunk='^TestChunk' bundle='^Test(Bundle|Warm|Plan)'
+          case "${{ matrix.shard }}" in
+            chunk) sel=(-run "$chunk") ;;
+            bundle) sel=(-run "$bundle") ;;
+            *) sel=(-skip "$chunk|$bundle") ;;
+          esac
+          go test -json -race -timeout 18m "${sel[@]}" ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-volimg-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/go-volimg.log
           retention-days: 14
 
   # The go job links the shipped helper but formats its test images with the

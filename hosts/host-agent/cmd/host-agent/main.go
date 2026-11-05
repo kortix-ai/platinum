@@ -3648,10 +3648,37 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string    `json:"sandboxId"`
 			S3Key     string    `json:"s3Key,omitempty"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+			// The box's shape, for a DISK-ONLY restore (unarchive_disk_only.go)
+			// whose archived stop-meta predates cpu/ram_mb/cid: its cold boot
+			// needs them. Absent on an older CP, which never sends disk-only refs.
+			Cpu      int    `json:"cpu,omitempty"`
+			RamMb    int    `json:"ramMb,omitempty"`
+			VsockCid uint32 `json:"vsockCid,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// A DISK-ONLY generation: the control plane dropped this archive's
+			// guest-RAM image (flags.archive_drop_memory). Materialize the rootfs
+			// and the stop metadata over the CAS, as a disk-only stop; the start
+			// that follows cold-boots it. Same shared CAS path, same staged
+			// publication, same tarball fallback on any refusal.
+			if unarchiveRefsMode(p.SnapRefs) == unarchiveFromDiskOnly {
+				refs := *p.SnapRefs
+				refs.coldBoot = diskOnlyShape{Cpu: p.Cpu, RamMb: p.RamMb, Cid: p.VsockCid}
+				if verr := validateDiskOnlyResumeRefsEnvelope(p.SandboxID, refs); verr != nil {
+					log.Printf("[host-agent] sandbox %s unarchive: disk-only refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
+				} else {
+					fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseUnarchive}), 30*time.Minute)
+					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, refs, true, true, false)
+					fcancel()
+					if derr == nil {
+						log.Printf("[host-agent] sandbox %s unarchived DISK-ONLY from snap_refs generation %s (memory image dropped; the start cold-boots the disk)", p.SandboxID, refs.Generation)
+						return nil
+					}
+					log.Printf("[host-agent] sandbox %s disk-only unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
+				}
+			}
 			// PREFER THE CAS. The refs point at the same stop-snap the tarball
 			// carries — rootfs, guest RAM, and the sidecar that holds
 			// stop-meta.json — except deduplicated against every other sandbox
@@ -3679,7 +3706,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// asking for another deadlocks the host as soon as two unarchives
 			// overlap (gate capacity 2), and every create, resume fetch and
 			// unarchive queued behind them waits forever (prod 2026-09-26).
-			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+			if unarchiveRefsMode(p.SnapRefs) == unarchiveFromFullRefs {
 				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
 					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
 				} else {

@@ -162,6 +162,19 @@ describe('restorability: a sandbox that can come back is never swept', () => {
     expect(await isDeleted(pending)).toBe(false);
   });
 
+  dbTest('a failed-start row holding only an archive tarball is kept: /start unarchives it', async () => {
+    // /start keys its unarchive on archive_s3_key for a failed-start row, and
+    // storageLeakReap.ts deletes the backup of an archived box that holds a
+    // tarball, so for a legacy-ref box the tarball can be the only copy.
+    const o = await org();
+    const tarballOnly = await failed(o, { backup: null });
+    await pg!`UPDATE sandboxes SET archive_s3_key = ${`prod/archives/${tarballOnly}.tar.zst`} WHERE id = ${tarballOnly}`;
+    const { swept, kept } = await sweepFailedSandboxes({ orgId: o, allOrgs: false });
+    expect(swept).not.toContain(tarballOnly);
+    expect(await isDeleted(tarballOnly)).toBe(false);
+    expect(kept.map((k) => k.id)).toContain(tarballOnly);
+  });
+
   dbTest('kept rows carry a reason pointing at the restore route', async () => {
     // An operator who cannot see WHY a row survived will reach for a manual
     // DELETE and cause the same loss by hand.

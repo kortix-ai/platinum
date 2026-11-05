@@ -378,6 +378,45 @@ def metrics_admin_only(ctx):
         raise Fail("GET /metrics (admin): " + "; ".join(probs))
 
 
+@check("meta.db_egress_counters", "meta")
+def db_egress_counters(ctx):
+    """The control plane counts the bytes every database statement returns (the provider bills
+    them as egress) and /metrics carries the totals: platinum_cp_db_egress_bytes_total and
+    platinum_cp_db_egress_statements_total for the request pool, the rolling rate (-1 until one
+    budget span has closed) and the budget it is held to (app_config limits.db_egress_budget_mbps).
+    After a few API reads the request pool has answered statements, and every answered statement
+    returned at least its 6-byte ReadyForQuery, so bytes >= 6 x statements on every pool."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (/metrics is admin-only)")
+    for _ in range(3):
+        code, _h, body = _http(ctx, "GET", "/v1/sandboxes?limit=1", timeout=30)
+        if code != 200:
+            raise Fail(f"GET /v1/sandboxes?limit=1 -> HTTP {code}: {_text(body, 80)!r}")
+    code, _h, body = _http(ctx, "GET", "/metrics", key=admin, timeout=60)
+    if code != 200:
+        raise Fail(f"GET /metrics with the admin credential -> HTTP {code}")
+    text = body.decode("utf-8", "replace")
+    by = {}
+    for name, pool, v in re.findall(r'^(platinum_cp_db_egress_(?:bytes|statements)_total)\{pool="([^"]+)"\} (\d+)$', text, re.M):
+        by.setdefault(pool, {})[name.split("_")[-2]] = int(v)
+    req = by.get("req") or {}
+    if not req.get("statements") or not req.get("bytes"):
+        raise Fail(f"no request-pool egress counters after three API reads: {by or 'no platinum_cp_db_egress_* series'}")
+    ctx.metric("req_egress_bytes", req["bytes"])
+    ctx.metric("req_egress_statements", req["statements"])
+    bad = [f"{p}: {c.get('bytes', 0)} bytes < 6 x {c.get('statements', 0)} statements"
+           for p, c in by.items() if c.get("bytes", 0) < 6 * c.get("statements", 0)]
+    rate = re.search(r"^platinum_cp_db_egress_rate_bytes_per_second (-?\d+)$", text, re.M)
+    budget = re.search(r"^platinum_cp_db_egress_budget_bytes_per_second (\d+)$", text, re.M)
+    if not rate or int(rate.group(1)) < -1:
+        bad.append(f"rate gauge missing or below -1: {rate.group(0) if rate else None}")
+    if not budget:
+        bad.append("budget gauge missing")
+    if bad:
+        raise Fail("db egress counters: " + "; ".join(bad))
+
+
 @check("meta.install_bundle_gated", "meta")
 def install_bundle_gated(ctx):
     """GET /install/source.tar.gz hands a new host what it needs to join the fleet, so it is gated

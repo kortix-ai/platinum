@@ -22,6 +22,7 @@ import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
+import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
@@ -780,6 +781,29 @@ const CompleteBody = z.object({
   }).optional(),
 });
 
+/**
+ * The host_commands row as POST /commands/complete reads it (the command it
+ * finishes) and returns it (the finalized row its waiters are handed): every
+ * column, but a volume.logapply's payload without `entries`.
+ *
+ * `entries` are the log rows a logapply carries to its host (vol/driveLog.ts
+ * fanOutFresh), up to 256 KB. The host needs them, and gets them from the poll
+ * that hands it the command. The completion does not: for a logapply it reads
+ * only mountId and epoch (vol/hostApi.ts onVolCommandComplete), sandboxId when
+ * a state update names a sandbox (commandSandboxId), and the op-gated payload
+ * reads of the handler (builds, restore_clone, snapshot starts, optional
+ * mounts) never see this op. No waiter waits on a logapply (they are enqueued
+ * and forgotten). Read whole, the payload came back from the database twice
+ * per completion: prod 2026-11-05, 0.46-0.58 logapply completions a second at
+ * 43.9 KB of payload each, 127 bytes of it not `entries`, about 40-50 KB/s of
+ * billed database egress for bytes nothing read.
+ */
+export const COMPLETION_COMMAND_COLUMNS = {
+  ...getTableColumns(hostCommands),
+  payload: sql<typeof hostCommands.$inferSelect['payload']>`CASE WHEN ${hostCommands.op} = 'volume.logapply' THEN ${hostCommands.payload} - 'entries'::text ELSE ${hostCommands.payload} END`
+    .mapWith(hostCommands.payload),
+};
+
 /** The sandbox a command was issued for: its column, or (for a row enqueued
  * without one) the payload the host itself reads the id from. Both are written
  * by the control plane, never by the host. */
@@ -1275,13 +1299,6 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
     }
   }
 }
-
-// The directory a template's rootfs lives in, as the host names it in
-// templatePresence: the path component right after `/templates/` in
-// rootfs_path (`/var/platinum/data/templates/<dir>/rootfs.ext4` → `<dir>`).
-// Empty when rootfs_path has no `/templates/` segment (legacy `/x/rootfs.ext4`
-// fixtures), so callers can filter it out.
-const templateDirFromRootfsPath = sql`split_part(split_part(rootfs_path, '/templates/', 2), '/', 1)`;
 
 // ── Phantom reaper: absence must be SUSTAINED, not observed once ──────────────
 //
@@ -2698,18 +2715,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const present = (body.templatePresence?.templates ?? [])
         .map(t => t.name)
         .filter(n => n && n !== '_kernel' && n !== '..' && /^[a-zA-Z0-9._-]+$/.test(n));
-      if (present.length) {
-        const known = await db.execute(sql`
-          SELECT DISTINCT CASE WHEN org_id IS NULL THEN name
-                               ELSE lower(org_id) || '__' || name END AS dir
-            FROM templates
-          UNION
-          SELECT DISTINCT ${templateDirFromRootfsPath} AS dir
-            FROM templates
-           WHERE ${templateDirFromRootfsPath} <> ''`);
-        const keep = new Set((known as any[]).map((r: any) => r.dir));
-        if (keep.size > 0) reapTemplates = present.filter(n => !keep.has(n));
-      }
+      // Answered in the database for these names only, fail-closed on an
+      // empty keep-set (hostTemplateDirs.ts): the keep-set never leaves it.
+      if (present.length) reapTemplates = await orphanTemplateDirs(present);
     } catch { reapTemplates = []; }
 
     // Snapshot-template keep-list. The host holds warm CH-snapshot dirs under
@@ -2736,28 +2744,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .filter(t => t.hasRootfs)
         .map(t => t.name)
         .filter(n => n && n !== '_kernel' && /^[a-zA-Z0-9._-]+$/.test(n));
-      if (present.length) {
-        // Same two keys as the reap keep-set above: the dir a host actually
-        // holds is the rootfs_path one, so a renamed template's manifest must be
-        // reachable under that name too or its rootfs can never be evicted.
-        const rows = await db.execute(sql`
-          SELECT manifest_s3_key AS key,
-                 CASE WHEN org_id IS NULL THEN name
-                      ELSE lower(org_id) || '__' || name END AS dir,
-                 ${templateDirFromRootfsPath} AS path_dir
-            FROM templates
-           WHERE state = 'ready' AND manifest_s3_key IS NOT NULL`);
-        const byDir = new Map<string, string>();
-        for (const r of rows as any[]) {
-          if (!r.key) continue;
-          if (r.dir) byDir.set(r.dir, r.key);
-          if (r.path_dir) byDir.set(r.path_dir, r.key);
-        }
-        for (const n of present) {
-          const k = byDir.get(n);
-          if (k) templateManifests.push({ name: n, manifestS3Key: k });
-        }
-      }
+      // Same two keys as the reap keep-set above: the dir a host actually holds
+      // is the rootfs_path one, so a renamed template's manifest must be
+      // reachable under that name too or its rootfs can never be evicted.
+      // Only rows naming one of these dirs are read (hostTemplateDirs.ts).
+      if (present.length) templateManifests = await templateManifestsFor(present);
     } catch { templateManifests = []; }
 
     // Org-secrets epoch feed (design v2). Per sandbox on THIS host that has at
@@ -3310,7 +3301,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ratify binding is derived from, and a binding read from a row the caller
     // could choose is one refactor away from being no binding at all. Reading it
     // scoped costs nothing and removes that dependency.
-    const [origCmd] = await db.select().from(hostCommands)
+    // A logapply's carried rows stay in the database (COMPLETION_COMMAND_COLUMNS).
+    const [origCmd] = await db.select(COMPLETION_COMMAND_COLUMNS).from(hostCommands)
       .where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId))).limit(1);
 
     // Idempotency: the host-agent retries lost completion posts, so a
@@ -3724,7 +3716,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),
       sql`${hostCommands.finishedAt} IS NULL`,
-    )).returning();
+    )).returning(COMPLETION_COMMAND_COLUMNS);
     // A volume command's completion that carries no sandbox state writes only
     // its own row in here (its mount rows follow after, onVolCommandComplete):
     // one statement, which needs no transaction around it, and a transaction
@@ -4208,6 +4200,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
           if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
           if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
+          // The archive's age for the memory drop (archiveMemoryDrop.ts), which
+          // reads GREATEST(archived_at, stopped_at). Same UPDATE as the state.
+          upd.archivedAt = new Date();
           if (r.tarballSkipped) {
             // The host verified this sandbox's snap_refs and wrote no tarball.
             // CLEAR the pointers rather than merely omitting them: a sandbox

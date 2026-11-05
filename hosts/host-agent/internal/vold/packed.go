@@ -316,6 +316,7 @@ func (d *Daemon) fetchAt(org string, base *ImageMap, blk int64, sha Sha, useL2 b
 // readBlockAt reads p at off within block blk (sha) of base through L1,
 // through the block's pack for a format 3 mount (fetchAt).
 func (d *Daemon) readBlockAt(ctx context.Context, org string, base *ImageMap, blk int64, sha Sha, p []byte, off int64, useL2 bool, format int) (bool, error) {
+	d.hintBase(org, base, format)
 	if !d.packed(format) {
 		return d.readBlock(ctx, org, sha, p, off, useL2)
 	}
@@ -325,6 +326,7 @@ func (d *Daemon) readBlockAt(ctx context.Context, org string, base *ImageMap, bl
 // ensureAt makes block blk (sha) of base present in L1, through its pack for
 // a format 3 mount. raw is set when this call fetched it.
 func (d *Daemon) ensureAt(ctx context.Context, org string, base *ImageMap, blk int64, sha Sha, useL2 bool, format int, fallback func(context.Context) ([]byte, error)) ([]byte, error) {
+	d.hintBase(org, base, format)
 	if !d.packed(format) {
 		return d.l1.Ensure(ctx, org, sha.String(), fallback)
 	}

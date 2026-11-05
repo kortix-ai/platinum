@@ -1,0 +1,99 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "billing-candidate-read-egress",
+ "pr": 2834,
+ "commit": "a3a2aa571aab991f5d5083c4c173e56c70b82207",
+ "claim": "The billing sampler's candidate read sends each watermark once, statement-wide values once per batch and positional segments: 725,317 -> 442,537 B per 1,000-row prod batch.",
+ "metrics": [
+  {
+   "name": "candidate read DataRow bytes per 1,000-row batch",
+   "unit": "bytes",
+   "before": 725317,
+   "after": 442537,
+   "n": 1000,
+   "where": "prod",
+   "window": "2026-11-05T16:00Z/2026-11-05T16:10Z",
+   "source": "read-only psql on pt-cp: the candidate query for cursor '' (994 archived, bill_storage on, mode accumulators) with both segment encodings; sum(7 + sum(4 + octet_length(col))) per row for the old column set vs the new one (statement-wide values counted once)"
+  },
+  {
+   "name": "open_segs bytes per candidate (json_build_object vs json_build_array)",
+   "unit": "bytes",
+   "before": 271,
+   "after": 141,
+   "n": 1000,
+   "where": "prod",
+   "window": "2026-11-05T16:00Z/2026-11-05T16:10Z",
+   "source": "same read-only batch: avg(octet_length(segs::text)) for both encodings of the same open segments"
+  },
+  {
+   "name": "candidate read executions in the egress trace",
+   "unit": "executions",
+   "before": 45,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T14:55Z/2026-11-05T14:59Z",
+   "source": "pg_stat_activity 0.1 s sampling joined to per-socket ss bytes, 258 s, application platinum-cp-billing: 45 executions, ~126 KB/s"
+  },
+  {
+   "name": "new candidate statement execution time (1,000-row batch)",
+   "unit": "ms",
+   "after": 54.2,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T16:20Z/2026-11-05T16:30Z",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) read-only on pt-cp: inner Limit over sandboxes_billable_cover_idx index-only scan unchanged; header join is a one-row Materialize"
+  }
+ ],
+ "tests": [
+  {
+   "id": "billingCandidateRead.int.test.ts::each statement-wide value comes back once, on the first row, and each watermark once",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/billingCandidateRead.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's billing.ts every candidate row carried anchor_ts (assertion 'billed_through is read once, as text': received true)"
+  },
+  {
+   "id": "billingCandidateRead.int.test.ts::the open segments come back positional and decode to the stored rows",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/billingCandidateRead.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's parseOpenSegments is not exported and the segments are keyed objects"
+  },
+  {
+   "id": "billingCandidateRead.int.test.ts::a cycle through the narrowed read still settles every candidate to the statement instant",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/billingCandidateRead.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "billingResumeGeneration.int.test.ts::a sampler snapshot from before a disabled-to-events round trip cannot claim the new generation",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/billingResumeGeneration.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "a3a2aa571aab991f5d5083c4c173e56c70b82207",
+   "result": "pass",
+   "detail": "every src/billing*.test.ts file in its own bun 1.4.2 process against Postgres 16: same results as main except the new file (billingSegmentMerge.int 'merges while the sampler keeps settling' fails identically on main, done.runs 10 < 12); tsc --noEmit clean; dbEgress.guard 2/2; on main the candidate rows' anchor_ts equalled anchor_txt and every row carried the same sampled_at/mode/resume/boundary",
+   "source": "apps/api: per-file bun test loop over src/billing*.test.ts on the shared pt-pg16-int container, run on gh/main and on this branch"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: no giga check",
+   "why": "the change is inside the leader-only billing sampler; no API response changes. The int tests drive sampleUptime against Postgres and compare the read with the stored rows"
+  },
+  {
+   "what": "prod after-number from the socket trace",
+   "why": "needs the deploy; then rerun the pg_stat_activity x ss trace for application platinum-cp-billing"
+  }
+ ],
+ "rollback": "Revert the PR: the candidate read returns the duplicated anchors, per-row constants and keyed segments again. No schema or config change."
+}

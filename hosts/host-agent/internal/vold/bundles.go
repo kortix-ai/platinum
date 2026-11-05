@@ -1,0 +1,83 @@
+//go:build linux
+
+package vold
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+// Recipe bundles (volimg/bundle.go): one object holds the recipes of a group
+// of neighbouring blocks of an image, so a cold walk of a format 2 image reads
+// its recipes a group at a time instead of one request per block. A reader
+// names its image's blocks to the store once (hintBase), and a commit's
+// changed groups get their bundle written once its recipes are stored
+// (bundleCommit). A store without them, or an image whose blocks have no
+// bundle, reads as before.
+
+// RecipeBundler is what a store with recipe bundles offers
+// (volimg.S3Store). at(i) is block i's sha of an image of n blocks, holes
+// zero.
+type RecipeBundler interface {
+	HintImage(org string, n int, at func(i int) [32]byte) uint64
+	BundleGen() uint64
+	PutRecipeBundles(ctx context.Context, org string, n int, at func(i int) [32]byte, changed []int64) (int, error)
+}
+
+// hintBase names base's blocks to the store, once per image and hint
+// generation, before a read of a format 2 block of it: the store takes the
+// recipes of a group from its bundle.
+func (d *Daemon) hintBase(org string, base *ImageMap, format int) {
+	if format != FormatChunked || base == nil || len(base.Blocks) == 0 {
+		return
+	}
+	rb, ok := d.cfg.Store.(RecipeBundler)
+	if !ok {
+		return
+	}
+	if g := rb.BundleGen() + 1; base.hint.Load() != g {
+		blocks := base.Blocks
+		g = rb.HintImage(org, len(blocks), func(i int) [32]byte { return blocks[i] }) + 1
+		base.hint.Store(g)
+	}
+}
+
+// bundleSlots bounds the commits' bundle writes running on the host.
+var bundleSlots = make(chan struct{}, envInt("VOLD_RECIPE_BUNDLE_SLOTS", 2))
+
+// bundleTimeout bounds one commit's bundle writes.
+const bundleTimeout = 2 * time.Minute
+
+// bundleCommit writes the bundles of the groups of next that the blocks a
+// commit changed are in, in the background and in a lane of their own: the
+// commit does not wait for them and they never fail it. A bundle that is not
+// written costs readers the per-block recipe reads they made before.
+func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) {
+	rb, ok := d.cfg.Store.(RecipeBundler)
+	if !ok || next == nil || len(changed) == 0 || d.ctx.Err() != nil {
+		return
+	}
+	blocks := next.Blocks
+	changed = append([]int64(nil), changed...)
+	select {
+	case bundleSlots <- struct{}{}:
+	default:
+		return // busy: the group's readers read its recipes one by one
+	}
+	go func() {
+		defer func() { <-bundleSlots }()
+		ctx, cancel := context.WithTimeout(d.format(d.lane(d.ctx, "bundle/"+key), FormatChunked), bundleTimeout)
+		defer cancel()
+		start := time.Now()
+		_ = safely(func() error {
+			n, err := rb.PutRecipeBundles(ctx, org, len(blocks), func(i int) [32]byte { return blocks[i] }, changed)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("[vold] %s: recipe bundles: %d written, %v", key, n, err)
+			} else if n > 0 {
+				log.Printf("[vold] %s: %d recipe bundles for %d changed blocks in %d ms", key, n, len(changed), time.Since(start).Milliseconds())
+			}
+			return nil
+		})
+	}()
+}

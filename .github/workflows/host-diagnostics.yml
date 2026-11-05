@@ -24,6 +24,9 @@ on:
       mount:
         description: 'Optional volume mount id (vm_...): prints the journal lines naming it (since/until window, else the last 24 h) and what of it is on disk'
         required: false
+      grep:
+        description: 'Optional fixed string: prints the host-agent and kernel journal lines containing it (since/until window, else the last 24 h; last 400 lines). Letters, digits, space and _ . / : = [ ] - only, e.g. "[vold]" or "T14:35:1"'
+        required: false
 
 concurrency:
   group: host-diagnostics-${{ inputs.environment }}
@@ -85,6 +88,7 @@ jobs:
           UNTIL_INPUT: ${{ inputs.until }}
           SANDBOX_INPUT: ${{ inputs.sandbox }}
           MOUNT_INPUT: ${{ inputs.mount }}
+          GREP_INPUT: ${{ inputs.grep }}
         run: |
           # The window and the sandbox id reach a remote shell, so both must be
           # plain values.
@@ -96,6 +100,11 @@ jobs:
             echo "::error::sandbox must look like sbx_01M35FNMKP7XKAHFP9N3P6SW4S"; exit 1; }
           [ -z "$MOUNT_INPUT" ] || [[ "$MOUNT_INPUT" =~ ^vm_[0-9A-Za-z]{26}$ ]] || {
             echo "::error::mount must look like vm_01M5SP9BXZ38WFSJC5M2YXZN9G"; exit 1; }
+          # A fixed string, no quotes or shell metacharacters: it reaches the
+          # remote shell inside single quotes and grep -F.
+          grep_re='^[][A-Za-z0-9 _./:=-]{3,80}$'
+          [ -z "$GREP_INPUT" ] || [[ "$GREP_INPUT" =~ $grep_re ]] || {
+            echo "::error::grep must be 3-80 of letters, digits, space and _ . / : = [ ] -"; exit 1; }
           # The runner is itself a Platinum sandbox (CI_RUNNER_DEPLOY), and a guest
           # cannot reach its own host's port 22: that host times out. One host
           # must not end the run, so every host is tried, and the ones that fail
@@ -316,11 +325,19 @@ jobs:
             sudo timeout 30 find "$root/$PT_MOUNT" -maxdepth 2 -printf '%M %12s %TY-%Tm-%TdT%TH:%TM %p\n' 2>&1 | head -n 60 || true
             sudo timeout 60 du -sh "$root/$PT_MOUNT" 2>&1 || true
           fi
+          # Free text: whatever names no sandbox or mount (a retry loop, a
+          # kernel message), from the agent's journal and the kernel's,
+          # interleaved by time. Read-only and capped.
+          if [ -n "${PT_GREP:-}" ]; then
+            echo "grep_journal '$PT_GREP' ${recent[*]}:"
+            sudo timeout 90 journalctl "${recent[@]}" -o short-iso --no-pager -u platinum-host-agent + _TRANSPORT=kernel 2>/dev/null \
+              | grep -F -- "$PT_GREP" | tail -n 400 | cut -c1-600 || true
+          fi
           REMOTE
           inspect() {
             local host=$1; shift
             ssh -o ConnectTimeout=10 "$@" "$host" \
-              "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' PT_MOUNT='$MOUNT_INPUT' bash -s" < "$script"
+              "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' PT_MOUNT='$MOUNT_INPUT' PT_GREP='$GREP_INPUT' bash -s" < "$script"
           }
           jump="" retry="" failed=""
           for host in $HOSTS_INPUT; do

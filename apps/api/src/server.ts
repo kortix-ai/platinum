@@ -13,6 +13,7 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
+import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
@@ -104,6 +105,7 @@ import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatus
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startStorageReclaimLoop } from './storageReclaim';
+import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
@@ -2869,6 +2871,8 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    // Database egress this process has received, per pool (db/egressMeter.ts).
+    ...egressMetricsLines(),
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -3181,6 +3185,11 @@ if (warmPath) {
 }
 applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
 setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
+// [db.egress] (db/egressMeter.ts): the control plane opts in to the window
+// lines (stderr), the budget alert and the exit report. The budget is
+// app_config, read at each window close, so limits.db_egress_budget_mbps
+// changes it without a deploy. Not when a test imports this module.
+if (import.meta.main) startEgressReporter(() => cfgNumber(K.DB_EGRESS_BUDGET_MBPS));
 if (import.meta.main) startDenseRecipeGate();
 // A key revoked or a member removed on ANOTHER control-plane process (the other
 // blue-green colour, the other region) leaves this process's auth cache within
@@ -3248,6 +3257,10 @@ setInterval(() => { if (globalLeader.isLeader()) void promoteMeteringIfReady(); 
 // reconciler, with its own leadership check per pass for the same reason as
 // startBoundarySentinel. Each reaper's flag still gates it.
 startStorageReclaimLoop(() => regionLeader.isLeader());
+// The archive memory drop (archiveMemoryDrop.ts): old archives stop pinning
+// their guest-RAM image in S3. Region leader, own leadership check per pass,
+// flags.archive_drop_memory OFF by default and dry run by default under it.
+startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());

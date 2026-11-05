@@ -51,6 +51,8 @@ import { adminReadDb } from '../adminReadDb';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
+import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArchiveMemory } from '../archiveMemoryDrop';
+import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
@@ -2687,6 +2689,29 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       done.status === 'done' ? 200 : 502);
   })
 
+  // PUT /internal/admin/vol/mounts/:id/rpo {target_s: seconds | -1 | null}
+  // (vol/rpoOverride.ts): override one live mount's bounded RPO now, without a
+  // restart. -1 turns it off for that mount (no throttle; unsaved data is then
+  // unbounded), null goes back to the configured target. Kept for the mount's
+  // next open. Answers the target sent to the host and its command id.
+  .put('/vol/mounts/:id/rpo', async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const target = (raw as { target_s?: unknown })?.target_s;
+    const { validRpoOverride, setMountRpoOverride, RPO_OVERRIDE_MIN_S, RPO_OVERRIDE_MAX_S } = await import('../vol/rpoOverride');
+    if (target === undefined || !validRpoOverride(target)) {
+      return c.json({ error: `target_s: seconds (${RPO_OVERRIDE_MIN_S}..${RPO_OVERRIDE_MAX_S}), -1 (off) or null (the configured target)`, code: 'bad_request' }, 400);
+    }
+    const res = await setMountRpoOverride(c.req.param('id'), target);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.code === 'not_found' ? 404 : 409);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: auth?.orgId ?? null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.rpo_override', resourceType: 'volume_mount', resourceId: res.mountId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { target_s: target, effective_s: res.target, host_id: res.hostId, command_id: res.commandId, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
+  })
+
   // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
   // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
   // volume to format 2. A host writes recipes and packs for the head image and
@@ -3527,6 +3552,98 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // answers the refusal rather than a plan.
   .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
   .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
+
+  // POST /internal/admin/archive-memory/drop      body: { dryRun?: true, limit?: 50 }
+  // One archive memory drop pass by hand (archiveMemoryDrop.ts), the same pass
+  // the 10-minute loop runs. dryRun defaults TRUE; flags.archive_drop_memory
+  // and the fleet gate still apply, so with the flag off this answers the
+  // refusal rather than a plan.
+  .post('/archive-memory/drop', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().max(1000).optional() });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    let res: Awaited<ReturnType<typeof dropArchivedMemory>>;
+    // The request pool: dbControl is reserved for the timer-driven loops.
+    try { res = await dropArchivedMemory({ dryRun: body.dryRun, limit: body.limit, q: db }); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'archive memory drop failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.archive_memory_dropped', resourceType: 'sandbox', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, ...res, tib: +(res.bytes / 1024 ** 4).toFixed(3) });
+  })
+
+  // POST /internal/admin/archive-memory/restore   body: { dryRun?: true, ids?: [...], limit?: 100, maxAgeDays?: 7 }
+  // The undo: put dropped memory keys back (restoreDroppedArchiveMemory) while
+  // their chunks still exist. Refuses while flags.archive_drop_memory is on.
+  .post('/archive-memory/restore', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({
+      dryRun: z.boolean().default(true),
+      ids: z.array(z.string().min(1).max(64)).max(1000).optional(),
+      limit: z.number().int().positive().max(1000).optional(),
+      maxAgeDays: z.number().min(0).max(ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS).optional(),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    const res = await restoreDroppedArchiveMemory({ ...body, q: db });
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.archive_memory_restored', resourceType: 'sandbox', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: res.refused ? 'error' : 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, ...res }, res.refused ? 409 : 200);
+  })
+
+  // POST /internal/admin/storage-leaks/reap
+  //   body: { reaper, dryRun?: true, maxObjects?: 200, budgetMs?: 60000 }
+  // The operator's handle on the storage-leak reapers (storageLeakReap.ts),
+  // which the hourly storage-reclaim loop runs by their mode knobs. dryRun
+  // defaults TRUE and works whatever the knob says (it deletes nothing). An
+  // apply needs that reaper's knob to be 'apply' already, and is capped at
+  // storage.leak_reap_max_objects_per_pass. A listing reaper walks from the top
+  // of its prefix and keeps no cursor, so this never moves the loop's place.
+  .post('/storage-leaks/reap', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const names = Object.keys(LEAK_REAPERS) as [LeakReaper, ...LeakReaper[]];
+    const Body = z.object({
+      reaper: z.enum(names),
+      dryRun: z.boolean().default(true),
+      maxObjects: z.number().int().positive().optional(),
+      budgetMs: z.number().int().positive().max(10 * 60_000).default(60_000),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const knob = reapMode(LEAK_MODE_KEY[body.reaper]);
+    if (!body.dryRun && knob !== 'apply') {
+      return c.json({ error: `${LEAK_MODE_KEY[body.reaper]} is '${knob}': set it to 'apply' before an apply run` }, 409);
+    }
+    const cap = Math.max(1, Math.floor(cfgNumber(K.LEAK_REAP_MAX_OBJECTS_PER_PASS)));
+    const maxObjects = Math.min(body.maxObjects ?? cap, cap);
+    let res: Awaited<ReturnType<(typeof LEAK_REAPERS)[LeakReaper]>>;
+    try {
+      res = await (LEAK_REAPERS[body.reaper] as any)({
+        mode: body.dryRun ? 'dry_run' : 'apply', maxObjects, budgetMs: body.budgetMs, cursor: 'none',
+      });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: `admin.storage_leak_${body.reaper}_reaped`, resourceType: 'storage', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res, samples: res.samples.slice(0, 20) },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, knob, ...res, gib: +(res.bytes / 1024 ** 3).toFixed(3) });
+  })
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup

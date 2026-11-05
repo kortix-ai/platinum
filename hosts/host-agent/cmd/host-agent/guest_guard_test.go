@@ -185,6 +185,52 @@ func TestPtGuardControlMemoryFollowsUse(t *testing.T) {
 	}
 }
 
+// The ceiling: a cap that leaves the guest stalled at or over PSI_CEIL is
+// raised by a quarter, and lifted once that reaches the disk's rate, with a
+// line saying so: the guard never keeps io full past the ceiling by itself.
+func TestPtGuardThrottleStepsOffUnderTheCeiling(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		throttlePct  string
+		wantIoMax    string
+		wantSaidPart string
+	}{
+		{"50", "253:16 wbps=125000000", "raised their limit to 125 MB/s"},
+		{"80", "253:16 wbps=max", "writes run at full speed again (not slowed again for 300s)"},
+	} {
+		t.Run(c.throttlePct, func(t *testing.T) {
+			root := t.TempDir()
+			cg := "sys/fs/cgroup/"
+			writeFile(t, root, cg+"cgroup.subtree_control", "")
+			writeFile(t, root, cg+"cgroup.procs", "1\n77\n")
+			writeFile(t, root, "proc/1/comm", "pt-init\n")
+			writeFile(t, root, "proc/77/comm", "node\n")
+			writeFile(t, root, "proc/77/io", "write_bytes: 1000\n")
+			writeFile(t, root, "proc/uptime", "123.45 1.0\n")
+			writeFile(t, root, "proc/pressure/io", "some avg10=95.00 avg60=0 avg300=0 total=1\nfull avg10=91.50 avg60=0 avg300=0 total=1\n")
+			writeFile(t, root, "sys/block/vdb/dev", "253:16\n")
+			writeFile(t, root, "run/pt/.keep", "")
+			for _, g := range []string{"pt-control", "pt-work"} {
+				writeFile(t, root, cg+g+"/cgroup.procs", "")
+			}
+			cmd := exec.Command("sh", "pt-guard.sh")
+			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1", "PT_GUARD_ON_SECS=1", "PT_GUARD_CEIL_SECS=1",
+				"PT_GUARD_THROTTLE_PCT="+c.throttlePct, "PT_GUARD_DISK_BPS=200000000")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("guard: %v\n%s", err, out)
+			}
+			if got := readFile(t, root, cg+"pt-work/io.max"); got != c.wantIoMax {
+				t.Errorf("pt-work io.max %q, want %q", got, c.wantIoMax)
+			}
+			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, c.wantSaidPart) {
+				t.Errorf("events %q, want %q", ev, c.wantSaidPart)
+			}
+		})
+	}
+}
+
 // The install fits in a heredoc and names its version; the guard script is
 // valid sh.
 func TestPtGuardInstall(t *testing.T) {
@@ -199,5 +245,166 @@ func TestPtGuardInstall(t *testing.T) {
 		if out, err := exec.Command("sh", "-n", "-c", src).CombinedOutput(); err != nil {
 			t.Errorf("%s: sh -n: %v %s", name, err, out)
 		}
+	}
+}
+
+// memRoot is a fake guest under sustained full memory pressure: init, the
+// agent, an interactive shell holding the most memory, and two work
+// processes, node (the biggest of the work) and eslint.
+func memRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	cg := "sys/fs/cgroup/"
+	writeFile(t, root, cg+"cgroup.subtree_control", "")
+	writeFile(t, root, cg+"cgroup.procs", "1\n")
+	writeFile(t, root, "proc/uptime", "123.45 1.0\n")
+	writeFile(t, root, "proc/pressure/io", "some avg10=90.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=85.00 avg60=0.00 avg300=0.00 total=1\n")
+	writeFile(t, root, "proc/pressure/memory", "some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=48.20 avg60=30.00 avg300=8.00 total=1\n")
+	writeFile(t, root, "proc/meminfo", "MemTotal:       66700008 kB\n")
+	writeFile(t, root, "sys/block/vda/dev", "253:0\n")
+	writeFile(t, root, "run/pt/.keep", "")
+	for pid, p := range map[string]struct{ comm, pages string }{
+		"1": {"pt-init", "100 50"}, "50": {"invm-agent", "9000 8000"},
+		"60": {"zsh", "9000000 8000000"}, "77": {"node", "9000000 7340032"}, "88": {"eslint", "900000 262144"},
+	} {
+		writeFile(t, root, "proc/"+pid+"/comm", p.comm+"\n")
+		writeFile(t, root, "proc/"+pid+"/statm", p.pages+" 10 1 0 0 0\n")
+	}
+	writeFile(t, root, cg+"pt-control/cgroup.procs", "50\n")
+	writeFile(t, root, cg+"pt-work/cgroup.procs", "60\n77\n88\n")
+	writeFile(t, root, cg+"pt-hog/cgroup.procs", "")
+	return root
+}
+
+func runGuard(t *testing.T, root string, env ...string) {
+	t.Helper()
+	cmd := exec.Command("sh", "pt-guard.sh")
+	cmd.Env = append(append(os.Environ(), "PT_GUARD_ROOT="+root), env...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("guard: %v\n%s", err, out)
+	}
+}
+
+// With swap, pt-work's memory.high leaves pt-control's ceiling and a
+// page-cache floor (a tenth of RAM, 1-8 GiB) out of RAM, never under half of
+// RAM; without swap it is "max" (a ceiling there only stalls the work).
+func TestPtGuardWorkMemoryHighLeavesTheCacheFloor(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name string
+		memK int64
+		want int64
+	}{
+		// 63.6 GiB: minus 1 GiB control, minus a tenth (6.4 GiB).
+		{"a 64 GB box", 66700008, 66700008*1024 - 1<<30 - 66700008*1024/10},
+		// 4 GiB: control 256 MiB (1/16), floor 1 GiB (the minimum).
+		{"a 4 GB box", 4194304, 4194304*1024 - 256<<20 - 1<<30},
+		// 2 GiB: never under half of RAM.
+		{"a 2 GB box", 2097152, 2097152 * 1024 / 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\nSwapTotal:      %d kB\n", c.memK, c.memK/4))
+			writeFile(t, root, "proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+			runGuard(t, root, "PT_GUARD_ONCE=1")
+			if got := readFile(t, root, "sys/fs/cgroup/pt-work/memory.high"); got != fmt.Sprint(c.want) {
+				t.Errorf("pt-work memory.high %s, want %d", got, c.want)
+			}
+		})
+	}
+	t.Run("no swap", func(t *testing.T) {
+		root := memRoot(t)
+		writeFile(t, root, "proc/meminfo", "MemTotal:       66700008 kB\nSwapTotal:             0 kB\n")
+		writeFile(t, root, "sys/fs/cgroup/pt-work/memory.high", "60000000000\n")
+		writeFile(t, root, "proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+		runGuard(t, root, "PT_GUARD_ONCE=1")
+		if got := readFile(t, root, "sys/fs/cgroup/pt-work/memory.high"); got != "max" {
+			t.Errorf("pt-work memory.high %s without swap, want max", got)
+		}
+	})
+}
+
+// Sustained full memory pressure: the biggest work process (never the shell,
+// though it holds more, nor the agent) moves to pt-hog under a tiny
+// memory.high, and the user is told; still under pressure, pt-hog is frozen;
+// still, its biggest process alone is killed and the rest thawed. The disk
+// guard does not slow the writes meanwhile: the disk is busy reading back
+// what memory pressure evicted.
+func TestPtGuardMemoryPressureThrottlesFreezesThenKillsOneHog(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	cg := "sys/fs/cgroup/"
+	runGuard(t, root, "PT_GUARD_TICKS=3", "PT_GUARD_MEM_ON_SECS=1", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1", "PT_GUARD_ON_SECS=1")
+	if got := readFile(t, root, cg+"pt-hog/cgroup.procs"); got != "77" {
+		t.Errorf("pt-hog holds %q, want node (77)", got)
+	}
+	if got := readFile(t, root, cg+"pt-hog/memory.high"); got != "67108864" {
+		t.Errorf("pt-hog memory.high %q", got)
+	}
+	if got := readFile(t, root, cg+"pt-hog/cgroup.freeze"); got != "0" {
+		t.Errorf("pt-hog cgroup.freeze %q, want thawed after the kill", got)
+	}
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only node (77)", got)
+	}
+	if got := readFile(t, root, cg+"pt-work/io.max"); got != "" {
+		t.Errorf("writes were slowed under memory pressure: %q", got)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"short of memory (stalled 48% for 1s); slowed node (pid 77), which holds 30.0 GB",
+		"paused node (pid 77)",
+		"stopped node (pid 77, 30.0 GB) so the box stays usable. Nothing else was stopped.",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+	if strings.Contains(ev, "zsh") || strings.Contains(ev, "invm-agent") {
+		t.Errorf("the shell or the agent was named:\n%s", ev)
+	}
+}
+
+// Once pressure stays low, pt-hog is thawed, its ceiling lifted and its
+// processes returned to pt-work.
+func TestPtGuardMemoryReleaseReturnsTheHog(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	cg := "sys/fs/cgroup/"
+	writeFile(t, root, "proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+	writeFile(t, root, cg+"pt-hog/cgroup.procs", "77\n")
+	writeFile(t, root, cg+"pt-hog/cgroup.freeze", "1\n")
+	writeFile(t, root, cg+"pt-hog/memory.high", "67108864\n")
+	// The startup release (a guard replaced while it held a hog).
+	runGuard(t, root, "PT_GUARD_ONCE=1")
+	if got := readFile(t, root, cg+"pt-hog/cgroup.freeze"); got != "0" {
+		t.Errorf("cgroup.freeze %q", got)
+	}
+	if got := readFile(t, root, cg+"pt-hog/memory.high"); got != "max" {
+		t.Errorf("memory.high %q", got)
+	}
+	if got := readFile(t, root, cg+"pt-work/cgroup.procs"); got != "77" {
+		t.Errorf("pt-work last got %q, want the hog back (77)", got)
+	}
+}
+
+// The zram install is valid sh, sized at a quarter of RAM, and leaves a
+// guest with a swap of its own alone.
+func TestGuestZramInstall(t *testing.T) {
+	s := guestGuardInstall(vmRateLimits{DiskMBps: 200})
+	if !strings.Contains(s, "swapon -p 100 /dev/zram0") || !strings.Contains(s, "$((mt / 4))") || !strings.Contains(s, `"$(wc -l < /proc/swaps)" -le 1`) {
+		t.Fatalf("install lacks the zram swap")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	if out, err := exec.Command("sh", "-n", "-c", guestZram).CombinedOutput(); err != nil {
+		t.Errorf("sh -n: %v %s", err, out)
 	}
 }

@@ -51,7 +51,7 @@ export async function claimAndEnqueueSandboxArchive(
       SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
     `) as any[];
     if (root) {
-      await tx.update(sandboxes).set({ state: 'archived', lifecycleClaimedAt: null }).where(eq(sandboxes.id, args.sandboxId));
+      await tx.update(sandboxes).set({ state: 'archived', lifecycleClaimedAt: null, archivedAt: new Date() }).where(eq(sandboxes.id, args.sandboxId));
       return ROOT_VOLUME_ARCHIVED;
     }
     // Keep the size-aware upload deadline and runtime payload from the shared

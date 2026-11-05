@@ -286,6 +286,12 @@ type recipeForgetter interface {
 	ForgetRecipe(org, sha string) bool
 }
 
+// recipeDistruster is a store that can be told a hint recipe it gave did not
+// assemble its block.
+type recipeDistruster interface {
+	DistrustRecipe(org, sha string)
+}
+
 // HasRecipe says whether block sha's recipe is cached, in memory or on disk.
 func (s *S3Store) HasRecipe(org, sha string) bool {
 	k := recipeKey(org, sha)
@@ -346,6 +352,9 @@ func (s *S3Store) WarmRecipes(ctx context.Context, org string, shas []string, pa
 	}
 	budget := rd.max / recipeWarmShare
 	var next, fetched, bytes atomic.Int64
+	// The recipes a bundle holds come a group at a time; the loop below
+	// reads the rest (and skips what the bundles put on the disk).
+	s.warmFromBundles(ctx, org, rd, shas, parallel, budget, &bytes, &fetched)
 	var wg sync.WaitGroup
 	for w := 0; w < min(max(parallel, 1), max(len(shas), 1)); w++ {
 		wg.Add(1)
@@ -475,6 +484,8 @@ func (s *S3Store) fetchRecipe(ctx context.Context, org, sha string, want SHA, f 
 			if mem {
 				recipeCache.put(k, rec)
 			}
+			// For the bundle of its group (bundle.go).
+			s.noteFetched(org, want, blob)
 		}
 		mu.Unlock()
 	}

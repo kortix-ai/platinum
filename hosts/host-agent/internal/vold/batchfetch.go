@@ -200,6 +200,7 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct
 	case <-d.ctx.Done():
 		return
 	}
+	d.hintBase(org, base, FormatChunked)
 	var shas []string
 	seen := map[Sha]bool{}
 	for _, s := range base.Blocks {

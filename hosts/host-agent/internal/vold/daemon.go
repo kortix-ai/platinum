@@ -26,9 +26,13 @@ import (
 
 // Config configures the daemon.
 type Config struct {
-	DataDir    string // /var/platinum/data/vol (overlays, state)
-	L1Dir      string // /var/platinum/data/vol-blocks
-	L1MaxBytes int64
+	DataDir string // /var/platinum/data/vol (overlays, state)
+	// GuestDiskBps is the guest disk's rate limit (bytes/s, 0: unknown): a
+	// quarter of it is backpressure's usable floor when that is more than
+	// 64 MiB/s (backpressure.go bpUsable).
+	GuestDiskBps int64
+	L1Dir        string // /var/platinum/data/vol-blocks
+	L1MaxBytes   int64
 	// L1MaxFn, when set, derives the L1 limit instead of L1MaxBytes: it is
 	// asked every 30 s, once the start scan has run, with the cache's current
 	// size (first: this is the first answer). Until then the cache is unbounded.

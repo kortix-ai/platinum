@@ -1029,6 +1029,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.share.detach":  volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
+	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
+	"volume.rpo": volCmdRpo,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
 }
@@ -1104,6 +1106,11 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 	}
 	return res, "", true
 }
+
+// errGuestUnavailable codes a detach the guest did not answer before
+// anything changed (volCmdUnmount): the control plane keeps the mount
+// mounted (vol/hostApi.ts, a refused detach) and the caller retries.
+const errGuestUnavailable = "guest_unavailable"
 
 var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
 
@@ -1359,7 +1366,19 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 			if len(holders) > 0 {
 				return nil, volBusy(holders)
 			}
-			return nil, err
+			var ce *vold.CodedError
+			if errors.As(err, &ce) {
+				return nil, err
+			}
+			// The guest did not unmount and named no holder: it could not be
+			// reached, or failed without saying why. Nothing was committed or
+			// removed, and the disk is attached and serving, so this is a
+			// refusal, not a failed final commit. Uncoded, handleVolCommand
+			// called it commit_failed and the control plane parked the mount
+			// as unflushed, which nothing drains: prod 2026-11-05, a Kortix
+			// /drives/me detach sent 3 s after a resume met "guest vsock
+			// unreachable", and every retry of it answered 503 commit_failed.
+			return nil, &vold.CodedError{Code: errGuestUnavailable, Msg: "guest unmount: " + err.Error() + "; the detach changed nothing", Retryable: true}
 		}
 	}
 	var final *vold.CommitResult
@@ -1585,6 +1604,36 @@ func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	res.Ref, res.HeadRef, res.Finished = nil, nil, nil
 	return res, nil
+}
+
+// volCmdRpo sets a running mount's bounded RPO target (seconds, -1 off, 0
+// the host default) without a reopen. The control plane persists the same
+// override for the mount's next open.
+func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID  string `json:"sandboxId"`
+		MountID    string `json:"mountId"`
+		RpoTargetS *int64 `json:"rpoTargetS"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.MountID == "" || p.RpoTargetS == nil {
+		return nil, fmt.Errorf("volume.rpo: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, p.MountID, 0)
+	if errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed) {
+		return nil, errVolMountGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	eff, err := c.SetRpoTarget(ctx, p.MountID, mi.Generation, *p.RpoTargetS)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
 }
 
 func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {

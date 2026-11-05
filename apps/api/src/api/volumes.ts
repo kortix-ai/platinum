@@ -1046,6 +1046,10 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
     // A detach, stop or delete took the mount while this command waited.
     case 'mount_gone': return new VolConflict(404, 'mount_not_found', 'the mount was detached, or its sandbox stopped, while the operation waited');
     case 'commit_failed': return new VolConflict(503, 'commit_failed', 'the commit did not complete; retry', { retryable: true });
+    // The guest did not answer the detach's unmount, before anything changed
+    // (host-agent vol_attach.go volCmdUnmount): the mount stays attached and
+    // mounted (vol/hostApi.ts, a refused detach), so a retry sends it again.
+    case 'guest_unavailable': return new VolConflict(503, 'guest_unavailable', 'the sandbox did not answer the unmount; the volume is still attached and nothing changed; retry the detach', { retryable: true, retry_after: 5 });
     // A detach the host's volume daemon could not take yet (vol/hostApi.ts sends it again).
     case 'volume_unavailable': return new VolConflict(503, 'unavailable', 'the volume service on the sandbox\'s host is restarting; the detach is retried by itself', { retryable: true, retry_after: 10 });
     default: return fallback === 'commit_failed'

@@ -47,7 +47,7 @@ import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
+import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
 import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -403,6 +403,19 @@ export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: S
 export function childRegion(sbx: { hostId: string | null; region: string | null }) {
   return sqlExpr<string | null>`COALESCE((SELECT region FROM hosts WHERE id = ${sbx.hostId}), ${sbx.region ?? null})`;
 }
+
+/**
+ * env_var_keys of a row, derived from env_vars in the database exactly as the
+ * sandboxes_env_derived trigger (drizzle 0137) derives the column: the names of
+ * an object, '{}' for anything else. For a row whose column is NULL (the
+ * backfill skipped archived rows); only the names come back, not the values.
+ */
+export const ENV_VAR_KEYS_DERIVED = sqlExpr<string[]>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) = 'object'
+  THEN COALESCE((SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(${sandboxes.envVars}) AS k), '{}'::text[])
+  ELSE '{}'::text[] END`.mapWith(sandboxes.envVarKeys);
+/** env_vars when it is neither an object nor JSON null (no writer stores one), else NULL. */
+export const ENV_VARS_IF_NOT_OBJECT = sqlExpr<unknown>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) IN ('object', 'null') THEN NULL ELSE ${sandboxes.envVars} END`
+  .mapWith(sandboxes.envVars);
 
 // EVERY single-sandbox response goes through here (GET /:id, its tombstone and
 // host-edge paths, PATCH /:id), so this is where env_vars stops. The row holds
@@ -2064,6 +2077,19 @@ type ExposedPort = {
    *  control plane in the path. It follows the host: re-read it after a move. */
   direct?: boolean; direct_host?: string; direct_url?: string;
 };
+/**
+ * What exposePorts' unlocked fast path reads: metadata.exposures and
+ * metadata.revoked_generations (NULL when the key or the metadata is absent,
+ * which the path reads exactly as it read an absent key), exposed_ports and
+ * region. Exported for the test that pins the projection.
+ */
+export const EXPOSE_FAST_COLUMNS = {
+  exposures: sqlExpr<Record<string, any> | null>`${sandboxes.metadata} -> 'exposures'`.mapWith(sandboxes.metadata),
+  revokedGenerations: sqlExpr<Record<string, any> | null>`${sandboxes.metadata} -> 'revoked_generations'`.mapWith(sandboxes.metadata),
+  exposedPorts: sandboxes.exposedPorts,
+  region: sandboxes.region,
+};
+
 // Read, mint and write are ONE unit, under a row lock taken at the top.
 //
 // This used to accept `metadata` / `exposedPorts` as parameters — the caller's
@@ -2152,12 +2178,10 @@ async function exposePorts(
   // pre-revoke generation, which the edge already refuses: the same outcome as
   // a token minted a moment before the revoke.
   if (!reqs.some((r) => r.protocol === 'tcp')) {
-    const [cur] = await db.select({
-      metadata: sandboxes.metadata,
-      exposedPorts: sandboxes.exposedPorts,
-      region: sandboxes.region,
-    }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
-    const m: any = cur?.metadata ?? {};
+    // Only the two metadata keys this path reads (EXPOSE_FAST_COLUMNS), not
+    // the whole object: ~0.9 KB a call on prod 2026-11-05, ~0.13 KB of it these.
+    const [cur] = await db.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    const m: any = cur ? { exposures: cur.exposures, revoked_generations: cur.revokedGenerations } : {};
     const have = new Set<number>(cur?.exposedPorts ?? []);
     const unchanged = !!cur && reqs.every((req) => {
       const prev = m.exposures?.[String(req.port)];
@@ -2643,8 +2667,28 @@ export const LIST_SLOW_MS = 5_000;
 // for state changes. The TTL is a backstop against a lost bump, not the
 // mechanism. Callers must have authorised the row first (loadSbxCached is
 // org-scoped); the env read is by id.
-const envCache = new Map<string, { version: number; env: Record<string, string>; expires: number }>();
+//
+// A held entry the version or the TTL no longer vouches for is revalidated by
+// CONTENT: the read returns env_vars only when its hash differs from the held
+// one's, so an env that did not change is not sent again. The backstop is the
+// same (the bytes are compared, not the version), only the bytes are not. Prod
+// 2026-11-05: 158 TTL re-reads in 30 min of envs that had not changed, 127 KB
+// each, ~11 KB/s of billed database egress; invalidateSbx (every lifecycle
+// write) dropped the entry and added more.
+const envCache = new Map<string, { version: number; env: Record<string, string>; hash: string | null; expires: number }>();
 const ENV_CACHE_TTL_MS = 5 * 60_000;
+/** sha256 of env_vars as Postgres renders it (jsonb's text form is canonical), computed in the database. */
+export const ENV_VARS_HASH = sqlExpr<string | null>`encode(sha256(convert_to(${sandboxes.envVars}::text, 'UTF8')), 'hex')`;
+/** The env read: version, hash, and env_vars unless its hash is `known` (then NULL). */
+export function sandboxEnvReadQuery(id: string, known: { hash: string | null } | undefined) {
+  return db.select({
+    envVersion: sandboxes.envVersion,
+    hash: ENV_VARS_HASH,
+    envVars: known
+      ? sqlExpr<Record<string, string> | null>`CASE WHEN ${ENV_VARS_HASH} IS NOT DISTINCT FROM ${known.hash}::text THEN NULL ELSE ${sandboxes.envVars} END`.mapWith(sandboxes.envVars)
+      : sandboxes.envVars,
+  }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+}
 export async function sandboxEnvCached(
   sbx: { id: string; envVersion?: number | null; envVarKeys?: string[] | null },
 ): Promise<Record<string, string>> {
@@ -2654,13 +2698,18 @@ export async function sandboxEnvCached(
   const hit = envCache.get(sbx.id);
   if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
   const r = await sbxFence.load(sbx.id,
-    async () => (await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
-      .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1))[0],
+    async () => {
+      const [row] = await sandboxEnvReadQuery(sbx.id, hit);
+      if (!row) return undefined;
+      // Same hash, same bytes: the held env is what env_vars holds now.
+      const same = !!hit && row.hash === hit.hash;
+      return { version: row.envVersion, hash: row.hash, env: (same ? hit!.env : row.envVars ?? {}) as Record<string, string> };
+    },
     (r) => {
-      envCache.set(sbx.id, { version: r?.envVersion ?? version, env: (r?.envVars ?? {}) as Record<string, string>,
+      envCache.set(sbx.id, { version: r?.version ?? version, env: r?.env ?? {}, hash: r?.hash ?? null,
         expires: Date.now() + ENV_CACHE_TTL_MS });
     });
-  const env = (r?.envVars ?? {}) as Record<string, string>;
+  const env = r?.env ?? {};
   if (envCache.size > 10_000) {
     for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
   }
@@ -2766,7 +2815,10 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
-  envCache.delete(id);
+  // The env is no longer served from the cache, but its hash is kept: the next
+  // read sends env_vars only if it changed (sandboxEnvCached).
+  const heldEnv = envCache.get(id);
+  if (heldEnv) heldEnv.expires = 0;
   sbxFence.invalidate(id);
 }
 
@@ -5641,13 +5693,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const hostAuth = c.get('auth');
     // Without env_vars (~1M GETs a day; the response carries only the names, which
     // come from the trigger-derived env_var_keys). A row the backfill did not reach
-    // reads env_vars once more, so its names stay right.
+    // (archived ones: the backfill skipped them) has its names derived in the
+    // database, exactly as the trigger derives env_var_keys, instead of reading
+    // env_vars back to take its keys here: prod 2026-11-05, ~1.1 GETs a second of
+    // such rows, 19.4 KB of env_vars each, for names a few hundred bytes long.
     const { sbx } = hostAuth?.role === 'host'
       ? { sbx: (await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
       : await loadSbxLite(c);
     if (sbx && sbx.envVarKeys == null) {
-      const [r] = await db.select({ envVars: sandboxes.envVars }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
-      (sbx as any).envVars = r?.envVars ?? {};
+      const [r] = await db.select({ keys: ENV_VAR_KEYS_DERIVED, odd: ENV_VARS_IF_NOT_OBJECT }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+      // Object.keys of the value, as before, for a value that is not an object.
+      sbx.envVarKeys = r?.odd != null ? Object.keys(r.odd as any) : (r?.keys ?? []);
     }
     if (sbx?.deletedAt) {
       if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
@@ -7664,12 +7720,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // vivo (h1 ≠ h2 microarch → unarchive→start = failed-start). Fall back
     // to the scheduler if the original host is unavailable or its guest IP
     // has been reused, and there's an S3 key to restore elsewhere.
+    //
+    // A DISK-ONLY archive (archiveMemoryDrop.ts: its memory image was dropped)
+    // takes this branch too, tarball or not. Only sandbox.unarchive can rebuild
+    // a disk-only generation (the host's unarchive_disk_only.go); without a
+    // tarball the box would otherwise fall through to a sandbox.start that has
+    // no memory refs to send and no local jail to start. Its refs live in S3
+    // like a tarball does, so it may restore elsewhere when its host cannot.
+    // Freshness-gated like every refs restore (unarchiveSnapRefsPayloadFor), so
+    // a failed-start that already ran past the archive never rolls back here.
+    const diskOnlyArchive = (sbx.state === 'archived' || sbx.state === 'failed-start')
+      && unarchiveSnapRefsPayloadFor(sbx as any)?.diskOnly === true;
     const needsUnarchive = !!sbx.archiveS3Key
-      && (sbx.state === 'archived' || sbx.state === 'failed-start');
+      && (sbx.state === 'archived' || sbx.state === 'failed-start')
+      || diskOnlyArchive;
     if (needsUnarchive) {
       rowMoved = true;
       let targetHostId = sbx.hostId!;
-      if (sbx.archiveS3Key && sbx.hostId) {
+      if ((sbx.archiveS3Key || diskOnlyArchive) && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
         const origAlive = origHost && origHost.state === 'ready'
           // A cordon means no NEW work: an unarchive materializes a whole rootfs
@@ -7747,17 +7815,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       claim = { ...claim, state: 'unarchiving' };
       holdStartClaim(c, id, claim);
       invalidateSbx(id);
-      // Computed once: the mapper returns null unless the refs are complete AND
-      // current, so a row that fails either gate falls through to the tarball.
-      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        // snapRefs when they are complete and current: the agent rebuilds the
-        // jail from the CAS and never reads the tarball. s3Key stays as the
-        // fallback for rows whose refs are missing, pre-v2 or stale — and for
-        // every host that has not yet rolled the reader.
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
-          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
+        // snapRefs when they are complete (or a disk-only generation) and
+        // current: the agent rebuilds the jail from the CAS and never reads the
+        // tarball (unarchivePayloadFor, migration.ts). A row that fails either
+        // gate carries none and falls through to the tarball. s3Key stays as
+        // the fallback for rows whose refs are missing, pre-v2 or stale — and
+        // for every host that has not yet rolled the reader.
+        payload: unarchivePayloadFor(id, sbx as any),
       });
       handOffStartClaim(c); // queued: the unarchive and its finisher own the claim
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
@@ -9480,9 +9546,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original
-      // when it's local-only.
+      // when it's local-only. A disk-only generation (archiveMemoryDrop.ts)
+      // lives in S3 too, tarball or not.
       let targetHostId = sbx.hostId!;
-      if (sbx.archiveS3Key) {
+      if (sbx.archiveS3Key || unarchiveSnapRefsPayloadFor(sbx as any)?.diskOnly === true) {
         try {
           // Same family pin as the /resume auto-migrate below — an archived
           // sandbox's snap was taken on the source CPU and only restores on
@@ -9532,17 +9599,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
         });
       }
-      // Computed once: the mapper returns null unless the refs are complete AND
-      // current, so a row that fails either gate falls through to the tarball.
-      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
+      // The refs as of the claim, not as of the load at the top: the archive
+      // memory drop (archiveMemoryDrop.ts) rewrites them only while the row is
+      // 'archived', and the claim above moved it to 'unarchiving'. A payload
+      // built from the earlier read could name a memory image dropped in
+      // between. One primary-key read, on the rare path (16 unarchives against
+      // 4,913 archives on prod in the week to 2026-11-05).
+      const [atClaim] = await db.select({
+        archiveS3Key: sandboxes.archiveS3Key, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb, vsockCid: sandboxes.vsockCid,
+        snapRefsRootfsKey: sandboxes.snapRefsRootfsKey, snapRefsRootfsSize: sandboxes.snapRefsRootfsSize,
+        snapRefsMemKey: sandboxes.snapRefsMemKey, snapRefsMemSize: sandboxes.snapRefsMemSize,
+        snapRefsSidecarKey: sandboxes.snapRefsSidecarKey, snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
+        snapRefsBucket: sandboxes.snapRefsBucket, snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey,
+        snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag, snapRefsGeneration: sandboxes.snapRefsGeneration,
+        snapRefsMemDroppedGen: sandboxes.snapRefsMemDroppedGen, snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
+        stoppedAt: sandboxes.stoppedAt, snapRefsCaptureToken: sandboxes.snapRefsCaptureToken,
+        snapCaptureToken: sandboxes.snapCaptureToken,
+      }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        // snapRefs when they are complete and current: the agent rebuilds the
-        // jail from the CAS and never reads the tarball. s3Key stays as the
-        // fallback for rows whose refs are missing, pre-v2 or stale — and for
-        // every host that has not yet rolled the reader.
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
-          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
+        // snapRefs when they are complete (or a disk-only generation) and
+        // current: the agent rebuilds the jail from the CAS and never reads the
+        // tarball (unarchivePayloadFor, migration.ts). A row that fails either
+        // gate carries none and falls through to the tarball. s3Key stays as
+        // the fallback for rows whose refs are missing, pre-v2 or stale — and
+        // for every host that has not yet rolled the reader.
+        payload: unarchivePayloadFor(id, (atClaim ?? sbx) as any),
       });
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
@@ -10117,10 +10199,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const body = exposeReqSchema.parse(await c.req.json());
 
-    // Lite: the handler reads state and deletedAt, and exposePorts reads the row
-    // itself. The full row carried env_vars (prod: ~24 KB average) on every
-    // re-expose, which clients send every ~5 s.
-    const { sbx } = await loadSbxLite(c);
+    // The handler reads state and deletedAt, and exposePorts reads the row
+    // itself, so this is the narrow by-id read (id, state, internal_ip,
+    // deleted_at) under the same org scope as loadSbx. The full row carried
+    // env_vars (prod: ~24 KB average) on every re-expose, which clients send
+    // every ~5 s; the lite row after it was still 2.7 KB of columns nothing here
+    // reads, at ~9.8 exposes a second (prod 2026-11-05: ~26 KB/s of billed
+    // database egress).
+    const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 

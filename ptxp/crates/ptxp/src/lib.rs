@@ -19,6 +19,7 @@ pub mod machine;
 pub mod newwin;
 pub mod onboard;
 pub mod output;
+pub mod placement;
 pub mod ports_cmd;
 pub mod recover;
 pub mod restart;
@@ -43,8 +44,18 @@ pub fn main() -> i32 {
     // The git wrapper's guard, before every git command that may destroy
     // work: no command tree, no threads, no update check (gitnet.rs).
     let mut args = std::env::args();
-    if args.nth(1).as_deref() == Some("git-guard") {
-        return gitnet::guard(&args.collect::<Vec<_>>());
+    match args.nth(1).as_deref() {
+        Some("git-guard") => return gitnet::guard(&args.collect::<Vec<_>>()),
+        // After a `git clone` / `git worktree add`: its rebuildable folders
+        // on the scratch disk before anything installs into them (placement.rs).
+        Some("git-placed") => return placement::after_git(&args.collect::<Vec<_>>()),
+        // The box setup script this build writes (what a computer on this
+        // release runs on a box): for live tests that bring one box current.
+        Some("box-bootstrap") => {
+            print!("{}", image::bootstrap_script());
+            return 0;
+        }
+        _ => {}
     }
     // The link daemon runs under its keeper, which starts it again after a
     // crash (ptxp-link daemon::supervise).
