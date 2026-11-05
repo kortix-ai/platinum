@@ -780,6 +780,29 @@ const CompleteBody = z.object({
   }).optional(),
 });
 
+/**
+ * The host_commands row as POST /commands/complete reads it (the command it
+ * finishes) and returns it (the finalized row its waiters are handed): every
+ * column, but a volume.logapply's payload without `entries`.
+ *
+ * `entries` are the log rows a logapply carries to its host (vol/driveLog.ts
+ * fanOutFresh), up to 256 KB. The host needs them, and gets them from the poll
+ * that hands it the command. The completion does not: for a logapply it reads
+ * only mountId and epoch (vol/hostApi.ts onVolCommandComplete), sandboxId when
+ * a state update names a sandbox (commandSandboxId), and the op-gated payload
+ * reads of the handler (builds, restore_clone, snapshot starts, optional
+ * mounts) never see this op. No waiter waits on a logapply (they are enqueued
+ * and forgotten). Read whole, the payload came back from the database twice
+ * per completion: prod 2026-11-05, 0.46-0.58 logapply completions a second at
+ * 43.9 KB of payload each, 127 bytes of it not `entries`, about 40-50 KB/s of
+ * billed database egress for bytes nothing read.
+ */
+export const COMPLETION_COMMAND_COLUMNS = {
+  ...getTableColumns(hostCommands),
+  payload: sql<typeof hostCommands.$inferSelect['payload']>`CASE WHEN ${hostCommands.op} = 'volume.logapply' THEN ${hostCommands.payload} - 'entries'::text ELSE ${hostCommands.payload} END`
+    .mapWith(hostCommands.payload),
+};
+
 /** The sandbox a command was issued for: its column, or (for a row enqueued
  * without one) the payload the host itself reads the id from. Both are written
  * by the control plane, never by the host. */
@@ -3310,7 +3333,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ratify binding is derived from, and a binding read from a row the caller
     // could choose is one refactor away from being no binding at all. Reading it
     // scoped costs nothing and removes that dependency.
-    const [origCmd] = await db.select().from(hostCommands)
+    // A logapply's carried rows stay in the database (COMPLETION_COMMAND_COLUMNS).
+    const [origCmd] = await db.select(COMPLETION_COMMAND_COLUMNS).from(hostCommands)
       .where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId))).limit(1);
 
     // Idempotency: the host-agent retries lost completion posts, so a
@@ -3724,7 +3748,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),
       sql`${hostCommands.finishedAt} IS NULL`,
-    )).returning();
+    )).returning(COMPLETION_COMMAND_COLUMNS);
     // A volume command's completion that carries no sandbox state writes only
     // its own row in here (its mount rows follow after, onVolCommandComplete):
     // one statement, which needs no transaction around it, and a transaction
