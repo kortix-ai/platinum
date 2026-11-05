@@ -119,8 +119,12 @@ func TestChunkedClaimBudgetIsTight(t *testing.T) {
 	cw.claim(cw.lanes().plan, chunkReq(400*catalogClaimMax, 1))
 	cat.mu.Lock()
 	defer cat.mu.Unlock()
-	if cat.busy < catalogBudget {
-		t.Fatalf("claims were in flight %s, under the %s budget: it was never spent", cat.busy, catalogBudget)
+	// The lane counts a claim from before its call to after it returns; the
+	// catalog only while it holds the claim. The lane runs out of budget
+	// first, by a few milliseconds per claim on a busy runner (292.99ms seen
+	// on CI), so spent means within one claim of the budget.
+	if floor := catalogBudget - cat.delay; cat.busy < floor {
+		t.Fatalf("claims were in flight %s, under %s of the %s budget: it was never spent", cat.busy, floor, catalogBudget)
 	}
 	if limit := catalogBudget + cat.delay + 60*time.Millisecond; cat.busy > limit {
 		t.Fatalf("claims were in flight %s of a %s budget, want at most %s", cat.busy, catalogBudget, limit)
