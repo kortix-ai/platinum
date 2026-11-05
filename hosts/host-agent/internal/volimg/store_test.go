@@ -28,11 +28,16 @@ type fakeS3 struct {
 	objs   map[string][]byte
 	mod    map[string]time.Time
 	copies atomic.Int64
+	// recipeGets counts GETs of recipe objects, bundleGets of recipe bundles.
+	recipeGets atomic.Int64
+	bundleGets atomic.Int64
 	// stallGets holds this many GETs open without a byte, like a bucket
 	// stall, until the client gives up.
 	stallGets atomic.Int64
 	// stallCopies holds every self-copy open until the client gives up.
 	stallCopies atomic.Bool
+	// gets: every GET's key, in order.
+	gets []string
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +47,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := parts[1]
+	if r.Method == http.MethodGet && strings.Contains(key, "/recipes/") {
+		f.recipeGets.Add(1)
+	}
+	if r.Method == http.MethodGet && strings.Contains(key, "/rbundles/") {
+		f.bundleGets.Add(1)
+	}
 	if r.Method == http.MethodGet && f.stallGets.Add(-1) >= 0 {
 		<-r.Context().Done()
 		return
@@ -53,6 +64,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.Method == http.MethodGet {
+		f.gets = append(f.gets, key)
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {

@@ -32,7 +32,9 @@
 # hypervisor exposure (bare-metal vs virtualized noiommu fallback).
 set -euo pipefail
 : "${PT_BOOTSTRAP_TOKEN:?set PT_BOOTSTRAP_TOKEN}"
-: "${PT_API_URL:=https://api.platinum.dev}"
+# The control plane this host registers with and polls. Required: a default
+# would silently enrol a self-hosted box into someone else's control plane.
+: "${PT_API_URL:?set PT_API_URL to your control plane URL (e.g. https://api.example.com)}"
 # Split-box deploys (the prod layout, CP on its own box) turn on the :18048
 # vsock-rpc proxy. Default OFF so single-box installs are unchanged.
 PT_VSOCK_RPC="${PT_VSOCK_RPC:-0}"
@@ -79,9 +81,28 @@ apt-get install -y -q --no-install-recommends \
   golang-1.22 nftables qemu-utils podman netavark aardvark-dns uidmap zstd squashfs-tools \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
-  build-essential ca-certificates curl unzip 2>&1 | tail -3
+  build-essential libext2fs-dev ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
 go version
+
+# The data dir on XFS reflink=1, BEFORE anything below writes under it (podman
+# storage, the CH fork marker, the agents). Forks and backups refuse without
+# reflink, and the stock Scaleway root is ext4. A data dir that is already
+# reflink-capable is left alone. One that is not but already holds files (a
+# reinstall of a host set up before this step) is left alone too, with a
+# warning: mounting over it would hide everything in it.
+log "1b/7 data dir /var/platinum/data (XFS reflink=1)"
+mkdir -p /var/platinum/data
+_rl=/var/platinum/data/.pt-reflink-probe
+if : > "$_rl" && cp --reflink=always "$_rl" "$_rl.2" 2>/dev/null; then
+  echo "  data dir already supports reflink"
+elif [ -n "$(ls -A /var/platinum/data 2>/dev/null | grep -v '^\.pt-reflink-probe')" ]; then
+  echo "  [!] /var/platinum/data has no reflink and already holds files; forks and backups will refuse on this host (see infra/scripts/setup-data-dir.sh)"
+else
+  rm -f "$_rl"
+  bash "$REPO_DIR/infra/scripts/setup-data-dir.sh"
+fi
+rm -f "$_rl" "$_rl.2"
 
 # Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
 # COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
@@ -156,43 +177,17 @@ if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervi
 fi
 cloud-hypervisor --version
 
-log "3/7 IP forward + bridge/NAT (matches infra/03-network.sh, no .service unit)"
+log "3/7 IP forward + bridge/NAT + the boot unit that restores them (infra/03-network.sh)"
 sysctl -wq net.ipv4.ip_forward=1
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-aec-forward.conf
-BRIDGE=pt-br0
-SUBNET=10.42.0.0/16
-HOST_IP=10.42.0.1
-EXT_IF=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
-if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
-  ip link add name "$BRIDGE" type bridge
-  ip addr add "$HOST_IP/16" dev "$BRIDGE"
-  ip link set "$BRIDGE" up
-fi
+# 03-network.sh adds its forward rules to this table and chain.
 nft list table inet platinum_filter >/dev/null 2>&1 || nft add table inet platinum_filter
 nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain inet platinum_filter forward '{ type filter hook forward priority 0; policy accept; }'
-
-# Always-on metadata/link-local guard chain. The host-agent is AUTHORITATIVE for
-# this chain at runtime (it re-applies it every 60s); this only covers the
-# window before the agent runs. Own base chain at priority -10 so it is
-# evaluated before the priority-0 forward chain, destination-only so a guest
-# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop.
-GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
-if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
-nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
-  nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
-nft flush chain inet platinum_filter guard
-printf '%s\n' \
-  "ip 169.254.0.0/16" "ip6 fe80::/10" "ip6 64:ff9b::/96" "ip6 2002:a9fe::/32" \
-  "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
-while read -r fam cidr; do
-  # shellcheck disable=SC2086  # GUARD_VERDICT is empty in counter mode, on purpose
-  nft add rule inet platinum_filter guard "$fam" daddr "$cidr" counter $GUARD_VERDICT
-done
-nft add rule inet platinum_filter guard ct state established,related accept
-nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
-nft add table inet platinum_nat
-nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
+# The bridge, NAT, metadata guard and forward rules, plus platinum-network.service,
+# which rebuilds them on boot. This step used to build them by hand with no unit,
+# so after a reboot pt-br0 was gone and no sandbox could get a TAP.
+PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}" bash "$REPO_DIR/infra/03-network.sh"
+systemctl enable platinum-network.service >/dev/null 2>&1 || true
 
 log "3b/7 I/O scheduler = mq-deadline on NVMe (makes build ionice load-bearing)"
 # STRUCTURAL half of the "heavy build I/O starves a guest boot past the 30s
@@ -228,6 +223,33 @@ mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
 (cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/platinum/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
+(cd hosts/pt-ka && CGO_ENABLED=0 go build -o /var/platinum/data/builds/pt-ka .)
+# pt-volfs: the volume helper (C, libext2fs linked statically). The agent probes
+# it at startup, and a host without it reports no volume support, so the CP
+# never places a sandbox with a volume on it. A failed build costs this host
+# volumes only, so it warns rather than abort the install.
+# Ubuntu 24.04's libext2fs (1.47.0) lacks ext2fs_set_dtime, so the host's own
+# toolchain cannot build it; fall back to the Debian trixie container CI and
+# build-host-binaries.sh use (libext2fs 1.47.2), on the podman installed above.
+pt_volfs_build() {
+  make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs 2>/dev/null && return 0
+  _img=public.ecr.aws/docker/library/debian:trixie-slim
+  podman run --rm -v "$REPO_DIR/hosts/host-agent/cmd/pt-volfs":/src:ro -v /tmp:/out "$_img" sh -ec '
+    apt-get update -qq >/dev/null
+    apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
+    cp /src/main.c /src/Makefile /tmp/ && make -s -C /tmp OUT=/out/pt-volfs' >/dev/null 2>&1
+  _rc=$?
+  podman rmi -f "$_img" >/dev/null 2>&1 || true
+  return $_rc
+}
+if pt_volfs_build \
+    && install -m 0755 /tmp/pt-volfs /usr/local/bin/pt-volfs \
+    && /usr/local/bin/pt-volfs --version >/dev/null 2>&1; then
+  log "   pt-volfs: installed (volumes enabled)"
+else
+  log "   WARNING: pt-volfs did not build; this host will not take sandboxes with volumes"
+fi
+rm -f /tmp/pt-volfs
 
 # Guest kernel. The host-agent self-test refuses to go 'ready' without it, so
 # fetch it HERE (was missing → every fresh host stuck in 'verifying'). Default =
@@ -303,19 +325,58 @@ fi
 # rewritten from scratch below, so a reinstalled prod host came back with
 # Cloud Hypervisor unconfined, no per-sandbox limits and its edge open to every
 # peer, without a word. Each key keeps the host's current value, else takes this
-# installer's environment (how a new host starts hardened); unset in both = off.
+# installer's environment, else the fleet profile below; unset in all three = off.
 carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
   _f=$1; shift
   for _k in "$@"; do
     _v=""
     if [ -r "$_f" ]; then _v=$(sed -n "s/^$_k=//p" "$_f" | tail -1); fi
     if [ -z "$_v" ]; then _v=$(printenv "$_k" || true); fi
+    if [ -z "$_v" ]; then _v=$(fleet_default "$_k"); fi
     _v=$(printf %s "$_v" | tr -d '\r\n')
     if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
   done
 }
-HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS)
+# THE FLEET PROFILE. A key that neither the host nor the installer sets takes
+# the value every prod host runs with. Without it a new host started as a
+# stranger: node-7 (51.158.248.138, 2026-11-04) came up with none of these, so
+# its guests booted with 4 KiB pages, no cmdline trims and Cloud Hypervisor as
+# root with every capability. As the emptiest host it took 35% of general
+# creates, and waitGuestReady was 617 ms against 393-413 on the rest (0.73 s
+# create run vs 0.47). An explicit value, 0 included, always wins.
+# PT_FLEET_PROFILE=0 installs without it (a host that must differ on purpose).
+fleet_default() {  # $1=key → the fleet's value, or nothing
+  [ "${PT_FLEET_PROFILE:-1}" = 0 ] && return 0
+  case "$1" in
+    PT_CH_PRIVDROP) echo 1 ;;
+    PT_CH_UID) echo platinum-vmm ;;
+    PT_VM_NET_MBPS) echo 500 ;;
+    PT_VM_DISK_MBPS) echo 200 ;;
+    PT_VM_DISK_IOPS) echo 10000 ;;
+    PT_BUILD_USERNS) echo 1 ;;
+    PT_BUILD_ROOTLESS) echo 1 ;;
+    PT_GUEST_RAM_THP) echo 1 ;;
+    PT_GUEST_CMDLINE_EXTRA) echo '"8250.nr_uarts=1 initcall_blacklist=jent_mod_init"' ;;
+    PT_TEMPLATE_COMPACTION) echo 1 ;;
+    PT_RESUME_SYNC_WARM_HOT) echo 1 ;;
+    PT_RESUME_READAHEAD_AFTER_READY) echo 1 ;;
+  esac
+}
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
+  PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY)
 EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
+# Object storage. host.env is rewritten below and this installer never wrote
+# these, so a host installed with it ran with S3 off (no volumes, no CAS
+# templates, no backups) although the runbook passes them. The installer env
+# wins (a rotated key), else the host keeps its current value on a reinstall.
+# The endpoint is host[:port] with no scheme, as the host-agent's client wants.
+S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX; do
+  _v=$(printenv "$_k" || true)
+  if [ -z "$_v" ] && [ -r /etc/platinum/host.env ]; then _v=$(sed -n "s/^$_k=//p" /etc/platinum/host.env | tail -1); fi
+  [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#^https\{0,1\}://##' -e 's#/*$##')
+  _v=$(printf %s "$_v" | tr -d '\r\n')
+  if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
+done)
 
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
 # this file is a systemd EnvironmentFile that gates host boot.
@@ -331,6 +392,8 @@ PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
 [ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
+[ -z "$S3_CARRY" ] || printf '%s\n' "$S3_CARRY" >> /etc/platinum/host.env
+printf '%s\n' "$S3_CARRY" | grep -q '^PT_S3_BUCKET=' || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the

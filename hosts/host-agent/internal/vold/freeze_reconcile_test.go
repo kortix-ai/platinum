@@ -126,8 +126,11 @@ func TestLeftoverFreezeIsThawedAndRetaken(t *testing.T) {
 
 // A guest sync that runs out of time is a guest writing faster than its
 // device takes it: a cadence commit is put off instead of freezing behind
-// that backlog, even without a sync budget (a data volume), and only up to
-// MaxDeferMs. An explicit commit still freezes.
+// that backlog, even without a sync budget (a data volume). Past MaxDeferMs
+// it still does not freeze (prod 2026-11-04: those freezes held every writer
+// for nine minutes): it fails, and a run of failures saves crash-
+// consistently (TestCadenceNeverFreezesAGuestWhoseSyncTimedOut). An
+// explicit commit still freezes.
 func TestSyncTimeoutPutsOffCadenceCommit(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
 	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}, syncErr: vsockTimeout()}
@@ -140,13 +143,13 @@ func TestSyncTimeoutPutsOffCadenceCommit(t *testing.T) {
 		t.Fatalf("cadence after a sync timeout: epoch=%v err=%v freezes=%d, want put off", e, err, g.freezes)
 	}
 	m.deferSince = time.Now().Add(-time.Minute)
-	if e, _, err = m.freezeSwitch(context.Background(), CommitOpts{Reason: "background"}); err != nil || e == nil || g.freezes != 1 {
-		t.Fatalf("cadence past MaxDeferMs: epoch=%v err=%v freezes=%d, want committed", e, err, g.freezes)
+	if e, _, err = m.freezeSwitch(context.Background(), CommitOpts{Reason: "background"}); err == nil || e != nil || g.freezes != 0 {
+		t.Fatalf("cadence past MaxDeferMs: epoch=%v err=%v freezes=%d, want failed without a freeze", e, err, g.freezes)
 	}
 	if err := m.writeAt(context.Background(), []byte("more"), 9*UnitSize); err != nil {
 		t.Fatal(err)
 	}
-	if e, _, err = m.freezeSwitch(context.Background(), CommitOpts{Reason: "api"}); err != nil || e == nil || g.freezes != 2 {
+	if e, _, err = m.freezeSwitch(context.Background(), CommitOpts{Reason: "api"}); err != nil || e == nil || g.freezes != 1 {
 		t.Fatalf("explicit commit: epoch=%v err=%v freezes=%d, want frozen", e, err, g.freezes)
 	}
 	// Any other sync failure still freezes without it.
@@ -161,9 +164,13 @@ func TestSyncTimeoutPutsOffCadenceCommit(t *testing.T) {
 	}
 }
 
-// A drive sync must hold what the guest wrote up to now (syncsGuest): a
-// guest sync that timed out does not put it off, the commit freezes.
-func TestSyncTimeoutStillFreezesDriveSync(t *testing.T) {
+// A drive sync must hold what the guest wrote up to now (syncsGuest), so a
+// guest sync that timed out can neither put it off nor save it crash-
+// consistently. It does not freeze either (that would hold every writer of
+// /home the way it held main2's, prod 2026-11-04): it fails with
+// guest_writing_hard, which the volume sync treats as a stall and retries.
+// A drive sync whose guest sync answered freezes as before.
+func TestSyncTimeoutFailsDriveSyncWithoutAFreeze(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
 	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}, syncErr: vsockTimeout()}
 	m.d.cfg.Guest = g
@@ -171,8 +178,16 @@ func TestSyncTimeoutStillFreezesDriveSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, _, err := m.freezeSwitch(context.Background(), CommitOpts{Reason: "sync"})
-	if err != nil || e == nil || g.freezes != 1 {
-		t.Fatalf("drive sync after a sync timeout: epoch=%v err=%v freezes=%d, want frozen", e, err, g.freezes)
+	var ce *CodedError
+	if e != nil || g.freezes != 0 || !errors.As(err, &ce) || ce.Code != ErrCodeGuestWritingHard || !ce.Retryable {
+		t.Fatalf("drive sync after a sync timeout: epoch=%v err=%v freezes=%d, want guest_writing_hard and no freeze", e, err, g.freezes)
+	}
+	if m.activeClean(true) {
+		t.Fatal("the drive sync's data left the active epoch")
+	}
+	g.syncErr = nil
+	if e, _, err = m.freezeSwitch(context.Background(), CommitOpts{Reason: "sync"}); err != nil || e == nil || g.freezes != 1 {
+		t.Fatalf("drive sync once the guest syncs again: epoch=%v err=%v freezes=%d, want frozen", e, err, g.freezes)
 	}
 }
 

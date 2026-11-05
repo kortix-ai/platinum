@@ -33,7 +33,12 @@
 // 3 (2026-10-29): the rootfs keeps the file capabilities its image ships
 // (security.capability: ping's cap_net_raw, newuidmap/newgidmap's
 // cap_setuid/cap_setgid), so a non-root user can ping and map a user namespace.
-export const GUEST_CONTRACT = 3;
+// 4 (2026-11-04): /tmp is mounted without discard and trimmed hourly. Its
+// discards reached / as punch holes that skip freeze protection, writing into
+// / while vold held it frozen for a commit (prod main2, ext4 WARNING).
+// 5 (2026-11-05): pt-init prefetches the in-VM agent during guest preparation;
+// rebuild default templates so they receive the updated boot path.
+export const GUEST_CONTRACT = 5;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
@@ -58,7 +63,7 @@ export const GUEST_CONTRACT = 3;
  *  templates.inline_guest_contract on a bump rebuilds every org's default
  *  template. Named templates get it on their next build; default templates get
  *  it with the next real GUEST_CONTRACT bump. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '4253d0bb2d62b772c90ccf0e9bd7cb8d21d674fe1dc2857d41bba437ace3bd1d';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '6377342edcf34c34883bb50049bbeb6806071c634532e5942e3518ca39378eb6';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

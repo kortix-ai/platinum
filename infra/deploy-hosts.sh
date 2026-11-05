@@ -127,8 +127,64 @@ fi
 # build across the fleet).
 abort() { warn "$*"; echo; echo "✗ ABORTING roll — fleet left partially rolled; investigate before continuing."; exit 1; }
 
+# ── FLEET PROFILE GATE ─────────────────────────────────────────────────────
+# node-7 (51.158.248.138) joined Production on 2026-11-04 with none of the
+# host.env flags every other host runs with: guests booted with 4 KiB pages,
+# no cmdline trims and the stock Ubuntu kernel (waitGuestReady 617 ms vs ~400),
+# Cloud Hypervisor ran as root. As the emptiest host it took 35% of general
+# creates, and four rolls (06:19-07:11) went through it without a word.
+# Every host a roll touches must carry the fleet profile (the keys
+# host-install.sh's fleet_default gives a new host), unless
+# infra/fleet-profile-exceptions names that key for that host, with why.
+# PT_FLEET_PROFILE_GATE=enforce (Production, from deploy-hosts.yml) refuses the
+# host before anything is copied to it; warn (the default) prints the drift.
+# The guest kernel is checked against infra/kernel/fleet-guest-vmlinux.sha12
+# and only ever warned about. Only profile keys are read from the host: never
+# a secret.
+FLEET_PROFILE_GATE="${PT_FLEET_PROFILE_GATE:-warn}"
+fleet_profile() {  # → KEY=value lines of host-install.sh's fleet_default
+  local fn keys
+  [ -r "$REPO_ROOT/infra/scripts/host-install.sh" ] || return 1
+  fn=$(awk '/^fleet_default\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$REPO_ROOT/infra/scripts/host-install.sh" 2>/dev/null)
+  [ -n "$fn" ] || return 1
+  keys=$(printf '%s\n' "$fn" | sed -n 's/^[[:space:]]*\(PT_[A-Z0-9_]*\)) .*/\1/p')
+  [ -n "$keys" ] || return 1
+  ( eval "$fn"; for k in $keys; do printf '%s=%s\n' "$k" "$(PT_FLEET_PROFILE=1 fleet_default "$k")"; done )
+}
+fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
+  local h ip want keys got exc missing k kver kknown
+  h=$1; ip=${h##*@}
+  want=$(fleet_profile) || { warn "$h: fleet profile gate: no fleet_default in infra/scripts/host-install.sh"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
+  keys=$(printf '%s\n' "$want" | cut -d= -f1 | paste -sd'|' -)
+  got=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n grep -E '^($keys)=' /etc/platinum/host.env || true") || {
+    warn "$h: fleet profile gate: could not read its host.env"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
+  exc=$(sed -e 's/#.*//' "$REPO_ROOT/infra/fleet-profile-exceptions" 2>/dev/null | awk -v ip="$ip" '$1 == ip { print $2 }' | tr ',' ' ')
+  missing=""
+  for k in $(printf '%s\n' "$want" | cut -d= -f1); do
+    grep -q "^$k=" <<<"$got" && continue
+    case " $exc " in *" $k "*) continue ;; esac
+    missing="$missing $k"
+  done
+  kver=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n sha256sum /var/platinum/data/templates/_kernel/vmlinux 2>/dev/null | cut -c1-12" || true)
+  kknown=$(sed -e 's/#.*//' "$REPO_ROOT/infra/kernel/fleet-guest-vmlinux.sha12" 2>/dev/null || true)
+  if [ -n "$kver" ] && ! grep -qw "$kver" <<<"$kknown"; then
+    warn "$h: guest vmlinux $kver is not a fleet build (infra/kernel/fleet-guest-vmlinux.sha12); swap it with infra/kernel/swap-guest-kernel.sh"
+  fi
+  if [ -z "$missing" ]; then
+    if [ -n "$exc" ]; then echo "    fleet profile: $h carries every key but the ones infra/fleet-profile-exceptions excuses:$(printf ' %s' $exc)"
+    else echo "    fleet profile: $h carries every key"; fi
+    return 0
+  fi
+  warn "$h lacks fleet-profile keys:$missing"
+  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default), or name them in infra/fleet-profile-exceptions with the reason"
+  [ "$FLEET_PROFILE_GATE" = enforce ] && return 1
+  return 0
+}
+# ── end FLEET PROFILE GATE ─────────────────────────────────────────────────
+
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
+  fleet_profile_gate "$H" || abort "$H refused by the fleet profile gate (PT_FLEET_PROFILE_GATE=$FLEET_PROFILE_GATE): it lacks fleet-profile keys"
   rsync -aqz --delete \
     --exclude '.git/' \
     --exclude 'node_modules/' \
@@ -509,7 +565,18 @@ for H in "${HOSTS[@]}"; do
     # mmap lock forever, so the read, and with it this roll, never returns.
     # comm and cgroup are read without that lock. comm is 15 chars: 'cloud-hyperviso'.
     ch_pids() { for f in /proc/[0-9]*/comm; do c=\$(cat \"\$f\" 2>/dev/null) || continue; [ \"\$c\" = cloud-hyperviso ] || continue; p=\${f#/proc/}; echo \${p%/comm}; done; }
-    live_vms() { for p in \$(ch_pids); do sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # A VMM already on its way out is not a session VM: a zombie, or a process
+    # with PF_EXITING (0x4 in /proc/PID/stat's flags) such as a VMM stuck in
+    # exit_mm, which can stay for hours after its sandbox stopped. The new
+    # agent reaps it, and counted as live it looked like a VM the restart
+    # killed (pt-host-ams-5 2026-11-04: an archived box's VMM, exiting since
+    # 17:37, aborted the 20:03 roll). /proc/PID/stat is read without the mmap lock.
+    exiting_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ \"\${3:-}\" = Z ] || [ \$(( \${9:-0} & 4 )) -ne 0 ]; }
+    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
+    # POST, how many ended by a stop/delete/archive/transfer command for that
+    # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
+    vm_lost() { lost=0; excused=0; lost_ids=''; for s in \$1; do printf '%s\n' \"\$2\" | grep -qxF \"\$s\" && continue; why=''; for op in stop delete archive transfer; do if printf '%s\n' \"\$3\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi; done; if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi; done; }
     restart_epoch=\$(date +%s)
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
@@ -610,9 +677,14 @@ for H in "${HOSTS[@]}"; do
     sleep ${PT_RECOVERY_SETTLE_SECONDS:-30}
     post_ch=\$(ch_pids | grep -c . || true)
     post_vms=\$(live_vms)
-    # Ten seconds of slack before the restart: a stop dispatched by the old
-    # agent just before it went down still counts as a stop.
-    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 10))\" --no-pager 2>/dev/null)
+    # Two minutes of slack before the restart: a stop dispatched by the old
+    # agent before it went down still counts as a stop. A big stop runs long:
+    # pt-host-ams-5 2026-11-04, a 12 GiB stop sent 17 s before the restart
+    # waited 5 s for a snapshot slot and finished 6 s after it; with ten
+    # seconds of slack it was "unexplained" and the roll aborted. Only a
+    # command for that very sandbox excuses it, so a longer window cannot hide
+    # a VM the restart killed.
+    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 120))\" --no-pager 2>/dev/null)
     echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: a restart must never kill a VM. These are the only lines the agent
     # logs when it kills a hypervisor on its own judgement; any of them in the
@@ -632,15 +704,7 @@ for H in "${HOSTS[@]}"; do
     # start after the recovered line, and the settle is 30 s. One unexplained
     # exit is tolerated (a guest powering itself off); builders and forks are
     # not session VMs and are not counted.
-    lost=0; excused=0; lost_ids=\"\"
-    for s in \$pre_vms; do
-      printf '%s\n' \"\$post_vms\" | grep -qxF \"\$s\" && continue
-      why=\"\"
-      for op in stop delete archive transfer; do
-        if printf '%s\n' \"\$window_journal\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi
-      done
-      if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi
-    done
+    vm_lost \"\$pre_vms\" \"\$post_vms\" \"\$window_journal\"
     echo \"    vm gate: \$(printf '%s\n' \"\$pre_vms\" | grep -c . || true) session VM(s) before, \$(printf '%s\n' \"\$post_vms\" | grep -c . || true) after; \$excused ended by a stop/delete command, \$lost unexplained\"
     if [ \"\$lost\" -gt 1 ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
@@ -651,6 +715,7 @@ for H in "${HOSTS[@]}"; do
       promote_out=\$(sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh)
       printf '%s\n' \"\$promote_out\"
       carrier_pre_ch=\$post_ch
+      carrier_pre_vms=\$post_vms
       if printf '%s\n' \"\$promote_out\" | grep -q 'already enforcing'; then
         # Nothing changed, so nothing to restart for. Every agent restart takes
         # the cell S3 gateway down with it (it lives in the agent process) and a
@@ -697,9 +762,16 @@ for H in "${HOSTS[@]}"; do
           | grep 'l2iso:' | tail -20 || true
         echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s); not dropping:\$carrier_missing\"; exit 19
       fi
-      carrier_min_ch=\$((carrier_pre_ch - 1))
-      if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
-        echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch\"; exit 20
+      # By SANDBOX ID, like the first restart's gate above: a VM the carrier
+      # restart's window saw stopped or deleted by a command is excused. The
+      # count-only check failed a healthy dev roll on exactly that: 2026-11-03,
+      # 51.159.110.159, 10 VMs to 7 while dev deleted a sandbox every ~2 s.
+      carrier_post_vms=\$(live_vms)
+      carrier_journal=\$(journalctl -u platinum-host-agent --since \"@\$((carrier_restart_epoch - 120))\" --no-pager 2>/dev/null)
+      vm_lost \"\$carrier_pre_vms\" \"\$carrier_post_vms\" \"\$carrier_journal\"
+      echo \"    carrier vm gate: \$carrier_pre_ch→\$carrier_post_ch; \$excused ended by a stop/delete command, \$lost unexplained\"
+      if [ \"\$lost\" -gt 1 ]; then
+        echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch — restart KILLED VMs:\$lost_ids\"; exit 20
       fi
       # Wait through one regular heartbeat after the synchronous startup beat.
       # The nft read-back above proves kernel state. This line proves the host

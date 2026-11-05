@@ -1,0 +1,73 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "snap-repush-ctl-pool",
+ "pr": 2805,
+ "commit": "61a6b9035f18092c7e65b442fd87910046c2c2ab",
+ "claim": "The stale stop-snap pass runs on the control pool, so user queries never queue behind it, and its asked-recently check reads 32 pages per run, not 2,430.",
+ "metrics": [
+  {
+   "name": "prod: repush select on the request pool, 1 s or slower, 24 h",
+   "unit": "runs",
+   "before": 47,
+   "after": 0,
+   "n": 47,
+   "where": "prod",
+   "window": "2026-11-04T07:37Z/2026-11-05T07:37Z",
+   "source": "[db.background.slow] lines for this statement: p50 1,963 ms, p90 3,966, max 11,220, 112 s total; after = on the control pool by construction (int test)"
+  },
+  {
+   "name": "prod: repush select pages read from disk, cold",
+   "unit": "pages",
+   "before": 2430,
+   "after": 32,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T07:30Z/2026-11-05T07:38Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of main's statement vs this PR's, same minute"
+  },
+  {
+   "name": "prod: repush select execution time, cold",
+   "unit": "ms",
+   "before": 330,
+   "after": 21.9,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T07:30Z/2026-11-05T07:38Z",
+   "source": "read-only EXPLAIN ANALYZE; warm runs 16-309 ms (main) vs 10-21 ms (this PR)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "snapRepush.int.test.ts::the re-push select waits on the control pool, not on a request connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/snapRepush.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the request-pool import the waiting backend is platinum-cp-{pid}, not platinum-cp-ctl-{pid}"
+  },
+  {
+   "id": "snapRepush.int.test.ts::the asked-recently check is a per-candidate lookup through host_commands_sbx_idx",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/snapRepush.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the plain NOT EXISTS plans without the per-candidate Limit subplan"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "61a6b9035f18092c7e65b442fd87910046c2c2ab",
+   "result": "pass",
+   "detail": "snapRepush.int 13/13 (both negative controls fail exactly their own test); tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "the pass is a background loop with no API surface; which pool it uses and its plan are pinned by the two int tests, and prod shows it as the absence of its [db.background.slow] request-pool lines after deploy"
+  }
+ ],
+ "rollback": "Revert the PR: the pass runs on the request pool with the materializing NOT EXISTS again."
+}

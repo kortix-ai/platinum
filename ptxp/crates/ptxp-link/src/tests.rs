@@ -22,6 +22,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "stream_tests.rs"]
+mod stream_tests;
+
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 /// The hooks' record dir, set once for the whole test binary.
@@ -63,7 +66,7 @@ fn home() -> Home {
 
 /// No temp root: these fixture homes live inside `$TMPDIR` itself.
 fn policy(files: &[&str], write: bool, exec: bool) -> LinkPolicy {
-    LinkPolicy { files: files.iter().map(|s| s.to_string()).collect(), write, exec, read_only: vec![], ..LinkPolicy::default() }
+    LinkPolicy { files: files.iter().map(|s| s.to_string()).collect(), write, exec, read_only: vec![], ..LinkPolicy::closed() }
 }
 
 fn denied(r: Result<PathBuf, LinkError>) -> String {
@@ -90,9 +93,14 @@ fn ops_keep_their_wire_names() {
 }
 
 #[test]
-fn default_policy_reaches_nothing() {
+fn the_default_policy_is_everything_ptxp_local_offers() {
+    // Founder, 2026-11-04: "make sure all of this is allowed by default".
     let p = LinkPolicy::default();
-    assert!(p.files.is_empty() && !p.write && !p.exec && p.open && p.clipboard && !p.paste && p.deny.is_empty());
+    assert_eq!(p.files, ["~"]);
+    assert!(p.write && p.write_files.is_empty() && p.exec && p.open && p.clipboard && p.paste && p.paste_images && p.deny.is_empty());
+    assert_eq!((p.read_only.clone(), p.rev, p.chosen.is_empty()), (vec!["$TMPDIR".to_string()], DEFAULTS_REV, true));
+    let c = LinkPolicy::closed();
+    assert!(c.files.is_empty() && !c.write && !c.exec && !c.paste);
     assert!(not_forwarded(22) && not_forwarded(1023) && not_forwarded(AGENT_PORT) && !not_forwarded(3000));
     assert_eq!(Op::Exec.timeout(), Duration::from_secs(15 * 60));
 }
@@ -100,16 +108,58 @@ fn default_policy_reaches_nothing() {
 // ── policy ───────────────────────────────────────────────────────────────────
 
 #[test]
-fn nothing_is_reachable_by_default() {
+fn the_default_reads_and_writes_the_home_but_never_its_secrets() {
     let h = home();
-    // By default only the temp folder is (read-only); this fixture home is inside it.
-    let none = LinkPolicy { read_only: vec![], ..LinkPolicy::default() };
+    let none = LinkPolicy { read_only: vec![], ..LinkPolicy::closed() };
     let m = denied(allowed_path(&none, "~/Projects/a.txt", false, &h.path));
-    assert!(m.contains("may not reach files") && m.contains("--allow-files"), "{m}");
+    assert!(m.contains("may not reach files") && m.contains("turned them off") && m.contains("--allow-files"), "{m}");
     let d = LinkPolicy::default();
-    assert!(d.files.is_empty() && !d.write && d.read_only == vec!["$TMPDIR".to_string()]);
-    let m = denied(allowed_path(&d, "/etc/hosts", false, &h.path));
-    assert!(m.contains("outside"), "{m}");
+    assert_eq!(allowed_path(&d, "~/Projects/a.txt", false, &h.path).unwrap(), h.path.join("Projects/a.txt"));
+    // A write anywhere under the home, not only Desktop and Downloads.
+    assert_eq!(allowed_path(&d, "~/Projects/new/out.txt", true, &h.path).unwrap(), h.path.join("Projects/new/out.txt"));
+    assert!(denied(allowed_path(&d, "/etc/hosts", false, &h.path)).contains("outside"));
+    // What stays refused with everything on: held-back files, logins and keys, files that run code.
+    let held = LinkPolicy { deny: vec!["~/Projects/a.txt".into()], ..d.clone() };
+    assert!(denied(allowed_path(&held, "~/Projects/a.txt", false, &h.path)).contains("held back"));
+    std::fs::create_dir_all(h.path.join(".ssh")).unwrap();
+    std::fs::write(h.path.join(".ssh/id_ed25519"), "k").unwrap();
+    assert!(denied(allowed_path(&d, "~/.ssh/id_ed25519", false, &h.path)).contains("never shared"));
+    std::fs::create_dir_all(h.path.join("Projects/r")).unwrap();
+    std::fs::write(h.path.join("Projects/r/.env.keys"), "k").unwrap();
+    assert!(denied(allowed_path(&d, "~/Projects/r/.env.keys", false, &h.path)).contains("stays on this computer"));
+    assert!(denied(allowed_path(&d, "~/.zshrc", true, &h.path)).contains("runs code"));
+}
+
+/// A link.json written by the release before rev 2 (onboarding's default then).
+const OLD_DEFAULT: &str = r#"{"files":["~"],"write":true,"write_files":["~/Desktop","~/Downloads"],"open":true,"clipboard":true,"paste":false,"exec":false,"read_only":["$TMPDIR"],"paste_images":true}"#;
+
+#[test]
+fn an_older_release_link_json_gets_the_new_defaults() {
+    let h = home();
+    let f = h.path.join(".config/platinum/link.json");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, OLD_DEFAULT).unwrap();
+    let p = policy::read_from(&f);
+    assert_eq!(p, LinkPolicy::default(), "the old defaults are the new defaults");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), OLD_DEFAULT, "migrated in memory: the file is untouched");
+    // Settings only a user could have written stay: no temp, no images, read-only, held-back files.
+    let narrowed = r#"{"files":["~/Projects"],"write":false,"open":true,"clipboard":true,"paste":false,"exec":false,"read_only":[],"paste_images":false,"deny":["/x/.env.keys"]}"#;
+    std::fs::write(&f, narrowed).unwrap();
+    let p = policy::read_from(&f);
+    assert!(p.exec && p.paste, "exec and paste: the old default, so on");
+    assert_eq!((p.files.clone(), p.write, p.read_only.is_empty(), p.paste_images, p.deny.clone()), (vec!["~/Projects".to_string()], false, true, false, vec!["/x/.env.keys".to_string()]));
+    // A narrower write list than the old default was the user's.
+    std::fs::write(&f, r#"{"files":["~"],"write":true,"write_files":["~/Desktop"]}"#).unwrap();
+    assert_eq!(policy::read_from(&f).write_files, ["~/Desktop"]);
+    // An already-migrated file (rev 2) is read as written: an explicit deny stays.
+    let denied = LinkPolicy { exec: false, paste: false, chosen: vec!["exec".into(), "paste".into()], ..LinkPolicy::default() };
+    policy::write_to(&f, &denied).unwrap();
+    assert_eq!(policy::read_from(&f), denied);
+    assert!(std::fs::read_to_string(&f).unwrap().contains("\"rev\": 2"));
+    // A future rev bump keeps the choices: only what was not chosen moves.
+    let mut older = LinkPolicy { rev: 1, ..denied.clone() };
+    older.migrate();
+    assert!(!older.exec && !older.paste && older.rev == DEFAULTS_REV);
 }
 
 #[test]
@@ -200,8 +250,8 @@ fn the_policy_file_round_trips_over_the_defaults() {
     assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
     assert!(std::fs::read_to_string(&f).unwrap().ends_with("}\n"));
     // A partial file keeps the defaults for what it leaves out; nonsense is the defaults.
-    std::fs::write(&f, r#"{"files":["~"]}"#).unwrap();
-    assert_eq!(policy::read_from(&f), LinkPolicy { files: vec!["~".into()], ..LinkPolicy::default() });
+    std::fs::write(&f, r#"{"files":["~/Projects"],"rev":2}"#).unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy { files: vec!["~/Projects".into()], ..LinkPolicy::default() });
     std::fs::write(&f, "not json").unwrap();
     assert_eq!(policy::read_from(&f), LinkPolicy::default());
 }
@@ -268,7 +318,7 @@ async fn listing_stat_mkdir_and_their_refusals() {
     assert!(h.path.join("Projects/m/n").is_dir());
     let ro = policy(&["~/Projects"], false, false);
     let e = answer::answer(&ro, &req(Op::FsMkdir, json!({ "path": "~/Projects/o" })), &none, &h.path).await.unwrap_err();
-    assert!(e.contains("not allowed"));
+    assert!(e.contains("not allowed") && e.contains("turned it off"), "{e}");
 }
 
 #[tokio::test]
@@ -276,7 +326,7 @@ async fn exec_is_refused_unless_allowed() {
     let h = home();
     let none = PortMap::new();
     let e = answer::answer(&policy(&["~"], false, false), &req(Op::Exec, json!({ "cmd": "echo hi" })), &none, &h.path).await.unwrap_err();
-    assert!(e.contains("not allowed") && e.contains("--allow-exec"));
+    assert!(e.contains("not allowed") && e.contains("turned it off") && e.contains("--allow-exec"), "{e}");
     let p = policy(&[], false, true);
     let r = answer::answer(&p, &req(Op::Exec, json!({ "cmd": "echo hi; pwd; echo err >&2; exit 3" })), &none, &h.path).await.unwrap();
     assert_eq!(r["stdout"].as_str().unwrap().lines().collect::<Vec<_>>(), vec!["hi", h.path.to_str().unwrap()]);
@@ -320,14 +370,15 @@ async fn clipboard_and_notify_go_through_their_hooks() {
     let text = "it's \"quoted\" $HOME `x`\nline 2";
     let clip = CLIPBOARD.lock().await;
     answer::answer(&p, &req(Op::ClipboardCopy, json!({ "text": text })), &none, &h.path).await.unwrap();
-    // Copy is on by default; reading this computer's clipboard is not.
-    let e = answer::answer(&p, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap_err();
+    // Copy and paste are both on by default; a user's --deny-paste turns reads off.
+    let unpasting = LinkPolicy { paste: false, ..LinkPolicy::default() };
+    let e = answer::answer(&unpasting, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap_err();
     assert!(e.contains("--allow-paste"), "{e}");
-    let pasting = LinkPolicy { paste: true, ..LinkPolicy::default() };
+    let pasting = LinkPolicy::default();
     let r = answer::answer(&pasting, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap();
     assert_eq!(r["text"], json!(text));
     drop(clip);
-    let off = LinkPolicy { clipboard: false, ..LinkPolicy::default() };
+    let off = LinkPolicy { clipboard: false, paste: false, ..LinkPolicy::default() };
     assert!(answer::answer(&off, &req(Op::ClipboardCopy, json!({ "text": "x" })), &none, &h.path).await.unwrap_err().contains("not shared"));
     assert!(answer::answer(&off, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.is_err());
     let title = format!("t-{}", std::process::id());
@@ -512,7 +563,7 @@ async fn the_agent_checks_the_secret_on_everything_but_health() {
     let r = raw_http(rig.addr, &format!("GET /ports HTTP/1.1\r\nHost: x\r\n{up}{ok}\r\n")).await;
     assert!(r.starts_with("HTTP/1.1 101") && r.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{r}");
 
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let bad = transport(rig.addr, "wrong");
     s.set_transport(Some(bad.clone()));
     assert!(matches!(s.dial(&bad, "/ports").await, Err(DialError::Refused(401))));
@@ -567,7 +618,7 @@ async fn wait_forwarded(s: &Session, box_port: u16) -> u16 {
 async fn ports_forward_byte_exact_with_half_close() {
     let rig = agent_rig().await;
     let box_port = echo_server().await;
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
     *rig.ports.lock().unwrap() = vec![box_port];
@@ -694,7 +745,7 @@ async fn websockets_and_the_host_header_pass_through_untouched() {
             });
         }
     });
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
     *rig.ports.lock().unwrap() = vec![box_port];
@@ -725,7 +776,7 @@ async fn the_box_reaches_this_computer_through_the_socket() {
     let e = local::call_at(&rig.socket, Op::Info, none.clone()).await.unwrap_err().to_string();
     assert!(e.contains("not connected") && e.contains("ptxp attach"), "{e}");
 
-    // Paste allowed here (it is off by default: secrets_held_back_… covers that).
+    // Paste on (the default); exec off, as a user's --deny-exec leaves it.
     let s = session(&h.path, LinkPolicy { paste: true, ..policy(&["~/Projects"], true, false) });
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
@@ -745,7 +796,7 @@ async fn the_box_reaches_this_computer_through_the_socket() {
     let cli = e.downcast_ref::<ptxp_api::CliError>().expect("a CliError the user reads");
     assert!(cli.message.contains("outside"), "{}", cli.message);
     let e = local::call_at(&rig.socket, Op::Exec, json!({ "cmd": "true" })).await.unwrap_err().to_string();
-    assert!(e.contains("not allowed"));
+    assert!(e.contains("not allowed"), "{e}");
 
     // The public client, as `ptxp local` runs it. PT_LINK_SOCKET is read by this test only.
     std::env::set_var("PT_LINK_SOCKET", &rig.socket);
@@ -886,7 +937,7 @@ async fn a_new_subscriber_never_gets_the_stale_list() {
     // The agent has read its (empty) list; then a server starts.
     tokio::time::sleep(Duration::from_millis(50)).await;
     *rig.ports.lock().unwrap() = vec![3000];
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let mut ws = s.dial(&transport(rig.addr, SECRET), "/ports").await.ok().unwrap();
     let mut lists = Vec::new();
     let until = tokio::time::Instant::now() + Duration::from_millis(3 * PORTS_POLL_MS);
@@ -908,7 +959,7 @@ async fn the_cleanup_record_rides_the_ports_channel() {
     let file = rig._dir.path().join("clean.json");
     let rec = |at: u64| super::cleanup::Record { ran_at: at, last: Some(super::cleanup::Pass { at, why: "disk".into(), worktrees: 3, bytes: 5_000_000_000, ..Default::default() }), ..Default::default() };
     std::fs::write(&file, serde_json::to_vec(&rec(100)).unwrap()).unwrap();
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let mut ws = s.dial(&transport(rig.addr, SECRET), PORTS_V2).await.ok().unwrap();
     let mut got = Vec::new();
     let mut wrote = false;
@@ -940,7 +991,7 @@ async fn the_cleanup_record_rides_the_ports_channel() {
 #[tokio::test]
 async fn the_agent_beats_on_ports_and_at_once_on_link() {
     let rig = agent_rig_beating(Duration::from_millis(60)).await;
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let t = transport(rig.addr, SECRET);
     let first_text = |mut ws: daemon::Ws, skip_ports: bool| async move {
         loop {
@@ -998,7 +1049,7 @@ async fn a_box_gone_behind_a_live_edge_is_redialled() {
         }
     });
     let live = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(60), heartbeat: Duration::from_millis(250), heartbeat_min: Duration::from_millis(250) };
-    let s = Session::with_liveness("test", Arc::new(LinkPolicy::default), PathBuf::from("/"), false, live);
+    let s = Session::with_liveness("test", Arc::new(LinkPolicy::closed), PathBuf::from("/"), false, live);
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
     let t0 = std::time::Instant::now();
@@ -1080,7 +1131,7 @@ fn dials_of(d: &Dials, path: &str) -> Vec<std::time::Instant> {
 }
 
 fn scripted_session(addr: std::net::SocketAddr, live: Liveness) -> Arc<Session> {
-    let s = Session::with_liveness("test", Arc::new(LinkPolicy::default), PathBuf::from("/"), false, live);
+    let s = Session::with_liveness("test", Arc::new(LinkPolicy::closed), PathBuf::from("/"), false, live);
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     s
 }
@@ -1268,7 +1319,7 @@ async fn real_proc_ports_and_specific_addresses() {
         s.write_all(b"eth0").await.unwrap();
     });
     let rig = agent_rig().await;
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let t = transport(rig.addr, SECRET);
     let ws = match s.dial(&t, &format!("/tcp?port={p}")).await {
         Ok(ws) => ws,
@@ -1297,7 +1348,7 @@ async fn drain_term(mut ws: ptxp_api::ws::Ws) -> (String, u16) {
 
 async fn term_rig(rig: &Rig, transport_up: bool) -> (Arc<Session>, ptxp_api::ws::LinkTerm, tempfile::TempDir, tokio::task::JoinHandle<()>) {
     let dir = tempfile::tempdir().unwrap();
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     if transport_up {
         s.set_transport(Some(transport(rig.addr, SECRET)));
     }
@@ -1431,7 +1482,7 @@ async fn ponging_edge() -> std::net::SocketAddr {
 }
 
 fn edge_session(addr: std::net::SocketAddr) -> Arc<Session> {
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     s
 }
@@ -1578,7 +1629,7 @@ async fn an_edge_that_answers_for_a_gone_agent_gets_the_link_prepared_again() {
             });
         }
     });
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
     let mut rx_gone = false;
@@ -1711,7 +1762,7 @@ async fn echo_through(local: u16, msg: &[u8]) -> Vec<u8> {
 async fn connections_ride_the_mux_and_stay_separate_under_load() {
     let rig = agent_rig().await;
     let box_port = echo_server().await;
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
     wait_until("the mux is up", || s.mux_up()).await;
@@ -1745,7 +1796,7 @@ async fn connections_ride_the_mux_and_stay_separate_under_load() {
 async fn without_the_mux_each_connection_gets_its_own_tunnel() {
     let rig = agent_rig().await;
     let box_port = echo_server().await;
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.mux_on.store(false, std::sync::atomic::Ordering::Relaxed);
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
@@ -1759,7 +1810,7 @@ async fn without_the_mux_each_connection_gets_its_own_tunnel() {
 #[tokio::test]
 async fn a_refused_box_port_closes_the_local_connection_over_the_mux() {
     let rig = agent_rig().await;
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     // No move back to 1:1 here: the "box" is this machine, and its port must stay refused.
     s.set_timing(super::gate::Timing { recheck: Duration::from_secs(3600), ..super::gate::Timing::immediate() });
     s.set_transport(Some(transport(rig.addr, SECRET)));
@@ -1784,7 +1835,7 @@ async fn a_refused_box_port_closes_the_local_connection_over_the_mux() {
 async fn the_table_names_the_shift_remembers_it_and_reaches_the_box() {
     let rig = agent_rig().await;
     let box_port = echo_server().await; // also bound here: the box is this machine
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("link-test.json");
     let _ = s.state_file.set(file.clone());
@@ -1819,7 +1870,7 @@ async fn the_table_names_the_shift_remembers_it_and_reaches_the_box() {
 
     // A restart: the same box port lands on the same shifted port, though
     // the next one up is free too.
-    let s2 = session(Path::new("/"), LinkPolicy::default());
+    let s2 = session(Path::new("/"), LinkPolicy::closed());
     let old: super::table::Table = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     s2.remember(old.remembered);
     s2.set_transport(Some(transport(rig.addr, SECRET)));
@@ -1835,7 +1886,7 @@ async fn a_shifted_port_moves_to_one_to_one_once_its_number_is_free() {
     // Stand-in: the box's port is "taken here" by a listener we can close.
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let want = blocker.local_addr().unwrap().port();
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     // The box lists `want`; the agent reaches the echo server through it? No:
     // list the real echo port and pin nothing; check the mechanics on `want`
     // through a stand-in table entry instead.
@@ -1932,7 +1983,7 @@ fn v2_port_lists_and_old_ones_both_read() {
 
 #[tokio::test]
 async fn platform_listeners_are_never_forwarded() {
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let p = l.local_addr().unwrap().port();
     drop(l);
@@ -1966,7 +2017,7 @@ async fn a_burst_against_a_small_backlog_server_completes() {
             });
         }
     });
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
     wait_until("the mux is up", || s.mux_up()).await;
@@ -2332,7 +2383,7 @@ async fn a_replaced_daemon_backs_off_instead_of_replacing_back() {
             });
         }
     });
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     let ch = tokio::spawn(s.clone().channel_for_tests("/link"));
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2428,7 +2479,7 @@ async fn a_rename_rekeys_the_link_and_drops_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path();
     // The daemon as `run` leaves it under `main2`.
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_label("main2");
     let _ = s.state_file.set(at(cfg, "main2", "json"));
     let _ = s.ports_file.set(at(cfg, "main2", "ports"));
@@ -2525,7 +2576,7 @@ async fn a_rename_in_case_only_keeps_the_link() {
     use super::daemon::{at, rekey, running_at, Keys};
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path();
-    let s = session(Path::new("/"), LinkPolicy::default());
+    let s = session(Path::new("/"), LinkPolicy::closed());
     s.set_label("marko");
     let _ = s.state_file.set(at(cfg, "marko", "json"));
     let lock = Pidlock::acquire(&at(cfg, "marko", "pid")).unwrap().unwrap();
@@ -2627,4 +2678,29 @@ async fn a_lost_handshake_is_hedged() {
     assert!(ws.is_ok(), "the second try connects");
     let took = t0.elapsed();
     assert!(took >= Duration::from_millis(2400) && took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn a_command_in_the_link_log_keeps_its_secrets_out() {
+    assert_eq!(answer::command_for_log("supabase stop --project-id abc"), "supabase stop --project-id abc");
+    assert_eq!(answer::command_for_log("GITHUB_TOKEN=ghp_x  gh pr list\n  --limit 3"), "GITHUB_TOKEN=… gh pr list --limit 3");
+    assert_eq!(answer::command_for_log("curl --token abc -H x --password=hunter2 --api-key k u"), "curl --token … -H x --password=… --api-key … u");
+    assert_eq!(answer::command_for_log("ls --color=auto"), "ls --color=auto");
+    let long = "x ".repeat(400);
+    assert_eq!(answer::command_for_log(&long).chars().count(), 300);
+}
+
+#[tokio::test]
+async fn exec_runs_in_the_users_login_shell() {
+    let h = home();
+    let sh = answer::login_shell();
+    assert!(sh.is_absolute() && sh.exists(), "{}", sh.display());
+    let p = policy(&["~"], false, true);
+    let r = answer::answer(&p, &req(Op::Exec, json!({ "cmd": "echo \"$0|$PT_LOCAL\"" })), &PortMap::new(), &h.path).await.unwrap();
+    let out = r["stdout"].as_str().unwrap().trim().to_string();
+    let (zero, local) = out.split_once('|').unwrap();
+    // A login shell names itself `-zsh` or `zsh` (or the full path).
+    let name = sh.file_name().unwrap().to_str().unwrap();
+    assert!(zero.trim_start_matches('-').ends_with(name), "{out} vs {}", sh.display());
+    assert_eq!(local, "1", "the window hook stays out of a command run here");
 }

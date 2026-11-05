@@ -177,7 +177,7 @@ infra/systemd/platinum-control-plane@.service
 # plane too, or a host roll could carry it while the control plane stays stale.
 while IFS= read -r hp; do
   case "$hp" in
-    apps/api/*) printf '%s\n' "$got" | grep -q '^apps/api/\*\*$' || {
+    apps/api/*) grep -q '^apps/api/\*\*$' <<<"$got" || {
       echo "deploy-hosts.yml rolls on $hp but deploy-cp.yml would not redeploy" >&2; exit 1; } ;;
   esac
 done < <(real_cp_paths /dev/null; awk '

@@ -423,7 +423,7 @@ STORAGE and PEERING. The consumer is a pi-worker session
 session, resumable, served over HTTP, with no filesystem of its own. That is a
 Durable Object, which is what a cell is.
 
-Run against Development 2026-08-30, real cells on `em-hungry-lewin`:
+Run against Development 2026-08-30, real cells on `em-hungry-lewin` (renamed `platinum-dev-h1` on 2026-11-03):
 
 | | | result |
 |---|---|---|

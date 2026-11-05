@@ -37,6 +37,13 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
     "needsUnarchive must include both 'archived' and 'failed-start' states").toBe(true);
   expect(seg.includes('if (needsUnarchive) {'),
     'the unarchive branch must be gated on needsUnarchive').toBe(true);
+  // The one other way in: a DISK-ONLY archive (archiveMemoryDrop.ts), tarball or
+  // not, in the same two states, and only while its refs are current (the
+  // payload builder is the freshness gate). Only sandbox.unarchive restores it.
+  expect(/const diskOnlyArchive = \(sbx\.state === 'archived' \|\| sbx\.state === 'failed-start'\)\s*&& unarchiveSnapRefsPayloadFor\(sbx as any\)\?\.diskOnly === true;/.test(seg),
+    'the disk-only arm must require the same states and current disk-only refs').toBe(true);
+  expect(/const needsUnarchive =\s*!!sbx\.archiveS3Key[\s\S]{0,120}\|\| diskOnlyArchive;/.test(seg),
+    'needsUnarchive takes the disk-only arm beside the tarball one').toBe(true);
 });
 
 test('#1 /start still prefers the original host + chains a start after unarchive', () => {

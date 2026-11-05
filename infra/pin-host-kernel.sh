@@ -27,6 +27,11 @@
 set -euo pipefail
 
 PIN_KVER="${PIN_KVER:-6.8.0-88-generic}"
+# The Debian version of the pinned kernel's packages on Launchpad, the fallback
+# when apt no longer carries them (see step 1). Known for the default PIN_KVER;
+# set PIN_DEB_VERSION for any other.
+if [ -z "${PIN_DEB_VERSION:-}" ] && [ "$PIN_KVER" = "6.8.0-88-generic" ]; then PIN_DEB_VERSION="6.8.0-88.89"; fi
+PIN_DEB_VERSION="${PIN_DEB_VERSION:-}"
 log()  { echo "▶ $*"; }
 ok()   { echo "  ✓ $*"; }
 warn() { echo "  ! $*" >&2; }
@@ -36,6 +41,17 @@ warn() { echo "  ! $*" >&2; }
 RUNNING="$(uname -r)"
 log "pinning host kernel to $PIN_KVER (running: $RUNNING)"
 
+pin_from_launchpad() {
+  local d p rc=0
+  d="$(mktemp -d)"
+  for p in linux-modules linux-image linux-modules-extra; do
+    curl -fsSL --retry 3 -o "$d/$p.deb" \
+      "https://launchpad.net/ubuntu/+archive/primary/+files/${p}-${PIN_KVER}_${PIN_DEB_VERSION}_amd64.deb" || rc=1
+  done
+  [ "$rc" -eq 0 ] && { dpkg -i "$d/linux-modules.deb" "$d/linux-image.deb" "$d/linux-modules-extra.deb" || rc=1; }
+  rm -rf "$d"
+  [ "$rc" -eq 0 ] && [ -e "/boot/vmlinuz-$PIN_KVER" ] && [ -d "/lib/modules/$PIN_KVER" ]
+}
 # 1. Ensure the pinned kernel is actually installed AND bootable. `/lib/modules`
 #    can survive an autoremove that stripped the /boot vmlinuz + versioned
 #    package (state 'rc') — so a modules dir alone is NOT proof it can boot.
@@ -50,9 +66,18 @@ if [ ! -e "/boot/vmlinuz-$PIN_KVER" ] || [ ! -d "/lib/modules/$PIN_KVER" ]; then
     # apt, and exiting here left the installer's kernel step half done. Pin the
     # kernel that IS running — an explicit PIN_KVER, or a manually installed
     # .deb + re-run, still wins.
-    warn "could not install $PIN_KVER from apt (not in the archive?) — pinning the RUNNING kernel $RUNNING instead"
-    warn "  to get $PIN_KVER anyway: fetch linux-{image,modules,modules-extra}-$PIN_KVER from launchpad.net, dpkg -i them, re-run with PIN_KVER=$PIN_KVER"
-    PIN_KVER="$RUNNING"
+    # Fetch the same three .debs from Launchpad's librarian and dpkg -i them.
+    # Without this a new host stays on the running kernel, and the scheduler's
+    # guest-kernel gate refuses it every template built for $PIN_KVER: it
+    # registers ready and is never placed on (node-7, 2026-11-04).
+    if [ -n "$PIN_DEB_VERSION" ] && pin_from_launchpad; then
+      ok "installed $PIN_KVER ($PIN_DEB_VERSION) from launchpad.net"
+    else
+      warn "could not install $PIN_KVER from apt or launchpad.net — pinning the RUNNING kernel $RUNNING instead"
+      warn "  this host then cannot run templates built for $PIN_KVER (scheduler guest-kernel gate)"
+      warn "  fix: set PIN_DEB_VERSION to the Debian version of $PIN_KVER's packages and re-run"
+      PIN_KVER="$RUNNING"
+    fi
   fi
 fi
 ok "kernel $PIN_KVER present"

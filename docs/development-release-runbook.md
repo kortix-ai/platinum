@@ -157,8 +157,24 @@ target="$(git rev-parse origin/staging)"
 node infra/ci/dispatch.mjs --workflow promote-prod.yml --ref prod --input "sha=$target" --wait
 ```
 
-The workflow fast-forwards `prod`, dispatches `deploy-cp.yml` on `prod`, binds
-to the exact downstream run, and waits for all deployment and smoke gates.
+The workflow first requires the commit's release proof
+(`infra/scripts/require-release-proof.sh`), then fast-forwards `prod`, dispatches
+`deploy-cp.yml` on `prod`, binds to the exact downstream run, and waits for all
+deployment and smoke gates.
+
+The release proof is mandatory and is checked on the exact commit:
+
+| Proof | Where it comes from | Refused when |
+|---|---|---|
+| Dynamic tests and latency | Commit status `preprod-gate`, posted by the pre-prod gate after it runs the commit on the load lane | No status, `pending`, or `failure` (a FAIL or REVIEW verdict). The newest status wins |
+| Blocking test suite | A successful staging `deploy-cp` run on that commit | No such run |
+
+Break glass, for an incident only: pass `break_glass_reason`. It is honoured only
+for an actor listed in the repository variable `RELEASE_BREAK_GLASS_ACTORS`, and
+it is announced in the run's warnings and job summary. That variable stays empty:
+every automation session shares one GitHub account, so listing it would let any
+session bypass the gate. In an incident the owner sets the variable, promotes,
+and clears it.
 
 Never merge an unrelated commit directly to `prod`. Never release a candidate
 because it is merely the latest commit. Confirm the candidate contains the

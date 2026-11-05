@@ -200,9 +200,24 @@ pub fn set_profile(profile: &str, patch: &[(&str, Option<&str>)], make_default: 
     set_profile_in(&paths::config_dir(), profile, patch, make_default)
 }
 
-pub fn set_profile_in(dir: &Path, profile: &str, patch: &[(&str, Option<&str>)], make_default: bool) -> std::io::Result<()> {
-    let mut cfg = load_in(dir);
-    let profiles = cfg.entry("profile").or_insert_with(|| toml::Value::Table(Default::default()));
+/// `config.toml` as a writer must start from it: an unreadable file is an
+/// error (never replaced by less), a damaged one moved aside first
+/// ([`super::state::read_for_write`]).
+fn load_for_write_in(dir: &Path) -> std::io::Result<toml::Table> {
+    let text = super::state::read_for_write(&dir.join("config.toml"), super::state::Kind::Toml)?;
+    Ok(text.parse::<toml::Table>().unwrap_or_default())
+}
+
+pub fn set_profile_in(
+    dir: &Path,
+    profile: &str,
+    patch: &[(&str, Option<&str>)],
+    make_default: bool,
+) -> std::io::Result<()> {
+    let mut cfg = load_for_write_in(dir)?;
+    let profiles = cfg
+        .entry("profile")
+        .or_insert_with(|| toml::Value::Table(Default::default()));
     if !profiles.is_table() {
         *profiles = toml::Value::Table(Default::default());
     }
@@ -315,7 +330,7 @@ pub fn set_in(dir: &Path, profile: &str, key: Key, value: &str) -> anyhow::Resul
             if clear || !v.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
                 return Err(CliError::new(format!("invalid profile name \"{v}\"")).hint("letters, digits, . _ -").code(2).into());
             }
-            let mut cfg = load_in(dir);
+            let mut cfg = load_for_write_in(dir)?;
             cfg.insert("default_profile".into(), toml::Value::String(v.to_string()));
             save_in(dir, &cfg)?;
         }
@@ -401,7 +416,12 @@ pub fn store_token(profile: &str, token: &Secret) -> std::io::Result<PathBuf> {
 
 pub fn store_token_in(dir: &Path, profile: &str, token: &Secret) -> std::io::Result<PathBuf> {
     let path = dir.join("credentials");
-    let mut map = std::fs::read_to_string(&path).map(|t| parse_credentials(&t)).unwrap_or_default();
+    // Every other profile's key stays: an unreadable file is an error, never
+    // rewritten with this one login.
+    let mut map = parse_credentials(&super::state::read_for_write(
+        &path,
+        super::state::Kind::Lines,
+    )?);
     let t = token.expose().trim();
     if t.is_empty() || t.contains(['\n', '\r']) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "an API key is one line"));
@@ -418,7 +438,10 @@ pub fn delete_token(profile: &str) -> std::io::Result<bool> {
 
 pub fn delete_token_in(dir: &Path, profile: &str) -> std::io::Result<bool> {
     let path = dir.join("credentials");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(false) };
+    let text = super::state::read_for_write(&path, super::state::Kind::Lines)?;
+    if text.is_empty() {
+        return Ok(false);
+    }
     let mut map = parse_credentials(&text);
     if map.remove(profile).is_none() {
         return Ok(false);

@@ -15,6 +15,7 @@
 // pre-auth route (see src/api/stripeWebhook.ts + its mount in server.ts) — it
 // can't live here because everything under /v1/* requires auth.
 
+import { configuredPublicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -179,7 +180,8 @@ async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise
 // allowlist gate matters — a redirect target taken from an unvetted Origin header
 // is an open redirect with a Stripe session id attached to it.
 function appOrigin(c: any): string {
-  if (process.env.PT_PUBLIC_APP_ORIGIN) return process.env.PT_PUBLIC_APP_ORIGIN;
+  const configured = configuredPublicAppOrigin();
+  if (configured) return configured;
   const hdr = c.req.header('origin') || '';
   if (hdr && isDashboardOrigin(hdr)) return hdr;
   const ref = c.req.header('referer') || '';
@@ -1408,21 +1410,39 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ code: z.string().trim().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return err(c, 400, 'bad_request', 'a code is required');
 
-    const { redeemPromotion, PromotionUnavailableError, BillingNotReadyError } = await import('../promotions');
+    const { redeemPromotion, PromotionUnavailableError, PromotionRefusedError, BillingNotReadyError } = await import('../promotions');
+    // A PERSON redeems: the one-per-person guards key on the user and their
+    // verified mailbox. A credential with no user behind it (an old org API key)
+    // would redeem with actor NULL, which those uniques do not bind, so one
+    // person could farm a code across every org they create. Platform admins
+    // keep the system path.
+    if (auth.role !== 'admin' && !auth.userId) {
+      return err(c, 403, 'sign_in_required', new PromotionRefusedError('sign_in_required').message);
+    }
     try {
       const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
+      // Re-read the org's tier on the way out. A claimer who never deposited is a
+      // free org, whatever tier it held before t1 needed a deposit (reclaim lowers it).
+      void import('../tierUpgrade').then((m) => m.maybeEvaluateOrg(auth.orgId)).catch(() => {});
       void audit(c, 'promotion.redeemed', {
         resourceType: 'promotion', resourceId: res.promotionCode,
-        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000 },
+        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000,
+                    expires_at: res.expiresAt?.toISOString() ?? null },
       });
       return c.json({
         ok: true,
         credit_usd: res.creditMicros / 1_000_000,
         balance_usd: res.balanceMicros / 1_000_000,
         campaign_name: res.campaignName,
+        expires_at: res.expiresAt?.toISOString() ?? null,
       });
     } catch (e: any) {
       if (e instanceof BillingNotReadyError) return err(c, 503, 'billing_not_ready', e.message);
+      if (e instanceof PromotionRefusedError) {
+        const status = e.code === 'busy' ? 429
+          : (e.code === 'email_unverified' || e.code === 'email_not_eligible' || e.code === 'sign_in_required') ? 403 : 409;
+        return err(c, status, e.code, e.message);
+      }
       if (e instanceof PromotionUnavailableError) return err(c, 400, 'promotion_unavailable', e.message);
       throw e;
     }

@@ -449,3 +449,24 @@ func TestPlacedAdoptionRecordIsNotReplacedByAnUnplacedOne(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+// The folders a sync or the change log made stay known until a commit
+// indexes them, however old their log records get: the drive log's rmdir
+// tells by them whether the guest's folder is the writer's.
+func TestAdoptedFoldersLastUntilACommitSettlesThem(t *testing.T) {
+	const vid = "01J0000000000000000000000A"
+	m := newTestMount(t, 4*BlockSize)
+	m.Adopt([]AdoptEntry{
+		{Path: "d", Vid: vid, Dir: true, Ino: 12, LogAt: time.Now().Add(-time.Hour).UnixMilli()},
+		{Path: "gone", Vid: vid, Dir: true, Gone: true},
+		{Path: "f", Vid: vid, Size: 1, MtimeMs: 1, Ino: 13},
+	})
+	got := m.AdoptedFolders()
+	if len(got) != 1 || got[0].Path != "d" || got[0].Ino != 12 {
+		t.Fatalf("folders %+v, want d alone", got)
+	}
+	m.adoptSettled(m.adoptSnapshot(), []string{"d"})
+	if got := m.AdoptedFolders(); len(got) != 0 {
+		t.Fatalf("settled folder still listed: %+v", got)
+	}
+}

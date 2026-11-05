@@ -59,6 +59,118 @@ pub struct DevBox {
     /// know (stopped, just booted, an older API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveRange>,
+    /// Whether its guest answers, and a restart or heal (apps/api
+    /// boxRestart.ts). None from an API without the fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+}
+
+/// A box's guest as the platform sees it: answering or not (the host probes
+/// it every ~30 s), since when, when Platinum heals it by itself, and the
+/// last restart (`restart`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Health {
+    /// `agent_ready`: None when unknown (stopped, no fresh sample).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answering: Option<bool>,
+    /// `agent_unready_since` (ISO 8601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_since: Option<String>,
+    /// `heal_after_s` / `heal_after_storm_s`: the silence after which
+    /// Platinum restarts it (the longer one while its disk reports freeze
+    /// trouble). None: it is not healed by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_after_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_after_storm_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+}
+
+/// `restart`: a restart asked for by its user or by the heal, and how it went.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Restart {
+    #[serde(default)]
+    pub id: String,
+    /// `user` or `heal`.
+    #[serde(default)]
+    pub reason: String,
+    /// `stopping`, `starting`, `done`, `failed`.
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub requested_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    /// The guest was not answering (the save is crash-consistent).
+    #[serde(default)]
+    pub hung: bool,
+    #[serde(default)]
+    pub hung_since: Option<String>,
+    #[serde(default, rename = "move")]
+    pub elsewhere: bool,
+    #[serde(default)]
+    pub host_from: Option<String>,
+    #[serde(default)]
+    pub host_to: Option<String>,
+    /// `saved`, `crash_consistent`, `lost`.
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub saved_at: Option<String>,
+    /// One line for a person: what happened to the data.
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// It could not be stopped on its host (a hypervisor that would not
+    /// exit, a host that went silent): taken off it and started elsewhere.
+    #[serde(default)]
+    pub fenced: bool,
+    /// Mounts released without their last writes (`data` is then `lost`).
+    #[serde(default)]
+    pub losses: Vec<Loss>,
+    /// What the host said it saved: `saved` or `crash_consistent`.
+    #[serde(default)]
+    pub host_saved: Option<String>,
+}
+
+/// A mount a restart released without its last writes: kept up to `saved_at`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Loss {
+    #[serde(default)]
+    pub mount_path: String,
+    #[serde(default)]
+    pub saved_at: Option<String>,
+}
+
+impl Restart {
+    /// The earliest save a lost mount was kept at (what "changes after" means).
+    pub fn lost_after(&self) -> Option<&str> {
+        let from_losses = self.losses.iter().filter_map(|l| l.saved_at.as_deref()).min();
+        match (self.data.as_deref(), from_losses) {
+            (_, Some(t)) => Some(t),
+            (Some("lost"), None) => self.saved_at.as_deref(),
+            _ => None,
+        }
+    }
+    pub fn active(&self) -> bool {
+        matches!(self.phase.as_str(), "stopping" | "starting")
+    }
+}
+
+impl Health {
+    fn parse(v: &Value) -> Option<Health> {
+        let restart = v.get("restart").filter(|x| x.is_object()).and_then(|x| serde_json::from_value::<Restart>(x.clone()).ok());
+        let h = Health {
+            answering: v.get("agent_ready").and_then(|x| x.as_bool()),
+            silent_since: s(v, &["agent_unready_since"]),
+            heal_after_s: v.get("heal_after_s").and_then(|x| x.as_u64()),
+            heal_after_storm_s: v.get("heal_after_storm_s").and_then(|x| x.as_u64()),
+            restart,
+        };
+        (h != Health::default()).then_some(h)
+    }
 }
 
 /// A running box's live-resize range, as its host reported it.
@@ -167,6 +279,7 @@ impl DevBox {
             role: s(&md, &[spec::META_ROLE]),
             supersedes: s(&md, &[spec::META_SUPERSEDES]),
             live: LiveRange::parse(v),
+            health: Health::parse(v),
             id,
         })
     }
@@ -730,13 +843,49 @@ async fn create_within(ctx: &Ctx, name: &str, size: Size, kind: &Kind, refused: 
     r
 }
 
+/// How many looks in a row a wait may miss (a 502, a reset, a timeout)
+/// before it gives up: a blip of the API never ends a wait of minutes.
+pub const POLL_MISSES: u32 = 6;
+
+/// One look in a loop that waits on a box: Some(box), or None when the
+/// look failed in a way worth looking again (counted in `misses`; the
+/// [`POLL_MISSES`]-th in a row, or a failure that is not transient, is the
+/// error). A good look resets the count.
+pub async fn poll_get(ctx: &Ctx, id: &str, misses: &mut u32) -> anyhow::Result<Option<DevBox>> {
+    match get(ctx, id).await {
+        Ok(b) => {
+            *misses = 0;
+            Ok(Some(b))
+        }
+        Err(e) => {
+            *misses += 1;
+            if e.is_transient() && *misses < POLL_MISSES {
+                Ok(None)
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// Until running (the first look at once, then 250 ms rising to 1 s); a
 /// dead state fails with its error.
 pub async fn wait_running(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Result<DevBox> {
     let t0 = Instant::now();
     let mut every = Duration::from_millis(250);
+    let mut misses = 0;
     loop {
-        let b = get(ctx, id).await?;
+        let Some(b) = poll_get(ctx, id, &mut misses).await? else {
+            if t0.elapsed() > timeout {
+                return Err(CliError::new(format!(
+                    "Platinum stopped answering while box {id} started"
+                ))
+                .hint("ptxp status")
+                .into());
+            }
+            tokio::time::sleep(super::error::backoff(misses).max(every)).await;
+            continue;
+        };
         match &b.state {
             BoxState::Running => return Ok(b),
             st if st.is_dead() || *st == BoxState::FailedStart => {
@@ -892,6 +1041,26 @@ pub async fn stop(ctx: &Ctx, b: &DevBox) -> Result<()> {
     };
     ctx.client.record(span.end_with(&r.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))));
     r
+}
+
+/// Asks for a restart (`POST /v1/sandboxes/:id/restart`): one that works when
+/// the box does not answer. Answers at once; the box's `health.restart`
+/// follows it. None from an API without the route (the caller stops and
+/// starts it itself).
+pub async fn restart(ctx: &Ctx, b: &DevBox, elsewhere: bool) -> Result<Option<Restart>> {
+    let r = ctx
+        .client
+        .for_origin(b.api_url.as_deref())
+        .post(format!("/v1/sandboxes/{}/restart", seg(&b.id)?))
+        .json(&serde_json::json!({ "move": elsewhere }))
+        .timeout(Duration::from_secs(30))
+        .send::<Value>()
+        .await;
+    match r {
+        Ok(v) => Ok(v.get("restart").and_then(|x| serde_json::from_value::<Restart>(x.clone()).ok())),
+        Err(e) if matches!(e.status(), Some(404) | Some(405)) && e.code() != Some("sandbox_not_found") => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Renames a box (`PATCH /v1/sandboxes/:id {name: box-<to>}`): the handle

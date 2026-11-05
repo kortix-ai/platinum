@@ -5,6 +5,7 @@
 // surface the dashboard expects in the legacy shape. All reads/writes hit
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
+import { publicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
 import { evict, evictPrefix, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
@@ -32,6 +33,7 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invite
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
+import { rateAllow, clientIpFromHeaders } from '../rateLimit';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -165,7 +167,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgName: c.req.query('org') ?? 'Kortix',
       inviterName: c.req.query('inviter') ?? 'Allen',
       role: (c.req.query('role') === 'admin' ? 'admin' : 'member'),
-      acceptUrl: (process.env.PT_PUBLIC_APP_ORIGIN ?? 'http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
+      acceptUrl: publicAppOrigin('http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
       recipientEmail: c.req.query('email') ?? 'friend@gmail.com',
       expiresAt: new Date(Date.now() + daysLeft * 24 * 60 * 60 * 1000),
     });
@@ -1010,6 +1012,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // are returned: their own email + the org name they're being invited to.
   // Absent/expired/consumed invites return valid=false with no side data so a
   // stale/leaked link doesn't leak org existence.
+  // The claim page's read of a PRINTED promo code (platinum.dev/<code>), before
+  // the visitor signs in. Only is_public campaigns answer; any other code is the
+  // same 404 as one that does not exist, so a private code stays unfindable.
+  // Never the campaign's name, cap or count. Throttled per IP.
+  .get('/promotions/:code/preview', async (c) => {
+    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
+    if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    const { publicPromotionPreview } = await import('../promotions');
+    const p = await publicPromotionPreview(c.req.param('code'));
+    if (!p) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    c.header('cache-control', 'public, max-age=30');
+    return c.json(p);
+  })
+
   .get('/orgs/invites/:id/preview', async (c) => {
     const id = c.req.param('id');
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);

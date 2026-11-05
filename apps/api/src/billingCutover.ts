@@ -30,6 +30,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { billingReadDb } from './billingReadDb';
 import { fenceArmed } from './accumulatorsReadiness';
 import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK,
          lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
@@ -857,7 +858,9 @@ export function startBoundarySentinel(
   running = true;
   const tickMs = opts.tickMs ?? SENTINEL_TICK_MS;
   const summaryEveryMs = opts.summaryEveryMs ?? SENTINEL_SUMMARY_EVERY_MS;
-  const ex = opts.ex ?? db;
+  // Read-only checks, some of them seconds long: on the billing read client,
+  // never on the request pool (billingReadDb.ts).
+  const ex = opts.ex ?? billingReadDb();
   console.log(`[billing-sentinel] post-cutover watch starting `
     + `(cycle=${tickMs >= 1000 ? `${Math.round(tickMs / 1000)}s` : `${tickMs}ms`}, leader only)`);
   (async () => {

@@ -61,6 +61,81 @@ func TestVolChunkerWritesRecipes(t *testing.T) {
 	}
 }
 
+// claimCounter counts the packs a write claims.
+type claimCounter struct {
+	*volimg.MemStore
+	mu     sync.Mutex
+	claims map[volimg.SHA]int
+}
+
+func (c *claimCounter) ClaimPack(ctx context.Context, org string, p volimg.SHA) error {
+	c.mu.Lock()
+	c.claims[p]++
+	c.mu.Unlock()
+	return c.MemStore.ClaimPack(ctx, org, p)
+}
+
+// A write that runs behind a commit's ack (ClaimBase) claims every pack of a
+// base recipe it inherits chunks from, the sweep fence a synchronous commit
+// gets from the base commit still being head. A base pack that is gone is not
+// inherited: the unchanged units are stored again, and the recipe names only
+// packs that exist.
+func TestVolChunkerClaimsInheritedBasePacks(t *testing.T) {
+	ctx := context.Background()
+	ms := volimg.NewMemStore()
+	st := &claimCounter{MemStore: ms, claims: map[volimg.SHA]int{}}
+	var text bytes.Buffer
+	for text.Len() < volimg.BlockSize {
+		text.WriteString("a block of text that chunks ")
+	}
+	base := append([]byte(nil), text.Bytes()[:volimg.BlockSize]...)
+	c := volChunker{st: st}
+	baseSha := vold.Sha(volimg.Sum(base))
+	if _, err := c.WriteChunked(ctx, vold.ChunkedReq{Org: "org", VolumeID: "vol", CommitID: "vc_1", Image: bytesView(base),
+		Dirty: func(int64) bool { return true }, Blocks: map[int64]vold.Sha{0: baseSha}, Base: map[int64]vold.Sha{}}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ms.GetRecipe(ctx, "org", baseSha.String())
+	if err != nil || len(rec.Packs()) == 0 {
+		t.Fatalf("base recipe: %v", err)
+	}
+	next := append([]byte(nil), base...)
+	copy(next[40*4096:], bytes.Repeat([]byte("changed unit "), 300))
+	nextSha := vold.Sha(volimg.Sum(next))
+	edit := func(claimBase bool) volimg.ChunkRef {
+		_, err := c.WriteChunked(ctx, vold.ChunkedReq{Org: "org", VolumeID: "vol", CommitID: "vc_2", Image: bytesView(next),
+			Dirty:  func(u int64) bool { return u == 40 },
+			Blocks: map[int64]vold.Sha{0: nextSha}, Base: map[int64]vold.Sha{0: baseSha}, ClaimBase: claimBase})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ms.GetRecipe(ctx, "org", nextSha.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Chunks[0]
+	}
+	edit(false)
+	if len(st.claims) != 0 {
+		t.Fatalf("a write that is not behind an ack claimed %v", st.claims)
+	}
+	edit(true)
+	for _, p := range rec.Packs() {
+		if st.claims[p] == 0 {
+			t.Fatalf("base pack %s inherited from without a claim", p)
+		}
+	}
+	// The base's pack is gone (the sweep took it): nothing inherits from it.
+	for _, p := range rec.Packs() {
+		ms.Delete(volimg.ObjectKey("org", volimg.KindPacks, p.String()))
+	}
+	edit(true)
+	got, err := st.Get(ctx, "org", nextSha.String())
+	if err != nil || !bytes.Equal(got, next) {
+		t.Fatalf("the block does not assemble without the gone pack: %v", err)
+	}
+}
+
 // The catalog client speaks the control plane's JSON (apps/api/src/vol/chunks.ts):
 // a claim's answers become entries, a stored answer without a usable ref is
 // left out (the writer stores the chunk), and a report goes in batches.
@@ -134,5 +209,16 @@ func TestVolCatalogWire(t *testing.T) {
 		if !strings.HasPrefix(p, "/internal/hosts/host_test_cat/vol/chunks/") {
 			t.Fatalf("posted to %s", p)
 		}
+	}
+}
+
+// A commit cuts git packs into recipes above 4096 spans only when the control
+// plane said every host reads them; otherwise the planner's pack splitting is off.
+func TestSplitSpansFollowsTheControlPlane(t *testing.T) {
+	if got := splitSpans(false); got >= 0 {
+		t.Fatalf("splitSpans(false) = %d, want negative (no pack splitting)", got)
+	}
+	if got := splitSpans(true); got != 0 {
+		t.Fatalf("splitSpans(true) = %d, want 0 (the planner default budget)", got)
 	}
 }

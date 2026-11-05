@@ -45,7 +45,7 @@ __all__ = [
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError",
     "AtomicReplaceUnsupportedError",
-    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "QuotaExceededError",
+    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "VolumeLockedError", "QuotaExceededError",
     "ReadOnlyMountError", "CommitFailedError",
     # volumes
     "Volume", "VolumeMountSpec", "VolumeUploader", "SandboxVolume",
@@ -246,6 +246,17 @@ class CommitFailedError(ServerError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class VolumeLockedError(ServerError):
+    """503 ``volume_locked``. A volume the create mounts was locked by another
+    operation past the lock timeout; nothing was created. Retry shortly."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_locked",
+                 retry_after_seconds: Optional[int] = None):
+        super().__init__(status, body, message, code)
+        self.retryable: bool = True
+        self.retry_after_seconds = retry_after_seconds
+
+
 _VOLUME_ERRORS: Dict[str, Any] = {
     "volume_not_found": VolumeNotFoundError,
     "volume_exists": VolumeExistsError,
@@ -270,6 +281,8 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         message += f" [{code}]"
     if detail and isinstance(detail, str):
         message += f": {detail}"
+    if code == "volume_locked":
+        return VolumeLockedError(status, body, message, code, retry_after_seconds)
     if code == "commit_failed":
         return CommitFailedError(status, body, message, code, retry_after_seconds)
     if code in _VOLUME_ERRORS:
@@ -1284,14 +1297,16 @@ class Sandbox:
 
     def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
-        .stop()/.pause()). Raises PlatinumError on a terminal failure state and
-        PlatinumTimeoutError on deadline. Each poll's request timeout is the
+        .stop()/.pause()). Raises PlatinumError on a terminal failure state (or, when
+        waiting for 'running', a sandbox settled as stopped or archived: call
+        start() first) and PlatinumTimeoutError on deadline. Each poll's request timeout is the
         time left, so a slow poll cannot stretch the wait past ``timeout``.
         Always polls at least once."""
-        return self._wait_until(target, time.time() + timeout, interval)
+        return self._wait_until(target, time.time() + timeout, interval, fail_fast_settled=True)
 
     def _wait_until(self, target: str, deadline: float, interval: float, *,
                     poll_past_deadline: bool = True,
+                    fail_fast_settled: bool = False,
                     last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """The poll loop behind wait_state and the waited lifecycle calls.
         ``poll_past_deadline=False`` (lifecycle continuations: the server
@@ -1320,6 +1335,10 @@ class Sandbox:
                 return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
                 raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
+            # A stopped or archived sandbox never becomes running by itself,
+            # so polling on would only spin to the deadline.
+            if fail_fast_settled and target == "running" and st in ("stopped", "archived"):
+                raise PlatinumError(0, s, f"sandbox {self.id} is {st}, not starting: call start() before waiting for running", "not_running")
             if time.time() + interval >= deadline:
                 break
             time.sleep(interval)

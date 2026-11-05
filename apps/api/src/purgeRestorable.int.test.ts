@@ -154,15 +154,14 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
     expect(await alive(id), 'a retention policy expiring is not a system destruction').toBe(false);
   });
 
-  dbTest('a HALF-WRITTEN backup is not a backup — restore-from-backup would fail on it', async () => {
-    // backup_s3_key is written when a backup is ENQUEUED; only
-    // backup_state='completed' means the object finished uploading. Both halves,
-    // exactly as sweepFailed.ts and /:id/restore-from-backup define it — one
-    // expression, so "the purge kept it" and "restore would work" cannot
-    // disagree.
+  dbTest('a newer backup attempt that never finished does not void the completed one', async () => {
+    // backup_s3_key is written only when a backup completes; backup_state is the
+    // LATEST attempt's status. A tombstone whose last attempt was still pending
+    // holds the earlier, complete object, exactly as /:id/restore-from-backup
+    // sees it — so "the purge kept it" and "restore would work" agree.
     const id = await tombstoned({ ageDays: 31, cause: 'host-agent: CH process exited', backup: 'pending' });
     await purgeSoftDeletedSandboxes();
-    expect(await alive(id)).toBe(false);
+    expect(await alive(id)).toBe(true);
   });
 
   dbTest('the retained set is COUNTABLE — the exemption reports its own size', async () => {

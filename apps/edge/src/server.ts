@@ -135,10 +135,11 @@ async function lookup(shortId: string): Promise<Route | null> {
 
 async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   const fullPattern = `sbx_${shortId}`;
+  // Named columns only, never the whole row (to_jsonb(s) read every column,
+  // env_vars included). The edge's database role is granted exactly these.
   const rows = await DB`
-    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata, host_id,
-           to_jsonb(s) -> 'auto_resume' AS auto_resume
-      FROM sandboxes s
+    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata, host_id, auto_resume
+      FROM sandboxes
      WHERE lower(id) = lower(${fullPattern})
      LIMIT 1
   `;

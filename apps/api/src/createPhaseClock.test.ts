@@ -87,7 +87,7 @@ test('the create handler marks its phases in order and logs before it waits', ()
 // around it (before the enqueue, after the wake) are what the line is for.
 test('the start handler marks its phases in order around its wait', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  const start = src.indexOf("  .post('/:id/start', async (c) => {");
+  const start = src.indexOf("  .post('/:id/start', startClaimGuard(async (c) => {");
   const end = src.indexOf("  .post('/:id/resize', async (c) => {", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);

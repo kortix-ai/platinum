@@ -161,6 +161,15 @@ def _crud(ctx, vols):
     for k in ("max_volumes", "max_bytes_per_volume", "commits_per_minute", "max_mounts_per_sandbox", "used_volumes"):
         if k not in (lim or {}) or not (lim[k] is None or isinstance(lim[k], int)):
             bad.append(f"limits.{k}={str((lim or {}).get(k))[:40]}")
+    # The org's stored bytes (an upper bound from its growth snapshot once one
+    # is read, vol/service.ts orgStoredBound): always a non-negative integer, asked twice (the
+    # second ask is the one a snapshot can answer).
+    for _ in range(2):
+        code, lim2, _ = ctx.req("GET", "/v1/volumes/limits")
+        used = (lim2 or {}).get("used_stored_bytes")
+        if code != 200 or not isinstance(used, int) or isinstance(used, bool) or used < 0:
+            bad.append(f"limits.used_stored_bytes={str(used)[:40]} (HTTP {code})")
+            break
     n1, v1 = vols.make("crud")
     for k, typ in (("id", str), ("name", str), ("temporary", bool), ("live_mounts", int), ("created_at", str), ("size_limit_bytes", int)):
         if not isinstance(v1.get(k), typ):
@@ -353,6 +362,65 @@ def _files(ctx, v):
     if get(ctx, v, "/hist.txt", at=c1)[1] != b"version-1" or get(ctx, v, "/hist.txt")[1] != b"version-2":
         bad.append("reads at=<older commit> vs head do not return each version")
     raise_bad(bad)
+
+
+@check("volume.deep.listing_carries_mode_owner", "volume")
+def listing_mode_owner(ctx):
+    """A recursive listing carries each entry's permission bits and owner, so a mount from outside
+    a sandbox (clients/ptfs, docs/internal/shared-volumes.md B1) shows an executable as 0755 and a
+    plain file as 0644 with no stat per file; the stat of the same file agrees."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("listmode")
+            bad = []
+            for path, mode in (("/bin/run.sh", "755"), ("/notes.txt", "644"), ("/secret.key", "600")):
+                code, b, _ = put(ctx, v, path, b"#!/bin/sh\necho ok\n", mode=mode)
+                if code != 201:
+                    raise Fail(f"PUT {path} mode={mode} -> {code}: {str(b)[:160]}")
+            code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/&recursive=true")
+            if code != 200 or not isinstance(b, dict):
+                raise Fail(f"list -> {code}: {str(b)[:160]}")
+            by = {e.get("path"): e for e in b.get("entries") or []}
+            for path, want in (("/bin/run.sh", 0o755), ("/notes.txt", 0o644), ("/secret.key", 0o600), ("/bin", 0o755)):
+                e = by.get(path)
+                if e is None:
+                    bad.append(f"{path} missing from the listing")
+                elif e.get("mode") != want or not isinstance(e.get("uid"), int) or not isinstance(e.get("gid"), int):
+                    bad.append(f"{path}: listing mode={e.get('mode')!r} uid={e.get('uid')!r} gid={e.get('gid')!r}, want mode {want:o}")
+            code, st, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/bin/run.sh')}")
+            if code != 200 or (st or {}).get("mode") != (by.get("/bin/run.sh") or {}).get("mode"):
+                bad.append(f"stat /bin/run.sh mode={(st or {}).get('mode')!r} differs from the listing")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
+@check("volume.deep.durability_fsync_setting", "volume")
+def durability_setting(ctx):
+    """A volume says what an acknowledged fsync survives: `async` by default, `fsync` after a PATCH
+    (docs/internal/shared-volumes.md milestone A), read back on GET and in the list; any other value
+    is a 400 that changes nothing."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("durab")
+            bad = []
+            if made.get("durability") != "async":
+                bad.append(f"a new volume says durability={made.get('durability')!r}, want 'async'")
+            code, b, _ = ctx.req("PATCH", f"/v1/volumes/{v}", {"durability": "fsync"})
+            if code != 200 or (b or {}).get("durability") != "fsync":
+                bad.append(f"PATCH durability=fsync -> {code}: {str(b)[:160]}")
+            code, b, _ = ctx.req("GET", f"/v1/volumes/{v}")
+            if code != 200 or (b or {}).get("durability") != "fsync":
+                bad.append(f"GET after the PATCH says {(b or {}).get('durability')!r}")
+            code, b, _ = ctx.req("PATCH", f"/v1/volumes/{v}", {"durability": "sometimes"}, retry_503=False)
+            err_ok(bad, "PATCH durability=sometimes", code, b, {400}, {"bad_request"})
+            if ctx.req("GET", f"/v1/volumes/{v}")[1].get("durability") != "fsync":
+                bad.append("a refused PATCH changed the durability")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
 
 
 @check("volume.deep.single_write_cap_413", "volume")

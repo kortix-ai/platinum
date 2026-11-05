@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { dbGlobal } from '../db/global';
@@ -19,12 +19,13 @@ import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { captureMessage } from '../observability';
-import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
+import { VOL_V_ASYNC_INDEX, VOL_V_CHUNK_BEHIND, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
+import { denseRecipesAllowed } from './denseRecipes';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
-import { parseShare, parseShareFallback, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
+import { enforceShareFallback, parseShare, parseShareFallback, platformOffShareColumns, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
@@ -254,6 +255,41 @@ export async function subimageOf(volumeId: string, commitId: string, subPath: st
   return row ? { commitId, imageSha: row.imageSha, indexSha: row.indexSha, sizeBytes: Number(row.sizeBytes), subPath } : null;
 }
 
+/** Folder images by (volume, commit, sub_path), as subimageOf returns them. */
+type SubimageMap = Map<string, CommitRef>;
+const subimageKey3 = (volumeId: string, commitId: string, subPath: string) => `${volumeId}\u0000${commitId}\u0000${subPath}`;
+
+/**
+ * The folder images a boot of this sandbox can serve its sub_path mounts from:
+ * at each volume's head, and at the commit each mount served last (headRefFor's
+ * fallback, and a create's prepared commit). One read for every mount, inside
+ * bootReads; a miss falls back to subimageOf, so the map only ever saves a read.
+ *
+ * Two exact primary-key probes per mount (head, then the commit it served
+ * last). Written as a join with `commit_id IN (head, mounted)` the IN was a
+ * join filter: Postgres probed the key on volume_id (and sub_path) only and
+ * walked every folder image the volume ever had. Prod 2026-11-04, a Kortix
+ * drive: 6,074 images read to keep one, 4,808 buffers, 48.7 ms, inside every
+ * create and start of a box with folder drives; this form, 14 buffers, 1 ms.
+ */
+export const subimagesOfSandboxQuery = (sandboxId: string) => sql`
+    SELECT si.volume_id, si.commit_id, si.sub_path, si.image_sha, si.index_sha, si.size_bytes
+      FROM ${volumeMounts} m
+      JOIN ${volumes} v ON v.id = m.volume_id
+      CROSS JOIN LATERAL (
+        SELECT x.volume_id, x.commit_id, x.sub_path, x.image_sha, x.index_sha, x.size_bytes FROM ${volumeSubimages} x
+         WHERE x.volume_id = m.volume_id AND x.commit_id = v.head_commit_id AND x.sub_path = m.sub_path
+        UNION ALL
+        SELECT x.volume_id, x.commit_id, x.sub_path, x.image_sha, x.index_sha, x.size_bytes FROM ${volumeSubimages} x
+         WHERE x.volume_id = m.volume_id AND x.commit_id = m.mounted_commit_id AND x.sub_path = m.sub_path
+      ) si
+     WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL AND m.sub_path <> ''
+  `;
+
+type SubimageRow = { volume_id: string; commit_id: string; sub_path: string; image_sha: string; index_sha: string; size_bytes: string | number };
+const subimageMap = (rows: SubimageRow[]): SubimageMap => new Map(rows.map((r) => [subimageKey3(r.volume_id, r.commit_id, r.sub_path),
+  { commitId: r.commit_id, imageSha: r.image_sha, indexSha: r.index_sha, sizeBytes: Number(r.size_bytes), subPath: r.sub_path }]));
+
 export async function recordSubimage(volumeId: string, commitId: string, subPath: string, r: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes?: number }): Promise<void> {
   const values = { volumeId, commitId, subPath, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.sizeBytes), contentBytes: Number(r.contentBytes ?? 0) };
   await db.insert(volumeSubimages).values(values).onConflictDoUpdate({
@@ -268,6 +304,14 @@ export async function recordSubimage(volumeId: string, commitId: string, subPath
  * does not exist yet and waiting up to `waitMs`. Null on timeout — the build
  * keeps running and the next call finds it. A build that fails with
  * sub_path_too_large raises that error.
+ *
+ * `follow` (a caller that wants the folder at head, and `commit` was head
+ * when it looked): an image of the folder at any later head serves too, and
+ * the derivation is coalesced. While another derivation of the same folder
+ * is in flight none is enqueued; once it lands, the next one is for the head
+ * as it is then (and is derived from the one that landed, as a delta). A
+ * head that moves every few seconds then costs one derivation at a time per
+ * folder, never one per head move that each chase a head already gone.
  */
 export async function ensureSubimage(
   vol: VolumeRecord, commit: CommitRecord, subPath: string, waitMs: number,
@@ -276,9 +320,20 @@ export async function ensureSubimage(
    * this many seconds answers with its failure instead of starting another
    * (an optional mount's prepare and retries: mountHolds.ts DERIVE_RETRY_S).
    */
-  opts: { reuseFailureS?: number } = {},
+  /**
+   * `atLeastSeq` (with follow): an image at any head from this seq on ends
+   * the wait, not only one at or after `commit` (a sync whose mount needs no
+   * more than that).
+   */
+  /**
+   * `known`: this (commit, folder)'s image, read a moment ago by the caller
+   * (a mount's prepare reads it beside the head). Only a hit is passed; a
+   * caller that found none lets this look again, as before.
+   */
+  opts: { reuseFailureS?: number; follow?: boolean; atLeastSeq?: number; known?: CommitRef | null } = {},
 ): Promise<CommitRef | null> {
-  const hit = await subimageOf(vol.id, commit.id, subPath);
+  const hit = opts.known && opts.known.commitId === commit.id && opts.known.subPath === subPath
+    ? opts.known : await subimageOf(vol.id, commit.id, subPath);
   if (hit) {
     // Keeps it (and the commit it derives from) retained while it is in use.
     void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
@@ -286,6 +341,11 @@ export async function ensureSubimage(
     )).catch(() => {});
     return hit;
   }
+  const follow = opts.follow === true && commit.seq != null;
+  const minSeq = Math.min(Number(commit.seq), opts.atLeastSeq ?? Number(commit.seq));
+  const later = async () => (follow ? (await subimageInRange(vol.id, subPath, minSeq, null))?.ref ?? null : null);
+  const early = await later();
+  if (early) return early;
   const { ensureGateway } = await import('./gateway');
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const { wakeHost } = await import('../commandWake');
@@ -294,16 +354,18 @@ export async function ensureSubimage(
   // once after a new head (and each host retries while it is derived), and a
   // look-then-enqueue without the lock let two callers both enqueue. The two
   // builds then wrote different bytes to the same sub/ key, and a host that
-  // read the first one's sha got the second one's index.bin.
-  const lockKey = `vol-subimage:${vol.id}:${commit.id}:${subPath}`;
-  const { cmdId, enqueued } = await db.transaction(async (tx) => {
+  // read the first one's sha got the second one's index.bin. Locked per
+  // folder, not per commit: a follower decides on what is in flight for the
+  // whole folder.
+  const lockKey = `vol-subimage:${vol.id}:${subPath}`;
+  const start = (target: CommitRecord) => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
       SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes,
              created_at > now() - make_interval(secs => ${Math.max(0, opts.reuseFailureS ?? 0)}) AS recent
         FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
-         AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
+         AND payload->'commit'->>'commitId' = ${target.id} AND payload->>'subPath' = ${subPath}
          AND created_at > now() - interval '1 hour'
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
@@ -314,17 +376,41 @@ export async function ensureSubimage(
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
     }
-    const from = await subimageReuseSource(tx, vol.id, commit, subPath);
+    if (follow) {
+      const busy = await tx.execute(sql`
+        SELECT 1 FROM host_commands c JOIN hosts h ON h.id = c.host_id
+         WHERE c.op = 'volume.gateway.subimage' AND c.payload->>'volumeId' = ${vol.id} AND c.payload->>'subPath' = ${subPath}
+           AND (c.status = 'pending' AND c.created_at > now() - make_interval(secs => ${SUBIMAGE_UNPICKED_S})
+             OR c.status = 'in_progress' AND c.picked_at > now() - make_interval(secs => ${SUBIMAGE_IN_FLIGHT_S})
+                AND h.last_heartbeat > now() - make_interval(secs => ${SUBIMAGE_HOST_SILENT_S}))
+         LIMIT 1
+      `) as any[];
+      if (busy.length) return { cmdId: null as string | null, enqueued: false };
+    }
+    const from = await subimageReuseSource(tx, vol.id, target, subPath);
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
-      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(target), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
     }, tx);
-    return { cmdId: id, enqueued: true };
+    subimageDerives.enqueued++;
+    return { cmdId: id as string | null, enqueued: true };
   });
+  let { cmdId, enqueued } = await start(commit);
   if (enqueued) wakeHost(gw.id);
+  if (!cmdId) subimageDerives.coalesced++;
   return waitUntil(subimageKey(vol.id), waitMs, async () => {
-    const got = await subimageOf(vol.id, commit.id, subPath);
+    const got = await subimageOf(vol.id, commit.id, subPath) ?? await later();
     if (got) return got;
+    if (!cmdId) {
+      // Coalesced behind another derivation of the folder. Once it is done
+      // this one starts, for the head as it is now.
+      const [v] = await db.select({ head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+      const now = v?.head && v.head !== commit.id ? await commitById(v.head) : null;
+      const target = now && now.seq != null && Number(now.seq) > Number(commit.seq) ? now : commit;
+      ({ cmdId, enqueued } = await start(target));
+      if (enqueued) wakeHost(gw.id);
+      return null;
+    }
     const [cmd] = await db.execute(sql`SELECT status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands WHERE id = ${cmdId}`) as any[];
     if (cmd?.status === 'failed') {
       if (subimageTooLarge(cmd, subPathMaxBytes(vol))) {
@@ -334,6 +420,59 @@ export async function ensureSubimage(
     }
     return null;
   });
+}
+
+/**
+ * How long an unfinished derivation counts as in flight for coalescing: past
+ * it a follower enqueues its own. One the gateway took counts for
+ * SUBIMAGE_IN_FLIGHT_S (the slowest whole builds took about 4 minutes; a
+ * delta takes well under a second) while its host still heartbeats; one no
+ * host took counts for SUBIMAGE_UNPICKED_S (a polling host takes a command
+ * within a second or two). A lost one holds the folder no longer than that.
+ */
+export const SUBIMAGE_IN_FLIGHT_S = 240;
+export const SUBIMAGE_UNPICKED_S = 30;
+const SUBIMAGE_HOST_SILENT_S = 90;
+
+/** Derivations enqueued, and head reads that waited on one in flight instead (the /metrics scrape). */
+export const subimageDerives = { enqueued: 0, coalesced: 0 };
+
+/**
+ * subimageInRange's read. The head commits it may take are the volume's live
+ * head commits from minSeq on, which volume_commits_live_head_seq_idx holds
+ * by (volume_id, seq): the range is a few index entries. Without it the
+ * planner walked volume_commits_retention_idx, keyed by volume_id alone, over
+ * every unpurged commit of the volume and filtered seq there: prod 2026-11-03,
+ * 24,474 rows (2,717 heap fetches) to find 4, 1.4 s cold and 9-10 s in
+ * [db-blockers] under load, on every sub_path mount sync of the busiest
+ * volumes. The predicate here must keep implying the index's
+ * (on_head, expired_at IS NULL, purged_at IS NULL).
+ */
+export function subimageInRangeQuery(volumeId: string, subPath: string, minSeq: number, beforeSeq: number | null) {
+  const below = beforeSeq == null ? sql.empty() : sql`AND c.seq < ${beforeSeq}`;
+  return sql`
+    SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes, c.seq
+      FROM volume_subimages si JOIN volume_commits c ON c.id = si.commit_id
+     WHERE si.volume_id = ${volumeId} AND si.sub_path = ${subPath}
+       AND c.volume_id = ${volumeId} AND c.on_head AND c.seq >= ${minSeq} ${below}
+       AND c.expired_at IS NULL AND c.purged_at IS NULL
+     ORDER BY c.seq DESC LIMIT 1
+  `;
+}
+
+/**
+ * The newest derived image of `subPath` at a head commit with
+ * minSeq <= seq < beforeSeq (no upper bound when null), still retained, or
+ * null. Marked used.
+ */
+export async function subimageInRange(volumeId: string, subPath: string, minSeq: number, beforeSeq: number | null): Promise<{ ref: CommitRef; seq: number } | null> {
+  const [row] = await db.execute(subimageInRangeQuery(volumeId, subPath, minSeq, beforeSeq)) as
+    Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string; seq: number | string }>;
+  if (!row) return null;
+  void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
+    eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, row.commit_id), eq(volumeSubimages.subPath, subPath),
+  )).catch(() => {});
+  return { ref: { commitId: row.commit_id, imageSha: row.image_sha, indexSha: row.index_sha, sizeBytes: Number(row.size_bytes), subPath }, seq: Number(row.seq) };
 }
 
 /** A derivation that failed. 503 'unavailable' for a required mount, as before; held sub_path_derive_failed for an optional one. */
@@ -407,15 +546,28 @@ export async function subimageReuseSource(tx: Tx, volumeId: string, commit: Comm
  * lives in another region, or null. Only that region's hosts can mount it, so
  * it decides where the box goes (vol/directory.ts).
  */
-export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[]) {
+export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[], resolved?: ResolvedVolumes) {
   if (!directoryMatters()) return null;  // no extra lookups on a single-region create
-  for (const s of specs) {
-    if (await resolveVolume(orgId, s.volume)) continue;
-    const e = await volumeElsewhere(orgId, s.volume);
-    if (e) return { entry: e, asked: s.volume };
+  // Every volume at once, judged in spec order (the first one elsewhere wins,
+  // as before): one after another, N mounts were N round trips on the create
+  // path (cp-roundtrips create_mounts). The reads are handed to the mounts'
+  // prepare through `resolved`, which would otherwise read each volume again.
+  const reads = specs.map((s) => {
+    const r = resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume);
+    r.catch(() => {});
+    resolved?.set(s.volume, r);
+    return r;
+  });
+  for (let i = 0; i < specs.length; i++) {
+    if (await reads[i]) continue;
+    const e = await volumeElsewhere(orgId, specs[i]!.volume);
+    if (e) return { entry: e, asked: specs[i]!.volume };
   }
   return null;
 }
+
+/** Volume reads one create already made, by the spec's volume name or id: its mounts' prepare starts from them. */
+export type ResolvedVolumes = Map<string, ReturnType<typeof resolveVolume>>;
 
 /** A spec's share request and fallback policy, only the keys it names. */
 const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback'> =>
@@ -503,6 +655,8 @@ type PrepareOpts = {
      */
     openBehindHead?: boolean;
     charge?: (phase: string, ms: number) => void;
+    /** Volume reads this request already made (mountsHomeElsewhere), used as each mount's first read. */
+    resolved?: ResolvedVolumes;
 };
 
 /**
@@ -579,10 +733,12 @@ export async function holdFor(orgId: string, spec: MountSpec, e: unknown, mayCre
 
 export async function prepareOne(
   orgId: string, s: MountSpec, settleBy: number,
-  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean; optional?: boolean }, clock: PhaseClock,
+  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean; optional?: boolean; resolved?: ResolvedVolumes }, clock: PhaseClock,
 ): Promise<PreparedMount> {
   const mark = (phase: string) => clock.mark(phase);
-  let vol = await resolveVolume(orgId, s.volume);
+  // The create read this volume a moment ago (mountsHomeElsewhere): its row
+  // starts the chain, and the departing-writer re-read below refreshes it.
+  let vol = await (opts.resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume));
   mark('pm_resolve');
   if (!vol) {
     await throwIfElsewhere(orgId, s.volume);
@@ -598,23 +754,36 @@ export async function prepareOne(
   // re-read the volume whether or not there was anything to wait for. A
   // departing writer can land between the read above and the check, which
   // then finds nothing in flight while `vol` still holds the older head.
-  await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
-  vol = (await resolveVolume(orgId, s.volume)) ?? vol;
+  //
+  // The check and the row are one statement (departingAndVolume): a writer
+  // that landed before it is in the row's head, one that had not is waited
+  // for and the row is read again after. One round trip where it was two.
+  const seen = await departingAndVolume(orgId, vol.id, s.subdir ?? '');
+  const waited = await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true, ...(seen ? { first: seen.departing } : {}) });
+  vol = (!waited && seen ? seen.vol : await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
   if (!vol.headCommitId) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`), 'volume_head_missing');
-  // Without a subdir the head is the one just read: its commit row goes out
-  // with the checks (a read, judged after them), one round trip fewer. A
-  // subdir may make a new head (ensureDir), so its read waits for that.
-  const headRead = s.subdir ? null : commitById(vol.headCommitId);
-  headRead?.catch(() => {});
+  // The head is the one just read: its commit row goes out with the checks (a
+  // read, judged after them). A subdir is stat-ed at that same commit
+  // (ensureDir would otherwise read the volume and its head again), and the
+  // head is read again only when making the folder moved it (mkdirs).
+  const headAt = vol.headCommitId;
+  const headRead = commitById(headAt);
+  headRead.catch(() => {});
+  // The folder's image at that head goes out with it too: in steady state it
+  // is there, and the derivation below then starts from the answer instead of
+  // asking again (only a hit is used; a miss is asked again as before).
+  const subRead = s.subdir ? subimageOf(vol.id, headAt, s.subdir) : null;
+  subRead?.catch(() => {});
   await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
   mark('pm_checks');
   if (s.subdir) {
     const { ensureDir } = await import('./files');
-    vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
+    const at = await headRead;
+    vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs, ...(at ? { head: at } : {}) });
     mark('pm_dir');
   }
-  const head = headRead ? await headRead : await commitById(vol.headCommitId!);
+  const head = vol.headCommitId === headAt ? await headRead : await commitById(vol.headCommitId!);
   if (!head) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`), 'volume_head_missing');
   mark('pm_head');
   let commit: CommitRef = refOf(head);
@@ -622,7 +791,8 @@ export async function prepareOne(
   if (s.subdir) {
     // An optional mount takes no derivation's failure twice in a minute, and
     // never waits past its short bound: it opens on what is there or is held.
-    const sub = opts.optional ? { reuseFailureS: DERIVE_RETRY_S, noLateWait: true } : {};
+    const known = head.id === headAt ? await subRead!.catch(() => null) : null;
+    const sub = { ...(opts.optional ? { reuseFailureS: DERIVE_RETRY_S, noLateWait: true } : {}), ...(known ? { known } : {}) };
     const derived = opts.openBehindHead && catchesUp(vol, s)
       ? await driveSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub)
       : await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub);
@@ -699,7 +869,7 @@ async function driveSubimage(
    * After the settle wait it opens on an earlier image, of any age when
    * vol.subimage_failed_fallback allows, or the caller holds it.
    */
-  opts: { reuseFailureS?: number; noLateWait?: boolean } = {},
+  opts: { reuseFailureS?: number; noLateWait?: boolean; known?: CommitRef | null } = {},
 ): Promise<CommitRef | null> {
   // A derivation that FAILED answers 503 from inside the wait. It is handled
   // like one that did not finish in time; the 503 surfaces only when there is
@@ -707,7 +877,7 @@ async function driveSubimage(
   let failed: unknown = null;
   const attempt = async (ms: number): Promise<CommitRef | null> => {
     try {
-      return await ensureSubimage(vol, head, subPath, ms, { reuseFailureS: opts.reuseFailureS });
+      return await ensureSubimage(vol, head, subPath, ms, { reuseFailureS: opts.reuseFailureS, known: opts.known });
     } catch (e) {
       if (!(e instanceof VolConflict && e.status === 503)) throw e;
       failed = e;
@@ -772,6 +942,121 @@ export async function newestEarlierSubimage(volumeId: string, subPath: string, b
   )).catch(() => {});
   return { commitId: row.commit_id, imageSha: row.image_sha, indexSha: row.index_sha, sizeBytes: Number(row.size_bytes), subPath };
 }
+
+/**
+ * The sub_path image a drive sync applies to a mount that shows `from` (the
+ * commit its last image is: its own side commit, or the head it last caught
+ * up to). Never a wait on a derivation past a few seconds:
+ *
+ *  - the head's image, or a later head's, when it is there (or lands within
+ *    vol.subimage_settle_ms);
+ *  - else the newest image of the folder already derived at an earlier head
+ *    that contains `from` (at or after the head that took the mount's
+ *    commit). The mount catches up to it, every file whole from that one
+ *    head, and the head's own image is a later sync: its derivation landing
+ *    sends one (hostApi.ts, scheduleFolderSync);
+ *  - else, with no such image yet, the first one that lands within
+ *    SYNC_SUBIMAGE_WAIT_MS;
+ *  - else null: nothing newer than the mount to apply yet. The derivation
+ *    landing sends the sync, so the host does not retry on its own.
+ *
+ * An image before `from` is never served: diffed against the mount's own
+ * newer files it would read as removing them.
+ *
+ * It replaces a 503 "still being derived" the host retried for 15 s and
+ * then deferred, sync after sync, while every head move started another
+ * full derivation: prod 2026-11-03, sub_path mounts behind for 8-83 minutes.
+ */
+export async function syncSubimage(vol: VolumeRecord, head: CommitRecord, subPath: string, from: string, waitMs: number):
+  Promise<{ ref: CommitRef; seq: number | null; behind: boolean } | null> {
+  if (head.seq == null) return null;
+  const [f] = await db.execute(sql`
+    SELECT c.seq, c.on_head,
+           (SELECT r.seq FROM volume_merge_jobs j JOIN volume_commits r ON r.id = j.result_commit_id
+             WHERE j.side_commit_id = c.id AND j.state = 'done' AND r.on_head) AS merged_seq
+      FROM volume_commits c WHERE c.id = ${from} AND c.volume_id = ${vol.id}
+  `) as Array<{ seq: number | string | null; on_head: boolean; merged_seq: number | string | null }>;
+  const floorRaw = f ? (f.on_head && f.seq != null ? f.seq : f.merged_seq) : null;
+  // The first head whose image the mount may take: the one that took its
+  // commit, or the one after the head it shows.
+  const floor = floorRaw == null ? null : Number(floorRaw) + (f!.on_head && f!.seq != null ? 1 : 0);
+  // An image the mount could take now: at or after the floor, and not what
+  // it already shows.
+  const usable = async () => {
+    if (floor == null) return null;
+    const x = await subimageInRange(vol.id, subPath, floor, null);
+    return x && x.ref.commitId !== from ? x : null;
+  };
+  const now = await usable();
+  // With one, the head's own image gets a short settle and the earlier one
+  // serves meanwhile. Without one (the usual case for a mount that writes:
+  // its sync commits first, and the head that took that commit is the only
+  // one it may take), the derivation of the folder in flight is waited for,
+  // a few seconds at most: a delta lands well within it. Answered "deriving"
+  // at once, a writer never took another writer's changes: each sync
+  // committed again, moved head again, and the next derivation was for a
+  // head the sync after it had already passed.
+  const wait = now || floor == null ? Math.max(0, Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS))) : SYNC_SUBIMAGE_WAIT_MS;
+  let got: CommitRef | null = null;
+  try {
+    got = await ensureSubimage(vol, head, subPath, wait, { follow: true, ...(floor != null && !now ? { atLeastSeq: floor } : {}) });
+  } catch (e) {
+    // A failed derivation, or no gateway to run one, is one that did not
+    // finish: the earlier image serves meanwhile, and the next read asks again.
+    if ((e as { status?: number })?.status !== 503) throw e;
+  }
+  if (got && got.commitId !== from) {
+    const seq = got.commitId === head.id ? Number(head.seq) : Number((await commitById(got.commitId))?.seq ?? NaN);
+    // A later image than the floor allows is every bit as good; an earlier one never serves.
+    if (got.commitId === head.id || seq >= (floor ?? Number(head.seq))) {
+      const behind = Number.isFinite(seq) && seq < Number(head.seq);
+      if (behind) syncSubimageServed.behind++;
+      return { ref: got, seq: Number.isFinite(seq) ? seq : null, behind };
+    }
+  }
+  const older = now ?? await usable();
+  if (!older) return null;
+  const behind = older.seq < Number(head.seq);
+  if (behind) syncSubimageServed.behind++;
+  return { ...older, behind };
+}
+
+/**
+ * A derivation of a drive folder failed: the head's is asked for again at
+ * once, the first time in a minute, and its landing sends the folder's syncs
+ * (hostApi.ts). Past that, a sync's head read (the next head move, or the
+ * minute reconcile) asks again, so a failure that repeats is retried at the
+ * pace syncs come, never in a loop of its own. Never throws.
+ */
+export async function retryFolderDerivation(volumeId: string, subPath: string): Promise<void> {
+  try {
+    const [n] = await db.execute(sql`
+      SELECT count(*)::int AS n FROM host_commands
+       WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${volumeId} AND payload->>'subPath' = ${subPath}
+         AND status = 'failed' AND created_at > now() - interval '1 minute'
+    `) as Array<{ n: number }>;
+    if ((n?.n ?? 0) > 1) return;
+    const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+    if (!vol?.headCommitId || vol.syncMode !== 'drive' || vol.deletedAt) return;
+    const live = await db.execute(sql`SELECT 1 FROM volume_mounts WHERE volume_id = ${volumeId} AND sub_path = ${subPath} AND unmounted_at IS NULL LIMIT 1`) as any[];
+    if (!live.length) return;
+    const head = await commitById(vol.headCommitId);
+    if (head) await ensureSubimage(vol as VolumeRecord, head, subPath, 0, { follow: true });
+  } catch (e: any) {
+    console.warn(`[vol] derive ${volumeId} /${subPath} again: ${e?.message ?? e}`);
+  }
+}
+
+/**
+ * How long a sync's head read waits for the folder's derivation when the
+ * mount has nothing earlier to take. The mount's commits are held meanwhile
+ * (vol_sync.go), so it stays short; a delta derivation takes well under a
+ * second, a host's poll another second or two.
+ */
+export const SYNC_SUBIMAGE_WAIT_MS = 3_000;
+
+/** Syncs that caught a mount up to an earlier head's image while the head's was derived (the /metrics scrape). */
+export const syncSubimageServed = { behind: 0 };
 
 /**
  * A read-only mount at a tag or commit. Nothing writes through it, so there is
@@ -856,6 +1141,21 @@ const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
  * - `among`: only these, so a wait follows the departures it started with.
  */
 async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
+  const c = departingColumns(volumeId, opts);
+  const [r] = await db.execute(sql`SELECT ${c.mounts} AS mounts, ${c.stuck} AS stuck, ${c.replicas} AS replicas, ${c.merges} AS merges`) as any[];
+  return departingOf(r);
+}
+
+/** departingWriterIds' four answers from one row (its own read, or departingAndVolume's). */
+function departingOf(r: any): Departing {
+  return {
+    mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])],
+    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[],
+  };
+}
+
+/** departingWriterIds' four scalar subqueries, each an id array. */
+function departingColumns(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): { mounts: SQL; stuck: SQL; replicas: SQL; merges: SQL } {
   const sub = opts.subdir ?? '';
   const overlaps = (col: ReturnType<typeof sql.raw>) => sql`(${sub}::text = '' OR ${col} = '' OR ${col} = ${sub}::text
     OR starts_with(${col}, ${sub}::text || '/') OR starts_with(${sub}::text, ${col} || '/'))`;
@@ -896,20 +1196,19 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
                     AND hc.status IN ('pending', 'in_progress')
                     AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
   const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
-  const [r] = await db.execute(sql`
-    SELECT
-      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+  return {
+    mounts: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
          JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND NOT COALESCE(${stuck}, false)) AS mounts,
-      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+        WHERE ${departing} AND NOT COALESCE(${stuck}, false))`,
+    stuck: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
          JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND COALESCE(${stuck}, false)) AS stuck,
-      -- A node replica closing (its last attachment left): its final commit
-      -- is a whole-volume writer's last data.
-      (SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
+        WHERE ${departing} AND COALESCE(${stuck}, false))`,
+    // A node replica closing (its last attachment left): its final commit
+    // is a whole-volume writer's last data.
+    replicas: sql`(SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
         WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND r.state = 'closing'
-          AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas}) AS replicas,
-      (SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
+          AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas})`,
+    merges: sql`(SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
          JOIN volume_commits c ON c.id = j.side_commit_id
          LEFT JOIN volume_mounts m ON m.id = c.mount_id
          LEFT JOIN sandboxes s ON s.id = m.sandbox_id
@@ -919,11 +1218,34 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
             AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
           -- A live replica's merge is a live writer's, not a departing one's.
           AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
-            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open'))) AS merges
-  `) as any[];
+            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open')))`,
+  };
+}
+
+/**
+ * The writers leaving a volume and the volume's row, in ONE statement: one
+ * snapshot. A writer that landed before it shows in the row's head; one that
+ * had not is listed as departing, and the caller waits and reads the row
+ * again. prepareOne read the two one after the other, the row only so that it
+ * came after the check: two round trips in every create with a mount (prod
+ * 2026-11-03, pm_departing p50 51 ms on VULCAN's, 53 ms on Kortix's).
+ * The row is the live one of this org with this id (resolveVolume's filter);
+ * null when there is none (deleted since): the caller then takes the old path.
+ */
+async function departingAndVolume(orgId: string, volumeId: string, subdir: string): Promise<{ departing: Departing; vol: VolumeRecord } | null> {
+  const c = departingColumns(volumeId, { subdir });
+  const [r] = await db.select({
+    ...getTableColumns(volumes),
+    departingMounts$: sql<string[]>`${c.mounts}`, departingStuck$: sql<string[]>`${c.stuck}`,
+    departingReplicas$: sql<string[]>`${c.replicas}`, departingMerges$: sql<string[]>`${c.merges}`,
+  }).from(volumes).where(and(
+    eq(volumes.id, volumeId), eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
+  )).limit(1);
+  if (!r) return null;
+  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, ...vol } = r;
   return {
-    mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])],
-    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[],
+    departing: departingOf({ mounts: departingMounts$, stuck: departingStuck$, replicas: departingReplicas$, merges: departingMerges$ }),
+    vol: vol as VolumeRecord,
   };
 }
 
@@ -949,8 +1271,8 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
  * bound (p90 11 s, max 17 s). `subdir` narrows the set to writers that can
  * change that folder.
  */
-export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = '', opts: { refuse?: boolean } = {}): Promise<boolean> {
-  const first = await departingWriterIds(vol.id, { subdir });
+export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = '', opts: { refuse?: boolean; first?: Departing } = {}): Promise<boolean> {
+  const first = opts.first ?? await departingWriterIds(vol.id, { subdir });
   if (first.stuck?.length) {
     departingWaits.stuck++;
     console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stuck.length} departing mount(s) whose save failed for good: ${first.stuck.join(',')}`);
@@ -1073,6 +1395,18 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   if (!prepared.length) return { preferHostIds: [], fullReplicaHostIds: [] };
   const ids = [...new Set(prepared.map((p) => p.vol.id))];
   const cap = replicaHostCap();
+  // The newest host the volumes were mounted on, read beside the replicas:
+  // with no live replica (the usual case) it is the answer, and waiting for
+  // the replica read first was one more round trip on every mounted create.
+  // With replicas it is re-read below, excluding the full ones.
+  // .then() runs a drizzle query each time it is called: settle it ONCE, into a
+  // plain promise, or the catch below and the await further down send it twice.
+  const lastHost = (excluded: string[]): Promise<Array<{ hostId: string | null }>> => ex.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
+    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId),
+      ...(excluded.length ? [notInArray(volumeMounts.hostId, excluded)] : [])))
+    .orderBy(desc(volumeMounts.updatedAt)).limit(1).then((rows: Array<{ hostId: string | null }>) => rows);
+  const lastAnyHost = lastHost([]);
+  lastAnyHost.catch(() => {});
   const live: Array<{ id: string; hostId: string }> = await ex.select({ id: volumeNodeReplicas.id, hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
     .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
     .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(64);
@@ -1090,10 +1424,7 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   for (const r of replicas) if (Number(r.attached) >= cap) full.add(r.hostId);
   const prefer = [...new Set(replicas.map((r) => r.hostId))].filter((h) => !full.has(h));
   if (prefer.length) return { preferHostIds: prefer, fullReplicaHostIds: [...full] };
-  const [row]: Array<{ hostId: string | null }> = await ex.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId),
-      ...(full.size ? [notInArray(volumeMounts.hostId, [...full])] : [])))
-    .orderBy(desc(volumeMounts.updatedAt)).limit(1);
+  const [row] = full.size ? await lastHost([...full]) : await lastAnyHost;
   return { preferHostIds: row?.hostId ? [row.hostId] : [], fullReplicaHostIds: [...full] };
 }
 
@@ -1145,9 +1476,18 @@ export async function insertMountRows(
     let share: Partial<ShareColumns> = {};
     if (p.share && p.optional) {
       // share_fallback "refuse" can refuse an optional node request here.
-      // Held, not thrown: in a savepoint, so nothing it wrote stays.
-      try { share = await tx.transaction((sp: Tx) => nodeShareColumns(orgId, p.share, shareCtx, sp)); }
+      // Held, not thrown: in a savepoint, so nothing it wrote stays. While
+      // node share is off for the org nothing here sends a statement, so
+      // there is nothing to undo and no savepoint (platformOffShareColumns).
+      const off = platformOffShareColumns(orgId, p.share);
+      try {
+        share = off
+          ? await enforceShareFallback(off, p.shareFallback, p.vol, tx)
+          : await tx.transaction((sp: Tx) => nodeShareColumns(orgId, p.share, shareCtx, sp));
+      }
       catch (e) {
+        // A lock timeout is the create's to judge (vol/createMounts.ts probes the volume's locks), not a hold of its own.
+        if ((e as { code?: unknown } | null)?.code === '55P03') throw e;
         holds.push(await holdFor(orgId, specOfPrepared(p), e, false));
         continue;
       }
@@ -1186,7 +1526,7 @@ export async function insertMountRows(
 }
 
 /** The spec a prepared mount came from, for a hold made after its prepare. */
-function specOfPrepared(p: PreparedMount): MountSpec {
+export function specOfPrepared(p: PreparedMount): MountSpec {
   return {
     mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false,
     ...(p.pinnedCommitId ? { ref: p.pinnedCommitId } : {}),
@@ -1226,6 +1566,12 @@ export type VolMount = {
   mountId: string; volumeId: string; orgId: string; mountPath: string; readOnly: boolean; subPath: string;
   generation: number; commit: CommitRef; baseCommitId: string; s3Prefix: string;
   policy: VolPolicy;
+  /**
+   * The previous generation of an fsync-class mount: vold seals its flush
+   * chain and lays its acknowledged flushes over head before the guest boots
+   * (vold replay.go). Only to hosts at VOL_V_FSYNC.
+   */
+  replay?: { mountId: string; generation: number; floor?: number };
   /**
    * A generation left unflushed on this host: vold reattaches it, overlays
    * and all. When it is gone (drained and retired before the CP heard), vold
@@ -1279,6 +1625,8 @@ export type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
+  /** This control plane takes a POST vol/commits body sent as Content-Encoding: zstd (vol/commitBody.ts). A host that predates it ignores the field and sends plain. */
+  zstdBody?: boolean;
   /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
   syncBudgetMs?: number; maxDeferMs?: number;
   /** A writable drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts); a sub_path one from VOL_V_DRIVE_LOG_SUBDIR. */
@@ -1296,11 +1644,33 @@ export type VolPolicy = {
    * blocks are mostly recipes, so the host looks for a recipe first when it
    * reads one, and a host that writes them (volChunkV >= VOL_CHUNK_WRITE_V)
    * commits changed blocks as recipes of chunks deduplicated through the
-   * chunk catalog. Such a mount has no write-behind and no fast ack: both
-   * store whole blocks. A host that predates it reads and writes whole
-   * blocks, which a format 2 volume holds as well.
+   * chunk catalog. Such a mount is sent writeBehind: false, because the
+   * format 1 write-behind stores whole blocks in S3 ahead of the commit,
+   * which a chunked volume must not do. With fastAck (the operator flag and
+   * the L2) a host that has the L2 and a chunk store acknowledges the commit
+   * once its changed blocks are durable on its NVMe and the L2, and the
+   * chunk write (claims, packs, recipes) follows behind the ack, bounded per
+   * mount and per host; a commit past the bound chunk-writes the rest before
+   * the ack. The same host stages the mount's idle dirty blocks on its NVMe
+   * and the L2 ahead of the commit (nothing reaches S3 before it), so a
+   * large save acknowledges in about the time of its index and head
+   * commit. A host without that, or without fastAck, commits the chunk write
+   * before the ack. A host that predates the format reads and writes whole blocks,
+   * which a format 2 volume holds as well. A git-mode mount that is not a
+   * single writer and whose volume is a fork (explicitCommitMount) is sent
+   * the format like any other while its host acknowledges a chunked save
+   * behind the ack at every size (vol_v >= VOL_V_CHUNK_BEHIND) and fast ack
+   * is on; otherwise it is sent no format and commits whole blocks on the
+   * fast path, which is how it saves on a host that cannot, or with fast ack
+   * off.
    */
   format?: number;
+  /**
+   * A format 2 mount may cut git packs into recipes above 4096 spans (vol/denseRecipes.ts).
+   * Sent only while every host that can mount volumes advertises volRecipeSpansV, since a
+   * host without the reader rejects such a recipe. A host that predates it ignores the field.
+   */
+  denseRecipes?: boolean;
   /**
    * ptxp-v2 P1 (VOL_V_ASYNC_INDEX): a single-writer mount commits without
    * its file index; the host reports it afterwards (hostApi hostCommitIndexed).
@@ -1308,6 +1678,18 @@ export type VolPolicy = {
   asyncIndex?: boolean;
   /** ptxp-v2 P1 work RPO (VOL_V_ASYNC_INDEX): alert, backpressure, volSave. */
   rpoAlertS?: number; backpressureS?: number; backpressureBytes?: number; reportSave?: boolean;
+  /**
+   * M0, the bounded RPO (docs/internal/vol-rpo.md): the host's cut deadline,
+   * proportional backpressure and alerts all follow it. A host that predates
+   * it ignores it and keeps the older limits above.
+   */
+  rpoTargetS?: number;
+  /**
+   * What a guest fsync waits for (vold flush level). 'peer' for a single
+   * writer of an fsync-class volume on a host at VOL_V_FSYNC; absent means
+   * 'commit', today's default.
+   */
+  durability?: 'commit' | 'node' | 'peer';
 };
 
 /**
@@ -1337,7 +1719,7 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
   const l2 = cfgBool(K.VOL_L2_ENABLED);
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -1346,6 +1728,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     minIntervalMs,
     l2,
     fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
     policy.inlineMeta = true;
@@ -1353,10 +1736,32 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
-  if (format >= VOL_FORMAT_CHUNKED && !root) {
+  // A root disk of format 2 is told its format like a data volume is.
+  // A fork's explicit-commit mount stores whole blocks only where a chunked
+  // save would not acknowledge as fast: a host below VOL_V_CHUNK_BEHIND, or
+  // fast ack off. Both hold, and it saves chunked behind the ack like any
+  // format 2 mount; whole blocks stay the fallback, so the control plane can
+  // be deployed ahead of the hosts, and the hosts rolled ahead of the flag.
+  const wholeBlocks = explicitCommit && format < VOL_FORMAT_PACKED && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
+  if (format >= VOL_FORMAT_CHUNKED && !wholeBlocks) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
+    // The format 1 write-behind stores whole blocks in S3 ahead of the
+    // commit, and a chunked volume's sweep keeps a whole block live beside
+    // the recipe the commit writes for it, so a format 2 mount is sent
+    // writeBehind: false. Its idle dirty blocks are instead staged on the
+    // host's NVMe and the L2, pinned and not in S3 (vold stagebehind.go), and
+    // its save follows format 1's fast ack: with the flag on (and the L2) a
+    // host that has the L2 and a chunk store acknowledges a commit once its
+    // changed blocks (staged ones included) are on its NVMe and the L2, and
+    // the chunk write (claims, packs, recipes) goes behind the ack, bounded
+    // per mount and per host (vold chunkbehind.go). A commit past the bound
+    // chunk-writes the rest before the ack. A host without fastAck, the L2
+    // or a chunk store commits the chunk write before the ack. Format 3
+    // stores whole blocks in packs with locators, and has neither fast ack
+    // nor staging.
     policy.writeBehind = false;
-    policy.fastAck = false;
+    if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
+    else if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).
@@ -1369,17 +1774,24 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. Never a chunked mount (its blocks are cut along the
-  // files the index names).
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
+  // RPO is enforced. A chunked mount's blocks are cut along the files the
+  // index names, so a chunked data mount builds it inline and fails its save
+  // with it. A chunked root disk (format 2) is told asyncIndex too: its host
+  // still builds the index inline, but a failed build no longer fails the
+  // save (the commit goes without it and the late index follows), which is
+  // all a format 1 root's async index guarantees.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || (root && policy.format === VOL_FORMAT_CHUNKED))) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
-    if (volRpoEnabled(orgId)) {
-      const lim = volRpoLimits();
-      policy.reportSave = true;
-      policy.rpoAlertS = lim.alertS;
-      policy.backpressureS = lim.backpressureS;
-      policy.backpressureBytes = lim.backpressureBytes;
-    }
+  }
+  // M0: every single-writer mount carries the bounded RPO, whatever its
+  // format (the cut and the throttle are below the filesystem).
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && volRpoEnabled(orgId)) {
+    const lim = volRpoLimits();
+    policy.reportSave = true;
+    policy.rpoTargetS = lim.targetS;
+    policy.rpoAlertS = lim.alertS;
+    policy.backpressureS = lim.backpressureS;
+    policy.backpressureBytes = lim.backpressureBytes;
   }
   return policy;
 }
@@ -1397,13 +1809,101 @@ export function singleWriterMount(row: { mountPath: string; readOnly: boolean; s
   return row.mountPath === '/' && syncMode !== 'drive';
 }
 
-export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1): VolMount {
+/**
+ * A writable whole-volume mount of a forked git-mode volume that is not a
+ * single writer (a forked build cache, a sticky disk): its changes move only by an
+ * explicit commit, are never merged, and most such copies are thrown away.
+ * Its commits want the host's fast ack. A volume that is not a fork (a
+ * workspace) is not covered: its commits stay chunked, which is where
+ * deduplication pays. On a format 2 volume such a mount is chunked behind the
+ * ack like any other once its host is at VOL_V_CHUNK_BEHIND and fast ack is
+ * on; until then (mountPolicy) it is sent no `format`, so the host stores its
+ * changed blocks whole (inline metadata, write-behind) as it does for format
+ * 1, reads the volume's recipes as it reads any block it does not find
+ * whole, and the volume stays format 2: GC reaches whole blocks and recipes
+ * alike.
+ */
+export function explicitCommitMount(row: { mountPath: string; readOnly: boolean; subPath: string }, syncMode: string | null | undefined, singleWriter: boolean, fork = false): boolean {
+  return fork && syncMode === 'git' && !singleWriter && !row.readOnly && !row.subPath && row.mountPath !== '/';
+}
+
+/**
+ * Whether a mount runs fsync-class (milestone A): the volume asked for it,
+ * the mount is its single writer (a shared mount's head moves by merges, so
+ * a replay could not be laid over it), and the host keeps flush chains.
+ */
+export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive'>, syncMode: string | null | undefined, durability: string | null | undefined, hostVolV: number): boolean {
+  return durability === 'fsync' && hostVolV >= VOL_V_FSYNC && singleWriterMount(row, syncMode);
+}
+
+/** How many generations a replay looks back at most (vold replayWalkMax). */
+export const REPLAY_WALK_MAX = 32;
+
+/**
+ * A start's fsync-class mount replays its lost flushes (vold replay.go): its
+ * last host may be gone with flushes acknowledged after the head. Only a row
+ * a start just re-pointed (pending, generation+1 at head), on any op: a start
+ * boots its root disk and exclusive mounts with sandbox.create
+ * (rootVolume.ts repointRootMount), a memory resume re-points with
+ * sandbox.start.
+ *
+ * The generation before is not always the one that holds them: a start that
+ * failed before its host opened it leaves it empty (onSandboxState parks it).
+ * So vold walks from the generation before down to `floor` and replays the
+ * newest chain that holds a flush. The floor is the generation that cut the
+ * head commit when this mount cut it (everything older is in the head);
+ * otherwise the walk's own bound. After a clean stop the replay lays nothing.
+ */
+export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>, head?: { mountId: string | null; generation: number | null } | null): VolMount {
+  if (vm.policy.durability !== 'peer' || row.state !== 'pending' || row.generation <= 1) return vm;
+  const from = row.generation - 1;
+  const cutHere = head?.mountId === row.id && head.generation != null && head.generation >= 1 && head.generation <= from;
+  const floor = cutHere ? head!.generation! : Math.max(1, from - REPLAY_WALK_MAX + 1);
+  vm.replay = { mountId: row.id, generation: from, floor };
+  return vm;
+}
+
+/**
+ * A mount's operator RPO override, when this host takes one: seconds, -1 off
+ * (the column rpo_target_override_s). undefined: none, a read-only mount, or a
+ * host from before M0.
+ */
+export function rpoOverrideOf(row: Pick<MountRow, 'readOnly' | 'rpoTargetOverrideS'>, hostVolV: number): number | undefined {
+  const v = row.rpoTargetOverrideS;
+  if (row.readOnly || v === null || v === undefined || hostVolV < VOL_V_ASYNC_INDEX) return undefined;
+  return v;
+}
+
+export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1, durability?: string | null, fork = false): VolMount {
   // An exclusive mount is the volume's one writer: no drive sync, no drive
   // log, no read-only view; its commits fast-forward the head (git mode).
   const exclusive = row.exclusive === true;
-  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, singleWriterMount(row, syncMode));
+  const single = singleWriterMount(row, syncMode);
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, single, explicitCommitMount(row, syncMode, single, fork));
+  if (fsyncMount(row, syncMode, durability, hostVolV)) policy.durability = 'peer';
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
+  // M0: a writable shared mount (home: many writers, per-file merges) gets
+  // the bound too, without the older hosts' cliff: its saves are reported
+  // and alerted, cut crash-consistently at the deadline and throttled in
+  // proportion. Read-only views write nothing.
+  if (!row.readOnly && policy.rpoTargetS === undefined && hostVolV >= VOL_V_ASYNC_INDEX) {
+    if (volRpoEnabled(row.orgId)) {
+      const lim = volRpoLimits();
+      policy.reportSave = true;
+      policy.rpoTargetS = lim.targetS;
+      policy.rpoAlertS = lim.alertS;
+    } else {
+      // The org's off switch: a host from M0 on gives a policy without a
+      // target its own default (vold DefaultRpoTargetS), so off is said.
+      policy.rpoTargetS = -1;
+    }
+  }
+  // An operator's override for this one mount (admin PUT
+  // /internal/admin/vol/mounts/:id/rpo), over the org's and the configured
+  // target: the same value the host already applied live (volume.rpo).
+  const override = rpoOverrideOf(row, hostVolV);
+  if (override !== undefined) policy.rpoTargetS = override;
   // Only a sub_path writer: its commits merge into a subtree no other child's
   // mount is synced for (driveSync markSubCurrent), so committing sooner costs
   // a merge and nothing else. A whole-volume writer's every merge syncs every
@@ -1422,28 +1922,69 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     ...(row.mountPath === '/' ? { root: true } : {}),
     ...(row.required === false && row.mountPath !== '/' && !exclusive ? { optional: true } : {}),
     ...(exclusive ? { exclusive: true } : {}),
-    ...(!row.readOnly && syncMode === 'drive' && !exclusive ? { drive: true } : {}),
+    // Never a root disk: it is the volume's one writer, never synced or merged.
+    ...(!row.readOnly && syncMode === 'drive' && !exclusive && row.mountPath !== '/' ? { drive: true } : {}),
   };
 }
 
 /** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
-type MountVolume = { syncMode: string; volFormat: number | null; headCommitId: string | null; head: CommitRecord | null };
+type MountVolume = { fork: boolean; syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null };
+
+/** A row a statement sent as JSON (to_jsonb), mapped the way drizzle maps a select of `table`. */
+function rowFromJson<T>(table: Parameters<typeof getTableColumns>[0], j: Record<string, unknown>): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, col] of Object.entries(getTableColumns(table))) {
+    const v = j[(col as { name: string }).name];
+    out[key] = v === null || v === undefined ? null : (col as { mapFromDriverValue(x: unknown): unknown }).mapFromDriverValue(v);
+  }
+  return out as T;
+}
+const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) as T;
 
 /**
- * The volumes a sandbox's live mounts name, each with its head commit, in one
- * read that does not wait for the mount rows. Every statement on the start path
- * is a database round trip: in production (2026-10-27, both regions) the seven
- * this function sent one after another made a start with a volume +130 ms
- * slower to queue than one without.
+ * Everything a boot op's mount list is built from, in ONE statement: the
+ * sandbox's live mount rows, the host's vol capability, each mounted volume
+ * with its head commit, the sandbox's disk and org, and its folder images.
+ *
+ * They were five statements sent together. Inside the spawn transaction a
+ * statement its pooled connection has not prepared yet goes out as
+ * Parse+Describe and waits a round trip before it is bound, and the next one
+ * waits behind it. Request-pool connections live ~4 minutes and a create with
+ * a mount is rare on any one of them, so these five were cold on nearly every
+ * create: prod 2026-11-04, Kortix creates with one mount spent 173-227 ms in
+ * enq_vol against reads of under a millisecond; at a 14 ms round trip, 176 ms
+ * cold and 22 ms warm (bootReads.int). One statement is one Parse+Describe.
  */
-async function volumesOfSandbox(sandboxId: string, ex: Tx): Promise<Map<string, MountVolume>> {
-  const vs = await ex.select({
-    id: volumes.id, syncMode: volumes.syncMode, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits,
-  }).from(volumes)
-    .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
-    .where(inArray(volumes.id, ex.select({ id: volumeMounts.volumeId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)))));
-  return new Map(vs.map((v: MountVolume & { id: string }) => [v.id, { syncMode: v.syncMode, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head }]));
+export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Promise<{
+  rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
+}> {
+  // The boot lists mounts in a fixed order: by when they were made, then by
+  // path. Mounts made in one create share created_at, and their ids are not
+  // ordered, so without the path the boot's list (and which mount the host
+  // tries first) changed from one boot to the next (optionalMounts.int).
+  const [r] = await ex.execute(sql`
+    SELECT
+      (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
+         FROM ${volumeMounts} m WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
+      (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
+      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability,
+                                                  'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
+         FROM ${volumes} v LEFT JOIN ${volumeCommits} c ON c.id = v.head_commit_id
+        WHERE v.id IN (SELECT lm.volume_id FROM ${volumeMounts} lm WHERE lm.sandbox_id = ${sandboxId} AND lm.unmounted_at IS NULL)) AS vols,
+      (SELECT json_build_object('disk_gb', s.disk_gb, 'org_id', s.org_id) FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS sbx,
+      (SELECT COALESCE(json_agg(si), '[]'::json) FROM (${subimagesOfSandboxQuery(sandboxId)}) si) AS subimages
+  `) as Array<Record<string, unknown>>;
+  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
+  return {
+    rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
+    volV: Number(r?.vol_v ?? 0),
+    modes: new Map(vols.map((v) => [v.id, {
+      fork: v.forked === true, syncMode: v.sync_mode, volFormat: v.vol_format, durability: v.durability ?? 'async', headCommitId: v.head_commit_id,
+      head: v.head ? rowFromJson<CommitRecord>(volumeCommits, v.head) : null,
+    }])),
+    sbx: r?.sbx ? json<{ disk_gb: number; org_id: string }>(r.sbx) : undefined,
+    subimages: subimageMap(json<SubimageRow[]>(r?.subimages ?? [])),
+  };
 }
 
 
@@ -1469,14 +2010,12 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     return { volMounts: null, hasRw: live.some((r) => r.read_only !== true) };
   }
   // A boot op is asked for only when the sandbox has live mounts
-  // (enqueueHostCommand's replay read), so its three reads go out together:
-  // one round trip instead of four in a row.
-  const [rows, volV, modes, sbxRows]: [MountRow[], number, Map<string, MountVolume>, Array<{ disk_gb: number; org_id: string }>] = await Promise.all([
-    ex.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))),
-    hostVolV(hostId, ex),
-    volumesOfSandbox(sandboxId, ex),
-    ex.execute(sql`SELECT disk_gb, org_id FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
-  ]);
+  // (enqueueHostCommand's replay read), so its reads go out together: one
+  // round trip instead of four in a row. That includes the folder images of
+  // its sub_path mounts, at the head and at the commit each mount served last
+  // (subimagesOfSandbox): read per drive, one after another, they were a round
+  // trip each inside every start and create of a box with folder drives.
+  const { rows, volV, modes, sbx: sbxRow, subimages } = await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
@@ -1492,9 +2031,17 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // this host's overlay), then private rows, then node rows: a node row that
   // falls back to private takes a disk only while one is left.
   const rank = (r: MountRow) => (r.mountPath === '/' || r.exclusive ? 0 : r.state === 'unflushed' ? 1 : runsPrivate(r) ? 2 : 3);
-  rows.sort((a, b) => rank(a) - rank(b));
+  // Within a rank, in the order the mounts were made: the rows come in
+  // whatever order they were read, so the boot's volMounts (and the guest's
+  // device order) varied, and optionalMounts.int flaked on it (2026-11-04).
+  const made = (r: MountRow) => new Date(r.createdAt as any).getTime() || 0;
+  // Mounts made in one create share created_at, and their ulids are not
+  // monotonic within a millisecond: the path breaks that tie (as the read's
+  // ORDER BY does), the id only what is left.
+  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.mountPath < b.mountPath ? -1 : a.mountPath > b.mountPath ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
+  const repoints: Promise<void>[] = [];
   for (let row of rows) {
     const vinfo = modes.get(row.volumeId);
     const mode = vinfo?.syncMode;
@@ -1503,12 +2050,20 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // loop attaches it once the sandbox runs, through the attach path
     // (optionalMounts.ts). A stop parked it; this boot makes it due now.
     if (isHeld(row)) {
-      // Parked by a stop, or lost with a host: pending again, due now.
-      if (row.state !== 'pending' && row.state !== 'failed') {
-        await ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
-          .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)));
-      } else if (row.hostId !== hostId) {
-        await ex.update(volumeMounts).set({ hostId, updatedAt: new Date() }).where(eq(volumeMounts.id, row.id));
+      // Parked by a stop, or lost with a host: pending again, due now. Sent
+      // with the other mounts' re-points, not awaited one at a time: a stopped
+      // Kortix box's optional drives are all held (prod 2026-11-04: 282 parked
+      // optional mounts), and each awaited UPDATE was a round trip of its own
+      // in every start's enqueue.
+      const held = row.state !== 'pending' && row.state !== 'failed'
+        ? ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
+            .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)))
+        : row.hostId !== hostId
+          ? ex.update(volumeMounts).set({ hostId, updatedAt: new Date() }).where(eq(volumeMounts.id, row.id))
+          : null;
+      if (held) {
+        repoints.push(startQuery(held as unknown as PromiseLike<unknown>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
       }
       continue;
     }
@@ -1556,11 +2111,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       // exactly what it boots on.
       const [updated] = await ex.update(volumeMounts).set({ state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() })
         .where(eq(volumeMounts.id, row.id)).returning();
-      const vm = volMountPayload(updated, ref, volV, mode, format);
+      const vm = volMountPayload(updated, ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format);
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
       }
       out.push(vm); privateDisks++;
       continue;
@@ -1572,19 +2127,29 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const c = !row.mountedCommitId ? null
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
-      const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
-      if (ref) { out.push(volMountPayload(row, ref, volV, mode, format)); privateDisks++; }
+      const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability, vinfo?.fork), row, c)); privateDisks++; }
       continue;
     }
-    const at = await headRefFor(row, ex, vinfo);
+    const at = await headRefFor(row, ex, vinfo, subimages);
     if (!at) continue;
-    const [updated] = await ex.update(volumeMounts).set({
+    // Each mount's re-point goes out now and is answered with the others': the
+    // rows are independent, and the payload keeps the mounts' order (its slot).
+    const slot = out.length;
+    out.push(null as unknown as VolMount);
+    privateDisks++;
+    // Caught here only so a throw later in this loop leaves no unhandled
+    // rejection behind; Promise.all below still reports the failure.
+    repoints.push(startQuery(ex.update(volumeMounts).set({
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
-    }).where(eq(volumeMounts.id, row.id)).returning();
-    out.push(volMountPayload(updated, at.ref, volV, mode, format)); privateDisks++;
+    }).where(eq(volumeMounts.id, row.id)).returning() as PromiseLike<MountRow[]>).then(([updated]) => {
+      out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
+    }));
+    repoints[repoints.length - 1]!.catch(() => {});
   }
-  const sbx = sbxRows[0];
+  await Promise.all(repoints);
+  const sbx = sbxRow;
   if (sbx) {
     for (const m of out) {
       if (!('root' in m) || !m.root) continue;
@@ -1644,9 +2209,9 @@ export function keepGivenOnRepoint() {
 /**
  * What a new generation of this mount opens at: the head (its derived image for
  * a sub_path mount), and the base it diffs against. `known` is the volume and
- * its head as volumesOfSandbox read them; without it both are read here.
+ * its head as bootReads read them; without it both are read here.
  */
-async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume): Promise<{ ref: CommitRef; base: string } | null> {
+async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?: SubimageMap): Promise<{ ref: CommitRef; base: string } | null> {
   if (row.pinnedCommitId) return pinnedRefFor(row, ex);
   const headCommitId = known ? known.headCommitId
     : (await ex.select({ headCommitId: volumes.headCommitId }).from(volumes).where(eq(volumes.id, row.volumeId)).limit(1))[0]?.headCommitId;
@@ -1654,13 +2219,13 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume): Promise<{
   const head = known ? known.head : await commitById(headCommitId, ex);
   if (!head) return null;
   if (!row.subPath) return { ref: refOf(head), base: head.id };
-  const derived = await subimageOf(row.volumeId, head.id, row.subPath, ex);
+  const derived = subimages?.get(subimageKey3(row.volumeId, head.id, row.subPath)) ?? await subimageOf(row.volumeId, head.id, row.subPath, ex);
   if (derived) return { ref: derived, base: head.id };
   // The head's derived image is not built yet: boot on the last one this
   // mount served and let a pull catch up. Deriving it here would put a
   // gateway round trip inside the boot.
   if (!row.mountedCommitId) return null;
-  const last = await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
+  const last = subimages?.get(subimageKey3(row.volumeId, row.mountedCommitId, row.subPath)) ?? await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
   return last ? { ref: last, base: row.mountedCommitId } : null;
 }
 

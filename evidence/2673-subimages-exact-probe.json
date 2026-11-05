@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "subimages-exact-probe",
+ "pr": 2673,
+ "commit": "4483d3d1f674c288b0a07b981d6af4ffe2f20256",
+ "claim": "A boot reads each folder drive's images with two exact key probes instead of walking every image of the volume.",
+ "metrics": [
+  {
+   "name": "prod: subimagesOfSandbox for one Kortix folder drive",
+   "unit": "ms",
+   "before": 48.7,
+   "after": 1.0,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T16:2xZ",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp, sandbox sbx_01M6KKWZ7Z43VRDDKBV6S9MM4K: main's statement 48.692 ms, the LATERAL form 0.997 ms"
+  },
+  {
+   "name": "prod: buffers read by that statement",
+   "unit": "buffers",
+   "before": 4808,
+   "after": 14,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T16:2xZ",
+   "source": "same EXPLAIN: shared hit=4612 read=196 (6,074 rows removed by the join filter) vs hit=13 read=1"
+  },
+  {
+   "name": "prod: Kortix create enqueue ('writes') with mounts vs without",
+   "unit": "ms",
+   "before": 226,
+   "n": 65,
+   "where": "prod",
+   "window": "2026-11-04T14:50Z/16:20Z",
+   "source": "pt-cp journal (read-only) [create-timing] by host: with mounts p50 203-244 ms per host (n=65), without 16-20 ms (n=25); median of the per-host p50s 226"
+  }
+ ],
+ "tests": [
+  {
+   "id": "stallReadIndexes.int.test.ts: a boot reads each folder drive's images by their full key",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's mounts.ts the volume_subimages index condition has no commit_id (it is a join filter) and the case fails"
+  },
+  {
+   "id": "19 mount int files (bootMountRoundTrips, optionalMounts, \u2026)",
+   "kind": "integration",
+   "command": "cd apps/api && run-int.sh over src/vol/*mount*/*subimage*/*stallRead*.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: same rows returned, 125 tests"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "4483d3d1f674c288b0a07b981d6af4ffe2f20256",
+   "result": "pass",
+   "detail": "19 mount int files 125/125 with the change; the plan guard fails on main; pinned Bun 1.4.2",
+   "source": "local run-int.sh (postgres:16 tmpfs)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Kortix create enqueue and start vol_mounts after the deploy",
+   "why": "measured from [create-timing]/[start-timing] (with #2671's enq_vol) once live"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the lane is used by the queued release trains; the gate runs on the release SHA before prod"
+  }
+ ],
+ "rollback": "Revert the PR: the read walks every folder image of the volume again."
+}

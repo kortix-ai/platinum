@@ -1,0 +1,44 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "status-sli-reads-own-connection",
+ "pr": 2640,
+ "commit": "23b4e72fdf8e453a50585e935edd6cfc083c6af2",
+ "claim": "The status page's component and 90-day uptime reads run on its own client too, so a cold read there no longer holds up request statements.",
+ "metrics": [
+  {
+   "name": "prod: provisioning SLI read on a request connection, stalled",
+   "unit": "ms",
+   "before": 5455,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T12:57:19Z",
+   "source": "pt-cp journal [db.silent] (read-only): 5,087-5,455 ms into the computeComponents provisioning count, IO/DataFileRead; GET /v1/sandboxes/:id 5,109 ms in the same second"
+  }
+ ],
+ "tests": [
+  {
+   "id": "statusOwnConnection.int.test.ts: provisioning SLI and 90-day uptime reads wait on the status client",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/statusOwnConnection.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "both new cases fail: the waiting backend is the request pool's (platinum-cp-N), not the status client's"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "23b4e72fdf8e453a50585e935edd6cfc083c6af2",
+   "result": "pass",
+   "detail": "status int 9/9 (2 new fail on main), status unit 21/21",
+   "source": "local run-int.sh (postgres:16) + bun test"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod db.silent from status reads after the deploy",
+   "why": "measured from the pt-cp journal once live"
+  }
+ ],
+ "rollback": "Revert the PR: the component and uptime reads go back to the request pool."
+}

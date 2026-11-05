@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "status-create-ops-index",
+ "pr": 2662,
+ "commit": "0140544a3bb244ae91579e9ca57ab18afc5bf39c",
+ "claim": "The status page's provisioning SLI reads only recent create commands through a partial index, not every command of the last 15 minutes.",
+ "metrics": [
+  {
+   "name": "prod: provisioning SLI read, one run",
+   "unit": "ms",
+   "before": 2376,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T15:17Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp of the statement from status.ts: Index Scan host_cmd_created_idx, 2,706 rows, 2,089 removed by filter, shared read=1,327"
+  },
+  {
+   "name": "prod: host_commands rows read per run that are not creates",
+   "unit": "rows",
+   "before": 2089,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T15:17Z",
+   "source": "same EXPLAIN: Rows Removed by Filter 2089 of 2706"
+  },
+  {
+   "name": "prod: SLI read in pg_stat_activity samples over 90 s",
+   "unit": "count",
+   "before": 38,
+   "n": 117,
+   "where": "prod",
+   "window": "2026-11-04T15:16Z/15:18Z",
+   "source": "read-only sampler (sample-hc.sh) every ~0.2 s, statements touching host_commands running > 40 ms: 38 of 117 were this read, 2.0-9.1 s, IO/DataFileRead 29 + IO/AioIoCompletion 9"
+  }
+ ],
+ "tests": [
+  {
+   "id": "stallReadIndexes.int.test.ts: the status page counts recent creates from host_commands_create_ops_created_idx",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration the plan uses host_cmd_created_idx and the case fails; the other 5 cases pass either way"
+  },
+  {
+   "id": "lint-migrations.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: checks the migration's CONCURRENTLY / hand-lane shape"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "0140544a3bb244ae91579e9ca57ab18afc5bf39c",
+   "result": "pass",
+   "detail": "stallReadIndexes.int 6/6 with the migration (5/6 without), lint-migrations 17/17, pinned Bun 1.4.2",
+   "source": "local run-int.sh (postgres:16 tmpfs)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the SLI read time and host_commands disk reads after the index exists on prod",
+   "why": "measured with the same EXPLAIN and statio delta once the migration is applied by the deploy"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the lane is used by the queued release trains; the gate runs on the release SHA before prod"
+  }
+ ],
+ "rollback": "DROP INDEX CONCURRENTLY host_commands_create_ops_created_idx; the read falls back to host_cmd_created_idx."
+}

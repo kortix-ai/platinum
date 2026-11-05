@@ -404,8 +404,30 @@ func hostHTTPClient(caFile, certFile, keyFile string) (*http.Client, error) {
 	transport.MaxIdleConns = 256
 	transport.MaxIdleConnsPerHost = 128
 	transport.MaxConnsPerHost = 128
-	transport.IdleConnTimeout = 90 * time.Second
+	// Below cache-agent's IdleTimeout (60 s): over HTTP/1.1 a host keeps many
+	// idle connections per node, and one the node has just closed must not be
+	// the one a GET picks up.
+	transport.IdleConnTimeout = 50 * time.Second
+	http1Only(transport)
 	return &http.Client{Transport: transport, CheckRedirect: rejectRedirect}, nil
+}
+
+// http1Only keeps a cache transport on HTTP/1.1, so the connection limits above
+// mean what they say. Over TLS Go negotiates HTTP/2 by default, and HTTP/2 puts
+// every request to one host on ONE connection: a restore's 64 parallel 1 MiB
+// chunk GETs then share a single TCP/TLS stream per cache node. Prod EU,
+// 2026-11-03: one connection per host per node, each GET 100-200 ms (past the
+// 200 ms request timeout in the tail, which falls back to S3), ~256 MB/s per
+// node and ~513 MB/s per restore on every host, so a 4 GiB memory image plus
+// 7 GB of rootfs took 21.7 s. The same 64 x 1 MiB GETs over TLS in one
+// process: HTTP/2 288-302 MB/s, per-GET p50 192-200 ms; HTTP/1.1 959-1272 MB/s,
+// p50 35-48 ms.
+//
+// An empty TLSNextProto turns HTTP/2 off for good: the transport then never
+// offers h2 in ALPN, so a cache node that speaks it still answers HTTP/1.1.
+func http1Only(t *http.Transport) {
+	t.ForceAttemptHTTP2 = false
+	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 }
 
 func rejectRedirect(_ *http.Request, _ []*http.Request) error {

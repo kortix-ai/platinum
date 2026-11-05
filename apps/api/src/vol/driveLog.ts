@@ -715,7 +715,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
     } as LogRowOut));
     const bytes = fresh.reduce((n, f) => n + (f.entry.data?.length ?? 0), 0);
     const inline = out.length <= LOG_APPLY_INLINE_MAX_ENTRIES && bytes <= LOG_APPLY_INLINE_MAX_BYTES ? out : null;
-    void fanOutFresh(vol, facts.orgId, mountId, fresh[0].seq, last, inline);
+    void fanOutFresh(vol, facts.orgId, mountId, fresh[0].seq, last, inline, commit.commitId);
   }
   appendStats.oneTrip++;
   return ok({ enabled: true, seqs, last });
@@ -729,21 +729,49 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
  * for each that has none pending (as there), and each host woken once it is
  * in. One for a host at VOL_V_DRIVE_LOG_INLINE carries the rows (prev, last,
  * entries, as a log read serves them), up to LOG_APPLY_INLINE_TOTAL_MAX over
- * all of them. The host applies those first and then reads the log as
+ * all of them, unless the receiver's apply is running (a command of its in
+ * progress): that run reads the rows of every append meanwhile in one page,
+ * where carrying them put each append's bytes in a command of its own, and
+ * under load (most commands find a run going on) those commands' bytes held
+ * up the appends themselves. The host applies those first and then reads the log as
  * before: a command that sat pending while later appends skipped it does not
- * hold their rows. The receiver's hand-over mark is that read's (it never
- * runs ahead of what the host was handed). Never throws (falls back to
+ * hold their rows. A receiver sent the rows has its hand-over mark moved to
+ * last here, as a read would move it. Never throws (falls back to
  * fanOutLogApply).
+ *
+ * Rows of a commit (commitId) that head already held when the receiver last
+ * synced (its mounted commit, or the newest head a head read handed it) are
+ * not carried to it: its command is a plain one, and its read serves no such
+ * row (hostReadDriveLog). A writer's appends run behind its commits (a host
+ * agent restarted, a control plane stalled: minutes behind), and a receiver
+ * whose syncs had long applied that head and the writer's later moves and
+ * removals got the late rows carried and applied them: creates put back the
+ * files the writer had since moved or removed, and an rmdir removed the folder
+ * the writer had made again, which the receiver's next commit then took out
+ * of head for every mount.
  */
 export async function fanOutFresh(volumeId: string, orgId: string, writerMountId: string, from: number, last: number,
-  entries: Array<Record<string, unknown>> | null): Promise<number> {
+  entries: Array<Record<string, unknown>> | null, commitId = ''): Promise<number> {
   try {
     const policy = policyFor('volume.logapply');
     const carried = entries ? JSON.stringify(entries) : '[]';
     const carriers = entries ? Math.floor(LOG_APPLY_INLINE_TOTAL_MAX / Math.max(1, carried.length)) : 0;
     const rows = await db.execute(sql`
-      WITH tm AS (
-        SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica
+      WITH lc AS (
+        -- Where head took the commit: its seq on head, or the seq of the
+        -- merge that landed it (as commitsHeadHeld). Null: not on head yet.
+        SELECT COALESCE(CASE WHEN c.on_head THEN c.seq END,
+                        (SELECT r.seq FROM volume_merge_jobs j JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
+                          WHERE j.side_commit_id = c.id AND j.state = 'done' ORDER BY r.seq LIMIT 1)) AS seq
+          FROM volume_commits c
+         WHERE ${commitId} <> '' AND c.id = ${commitId} AND c.volume_id = ${volumeId}),
+      tm AS (
+        SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica,
+               EXISTS (SELECT 1 FROM host_commands c
+                        WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
+                          AND c.payload->>'mountId' = m.id) AS busy,
+               COALESCE((SELECT lc.seq FROM lc) <= GREATEST(
+                 (SELECT mc.seq FROM volume_commits mc WHERE mc.id = m.mounted_commit_id AND mc.on_head), m.synced_head_seq), false) AS held
           FROM volume_mounts m
           JOIN volumes v ON v.id = m.volume_id
           JOIN hosts h ON h.id = m.host_id
@@ -761,7 +789,11 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
                 AND c.payload->>'mountId' = m.id)
          LIMIT 500),
       tr AS (
-        SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica
+        SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica,
+               EXISTS (SELECT 1 FROM host_commands c
+                        WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
+                          AND c.payload->>'mountId' = r.id) AS busy,
+               false AS held
           FROM volume_node_replicas r
           JOIN volumes v ON v.id = r.volume_id
           JOIN hosts h ON h.id = r.host_id
@@ -775,7 +807,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
                 AND c.payload->>'mountId' = r.id)
          LIMIT 200),
       t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
-      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND t.n <= ${carriers}::int AS inl FROM t),
+      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND NOT t.busy AND NOT t.held AND t.n <= ${carriers}::int AS inl FROM t),
       ins AS (
         INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),
@@ -788,7 +820,22 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
                        ELSE '{}'::jsonb END,
                'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
           FROM go
-        RETURNING host_id)
+        RETURNING host_id),
+      -- Handed over: the hand-over mark of each receiver whose command
+      -- carries the rows moves to last, as a log read's would (before the
+      -- host has them). Left behind, a copy the guest removes was not one
+      -- its commit could take out of head (commits.ts givenRemovedCopies):
+      -- the host reads after the carried rows, and that read is empty.
+      mk AS (
+        UPDATE volume_mounts m SET drive_log_read_seq = ${last}::bigint FROM go
+         WHERE go.inl AND NOT go.replica AND m.id = go.id
+           AND (m.drive_log_read_seq IS NULL OR m.drive_log_read_seq < ${last}::bigint)
+        RETURNING 1),
+      rk AS (
+        UPDATE volume_node_replicas r SET drive_log_read_seq = ${last}::bigint FROM go
+         WHERE go.inl AND go.replica AND r.id = go.id AND r.closed_at IS NULL AND r.epoch = go.epoch
+           AND (r.drive_log_read_seq IS NULL OR r.drive_log_read_seq < ${last}::bigint)
+        RETURNING 1)
       SELECT host_id FROM ins
     `) as Array<{ host_id: string }>;
     for (const h of new Set(rows.map((x) => x.host_id))) wakeHost(h);
@@ -962,6 +1009,56 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
   }
 }
 
+/** A row older than this that a receiver was never handed means its cursor stalled. */
+export const DRIVE_LOG_DRAIN_AFTER_S = 30;
+
+/**
+ * The minute reconcile's catch-up of stalled receivers: every live drive
+ * mount that a log read has handed rows to (drive_log_read_seq set) but not
+ * other mounts' rows past its mark, one at least DRIVE_LOG_DRAIN_AFTER_S old,
+ * with no volume.logapply of its own waiting or running, gets one. A
+ * receiver's runs are sent only by appends: a run that ended part way (its
+ * reads timed out past its retries, it failed, its host agent restarted)
+ * left its cursor where it stopped, and once the writers go quiet no append
+ * ever sends the next one. Whatever its run then applies, the host settles
+ * by syncing the mount once the log is quiet (host-agent vol_logsettle.go).
+ * `from` is the row after the mark: a host that has no cursor for the mount
+ * starts there, never at the start of the log. Never throws.
+ */
+export async function drainDriveLog(): Promise<number> {
+  try {
+    const rows = await db.execute(sql`
+      SELECT m.id, m.sandbox_id, m.host_id, m.drive_log_read_seq FROM volume_mounts m
+        JOIN volumes v ON v.id = m.volume_id
+        JOIN hosts h ON h.id = m.host_id
+        JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
+       WHERE m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
+         AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.share_effective IS DISTINCT FROM 'node'
+         AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+         AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+         AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
+         AND EXISTS (
+           SELECT 1 FROM volume_drive_log d
+            WHERE d.volume_id = m.volume_id AND d.seq > m.drive_log_read_seq AND d.mount_id <> m.id
+              AND d.created_at < now() - make_interval(secs => ${DRIVE_LOG_DRAIN_AFTER_S}))
+         AND NOT EXISTS (
+           SELECT 1 FROM host_commands c
+            WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status IN ('pending', 'in_progress')
+              AND c.payload->>'mountId' = m.id)
+       LIMIT 500
+    `) as any[];
+    await queueLogApplies(rows.map((r: any) => ({
+      hostId: r.host_id as string, sandboxId: r.sandbox_id as string,
+      payload: { sandboxId: r.sandbox_id, mountId: r.id, from: Number(r.drive_log_read_seq) + 1 },
+    })));
+    return rows.length;
+  } catch (e: any) {
+    console.warn(`[vol] drive log drain: ${e?.message ?? e}`);
+    return 0;
+  }
+}
+
 /** volume.logapply commands queued at once, at most: the pool has few connections. */
 export const LOG_APPLY_ENQUEUE_PARALLEL = 4;
 
@@ -1028,7 +1125,7 @@ export function replicaLogApplyPayload(r: Pick<ReplicaTarget, 'id' | 'epoch' | '
 }
 
 /**
- * GET /internal/hosts/:id/vol/mounts/:mountId/log?after=K&limit=N
+ * GET /internal/hosts/:id/vol/mounts/:mountId/log?after=K&limit=N[&applied=C]
  *
  * Entries after K in seq order, without contested rows or this mount's own.
  * `last` is where the cursor may move to: the newest seq read when the page
@@ -1039,7 +1136,7 @@ export function replicaLogApplyPayload(r: Pick<ReplicaTarget, 'id' | 'epoch' | '
  * absolute path up in an index rooted at the subdir, and could find a nested
  * folder of the same name there.
  */
-export async function hostReadDriveLog(hostId: string, mountId: string, q: { after?: string; limit?: string }): Promise<HostReply> {
+export async function hostReadDriveLog(hostId: string, mountId: string, q: { after?: string; limit?: string; applied?: string }): Promise<HostReply> {
   const [row, volV] = await Promise.all([ownMount(hostId, mountId), hostVolV(hostId)]);
   if (!row) return deny('this host does not own that mount');
   const after = Number(q.after ?? 0);
@@ -1060,8 +1157,22 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   const rerooted = volV >= VOL_V_DRIVE_LOG_SUBDIR;
   // A stream row (no commit) is served only while it carries what a receiver
   // applies it from: there is no commit to read a compacted one from.
+  // A row whose commit head already held when this mount's sync last
+  // applied a head is past: that sync applied the change or a newer one.
+  // The head is the later of the mount's mounted commit (its last sync that
+  // reached head) and the one its host names (`applied`: the head its newest
+  // sync applied, which a sync behind only on paths the log holds newer
+  // never reports). Served to a receiver whose cursor fell behind (runs
+  // deferred, failed or restarted), such a row put back a file the writer had
+  // since moved or removed, on a mount the control plane held at head.
+  const m = row.m as { subPath: string; mountedCommitId?: string | null };
+  const applied = typeof q.applied === 'string' && /^vc_[0-9A-Za-z]{1,60}$/.test(q.applied) ? q.applied : null;
+  const heads = [m.mountedCommitId ?? null, applied].filter((x): x is string => !!x);
+  const past = m.subPath === '' && heads.length
+    ? await commitsHeadHeld(volumeId, heads, page.filter((r) => r.mountId !== mountId).map((r) => r.commitId))
+    : null;
   const served = (r: Row) => !r.contested && r.mountId !== mountId && (rerooted || !r.commitSubPath || rowSelfContained(r))
-    && (r.commitId !== '' || rowSelfContained(r));
+    && (r.commitId !== '' || rowSelfContained(r)) && !past?.has(r.commitId);
   let data = 0;
   for (let i = 0; i < page.length - 1; i++) {
     if (served(page[i]) && page[i].inlineData) data += page[i].inlineData!.length;
@@ -1074,10 +1185,37 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   const last = page.length ? Number(page[page.length - 1].seq) : after;
   // Recorded before the host has the page: a version the log hands this
   // mount is one it may remove a copy of before head has it (commits.ts
-  // givenRemovedCopies).
+  // givenRemovedCopies). An empty page says the host holds every row up to
+  // after (a command carried the last of them): the mark goes to the
+  // volume's newest row, which is at or before after.
   if (page.length) await recordLogHanded(mountId, last);
+  else if (after > 0) await recordLogHanded(mountId, Math.min(after, await maxSeq(volumeId)));
   const entries = page.filter(served).map(logEntryOut);
   return ok({ entries, last, more });
+}
+
+/**
+ * Of `ids` (log rows' commits), those head already held at the latest of
+ * `heads` (this volume's head commits): on head at or before it, or merged by
+ * a job whose result is. Stream rows (no commit) and commits still on their
+ * way are never in it; a commit of `heads` that is not on this volume's head
+ * counts for nothing.
+ */
+export async function commitsHeadHeld(volumeId: string, heads: string[], ids: string[]): Promise<Set<string>> {
+  const want = [...new Set(ids.filter((id) => id !== ''))];
+  if (!want.length || !heads.length) return new Set();
+  const rows = await db.execute(sql`
+    WITH b AS (
+      SELECT COALESCE(max(seq), -1) AS seq FROM volume_commits
+       WHERE volume_id = ${volumeId} AND on_head AND id = ANY(${sql.param(heads)}::text[]))
+    SELECT c.id FROM volume_commits c
+      LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
+      LEFT JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
+      CROSS JOIN b
+     WHERE c.volume_id = ${volumeId} AND c.id = ANY(${sql.param(want)}::text[])
+       AND COALESCE(CASE WHEN c.on_head THEN c.seq END, r.seq) <= b.seq
+  `) as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
 }
 
 type LogRowOut = Pick<typeof volumeDriveLog.$inferSelect,
@@ -1136,12 +1274,16 @@ function inlineOut(r: { op: string; inlineMeta: unknown; inlineData: Uint8Array 
  * Drop rows past the TTL, a bounded batch per run. A volume's newest row is
  * kept so its next seq never reuses one a receiver's cursor is past; rows of
  * a deleted volume all go. Never throws.
+ *
+ * `ex` is the client it runs on. The reaper passes the sweep's own client
+ * (gc.ts reapDriveLog): a batch is a 1.7-3 s DELETE on prod, and on the shared
+ * request pool requests were pipelined behind it.
  */
-export async function compactDriveLog(batches = 10, batch = 5000): Promise<number> {
+export async function compactDriveLog(batches = 10, batch = 5000, ex: Pick<typeof db, 'execute'> = db): Promise<number> {
   let total = 0;
   try {
     for (let i = 0; i < batches; i++) {
-      const res = await db.execute(sql`
+      const res = await ex.execute(sql`
         DELETE FROM volume_drive_log d
          WHERE (d.volume_id, d.seq) IN (
            SELECT l.volume_id, l.seq FROM volume_drive_log l
@@ -1156,7 +1298,7 @@ export async function compactDriveLog(batches = 10, batch = 5000): Promise<numbe
     }
     // The newest row a volume keeps past the TTL needs no bytes: a reader
     // that late reads the writer's commit.
-    await db.execute(sql`
+    await ex.execute(sql`
       UPDATE volume_drive_log SET inline_data = NULL, inline_meta = NULL
        WHERE inline_meta IS NOT NULL AND created_at < now() - make_interval(mins => ${DRIVE_LOG_TTL_MIN})
     `);

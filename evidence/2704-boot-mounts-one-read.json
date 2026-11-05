@@ -1,0 +1,89 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "boot-mounts-one-read",
+ "pr": 2704,
+ "commit": "5e8d0e8caf6e82db62f429bf22256f5833db6661",
+ "claim": "A boot's mount list reads mounts, host capability, volumes with heads, the sandbox and folder images in one statement instead of five cold prepared statements in a row.",
+ "metrics": [
+  {
+   "name": "prod: Kortix create enq_vol (one private mount each)",
+   "unit": "ms",
+   "before": 188,
+   "n": 11,
+   "where": "prod",
+   "window": "2026-11-04T18:10Z/18:35Z",
+   "source": "pt-cp journal (read-only) [create-timing] org …ETZ3FV enq_vol: 173-227 ms (median 188); prod EXPLAIN ANALYZE of each read: 0.08 / 1.4 / 0.16 ms"
+  },
+  {
+   "name": "boot reads on a cold connection, 14 ms RTT proxy, app client",
+   "unit": "ms",
+   "before": 176,
+   "after": 41,
+   "n": 10,
+   "where": "local",
+   "source": "scratchpad bootread/measure.ts APP=1: first call per connection 176 ms before, 41 ms after"
+  },
+  {
+   "name": "boot reads on a warm connection, 14 ms RTT proxy, app client",
+   "unit": "ms",
+   "before": 22,
+   "after": 20,
+   "n": 9,
+   "where": "local",
+   "source": "same harness, calls 2-10: 21-24 ms before, 17-21 ms after"
+  },
+  {
+   "name": "statements per create with a folder drive off its head",
+   "unit": "statements",
+   "before": 6,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "bootReads.int (postgres.js debug hook on the transaction's connection)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "bootReads.int.test.ts (2 cases)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/bootReads.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the statement-count case sees 6 statements on the old code (and bootReads does not exist)"
+  },
+  {
+   "id": "stallReadIndexes.int.test.ts: folder images by full key (subimagesOfSandboxQuery)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "the plan guard now explains the exported statement; same plan"
+  },
+  {
+   "id": "src/vol/*.int + every int file touching volume mounts (102 files, one process each)",
+   "kind": "integration",
+   "command": "bash scratchpad/bootread/suite.sh",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "97 clean; driveSync/sweepLease passed alone (concurrent local runs), stallReadIndexes audit case / sweepInfraRetry / sweepShutdown fail on main too (local DB state)"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.mounts_rw_ro_two_sandboxes",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.mounts_rw_ro_two_sandboxes",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: two sandboxes boot with one volume mounted read-write and read-only through the one-statement boot read"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "5e8d0e8caf6e82db62f429bf22256f5833db6661",
+   "result": "pass",
+   "detail": "bootReads.int 2/2, stallReadIndexes plan guard, 97/102 vol+mount int files clean alone (the 5 others explained above), tsc clean",
+   "source": "local Postgres 16 (pt-pg16-int), Bun 1.3.14"
+  }
+ ],
+ "rollback": "Revert the PR: the five reads go out as five statements again; nothing stored changes."
+}

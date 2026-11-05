@@ -17,6 +17,7 @@
 // Keys are built from the authenticated org and a validated name — never from
 // the request path verbatim — and live at the bucket ROOT (the host's cell
 // gateway roots cells there, not under PT_S3_PREFIX).
+import { configuredPublicApiUrl, HOSTED_API_URL } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, eq, isNull, sql } from 'drizzle-orm';
@@ -369,8 +370,8 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Cloudflare (DNS-only, no compression): through it a body is capped near
     // 100 MB — a container image — and a gzip-encoded object is decoded on the
     // way out (#1802). Unset, the API origin serves the endpoint as before.
-    const origin = (process.env.PT_WORKER_STORAGE_URL?.trim() || process.env.PT_PUBLIC_API_URL?.trim())?.replace(/\/+$/, '')
-      ?? (process.env.PT_PRODUCTION === '1' ? 'https://api.platinum.dev' : new URL(c.req.url).origin);
+    const origin = (process.env.PT_WORKER_STORAGE_URL?.trim() || configuredPublicApiUrl()?.trim())?.replace(/\/+$/, '')
+      ?? (process.env.PT_PRODUCTION === '1' ? HOSTED_API_URL : new URL(c.req.url).origin);
     const endpoint = `${origin}${WORKER_STORAGE_PATH}`;
     await audit(c, 'worker.storage_credentials', { resourceType: 'worker', resourceId: name, metadata: { ttl_seconds: ttl } });
     return c.json({

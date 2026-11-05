@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // pt-volfs parses guest-written ext4 and asks for whatever offsets it finds
@@ -103,6 +104,175 @@ func TestHandleRecovers(t *testing.T) {
 		t.Fatalf("handle = %d, want -EIO", got)
 	}
 }
+
+// A request that reads an epoch whose files were unmapped under it (the
+// use-after-unmap a racing retire caused) fails with EIO. Before, the fault
+// was a SIGSEGV that ended the daemon: every mount on the host stalled until
+// the next daemon recovered them, and this test binary died with it.
+//
+// The fault hit a live epoch, so the mount is fenced: once the address is
+// mapped again (the next epoch's bitmap tends to land there), its reads no
+// longer fault and would be answered from foreign bytes. Every request then
+// fails, nothing commits, and the stats say so for the host agent to hand
+// the daemon off.
+func TestHandleSurvivesUnmappedEpoch(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	ctx := context.Background()
+	w := &ublk.Request{Ctx: ctx, Op: ublk.OpWrite, Off: 0, Len: UnitSize, Buf: bytes.Repeat([]byte{7}, UnitSize)}
+	if got := m.handle(w); got != int32(UnitSize) {
+		t.Fatalf("write = %d", got)
+	}
+	bm := m.ls.Load().active.bm
+	old, n := bm.mem, len(bm.mem)
+	if err := syscall.Munmap(old); err != nil { // the slices into it stay, as after a racing close
+		t.Fatal(err)
+	}
+	r := &ublk.Request{Ctx: ctx, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
+	if got := m.handle(r); got != -int32(syscall.EIO) {
+		t.Fatalf("read of an unmapped epoch = %d, want -EIO", got)
+	}
+	if !m.faulted.Load() {
+		t.Fatal("a fault in the live epoch's mapping did not fence the mount")
+	}
+	// The address is mapped again: no fault now, so only the fence keeps
+	// the read from being served from the new mapping's zeros.
+	fresh, err := syscall.Mmap(-1, 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm.mem = fresh // the cleanup unmaps the replacement
+	for _, op := range []uint8{ublk.OpRead, ublk.OpWrite} {
+		r := &ublk.Request{Ctx: ctx, Op: op, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
+		if got := m.handle(r); got != -int32(syscall.EIO) {
+			t.Fatalf("op %d on a fenced mount = %d, want -EIO", op, got)
+		}
+	}
+	if _, err := m.runCommit(ctx, CommitOpts{Reason: "api"}); !errors.Is(err, errMountFaulted) {
+		t.Fatalf("commit of a fenced mount: %v, want errMountFaulted", err)
+	}
+	if st, _, _ := m.stats(false); !st.Faulted || st.Clean {
+		t.Fatalf("stats of a fenced mount: faulted=%v clean=%v", st.Faulted, st.Clean)
+	}
+}
+
+// A fault outside the mount's live epochs (a stale reader of a retired one)
+// fails only its own work: the mount keeps serving. The same fault anywhere
+// safely runs (prefetch, the commit's helpers) is an error, not a crash.
+func TestStaleFaultDoesNotFenceTheMount(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	gone, err := syscall.Mmap(-1, 0, 4096, syscall.PROT_READ, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Munmap(gone); err != nil {
+		t.Fatal(err)
+	}
+	var p any
+	func() {
+		defer faultsAsPanics()()
+		defer func() { p = recover() }()
+		faultSink = uint64(gone[0])
+	}()
+	if _, ok := memFault(p); !ok {
+		t.Fatalf("recovered %v, want a memory fault", p)
+	}
+	m.notePanic("stale reader", p)
+	if m.faulted.Load() {
+		t.Fatal("a fault outside the live epochs fenced the mount")
+	}
+	if err := safely(func() error { faultSink = uint64(gone[0]); return nil }); err == nil {
+		t.Fatal("safely: a fault on unmapped memory read as success")
+	}
+	if err := volimg.Safely(func() error { faultSink = uint64(gone[0]); return nil }); err == nil {
+		t.Fatal("volimg.Safely: a fault on unmapped memory read as success")
+	}
+	r := &ublk.Request{Ctx: context.Background(), Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
+	if got := m.handle(r); got != int32(UnitSize) {
+		t.Fatalf("read after a stale fault = %d", got)
+	}
+}
+
+// A commit that faults while the guest is frozen thaws it on the way out,
+// instead of leaving the guest's writers held until its own watchdog.
+func TestCommitPanicWhileFrozenThaws(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	if err := m.writeAt(context.Background(), make([]byte, UnitSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	g := &unmapOnFreeze{fakeGuest: fakeGuest{caps: []string{GuestCap}}, m: m}
+	m.d.cfg.Guest = g
+	_, err := m.runCommit(context.Background(), CommitOpts{Reason: "api"})
+	if err == nil {
+		t.Fatal("a commit that faulted reported success")
+	}
+	if g.freezes != 1 || g.thaws != 1 {
+		t.Fatalf("freezes=%d thaws=%d, want the frozen guest thawed once", g.freezes, g.thaws)
+	}
+	if !m.faulted.Load() {
+		t.Fatal("the fault in the live epoch did not fence the mount")
+	}
+}
+
+// A fault only the chunk planner sees (its goroutines read the epoch through
+// Dirty and the image, under volimg.Safely, whose recover returns it as an
+// error) fences the mount like one in vold's own goroutines: the commit
+// fails, and no retry can commit bytes read from a reused address.
+func TestPlannerFaultFencesTheMount(t *testing.T) {
+	m, _, _ := newFastMount(t, 4*BlockSize, true)
+	m.d.cfg.Store, m.d.cfg.Index = chunkStore{volimg.NewMemStore()}, &fakeIndex{pageBytes: 64}
+	m.st.Policy.Format = FormatChunked
+	var e *epoch
+	m.d.cfg.Chunks = chunkerFunc(func(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
+		bm := e.bm
+		if err := syscall.Munmap(bm.mem); err != nil {
+			return ChunkedResult{}, err
+		}
+		bm.mem = nil // already unmapped: the cleanup must not unmap it again
+		err := volimg.Safely(func() error { r.Dirty(0); return nil })
+		if err == nil {
+			t.Error("the planner's read of an unmapped epoch did not fault")
+		}
+		return ChunkedResult{}, err
+	})
+	if err := m.writeAt(context.Background(), bytes.Repeat([]byte{7}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e = takeEpoch(t, m)
+	if _, err := m.commitEpoch(context.Background(), e); err == nil {
+		t.Fatal("a commit whose planner faulted reported success")
+	}
+	if !m.faulted.Load() {
+		t.Fatal("a planner fault in the epoch being committed did not fence the mount")
+	}
+	if _, err := m.runCommit(context.Background(), CommitOpts{Reason: "api"}); !errors.Is(err, errMountFaulted) {
+		t.Fatalf("commit after a planner fault: %v, want errMountFaulted", err)
+	}
+}
+
+// unmapOnFreeze unmaps the active epoch's bitmap as the guest freezes: the
+// commit's next read of it, before the thaw, faults.
+type unmapOnFreeze struct {
+	fakeGuest
+	m     *Mount
+	thaws int
+}
+
+func (g *unmapOnFreeze) Freeze(ctx context.Context, sb, serial string, hold time.Duration) error {
+	bm := g.m.ls.Load().active.bm
+	if err := syscall.Munmap(bm.mem); err != nil {
+		return err
+	}
+	bm.mem = nil // already unmapped: the cleanup must not unmap it again
+	return g.fakeGuest.Freeze(ctx, sb, serial, hold)
+}
+
+func (g *unmapOnFreeze) Thaw(context.Context, string, string) error {
+	g.thaws++
+	return nil
+}
+
+// faultSink keeps a read the test means to fault from being optimized away.
+var faultSink uint64
 
 type fakeGuest struct {
 	caps      []string

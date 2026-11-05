@@ -209,8 +209,8 @@ func TestReplicaJailRunsSyncScripts(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := g.guarded(ctx, []volGuardOp{
-		{path: "old", tmp: ".pt-repl.sync9.tmp", expect: locals["old"].raw},
-		{del: true, path: "gone", expect: locals["gone"].raw},
+		{path: "old", tmp: ".pt-repl.sync9.tmp", expect: locals["old"].guard()},
+		{del: true, path: "gone", expect: locals["gone"].guard()},
 		{del: true, path: "ln", expect: "stale"},
 	})
 	if err != nil {

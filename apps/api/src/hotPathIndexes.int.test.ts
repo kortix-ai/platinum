@@ -35,6 +35,7 @@ import { makeHost, makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { db } from './db/client';
 import { sampleUptime } from './billing';
+import { billingReadDb } from './billingReadDb';
 import { K, loadConfig, setConfig } from './config';
 
 const src = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
@@ -232,7 +233,7 @@ describe('volume_merge_jobs: a command\'s jobs are found by index', () => {
 
 describe('billing sampler: the candidate walk is an index-only scan of sandboxes_billable_cover_idx', () => {
   // The statement under test is the one sampleUptime renders, captured at
-  // db.execute and never run: the capture throws, so the cycle stops before it
+  // billingReadDb().execute and never run: the capture throws, so the cycle stops before it
   // settles anything. Every billing.ts change to the candidate query is planned
   // here as written. The write mode decides whether the segments LATERAL is in
   // it, so both shapes are captured.
@@ -240,9 +241,11 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
   async function capture(billStorage: boolean, mode: 'events' | 'dual') {
     const saved = await pg!`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg!(CFG as unknown as string[])}` as any[];
-    const orig = db.execute.bind(db);
+    // The candidate scan reads on the billing loops' own client (billingReadDb.ts).
+    const readDb = billingReadDb();
+    const orig = readDb.execute.bind(readDb);
     let captured: { sql: string; params: unknown[] } | null = null;
-    const spy = spyOn(db, 'execute').mockImplementation(((q: any) => {
+    const spy = spyOn(readDb, 'execute').mockImplementation(((q: any) => {
       const r = render(q);
       if (r.sql.includes('JOIN sandbox_billing_watermark w') && /ORDER BY s\.id\s+LIMIT \$\d+/.test(r.sql)) {
         captured = { sql: r.sql, params: [...r.params] };

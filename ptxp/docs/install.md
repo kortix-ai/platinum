@@ -52,7 +52,7 @@ private downloads are not available to your account yet: ask an admin.
 ## Uninstall
 
 ```bash
-ptxp hook uninstall     # new windows stay local
+ptxp hook uninstall     # the hook out of your rc files (ptxp hook off keeps it, switched off)
 ptxp skill uninstall    # the ptxp skill, from your coding agents
 ptxp logout             # revokes this computer's key
 printf 'Authorization: Bearer %s\n' "$PLATINUM_API_KEY" | curl -fsSL -H @- https://platinum.dev/ptxp/install.sh | sh -s -- --uninstall

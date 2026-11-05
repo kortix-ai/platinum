@@ -18,7 +18,7 @@
 // then the gateway reads through L2). Only that job waits: the batch goes up
 // to it (pendingBlockWaits).
 
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingBlocks } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -40,14 +40,21 @@ type Tx = any;
 
 /** Record a commit's not-yet-in-S3 blocks, inside the commit's transaction. */
 export async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]): Promise<void> {
+  for (const q of pendingBlockQueries(tx, c, shas, nodes)) await q;
+}
+
+/** The statements insertPendingBlocks runs (one per 5000 shas), unsent, for a batch. */
+export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {
   const node = new Map<string, string | null>();
   shas.forEach((sha, i) => { if (!node.has(sha)) node.set(sha, nodes?.[i] || c.l2Node); });
   const uniq = [...node.keys()];
+  const out = [];
   for (let i = 0; i < uniq.length; i += 5000) {
-    await tx.insert(volumePendingBlocks).values(uniq.slice(i, i + 5000).map((sha) => ({
+    out.push(tx.insert(volumePendingBlocks).values(uniq.slice(i, i + 5000).map((sha) => ({
       commitId: c.commitId, sha, orgId: c.orgId, volumeId: c.volumeId, hostId: c.hostId, l2Node: node.get(sha) ?? null,
-    }))).onConflictDoNothing();
+    }))).onConflictDoNothing());
   }
+  return out;
 }
 
 /**
@@ -83,7 +90,7 @@ export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promis
  * UPDATE: `seq` itself when nothing of the volume is pending, else unchanged.
  * Costs one index probe on a table that is empty unless fast ack is on.
  */
-export const durableSeqOnAdvance = (volumeId: string, seq: number, ownPending: boolean) => ownPending
+export const durableSeqOnAdvance = (volumeId: string, seq: number | SQL, ownPending: boolean) => ownPending
   ? sql`durable_seq`
   : sql`CASE WHEN EXISTS (SELECT 1 FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL) THEN durable_seq ELSE ${seq}::bigint END`;
 
@@ -335,19 +342,26 @@ export const FAST_ACK_HEAL_AFTER_MS = 120_000;
  * commit recorded the row). Checked by HEAD, a bounded batch per tick; the
  * rows go the way a report would take them.
  */
-export async function healStalePending(): Promise<number> {
+export async function healStalePending(stat?: (key: string) => Promise<unknown | null>): Promise<number> {
+  // A block of a chunked volume (format 2) lands as a recipe when its chunk
+  // write ends, not as a whole block: the HEAD looks for either.
   const rows = await db.execute(sql`
-    SELECT DISTINCT org_id, sha, host_id FROM volume_pending_blocks
-     WHERE lost_at IS NULL AND created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
-     ORDER BY org_id, sha LIMIT 200
-  `) as Array<{ org_id: string; sha: string; host_id: string }>;
+    SELECT p.org_id, p.sha, p.host_id, bool_or(COALESCE(v.vol_format, 1) >= 2) AS chunked
+      FROM volume_pending_blocks p LEFT JOIN volumes v ON v.id = p.volume_id
+     WHERE p.lost_at IS NULL AND p.created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
+     GROUP BY p.org_id, p.sha, p.host_id
+     ORDER BY p.org_id, p.sha LIMIT 200
+  `) as Array<{ org_id: string; sha: string; host_id: string; chunked: boolean }>;
   if (!rows.length) return 0;
   const { volS3, statObject, objKey } = await import('./s3');
   const s3 = volS3();
   if (!s3) return 0;
   const byHost = new Map<string, string[]>();
+  const look = stat ?? ((key: string) => statObject(s3, key));
   for (const r of rows) {
-    if (!(await statObject(s3, objKey(s3.cfg, r.org_id, 'blocks', r.sha)).catch(() => null))) continue;
+    const inS3 = await look(objKey(s3.cfg, r.org_id, 'blocks', r.sha)).catch(() => null)
+      ?? (r.chunked ? await look(objKey(s3.cfg, r.org_id, 'recipes', r.sha)).catch(() => null) : null);
+    if (!inS3) continue;
     byHost.set(r.host_id, [...(byHost.get(r.host_id) ?? []), r.sha]);
   }
   let n = 0;

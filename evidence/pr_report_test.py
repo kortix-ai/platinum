@@ -80,6 +80,16 @@ class RenderTests(unittest.TestCase):
         return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
                                 generated="2026-11-02 17:00 UTC")
 
+    def test_a_cancelled_run_is_no_result_not_green(self):
+        # #2583: a push superseded the first Tests run; its 15 cancelled jobs read "✅ 0/15 CI jobs".
+        md = self.render([job("api-int", "cancelled", tests={}), job("api-unit", "cancelled", tests={}), job("edge", "skipped", tests={})])
+        head = md.splitlines()[1]
+        self.assertTrue(head.startswith("## ⚠️ 0/2 CI jobs passed, 2 jobs cancelled (superseded or stopped: no result)"), head)
+        self.assertNotIn("✅ 0", md)
+        # One cancelled beside a failure: the failure is the headline.
+        md = self.render([job("api-int", "failure"), job("api-unit", "cancelled", tests={})])
+        self.assertTrue(md.splitlines()[1].startswith("## ❌ 1 CI job failing: api-int"), md.splitlines()[1])
+
     def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))
@@ -89,6 +99,22 @@ class RenderTests(unittest.TestCase):
         visible = md.split("<details>")[0]
         self.assertLessEqual(len([l for l in visible.splitlines() if l and not l.startswith(("%%", "  ", "x", "```"))]), 12)
         self.assertIn("without the change, 500 instead of 503", md)   # folded, still there
+
+    def test_a_gate_that_never_reached_the_lane_says_latency_not_measured(self):
+        # 9d65f2c63 (2026-11-05): the roll proof failed, so the gate measured no candidate.
+        # The report drew six 0 ms bars against the reference and said "latency 0/6 steady".
+        gate = dict(DOC["eval"][0], verdict="FAIL", latency_p50_ms={
+            "client.create": {"candidate": None, "reference": 597, "state": None},
+            "client.start": {"candidate": 0, "reference": 108}})
+        md = self.render([job("api-int")], evidence=[("evidence/2487-db-econnreset-transient.json", dict(DOC, eval=[gate]), [])])
+        self.assertIn("❌ FAIL · 213/214 dynamic · latency not measured", md)
+        self.assertNotIn("0/2 steady", md)
+        self.assertNotIn("latency p50 ms", md)   # no chart of zeros
+        # One measured row: only it is counted and drawn.
+        gate["latency_p50_ms"]["client.stop"] = {"candidate": 341, "reference": 361, "state": "steady"}
+        md = self.render([job("api-int")], evidence=[("evidence/2487-db-econnreset-transient.json", dict(DOC, eval=[gate]), [])])
+        self.assertIn("latency 1/1 steady", md)
+        self.assertIn('x-axis ["stop"]', md)
 
     def test_a_failing_job_fails_the_report(self):
         md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("go (hosts/host-agent)")])
@@ -116,12 +142,103 @@ class RenderTests(unittest.TestCase):
 
     def test_the_panel_draws_jobs_and_gate_latency_like_the_benchmaxxer(self):
         md = self.render([job("api-unit", tests={"pass": 5927, "fail": 0, "skip": 27, "notes": []}), job("go (hosts/host-agent)", tests={"pass": 4072, "fail": 0, "skip": 115, "notes": []})])
-        self.assertEqual(md.count("```mermaid"), 2)                        # tests per job, gate latency
+        self.assertEqual(md.count("```mermaid"), 3)                        # tests per job, gate tiers, gate latency
         self.assertIn('x-axis ["api-unit", "go host-agent"]', md)          # most tests first, short names
         self.assertIn("  bar [5927, 4072]", md)
         self.assertIn('x-axis ["start"]', md)                              # client.start, shortened
         self.assertIn("  bar [115]\n  line [113]", md)
         self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
+
+    def test_the_gate_panel_draws_its_dynamic_tests_per_tier(self):
+        d = copy.deepcopy(DOC)
+        d["eval"][0]["tests"]["tiers"] = {"light": {"checks": 142, "pass": 142, "fail": 0, "skip": 0},
+                                          "heavy": {"checks": 68, "pass": 67, "fail": 0, "skip": 1},
+                                          "destructive": {"checks": 4, "pass": 4, "fail": 0, "skip": 0}}
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", d, [])])
+        self.assertIn('title "Pre-prod gate dynamic tests per tier (213/214 pass; 1 skip; bars pass, line checks)"', md)
+        self.assertIn('x-axis ["light", "heavy", "destructive"]', md)
+        self.assertIn("  bar [142, 67, 4]\n  line [142, 68, 4]", md)
+        self.assertLess(md.index("dynamic tests per tier"), md.index("latency p50 ms"))   # what passed, then how fast
+
+    def test_a_gate_without_tiers_draws_no_tier_panel(self):
+        self.assertEqual(pr_report.tiers_chart({"tests": {"pass": 1, "total": 1}}), "")
+        self.assertEqual(pr_report.tiers_chart({"tests": {"tiers": {"light": {"checks": 0, "pass": 0}}}}), "")
+        failing = pr_report.tiers_chart({"tests": {"pass": 140, "total": 142, "tiers": {"light": {"checks": 142, "pass": 140, "fail": 2, "skip": 0}}}})
+        self.assertIn("(140/142 pass; 2 fail;", failing)
+
+    def test_the_effect_panel_draws_before_and_after_in_the_most_common_unit(self):
+        d = copy.deepcopy(DOC)
+        d["metrics"] = [
+            {"name": "clients still waiting at the end of the silent phase", "unit": "clients", "before": 16, "after": 0, "n": 16, "where": "lane", "source": "s"},
+            {"name": "answers in the silent phase", "unit": "requests", "before": 1585, "after": 3000, "n": 1, "where": "lane", "source": "s"},
+            {"name": "answers over 10 s", "unit": "requests", "before": 160, "after": 0, "n": 1, "where": "lane", "source": "s"},
+            {"name": "start of a full-source box", "unit": "HTTP status", "before": 503, "after": 200, "n": 1, "where": "local", "source": "s"},
+            {"name": "prod 500s", "unit": "requests", "before": 2, "after": None, "n": 2, "where": "prod", "source": "s"},
+        ]
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", d, [])])
+        self.assertEqual(md.count("```mermaid"), 4)                        # jobs, effect, gate tiers, gate latency
+        self.assertIn('title "Effect: db-econnreset-transient in requests (bars after, line before)"', md)
+        self.assertIn('x-axis ["answers in the silent…", "answers over 10 s"]', md)   # 2 in requests beat 1 in clients; no after: left out
+        self.assertIn("  bar [3000, 0]\n  line [1585, 160]", md)
+        self.assertNotIn("HTTP status (bars", md)                          # a status is not an amount
+
+    def test_one_metric_per_unit_draws_after_as_a_percentage_of_before(self):
+        d = {"feature": "db-hedge-silent-connection", "metrics": [
+            {"name": "reads answered in the silent phase", "unit": "requests", "before": 9320, "after": 33842},
+            {"name": "clients hung", "unit": "clients", "before": 16, "after": 0},
+            {"name": "p50 with no fault", "unit": "ms", "before": 14, "after": 14},
+            {"name": "prod slow GETs", "unit": "requests", "before": 96, "after": None},   # no after: left out
+            {"name": "was zero", "unit": "errors", "before": 0, "after": 3},              # no ratio from 0: left out
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: db-hedge-silent-connection, after as % of before (line 100 %)"', c)
+        self.assertIn('x-axis ["reads answered in the…", "clients hung", "p50 with no fault"]', c)
+        self.assertIn("  bar [363.1, 0.0, 100.0]\n  line [100, 100, 100]", c)
+
+    def test_one_unit_too_far_apart_for_one_axis_draws_relative(self):
+        # #2797: 18,573 -> 0 pages beside 1 -> 0 sandboxes on one count axis; the second pair
+        # drew as nothing, and the ms metric (the headline) was not drawn at all.
+        d = {"feature": "alert-stale-backup-root-volume", "metrics": [
+            {"name": "staleBackupDetail execution time", "unit": "ms", "before": 3869, "after": 2.95},
+            {"name": "staleBackupDetail pages read", "unit": "count", "before": 18573, "after": 0},
+            {"name": "sandboxes counted stale", "unit": "count", "before": 1, "after": 0},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: alert-stale-backup-root-volume, after as % of before (line 100 %)"', c)
+        self.assertIn("  bar [0.1, 0.0, 0.0]\n  line [100, 100, 100]", c)
+        # Within 20x of each other they still share an absolute axis.
+        near = {"feature": "f", "metrics": [
+            {"name": "a", "unit": "ms", "before": 400, "after": 300}, {"name": "b", "unit": "ms", "before": 40, "after": 30}]}
+        self.assertIn('title "Effect: f in ms (bars after, line before)"', pr_report.effect_chart(near))
+
+    def test_axis_labels_drop_the_shared_lead_and_never_repeat(self):
+        # #2578: three metrics named "cp-roundtrips ..." drew as "cp-roundtrips…" twice.
+        d = {"feature": "f", "metrics": [
+            {"name": "cp-roundtrips create_mounts_opt (Kortix's shape): sequential DB round trips", "unit": "round trips", "before": 27, "after": 21},
+            {"name": "cp-roundtrips create_mounts (two plain mounts): sequential DB round trips", "unit": "round trips", "before": 21, "after": 18},
+            {"name": "cp-roundtrips create (no mounts) and start: sequential DB round trips", "unit": "round trips", "before": 8, "after": 8},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('x-axis ["create_mounts_opt…", "create_mounts (two…", "create (no mounts) and…"]', c)
+        # Labels already apart keep every word; names alike past the limit stay apart.
+        self.assertEqual(pr_report._axis_labels(["answers in the silent phase", "answers over 10 s"], 24), ["answers in the silent…", "answers over 10 s"])
+        self.assertEqual(pr_report._axis_labels(["same long words here a", "same long words here b"], 10), ["a", "b"])
+        self.assertEqual(pr_report._axis_labels(["x aaaaaaaaaaaa 1", "y aaaaaaaaaaaa 2"], 6), ["x…", "y…"])
+        self.assertEqual(pr_report._axis_labels(["aaaaaaaaaa 1", "aaaaaaaaaa 2"], 6), ["1", "2"])
+        self.assertEqual(pr_report._axis_labels(["zzzzzzzz 1 q", "zzzzzzzz 2 q", "zzzzzzzz 1 q"], 6), ["1 q", "2 q", "1 q #2"])
+        self.assertEqual(pr_report._axis_labels(["only one"], 24), ["only one"])
+
+    def test_a_huge_ratio_is_capped_and_says_so(self):
+        d = {"metrics": [{"name": "a", "unit": "x", "before": 1, "after": 50}, {"name": "b", "unit": "y", "before": 10, "after": 5}]}
+        c = pr_report.effect_chart(d)
+        self.assertIn("bars capped at 400 %", c)
+        self.assertIn("  bar [400, 50.0]", c)
+
+    def test_no_before_and_after_pair_no_effect_panel(self):
+        self.assertEqual(pr_report.effect_chart(DOC), "")                  # only a before
+        only_status = dict(DOC, metrics=[{"name": "s", "unit": "HTTP status", "before": 503, "after": 200}])
+        self.assertEqual(pr_report.effect_chart(only_status), "")
+        self.assertEqual(pr_report.effect_chart({"metrics": [{"name": "flag", "unit": "x", "before": True, "after": False}]}), "")
 
     def test_no_numbers_no_chart(self):
         self.assertEqual(pr_report.chart("t", [], []), "")
@@ -129,6 +246,35 @@ class RenderTests(unittest.TestCase):
         self.assertIn("title \"say 'hi'\"", pr_report.chart('say "hi"', ["a"], [1]))   # a quote cannot break the block
         md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", dict(DOC, metrics=[dict(DOC["metrics"][0], name="a|b")]), [])])
         self.assertIn("| a\\|b |", md)                                    # a pipe cannot break the table
+
+
+class LiveTests(unittest.TestCase):
+    """A giga run against live staging: only failures new against the staging baseline count."""
+    def rows(self, **status):
+        return [{"run": "r", "header": True, "checks": list(status)}] + [
+            {"check": c, "status": s, "detail": f"{c} said no"} for c, s in status.items()]
+
+    def test_known_failures_are_counted_apart_from_new_ones(self):
+        base = self.rows(**{"auth.me": "fail", "files.read": "pass", "tpl.list": "fail"})
+        cur = self.rows(**{"auth.me": "fail", "files.read": "fail", "tpl.list": "fail", "box.create": "skip"})
+        lv = pr_report.live_summary(cur, base, "442a78d25cf5")
+        self.assertEqual((lv["pass"], lv["fail"], lv["known"], lv["new"], lv["skip"]), (0, 3, 2, ["files.read"], 1))
+
+    def test_without_a_baseline_every_failure_is_new(self):
+        lv = pr_report.live_summary(self.rows(**{"a.x": "fail", "b.y": "pass"}))
+        self.assertEqual(lv["new"], ["a.x"])
+
+    def test_render_shows_the_live_column_and_flips_the_headline_on_a_new_failure(self):
+        ok = pr_report.live_summary(self.rows(**{"a.x": "pass", "b.y": "fail"}), self.rows(**{"a.x": "pass", "b.y": "fail"}), "442a78d25cf5")
+        md = pr_report.render(PR, RUN, [job("api-int")], [], live=ok)
+        self.assertIn("| Live staging |", md)
+        self.assertIn("✅ 1 pass · 0 new fail · 1 known · 0 skip · `442a78d25`", md)
+        self.assertIn("live staging OK", md.splitlines()[1])
+        self.assertIn('title "Live staging dynamic tests (1 pass, 0 new fail)"', md)
+        bad = pr_report.live_summary(self.rows(**{"a.x": "fail"}), self.rows(**{"a.x": "pass"}), "442a78d25cf5")
+        md2 = pr_report.render(PR, RUN, [job("api-int")], [], live=bad)
+        self.assertTrue(md2.splitlines()[1].startswith("## ❌"))
+        self.assertIn("1 new fail: `a.x`", md2)
 
 
 class FakeGitHub(pr_report.GitHub):
@@ -190,3 +336,125 @@ class CommentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GATE_METRICS = {"verdict": "PASS",
+                "meta": {"sha": "6758f8861c25e3fa9aa205891bc81db019ef1fd9", "sha12": "6758f8861c25", "run_id": "6758f8861c25-20261103T224242Z", "giga": "5a7f32487f34"},
+                "ref_meta": {"run_id": "cd2379a780d7-20261103T221036Z"},
+                "tiers": {"light": {"checks": 142, "pass": 142, "fail": 0, "skip": 0}, "heavy": {"checks": 68, "pass": 67, "fail": 0, "skip": 1}},
+                "counts": {"pass": 209}, "fails": {}, "not_run": [], "skipped": 1,
+                "latency": [{"key": "client.start", "candidate": 112, "reference": 115, "state": "steady"}]}
+
+
+class ReleaseGateTests(unittest.TestCase):
+    """A PR whose own head was not gated shows the dynamic tests of the release gate that carried it."""
+
+    def test_a_release_gate_is_the_prs_dynamic_tests(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g",
+                              release_gates=[pr_report.gate_eval(GATE_METRICS)])
+        self.assertIn("evidence valid · release gate PASS", md.splitlines()[1])
+        self.assertIn("✅ PASS · 209/210 dynamic · latency 1/1 steady · release `6758f8861` carrying this PR", md)
+        self.assertIn("xychart-beta", md.split("<details>")[0])
+
+    def test_without_one_the_report_still_says_no_gate_run(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertIn("no gate run", md.splitlines()[1])
+
+    def test_a_gate_of_a_build_without_the_pr_is_refused(self):
+        import json, tempfile
+        from unittest import mock
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(GATE_METRICS, f)
+        fake = mock.MagicMock()
+        fake.pr.return_value = dict(PR, merged_at=None)
+        fake.contains.return_value = False
+        with mock.patch.object(pr_report, "GitHub", return_value=fake), \
+             mock.patch.object(pr_report, "build", return_value=(dict(PR, merged_at=None), RUN, [job("api-int")], [])):
+            with self.assertRaises(SystemExit) as e:
+                pr_report.main(["--repo", "x/y", "--pr", "2487", "--gate", f.name])
+        self.assertIn("does not contain PR #2487", str(e.exception))
+        fake.contains.assert_called_once_with("6758f8861c25e3fa9aa205891bc81db019ef1fd9", PR["head"]["sha"])
+
+
+class PickRunTests(unittest.TestCase):
+    def test_the_run_that_ran_the_most_jobs_wins_over_a_label_runs_one(self):
+        from unittest import mock
+        gh = mock.MagicMock(repo="x/y")
+        gh._req.return_value = {"workflow_runs": [
+            {"id": 1, "status": "completed", "conclusion": "success"},   # label event: 1 job, 12 skipped
+            {"id": 2, "status": "completed", "conclusion": "success"},   # the real run: 15 jobs
+            {"id": 3, "status": "completed", "conclusion": "skipped"}]}
+        gh.jobs.side_effect = lambda rid: ([job("pr-report")] + [job(f"s{i}", "skipped", tests={}) for i in range(12)] if rid == 1
+                                           else [job(f"j{i}") for i in range(15)])
+        run, jobs = pr_report.pick_run(gh, "abc")
+        self.assertEqual(run["id"], 2)
+        self.assertEqual(len(jobs), 15)
+
+    def test_a_given_run_id_is_used_as_is(self):
+        from unittest import mock
+        gh = mock.MagicMock(repo="x/y")
+        gh.tests_run.return_value = {"id": 9}
+        gh.jobs.return_value = [job("a")]
+        run, jobs = pr_report.pick_run(gh, "abc", 9)
+        self.assertEqual(run["id"], 9)
+        gh._req.assert_not_called()
+
+
+class BlobTests(unittest.TestCase):
+    """Job logs come from GitHub's signed blob storage, which refuses at times
+    (2026-11-04: HTTP 503 "Egress is over the account limit"): retried, then a
+    RuntimeError that build() turns into "log unavailable" for that job."""
+
+    def _urlopen(self, outcomes):
+        import urllib.error
+        calls = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(url, timeout=None):
+            calls.append(url)
+            o = outcomes.pop(0)
+            if isinstance(o, int):
+                raise urllib.error.HTTPError(url, o, "Egress is over the account limit.", {}, io.BytesIO(b""))
+            return Resp(o)
+        return fake, calls
+
+    def test_a_refusal_that_clears_is_retried(self):
+        from unittest import mock
+        fake, calls = self._urlopen([503, 503, b"log body"])
+        with mock.patch("urllib.request.urlopen", fake):
+            self.assertEqual(pr_report._blob("https://blob/x", wait=0), b"log body")
+        self.assertEqual(len(calls), 3)
+
+    def test_a_refusal_that_stays_is_a_runtime_error(self):
+        from unittest import mock
+        fake, calls = self._urlopen([503, 503, 503])
+        with mock.patch("urllib.request.urlopen", fake):
+            with self.assertRaises(RuntimeError):
+                pr_report._blob("https://blob/x", wait=0)
+        self.assertEqual(len(calls), 3)
+
+    def test_a_missing_log_is_not_retried(self):
+        from unittest import mock
+        fake, calls = self._urlopen([404])
+        with mock.patch("urllib.request.urlopen", fake):
+            with self.assertRaises(RuntimeError):
+                pr_report._blob("https://blob/x", wait=0)
+        self.assertEqual(len(calls), 1)
+
+    def test_build_reports_without_the_log_it_could_not_read(self):
+        from unittest import mock
+        gh = mock.Mock()
+        gh.pr.return_value = {"head": {"sha": "abc"}}
+        gh.evidence.return_value = []
+        gh.job_log.side_effect = RuntimeError("job log blob: 503")
+        with mock.patch.object(pr_report, "pick_run", return_value=({"id": 1}, [{"id": 7, "status": "completed", "conclusion": "success", "name": "api-int"}])):
+            _, _, jobs, _ = pr_report.build(gh, 1)
+        self.assertIn("log unavailable", jobs[0]["tests"]["notes"][0])

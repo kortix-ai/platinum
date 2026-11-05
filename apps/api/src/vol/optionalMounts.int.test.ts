@@ -10,7 +10,7 @@
 //
 // Driven through the real create and attach handlers against a real schema
 // and a stand-in gateway that answers the subdir stat over TLS like a host.
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,7 +33,7 @@ const { Hono } = await import('hono');
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg, makeTemplate } = await import('../test/factories');
 const { newCommitId, newVolumeId } = await import('./paths');
-const { GUEST_VOL_CAP } = await import('./mounts');
+const { GUEST_VOL_CAP, GUEST_NODEFS_CAP } = await import('./mounts');
 const { K, setConfig, cfgNumber } = await import('../config');
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { sandboxVolumesRoute } = await import('../api/volumes');
@@ -339,6 +339,25 @@ dbTest('a host that could not attach an optional mount holds it pending; a requi
   expect([q.state, q.unmounted_at !== null]).toEqual(['failed', true]);
 });
 
+dbTest('template_lacks_volume_support on an optional mount fails once with the fix in it and is never retried', async () => {
+  const { reportMount } = await import('./mounts');
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const data = await volume();
+  const res = await create({ '/opt': { volume: data.name, required: false } });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  const opt = await row(sbx, '/opt');
+  await quiet(() => reportMount(HOST, opt.id, { state: 'failed', code: 'template_lacks_volume_support', error: 'guest agent lacks vol1' }));
+  const o = await row(sbx, '/opt');
+  expect([o.state, o.unmounted_at, o.error_code, o.retry_at]).toEqual(['failed', null, 'template_lacks_volume_support', null]);
+  expect(o.error).toContain('built before volumes');
+  // Not even a new head makes it due.
+  await pg`UPDATE volumes SET head_commit_id = ${data.c1} WHERE id = ${data.volId}`;
+  expect((await quiet(() => retryHeldMounts())).claimed).toBe(0);
+  expect((await row(sbx, '/opt')).attempts).toBe(1);
+});
+
 dbTest('a stop parks a held mount; the next boot leaves it out and makes it due', async () => {
   const { onSandboxState, volMountsForCommand } = await import('./mounts');
   const { db } = await import('../db/client');
@@ -389,4 +408,195 @@ dbTest('a required hot attach of the same folder still answers 503 as before', a
   const att = await quiet(() => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/drives/company')}`, { volume: drive.name, subdir: '/Company' }));
   expect(await failing).toBeGreaterThan(0);
   expect(att.status).toBe(503);
+});
+
+// ── a stuck volume cannot hold a create ───────────────────────────────────
+
+/** Another transaction holds the volume's rootvol advisory lock, as a stuck create or delete would. */
+async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'commit' | 'replica' = 'rootvol'): Promise<T> {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let locked!: () => void;
+  const ready = new Promise<void>((r) => { locked = r; });
+  const holder = pg.begin(async (t) => {
+    if (kind === 'row') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR UPDATE`;
+    else if (kind === 'commit') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR NO KEY UPDATE`;
+    else await t`SELECT pg_advisory_xact_lock(hashtext(${`${kind === 'replica' ? 'vol-replica' : 'rootvol'}:${volId}`}))`;
+    locked();
+    await gate;
+  });
+  await ready;
+  try { return await f(); } finally { release(); await holder; }
+}
+
+dbTest('a locked volume: an optional mount is held within seconds, the create is 201', async () => {
+  const stuck = await volume();
+  const data = await volume();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({
+    '/stuck': { volume: stuck.name, required: false },
+    '/data': { volume: data.name },
+  })));
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  const body = await res.json() as any;
+  expect(body.volume_mounts.find((m: any) => m.mount_path === '/stuck')).toMatchObject({ required: false, state: 'pending', code: 'volume_locked' });
+  expect(body.volume_mounts.find((m: any) => m.mount_path === '/data')).toBeTruthy();
+  expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
+});
+
+dbTest('a locked volume: a required mount fails fast with 503 volume_locked and creates nothing', async () => {
+  const stuck = await volume();
+  const before = await sandboxCount();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({ '/stuck': { volume: stuck.name } })));
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  expect(res.status, await res.clone().text()).toBe(503);
+  const lockedBody = await res.json() as any;
+  expect(lockedBody.code).toBe('volume_locked');
+  expect(res.headers.get('retry-after')).toBe('2');
+  expect(JSON.stringify(lockedBody)).not.toMatch(/pid|canceling statement/);
+  expect(await sandboxCount()).toBe(before);
+});
+
+dbTest('a failed volume read after the create commits is not a 500', async () => {
+  const data = await volume();
+  const mounts = await import('./mounts');
+  const spy = spyOn(mounts, 'sandboxMounts').mockRejectedValue(new Error('connection terminated'));
+  try {
+    const res = await quiet(() => create({ '/data': { volume: data.name } }));
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect((await res.json() as any).mounts_unavailable).toBe(true);
+  } finally { spy.mockRestore(); }
+});
+
+dbTest('three optional mounts of one locked volume cost one timeout, not three', async () => {
+  const stuck = await volume();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({
+    '/a': { volume: stuck.name, required: false }, '/b': { volume: stuck.name, required: false }, '/c': { volume: stuck.name, required: false },
+  })));
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(performance.now() - t0).toBeLessThan(3_500);
+  const body = await res.json() as any;
+  expect(body.volume_mounts.map((m: any) => m.code)).toEqual(['volume_locked', 'volume_locked', 'volume_locked']);
+});
+
+dbTest('the private-mount cap is decided over the whole set: a node request that falls back is parked, never a required mount', async () => {
+  await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE org_id = ${ORG} AND state IN ('provisioning', 'starting')`;
+  const vols = [] as Array<{ name: string }>;
+  for (let i = 0; i < 9; i++) vols.push(await volume());
+  const spec: Record<string, unknown> = { '/opt': { volume: vols[0]!.name, share: 'node', required: false } };
+  for (let i = 0; i < 8; i++) spec[`/r${i}`] = { volume: vols[i + 1]!.name };
+  const res = await create(spec);
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  const by = (p: string) => body.volume_mounts.find((m: any) => m.mount_path === p);
+  expect(by('/opt').state).toBe('parked');
+  for (let i = 0; i < 8; i++) expect(by(`/r${i}`).state).not.toBe('parked');
+});
+
+dbTest('two creates taking the same volumes in opposite order do not deadlock', async () => {
+  await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE org_id = ${ORG} AND state IN ('provisioning', 'starting')`;
+  const a = await volume(), b = await volume();
+  const rs = await Promise.all([
+    create({ '/a': { volume: a.name }, '/b': { volume: b.name, required: false } }),
+    create({ '/b': { volume: b.name }, '/a': { volume: a.name, required: false } }),
+  ].map((p) => quiet(() => p)));
+  for (const r of rs) expect([201, 409]).toContain(r.status);
+  for (const r of rs) expect((await r.clone().json() as any).code).not.toBe('volume_locked');
+});
+
+dbTest('a volume row held FOR UPDATE: the optional mount cannot be held, so the create is the retryable 503 volume_locked and nothing is left', async () => {
+  const stuck = await volume();
+  const data = await volume();
+  const before = await sandboxCount();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({
+    '/stuck': { volume: stuck.name, required: false },
+    '/data': { volume: data.name },
+  })), 'row');
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  expect(res.status, await res.clone().text()).toBe(503);
+  expect((await res.json() as any).code).toBe('volume_locked');
+  expect(res.headers.get('retry-after')).toBe('2');
+  expect(await sandboxCount()).toBe(before);
+  expect(Number((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id IN (${stuck.volId}, ${data.volId})`)[0]!.n)).toBe(0);
+});
+
+dbTest('a node-share replica lock held: an optional node mount is held at once, the create is 201', async () => {
+  const stuck = await volume();
+  const data = await volume();
+  await setConfig(K.VOL_NODE_SHARE, true, 'optionalMounts.int');
+  await pg`UPDATE hosts SET vol_v = 8 WHERE id = ${HOST}`;
+  await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])} WHERE id = ${TPL}`;
+  try {
+    const t0 = performance.now();
+    const res = await holdingLock(stuck.volId, () => quiet(() => create({
+      '/drives/stuck': { volume: stuck.name, share: 'node', required: false },
+      '/data': { volume: data.name },
+    })), 'replica');
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(performance.now() - t0).toBeLessThan(5_000);
+    const body = await res.json() as any;
+    expect(body.volume_mounts.find((m: any) => m.mount_path === '/drives/stuck')).toMatchObject({ required: false, code: 'volume_locked' });
+  } finally {
+    await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
+    await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${HOST}`;
+    await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])} WHERE id = ${TPL}`;
+  }
+});
+
+dbTest('a commit in flight on a required or healthy volume does not make the probe drop or fail anything', async () => {
+  const req = await volume(), ok = await volume(), stuck = await volume();
+  const res = await holdingLock(req.volId, () => holdingLock(ok.volId, () => holdingLock(stuck.volId, () => quiet(() => create({
+    '/req': { volume: req.name },
+    '/ok': { volume: ok.name, required: false },
+    '/stuck': { volume: stuck.name, required: false },
+  })), 'rootvol'), 'commit'), 'commit');
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  const by = (p: string) => body.volume_mounts.find((m: any) => m.mount_path === p);
+  expect(by('/stuck')).toMatchObject({ code: 'volume_locked' });
+  expect(by('/ok')).toMatchObject({ code: null });
+  expect(by('/req')).toMatchObject({ code: null, required: true });
+  expect((await bootMounts(body.id)).map((m) => m.mountPath).sort()).toEqual(['/ok', '/req']);
+});
+
+dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_writer, carved out of w_mount_rows', async () => {
+  // Prod 2026-11-03: one tenant's creates spent 116-160 ms in w_mount_rows where
+  // its round trips account for ~60 ms; the parts say which statement holds the rest.
+  const data = await volume();
+  const lines: string[] = [];
+  const log = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+  let res: Response;
+  try {
+    res = await quiet(() => create({ '/data': { volume: data.name } }));
+  } finally {
+    log.mockRestore();
+  }
+  expect(res.status, await res.clone().text()).toBe(201);
+  const line = lines.find((l) => l.startsWith('[create-timing]'));
+  expect(line).toBeTruthy();
+  expect(line!).toMatch(/ wm_insert=\d+ wm_writer=\d+ w_mount_rows=\d+/);
+});
+
+dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and enq_insert, carved out of writes', async () => {
+  // Prod 2026-11-04: a create with drive mounts spent p50 241 ms in the enqueue
+  // ('writes' after every w_* mark) and the line could not say which read it was.
+  const data = await volume();
+  const lines: string[] = [];
+  const log = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+  let res: Response;
+  try {
+    res = await quiet(() => create({ '/data': { volume: data.name } }));
+  } finally {
+    log.mockRestore();
+  }
+  expect(res.status, await res.clone().text()).toBe(201);
+  const line = lines.find((l) => l.startsWith('[create-timing]'));
+  expect(line).toBeTruthy();
+  for (const p of ['enq_replay', 'enq_vol', 'enq_insert']) expect(line!).toMatch(new RegExp(` ${p}=\\d+`));
+  // Carved out of the enqueue's wait, so they come before 'writes'.
+  expect(line!.indexOf(' enq_insert=')).toBeLessThan(line!.indexOf(' writes='));
 });

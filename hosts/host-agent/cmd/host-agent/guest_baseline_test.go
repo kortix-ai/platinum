@@ -24,7 +24,8 @@ func TestGuestSysctlArgsAreTheVMFloors(t *testing.T) {
 	// The kernel reads one token per parameter, and the whole command line
 	// (x86 COMMAND_LINE_SIZE 2048) still carries pt_ip, the panic and console
 	// settings and any operator extras.
-	if len(got) > 256 {
+	// 512 with the writeback limits (guest_writeback.go).
+	if len(got) > 512 {
 		t.Errorf("guestSysctlArgs() is %d bytes", len(got))
 	}
 	for _, tok := range strings.Fields(got) {

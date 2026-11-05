@@ -46,7 +46,7 @@ export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'repl
 };
 
 // WHERE, not FILTER: shipped rows are kept for SHIPPED_RETENTION_DAYS, so the
-// table is millions of rows of which a handful are pending. FILTER read every
+// table is a million or more rows of which a handful are pending. FILTER read every
 // one of them on each scrape (prod: a 926 MB scan per minute that hit the 30 s
 // statement_timeout). The WHERE matches billing_settlement_outbox_pending_idx.
 export const OUTBOX_HEALTH_SQL = sql`

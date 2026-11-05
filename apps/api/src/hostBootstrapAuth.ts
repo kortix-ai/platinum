@@ -71,6 +71,18 @@ export async function isValidBootstrapToken(token: string): Promise<boolean> {
 }
 
 /**
+ * The region a bootstrap token was minted for, or null (unknown token, or
+ * minted without one). Side-effect free, like isValidBootstrapToken.
+ */
+export async function bootstrapTokenRegion(token: string): Promise<string | null> {
+  if (!TOKEN_SHAPE.test(token)) return null;
+  const tokenHash = await sha256Hex(token);
+  const [row] = await db.select({ region: hostBootstrapTokens.region }).from(hostBootstrapTokens)
+    .where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
+  return row?.region?.trim() || null;
+}
+
+/**
  * Gate an install endpoint. Returns null when the caller is authorized, or the
  * 403 body to return when they are not.
  *

@@ -63,7 +63,14 @@ No other fields: free-form notes are where slop hides.
    ```
 
    Until the gate is mandatory in `promote-prod.yml`, a `live-dev` eval is the minimum. Put the missing gate run in `not_measured` with the reason.
-4. **After deploy:** measure the effect where users are, and add it as a new metric or eval in a follow-up commit.
+4. **The dynamic test** (every feature, PRs from #2685): register a giga check,
+   `@check("<area>.<what>", "<category>", kind="correctness", cost=...)` in `verify/giga/checks_<area>.py` (giga.py
+   imports every `checks_*.py`), that exercises the feature against a live API and asserts what a user would see. Run it on the lane (or Dev) with the change and, where it
+   can, without it. Record it in `tests` as `{"kind": "giga", "id": "verify/giga/checks_<area>.py::<check id>", ...}`; with
+   `--git` the file must be in HEAD and register that check id. The pre-prod gate runs the release's own `verify/giga`, so the check runs on
+   every release from then on. When a feature cannot run on the lane (needs Stripe, a GPU, a customer's account),
+   add `{"what": "dynamic test of …", "why": "…"}` to `not_measured` instead.
+5. **After deploy:** measure the effect where users are, and add it as a new metric or eval in a follow-up commit.
 
 ## The PR report
 

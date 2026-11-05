@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "boot-plug-kick-now",
+ "pr": 2663,
+ "commit": "539cc71f50acbac23a059389104210041ed94ddf",
+ "claim": "A live-resize cold boot kicks the guest to load virtio_mem on the first poll that finds its memory short, instead of waiting 2 s first.",
+ "metrics": [
+  {
+   "name": "prod: bootPlug per live-resize cold boot (old template agent)",
+   "unit": "ms",
+   "before": 2263,
+   "n": 8,
+   "where": "prod",
+   "window": "2026-11-04T14:00Z/15:30Z",
+   "source": "host-agent journals on pt-host-ams-1..5 (read-only): every '[perf] sbx_… bootPlug=' line, 2,261-2,314 ms, plug sizes 4096/8192 MB"
+  },
+  {
+   "name": "prod: create time of those sandboxes (host_commands)",
+   "unit": "s",
+   "before": 3.54,
+   "n": 14,
+   "where": "prod",
+   "window": "2026-11-04T14:00Z/15:30Z",
+   "source": "read-only: finished_at - created_at of sandbox.create for the 8 sandbox ids with a bootPlug line (all org \u20269SXKPT, tpl_01M5Q6NK\u2026, 2 vCPU / 4 GiB): 3.24-7.87 s, median 3.54"
+  },
+  {
+   "name": "local: waitBootPlug for a guest that plugs as soon as it is kicked",
+   "unit": "ms",
+   "before": 2007,
+   "after": 10,
+   "n": 1,
+   "where": "local",
+   "source": "go test -run TestBootPlugKicksAnOldAgentAtOnce ./cmd/host-agent/ in golang:1.26.10; before = main's live_resize.go with the same test (2.007 s), after < 500 ms bound with one kick (5 ms poll)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "TestBootPlugKicksAnOldAgentAtOnce",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -run TestBootPlugKicksAnOldAgentAtOnce -count=1 ./cmd/host-agent/ (golang:1.26.10)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "waitBootPlug took 2.007492917s for a guest that plugs as soon as it is kicked; want < 500ms"
+  },
+  {
+   "id": "TestTheFloorNeedsOnlyTheModuleDisk + live resize tests",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -run 'LiveResize|BootPlug|TheFloor' ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: the floor and range logic is unchanged"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "539cc71f50acbac23a059389104210041ed94ddf",
+   "result": "pass",
+   "detail": "live-resize tests pass in golang:1.26.10; go vet clean. The full package in an unprivileged Docker-for-Mac container fails only 10 tests that need namespaces (fork/exec /proc/self/exe: operation not permitted) or host page-cache residency, none in live_resize; CI's go (hosts/host-agent) job runs them on a VM",
+   "source": "local docker run golang:1.26.10 go test ./cmd/host-agent/"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "bootPlug and \u20269SXKPT create time on prod after the host roll",
+   "why": "needs the deploy-hosts Production roll; measured from the host journals and host_commands afterwards"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the lane is in use by the release trains; the gate runs on the release SHA that carries this before the prod roll"
+  }
+ ],
+ "rollback": "Revert the PR and roll hosts: the kick waits 2 s again."
+}

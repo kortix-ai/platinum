@@ -1,0 +1,142 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-retention-timeouts",
+ "pr": 2582,
+ "commit": "b9f8e4ae1c816284963685980920583ca9397983",
+ "claim": "The busiest volume's retention read runs once under a 90 s timeout, not hedged and cancelled at 30 s; subimageInRange seeks a partial (volume_id, seq) index, not every commit.",
+ "metrics": [
+  {
+   "name": "prod: retention passes that skipped a volume on a statement timeout",
+   "unit": "passes",
+   "before": 5,
+   "after": null,
+   "n": 7,
+   "where": "prod",
+   "window": "2026-11-03T07:26Z/2026-11-03T15:00Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -24h | grep 'skipped this pass': 08:32:45, 09:38:22, 10:43:07, 11:48:02, 12:50:39 (13:53 and 14:56 passed); pass start times from distinct volume_commits.expired_at stamps (read-only psql)"
+  },
+  {
+   "name": "prod: vol_01M5JWT7HMYRFJE3T4P25WEB9T commits expired in one pass after the skipped passes",
+   "unit": "commits",
+   "before": 47266,
+   "after": null,
+   "n": 145497,
+   "where": "prod",
+   "window": "2026-11-03T10:41:32Z",
+   "source": "read-only psql: SELECT volume_id, expired_at, count(*) FROM volume_commits WHERE expired_at > now() - interval '16 hours' AND purged_at IS NULL GROUP BY 1,2 HAVING count(*) >= 1000 (47,266 at 10:41:32, 17,132 at 13:53:06, 4,557 at 14:56:52)"
+  },
+  {
+   "name": "prod: the retention read of vol_01M5JWT7, read-only EXPLAIN ANALYZE, nothing else running",
+   "unit": "ms",
+   "before": 5000.375,
+   "after": null,
+   "n": 145497,
+   "where": "prod",
+   "window": "2026-11-03T15:25Z/2026-11-03T15:35Z",
+   "source": "scratch c.sql on pt-cp (BEGIN READ ONLY; statement_timeout 40s): Index Only Scan on volume_commits_retention_idx, Heap Fetches 10,768, shared read=12,839"
+  },
+  {
+   "name": "prod: the hedged retention read inside a pass, time until the re-sent copy answered",
+   "unit": "ms",
+   "before": 34882,
+   "after": null,
+   "n": 7,
+   "where": "prod",
+   "window": "2026-11-03T08:31Z/2026-11-03T12:51Z",
+   "source": "journalctl on pt-cp, [db.hedge] lines for select \"id\", \"seq\", \"on_head\", \"kind\", \"created_at\", \"expired_at\" from \"volume_commits\": 10,558 / 25,012 / 34,882 (08:31-08:32), 26,301 (09:36), 21,747 / 27,346 (11:46), 32,011 (12:50) ms"
+  },
+  {
+   "name": "prod: subimageInRange on vol_01M60V80 paper-to-video (seq >= head-3), read-only EXPLAIN ANALYZE, cold",
+   "unit": "ms",
+   "before": 1422.705,
+   "after": null,
+   "n": 24474,
+   "where": "prod",
+   "window": "2026-11-03T15:20Z/2026-11-03T15:40Z",
+   "source": "scratch h.sql on pt-cp: Index Only Scan on volume_commits_retention_idx, Rows Removed by Filter 24,470, Heap Fetches 2,717, shared read=2,438; a second run 997 ms (read=1,697); [db-blockers] showed the same read waiting 9-10 s at 12:28 and 13:35"
+  },
+  {
+   "name": "prod: volume_commits_retention_idx index tuples read in 120 s (29 scans, whole-volume walks)",
+   "unit": "tuples",
+   "before": 1482765,
+   "after": null,
+   "n": 29,
+   "where": "prod",
+   "window": "2026-11-03T16:00:12Z/2026-11-03T16:02:13Z",
+   "source": "scratch m.sql on pt-cp: pg_stat_user_indexes + pg_statio_user_indexes deltas (\\gset JSON snapshot, pg_sleep 120 s): retention_idx 29 scans, 171,943 heap fetches, 4,585 of the table's ~5.9k index blocks read from disk; volume_commits heap 9,544 blocks from disk"
+  },
+  {
+   "name": "prod: active volume_commits statements over 150 ms that were subimageInRange, sampled every 0.5 s for 60 s",
+   "unit": "samples",
+   "before": 11,
+   "after": null,
+   "n": 11,
+   "where": "prod",
+   "window": "2026-11-03T16:03Z/2026-11-03T16:04Z",
+   "source": "scratch n.sql on pt-cp: pg_stat_activity \\watch i=0.5 c=120, state active, query ILIKE '%volume_commits%': all 11 samples 'SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes, c.seq FROM volume_subimages si JOIN volume_commits c ...', up to 2.91 s, DataFileRead / AioIoCompletion"
+  },
+  {
+   "name": "local: subimageInRange buffers on prod's shape, retention_idx path vs volume_commits_live_head_seq_idx",
+   "unit": "buffers",
+   "before": 352,
+   "after": 8,
+   "n": 24000,
+   "where": "local",
+   "source": "scratch k.sql + l.sql on Postgres 16 (private container), random_page_cost 1.1, one volume with 6,000 head + 18,000 side commits beside a 140k-seq filler volume; other indexes dropped in rolled-back transactions: 24,000 rows read (23,996 filtered) 3.04 ms -> Index Only Scan Backward, 2 rows, 0.032 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/vol/retentionRead.int.test.ts: a slow retention read is waited for once, never re-sent by the hedge",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55439/platinum_test bun test src/vol/retentionRead.int.test.ts (private postgres:16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gc.ts reverted: [db.hedge] select \"id\", \"seq\", ... from \"volume_commits\" had no answer in 50ms; the re-sent read answered after 609ms (fired=1); Expected 0, Received 1"
+  },
+  {
+   "id": "src/vol/retentionRead.int.test.ts: the pass names a skipped volume and its step in the warn line",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/retentionRead.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gc.ts reverted: Received \"[vol] retention: 1 of 1 volume(s) skipped this pass, first error: canceling statement due to statement timeout\""
+  },
+  {
+   "id": "src/vol/subimageRangeIndex.int.test.ts: a range near the head reads volume_commits_live_head_seq_idx",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/subimageRangeIndex.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the index dropped: Expected [volume_commits_live_head_seq_idx], Received [volume_commits_volume_seq_uq]"
+  },
+  {
+   "id": "vol retention, sub_path and drive suites + db/lint-migrations",
+   "kind": "integration",
+   "command": "cd apps/api && bun test (one process each) src/vol/{retentionIsolation,mergeRetention,reapUnlandedCommit,gcCommitTrashOverlap,driveSubimageFallback,subimageReuse,mountSubdir,driveSync,optionalMounts}.int.test.ts src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: they guard the unchanged behaviour (2 + 17 + 5 + 2 + 10 + 2 + 2 + 8 + 23 + 17)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b9f8e4ae1c816284963685980920583ca9397983",
+   "result": "pass",
+   "detail": "local on this head: tsc --noEmit clean; migration lint clean (221 files); the two new int suites 7/7 and the nine related vol int suites 71/71 on Postgres 16 with both migration lanes applied",
+   "source": "cd apps/api && bun x tsc --noEmit; bun src/db/lint-migrations.ts; bun test per file against a private postgres:16 container migrated with bun run db:migrate + the migrations/*.sql loop"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane gate is not mandatory yet and this run was bounded to the PR; the change is a background read's transaction and an expand-only index"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane migration at deploy, and promotion; then: 0 'skipped this pass' lines over a day, and subimageInRange planned on volume_commits_live_head_seq_idx in a read-only EXPLAIN"
+  }
+ ],
+ "rollback": "Revert the commit on main. The index is expand-only and harmless to keep; drop it CONCURRENTLY in a later contract migration if wanted."
+}

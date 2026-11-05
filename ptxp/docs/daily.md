@@ -4,10 +4,22 @@
 
 ## Windows
 
-- With the hook on, every new terminal window opens on your computer on Platinum, as a session that survives a dropped connection (Wi-Fi, laptop sleep). It reconnects by itself.
-- `ptxp attach` turns the current terminal into one. Run in a folder under your home, it opens in the same folder there (`~/code/app` is `/work/code/app`).
+- The shell hook opens a new terminal window on your computer on Platinum only in the folders you chose, as a session that survives a dropped connection (Wi-Fi, laptop sleep). It reconnects by itself. Every other window is a plain local shell, with no delay and no output.
+- Onboarding and `ptxp move` add the projects they move. Change the list yourself:
+
+  ```bash
+  ptxp hook add               # this folder and everything under it
+  ptxp hook add ~/work/app '~/code/*'   # a folder, or a glob
+  ptxp hook rm ~/work/app     # (or --all)
+  ptxp hook list
+  ptxp hook status            # on or off, the folders, and what a window here does
+  ```
+
+  A folder matches itself and every folder under it (`~/work/app` is not `~/work/apple`). An entry with `*`, `?` or `[…]` is a glob: `*` is any characters, `/` included, so `~/code/*` is everything under `~/code`. `~` is your home; a symlinked folder matches by either path. No folders: every window stays local.
+- Plain `ptxp` in a hook folder opens a window there without asking.
+- `ptxp attach` turns the current terminal into one. Run in a folder under your home, it opens in the same folder there (`~/code/app` is `/work/code/app`; a folder not there yet opens in its nearest parent that is). The hook and plain `ptxp` do the same.
 - `ptxp tabs` lists the sessions; `ptxp attach --tab <tab>` reattaches one; `ptxp attach --keep` leaves the session running when the window closes.
-- A local shell: `PT_LOCAL=1` for one window, or `ptxp hook off` until `ptxp hook on`. `ptxp hook status` says which.
+- A local shell in one of those folders: `PT_LOCAL=1` for one window, or `ptxp hook off` for every window until `ptxp hook on` (the folders are kept).
 - When the primary machine is busy, a new window says so in one line. `ptxp config set new-window auto|ask|here` changes what it does.
 
 ## Ports and links
@@ -15,7 +27,10 @@
 - A server listening on your computer on Platinum (a dev server on `:3000`) is on this computer's `localhost:3000` within a second.
 - When this computer already uses the number (its own Postgres on 5432), the port is shifted (to `localhost:5433`) and moves back once the number is free. `ptxp ports` lists every port with its local URL and why one is shifted; `ptxp ports --watch` keeps the list on screen; `ptxp ports --take 5432` names what holds 5432 here and moves your port there once it is free.
 - Links opened on your computer on Platinum (`gh auth login`, OAuth) open in your browser here.
-- `ptxp link --status` shows the link and what your computer on Platinum may do on this one. By default it reads your home, writes only to `~/Desktop` and `~/Downloads`, and never reaches your Platinum login, SSH keys or shell startup files. Widen it with `ptxp link --allow-files ~ --allow-write`; `--allow-exec` and `--allow-paste` are off until you turn them on.
+- Your computer on Platinum can use this computer out of the box, with no setup: `ptxp local exec -- <cmd>` runs a command here as if it ran there (your `docker`, `supabase`, `gh`, and your terminal's PATH from `.zshrc`; stdin, live output, Ctrl-C and its exit code pass through, no time limit, `-t` for interactive programs), `ptxp local port 5432` puts this computer's `localhost:5432` (a database or dev server running here) on the box's localhost, `ptxp local cp` copies files either way, `ptxp local paste` and `copy` share the clipboard (images too), `ptxp local open` and `notify` reach your browser and notifications. It reads and writes your home and reads the temp folder (dragged-in screenshots).
+- What stays protected: it never reaches your Platinum login, SSH keys, other logins and keys (`~/.aws`, `~/.config/gh`, browser cookies, …), production secrets and the env files a move held back, and it never writes files that run code by themselves (shell startup, `.git`, `package.json`, agent and editor configs).
+- Every command a box runs here, and every port of this computer's localhost it connects to, is listed in `~/.config/platinum/link-<machine>.log`, and the first of each shows a notification; every clipboard read shows one too.
+- `ptxp link --status` shows what is on. Turn any of it off with `ptxp link --deny-exec`, `--deny-localhost`, `--deny-paste`, `--deny-paste-images`, `--deny-write`, `--deny-temp` or `--allow-files none` (and back on with `--allow-…`); an update never turns back on what you turned off.
 
 ## Share a port
 
@@ -47,6 +62,12 @@ Your computer sleeps by itself when nothing runs, and the next window wakes
 it. `ptxp stop` puts it to sleep now; `ptxp up` starts it. Sleeping keeps
 everything: home, `/work`, and what you installed.
 
+`ptxp restart` stops and starts it in one step, also when it does not
+answer: its disk is saved from the host first, then it boots again (running
+programs stop, files are kept). `--elsewhere` starts it on another host.
+Platinum does this by itself when your computer stops answering for a few
+minutes; `ptxp status` says so.
+
 ## Save and restore
 
 - `ptxp save` keeps your computer's whole disk (the OS and the tools you installed) as the next version of your saved setup. New machines start from it.
@@ -54,7 +75,7 @@ everything: home, `/work`, and what you installed.
 
 ## What runs and what it costs
 
-- `ptxp status`: what runs, its size and cost, the home, the hook and the link.
+- `ptxp status`: what runs, its size and cost, the home, the hook (and its folders) and the link.
 - `ptxp usage`: this billing period per machine, the run rate and the month at this pace (`--since 7d`, `--series day`).
 - `ptxp open`: your computer, files and metrics on the web.
 - `ptxp rename <name>` names your computer; `ptxp rename <machine> <name>` names a machine.

@@ -150,7 +150,7 @@ func TestChunkedClaimTimeFreshWrite(t *testing.T) {
 				t0 := time.Now()
 				s.run(t)
 				t.Logf("%d GB fresh: %d chunks, %d batches: %d claims (%d chunks asked), claims took %s, write %s; new %d",
-					gb, s.n, s.batches, cat.claims, cat.asked, s.cw.claimSpent.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), s.cw.res.NewChunks)
+					gb, s.n, s.batches, cat.claims, cat.asked, s.cw.lanes().plan.spent.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), s.cw.res.NewChunks)
 			})
 		}
 	}

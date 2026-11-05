@@ -102,9 +102,23 @@ pub async fn attach_gated(ctx: &Ctx, b: DevBox, opts: AttachOpts, gate: Option<G
     let session = session_name(opts.tab.as_deref());
     let mut b = b;
     if b.state != BoxState::Running {
-        let note = !opts.quiet && raw::is_tty(2);
+        // A hooked window says so too: a wake is a wait the user sees and
+        // Ctrl-C ends (the local shell), never a blank window.
+        let note = (!opts.quiet || opts.from_hook) && raw::is_tty(2);
         if note {
-            eprint!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("waking {}…", ptxp_api::primary::label(&b.name))));
+            let tail = if opts.from_hook {
+                " · Ctrl-C stays local"
+            } else {
+                ""
+            };
+            eprint!(
+                "{}",
+                ptxp_ui::paint(
+                    ptxp_ui::Tone::Dim,
+                    format!("waking {}…{tail}", ptxp_api::primary::label(&b.name))
+                )
+            );
+            ptxp_ui::guard::watchdog::disarm();
         }
         let woke = boxes::wake(ctx, b).await;
         if note {
@@ -241,10 +255,35 @@ pub fn parse_tabs(stdout: &str) -> Vec<String> {
     stdout.lines().map(|l| l.split('\t').next().unwrap_or("").trim()).filter(|s| s.starts_with("tab-")).map(String::from).collect()
 }
 
-/// The `tab-*` sessions running on the box.
-pub async fn list_tabs(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<String>> {
+/// A `tab-*` session on the box a window can attach to.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Tab {
+    pub tab: String,
+    /// Saved and its holder ended (no window for a week): attaching starts
+    /// it again from there.
+    pub saved: bool,
+}
+
+/// The `tab-*` sessions in `--list` output, running ones first; a name
+/// both running and saved is running.
+pub fn parse_tab_list(stdout: &str) -> Vec<Tab> {
+    let mut out: Vec<Tab> = Vec::new();
+    for l in stdout.lines() {
+        let mut f = l.split('\t');
+        let name = f.next().unwrap_or("").trim();
+        let saved = f.nth(1).map(str::trim) == Some("saved");
+        if name.starts_with("tab-") && !out.iter().any(|t| t.tab == name) {
+            out.push(Tab { tab: name.to_string(), saved });
+        }
+    }
+    out.sort_by_key(|t| t.saved);
+    out
+}
+
+/// The `tab-*` sessions on the box: running, and saved.
+pub async fn list_tabs(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<Tab>> {
     let r = exec::exec(ctx, b, &list_script(), Duration::from_secs(15)).await?;
-    Ok(parse_tabs(&r.stdout))
+    Ok(parse_tab_list(&r.stdout))
 }
 
 /// Ends `session` (closing the window ends its session).
@@ -427,6 +466,7 @@ mod tests {
     fn the_cwd_maps_to_its_box_path() {
         let h = std::path::Path::new("/Users/me");
         assert_eq!(box_dir(&h.join("Projects/kortix/suna"), h).as_deref(), Some("/work/Projects/kortix/suna"));
+        assert_eq!(box_dir(&h.join("Projects/kortix"), h).as_deref(), Some("/work/Projects/kortix"), "ptxp in ~/Projects/kortix opens in /work/Projects/kortix");
         assert_eq!(box_dir(h, h), None);
         assert_eq!(box_dir(std::path::Path::new("/tmp/x"), h), None);
     }
@@ -455,5 +495,12 @@ mod tests {
     fn tabs_parse() {
         assert_eq!(parse_tabs("tab-a\t/work\nmain\t/\n tab-b \n\n"), vec!["tab-a", "tab-b"]);
         assert!(parse_tabs("").is_empty());
+    }
+
+    /// `ptxp tabs` tells a saved session from a running one.
+    #[test]
+    fn saved_sessions_are_listed_as_resumable_and_marked() {
+        let t = parse_tab_list("tab-a\t/work\ntab-b\t/work/x\tsaved\nmain\t/\ntab-a\t/work\tsaved\n");
+        assert_eq!(t, vec![Tab { tab: "tab-a".into(), saved: false }, Tab { tab: "tab-b".into(), saved: true }]);
     }
 }

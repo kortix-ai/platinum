@@ -32,6 +32,33 @@ let poolMax = (() => {
  */
 export const SWEEP_DB_MAX = 4;
 
+/**
+ * Connections of the public status page's own client (status.ts statusDb):
+ * its 7-day reads run there, never on the request pool. Counted in the server
+ * budget the same way as the sweep's.
+ */
+// Two: the minute sampler's component reads must not wait behind the
+// 10-minute performance read (seconds on a cold host_commands).
+export const STATUS_DB_MAX = 2;
+
+/**
+ * Connections of the billing loops' read client (billingReadDb.ts): the
+ * sampler's per-minute candidate scan and the post-cutover sentinel's checks
+ * run there, never on the request pool. Two, so the sampler does not queue
+ * behind a sentinel check. Counted in the server budget like the others.
+ */
+export const BILLING_READ_DB_MAX = 2;
+
+/**
+ * Connections of the admin panel's analytics client (adminReadDb.ts): the
+ * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
+ * and billing.json are read there, never on the request pool. One: they
+ * refresh behind the panel's polls (analyticsCache.ts staleMs), so waiting on
+ * each other costs only the panel. Counted in the server budget like the
+ * others.
+ */
+export const ADMIN_READ_DB_MAX = 1;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

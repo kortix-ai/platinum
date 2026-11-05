@@ -71,7 +71,11 @@ test('the billing-segment checks read only open or recently closed segments', as
   expect(straddling[0]).toContain("(g.ended_at IS NULL OR g.ended_at > now() - interval '1 hour')");
   const invariants = sql.queries.filter((q: string) => q.includes('ended_at <> settled_through'));
   expect(invariants).toHaveLength(1);
-  // The three full-table counts are bounded; the open-duplicates count reads only
-  // open rows already (the unique partial index billing_usage_segments_open_res_uniq).
-  expect(invariants[0].match(/now\(\) - interval '1 hour'/g)?.length).toBe(3);
+  // The full-table counts are bounded: the closed-in-the-hour check, and one read
+  // of open or recently closed segments that answers the two invariants over
+  // them (count(*) FILTER each). The open-duplicates count reads only open rows,
+  // and only when billing_usage_segments_open_res_uniq cannot vouch for them.
+  expect(invariants[0].match(/now\(\) - interval '1 hour'/g)?.length).toBe(2);
+  expect(invariants[0].match(/count\(\*\) FILTER \(WHERE/g)?.length).toBe(2);
+  expect(invariants[0]).toContain("to_regclass('billing_usage_segments_open_res_uniq')");
 });

@@ -293,7 +293,7 @@ func TestVolDropDirTimes(t *testing.T) {
 		{Path: "was-file", B: file("1"), M: dir("2", 0o40755)},        // type change
 	}
 	var got []string
-	for _, ch := range volDropDirTimes(slices.Clone(changes)) {
+	for _, ch := range volDropDirTimes(slices.Clone(changes), nil) {
 		got = append(got, ch.Path)
 	}
 	want := []string{"mode", "k", "k/sub", "k/sub/new.txt", "new", "gone", "was-file"}
@@ -363,5 +363,84 @@ func TestVolSyncRecordsHeadsFolderRemovalsFirst(t *testing.T) {
 		func(context.Context, volimg.Change) error { n++; return nil }, func() {})
 	if err == nil || n != 0 {
 		t.Fatalf("err %v, %d removed unrecorded", err, n)
+	}
+}
+
+// A receiver's commit holds a writer's folder; the change log then removes it
+// from the guest (the writer's rmdir), and the writer makes it again. The
+// sync's diff sees the folder at both ends, only its version moved: taken as
+// times alone (or as a removal of the guest's own), it was left out, the
+// mount was handed head's folder anyway, and its next commit took that folder
+// out of head for every mount, its writer's too. The sync makes it. A removal
+// of the version head still holds stays, as does one with no log record (the
+// guest's own).
+func TestVolSyncMakesAFolderTheLogRemovedAndItsWriterMadeAgain(t *testing.T) {
+	removed, remadeVid := vidAt(1_000, 'a'), vidAt(4_000, 'b')
+	dir := func(vid string) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755}
+		v, err := volimg.ParseULID(vid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Vid = v
+		return e
+	}
+	changes := []volimg.Change{
+		{Path: "w/e04", B: dir(removed), M: dir(remadeVid)}, // the log removed it; head's is newer
+		{Path: "w/e05", B: dir(removed), M: dir(removed)},   // the log removed the version head still holds
+		{Path: "w/e06", B: dir(removed), M: dir(remadeVid)}, // the guest removed it itself
+	}
+	logApplied := []vold.AdoptEntry{
+		{Path: "w/e04", Vid: removed, Gone: true, LogAt: 1},
+		{Path: "w/e05", Vid: removed, Gone: true, LogAt: 1},
+	}
+	remade := volLogRemadeFolders(changes, logApplied)
+	if !reflect.DeepEqual(remade, map[string]bool{"w/e04": true}) {
+		t.Fatalf("remade %v, want only w/e04", remade)
+	}
+	var kept []string
+	for _, ch := range volDropDirTimes(slices.Clone(changes), remade) {
+		kept = append(kept, ch.Path)
+	}
+	if !reflect.DeepEqual(kept, []string{"w/e04"}) {
+		t.Fatalf("the sync applies %v, want w/e04 only", kept)
+	}
+	// None of them is in the guest: only e06's removal (the guest's own)
+	// stays for its next commit.
+	gone := volGoneDirs(changes, map[string]volLocal{})
+	for p := range remade {
+		delete(gone, p)
+	}
+	if !reflect.DeepEqual(gone, map[string]bool{"w/e05": true, "w/e06": true}) {
+		t.Fatalf("left removed %v", gone)
+	}
+	if got := volLogRemadeFolders(changes, nil); len(got) != 0 {
+		t.Fatalf("remade %v with no log records", got)
+	}
+}
+
+// The log removes a folder at v1, a sync makes head's v2 and the mount
+// commits it (its commit holds v2), and the user then removes it. The log's
+// record of the v1 removal still lives: the next sync must not make the
+// folder again over the user's rmdir.
+func TestVolSyncKeepsTheUsersRemovalOfAFolderTheLogRemovedEarlier(t *testing.T) {
+	v1, v2, v3 := vidAt(1_000, 'a'), vidAt(2_000, 'b'), vidAt(3_000, 'c')
+	dir := func(vid string) *volimg.Entry {
+		v, err := volimg.ParseULID(vid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755, Vid: v}
+	}
+	changes := []volimg.Change{{Path: "w/d", B: dir(v2), M: dir(v3)}}
+	logApplied := []vold.AdoptEntry{{Path: "w/d", Vid: v1, Gone: true, LogAt: 1}}
+	if remade := volLogRemadeFolders(changes, logApplied); len(remade) != 0 {
+		t.Fatalf("remade %v over the user's removal of the committed folder", remade)
+	}
+	if kept := volDropDirTimes(slices.Clone(changes), nil); len(kept) != 0 {
+		t.Fatalf("applies %v", kept)
+	}
+	if gone := volGoneDirs(changes, map[string]volLocal{}); !gone["w/d"] {
+		t.Fatalf("the user's removal does not stay: %v", gone)
 	}
 }

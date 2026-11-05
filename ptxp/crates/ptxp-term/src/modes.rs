@@ -317,65 +317,6 @@ impl Modes {
     }
 }
 
-/// The output of a box whose holder cannot vouch for the program's modes,
-/// without what would make this terminal report: every mouse tracking mode
-/// and encoding, focus and theme reports, turned on in a `CSI ? … h` (the
-/// other modes of the same sequence stay). Nothing of PTXP's can then turn
-/// reporting on for a program that may be gone.
-#[derive(Debug, Default)]
-pub struct ReportStrip {
-    carry: Vec<u8>,
-}
-
-/// A mode that makes the terminal send reports.
-fn reporting(n: u32) -> bool {
-    TRACKING.contains(&n) || ENCODINGS.contains(&n) || n == 1004 || n == 2031
-}
-
-impl ReportStrip {
-    pub fn strip(&mut self, out: &[u8]) -> Vec<u8> {
-        let mut buf = std::mem::take(&mut self.carry);
-        buf.extend_from_slice(out);
-        let mut v = Vec::with_capacity(buf.len());
-        let mut i = 0;
-        while i < buf.len() {
-            if buf[i] != 0x1b {
-                v.push(buf[i]);
-                i += 1;
-                continue;
-            }
-            match seq(&buf[i..]) {
-                Seq::Incomplete => {
-                    if buf.len() - i <= SEQ_MAX {
-                        self.carry = buf[i..].to_vec();
-                    } else {
-                        v.extend_from_slice(&buf[i..]);
-                    }
-                    return v;
-                }
-                Seq::Csi { len, prefix: b'?', params, inter: b"", fin: b'h' } => {
-                    let keep: Vec<&[u8]> = params.split(|b| *b == b';').filter(|p| !std::str::from_utf8(p).ok().and_then(|s| s.parse::<u32>().ok()).is_some_and(reporting)).collect();
-                    if !keep.is_empty() {
-                        v.extend_from_slice(b"\x1b[?");
-                        v.extend_from_slice(&keep.join(&b';'));
-                        v.push(b'h');
-                    }
-                    i += len;
-                }
-                Seq::Csi { len, .. } | Seq::Other(len) => {
-                    v.extend_from_slice(&buf[i..i + len]);
-                    i += len;
-                }
-                Seq::Esc(_) => {
-                    v.extend_from_slice(&buf[i..i + 2]);
-                    i += 2;
-                }
-            }
-        }
-        v
-    }
-}
-
 /// One escape sequence at the start of a buffer.
 #[derive(Debug, PartialEq)]
 enum Seq<'a> {
@@ -691,18 +632,6 @@ fn is_string_query(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn untrusted_output_never_turns_reporting_on() {
-        let mut r = ReportStrip::default();
-        assert_eq!(r.strip(b"a\x1b[?1049;1003;1006hb\x1b[?1004h\x1b[?2004hc"), b"a\x1b[?1049hb\x1b[?2004hc");
-        // Cut across chunks.
-        assert_eq!(r.strip(b"x\x1b[?100"), b"x");
-        assert_eq!(r.strip(b"3hy\x1b[?1003l"), b"y\x1b[?1003l");
-        // Everything else passes untouched.
-        let plain = b"\x1b[31mred\x1b[0m \x1b]0;title\x07 \x1b[?25l\x1b[?1h\x1b=";
-        assert_eq!(r.strip(plain), plain.to_vec());
-    }
 
     const SHOT: &[u8] = b"\x1b[O\x1b[I\x1b[<35;23;27M\x1b[<35;22;28M\x1b[<0;19;41m";
 

@@ -416,7 +416,7 @@ func installCAInGuest(sandboxID string, ca *sandboxCA) error {
 		return nil
 	}
 	script := guestCAInstallScript(base64.StdEncoding.EncodeToString(ca.pemCert))
-	out, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second)
+	out, err := guestExec(sandboxID, []string{"sh", "-c", guestPathPrefix + script}, 20*time.Second)
 	if err != nil {
 		return fmt.Errorf("install CA in guest: %w", err)
 	}
@@ -547,7 +547,7 @@ for f in /etc/pt-env /etc/environment; do
   [ -f "$f" ] && sed -i '/^NODE_EXTRA_CA_CERTS=/d;/^REQUESTS_CA_BUNDLE=/d;/^SSL_CERT_FILE=/d;/^CURL_CA_BUNDLE=/d' "$f"
 done
 printf 'ok'`
-	if _, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second); err != nil {
+	if _, err := guestExec(sandboxID, []string{"sh", "-c", guestPathPrefix + script}, 20*time.Second); err != nil {
 		log.Printf("[egress-ca] %s: WARN could not remove CA from guest: %v", sandboxID, err)
 	}
 }

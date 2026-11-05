@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -28,6 +30,21 @@ func volPath(format string, a ...any) string {
 }
 
 func volPost(ctx context.Context, path string, body, out any, timeout time.Duration) error {
+	return volPostEnc(ctx, path, body, out, timeout, false)
+}
+
+// volZstdMin is the smallest request body worth compressing; below it the
+// frame's overhead and the CPU buy nothing.
+const volZstdMin = 4 << 10
+
+var volZstd, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+
+// volPostEnc is volPost that sends a body of volZstdMin bytes or more as
+// Content-Encoding: zstd when zstdOK (the control plane advertised it in the
+// mount's policy, Policy.ZstdBody). A control plane that rolled back to one
+// without it refuses such a body with 400 or 415; the request is then sent
+// again as it always was, so a rollback never fails a commit.
+func volPostEnc(ctx context.Context, path string, body, out any, timeout time.Duration, zstdOK bool) error {
 	if dl, ok := ctx.Deadline(); ok {
 		if d := time.Until(dl); d < timeout {
 			timeout = d
@@ -40,17 +57,52 @@ func volPost(ctx context.Context, path string, body, out any, timeout time.Durat
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cpURL+path, &buf)
+	plain := buf.Bytes()
+	// Every /vol call is idempotent on its ids (intent and commit by
+	// commitId, reports by mount and generation). Marked so, the transport
+	// resends a request that died on a kept-alive connection the CP had just
+	// closed ("EOF" before any response), instead of failing a user's commit.
+	// The key is over the plain body, whichever way it travels.
+	idem := volIdemKey(path, plain)
+	wire, enc := plain, ""
+	if zstdOK && len(plain) >= volZstdMin {
+		wire, enc = volZstd.EncodeAll(plain, make([]byte, 0, len(plain)/8+64)), "zstd"
+	}
+	for {
+		err := volSend(ctx, path, wire, enc, idem, out, timeout)
+		var he *httpStatusError
+		if enc != "" && errors.As(err, &he) && zstdNotSupported(he) {
+			if vold.SetCPRefusesZstd() {
+				log.Printf("[host-agent] vol %s: control plane does not take a zstd body (%d); sending commits plain until a policy says it does", path, he.status)
+			}
+			wire, enc = plain, ""
+			continue
+		}
+		return err
+	}
+}
+
+// zstdNotSupported is a refusal that means the control plane cannot read a
+// zstd body, as opposed to one that found the request itself wrong: 415, or
+// the 400 a control plane without the encoding answers, which parsed the
+// compressed bytes as JSON and so saw a null body ("Expected object, received
+// null", vol/hostApi.ts fail). A genuine bad request is never sent again.
+func zstdNotSupported(e *httpStatusError) bool {
+	return e.status == http.StatusUnsupportedMediaType ||
+		(e.status == http.StatusBadRequest && strings.Contains(e.body, "received null"))
+}
+
+func volSend(ctx context.Context, path string, wire []byte, enc, idem string, out any, timeout time.Duration) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cpURL+path, bytes.NewReader(wire))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
-	// Every /vol call is idempotent on its ids (intent and commit by
-	// commitId, reports by mount and generation). Marked so, the transport
-	// resends a request that died on a kept-alive connection the CP had just
-	// closed ("EOF" before any response), instead of failing a user's commit.
-	req.Header.Set("X-Idempotency-Key", volIdemKey(path, buf.Bytes()))
+	if enc != "" {
+		req.Header.Set("Content-Encoding", enc)
+	}
+	req.Header.Set("X-Idempotency-Key", idem)
 	resp, err := (&http.Client{Transport: cpTransport, Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
@@ -98,7 +150,7 @@ func (volCP) BeginIntent(ctx context.Context, r vold.IntentReq) (vold.Intent, er
 
 func (volCP) SubmitCommit(ctx context.Context, r vold.CommitReq) (vold.CommitResp, error) {
 	var out vold.CommitResp
-	err := volPost(ctx, volPath("commits"), r, &out, 60*time.Second)
+	err := volPostEnc(ctx, volPath("commits"), r, &out, 60*time.Second, r.Zstd)
 	return out, err
 }
 
@@ -108,13 +160,20 @@ func (volCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport
 
 // AwaitHead long-polls for the head, optionally until a merge job finishes.
 func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, afterJob, wait, false)
+	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false)
 }
 
 // AwaitSettledHead is head once every merge of the mount's own commits has
-// landed on it (Unsettled when the wait ran out first).
-func (volCP) AwaitSettledHead(ctx context.Context, mountID string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, "", wait, true)
+// landed on it (Unsettled when the wait ran out first). from is the commit
+// the mount shows: a sub_path mount's head read then never waits on the
+// folder's derivation (HeadResp.Behind, HeadResp.Deriving).
+func (volCP) AwaitSettledHead(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true)
+}
+
+// AwaitHeadFrom is AwaitHead for a mount that shows from (AwaitSettledHead).
+func (volCP) AwaitHeadFrom(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, false)
 }
 
 // volHeadDeriveBudget bounds how long one head read waits out the control
@@ -129,6 +188,12 @@ var (
 )
 
 var errVolHeadDeriving = &vold.CodedError{Code: "unavailable", Msg: "sync: the sub_path image of the head is still being derived; retrying", Retryable: true}
+
+// errVolHeadDerivingQueued is a sub_path head read the control plane
+// answered with nothing newer than the mount to apply yet (HeadResp.Deriving):
+// it sends the mount a sync once the folder's image is derived, so this host
+// does not retry on its own.
+var errVolHeadDerivingQueued = &vold.CodedError{Code: "unavailable", Msg: "sync: the sub_path image of the head is still being derived; the control plane syncs the mount once it is", Retryable: true}
 
 // errVolHeadBusy is a head read the control plane did not answer: the read
 // ran out its own budget, or the CP shed it (overloaded, or its database
@@ -155,11 +220,11 @@ type volHeadUnavailable struct {
 
 func (e *volHeadUnavailable) Unwrap() error { return e.httpStatusError }
 
-func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
 	deadline := time.Now().Add(volHeadDeriveBudget)
 	delay := volHeadDeriveDelay
 	for {
-		out, err := volCP{}.headOnce(ctx, mountID, afterJob, wait, settled)
+		out, err := volCP{}.headOnce(ctx, mountID, afterJob, from, wait, settled)
 		var un *volHeadUnavailable
 		if !errors.As(err, &un) {
 			return out, err
@@ -185,7 +250,7 @@ func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.
 	}
 }
 
-func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
 	var out vold.HeadResp
 	q := url.Values{}
 	if afterJob != "" {
@@ -193,6 +258,9 @@ func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.D
 	}
 	if settled {
 		q.Set("settled", "1")
+	}
+	if from != "" {
+		q.Set("from", from)
 	}
 	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
 	p := volPath("mounts/%s/head", url.PathEscape(mountID)) + "?" + q.Encode()
@@ -288,6 +356,27 @@ func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
 // (policy.asyncIndex): index.bin and its pages are in S3.
 func (volCP) CommitIndexed(ctx context.Context, commitID string, r vold.IndexReport) error {
 	return volPost(ctx, volPath("commits/%s/index", url.PathEscape(commitID)), r, nil, 30*time.Second)
+}
+
+// LookupCommit reads what the control plane recorded for a commit id; nil
+// when it recorded none (404 commit_not_found). Any other answer, a control
+// plane without the route among them, is an error.
+func (volCP) LookupCommit(ctx context.Context, volumeID, mountID, commitID string, verify bool) (*vold.CommitRef, error) {
+	var out struct {
+		Commit *vold.CommitRef `json:"commit"`
+	}
+	err := volPost(ctx, volPath("commits/%s/lookup", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID, "mountId": mountID, "verify": verify}, &out, 30*time.Second)
+	var se *httpStatusError
+	if errors.As(err, &se) && se.status == http.StatusNotFound && strings.Contains(se.body, `"commit_not_found"`) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if out.Commit == nil || out.Commit.CommitID != commitID {
+		return nil, fmt.Errorf("lookup %s: the control plane answered no commit", commitID)
+	}
+	return out.Commit, nil
 }
 
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks

@@ -45,12 +45,13 @@ test('DEFAULT: templates capped low; sandbox count DERIVED from free pool ÷ min
   expect(orgMaxSandboxes(ORG)).toBe(32);
 });
 
-test('enterprise: templates 500, sandbox count UNLIMITED (pool unlimited → null)', async () => {
+test('enterprise: templates 500, sandbox count FINITE (no pool is unlimited)', async () => {
   await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'enterprise' } } }]);
   const lim = orgLimits(ORG);
   expect(lim.templates).toBe(500);
   expect(lim.inflight).toBe(50);
-  expect(orgMaxSandboxes(ORG)).toBeNull();   // pool 0/0/0 = unlimited → never gated (Kortix)
+  // Pool 512 vCPU / 1 TB / 16000 GB ÷ the 1 vCPU / 256 MB / 1 GB floor: CPU binds.
+  expect(orgMaxSandboxes(ORG)).toBe(512);
 });
 
 test('pro: templates 50, sandbox count = pro pool ÷ min = 128', async () => {

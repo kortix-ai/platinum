@@ -56,6 +56,29 @@ export const EGRESS_MAX_BYTES_PER_SEC = 1.25e9;
 const EGRESS_MIN_WINDOW_SECS = 60;
 
 /**
+ * The reported sandboxes' owners, and for each one with a final record whether
+ * this host was ever sent a command for it.
+ *
+ * ran_here is probed per sandbox, through host_commands_sbx_idx: the cost is
+ * that sandbox's own commands. OFFSET 0 keeps Postgres from planning the
+ * EXISTS as a hash of every command the host was ever sent instead, which it
+ * picks when the host is rare in the column statistics, i.e. for a new host.
+ * Prod 2026-11-04: node-7 (onboarded that day, 4,223 commands) hashed all of
+ * them from cold pages on every report with a final in it: 3.7-5.3 s per
+ * net-usage POST every 30 s, against 0.1 s on the six older hosts.
+ */
+export function netUsageOwnersSql(hostId: string, finalIds: string[], input: string) {
+  return sql`
+      SELECT id, org_id, created_by, host_id,
+             EXTRACT(EPOCH FROM now() - created_at)::float8 AS age_secs,
+             CASE WHEN id IN (SELECT jsonb_array_elements_text(${JSON.stringify(finalIds)}::jsonb))
+                  THEN EXISTS (SELECT 1 FROM host_commands hc WHERE hc.sandbox_id = sandboxes.id AND hc.host_id = ${hostId} OFFSET 0)
+                  ELSE false END AS ran_here
+        FROM sandboxes
+       WHERE id IN (SELECT DISTINCT sandbox_id FROM jsonb_to_recordset(${input}::jsonb) AS r(sandbox_id text))`;
+}
+
+/**
  * Apply one host's report. Returns every record that is applied or was
  * already applied; a malformed record, or an epoch another host owns, is left
  * out so the host keeps it.
@@ -84,14 +107,7 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     // dropped: there is nobody to bill and the host must not keep them.
     // ran_here is only asked for sandboxes with a final record in the batch.
     const finalIds = [...new Set(recs.filter((r) => r.final).map((r) => r.sandboxId))];
-    const owners = await tx.execute(sql`
-      SELECT id, org_id, created_by, host_id,
-             EXTRACT(EPOCH FROM now() - created_at)::float8 AS age_secs,
-             CASE WHEN id IN (SELECT jsonb_array_elements_text(${JSON.stringify(finalIds)}::jsonb))
-                  THEN EXISTS (SELECT 1 FROM host_commands hc WHERE hc.sandbox_id = sandboxes.id AND hc.host_id = ${hostId})
-                  ELSE false END AS ran_here
-        FROM sandboxes
-       WHERE id IN (SELECT DISTINCT sandbox_id FROM jsonb_to_recordset(${input}::jsonb) AS r(sandbox_id text))`) as any[];
+    const owners = await tx.execute(netUsageOwnersSql(hostId, finalIds, input)) as any[];
     const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean }>(
       owners.map((o: any) => [String(o.id), {
         org: String(o.org_id), user: o.created_by ?? null, host: o.host_id ?? null,

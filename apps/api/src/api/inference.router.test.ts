@@ -185,7 +185,8 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
     pricing: { input: 0.3, cached_input: 0.006, output: 1.2 },
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
     reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
-  expect(j.data.map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);
+  // The public named models end the public list; an admin also sees the private ones (inference.private.test.ts).
+  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
 });
 
