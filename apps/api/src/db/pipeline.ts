@@ -86,7 +86,12 @@ const COMMIT = orm.sql`COMMIT`;
  */
 export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>): Promise<T> {
   return db.transaction(async (tx: PipelinedTx) => {
+    // Once COMMIT has gone out, anything sent on this connection would run
+    // outside the transaction (autocommit): refuse it instead.
+    let ended = false;
     tx.send = async (queries, opts = {}) => {
+      if (ended) throw new Error('statement sent after the transaction committed');
+      if (opts.commit) ended = true;
       const promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
       const settled = await Promise.allSettled(promises);
       const failed = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult | undefined;
