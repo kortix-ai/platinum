@@ -1,0 +1,56 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-reapers-sweep-client",
+ "pr": 2824,
+ "commit": "c18d721a3b37ef6811b367ee1e00b47ab274909e",
+ "claim": "The reapers' drive-log compaction and late-index read leave the shared request pool for the sweep client: both waited on platinum-cp-<pid> on main, platinum-cp-sweep-<pid> here.",
+ "metrics": [
+  {
+   "name": "prod: reaper statements on the request pool (before only)",
+   "unit": "count/h",
+   "before": 13,
+   "n": 13,
+   "where": "prod",
+   "window": "2026-11-05T12:00Z/2026-11-05T13:00Z",
+   "source": "CP journal [db.background.slow] on the request pool: 9 late-index reads 1.7-2.0 s, 4 drive-log DELETE batches 1.8-3.0 s"
+  }
+ ],
+ "tests": [
+  {
+   "id": "reapers.pool.int.test.ts::the drive-log compaction waits on the sweep client, not a request connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/reapers.pool.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's compactDriveLog() waited on the lock as platinum-cp-<pid> (the request pool)"
+  },
+  {
+   "id": "reapers.pool.int.test.ts::the late-index read waits on the sweep client, not a request connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/reapers.pool.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's reconcilePendingIndexes() waited on the lock as platinum-cp-<pid>"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c18d721a3b37ef6811b367ee1e00b47ab274909e",
+   "result": "pass",
+   "detail": "vol int 36/36 (reapers.pool, asyncIndex, driveLog, driveLogDrain, driveLogFresh); vol unit 38 files (files.test.ts parallel-load flake, 5/5 alone); tsc clean",
+   "source": "local bun 1.4.2 + postgres:16"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "which pool a once-a-minute reaper statement uses is invisible through the public API; the int test reads it from pg_stat_activity, and prod shows it as the [db.background.slow] request-pool lines going to zero after deploy"
+  },
+  {
+   "what": "prod after-number",
+   "why": "measured after deploy: [db.background.slow] request-pool lines for these two statements per hour"
+  }
+ ],
+ "rollback": "Revert the PR: both statements run on the shared request pool again."
+}
