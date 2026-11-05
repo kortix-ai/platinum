@@ -1105,6 +1105,11 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 	return res, "", true
 }
 
+// errGuestUnavailable codes a detach the guest did not answer before
+// anything changed (volCmdUnmount): the control plane keeps the mount
+// mounted (vol/hostApi.ts, a refused detach) and the caller retries.
+const errGuestUnavailable = "guest_unavailable"
+
 var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
 
 func volChAPISock(sandboxID string) (string, error) {
@@ -1359,7 +1364,19 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 			if len(holders) > 0 {
 				return nil, volBusy(holders)
 			}
-			return nil, err
+			var ce *vold.CodedError
+			if errors.As(err, &ce) {
+				return nil, err
+			}
+			// The guest did not unmount and named no holder: it could not be
+			// reached, or failed without saying why. Nothing was committed or
+			// removed, and the disk is attached and serving, so this is a
+			// refusal, not a failed final commit. Uncoded, handleVolCommand
+			// called it commit_failed and the control plane parked the mount
+			// as unflushed, which nothing drains: prod 2026-11-05, a Kortix
+			// /drives/me detach sent 3 s after a resume met "guest vsock
+			// unreachable", and every retry of it answered 503 commit_failed.
+			return nil, &vold.CodedError{Code: errGuestUnavailable, Msg: "guest unmount: " + err.Error() + "; the detach changed nothing", Retryable: true}
 		}
 	}
 	var final *vold.CommitResult
