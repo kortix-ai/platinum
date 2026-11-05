@@ -103,17 +103,19 @@ type studyMeta struct {
 }
 
 type studyState struct {
-	files     int
-	logical   int64
-	uniqueRaw int64
-	zeroRef   int64
-	chunks    []studyMeta
-	spill     *os.File
-	classLog  map[string]int64
-	classRaw  map[string]int64
-	wsLog     map[int]int64
-	wsRaw     map[int]int64
-	wsBoundry map[int]int // index in chunks where ws i's chunks start
+	files      int
+	logical    int64
+	uniqueRaw  int64
+	zeroRef    int64
+	chunks     []studyMeta
+	spill      *os.File
+	classLog   map[string]int64
+	classRaw   map[string]int64
+	classN     map[string]int
+	classSpans map[string]int64
+	wsLog      map[int]int64
+	wsRaw      map[int]int64
+	wsBoundry  map[int]int // index in chunks where ws i's chunks start
 }
 
 func (s *studyState) close() { name := s.spill.Name(); s.spill.Close(); os.Remove(name) }
@@ -121,8 +123,12 @@ func (s *studyState) close() { name := s.spill.Name(); s.spill.Close(); os.Remov
 func studyClass(rel string) string {
 	l := strings.ToLower(rel)
 	switch {
+	case strings.Contains(l, "/.git/objects/pack/") && strings.HasSuffix(l, ".idx"):
+		return "git-idx"
 	case strings.Contains(l, "/.git/objects/pack/"):
 		return "git-pack"
+	case strings.Contains(l, "/.git/objects/"):
+		return "git-loose"
 	case strings.Contains(l, "/.git/"):
 		return "git-other"
 	case strings.HasSuffix(l, ".node") || strings.HasSuffix(l, ".so") || strings.Contains(l, ".so.") || strings.HasSuffix(l, ".wasm"):
@@ -146,9 +152,28 @@ func studyChunkAll(t *testing.T, wss []string, p CDCParams) *studyState {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &studyState{spill: spill, classLog: map[string]int64{}, classRaw: map[string]int64{},
+	s := &studyState{spill: spill, classLog: map[string]int64{}, classRaw: map[string]int64{}, classN: map[string]int{}, classSpans: map[string]int64{},
 		wsLog: map[int]int64{}, wsRaw: map[int]int64{}, wsBoundry: map[int]int{}}
 	ck := NewChunker(p)
+	// PT_DEDUPE_PACKAWARE cuts git packs at object boundaries (what the
+	// planner does); PT_DEDUPE_PACKCDC="min/avg/max" (KiB) overrides GitPackCDC.
+	packAware := os.Getenv("PT_DEDUPE_PACKAWARE") != ""
+	if v := os.Getenv("PT_DEDUPE_PACKCDC"); v != "" {
+		var a, b, c int
+		if _, err := fmt.Sscanf(v, "%d/%d/%d", &a, &b, &c); err != nil {
+			t.Fatalf("PT_DEDUPE_PACKCDC=%q: %v", v, err)
+		}
+		defer func(old CDCParams) { GitPackCDC = old }(GitPackCDC)
+		GitPackCDC = CDCParams{Min: a << 10, Avg: b << 10, Max: c << 10}
+	}
+	if v := os.Getenv("PT_DEDUPE_MINSPLIT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			t.Fatalf("PT_DEDUPE_MINSPLIT=%q: %v", v, err)
+		}
+		defer func(old int) { gitPackMinSplit = old }(gitPackMinSplit)
+		gitPackMinSplit = n
+	}
 	seen := map[SHA]bool{}
 	var off int64
 	zero := make([]byte, p.Max)
@@ -166,7 +191,18 @@ func studyChunkAll(t *testing.T, wss []string, p CDCParams) *studyState {
 			rel, _ := filepath.Rel(filepath.Dir(root), path)
 			class := studyClass("/" + rel)
 			s.files++
-			return ck.Stream(f, func(c []byte) error {
+			// spans is how many recipe spans the chunk takes (a chunk of one
+			// range takes one, wherever it is).
+			stream := func(r io.Reader, fn func(c []byte, spans int) error) error {
+				return ck.Stream(r, func(c []byte) error { return fn(c, 1) })
+			}
+			if packAware {
+				stream = func(r io.Reader, fn func(c []byte, spans int) error) error {
+					return ck.StreamParts(r, nil, func(c []byte, from []StreamRange) error { return fn(c, len(from)) })
+				}
+			}
+			return stream(f, func(c []byte, spans int) error {
+				s.classSpans[class] += int64(spans)
 				s.logical += int64(len(c))
 				s.classLog[class] += int64(len(c))
 				s.wsLog[wi] += int64(len(c))
@@ -185,6 +221,7 @@ func studyChunkAll(t *testing.T, wss []string, p CDCParams) *studyState {
 				off += int64(len(c))
 				s.uniqueRaw += int64(len(c))
 				s.classRaw[class] += int64(len(c))
+				s.classN[class]++
 				s.wsRaw[wi] += int64(len(c))
 				return nil
 			})
@@ -229,7 +266,7 @@ func (s *studyState) sizeDist(t *testing.T) {
 	}
 	sort.Strings(classes)
 	for _, c := range classes {
-		t.Logf("  class %-13s logical %9s unique %9s D_exact %5.2fx", c, mb(s.classLog[c]), mb(s.classRaw[c]), float64(s.classLog[c])/float64(max(s.classRaw[c], 1)))
+		t.Logf("  class %-13s logical %9s unique %9s in %6d chunks, %7d spans (%.0f per MiB) D_exact %5.2fx", c, mb(s.classLog[c]), mb(s.classRaw[c]), s.classN[c], s.classSpans[c], float64(s.classSpans[c])/(float64(s.classLog[c])/(1<<20)), float64(s.classLog[c])/float64(max(s.classRaw[c], 1)))
 	}
 	for i := 0; i < len(s.wsLog); i++ {
 		t.Logf("  ws%d logical %9s new unique %9s", i+1, mb(s.wsLog[i]), mb(s.wsRaw[i]))

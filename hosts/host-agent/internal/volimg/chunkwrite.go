@@ -536,7 +536,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	err := cw.write(t0)
 	if h := holdOf(ctx); h != nil && cw.plan != nil {
 		// The plan's own count, for the rest of the commit.
-		if d := int64(len(cw.plan.Chunks))*plannedChunkBytes - charged; d > 0 {
+		if d := int64(len(cw.plan.Chunks))*plannedChunkBytes + extraSpanBytes(cw.plan) - charged; d > 0 {
 			KeepHeld(ctx, d)
 		} else {
 			h.root().release(-d)
@@ -550,6 +550,17 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	cw.catErrsReturned.Store(cw.catErrs.Load())
 	cw.res.CatalogErrors = int(cw.catErrsReturned.Load())
 	return cw.res, err
+}
+
+// extraSpanBytes is what the spans of a plan hold beyond the one a chunk
+// (plannedChunkBytes counts it): a git pack cut with its distances out has
+// two more for each (packentry.go).
+func extraSpanBytes(p *ChunkPlan) int64 {
+	var n int
+	for _, b := range p.Blocks {
+		n += len(b.Spans)
+	}
+	return int64(max(n-len(p.Chunks), 0)) * planSpanBytes
 }
 
 // plannedChunkBytes is what one planned chunk holds until the write ends:
