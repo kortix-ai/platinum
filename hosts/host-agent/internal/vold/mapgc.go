@@ -123,6 +123,7 @@ func (d *Daemon) liveImageShas() (live map[string]bool, why string) {
 // image that does not parse.
 func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 	if d.cfg.Objects == nil {
+		d.mapGCKept("no object store to refetch a removed segment from")
 		return 0
 	}
 	live, why := d.liveImageShas()
@@ -159,6 +160,7 @@ func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 	}
 	ents, err := os.ReadDir(imgDir)
 	if err != nil {
+		d.mapGCKept("cannot list %s: %v", imgDir, err)
 		return 0
 	}
 	for _, e := range ents {
@@ -174,6 +176,7 @@ func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 	mapDir := filepath.Join(d.cfg.DataDir, "maps")
 	f, err := os.Open(mapDir)
 	if err != nil {
+		d.mapGCKept("cannot open %s: %v", mapDir, err)
 		return 0
 	}
 	defer f.Close()

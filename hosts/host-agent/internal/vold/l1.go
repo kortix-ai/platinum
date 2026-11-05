@@ -491,7 +491,7 @@ func (l *L1) Evict(org, sha string) bool {
 }
 
 // unlinkBatch is how many files unlinkVictims removes per hold of l.mu.
-const unlinkBatch = 64
+const unlinkBatch = 16
 
 // unlinkVictims deletes the files of entries already taken out of the index
 // and returns how many it removed. A victim's file is unlinked under l.mu,

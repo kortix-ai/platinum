@@ -125,15 +125,20 @@ func volL1Limits() (fixed int64, derive func(l1Bytes int64, first bool) int64) {
 			return n, nil
 		}
 	}
-	return 0, func(l1Bytes int64, first bool) int64 {
-		total, avail, ok := dataDiskReal()
-		if !ok {
-			return 20 << 30
-		}
-		n := l1DeriveMax(total, avail, l1Bytes, l1DerivedMax.Load(), first)
-		l1DerivedMax.Store(n)
-		return n
+	return 0, func(l1Bytes int64, first bool) int64 { return deriveL1Max(dataDiskReal, l1Bytes, first) }
+}
+
+// deriveL1Max answers the daemon's periodic ask. 0 when the disk cannot be
+// measured: the daemon keeps the limit it has, so one failed statfs never
+// shrinks the cache.
+func deriveL1Max(disk func() (total, avail int64, ok bool), l1Bytes int64, first bool) int64 {
+	total, avail, ok := disk()
+	if !ok {
+		return 0
 	}
+	n := l1DeriveMax(total, avail, l1Bytes, l1DerivedMax.Load(), first)
+	l1DerivedMax.Store(n)
+	return n
 }
 
 // The package tests shadow the builtins min and max with int-only versions.

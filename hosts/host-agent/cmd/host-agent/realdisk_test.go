@@ -53,6 +53,22 @@ func TestRealDiskPlainAndUnmeasurable(t *testing.T) {
 	}
 }
 
+func TestDeriveL1MaxSkipsAnUnmeasurableDisk(t *testing.T) {
+	l1DerivedMax.Store(0)
+	t.Cleanup(func() { l1DerivedMax.Store(0) })
+	bad := func() (int64, int64, bool) { return 0, 0, false }
+	if n := deriveL1Max(bad, 300*gb, true); n != 0 {
+		t.Fatalf("unmeasurable disk answered %d, want 0 (keep the current limit)", n)
+	}
+	good := func() (int64, int64, bool) { return 1000 * gb, 200 * gb, true }
+	if n := deriveL1Max(good, 20*gb, true); n != 90*gb {
+		t.Fatalf("got %d GB, want 90", n/gb)
+	}
+	if n := deriveL1Max(bad, 20*gb, false); n != 0 || l1DerivedMax.Load() != 90*gb {
+		t.Fatalf("a failed read changed the remembered limit: %d", l1DerivedMax.Load()/gb)
+	}
+}
+
 func TestL1DeriveMax(t *testing.T) {
 	// 1000 GB disk: reserve is 6% = 60 GB.
 	cases := []struct {
