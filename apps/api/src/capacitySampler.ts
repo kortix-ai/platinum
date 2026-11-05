@@ -13,7 +13,7 @@
 // hosts, capacity_samples and region_state are regional (db/ownership.ts).
 
 import { sql } from 'drizzle-orm';
-import { db, dbControl } from './db/client';
+import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, orgTierName, tierPoolCap } from './config';
 import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
 import { publicRegionForDatacenter } from './regions';
@@ -185,17 +185,20 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
  * count logged [db.background.slow] "on the request pool" 15 times in 24 h,
  * p50 2.1 s, max 5.7 s. Same move as the re-push pass (#2805).
  */
-export async function capacityPlannerTick(ex: Exec = dbControl): Promise<CapacityPlan[] | null> {
+export async function capacityPlannerTick(ex?: Exec): Promise<CapacityPlan[] | null> {
   try {
-    await sampleCapacity(ex);
-    await backfillCapacitySamples(ex).catch((e) => recordBackfillGaveUp(ex, e));
-    const plans = await loadCapacityPlans(ex);
-    await ex.execute(sql`
+    // Resolved here, not imported at the top: route suites mock db/client with
+    // a stub that has only `db`, and they load this module through admin.ts.
+    const run: Exec = ex ?? (await import('./db/client')).dbControl;
+    await sampleCapacity(run);
+    await backfillCapacitySamples(run).catch((e) => recordBackfillGaveUp(run, e));
+    const plans = await loadCapacityPlans(run);
+    await run.execute(sql`
       INSERT INTO region_state (key, value, updated_by, updated_at)
       VALUES (${PLAN_STATE_KEY}, ${JSON.stringify(plans)}::jsonb, 'capacity-sampler', now())
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
     `);
-    await ex.execute(sql`DELETE FROM capacity_samples WHERE ts < now() - make_interval(days => ${SAMPLE_RETENTION_DAYS})`);
+    await run.execute(sql`DELETE FROM capacity_samples WHERE ts < now() - make_interval(days => ${SAMPLE_RETENTION_DAYS})`);
     return plans;
   } catch (e: any) {
     console.error(`[capacity] planner tick failed: ${e?.message ?? e}`);
