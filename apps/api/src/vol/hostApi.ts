@@ -1114,7 +1114,7 @@ export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>>
 // ── command completion ────────────────────────────────────────────────────
 
 /** Ops that run inside the agent process and cannot outlive it. */
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.unmount'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.convert', 'volume.unmount'];
 
 /**
  * How many times a detach whose agent died under it is sent again. Each one is
@@ -1440,6 +1440,12 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         // the jobs of a failed (or hand-off-less) command need requeueing.
         await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off', body.result);
         return;
+      case 'volume.gateway.convert': {
+        // The format flip rests on the host's verified result (vol/convert.ts).
+        const { onConvertCommandComplete } = await import('./convert');
+        await onConvertCommandComplete(cmd, body.status, r, body.errorMessage ?? null);
+        return;
+      }
       case 'volume.gateway.subimage':
         if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);
