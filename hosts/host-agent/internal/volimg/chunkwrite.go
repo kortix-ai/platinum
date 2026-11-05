@@ -149,6 +149,9 @@ const (
 	claimFailMax = 2
 	// prefetchWidth: pack claims a write's prefetch keeps in flight.
 	prefetchWidth = 16
+	// flushAhead: batches the planner may have handed to the flusher and
+	// not yet resolved, besides the one being resolved.
+	flushAhead = 1
 )
 
 // The writers' widths, host-wide: every format 2 write on the host shares
@@ -189,7 +192,10 @@ var packPuts, writePuts = newWeightGate(), newWeightGate()
 
 // packCompress bounds, host-wide, the packs being compressed at once, so
 // many writers do not take every core from the guests and the planners.
-var packCompress = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), planWorkersMax)))
+var packCompress = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), packCompressMax)))
+
+// packCompressMax bounds the packs compressing at once, on any host.
+const packCompressMax = 8
 
 // weightGate admits work while what is in flight, plus its weight, stays at
 // or under the caller's limit, which may change at run time (it is read at
@@ -292,15 +298,28 @@ type chunkWriter struct {
 	// and stored while the planner runs.
 	mu      sync.Mutex
 	refs    chunkRefs // plan chunk -> where it is stored
-	pending []int
-	gone    map[SHA]bool
-	claimed map[SHA]*packClaim // packs claimed (or being claimed) for this write
-	stored  []ChunkRef
-	plan    *ChunkPlan
-	// claimFails: claims failed in a row (the planner's goroutine only).
-	claimFails int
-	// claimSpent: time spent in claims (the planner's goroutine only).
-	claimSpent time.Duration
+	pending []pendingChunk
+	// lastPoll and expired belong to pending's owner: when it last asked
+	// the catalog about it, and how many chunks it gave up waiting for.
+	lastPoll time.Time
+	expired  int
+	gone     map[SHA]bool
+	claimed  map[SHA]*packClaim // packs claimed (or being claimed) for this write
+	stored   []ChunkRef
+	plan     *ChunkPlan
+	// claimMu guards what the claims in flight (claim) update: claimFails
+	// (claims failed in a row), claimSpent (time at least one claim was in
+	// flight; claimInflight are, since claimSince), claimCalls, claimEmpty,
+	// catalogSpent and claimAnswered.
+	claimMu           sync.Mutex
+	claimFails        int
+	claimSpent        time.Duration
+	claimInflight     int
+	claimSince        time.Time
+	claimBudgetLogged atomic.Bool
+	claimWarmed       bool
+	// panicked: the first panic of a goroutine the write started.
+	panicked atomic.Pointer[panicValue]
 	// The claim gate (the planner's goroutine only). claimAnswered: chunks
 	// the catalog answered a claim about. claimAsked and claimHits: chunks
 	// batches asked about, and found stored or pending, in this window.
@@ -326,6 +345,7 @@ type chunkWriter struct {
 
 	batch      []batchChunk
 	batchBytes int
+	flushCh    chan []batchChunk // nil: handOff resolves in place
 	pb         *PackBuilder
 	pbIdx      map[SHA][]int
 
@@ -389,6 +409,15 @@ func (t *chunkRefs) get(i int) (ChunkRef, bool) {
 		return ChunkRef{}, false
 	}
 	return t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen]
+}
+
+// pendingChunk is a chunk the catalog said another upload is storing, and
+// when it said so.
+type pendingChunk struct {
+	idx   int
+	sha   SHA
+	raw   uint32
+	since time.Time
 }
 
 type batchChunk struct {
@@ -581,7 +610,7 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 		cw.batch = append(cw.batch, batchChunk{idx: idx, sha: sha, raw: append([]byte(nil), raw...)})
 		cw.batchBytes += len(raw)
 		if cw.batchBytes >= chunkBatchBytes {
-			return cw.flushBatch()
+			return cw.handOff()
 		}
 		return cw.upErrNow()
 	}
@@ -592,9 +621,17 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	in.Progress = func() { Progressed(cw.ctx) }
 	stopPrefetch := cw.prefetch()
 	defer stopPrefetch()
+	stopFlusher := cw.startFlusher()
+	defer stopFlusher()
 	plan, err := PlanChunks(in)
+	// The batches handed off are resolved before the plan is final: the
+	// planning that remains was waiting on them.
+	stopFlusher()
 	cw.res.PlanDur = time.Since(t0)
 	if err != nil {
+		return err
+	}
+	if err := cw.upErrNow(); err != nil {
 		return err
 	}
 	cw.plan = plan
@@ -631,6 +668,65 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	return nil
 }
 
+// handOff gives the batch built so far to the flusher, which claims it and
+// packs what is not stored while the planner goes on cutting and hashing.
+// The planner waits here only while the flusher is a batch behind.
+func (cw *chunkWriter) handOff() error {
+	batch := cw.batch
+	cw.batch, cw.batchBytes = nil, 0
+	if cw.flushCh == nil {
+		return cw.flushChunks(batch)
+	}
+	select {
+	case cw.flushCh <- batch:
+	case <-cw.ctx.Done():
+	}
+	return cw.upErrNow()
+}
+
+// startFlusher starts the goroutine that resolves the batches handed off,
+// in order, and returns its stop, which waits for the queue to drain and
+// may be called again. What flushBatch touches (the claim gate, pending,
+// the open pack, the counts) belongs to it while it runs, and to the write
+// once stop has returned.
+func (cw *chunkWriter) startFlusher() (stop func()) {
+	ch := make(chan []batchChunk, flushAhead)
+	done := make(chan struct{})
+	cw.flushCh = ch
+	go func() {
+		defer close(done)
+		for b := range ch {
+			if cw.upErr.Load() != nil || cw.ctx.Err() != nil {
+				continue
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						cw.panicked.CompareAndSwap(nil, &panicValue{r})
+						cw.upFail(fmt.Errorf("volimg: batch resolution panicked: %v", r))
+					}
+				}()
+				if err := cw.flushChunks(b); err != nil {
+					cw.upFail(err)
+					return
+				}
+				if err := cw.pollPending(false); err != nil {
+					cw.upFail(err)
+				}
+			}()
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(ch)
+			<-done
+			cw.flushCh = nil
+		})
+		cw.rethrow()
+	}
+}
+
 func (cw *chunkWriter) upErrNow() error {
 	if p := cw.upErr.Load(); p != nil {
 		return *p
@@ -644,10 +740,23 @@ func (cw *chunkWriter) upErrNow() error {
 func (cw *chunkWriter) flushBatch() error {
 	batch := cw.batch
 	cw.batch, cw.batchBytes = nil, 0
+	return cw.flushChunks(batch)
+}
+
+// flushChunks is flushBatch of a batch taken: one goroutine at a time runs
+// it (the flusher while the plan runs, the write after).
+func (cw *chunkWriter) flushChunks(batch []batchChunk) error {
 	if len(batch) == 0 {
 		return cw.upErrNow()
 	}
 	if cw.w.Known != nil {
+		var packs []SHA
+		for _, c := range batch {
+			if r, ok := cw.w.Known(c.sha); ok && r.Sha == c.sha && r.Raw == uint32(len(c.raw)) && r.validate() == nil {
+				packs = append(packs, r.Pack)
+			}
+		}
+		cw.claimPacks(packs)
 		rest := batch[:0]
 		for _, c := range batch {
 			if r, ok := cw.w.Known(c.sha); ok && r.Sha == c.sha && r.Raw == uint32(len(c.raw)) && r.validate() == nil && cw.claimPack(r.Pack) == nil {
@@ -668,6 +777,13 @@ func (cw *chunkWriter) flushBatch() error {
 	}
 	answered := cw.claimAnswered
 	states := cw.claim(req)
+	var packs []SHA
+	for _, e := range states {
+		if e.State == CatalogStored && e.Ref.validate() == nil {
+			packs = append(packs, e.Ref.Pack)
+		}
+	}
+	cw.claimPacks(packs)
 	hits := 0
 	for _, c := range batch {
 		e, ok := states[c.sha]
@@ -677,7 +793,7 @@ func (cw *chunkWriter) flushBatch() error {
 			cw.res.DedupChunks++
 			hits++
 		case ok && e.State == CatalogPending:
-			cw.pending = append(cw.pending, c.idx)
+			cw.pending = append(cw.pending, pendingChunk{idx: c.idx, sha: c.sha, raw: uint32(len(c.raw)), since: time.Now()})
 			hits++
 		default:
 			cw.addToPack(c.idx, c.sha, c.raw)
@@ -764,33 +880,79 @@ func (cw *chunkWriter) register(batch []batchChunk) {
 // and says when a chunk it claimed was stored or pending.
 func (cw *chunkWriter) registrar(ch <-chan []CatalogChunk, done chan<- struct{}) {
 	defer close(done)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var inflight int
+	var since time.Time
 	var spent time.Duration
 	fails, empty := 0, 0
+	warm := false
+	open := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		s := spent
+		if inflight > 0 {
+			s += time.Since(since)
+		}
+		return fails < claimFailMax && empty < claimEmptyMax && s < catalogBudget && cw.ctx.Err() == nil
+	}
+	isWarm := func() bool { mu.Lock(); defer mu.Unlock(); return warm }
+	width := make(chan struct{}, max(1, claimWidthMax))
 	for req := range ch {
-		for len(req) > 0 && fails < claimFailMax && empty < claimEmptyMax && spent < catalogBudget && cw.ctx.Err() == nil {
+		for len(req) > 0 {
+			if !isWarm() {
+				wg.Wait()
+			}
+			if !open() {
+				break
+			}
+			if !cw.takeClaimSlot(width) {
+				break
+			}
 			n := min(len(req), catalogClaimMax)
-			t0 := time.Now()
-			got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
-			spent += time.Since(t0)
+			part := req[:n]
 			req = req[n:]
-			switch {
-			case err != nil:
-				fails++
-				cw.catErrs.Add(1)
-				continue
-			case len(got) == 0:
-				empty++
-				continue
+			mu.Lock()
+			if inflight == 0 {
+				since = time.Now()
 			}
-			fails, empty = 0, 0
-			for _, e := range got {
-				if e.State == CatalogStored || e.State == CatalogPending {
-					cw.regHit.Store(true)
-					break
+			inflight++
+			mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer cw.capturePanic()
+				defer func() { <-claimSlots; <-width }()
+				got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, part, cw.goneList())
+				mu.Lock()
+				if inflight--; inflight == 0 {
+					spent += time.Since(since)
 				}
-			}
+				switch {
+				case err != nil:
+					warm = false
+					fails++
+					mu.Unlock()
+					cw.catErrs.Add(1)
+					return
+				case len(got) == 0:
+					warm = false
+					empty++
+					mu.Unlock()
+					return
+				}
+				fails, empty, warm = 0, 0, true
+				mu.Unlock()
+				for _, e := range got {
+					if e.State == CatalogStored || e.State == CatalogPending {
+						cw.regHit.Store(true)
+						break
+					}
+				}
+			}()
 		}
 	}
+	wg.Wait()
 }
 
 // stopRegister waits for the registrations queued; the write's planning is
@@ -802,33 +964,130 @@ func (cw *chunkWriter) stopRegister() {
 	close(cw.regCh)
 	<-cw.regDone
 	cw.regCh = nil
+	cw.rethrow()
 }
 
-// claim asks the catalog about chunks; anything it cannot answer is this
-// write's to store.
+// claimWidthMax is how many claims one write keeps in flight, and
+// claimSlots how many the host's writes do together, so a mass stop asks
+// the catalog no more at once than a few large commits. A claim is a round
+// trip to the control plane, ~340 ms on the rig, and a commit of small files
+// makes one per catalogClaimMax chunks: asked one after another they were
+// the commit. (Variables for tests.)
+var claimWidthMax = 12
+
+var claimSlots = make(chan struct{}, 32)
+
+// claimBegin and claimEnd bracket one claim in flight. The write's claim
+// time is the time at least one was in flight, so claims asked together
+// spend the catalog budget once, not once each.
+func (cw *chunkWriter) claimBegin() {
+	cw.claimMu.Lock()
+	if cw.claimInflight == 0 {
+		cw.claimSince = time.Now()
+	}
+	cw.claimInflight++
+	cw.claimCalls++
+	cw.claimMu.Unlock()
+}
+
+func (cw *chunkWriter) claimEnd() {
+	cw.claimMu.Lock()
+	if cw.claimInflight--; cw.claimInflight == 0 {
+		cw.claimSpent += time.Since(cw.claimSince)
+	}
+	spent := cw.claimSpentLocked()
+	cw.claimMu.Unlock()
+	if spent >= catalogBudget && cw.claimBudgetLogged.CompareAndSwap(false, true) {
+		cw.w.Logf("chunk catalog: claims took %s of this write; storing the rest without asking it", spent.Round(time.Millisecond))
+	}
+}
+
+func (cw *chunkWriter) claimSpentLocked() time.Duration {
+	if cw.claimInflight > 0 {
+		return cw.claimSpent + time.Since(cw.claimSince)
+	}
+	return cw.claimSpent
+}
+
+// takeClaimSlot takes a place in the write's width and one of the host's
+// claimSlots, or neither when the write is done first.
+func (cw *chunkWriter) takeClaimSlot(width chan struct{}) bool {
+	select {
+	case width <- struct{}{}:
+	case <-cw.ctx.Done():
+		return false
+	}
+	select {
+	case claimSlots <- struct{}{}:
+		return true
+	case <-cw.ctx.Done():
+		<-width
+		return false
+	}
+}
+
+// claimOpen says whether the write may still start a claim.
+func (cw *chunkWriter) claimOpen() bool {
+	cw.claimMu.Lock()
+	defer cw.claimMu.Unlock()
+	return !cw.catalogSpent && cw.claimFails < claimFailMax && cw.claimSpentLocked() < catalogBudget && cw.ctx.Err() == nil
+}
+
+// claim asks the catalog about chunks, catalogClaimMax to a call and up to
+// claimWidthMax calls at once; anything it cannot answer is this write's to
+// store.
 func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 	out := map[SHA]CatalogEntry{}
 	if cw.w.Catalog == nil {
 		return out
 	}
-	for len(req) > 0 && !cw.catalogSpent && cw.claimFails < claimFailMax && cw.claimSpent < catalogBudget {
-		n := min(len(req), catalogClaimMax)
-		t0 := time.Now()
-		cw.claimCalls++
-		got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
-		cw.claimSpent += time.Since(t0)
-		if cw.claimSpent >= catalogBudget {
-			cw.w.Logf("chunk catalog: claims took %s of this write; storing the rest without asking it", cw.claimSpent.Round(time.Millisecond))
+	var omu sync.Mutex
+	var wg sync.WaitGroup
+	width := make(chan struct{}, max(1, claimWidthMax))
+	for len(req) > 0 {
+		// Until a claim has been answered, one at a time: a catalog that
+		// fails or answers nothing costs the breakers' few calls, not a
+		// full width of them.
+		if !cw.claimWarm() {
+			wg.Wait()
 		}
-		if err != nil {
-			cw.catErrs.Add(1)
-			cw.claimFails++
-			cw.w.Logf("chunk catalog claim of %d chunks: %v; storing them without it", n, err)
-			if cw.claimFails == claimFailMax {
-				// Stored still reports where chunks go, for later commits.
-				cw.w.Logf("chunk catalog: %d claims failed in a row; storing the rest of this write without asking it", claimFailMax)
+		if !cw.claimOpen() {
+			break
+		}
+		if !cw.takeClaimSlot(width) {
+			break
+		}
+		// The slots may have been waited for while other claims ran.
+		if !cw.claimOpen() {
+			<-claimSlots
+			<-width
+			break
+		}
+		n := min(len(req), catalogClaimMax)
+		part := req[:n]
+		req = req[n:]
+		cw.claimBegin()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer cw.capturePanic()
+			defer func() { <-claimSlots; <-width }()
+			defer cw.claimEnd()
+			got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, part, cw.goneList())
+			cw.claimMu.Lock()
+			if err != nil {
+				cw.claimWarmed = false
+				cw.catErrs.Add(1)
+				cw.claimFails++
+				fails := cw.claimFails
+				cw.claimMu.Unlock()
+				cw.w.Logf("chunk catalog claim of %d chunks: %v; storing them without it", n, err)
+				if fails == claimFailMax {
+					// Stored still reports where chunks go, for later commits.
+					cw.w.Logf("chunk catalog: %d claims failed in a row; storing the rest of this write without asking it", claimFailMax)
+				}
+				return
 			}
-		} else {
 			cw.claimFails = 0
 			if len(got) == 0 {
 				// The catalog answers every chunk it is asked about unless
@@ -836,21 +1095,96 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 				// there is spent, and every later claim would be answered
 				// the same way, a round trip each. A second answer of
 				// nothing in a row says so; one alone may be a timeout.
-				if cw.claimEmpty++; cw.claimEmpty >= claimEmptyMax {
+				cw.claimWarmed = false
+				cw.claimEmpty++
+				spent := cw.claimEmpty >= claimEmptyMax && !cw.catalogSpent
+				if spent {
 					cw.catalogSpent = true
-					cw.w.Logf("chunk catalog: answered nothing to %d claims in a row (its budget for this upload is spent); storing the rest of this write without asking it", cw.claimEmpty)
 				}
-			} else {
-				cw.claimEmpty = 0
-				cw.claimAnswered += n
+				e := cw.claimEmpty
+				cw.claimMu.Unlock()
+				if spent {
+					cw.w.Logf("chunk catalog: answered nothing to %d claims in a row (its budget for this upload is spent); storing the rest of this write without asking it", e)
+				}
+				return
 			}
-		}
-		for _, e := range got {
-			out[e.Sha] = e
-		}
-		req = req[n:]
+			cw.claimEmpty = 0
+			cw.claimWarmed = true
+			cw.claimAnswered += n
+			cw.claimMu.Unlock()
+			omu.Lock()
+			for _, e := range got {
+				out[e.Sha] = e
+			}
+			omu.Unlock()
+		}()
 	}
+	wg.Wait()
+	cw.rethrow()
 	return out
+}
+
+// claimWarm says whether a claim of this write has been answered since the
+// last that was not.
+func (cw *chunkWriter) claimWarm() bool {
+	cw.claimMu.Lock()
+	defer cw.claimMu.Unlock()
+	return cw.claimWarmed
+}
+
+// capturePanic, deferred by a goroutine the write started, keeps its panic
+// for rethrow: the write's caller recovers one (vold retries the commit on
+// a fresh writer), and a panic out of a goroutine of its own would take the
+// whole process.
+func (cw *chunkWriter) capturePanic() {
+	if r := recover(); r != nil {
+		cw.panicked.CompareAndSwap(nil, &panicValue{r})
+	}
+}
+
+type panicValue struct{ v any }
+
+// rethrow panics, on the calling goroutine, with what a goroutine of the
+// write panicked with.
+func (cw *chunkWriter) rethrow() {
+	if p := cw.panicked.Load(); p != nil {
+		panic(p.v)
+	}
+}
+
+// claimPacks claims the distinct packs a batch's answers name, a few at a
+// time, so the planner's loop over the batch finds each claim made (a
+// pack's claim is a store HEAD, and a copy onto itself when it is old). The
+// fence is unchanged: claimPack still answers each chunk's reuse.
+func (cw *chunkWriter) claimPacks(packs []SHA) {
+	if len(packs) < 2 {
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, prefetchWidth)
+	seen := make(map[SHA]bool, len(packs))
+	for _, p := range packs {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		select {
+		case sem <- struct{}{}:
+		case <-cw.ctx.Done():
+		}
+		if cw.ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer cw.capturePanic()
+			defer func() { <-sem }()
+			_ = cw.claimPack(p)
+		}()
+	}
+	wg.Wait()
+	cw.rethrow()
 }
 
 func (cw *chunkWriter) goneList() []SHA {
@@ -1165,49 +1499,75 @@ func (cw *chunkWriter) report(refs []ChunkRef) {
 	}
 }
 
-// resolvePending waits for chunks another upload is storing, and stores
-// the ones it does not finish in time.
-func (cw *chunkWriter) resolvePending() error {
-	deadline := time.Now().Add(cw.w.PendingWait)
-	for len(cw.pending) > 0 && time.Now().Before(deadline) {
-		select {
-		case <-cw.ctx.Done():
-			return cw.ctx.Err()
-		case <-time.After(pendingPollEvery):
+// pollPending asks the catalog again about the chunks another upload was
+// storing: those it has stored are reused. With final (the plan is laid
+// out), the ones it has not stored in PendingWait of being named pending,
+// or the catalog no longer answers for, are stored again; before that the
+// plan cannot be read back, and they wait. A poll is at most one per
+// pendingPollEvery. It is the flusher's while the plan runs, so waiting for
+// another upload overlaps the planning and the packs, not follows them.
+func (cw *chunkWriter) pollPending(final bool) error {
+	if len(cw.pending) == 0 || time.Since(cw.lastPoll) < pendingPollEvery {
+		return nil
+	}
+	cw.lastPoll = time.Now()
+	req := make([]CatalogChunk, len(cw.pending))
+	for i, p := range cw.pending {
+		req[i] = CatalogChunk{Sha: p.sha, Raw: p.raw}
+	}
+	states := cw.claim(req)
+	var packs []SHA
+	for _, e := range states {
+		if e.State == CatalogStored && e.Ref.validate() == nil {
+			packs = append(packs, e.Ref.Pack)
 		}
-		req := make([]CatalogChunk, len(cw.pending))
-		for i, idx := range cw.pending {
-			req[i] = CatalogChunk{Sha: cw.plan.Chunks[idx].Sha, Raw: cw.plan.Chunks[idx].Raw}
-		}
-		states := cw.claim(req)
-		var still []int
-		for _, idx := range cw.pending {
-			c := cw.plan.Chunks[idx]
-			e, ok := states[c.Sha]
-			switch {
-			case ok && e.State == CatalogPending:
-				still = append(still, idx)
-			case ok && e.State == CatalogStored && e.Ref.Raw == c.Raw && e.Ref.validate() == nil && cw.claimPack(e.Ref.Pack) == nil:
-				cw.setRef(idx, e.Ref)
-				cw.res.DedupChunks++
-				cw.res.WaitedChunks++
-			default:
-				if err := cw.storeAgain(idx); err != nil {
-					return err
-				}
+	}
+	cw.claimPacks(packs)
+	var still []pendingChunk
+	for _, p := range cw.pending {
+		e, ok := states[p.sha]
+		switch {
+		case ok && e.State == CatalogStored && e.Ref.Raw == p.raw && e.Ref.validate() == nil && cw.claimPack(e.Ref.Pack) == nil:
+			cw.setRef(p.idx, e.Ref)
+			cw.res.DedupChunks++
+			cw.res.WaitedChunks++
+		case !final:
+			still = append(still, p)
+		case ok && e.State == CatalogPending && time.Since(p.since) < cw.w.PendingWait:
+			still = append(still, p)
+		default:
+			if ok && e.State == CatalogPending {
+				cw.expired++
+			}
+			if err := cw.storeAgain(p.idx); err != nil {
+				return err
 			}
 		}
-		cw.pending = still
 	}
-	for _, idx := range cw.pending {
-		if err := cw.storeAgain(idx); err != nil {
+	cw.pending = still
+	return nil
+}
+
+// resolvePending waits for chunks another upload is storing, and stores
+// the ones it does not finish in time. Each has had PendingWait from when
+// it was named pending, most of it spent planning.
+func (cw *chunkWriter) resolvePending() error {
+	for len(cw.pending) > 0 {
+		wait := pendingPollEvery - time.Since(cw.lastPoll)
+		if wait > 0 {
+			select {
+			case <-cw.ctx.Done():
+				return cw.ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		if err := cw.pollPending(true); err != nil {
 			return err
 		}
 	}
-	if len(cw.pending) > 0 {
-		cw.w.Logf("%d chunks another upload had not stored in %s: stored again", len(cw.pending), cw.w.PendingWait)
+	if cw.expired > 0 {
+		cw.w.Logf("%d chunks another upload had not stored in %s: stored again", cw.expired, cw.w.PendingWait)
 	}
-	cw.pending = nil
 	cw.finishPack()
 	cw.uploads.Wait()
 	return cw.upErrNow()

@@ -264,8 +264,10 @@ func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 		t.Fatalf("a claim of %d chunks, max %d", m, catalogClaimMax)
 	}
 	unbounded := time.Duration((res.NewChunks+catalogClaimMax-1)/catalogClaimMax) * cat.delay
-	// The budget, plus the one claim and the (Parallel=1) report that cross it.
-	if n := cat.claims.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
+	// The budget is the time a claim is in flight: claimWidthMax claims asked
+	// together spend it once, for the planner's and the registrar's. Plus the claims and the (Parallel=1) report
+	// that cross it.
+	if n := cat.claims.Load(); time.Duration(n)*cat.delay > time.Duration(2*claimWidthMax)*(catalogBudget+cat.delay) {
 		t.Fatalf("%d claims (%s) past a %s budget", n, time.Duration(n)*cat.delay, catalogBudget)
 	}
 	if n := cat.stored.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {

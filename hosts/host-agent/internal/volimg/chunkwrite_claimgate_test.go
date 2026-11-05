@@ -124,6 +124,11 @@ func TestChunkedClaimGateResumesOnHit(t *testing.T) {
 // still reports what it stored. One that fails is not mistaken for it
 // (TestChunkedClaimBreaker).
 func TestChunkedClaimGateSpentStopsClaims(t *testing.T) {
+	// One claim at a time: claims asked together before the first empty
+	// answer returns are not counted by the breaker (TestChunkedClaimsRunTogether).
+	oldWidth := claimWidthMax
+	claimWidthMax = 1
+	t.Cleanup(func() { claimWidthMax = oldWidth })
 	cat := &fakeCatalog{budget: 1, delay: 1, rtt: 0}
 	s := newSynthWrite(cat, 4<<30, synthAvgChunk, testLogf(t))
 	s.run(t)
@@ -172,6 +177,9 @@ func (c *spentCatalog) Claim(ctx context.Context, org, vol, upload string, chunk
 // One answer of nothing (a timed-out call on one control-plane process)
 // does not end the write's claims; the next answered one resets the count.
 func TestChunkedClaimGateOneEmptyKeepsClaiming(t *testing.T) {
+	oldWidth := claimWidthMax
+	claimWidthMax = 1 // claims numbered in order
+	t.Cleanup(func() { claimWidthMax = oldWidth })
 	setRegisterQueue(t, 0)
 	sc := &flakyEmptyCatalog{memCatalog: newMemCatalog(), empty: map[int64]bool{2: true, 5: true}}
 	s := newSynthWrite(sc, 64<<20, synthAvgChunk, testLogf(t))
@@ -351,7 +359,7 @@ type heldRegistrar struct {
 
 func (c *heldRegistrar) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
 	buf := make([]byte, 64<<10)
-	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ").registrar(") {
+	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ").registrar") {
 		c.hmu.Lock()
 		c.entered++
 		c.hmu.Unlock()
