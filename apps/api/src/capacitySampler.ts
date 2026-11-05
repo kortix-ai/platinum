@@ -13,7 +13,7 @@
 // hosts, capacity_samples and region_state are regional (db/ownership.ts).
 
 import { sql } from 'drizzle-orm';
-import { db } from './db/client';
+import { db, dbControl } from './db/client';
 import { cfgNumber, K, orgPoolLimits, orgTierName, tierPoolCap } from './config';
 import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
 import { publicRegionForDatacenter } from './regions';
@@ -176,8 +176,16 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
   }));
 }
 
-/** One planner tick: sample, backfill once, plan, store, prune. Never throws. */
-export async function capacityPlannerTick(ex: Exec = db): Promise<CapacityPlan[] | null> {
+/**
+ * One planner tick: sample, backfill once, plan, store, prune. Never throws.
+ *
+ * On the control pool. The tick runs every 5 minutes outside any request; on
+ * the request pool its statements held up the user queries postgres.js
+ * pipelines behind them. Prod 2026-11-04/05: its audit_events pool_exceeded
+ * count logged [db.background.slow] "on the request pool" 15 times in 24 h,
+ * p50 2.1 s, max 5.7 s. Same move as the re-push pass (#2805).
+ */
+export async function capacityPlannerTick(ex: Exec = dbControl): Promise<CapacityPlan[] | null> {
   try {
     await sampleCapacity(ex);
     await backfillCapacitySamples(ex).catch((e) => recordBackfillGaveUp(ex, e));
