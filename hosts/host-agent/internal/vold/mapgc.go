@@ -2,6 +2,7 @@ package vold
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -24,7 +25,15 @@ const (
 	mapGCMinAge = time.Hour
 	// mapGCMaxRemove bounds one pass's deletes.
 	mapGCMaxRemove = 20000
+	// mapGCPassPause separates the passes of one drain.
+	mapGCPassPause = 3 * time.Second
 )
+
+// mapGCKept says why a pass kept every map. Silent, a pass that never runs
+// (a torn state file, a stuck image) would leave the directory growing unseen.
+func (d *Daemon) mapGCKept(format string, args ...any) {
+	log.Printf("[vold] map cache: pass skipped, keeping every segment: "+format, args...)
+}
 
 // mapGCLoop runs gcMaps until the daemon stops.
 func (d *Daemon) mapGCLoop() {
@@ -36,8 +45,20 @@ func (d *Daemon) mapGCLoop() {
 			return
 		case <-t.C:
 		}
-		if n := d.gcMaps(time.Now(), mapGCMinAge, mapGCMaxRemove); n > 0 {
-			log.Printf("[vold] map cache: removed %d unreferenced segment files", n)
+		// A backlog (a host that never ran this) drains in passes a few
+		// seconds apart, so the unlinks never run as one burst.
+		for total := 0; d.ctx.Err() == nil; {
+			n := d.gcMaps(time.Now(), mapGCMinAge, mapGCMaxRemove)
+			if total += n; n < mapGCMaxRemove {
+				if total > 0 {
+					log.Printf("[vold] map cache: removed %d unreferenced segment files", total)
+				}
+				break
+			}
+			select {
+			case <-d.ctx.Done():
+			case <-time.After(mapGCPassPause):
+			}
 		}
 		t.Reset(mapGCInterval)
 	}
@@ -46,10 +67,10 @@ func (d *Daemon) mapGCLoop() {
 // liveImageShas lists the image shas this host may still open: every mount's
 // base and mounted commit and a view's unfinished catch-ups, from the open
 // mounts and from every state.json on disk (a closed mount still flushing, or
-// one not yet recovered). ok is false when a state file could not be read:
-// the caller then keeps everything.
-func (d *Daemon) liveImageShas() (map[string]bool, bool) {
-	live := map[string]bool{}
+// one not yet recovered). why is non-empty when a state file could not be
+// read: the caller then keeps everything.
+func (d *Daemon) liveImageShas() (live map[string]bool, why string) {
+	live = map[string]bool{}
 	add := func(st *mountState) {
 		for _, r := range append([]CommitRef{st.BaseRef, st.MountedCommit}, st.Toward...) {
 			if r.ImageSha != "" {
@@ -62,32 +83,36 @@ func (d *Daemon) liveImageShas() (map[string]bool, bool) {
 		add(&m.st)
 		m.stMu.Unlock()
 	}
-	ok := true
 	root := filepath.Join(d.cfg.DataDir, "mounts")
 	ids, err := os.ReadDir(root)
 	if err != nil && !os.IsNotExist(err) {
-		return nil, false
+		return nil, fmt.Sprintf("cannot list %s: %v", root, err)
 	}
 	for _, id := range ids {
 		gens, err := os.ReadDir(filepath.Join(root, id.Name()))
+		if os.IsNotExist(err) {
+			continue // retired since the listing
+		}
 		if err != nil {
-			ok = false
-			continue
+			return nil, fmt.Sprintf("cannot list mount %s: %v", id.Name(), err)
 		}
 		for _, g := range gens {
-			b, err := os.ReadFile(filepath.Join(root, id.Name(), g.Name(), "state.json"))
+			p := filepath.Join(root, id.Name(), g.Name(), "state.json")
+			b, err := os.ReadFile(p)
 			if os.IsNotExist(err) {
 				continue
 			}
 			var st mountState
-			if err != nil || json.Unmarshal(b, &st) != nil {
-				ok = false
-				continue
+			if err == nil {
+				err = json.Unmarshal(b, &st)
+			}
+			if err != nil {
+				return nil, fmt.Sprintf("state file %s unreadable: %v", p, err)
 			}
 			add(&st)
 		}
 	}
-	return live, ok
+	return live, ""
 }
 
 // gcMaps removes up to limit map files nothing needs and returns how many it
@@ -100,8 +125,9 @@ func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 	if d.cfg.Objects == nil {
 		return 0
 	}
-	live, ok := d.liveImageShas()
-	if !ok {
+	live, why := d.liveImageShas()
+	if why != "" {
+		d.mapGCKept("%s", why)
 		return 0
 	}
 	imgDir := filepath.Join(d.cfg.DataDir, "images")
@@ -109,10 +135,14 @@ func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 	mark := func(path string) bool {
 		raw, err := os.ReadFile(path)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				d.mapGCKept("image %s unreadable: %v", path, err)
+			}
 			return os.IsNotExist(err)
 		}
 		desc, err := ParseImageDesc(raw)
 		if err != nil {
+			d.mapGCKept("image %s does not parse: %v", path, err)
 			return false
 		}
 		for _, s := range desc.Segments {
