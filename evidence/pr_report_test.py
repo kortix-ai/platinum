@@ -100,6 +100,22 @@ class RenderTests(unittest.TestCase):
         self.assertLessEqual(len([l for l in visible.splitlines() if l and not l.startswith(("%%", "  ", "x", "```"))]), 12)
         self.assertIn("without the change, 500 instead of 503", md)   # folded, still there
 
+    def test_a_gate_that_never_reached_the_lane_says_latency_not_measured(self):
+        # 9d65f2c63 (2026-11-05): the roll proof failed, so the gate measured no candidate.
+        # The report drew six 0 ms bars against the reference and said "latency 0/6 steady".
+        gate = dict(DOC["eval"][0], verdict="FAIL", latency_p50_ms={
+            "client.create": {"candidate": None, "reference": 597, "state": None},
+            "client.start": {"candidate": 0, "reference": 108}})
+        md = self.render([job("api-int")], evidence=[("evidence/2487-db-econnreset-transient.json", dict(DOC, eval=[gate]), [])])
+        self.assertIn("❌ FAIL · 213/214 dynamic · latency not measured", md)
+        self.assertNotIn("0/2 steady", md)
+        self.assertNotIn("latency p50 ms", md)   # no chart of zeros
+        # One measured row: only it is counted and drawn.
+        gate["latency_p50_ms"]["client.stop"] = {"candidate": 341, "reference": 361, "state": "steady"}
+        md = self.render([job("api-int")], evidence=[("evidence/2487-db-econnreset-transient.json", dict(DOC, eval=[gate]), [])])
+        self.assertIn("latency 1/1 steady", md)
+        self.assertIn('x-axis ["stop"]', md)
+
     def test_a_failing_job_fails_the_report(self):
         md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("go (hosts/host-agent)")])
         self.assertIn("## ❌ 1 CI job failing: api-int · evidence valid · gate PASS", md)
