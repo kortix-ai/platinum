@@ -5521,12 +5521,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // create/delete cannot make them disagree, and no transaction around them.
     // As a repeatable-read transaction of two statements it was four round
     // trips in a row (begin, page, count, commit); prod 2026-11-05, one org
-    // polling this list ~1/s answered p50 218 ms. A page past the end carries
-    // no row to read the total from: that one keeps the transaction.
+    // polling this list ~1/s answered p50 218 ms. An empty first page proves
+    // the total is 0 in that same snapshot (prod 2026-11-05: an org with no
+    // live sandbox polling its list went 60 -> 110 ms when it paid the
+    // fallback). Only a page past the end carries no row to read the total
+    // from: that one keeps the transaction.
+    const pageOffset = peers.length ? 0 : offset;
     const readPageWithTotal = async (): Promise<{ rows: any[]; total: number }> => {
       const rows = await (childPage
-        ? sandboxChildPage(db, where!, prefix, peers.length ? 0 : offset, true)
-        : sandboxPage(db, where!, prefix, peers.length ? 0 : offset, true)) as any[];
+        ? sandboxChildPage(db, where!, prefix, pageOffset, true)
+        : sandboxPage(db, where!, prefix, pageOffset, true)) as any[];
+      if (!rows.length && pageOffset === 0) return { rows, total: 0 };
       if (!rows.length) return db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' });
       const total = Number(rows[0].listTotal);
       for (const r of rows) delete r.listTotal;

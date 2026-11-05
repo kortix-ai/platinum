@@ -81,3 +81,20 @@ dbTest('the plain list (no total) is two round trips too', async () => {
   expect(rows.map((r) => r.id).sort()).toEqual([...ids].sort());
   expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(2);
 });
+
+dbTest('an org with no live sandbox answers its paginated list in one round trip (an empty first page proves total 0)', async () => {
+  const { roundTrips } = await import('./test/roundTrips');
+  const empty = await makeOrg(pg!);
+  const prev = orgId;
+  orgId = empty;
+  try {
+    await list('paginated=true&limit=5');
+    const { result, rt, stmts } = await roundTrips(async () => list('paginated=true&limit=5'));
+    expect((result as Response).status).toBe(200);
+    expect(await (result as Response).json()).toMatchObject({ rows: [], total: 0, has_more: false });
+    expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(1);
+  } finally {
+    orgId = prev;
+    await cleanupOrg(pg!, empty);
+  }
+});

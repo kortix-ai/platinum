@@ -81,7 +81,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-async function racedPage(action: 'delete' | 'insert') {
+async function racedPage(action: 'delete' | 'insert', offset = 0) {
   if (!pg) throw new Error('Integration fixture is unavailable');
   operation = action;
   await pg`UPDATE sandboxes SET deleted_at=${action === 'delete' ? null : new Date()} WHERE id=${sandboxId}`;
@@ -89,7 +89,7 @@ async function racedPage(action: 'delete' | 'insert') {
   sawPage = false;
   armed = true;
   try {
-    const response = await app.request('/v1/sandboxes?paginated=true&regions=local&limit=200');
+    const response = await app.request(`/v1/sandboxes?paginated=true&regions=local&limit=200&offset=${offset}`);
     expect(response.status).toBe(200);
     expect(injections).toBe(1);
     const [{ deleted }] = await pg<{ deleted: boolean }[]>`SELECT deleted_at IS NOT NULL AS deleted FROM sandboxes WHERE id=${sandboxId}`;
@@ -107,8 +107,11 @@ dbTest('a concurrent deletion cannot lower the total below the returned sandbox 
   expect(page.has_more).toBe(false);
 });
 
+// An empty FIRST page proves total 0 in the page statement's own snapshot and
+// reads nothing else; the empty page that still counts in a statement of its
+// own is one past the end, so that is where the insertion races.
 dbTest('a concurrent insertion cannot turn an empty snapshot into a phantom next page', async () => {
-  const page = await racedPage('insert');
+  const page = await racedPage('insert', 1);
   expect(page.rows).toEqual([]);
   expect(page.total).toBe(0);
   expect(page.has_more).toBe(false);
