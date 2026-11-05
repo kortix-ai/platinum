@@ -3893,8 +3893,10 @@ func (m *Mount) loop() {
 		lastResAt time.Time
 		waiters   []*commitWaiter
 		flushAt   time.Time
-		retryAt   time.Time
-		backoff   time.Duration
+		// flushPaced: flushAt is a guest FLUSH's, held to flushPaceUntil.
+		flushPaced bool
+		retryAt    time.Time
+		backoff    time.Duration
 		// jobsAt is when to look at the mount's queued side commits next.
 		jobsAt time.Time
 		// probeAt is when a drive-log mount's guest is asked for its
@@ -3934,11 +3936,17 @@ func (m *Mount) loop() {
 				at = next
 			}
 			// Only a guest FLUSH is paced (flushPaceUntil); a merge landing or a
-			// probe wakes the loop without it.
-			if m.guestFlush.Swap(false) && !m.st.Policy.DriveLog && !m.bp.Load() {
+			// probe wakes the loop without it. A wake while a paced FLUSH
+			// commit is pending is paced too: signalGuestFlush sets the flag
+			// before it sends, so the wake before this one may have taken the
+			// flag of this one's FLUSH, and unpaced it would pull that commit
+			// in to the debounce, freezing the guest again right after a thaw.
+			guest := m.guestFlush.Swap(false)
+			if (guest || flushPaced) && !m.st.Policy.DriveLog && !m.bp.Load() {
 				if p := m.flushPaceUntil(bgEvery()); p.After(at) {
 					at = p
 				}
+				flushPaced = true
 			}
 			if next := lastStart.Add(m.driveLogFlushGap()); m.st.Policy.DriveLog && next.After(at) {
 				at = next
@@ -4091,7 +4099,7 @@ func (m *Mount) loop() {
 		}
 		if !due {
 			if !flushAt.IsZero() && !activeDirty {
-				flushAt = time.Time{}
+				flushAt, flushPaced = time.Time{}, false
 			}
 			if len(waiters) > 0 && flushWake == nil {
 				// A caller held back only by the minimum interval: wake when
@@ -4122,7 +4130,7 @@ func (m *Mount) loop() {
 		prevStart := lastStart
 		lastStart = now
 		dirtySince = time.Time{}
-		flushAt = time.Time{}
+		flushAt, flushPaced = time.Time{}, false
 		batch := waiters
 		waiters = nil
 		for _, w := range batch {

@@ -11,7 +11,7 @@ import { Hono } from 'hono';
 import { authBodyLimit } from './auth/bodyLimit';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
-import { applyWarmCap } from './db/warmOnOpen';
+import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
@@ -3159,6 +3159,21 @@ startConfigRefresh();
 // Warm on open (db/warmOnOpen.ts): the request pool starts cold and follows
 // app_config on the config refresh beat, so limits.db_warm_on_open=0 stops it
 // without a deploy, and a process that never runs this never warms.
+//
+// Seeded first from the registry the previous process left behind
+// (warmOnOpen.ts, THE REGISTRY ACROSS A RESTART): without it a freshly swapped
+// process opens its whole pool with nothing to warm, and every deploy paid
+// 10-15 minutes of cold creates and starts. Written back every minute.
+const warmPath = import.meta.main ? warmSnapshotPath() : null;
+if (warmPath) {
+  const s = await seedWarmFromSnapshot(warmPath).catch(() => null);
+  console.log(s
+    ? `[db.warm] seeded ${s.seeded} statement(s) from ${warmPath} (written ${Math.round(s.ageMs / 1000)} s ago)`
+    : `[db.warm] no usable registry at ${warmPath}; starting empty`);
+  setInterval(() => {
+    writeWarmSnapshot(warmPath).catch((e) => console.warn(`[db.warm] registry write failed: ${e?.message ?? e}`));
+  }, WARM_SNAPSHOT_EVERY_MS).unref();
+}
 applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
 setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
 // A key revoked or a member removed on ANOTHER control-plane process (the other

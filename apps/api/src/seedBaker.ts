@@ -388,6 +388,20 @@ const snapshotsBuiltPerHost = new Map<string, boolean>();
 // the brief gap between a build's two cmds (create done → snapshot enqueue)
 // doesn't get reaped as orphan. If the CP dies the set evaporates with the
 // process and the next CP's reconciler can safely sweep what remained.
+//
+// The set only covers builds THIS process drives, and a capture can start on
+// any CP process (admin request, host heartbeat) while the reaper runs on the
+// region leader. So a live build also stamps metadata.builderAliveAt on its
+// row every BUILDER_HEARTBEAT_MS; the reaper leaves a row with a recent stamp
+// alone, and a build whose process died stops stamping and is swept as before.
+export const BUILDER_HEARTBEAT_MS = 30_000;
+export function stampBuilderAlive(builderId: string): Promise<unknown> {
+  return db.execute(sql`
+    UPDATE ${sandboxes}
+       SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{builderAliveAt}', to_jsonb(now()), true)
+     WHERE id = ${builderId} AND deleted_at IS NULL`)
+    .catch((e: any) => console.warn(`[seed-baker] builder ${builderId} heartbeat failed: ${e?.message ?? e}`));
+}
 export const inflightBuilders = new Set<string>();
 
 // Global concurrent-builder semaphore. Builders clone through the client's
@@ -538,6 +552,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
 
   const builderId = `sbx_${ulid()}`;
   inflightBuilders.add(builderId);
+  let aliveBeat: ReturnType<typeof setInterval> | undefined;
   try {
   // INSERT row + enqueue cmd in one tx so the reconciler can never observe
   // a builder row without its driving sandbox.create cmd (the causal
@@ -588,6 +603,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
   // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
   wakeHost(placement.hostId);
+  await stampBuilderAlive(builderId);
+  aliveBeat = setInterval(() => { void stampBuilderAlive(builderId); }, BUILDER_HEARTBEAT_MS);
+  aliveBeat.unref?.();
   console.log(`[seed-baker] building snapshot template '${cfg.snapshotName}' via builder ${builderId} on host=${placement.hostId}`);
 
   // Wait for the builder to reach 'running' OR 'failed-start' — whichever
@@ -790,6 +808,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   `).catch((e: any) => console.warn(`[seed-baker] presence update for ${cfg.snapshotName}@${placement.hostId}: ${e?.message}`));
   return true;
   } finally {
+    if (aliveBeat) clearInterval(aliveBeat);
     inflightBuilders.delete(builderId);
   }
 }

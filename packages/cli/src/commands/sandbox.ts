@@ -55,9 +55,10 @@ const secretRefs = (v: unknown): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-// Any *fail*/*error* state (failed, failed-start, error, boot-error…) or a
-// delete is terminal — bail immediately instead of polling until the timeout.
-const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s || ''));
+// Any *fail*/*error* state (failed, failed-start, error, boot-error…), a lost
+// host, or a delete is terminal — bail immediately instead of polling until the
+// timeout. Same set as the SDKs.
+const isDoomed = (s: string) => s === 'deleted' || s === 'lost' || /fail|error/i.test(String(s || ''));
 
 // Poll a sandbox until it reaches `state` (or a terminal-failure state), or the
 // deadline elapses. The killer feature for a sandbox CLI.
@@ -1025,9 +1026,11 @@ const ssh = defineCommand({
     if (sb.state !== 'running') {
       throw new CliError(
         `sandbox ${id} is ${sb.state}, not running`,
-        sb.state === 'stopped' || sb.state === 'paused'
-          ? `start it first:  pt sandbox ${sb.state === 'paused' ? 'resume' : 'start'} ${id}`
-          : 'wait for it to reach "running", then retry',
+        sb.state === 'stopped' || sb.state === 'archived'
+          ? `start it first:  pt sandbox start ${id}`
+          : isDoomed(sb.state)
+            ? 'check `pt sandbox get` — this sandbox will not come back'
+            : 'wait for it to reach "running", then retry',
       );
     }
     await openTerminal(ctx, id, sb);

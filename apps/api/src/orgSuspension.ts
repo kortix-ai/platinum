@@ -14,6 +14,7 @@
 // must not turn into a platform-wide 403.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { newLoadFence } from './loadFence';
 
 export type OrgSuspension = {
   reason: string;
@@ -29,6 +30,9 @@ export type OrgSuspension = {
 const TTL_POSITIVE_MS = 30_000;
 const TTL_NEGATIVE_MS = 3_000;
 const cache = new Map<string, { value: OrgSuspension | null; expiresAt: number }>();
+// A lookup that read the old answer before a suspend/lift committed must not
+// store it after invalidateOrgSuspension() ran (loadFence.ts).
+const fence = newLoadFence<string>();
 
 /**
  * The org's live suspension, or null when it is not suspended. Fail-open (null)
@@ -43,27 +47,30 @@ export async function getOrgSuspension(orgId: string): Promise<OrgSuspension | n
   const now = Date.now();
   if (hit && hit.expiresAt > now) return hit.value;
   try {
-    const rows = (await db.execute(sql`
-      SELECT reason, expires_at, cleanup_grace_hours
-        FROM org_suspensions
-       WHERE org_id = ${orgId} AND expires_at > now()
-       LIMIT 1
-    `)) as any[];
-    const row = rows[0];
-    const value: OrgSuspension | null = row
-      ? {
-          reason: String(row.reason),
-          expiresAt: new Date(row.expires_at),
-          cleanupGraceHours: row.cleanup_grace_hours == null ? null : Number(row.cleanup_grace_hours),
-        }
-      : null;
-    // Never hold a positive past the row's OWN expiry: a suspension ending in 5s
-    // cached for 30s would keep refusing writes for 25s after it lifted, which
-    // reads to the tenant as the expiry silently not working.
-    const ttlEnd = now + (value ? TTL_POSITIVE_MS : TTL_NEGATIVE_MS);
-    const expiresAt = value ? Math.min(ttlEnd, value.expiresAt.getTime()) : ttlEnd;
-    cache.set(orgId, { value, expiresAt });
-    return value;
+    return await fence.load(orgId, async () => {
+      const rows = (await db.execute(sql`
+        SELECT reason, expires_at, cleanup_grace_hours
+          FROM org_suspensions
+         WHERE org_id = ${orgId} AND expires_at > now()
+         LIMIT 1
+      `)) as any[];
+      const row = rows[0];
+      const value: OrgSuspension | null = row
+        ? {
+            reason: String(row.reason),
+            expiresAt: new Date(row.expires_at),
+            cleanupGraceHours: row.cleanup_grace_hours == null ? null : Number(row.cleanup_grace_hours),
+          }
+        : null;
+      return value;
+    }, (value) => {
+      // Never hold a positive past the row's OWN expiry: a suspension ending in 5s
+      // cached for 30s would keep refusing writes for 25s after it lifted, which
+      // reads to the tenant as the expiry silently not working.
+      const ttlEnd = now + (value ? TTL_POSITIVE_MS : TTL_NEGATIVE_MS);
+      const expiresAt = value ? Math.min(ttlEnd, value.expiresAt.getTime()) : ttlEnd;
+      cache.set(orgId, { value, expiresAt });
+    });
   } catch (e: any) {
     console.warn(`[org-suspension] lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
     return null;
@@ -101,9 +108,11 @@ export async function suspendedResponse(c: any, orgId: string) {
  */
 export function invalidateOrgSuspension(orgId: string): void {
   cache.delete(orgId);
+  fence.invalidate(orgId);
 }
 
 /** Test seam — drop everything. */
 export function _resetOrgSuspensionCache(): void {
   cache.clear();
+  fence.invalidateAll();
 }

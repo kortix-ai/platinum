@@ -679,7 +679,7 @@ export interface SandboxState {
   templateId: string;
   hostId: string | null;
   state: 'pending' | 'provisioning' | 'starting' | 'running' | 'stopping'
-       | 'stopped' | 'resuming' | 'restoring' | 'archiving' | 'archived' | 'unarchiving'
+       | 'stopped' | 'resuming' | 'restoring' | 'migrating' | 'archiving' | 'archived' | 'unarchiving'
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   /** @deprecated The API does not return `type`; this is always undefined.
    *  Removed in the next minor release. */
@@ -1547,7 +1547,9 @@ export class Sandbox {
   }
 
   /** Block until the sandbox reaches `target` (e.g. 'stopped' after .stop()
-   *  or .pause()). Throws PlatinumError on a terminal failure state and
+   *  or .pause()). Throws PlatinumError on a terminal failure state, and when
+   *  waiting for 'running' on a sandbox that is settled `stopped` or
+   *  `archived` (it will not start on its own: call start() first), and
    *  PlatinumTimeoutError when the deadline expires. The whole wait — each
    *  poll's request included — is bounded by `timeoutMs`; an aborted `signal`
    *  rejects at once with PlatinumConnectionError. Always polls at least
@@ -1557,7 +1559,7 @@ export class Sandbox {
     opts?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal },
   ): Promise<SandboxState> {
     return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 30_000), {
-      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true,
+      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true, failFastSettled: true,
     });
   }
 
@@ -1571,7 +1573,7 @@ export class Sandbox {
   async _waitUntil(
     target: SandboxState['state'] | 'paused',
     deadline: number,
-    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string } },
+    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string }; failFastSettled?: boolean },
   ): Promise<SandboxState> {
     // A paused sandbox is reported as `stopped` (pause is an alias for stop).
     if (target === 'paused') target = 'stopped';
@@ -1614,6 +1616,11 @@ export class Sandbox {
       if (s.state.startsWith('failed') || s.state === 'lost' || s.state === 'deleted') {
         const detail = s.errorMessage ? `: ${s.errorMessage}` : '';
         throw new PlatinumError(0, s, `sandbox ${this.id} entered terminal state: ${s.state}${detail}`, 'terminal_state');
+      }
+      // A stopped or archived sandbox never becomes running by itself, so
+      // polling on would only spin to the deadline.
+      if (opts.failFastSettled && target === 'running' && (s.state === 'stopped' || s.state === 'archived')) {
+        throw new PlatinumError(0, s, `sandbox ${this.id} is ${s.state}, not starting: call start() before waiting for running`, 'not_running');
       }
       if (Date.now() + intervalMs >= deadline) throw timeout();
       if (!(await abortableSleep(intervalMs, signal))) throw aborted();
