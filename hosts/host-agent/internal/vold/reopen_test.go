@@ -76,7 +76,7 @@ func newReopenRig(t *testing.T) *reopenRig {
 		t.Fatal(err)
 	}
 	m.ls.Store(&layerSet{active: e1, base: EmptyImage(size)})
-	t.Cleanup(m.baseWG.Wait)
+	t.Cleanup(func() { stopLoopForCleanup(t, m) })
 	ctx := context.Background()
 
 	// Commit 1 lands: the head the control plane hands out as the fallback.
@@ -170,7 +170,10 @@ func await(t *testing.T, ch chan openOut) openOut {
 	select {
 	case o := <-ch:
 		if o.m != nil {
-			t.Cleanup(o.m.baseWG.Wait)
+			// An Open starts the commit loop: stop it before waiting on baseWG, or
+			// its persistBase Adds while this Waits (go test -race, staging deploy
+			// 41969049393, 2026-11-05).
+			t.Cleanup(func() { stopLoopForCleanup(t, o.m) })
 		}
 		return o
 	case <-time.After(20 * time.Second):
