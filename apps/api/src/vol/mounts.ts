@@ -21,6 +21,7 @@ import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from
 import { captureMessage } from '../observability';
 import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
+import { denseRecipesAllowed } from './denseRecipes';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
@@ -1653,6 +1654,12 @@ export type VolPolicy = {
    */
   format?: number;
   /**
+   * A format 2 mount may cut git packs into recipes above 4096 spans (vol/denseRecipes.ts).
+   * Sent only while every host that can mount volumes advertises volRecipeSpansV, since a
+   * host without the reader rejects such a recipe. A host that predates it ignores the field.
+   */
+  denseRecipes?: boolean;
+  /**
    * ptxp-v2 P1 (VOL_V_ASYNC_INDEX): a single-writer mount commits without
    * its file index; the host reports it afterwards (hostApi hostCommitIndexed).
    */
@@ -1717,7 +1724,8 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
-  if (format >= VOL_FORMAT_CHUNKED && !root && !(explicitCommit && format < VOL_FORMAT_PACKED)) {
+  // A root disk of format 2 is told its format like a data volume is.
+  if (format >= VOL_FORMAT_CHUNKED && !(explicitCommit && format < VOL_FORMAT_PACKED)) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     // Idle-block write-behind stores whole blocks early, and a chunked
     // volume's sweep keeps a whole block live beside the recipe the commit
@@ -1730,6 +1738,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     // packs with locators, and keeps neither.
     policy.writeBehind = false;
     if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
+    else if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).
@@ -1742,9 +1751,13 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. Never a chunked mount (its blocks are cut along the
-  // files the index names).
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
+  // RPO is enforced. A chunked mount's blocks are cut along the files the
+  // index names, so a chunked data mount builds it inline and fails its save
+  // with it. A chunked root disk (format 2) is told asyncIndex too: its host
+  // still builds the index inline, but a failed build no longer fails the
+  // save (the commit goes without it and the late index follows), which is
+  // all a format 1 root's async index guarantees.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || (root && policy.format === VOL_FORMAT_CHUNKED))) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its

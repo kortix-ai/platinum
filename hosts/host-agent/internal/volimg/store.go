@@ -959,8 +959,22 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 	var raw []byte
 	err = ErrNotFound
 	first := s.recipeFirst(ctx, org)
+	// A chunked root disk (WithSeed): a block with no recipe in the org is
+	// almost always its template seed's, stored whole under _platform. It is
+	// looked up there next, before the trash and the org's whole blocks,
+	// which then come in the usual order.
+	seed := first && seedFirst(ctx)
 	if first {
-		raw, err = assembleBlock(ctx, s, org, shaHex)
+		rctx := ctx
+		if seed {
+			rctx = context.WithValue(ctx, orgRecipeOnlyKey{}, true)
+		}
+		raw, err = assembleBlock(rctx, s, org, shaHex)
+	}
+	if seed && errors.Is(err, ErrNotFound) {
+		if raw, err = s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, KindBlocks, shaHex)), sha); errors.Is(err, ErrNotFound) {
+			raw, err = assembleBlock(ctx, s, org, shaHex)
+		}
 	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.getObject(ctx, KindBlocks, org, sha)

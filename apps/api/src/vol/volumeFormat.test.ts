@@ -78,18 +78,62 @@ describe('mountPolicy and format 3', () => {
     expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(false);
     await seed([]);
   });
-  test('format 2 stays 2; a root disk gets no format', async () => {
+  test('format 2 stays 2; a format 2 root disk is told its format too', async () => {
     await seed([]);
     expect(mountPolicy(ORG, 12, false, 2).format).toBe(2);
-    expect(mountPolicy(ORG, 12, true, 3).format).toBeUndefined();
-    expect(mountPolicy(ORG, 12, true, 2).format).toBeUndefined();
+    expect(mountPolicy(ORG, 12, true, 2).format).toBe(2);
+    expect(mountPolicy(ORG, 12, true, 3).format).toBe(3);
+    expect(mountPolicy(ORG, 12, true, 1).format).toBeUndefined();
     expect(mountPolicy(ORG, 12, false, 1).format).toBeUndefined();
   });
-  test('asyncIndex goes to a single-writer mount with no format, never format 2 or 3', async () => {
+  test('a format 2 root disk saves like a format 1 one: fast ack, the root cadence, the async index and the RPO', async () => {
+    await seed([
+      { key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true },
+      { key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: true, volRpo: true } } },
+    ]);
+    const one = mountPolicy(ORG, 12, true, 1);
+    const two = mountPolicy(ORG, 12, true, 2);
+    expect(two.fastAck).toBe(true);
+    expect(two.fastAck).toBe(one.fastAck);
+    expect(two.asyncIndex).toBe(true);
+    expect(two.asyncIndex).toBe(one.asyncIndex);
+    // Idle-block write-behind stores whole blocks beside a chunked volume's recipes: format 2 has none.
+    expect(one.writeBehind).toBe(true);
+    expect(two.writeBehind).toBe(false);
+    for (const k of ['backgroundMs', 'minIntervalMs', 'flushDebounceMs', 'syncBudgetMs', 'maxDeferMs', 'reportSave', 'rpoTargetS', 'rpoAlertS', 'backpressureS', 'backpressureBytes', 'inlineMeta', 'l2', 'zstdBody'] as const) {
+      expect(two[k]).toEqual(one[k]);
+    }
+    expect(two.reportSave).toBe(true);
+    // No prefetch of a root's blocks, in either format.
+    expect(two.prewarm).toBeUndefined();
+    // A host below the async-index version is sent neither.
+    const old = mountPolicy(ORG, 11, true, 2);
+    expect(old.asyncIndex).toBeUndefined();
+    expect(old.reportSave).toBeUndefined();
+    // The flags that turn fast ack and the async index off do so for a format 2 root as for a format 1 one.
+    await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: false } } }]);
+    expect(mountPolicy(ORG, 12, true, 2).fastAck).toBe(false);
+    expect(mountPolicy(ORG, 12, true, 2).asyncIndex).toBeUndefined();
+    await seed([]);
+  });
+  test('asyncIndex goes to a single-writer mount with no format, and to a format 2 root disk, never to a chunked data mount', async () => {
     await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: true } } }]);
-    // A root disk is a single writer.
-    expect(mountPolicy(ORG, 12, true, 3).asyncIndex).toBe(true);
     expect(mountPolicy(ORG, 12, true, 1).asyncIndex).toBe(true);
-    for (const f of [2, 3]) expect(mountPolicy(ORG, 12, false, f).asyncIndex).toBeUndefined();
+    expect(mountPolicy(ORG, 12, true, 2).asyncIndex).toBe(true);
+    // A format 3 mount never takes it (a root disk is never format 3).
+    expect(mountPolicy(ORG, 12, true, 3).asyncIndex).toBeUndefined();
+    for (const f of [2, 3]) {
+      expect(mountPolicy(ORG, 12, false, f).asyncIndex).toBeUndefined();
+      expect(mountPolicy(ORG, 12, false, f, true).asyncIndex).toBeUndefined();
+    }
+    expect(mountPolicy(ORG, 12, false, 1, true).asyncIndex).toBe(true);
+  });
+  test('the RPO goes to every single-writer mount, whatever its format', async () => {
+    await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volRpo: true } } }]);
+    for (const f of [1, 2, 3]) {
+      expect(mountPolicy(ORG, 12, true, f).reportSave).toBe(true);
+      expect(mountPolicy(ORG, 12, false, f, true).reportSave).toBe(true);
+    }
+    expect(mountPolicy(ORG, 11, true, 2).reportSave).toBeUndefined();
   });
 });

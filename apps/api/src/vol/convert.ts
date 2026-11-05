@@ -28,11 +28,9 @@
 // up to MAX_ROUNDS rounds. A volume under constant writes is not a candidate:
 // a mounted volume is refused up front.
 //
-// Root disks are refused unless allow_root: a root disk is format 1 by
-// construction (vol/rootVolume.ts createRootVolume: volFormat: 1) and is
-// single-writer with an async file index and fast-ack, which a format 2 mount
-// turns off (vol/mounts.ts mountPolicy). Converting one is a later step with
-// its own cost; this module does not change the default.
+// Root disks are refused unless allow_root: converting one needs its box
+// stopped, and is a decision of its own. A new root disk is made in the org's
+// format (vol/rootVolume.ts rootVolumeFormat); the roots that exist are format 1.
 
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';

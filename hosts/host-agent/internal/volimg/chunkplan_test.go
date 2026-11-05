@@ -231,6 +231,8 @@ type synthCommit struct {
 	ctx context.Context
 	// pendingWait: ChunkedWrite.PendingWait (0: 2 s).
 	pendingWait time.Duration
+	// splitSpans: ChunkPlanIn.SplitSpans.
+	splitSpans int64
 }
 
 func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*synthFile) {
@@ -271,7 +273,7 @@ func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*syn
 		Org: c.org, VolumeID: "vol", Upload: fmt.Sprintf("vc_%d_%p", c.n, c), Store: c.st, Catalog: c.cat, Shas: newShas,
 		PendingWait: pendingWait, Logf: testLogf(c.t), Reported: c.reported,
 		Plan: ChunkPlanIn{
-			Blocks: plan, CDC: c.cdc,
+			Blocks: plan, CDC: c.cdc, SplitSpans: c.splitSpans,
 			Read:  func(off int64, p []byte) error { copy(p, s.img[off:]); return nil },
 			Dirty: func(u int64) bool { return dirty[u] },
 			Base: func(blk int64) (*Recipe, error) {

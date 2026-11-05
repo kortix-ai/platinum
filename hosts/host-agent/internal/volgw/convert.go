@@ -510,7 +510,7 @@ func (g *Gateway) convertBatch(ctx context.Context, req ConvertReq, cw volimg.Ch
 			Org: req.OrgID, VolumeID: req.VolumeID, Upload: upload, Store: cw, Catalog: cat, Shas: shas,
 			Logf: func(f string, a ...any) { g.cfg.Logf("[volgw] convert "+req.VolumeID+": "+f, a...) },
 			Plan: volimg.ChunkPlanIn{
-				Blocks: todo, Files: local, Ctx: hctx,
+				Blocks: todo, Files: local, Ctx: hctx, SplitSpans: -1,
 				Read:  func(off int64, p []byte) error { _, err := img.ReadAt(p, off); return err },
 				Dirty: func(int64) bool { return true },
 				Base:  func(int64) (*volimg.Recipe, error) { return nil, nil },

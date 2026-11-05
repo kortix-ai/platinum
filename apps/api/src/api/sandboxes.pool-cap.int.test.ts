@@ -22,7 +22,7 @@ import type postgres from 'postgres';
 import { ZodError } from 'zod';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
-import { sandboxesRoute } from './sandboxes';
+import { sandboxesRoute, __flushPoolExceededFoldsForTests } from './sandboxes';
 import { flushAudit } from '../audit';
 import { cfgBool, cfgJson, K, setConfig } from '../config';
 
@@ -151,11 +151,14 @@ describe('per-org aggregate pool under a concurrent burst', () => {
     expect(await allocatedCpu(org)).toBe(r.admitted);
     // Every admission was consumed by its sandbox row or given back.
     expect(await admissionsOf(org)).toBe(0);
-    // Every refusal is on the audit log as a denial (the admin Capacity page reads it).
+    // Every refusal is on the audit log as a denial (the admin Capacity page reads it): the first of a
+    // 10 s window as its own row, the rest folded into one trailing row's metadata.suppressed.
+    __flushPoolExceededFoldsForTests();
     await flushAudit();
-    const denied = Number((await pg!`SELECT count(*)::int AS n FROM audit_events
-      WHERE org_id = ${org} AND action = 'sandbox.create.pool_exceeded' AND status = 'denied'`)[0].n);
-    expect(denied).toBe(r.pool429);
+    const [d] = await pg!`SELECT count(*)::int AS rows, COALESCE(sum(1 + COALESCE((metadata->>'suppressed')::int, 0)), 0)::int AS n
+      FROM audit_events WHERE org_id = ${org} AND action = 'sandbox.create.pool_exceeded' AND status = 'denied'`;
+    expect(Number(d.n)).toBe(r.pool429);
+    if (r.pool429 > 2) expect(Number(d.rows)).toBeLessThan(r.pool429); // folded, not one row per refusal
   }, 60_000);
 
   dbTest(`flag OFF (lock taken): the same ${POOL_CPU} of ${N}`, async () => {

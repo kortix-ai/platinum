@@ -211,3 +211,14 @@ func TestVolCatalogWire(t *testing.T) {
 		}
 	}
 }
+
+// A commit cuts git packs into recipes above 4096 spans only when the control
+// plane said every host reads them; otherwise the planner's pack splitting is off.
+func TestSplitSpansFollowsTheControlPlane(t *testing.T) {
+	if got := splitSpans(false); got >= 0 {
+		t.Fatalf("splitSpans(false) = %d, want negative (no pack splitting)", got)
+	}
+	if got := splitSpans(true); got != 0 {
+		t.Fatalf("splitSpans(true) = %d, want 0 (the planner default budget)", got)
+	}
+}
