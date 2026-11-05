@@ -6,18 +6,95 @@
 
 **Micro-VM sandboxes for untrusted code, on machines you run.**
 
-[Self-hosting guide](https://sandbox.platinum.dev/getting-started/quickstart) · [Docs](https://sandbox.platinum.dev) · [Security](SECURITY.md)
+[![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
+[![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
+[![License](https://img.shields.io/badge/license-ELv2-black)](LICENSE)
+
+[Docs](https://sandbox.platinum.dev) · [Self-hosting](#self-hosting) · [Security](SECURITY.md)
 
 </div>
 
-Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) VM on stock KVM, with its own kernel. The isolation boundary is the hypervisor, not a shared-kernel container.
+## What is Platinum?
 
-- **Fast:** claiming a pre-booted sandbox takes about 10 to 14 ms, and its first command runs about 22 ms later on a single box (see [Performance](#performance)).
+Platinum runs AI-generated and other untrusted code in sandboxes on your own hardware. Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a shared-kernel container. You drive it from the TypeScript or Python SDK, the CLI, or an MCP server.
+
+- **Fast:** claiming a pre-booted sandbox takes 10 to 14 ms, and its first command runs about 22 ms later on a single box ([numbers](#performance)).
 - **Stateful:** snapshot, fork, stop and resume sandboxes, and attach persistent volumes.
 - **Batteries included:** secrets, preview URLs for exposed ports, templates built from Linux container images (any image with `/bin/sh`), and a terminal over WebSocket.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
-## Quick start
+## Run your first sandbox
+
+### 1. Install the SDK
+
+```bash
+npm i @platinum-dev/sdk      # TypeScript / JavaScript
+pip install platinum-sdk     # Python
+```
+
+### 2. Point it at your control plane
+
+Platinum is self-hosted: set up a control plane and one sandbox host first ([Self-hosting](#self-hosting)). Then create a key on the dashboard's **API Keys** tab:
+
+```bash
+export PT_API_URL=https://api.example.com
+export PT_TOKEN=<your API key>
+```
+
+### 3. Start a sandbox and run a command
+
+```ts
+import { Platinum } from '@platinum-dev/sdk';
+
+const pt = new Platinum();  // reads PT_API_URL and PT_TOKEN
+const sbx = await pt.sandboxes.create({}, { waitForRunning: true });
+const res = await sbx.exec(['uname', '-r']);
+console.log(res.stdout);  // the guest's own kernel
+```
+
+```python
+from platinum import Platinum
+
+sbx = Platinum().sandboxes.create(wait_for_running=True)
+print(sbx.exec(["uname", "-r"]).stdout)  # the guest's own kernel
+sbx.delete()
+```
+
+The rest of the walkthrough is TypeScript; every call has the same name in Python (`files.write`, `expose`, `fork`, `stop`, `resume`).
+
+### 4. Files and preview URLs
+
+```ts
+await sbx.files.write('/tmp/hello.txt', 'hello from a VM');
+console.log((await sbx.exec(['cat', '/tmp/hello.txt'])).stdout);
+
+// A server listening on port 3000 inside the sandbox gets a signed URL:
+const { url } = await sbx.expose(3000);
+```
+
+### 5. Fork, stop and resume
+
+```ts
+const child = await sbx.fork();   // a new sandbox booted from this one's disk
+await sbx.stop();                 // stopped, with its memory kept
+await sbx.resume();               // back where it left off
+
+await pt.sandboxes.delete(child.id);
+await sbx.delete();
+```
+
+### 6. CLI and MCP
+
+```bash
+npm i -g @platinum-dev/cli
+pt mcp init claude     # or cursor / windsurf
+```
+
+### 7. Read the docs
+
+[sandbox.platinum.dev](https://sandbox.platinum.dev) has a guide for every feature, in TypeScript and Python.
+
+## Self-hosting
 
 Platinum runs on two kinds of machine: a **control plane** (API, scheduler, Postgres), which runs in Docker, and one or more **sandbox hosts** (Ubuntu 24.04 with `/dev/kvm`), which are not containers. Running both on one machine is not supported.
 
@@ -25,7 +102,8 @@ Platinum runs on two kinds of machine: a **control plane** (API, scheduler, Post
 
 ```bash
 git clone https://github.com/kortix-ai/platinum.git && cd platinum/infra/compose
-./setup.sh --domain api.example.com --email you@example.com --version edge
+./setup.sh --domain api.example.com --email you@example.com \
+  --console-domain app.example.com --version edge
 docker compose up -d
 ```
 
@@ -40,34 +118,7 @@ curl -s -X POST "$PT_PUBLIC_API_URL/v1/admin/hosts/bootstrap-tokens" \
   -d '{"label":"host-1","region":"eu-west"}'
 ```
 
-**3. Create your first sandbox.** Sign in to the dashboard with the email you gave `setup.sh` (start it with `--console-domain`), create a key on the **API Keys** tab, and point the SDKs at your control plane:
-
-```bash
-export PT_API_URL=https://api.example.com
-export PT_TOKEN=<your API key>
-```
-
-**TypeScript** (`npm i @platinum-dev/sdk`)
-
-```ts
-import { Platinum } from '@platinum-dev/sdk';
-
-const sbx = await new Platinum().sandboxes.create({}, { waitForRunning: true });
-console.log((await sbx.exec(['uname', '-r'])).stdout);  // the guest's own kernel
-await sbx.delete();
-```
-
-**Python** (`pip install platinum-sdk`)
-
-```python
-from platinum import Platinum
-
-sbx = Platinum().sandboxes.create(wait_for_running=True)
-print(sbx.exec(["uname", "-r"]).stdout)  # the guest's own kernel
-sbx.delete()
-```
-
-**CLI** (`npm i -g @platinum-dev/cli`) and **MCP server** (`pt mcp init claude`, or `cursor` / `windsurf`) are also available.
+**3. Sign in** at `https://app.example.com` with the email you gave `setup.sh`, and create an API key.
 
 ## How it works
 
