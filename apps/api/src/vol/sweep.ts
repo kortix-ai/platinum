@@ -110,7 +110,7 @@ export interface SweepIO {
   readRecipe?(sha: string): Promise<Uint8Array | { packs: Uint8Array; chunks?: () => Uint8Array } | null>;
   /** Whether the org has (or had) format 2 volumes: only then are recipes and packs listed. */
   chunked?(): Promise<boolean>;
-  /** Packs the sweep deleted for good (the chunk catalog drops their rows). */
+  /** Packs the sweep quarantined, or deleted for good (the chunk catalog drops their rows). */
   forgetPacks?(shas: string[]): Promise<void>;
   /** Held inline metadata and pending blocks: live whatever the walk saw. Small. */
   held(): Promise<Iterable<string>>;
@@ -1588,6 +1588,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         const shard = prefixes[i]!;
         const sizes = new Map<string, number>();
         const justQuarantined = new Set<string>();
+        // Packs this shard quarantines or deletes from the trash: the
+        // catalog forgets them below.
+        const gonepacks: string[] = [];
         const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
           const tk = io.trashKey(c.kind, c.sha);
           await io.copy(c.key, tk);
@@ -1601,6 +1604,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           if (st) await io.del(c.key);
           justQuarantined.add(tk);
           counters.quarantined++;
+          if (c.kind === 'packs') gonepacks.push(c.sha);
         };
         const drain = async <T>(items: T[], fn: (x: T) => Promise<void>) => { if (items.length) { alive(); await eachLimit(items, par, fn); } };
         // Kinds are separate key prefixes with no state between them but the
@@ -1608,7 +1612,6 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // kinds run side by side: each kind's list, quarantine and trash
         // pass is the serial one, only the round trips overlap.
         const sizesOf = new Map<ObjKind, Map<string, number>>();
-        const gonepacks: string[] = [];
         await eachLimit(kinds, opts.kindParallel ?? 3, async (kind) => {
           const ks = new Map<string, number>();
           sizesOf.set(kind, ks);
@@ -1653,7 +1656,13 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           for (const [sha, size] of sizesOf.get(kind) ?? []) sizes.set(sha, kind === 'locs' ? (sizes.get(sha) ?? 0) + size : size);
         }
         // The catalog must not send a writer to a pack that is gone (a
-        // writer that finds one gone also drops its rows).
+        // writer that finds one gone also drops its rows), nor keep the
+        // rows of one in the trash: no retained recipe names it, and its
+        // rows would sit in the table until the trash is emptied, a window
+        // and a run later. A writer told of it meanwhile copies the whole
+        // pack back for the chunks it wants; forgotten, it stores them again.
+        // A pack a writer claimed while it was listed was not quarantined,
+        // and keeps its rows. Forgetting is a hint lost, never data.
         if (!opts.dryRun && gonepacks.length && io.forgetPacks) await io.forgetPacks(gonePacksOnce(gonepacks));
         // Billed bytes: each distinct live object's stored size, charged to the
         // volume that owns it (above).
