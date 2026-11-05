@@ -147,8 +147,6 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
             : `Small, powerful computers for AI agents.${life ? ` The credit is yours for ${life} once you claim it.` : ''}`}
         </p>
 
-        <Steps step={step} />
-
         <div className="pt-claim-act" aria-live="polite">
           {ended ? (
             <Message title="This offer has ended." body="You can still run sandboxes with credit you add yourself." dashboard />
@@ -198,20 +196,6 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
         </p>
       </div>
     </>
-  );
-}
-
-function Steps({ step }: { step: Step }) {
-  const at = step.kind === 'signed-out' || step.kind === 'loading' ? 0
-    : step.kind === 'unverified' ? 1
-    : step.kind === 'ready' ? 2 : 3;
-  const names = ['Account', 'Verify', 'Claim'];
-  return (
-    <ol aria-label="Steps" className="pt-claim-steps">
-      {names.map((n, i) => (
-        <li key={n} className={i < at ? 'is-done' : i === at ? 'is-now' : ''}><i aria-hidden="true" />{n}</li>
-      ))}
-    </ol>
   );
 }
 

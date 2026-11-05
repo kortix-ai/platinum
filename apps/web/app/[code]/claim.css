@@ -126,9 +126,6 @@
   align-items: end;
   width: 100%;
   gap: 2cqw;
-  padding-top: 4cqw;
-  border-top: 1px solid rgba(38, 38, 46, 0.42);
-  box-shadow: 0 -1px 0 rgba(255, 255, 255, 0);
   font: 500 3.6cqw/1.2 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -155,6 +152,12 @@
   to { opacity: 0.92; transform: translate(-50%, -50%) rotate(-7deg) scale(1); }
 }
 .pt-bar.is-struck { animation: pt-bar-thud 0.24s ease-out 0.14s; }
+/* the strike throws one fast flash of light across the metal */
+.pt-bar.is-struck::after { animation: pt-bar-flash 0.7s ease-out 0.16s 1 both; }
+@keyframes pt-bar-flash {
+  from { background-position: 140% 0; }
+  to { background-position: -40% 0; }
+}
 @keyframes pt-bar-thud {
   0%, 100% { translate: 0 0; }
   35% { translate: 0 3px; }
@@ -170,22 +173,7 @@
   white-space: nowrap;
 }
 .pt-claim-sub { margin: 18px 0 0; max-width: 42ch; font-size: 16px; line-height: 1.55; color: #b9b9c4; }
-.pt-claim-steps { display: flex; gap: 20px; list-style: none; padding: 0; margin: 30px 0 0; }
-.pt-claim-steps li {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font: 500 11px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: #6c6c77;
-}
-.pt-claim-steps i { width: 7px; height: 7px; border: 1px solid #6c6c77; display: block; }
-.pt-claim-steps li.is-now { color: #f4f4f7; }
-.pt-claim-steps li.is-now i { background: #a78bfa; border-color: #a78bfa; }
-.pt-claim-steps li.is-done { color: #a9a9b4; }
-.pt-claim-steps li.is-done i { background: #a9a9b4; border-color: #a9a9b4; }
-.pt-claim-act { width: 100%; min-height: 104px; margin-top: 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.pt-claim-act { width: 100%; min-height: 104px; margin-top: 28px; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
 .pt-claim-row { display: flex; flex-wrap: wrap; gap: 10px; }
 .pt-claim-note { font-size: 14px; line-height: 1.5; color: #b9b9c4; margin: 0; max-width: 46ch; }
 .pt-claim-note b { font-weight: 500; color: #f4f4f7; overflow-wrap: anywhere; }
@@ -201,9 +189,7 @@
   .pt-claim-copy { align-items: center; text-align: center; width: 100%; max-width: 440px; }
   .pt-claim-copy h1 { font-size: min(8.3vw, 44px); }
   .pt-claim-sub { font-size: 15px; margin-top: 12px; }
-  .pt-claim-steps { margin-top: 20px; gap: 16px; }
-  .pt-claim-steps li { font-size: 10px; letter-spacing: 0.12em; }
-  .pt-claim-act { align-items: center; min-height: 56px; margin-top: 16px; }
+  .pt-claim-act { align-items: center; min-height: 56px; margin-top: 20px; }
   .pt-claim-row { justify-content: center; width: 100%; }
   .pt-claim-row > * { flex: 1 1 0; text-align: center; justify-content: center; }
   .pt-claim-fine { margin-top: 18px; }
