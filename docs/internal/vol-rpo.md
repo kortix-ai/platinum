@@ -137,7 +137,7 @@ with a commit every 10 s, over 10 minutes.
 | 100 MB/s, no backpressure | – | 590 s (unbounded) | 2000 MB/s |
 | 30 MB/s | measured | past `T` (alerted): a bounded breach | ≥ 64 MiB/s, the floor |
 | 14 MB/s (index-bound) | measured | past `T` (alerted): a bounded breach | ≥ 64 MiB/s, the floor |
-| 100 MB/s | measured | 56.4 s | 97 MB/s |
+| 100 MB/s | measured | ~81 s once (the floor is ⅔ of the drain), then inside `T` | ≥ 64 MiB/s |
 | 1 GB/s | measured | 34.8 s | 1005 MB/s |
 | 200 MB/s | cold (128 MiB/s assumed) | 44.9 s | 204 MB/s |
 | 1 GB/s | cold | 29.9 s | 998 MB/s |
