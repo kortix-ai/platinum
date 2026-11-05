@@ -104,6 +104,17 @@ export const VOL_V_DRIVE_LOG_INLINE = 14;
  */
 export const VOL_V_FSYNC = 15;
 /**
+ * Hosts from this vol_v on acknowledge a format 2 save as fast as a format 1
+ * one at every size (vold chunkbehind.go, stagebehind.go): the changed blocks
+ * are made durable on the host's L1 and the regional cache, the commit
+ * acknowledges, and the chunk write (plan, catalog claims, packs, recipes)
+ * finishes behind the ack, bounded by L1's size rather than a fixed
+ * 1/4 GiB. Below it a save past that bound chunk-writes before it
+ * acknowledges, so a fork's mount is sent whole blocks instead
+ * (vol/mounts.ts explicitCommitMount).
+ */
+export const VOL_V_CHUNK_BEHIND = 16;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those

@@ -19,7 +19,7 @@ import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { captureMessage } from '../observability';
-import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
+import { VOL_V_ASYNC_INDEX, VOL_V_CHUNK_BEHIND, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { denseRecipesAllowed } from './denseRecipes';
 import { boolField } from './validate';
@@ -1649,8 +1649,11 @@ export type VolPolicy = {
    * for format 1. A host that predates it reads and writes whole blocks,
    * which a format 2 volume holds as well. A git-mode mount that is not a
    * single writer and whose volume is a fork (explicitCommitMount) is sent
-   * no format on a format 2 volume: it commits whole blocks on the fast
-   * path. A non-fork volume keeps the chunked commit.
+   * the format like any other while its host acknowledges a chunked save
+   * behind the ack at every size (vol_v >= VOL_V_CHUNK_BEHIND) and fast ack
+   * is on; otherwise it is sent no format and commits whole blocks on the
+   * fast path, which is how it saves on a host that cannot, or with fast ack
+   * off.
    */
   format?: number;
   /**
@@ -1725,7 +1728,13 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
   // A root disk of format 2 is told its format like a data volume is.
-  if (format >= VOL_FORMAT_CHUNKED && !(explicitCommit && format < VOL_FORMAT_PACKED)) {
+  // A fork's explicit-commit mount stores whole blocks only where a chunked
+  // save would not acknowledge as fast: a host below VOL_V_CHUNK_BEHIND, or
+  // fast ack off. Both hold, and it saves chunked behind the ack like any
+  // format 2 mount; whole blocks stay the fallback, so the control plane can
+  // be deployed ahead of the hosts, and the hosts rolled ahead of the flag.
+  const wholeBlocks = explicitCommit && format < VOL_FORMAT_PACKED && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
+  if (format >= VOL_FORMAT_CHUNKED && !wholeBlocks) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     // Idle-block write-behind stores whole blocks early, and a chunked
     // volume's sweep keeps a whole block live beside the recipe the commit
@@ -1790,13 +1799,15 @@ export function singleWriterMount(row: { mountPath: string; readOnly: boolean; s
  * A writable whole-volume mount of a forked git-mode volume that is not a
  * single writer (a forked build cache, a sticky disk): its changes move only by an
  * explicit commit, are never merged, and most such copies are thrown away.
- * Its commits want the host's fast path, not chunk deduplication. A volume
- * that is not a fork (a workspace) is not covered: its commits stay chunked,
- * which is where deduplication pays. On a
- * format 2 volume it is sent no `format`, so the host stores its changed
- * blocks whole (inline metadata, write-behind) as it does for format 1,
- * reads the volume's recipes as it reads any block it does not find whole,
- * and the volume stays format 2: GC reaches whole blocks and recipes alike.
+ * Its commits want the host's fast ack. A volume that is not a fork (a
+ * workspace) is not covered: its commits stay chunked, which is where
+ * deduplication pays. On a format 2 volume such a mount is chunked behind the
+ * ack like any other once its host is at VOL_V_CHUNK_BEHIND and fast ack is
+ * on; until then (mountPolicy) it is sent no `format`, so the host stores its
+ * changed blocks whole (inline metadata, write-behind) as it does for format
+ * 1, reads the volume's recipes as it reads any block it does not find
+ * whole, and the volume stays format 2: GC reaches whole blocks and recipes
+ * alike.
  */
 export function explicitCommitMount(row: { mountPath: string; readOnly: boolean; subPath: string }, syncMode: string | null | undefined, singleWriter: boolean, fork = false): boolean {
   return fork && syncMode === 'git' && !singleWriter && !row.readOnly && !row.subPath && row.mountPath !== '/';

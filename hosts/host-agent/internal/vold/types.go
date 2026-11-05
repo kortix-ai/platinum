@@ -264,7 +264,12 @@ const (
 // with a commit marker before each submit, and a fresh open replays the
 // generation VolMount.Replay names (flushchain.go, replay.go); the control
 // plane sends durability peer and Replay only to hosts at 15 (VOL_V_FSYNC).
-const VolCapability = 15
+// 16: a format 2 save is acknowledged ahead of its chunk write at every size
+// (chunkbehind.go, stagebehind.go: the unsaved bound follows L1's size, a
+// commit past it puts what fits behind the ack, idle blocks are staged ahead);
+// the control plane sends a fork's explicit-commit mount the format 2 policy,
+// where it sends whole blocks to a host below 16 (VOL_V_CHUNK_BEHIND).
+const VolCapability = 16
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
