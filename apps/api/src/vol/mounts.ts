@@ -21,6 +21,7 @@ import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from
 import { captureMessage } from '../observability';
 import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
+import { denseRecipesAllowed } from './denseRecipes';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
@@ -1653,6 +1654,12 @@ export type VolPolicy = {
    */
   format?: number;
   /**
+   * A format 2 mount may cut git packs into recipes above 4096 spans (vol/denseRecipes.ts).
+   * Sent only while every host that can mount volumes advertises volRecipeSpansV, since a
+   * host without the reader rejects such a recipe. A host that predates it ignores the field.
+   */
+  denseRecipes?: boolean;
+  /**
    * ptxp-v2 P1 (VOL_V_ASYNC_INDEX): a single-writer mount commits without
    * its file index; the host reports it afterwards (hostApi hostCommitIndexed).
    */
@@ -1730,6 +1737,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     // packs with locators, and keeps neither.
     policy.writeBehind = false;
     if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
+    else if (denseRecipesAllowed()) policy.denseRecipes = true;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).

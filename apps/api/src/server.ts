@@ -80,6 +80,7 @@ import { webhooksRoute } from './api/webhooks';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startSeqPump } from './vol/seqPump';
+import { startDenseRecipeGate } from './vol/denseRecipes';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
@@ -3179,6 +3180,7 @@ if (warmPath) {
 }
 applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
 setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
+if (import.meta.main) startDenseRecipeGate();
 // A key revoked or a member removed on ANOTHER control-plane process (the other
 // blue-green colour, the other region) leaves this process's auth cache within
 // about a second rather than at its 30 s TTL. Runs on every process, leader or
