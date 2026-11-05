@@ -45,7 +45,7 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     // ::float8: an untyped bind of a fractional ratio (1.3) is inferred as the
     // integer column's type and 500s every create (cpuAllocRatio.float8.test.ts).
-    [/cpu_total \* \$\{cpuAllocRatio\(\)\}::float8 - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
+    [/cpu_total \* \$\{cpuAllocRatioSql\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio (per pool)'],
     // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
     // with empty parens broke the moment the incoming sandbox started being
     // sized instead of charged a flat constant — the guard was still wired in.

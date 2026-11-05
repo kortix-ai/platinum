@@ -25,7 +25,8 @@ import { join } from 'node:path';
 const SRC = import.meta.dir;
 
 // `cpu_total * ${…}` in raw SQL, or `${hosts.cpuTotal} * ${…}` in drizzle sql``.
-const SITE = /cpu_?[Tt]otal\}?\s*\*\s*(\$\{[^}]+\})(::float8)?/g;
+// `${cpuAllocRatioSql(…)}` counts as cast: the fragment renders its own ::float8.
+const SITE = /cpu_?[Tt]otal\}?\s*\*\s*(\$\{cpuAllocRatioSql\(|\$\{[^}]+\})(::float8)?/g;
 
 function sites() {
   const out: { file: string; line: number; expr: string; cast: boolean }[] = [];
@@ -37,7 +38,7 @@ function sites() {
       const lines = readFileSync(p, 'utf8').split('\n');
       lines.forEach((l, i) => {
         for (const m of l.matchAll(SITE)) {
-          out.push({ file: p.slice(SRC.length + 1), line: i + 1, expr: m[1], cast: !!m[2] });
+          out.push({ file: p.slice(SRC.length + 1), line: i + 1, expr: m[1], cast: !!m[2] || m[1].startsWith('${cpuAllocRatioSql(') });
         }
       });
     }

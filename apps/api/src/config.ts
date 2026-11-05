@@ -344,22 +344,41 @@ export function validateOrgOverrides(v: unknown): string | null {
  */
 export const POOL_RAM_RATIO_MIN = 0.5;
 export const POOL_RAM_RATIO_MAX = 4.0;
-export function validatePoolRamRatios(v: unknown): string | null {
-  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
-    return `must be an OBJECT keyed by pool name, got ${j(v)}`;
-  }
-  for (const [pool, ratio] of Object.entries(v as Record<string, unknown>)) {
-    const at = `ram_alloc_ratio_by_pool[${JSON.stringify(pool)}]`;
-    if (pool === 'general') return `${at}: the general fleet uses overcommit.ram_alloc_ratio; it cannot be overridden here`;
-    // Same rule as hostPools.ts POOL_NAME_RE (not imported: config.ts sits under
-    // everything, and a pool name the scheduler can never match is a typo).
-    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(pool)) return `${at}: a pool name is 1-32 of [a-z0-9-], starting with a letter or digit`;
-    if (!isFinNum(ratio)) return `${at} must be a finite number, got ${j(ratio)}`;
-    if (ratio < POOL_RAM_RATIO_MIN || ratio > POOL_RAM_RATIO_MAX) {
-      return `${at} must be in [${POOL_RAM_RATIO_MIN}, ${POOL_RAM_RATIO_MAX}], got ${ratio}`;
+export const validatePoolRamRatios = poolRatioValidator('ram_alloc_ratio_by_pool', 'overcommit.ram_alloc_ratio', POOL_RAM_RATIO_MIN, POOL_RAM_RATIO_MAX);
+
+/**
+ * overcommit.cpu_alloc_ratio_by_pool — the CPU twin of the key above: a CPU
+ * allocation ratio per DEDICATED host pool ({"fast": 2}). A listed pool's hosts
+ * offer cpu_total × that ratio vCPUs instead of overcommit.cpu_alloc_ratio.
+ *
+ * Why a pool needs its own: the global ratio is sized for a fleet whose guests
+ * mostly idle. A CI pool is the opposite, a wave of runners boots together and
+ * compiles together, so a ratio that is safe fleet-wide pins a CI host. The
+ * measured refuse (overcommit.host_cpu_refuse_pct) only stops NEW placement once
+ * the 5 s heartbeat reports the load, which a burst of creates outruns; the
+ * accounting ceiling is the lever that holds before the load shows. Same bounds
+ * as the global key, and 'general' is refused for the same reason as RAM.
+ */
+export const POOL_CPU_RATIO_MIN = 1;
+export const POOL_CPU_RATIO_MAX = 16;
+export const validatePoolCpuRatios = poolRatioValidator('cpu_alloc_ratio_by_pool', 'overcommit.cpu_alloc_ratio', POOL_CPU_RATIO_MIN, POOL_CPU_RATIO_MAX);
+
+function poolRatioValidator(name: string, globalKey: string, min: number, max: number) {
+  return (v: unknown): string | null => {
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+      return `must be an OBJECT keyed by pool name, got ${j(v)}`;
     }
-  }
-  return null;
+    for (const [pool, ratio] of Object.entries(v as Record<string, unknown>)) {
+      const at = `${name}[${JSON.stringify(pool)}]`;
+      if (pool === 'general') return `${at}: the general fleet uses ${globalKey}; it cannot be overridden here`;
+      // Same rule as hostPools.ts POOL_NAME_RE (not imported: config.ts sits under
+      // everything, and a pool name the scheduler can never match is a typo).
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(pool)) return `${at}: a pool name is 1-32 of [a-z0-9-], starting with a letter or digit`;
+      if (!isFinNum(ratio)) return `${at} must be a finite number, got ${j(ratio)}`;
+      if (ratio < min || ratio > max) return `${at} must be in [${min}, ${max}], got ${ratio}`;
+    }
+    return null;
+  };
 }
 
 export function validateTierLadder(v: unknown): string | null {
@@ -680,6 +699,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // in scheduler.ts) to leave headroom; existing-host paths (start/resume/resize/
   // clone/fork) keep the strict raw ceiling.
   'overcommit.cpu_alloc_ratio': { type: 'number', default: 1.0, min: 1, max: 16, category: 'overcommit', description: 'CPU allocation overcommit ratio — host allocatable vCPUs = cpu_total × this. 1.0 = strict 1:1. The measured cpu_used_pct guard is the safety backstop.' },
+  'overcommit.cpu_alloc_ratio_by_pool': { type: 'json', default: {}, validate: validatePoolCpuRatios, category: 'overcommit', description: 'CPU allocation ratio per dedicated host pool, e.g. {"fast": 2}: hosts in a listed pool offer cpu_total × that ratio vCPUs instead of overcommit.cpu_alloc_ratio. Each value 1-16; "general" is not allowed (it uses overcommit.cpu_alloc_ratio). Pools not listed use the global ratio. Meant for pools whose guests are busy at the same time (CI runners), where the global ratio oversells real cores. host_cpu_refuse_pct still refuses placement on any host whose MEASURED CPU is high.' },
   // RAM allocation RESERVE ratio (the mirror image of cpu_alloc_ratio: that one
   // scales capacity UP, this one scales it DOWN). Hosts advertise raw
   // /proc/meminfo MemTotal (host-agent hostCapacity), which sets aside nothing
@@ -1267,6 +1287,7 @@ export const K = {
   RAM_REFUSE_PCT:   'overcommit.host_ram_refuse_pct',
   VM_SLICE_REFUSE_PCT: 'overcommit.vm_slice_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
+  CPU_ALLOC_RATIO_BY_POOL: 'overcommit.cpu_alloc_ratio_by_pool',
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   RAM_ALLOC_RATIO_BY_POOL: 'overcommit.ram_alloc_ratio_by_pool',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',

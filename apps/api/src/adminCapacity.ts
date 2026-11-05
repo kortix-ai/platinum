@@ -13,12 +13,13 @@ type Host = {
 // a burst. Advisory: it only changes the recommendation, and 0 (the default,
 // placement.warm_spare_hosts) leaves it exactly as before. Nothing here buys or
 // provisions a server.
-// `ramRatio` is one number for the whole fleet, or per host (a dedicated pool can
-// carry its own, overcommit.ram_alloc_ratio_by_pool → scheduler.ramAllocRatioFor).
-export function allocationHeadroom<H extends Host>(hosts: H[], ramRatio: number | ((h: H) => number), cpuRatio: number, ramMb: number, cpu: number, warmSpares = 0) {
+// `ramRatio` / `cpuRatio` are one number for the whole fleet, or per host (a
+// dedicated pool can carry its own: overcommit.ram_alloc_ratio_by_pool →
+// scheduler.ramAllocRatioFor, overcommit.cpu_alloc_ratio_by_pool → cpuAllocRatioFor).
+export function allocationHeadroom<H extends Host>(hosts: H[], ramRatio: number | ((h: H) => number), cpuRatio: number | ((h: H) => number), ramMb: number, cpu: number, warmSpares = 0) {
   const inventory = hosts.map(h => {
     const ram_limit_mb = h.ram_total_mb * (typeof ramRatio === 'function' ? ramRatio(h) : ramRatio);
-    const cpu_limit = h.cpu_total * cpuRatio;
+    const cpu_limit = h.cpu_total * (typeof cpuRatio === 'function' ? cpuRatio(h) : cpuRatio);
     const slots = (ram: number, cores: number) => ramMb > 0 && cpu > 0
       ? Math.max(0, Math.min(Math.floor(ram / ramMb), Math.floor(cores / cpu))) : 0;
     return {

@@ -15,7 +15,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, orgTierName, tierPoolCap } from './config';
-import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
+import { cpuAllocRatioFor, ramAllocRatioFor } from './scheduler';
 import { publicRegionForDatacenter } from './regions';
 import {
   computeCapacityPlan, DEFAULT_PLAN_PARAMS,
@@ -165,7 +165,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       denials1h: denials.get(id) ?? 0,
     };
   });
-  const params = { ...DEFAULT_PLAN_PARAMS, fleetSharePct: cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT), ramRatioFor: ramAllocRatioFor, cpuRatio: cpuAllocRatio() };
+  const params = { ...DEFAULT_PLAN_PARAMS, fleetSharePct: cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT), ramRatioFor: ramAllocRatioFor, cpuRatioFor: cpuAllocRatioFor };
   const regions = [...new Set([...hosts.map((h) => h.region), ...samples.map((s) => s.region)])].sort();
   const signupPool = { cpu: tierPoolCap(null, 'maxTotalCpu'), ramMb: tierPoolCap(null, 'maxTotalRamMb'), diskGb: tierPoolCap(null, 'maxTotalDiskGb') };
   return regions.map((region) => computeCapacityPlan({
