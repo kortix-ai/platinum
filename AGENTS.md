@@ -27,6 +27,11 @@ feature branch -> pull request -> main -> staging -> prod
 - Promotions are fast-forward only. Do not force-push or rewrite release lines.
 - Roll back with a new revert on `main`, then promote that revert through both
   downstream lanes.
+- A commit reaches `prod` only with its release proof, on that exact commit:
+  the pre-prod gate's commit status `preprod-gate` is `success` (the dynamic
+  tests and latency on the load lane) and its staging `deploy-cp` run succeeded
+  (the blocking test suite). `promote-prod.yml` refuses anything else. Do not
+  try to get around a refusal; gate the commit.
 - A green promotion means its exact downstream deployment passed. Do not claim
   an environment is live from branch state alone.
 
