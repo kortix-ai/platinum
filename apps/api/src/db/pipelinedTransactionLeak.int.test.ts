@@ -86,7 +86,7 @@ dbTest('a committing batch that succeeds sends no ROLLBACK behind its COMMIT and
   const db = drizzle(withPreparedStatements(pg, true));
   try {
     for (let i = 1; i <= 3; i++) await pipelinedTransaction(db, (tx) => tx.send([ins(i)], { commit: true }));
-    expect(await within(pg`SELECT 1 AS one`, 2000)).toEqual([{ one: 1 }]);
+    expect([...(await within(pg`SELECT 1 AS one`, 2000))]).toEqual([{ one: 1 }]);
   } finally {
     await pg.end({ timeout: 0 }).catch(() => {});
   }
