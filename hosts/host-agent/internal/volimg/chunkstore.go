@@ -339,7 +339,7 @@ func (s *S3Store) ReadChunks(ctx context.Context, org string, refs []ChunkRef) (
 	if len(miss) > 0 {
 		ranges := planReads(miss)
 		got := make([]map[frameKey][]byte, len(ranges))
-		g, gctx := newGroup(ctx, 8)
+		g, gctx := newGroup(ctx, readWidth)
 		for i, pr := range ranges {
 			g.Go(func() error {
 				m, err := s.readPackRangeOpt(gctx, org, pr, miss, restoreAllowed(gctx))

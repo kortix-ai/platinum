@@ -489,10 +489,18 @@ type packRange struct {
 }
 
 // Coalescing bounds for chunk reads: frames of one pack closer than
-// coalesceGap are read in one request, up to coalesceMax bytes.
-const (
-	coalesceGap = 64 << 10
-	coalesceMax = 4 << 20
+// coalesceGap are read in one request, up to coalesceMax bytes. A gap is
+// worth reading through when its bytes cost less than a request's first-byte
+// wait (about 8 ms, or roughly 1 MiB at one stream's rate), so the gap is
+// well under that, and a range is large enough that the request's wait is a
+// small part of its time yet small enough that a batch still spreads over
+// many streams. They are variables only so a benchmark can sweep them.
+var (
+	coalesceGap uint64 = 512 << 10
+	coalesceMax uint64 = 12 << 20
+	// readWidth bounds the ranged GETs one ReadChunks has in flight. The
+	// store's request budget (fairSem) still bounds the host as a whole.
+	readWidth = 32
 )
 
 // planReads groups refs into ranged reads, pack by pack.
