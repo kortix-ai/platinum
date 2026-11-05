@@ -26,12 +26,6 @@ Platinum runs AI-generated and other untrusted code in sandboxes on hardware you
 - **Secrets:** stored encrypted. The host adds them to outbound HTTPS requests for hosts you allow, so the sandbox never sees the value.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
-### What Platinum isn't
-
-- **Not a container runtime.** Sandboxes don't share a kernel with each other or with the host; every one is a VM.
-- **Not a single-machine tool.** It is a control plane plus one or more Linux sandbox hosts. Running both on one machine is not supported.
-- **Not Kubernetes-based.** The control plane is one service plus Postgres, and each host runs a single agent.
-
 ## Run your first sandbox
 
 ### 1. Install the SDK
