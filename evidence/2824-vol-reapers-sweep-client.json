@@ -3,16 +3,25 @@
  "feature": "vol-reapers-sweep-client",
  "pr": 2824,
  "commit": "c18d721a3b37ef6811b367ee1e00b47ab274909e",
- "claim": "The reapers' drive-log compaction and late-index read leave the shared request pool for the sweep client: both waited on platinum-cp-PID on main, platinum-cp-sweep-PID here.",
+ "claim": "The reapers' late-index read (460 ms cold) and drive-log compaction leave the shared request pool for the sweep client: on main both ran as platinum-cp-PID, here as platinum-cp-sweep-PID.",
  "metrics": [
   {
-   "name": "prod: reaper statements on the request pool (before only)",
-   "unit": "count/h",
-   "before": 13,
-   "n": 13,
+   "name": "prod: late-index read own execution, cold",
+   "unit": "ms",
+   "before": 460,
+   "n": 1,
    "where": "prod",
-   "window": "2026-11-05T12:00Z/2026-11-05T13:00Z",
-   "source": "CP journal [db.background.slow] on the request pool: 9 late-index reads 1.7-2.0 s, 4 drive-log DELETE batches 1.8-3.0 s"
+   "window": "2026-11-05T13:10Z/2026-11-05T13:12Z",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) on prod: 892 pages read for 0 rows; 3.8 ms warm"
+  },
+  {
+   "name": "prod: reaper statements logged on the request pool, 3 h (before only; mostly queue time)",
+   "unit": "count",
+   "before": 37,
+   "n": 37,
+   "where": "prod",
+   "window": "2026-11-05T10:10Z/2026-11-05T13:10Z",
+   "source": "CP journal [db.background.slow] request-pool lines for these two statements, 1.0-4.0 s each, against 4-12 ms warm execution: the rest is queueing on a saturated pool"
   }
  ],
  "tests": [
