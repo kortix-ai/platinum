@@ -25,6 +25,10 @@ type pinL2 struct {
 	extends  map[string]int
 	unpinErr bool
 	legacy   bool
+	// batches are the sizes of the batch extend requests, singles the
+	// count of one-block extends.
+	batches []int
+	singles int
 }
 
 func newPinL2() *pinL2 {
@@ -38,6 +42,40 @@ func (l *pinL2) PinCapsFor(string) (bool, bool) {
 }
 
 func (l *pinL2) ExtendPin(ctx context.Context, key string, until time.Time) error {
+	l.pmu.Lock()
+	l.singles++
+	l.pmu.Unlock()
+	return l.extendOne(ctx, key, until)
+}
+
+// ExtendPins is the batch extend: the blocks not extended, with why.
+func (l *pinL2) ExtendPins(ctx context.Context, keys []string, until time.Time) map[string]error {
+	l.pmu.Lock()
+	l.batches = append(l.batches, len(keys))
+	l.pmu.Unlock()
+	var failed map[string]error
+	for _, k := range keys {
+		if err := l.extendOne(ctx, k, until); err != nil {
+			if failed == nil {
+				failed = map[string]error{}
+			}
+			failed[k] = err
+		}
+	}
+	return failed
+}
+
+// restart is a node restart: its blocks and its pins are gone.
+func (l *pinL2) restart() {
+	l.mu.Lock()
+	l.m = map[string][]byte{}
+	l.mu.Unlock()
+	l.pmu.Lock()
+	l.pins = map[string]time.Time{}
+	l.pmu.Unlock()
+}
+
+func (l *pinL2) extendOne(ctx context.Context, key string, until time.Time) error {
 	l.pmu.Lock()
 	defer l.pmu.Unlock()
 	if l.legacy {
@@ -422,6 +460,9 @@ func TestRefreshExtendsAndRewritesOnlyWhatTheNodeLost(t *testing.T) {
 	if len(l2.extends) != 32 || l2.pinPuts[regionalcache.VolKey("org", lost)] != 2 {
 		t.Errorf("extended %d, the lost block written %d times", len(l2.extends), l2.pinPuts[regionalcache.VolKey("org", lost)])
 	}
+	if len(l2.batches) != 1 || l2.batches[0] != 33 || l2.singles != 0 {
+		t.Errorf("extend requests: batches %v, %d single; want one batch of the 33 staged blocks", l2.batches, l2.singles)
+	}
 	l2.legacy = true
 	l2.pmu.Unlock()
 	puts := func() int {
@@ -533,9 +574,16 @@ func TestBehindPinsAgainBeforeItsLastTry(t *testing.T) {
 	l2.pmu.Lock()
 	defer l2.pmu.Unlock()
 	for _, sha := range pending {
-		if n := l2.pinPuts[regionalcache.VolKey("org", sha)]; n != 3 {
-			t.Fatalf("block %s pinned %d times, want the ack's, the last try's and the fallback's", sha, n)
+		key := regionalcache.VolKey("org", sha)
+		if n := l2.pinPuts[key]; n != 1 {
+			t.Fatalf("block %s written %d times, want the ack's only: the node still had it", sha, n)
 		}
+		if n := l2.extends[key]; n != 2 {
+			t.Fatalf("block %s pin extended %d times, want the last try's and the fallback's", sha, n)
+		}
+	}
+	if len(l2.batches) != 2 || l2.singles != 0 {
+		t.Fatalf("extend requests: batches %v, %d single; want one batch per pass", l2.batches, l2.singles)
 	}
 }
 
@@ -589,5 +637,159 @@ func TestStageKeepsTheGCMargin(t *testing.T) {
 	if sum := stageTakeMax + time.Duration(behindTries)*behindTryCap + volimg.PackTrustedFor; sum >= gcTrashFloor {
 		t.Fatalf("a seed of up to %s, %d tries of %s and a pack trusted for %s make %s, not inside the %s trash window",
 			stageTakeMax, behindTries, behindTryCap, volimg.PackTrustedFor, sum, gcTrashFloor)
+	}
+}
+
+// The L2 pins of a running job are extended every few minutes, so a node
+// that restarted mid-job (forgetting its pins and blocks) is told again soon:
+// the blocks it lost are written to it again, pinned, long before the job's
+// last try.
+func TestRunningBehindJobReextendsItsPins(t *testing.T) {
+	old := behindRepinEvery
+	behindRepinEvery = 20 * time.Millisecond
+	t.Cleanup(func() { behindRepinEvery = old })
+	const size = 8 * BlockSize
+	ctx := context.Background()
+	r := newBehindRig(t, size)
+	l2 := newPinL2()
+	r.m.d.cfg.L2 = l2
+	r.m.d.l2 = newL2Tier(r.m.d.ctx, l2)
+	if err := r.m.writeAt(ctx, behindTextBytes(rand.New(rand.NewSource(71)), 3*BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, r.m)
+	r.ch.hold(e.commitID) // the job waits for the test, running
+	if _, err := r.m.commitEpoch(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	pending := r.cp.reqs[0].PendingBlocks
+	if len(pending) != 3 {
+		t.Fatalf("pending %d", len(pending))
+	}
+	// The passes extend the pins of the blocks the node has.
+	eventually(t, "a periodic extend of every pending block", func() bool {
+		l2.pmu.Lock()
+		defer l2.pmu.Unlock()
+		for _, sha := range pending {
+			if l2.extends[regionalcache.VolKey("org", sha)] < 2 {
+				return false
+			}
+		}
+		return true
+	})
+	l2.pmu.Lock()
+	puts := 0
+	for _, n := range l2.pinPuts {
+		puts += n
+	}
+	if len(l2.batches) == 0 || l2.singles != 0 || puts != 3 {
+		t.Fatalf("batches %v, %d single extends, %d pinned writes: want batches only and no write while the node has the blocks", l2.batches, l2.singles, puts)
+	}
+	l2.pmu.Unlock()
+
+	// The node restarts: its pins and blocks are gone. The next pass writes
+	// the blocks again, pinned.
+	l2.restart()
+	eventually(t, "the blocks pinned again after the node restart", func() bool {
+		for _, sha := range pending {
+			if _, ok := l2.pinned("org", sha); !ok {
+				return false
+			}
+		}
+		return true
+	})
+	// The job ends: the passes stop, and none pins a block after the job's
+	// pins were released.
+	r.ch.letGo()
+	r.waitIdle(t)
+	l2.pmu.Lock()
+	before := len(l2.batches)
+	l2.pmu.Unlock()
+	time.Sleep(10 * behindRepinEvery)
+	l2.pmu.Lock()
+	defer l2.pmu.Unlock()
+	if len(l2.batches) != before {
+		t.Fatalf("%d extend requests after the job ended", len(l2.batches)-before)
+	}
+}
+
+// A node that cannot extend is left alone by the periodic pass (it would be
+// a full rewrite every few minutes).
+func TestPeriodicRepinSkipsANodeThatCannotExtend(t *testing.T) {
+	old := behindRepinEvery
+	behindRepinEvery = 10 * time.Millisecond
+	t.Cleanup(func() { behindRepinEvery = old })
+	ctx := context.Background()
+	r := newBehindRig(t, 8*BlockSize)
+	l2 := newPinL2()
+	r.m.d.cfg.L2 = l2
+	r.m.d.l2 = newL2Tier(r.m.d.ctx, l2)
+	if err := r.m.writeAt(ctx, behindTextBytes(rand.New(rand.NewSource(72)), 2*BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, r.m)
+	r.ch.hold(e.commitID)
+	if _, err := r.m.commitEpoch(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	l2.pmu.Lock()
+	l2.legacy = true
+	l2.pmu.Unlock()
+	eventually(t, "periodic passes on a legacy node", func() bool {
+		l2.pmu.Lock()
+		defer l2.pmu.Unlock()
+		return len(l2.batches) >= 3
+	})
+	l2.pmu.Lock()
+	puts := 0
+	for _, n := range l2.pinPuts {
+		puts += n
+	}
+	l2.pmu.Unlock()
+	if puts != 2 {
+		t.Fatalf("%d pinned writes: the periodic pass rewrote blocks on a node that cannot extend", puts)
+	}
+	r.ch.letGo()
+	r.waitIdle(t)
+}
+
+// singlePinL2 is a node client of the previous build: it extends one block
+// at a time and has no batch call.
+type singlePinL2 struct {
+	memL2
+	n *pinL2
+}
+
+func (l *singlePinL2) PinCapsFor(k string) (bool, bool) { return l.n.PinCapsFor(k) }
+func (l *singlePinL2) ExtendPin(ctx context.Context, k string, u time.Time) error {
+	return l.n.ExtendPin(ctx, k, u)
+}
+func (l *singlePinL2) PutPinned(ctx context.Context, k string, b []byte, u time.Time) (string, error) {
+	return l.n.PutPinned(ctx, k, b, u)
+}
+func (l *singlePinL2) Unpin(ctx context.Context, k string) error { return l.n.Unpin(ctx, k) }
+
+// An L2 client without a batch call is extended block by block: the same
+// result, one request each.
+func TestExtendPinsFallsBackToSingles(t *testing.T) {
+	n := newPinL2()
+	tier := newL2Tier(context.Background(), &singlePinL2{n: n})
+	var shas []string
+	for i := 0; i < 5; i++ {
+		raw := behindTextBytes(rand.New(rand.NewSource(int64(80+i))), BlockSize)
+		sha := sum(raw).String()
+		shas = append(shas, sha)
+		if i < 4 { // the fifth is one the node never had
+			if _, err := n.PutPinned(context.Background(), regionalcache.VolKey("org", sha), raw, time.Now().Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	failed := tier.extendPins(context.Background(), "org", shas, time.Now().Add(time.Hour))
+	if len(failed) != 1 || !errors.Is(failed[shas[4]], regionalcache.ErrMiss) {
+		t.Fatalf("failed %v, want only the last block, a miss", failed)
+	}
+	if n.singles != 5 || len(n.batches) != 0 {
+		t.Fatalf("%d single extends and batches %v", n.singles, n.batches)
 	}
 }

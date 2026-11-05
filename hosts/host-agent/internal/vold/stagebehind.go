@@ -408,6 +408,9 @@ func (m *Mount) takeStaged(blocks []behindBlock) (nodes map[string]string, recip
 	return nodes, recipes
 }
 
+// stageExtendBatch is how many staged blocks one extend request names.
+const stageExtendBatch = 1024
+
 // refreshStaged pins the mount's staged blocks on the L2 again before they
 // stop being fresh, for up to stageTakeMax after they were staged.
 func (w *writeBehind) refreshStaged(m *Mount) {
@@ -425,49 +428,81 @@ func (w *writeBehind) refreshStaged(m *Mount) {
 		return
 	}
 	org := m.org()
-	var wg sync.WaitGroup
+	now := time.Now()
+	until := stageUntil(now)
+	// settle ends one stage's refresh: ok moves its freshness (and the node
+	// that holds it); legacy marks a node that cannot extend.
+	settle := func(p *stagePin, ok, legacy bool, node string) {
+		s.mu.Lock()
+		p.refreshing = false
+		p.legacy = p.legacy || legacy
+		if ok {
+			p.at, p.node = now, node
+		}
+		gone := s.pins[p.key] != p // let go meanwhile (a take skips a stage being refreshed)
+		s.mu.Unlock()
+		if ok && gone {
+			m.d.releaseStrayL2(org, p.key, until)
+		}
+	}
+	// No write: the node extends this host's pin of the blocks it has, a
+	// batch to a request. One it lost (a holder node, so a pin of ours) is
+	// written again; a node that stopped extending leaves the stage to go
+	// stale; one not reached is tried again on the next pass.
+	var batch []*stagePin
 	for _, p := range todo {
+		if m.d.stageCaps(org, p.key) {
+			batch = append(batch, p)
+		} else {
+			settle(p, false, true, "")
+		}
+	}
+	var wg sync.WaitGroup
+	for len(batch) > 0 {
+		n := min(len(batch), stageExtendBatch)
+		group := batch[:n]
+		batch = batch[n:]
+		shas := make([]string, len(group))
+		for i, p := range group {
+			shas[i] = p.key
+		}
 		w.sem <- struct{}{}
-		wg.Add(1)
-		go func(p *stagePin) {
-			defer wg.Done()
-			defer func() { <-w.sem }()
-			ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), 5*time.Second)
-			defer cancel()
-			now := time.Now()
-			until := stageUntil(now)
-			s.mu.Lock()
-			node := p.node
-			s.mu.Unlock()
-			// No write: the node extends this host's pin of the block it
-			// has. One it lost (a holder node, so a pin of ours) is written
-			// again; a node that stopped extending leaves the stage to go
-			// stale; one not reached is tried again on the next pass.
-			ok, legacy := false, !m.d.stageCaps(org, p.key)
-			if !legacy {
-				err := m.d.l2.extendPin(ctx, org, p.key, until)
-				ok = err == nil
-				legacy = errors.Is(err, regionalcache.ErrUnsupported)
-				if errors.Is(err, regionalcache.ErrMiss) {
+		ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), 10*time.Second)
+		failed := m.d.l2.extendPins(ctx, org, shas, until)
+		cancel()
+		<-w.sem
+		for _, p := range group {
+			err := failed[p.key]
+			switch {
+			case err == nil:
+				s.mu.Lock()
+				node := p.node
+				s.mu.Unlock()
+				settle(p, true, false, node)
+			case errors.Is(err, regionalcache.ErrMiss):
+				w.sem <- struct{}{}
+				wg.Add(1)
+				go func(p *stagePin) {
+					defer wg.Done()
+					defer func() { <-w.sem }()
+					ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), 5*time.Second)
+					defer cancel()
+					s.mu.Lock()
+					node := p.node
+					s.mu.Unlock()
+					ok := false
 					buf := make([]byte, BlockSize)
 					if _, err := m.d.l1.ReadAt(ctx, org, p.key, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err == nil {
-						node, err = m.d.l2.putPinned(ctx, org, p.key, buf, until)
-						ok = err == nil
+						var perr error
+						node, perr = m.d.l2.putPinned(ctx, org, p.key, buf, until)
+						ok = perr == nil
 					}
-				}
+					settle(p, ok, false, node)
+				}(p)
+			default:
+				settle(p, false, errors.Is(err, regionalcache.ErrUnsupported), "")
 			}
-			s.mu.Lock()
-			p.refreshing = false
-			p.legacy = p.legacy || legacy
-			if ok {
-				p.at, p.node = now, node
-			}
-			gone := s.pins[p.key] != p // let go meanwhile (a take skips a stage being refreshed)
-			s.mu.Unlock()
-			if ok && gone {
-				m.d.releaseStrayL2(org, p.key, until)
-			}
-		}(p)
+		}
 	}
 	wg.Wait()
 }

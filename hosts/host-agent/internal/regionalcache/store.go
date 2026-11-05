@@ -250,7 +250,11 @@ type Store struct {
 	// skips a block any holder still pins. In memory only: a node restart
 	// forgets them, and the writer's L1 still holds a pinned copy of every
 	// one.
-	pins             map[string]map[string]time.Time
+	pins map[string]map[string]time.Time
+	// pinEntries is the number of holder entries across pins, bounded by
+	// pinEntryLimit: the table of objects is bounded, and each holds up to
+	// maxPinHolders entries, which alone would not bound the memory.
+	pinEntries       int
 	used             int64
 	reserved         int64
 	physicalReserved int64
@@ -1374,6 +1378,15 @@ var ErrTooManyPins = errors.New("regional cache: too many pinned objects")
 // maxPinHolders bounds the holders of one pinned object.
 const maxPinHolders = 64
 
+// pinEntriesPerPin bounds the holder entries of the whole table to this
+// many per pinnable object (pinEntryLimit): a handful of hosts pin one
+// block, and the bound keeps a flood of holders from growing the table to
+// maxPinHolders per object.
+const pinEntriesPerPin = 4
+
+// pinEntryLimit is how many holder entries the pin table may hold.
+func (s *Store) pinEntryLimit() int { return s.pinLimit() * pinEntriesPerPin }
+
 // Pin keeps sha from eviction until until (at most MaxPinFor from now), for
 // the legacy holder (a writer that names none).
 func (s *Store) Pin(sha string, until time.Time) error { return s.PinAs(sha, "", until) }
@@ -1387,6 +1400,28 @@ func (s *Store) PinAs(sha, holder string, until time.Time) error {
 	return s.pinLocked(sha, holder, until)
 }
 
+// dropPinHolderLocked removes holder's entry of sha (s.mu held).
+func (s *Store) dropPinHolderLocked(sha, holder string) {
+	hs := s.pins[sha]
+	if hs == nil {
+		return
+	}
+	if _, ok := hs[holder]; ok {
+		delete(hs, holder)
+		s.pinEntries--
+	}
+	if len(hs) == 0 {
+		delete(s.pins, sha)
+	}
+}
+
+// sweepPinsLocked drops every pin that ran out (s.mu held).
+func (s *Store) sweepPinsLocked(now time.Time) {
+	for k := range s.pins {
+		s.pinHeldLocked(k, now)
+	}
+}
+
 func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 	now := s.now()
 	if until.After(now.Add(MaxPinFor)) {
@@ -1394,19 +1429,27 @@ func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 	}
 	hs := s.pins[sha]
 	if !until.After(now) {
-		if hs != nil {
-			delete(hs, holder)
-			if len(hs) == 0 {
-				delete(s.pins, sha)
-			}
-		}
+		s.dropPinHolderLocked(sha, holder)
 		return nil
 	}
 	if hs == nil && len(s.pins) >= s.pinLimit() {
-		for k := range s.pins {
-			s.pinHeldLocked(k, now)
-		}
+		s.sweepPinsLocked(now)
 		if len(s.pins) >= s.pinLimit() {
+			return ErrTooManyPins
+		}
+	}
+	_, held := hs[holder]
+	if !held && s.pinEntries >= s.pinEntryLimit() {
+		s.sweepPinsLocked(now)
+		if s.pinEntries >= s.pinEntryLimit() {
+			return ErrTooManyPins
+		}
+		hs = s.pins[sha] // the sweep may have dropped it
+	}
+	if !held && hs != nil && len(hs) >= maxPinHolders {
+		s.pinHeldLocked(sha, now)
+		hs = s.pins[sha]
+		if len(hs) >= maxPinHolders {
 			return ErrTooManyPins
 		}
 	}
@@ -1414,13 +1457,11 @@ func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 		hs = map[string]time.Time{}
 		s.pins[sha] = hs
 	}
-	if _, ok := hs[holder]; !ok && len(hs) >= maxPinHolders {
-		s.pinHeldLocked(sha, now)
-		if len(hs) >= maxPinHolders {
-			return ErrTooManyPins
-		}
+	cur, ok := hs[holder]
+	if !ok {
+		s.pinEntries++
 	}
-	if cur, ok := hs[holder]; !ok || until.After(cur) {
+	if !ok || until.After(cur) {
 		hs[holder] = until
 	}
 	return nil
@@ -1432,6 +1473,10 @@ func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 func (s *Store) ExtendPin(sha, holder string, until time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.extendPinLocked(sha, holder, until)
+}
+
+func (s *Store) extendPinLocked(sha, holder string, until time.Time) error {
 	if _, ok := s.entries[sha]; !ok {
 		return ErrNotFound
 	}
@@ -1439,6 +1484,23 @@ func (s *Store) ExtendPin(sha, holder string, until time.Time) error {
 		return ErrNotFound
 	}
 	return s.pinLocked(sha, holder, until)
+}
+
+// ExtendPins is ExtendPin for many objects under one lock. missing are the
+// ones the node does not have (the holder writes them again); refused the
+// ones it has but could not pin (the table is full: tried again later).
+func (s *Store) ExtendPins(shas []string, holder string, until time.Time) (missing, refused []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sha := range shas {
+		switch err := s.extendPinLocked(sha, holder, until); {
+		case errors.Is(err, ErrNotFound):
+			missing = append(missing, sha)
+		case err != nil:
+			refused = append(refused, sha)
+		}
+	}
+	return missing, refused
 }
 
 // pinHeldLocked reports whether any holder pins sha at now, and drops the
@@ -1451,6 +1513,7 @@ func (s *Store) pinHeldLocked(sha string, now time.Time) bool {
 	for h, until := range hs {
 		if !now.Before(until) {
 			delete(hs, h)
+			s.pinEntries--
 		}
 	}
 	if len(hs) == 0 {
@@ -1466,12 +1529,7 @@ func (s *Store) Unpin(sha string) { s.UnpinAs(sha, "") }
 // UnpinAs releases holder's pin of sha; other holders' pins stay.
 func (s *Store) UnpinAs(sha, holder string) {
 	s.mu.Lock()
-	if hs := s.pins[sha]; hs != nil {
-		delete(hs, holder)
-		if len(hs) == 0 {
-			delete(s.pins, sha)
-		}
-	}
+	s.dropPinHolderLocked(sha, holder)
 	s.mu.Unlock()
 }
 

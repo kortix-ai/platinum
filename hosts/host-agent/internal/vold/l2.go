@@ -500,6 +500,37 @@ func (t *l2Tier) extendPin(ctx context.Context, org, sha string, until time.Time
 	return c.ExtendPin(ctx, regionalcache.VolKey(org, sha), until)
 }
 
+// extendPins is extendPin for many blocks of an org: the result holds the
+// blocks not extended, each with why (regionalcache.ErrMiss: the node does
+// not have it; regionalcache.ErrUnsupported: it cannot extend). A node that
+// takes batches gets one request per batch, an older one a request per
+// block (the client's choice, from what the node said).
+func (t *l2Tier) extendPins(ctx context.Context, org string, shas []string, until time.Time) map[string]error {
+	c, ok := t.c.(interface {
+		ExtendPins(ctx context.Context, keys []string, until time.Time) map[string]error
+	})
+	if !ok {
+		failed := map[string]error{}
+		for _, sha := range shas {
+			if err := t.extendPin(ctx, org, sha, until); err != nil {
+				failed[sha] = err
+			}
+		}
+		return failed
+	}
+	keys := make([]string, len(shas))
+	byKey := make(map[string]string, len(shas))
+	for i, sha := range shas {
+		keys[i] = regionalcache.VolKey(org, sha)
+		byKey[keys[i]] = sha
+	}
+	failed := map[string]error{}
+	for key, err := range c.ExtendPins(ctx, keys, until) {
+		failed[byKey[key]] = err
+	}
+	return failed
+}
+
 // unpin lets go of one hold of a pinned block: stored, its copy is in S3
 // (or stored as a recipe); else its holder gave up on it. The node is asked
 // to unpin only when no other holder on this host is left. A node without

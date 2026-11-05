@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 )
 
 // Format 2 saves behind the ack.
@@ -106,6 +108,11 @@ var (
 	behindTryCap = 20 * time.Minute
 	// behindRetry is the wait between attempts.
 	behindRetry = 2 * time.Second
+	// behindRepinEvery is how often a running job extends its blocks' L2
+	// pins (keepBehindPinned); 0 turns the pass off. behindExtendBatch is
+	// the blocks one extend request names.
+	behindRepinEvery  = 3 * time.Minute
+	behindExtendBatch = 1024
 )
 
 func envMB(name string, def int64) int64 {
@@ -542,11 +549,15 @@ func (d *Daemon) runBehind(r *behindRun) {
 	j := r.job
 	t0 := time.Now()
 	var err error
+	// A node that restarts while the job runs forgets the pins: they are
+	// extended again every few minutes until the blocks are stored.
+	stop := d.keepBehindPinned(j)
+	defer stop()
 	for try := 0; try < behindTries; try++ {
 		if try == behindTries-1 {
 			// The L2 pins were taken for fastAckPinFor at the ack; the last
 			// try (and the whole-block fallback after it) gets them again.
-			d.repinBehind(j)
+			d.repinBehind(d.ctx, j, false)
 		}
 		if try > 0 {
 			select {
@@ -584,7 +595,7 @@ func (d *Daemon) runBehind(r *behindRun) {
 		for _, b := range j.Blocks {
 			shas = append(shas, b.Sha)
 		}
-		d.repinBehind(j)
+		d.repinBehind(d.ctx, j, false)
 		if werr := d.behindWhole(j.Org, shas); werr != nil {
 			if d.ctx.Err() != nil {
 				return
@@ -598,6 +609,7 @@ func (d *Daemon) runBehind(r *behindRun) {
 		}
 		d.logBehind(j, ChunkedResult{}, t0, fmt.Sprintf(" (stored whole after: %v)", err))
 	}
+	stop() // before the pins are released: a pass must not pin them again after
 	d.finishBehind(r)
 }
 
@@ -675,20 +687,52 @@ func (d *Daemon) behindWrite(j *behindJob) (ChunkedResult, error) {
 	return res, err
 }
 
-// repinBehind writes a job's blocks to the L2 again, pinned for another
-// fastAckPinFor, from L1 (else the L2): what keeps them on two hosts' worth
-// of copies for a job that runs long. The holds do not change.
-func (d *Daemon) repinBehind(j *behindJob) {
+// repinBehind pins a job's blocks on the L2 again for another fastAckPinFor:
+// the node extends this host's pin of the blocks it still has, a batch to a
+// request, and the rest are written to it again from L1 (else the L2), what
+// keeps them on two hosts' worth of copies for a job that runs long. With
+// extendOnly (the periodic pass), a node that cannot extend, or one not
+// reached, is left alone (the next pass asks again): only blocks it says it
+// lost are written. The holds do not change.
+func (d *Daemon) repinBehind(parent context.Context, j *behindJob, extendOnly bool) {
 	if d.l2.c == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(d.lane(d.ctx, "fastack"), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(d.lane(parent, "fastack"), 10*time.Minute)
 	defer cancel()
-	var wg sync.WaitGroup
-	var failed atomic.Int64
-	sem := make(chan struct{}, max(d.cfg.Parallelism/4, 1))
 	until := time.Now().Add(fastAckPinFor)
+	var failed atomic.Int64
+	notExtended := map[string]error{}
+	for lo := 0; lo < len(j.Blocks); lo += behindExtendBatch {
+		group := make([]string, 0, behindExtendBatch)
+		for _, b := range j.Blocks[lo:min(lo+behindExtendBatch, len(j.Blocks))] {
+			group = append(group, b.Sha)
+		}
+		ectx, ecancel := context.WithTimeout(ctx, 30*time.Second)
+		for sha, err := range d.l2.extendPins(ectx, j.Org, group, until) {
+			notExtended[sha] = err
+		}
+		ecancel()
+	}
+	var todo []string
+	seen := map[string]bool{}
 	for _, b := range j.Blocks {
+		err, no := notExtended[b.Sha]
+		if !no || seen[b.Sha] {
+			continue
+		}
+		seen[b.Sha] = true
+		if extendOnly && !errors.Is(err, regionalcache.ErrMiss) {
+			if !errors.Is(err, regionalcache.ErrUnsupported) {
+				failed.Add(1)
+			}
+			continue
+		}
+		todo = append(todo, b.Sha)
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, max(d.cfg.Parallelism/4, 1))
+	for _, sha := range todo {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(sha string) {
@@ -704,11 +748,42 @@ func (d *Daemon) repinBehind(j *behindJob) {
 			if _, err := d.l2.putPinned(lctx, j.Org, sha, buf, until); err != nil {
 				failed.Add(1)
 			}
-		}(b.Sha)
+		}(sha)
 	}
 	wg.Wait()
 	if n := failed.Load(); n > 0 {
 		log.Printf("[vold] behind commit %s of %s: %d of %d blocks not pinned again on the L2", j.Ref.CommitID, j.VolumeID, n, len(j.Blocks))
+	}
+}
+
+// keepBehindPinned re-extends a running job's L2 pins every behindRepinEvery
+// (a batched request per behindExtendBatch blocks, so cheap): a node that
+// restarted mid-job, and so forgot its pins, is told again soon, and a block
+// it lost is written to it again. The returned stop ends the loop and waits
+// for a pass in flight; it is safe to call more than once.
+func (d *Daemon) keepBehindPinned(j *behindJob) (stop func()) {
+	every := behindRepinEvery
+	if every <= 0 || d.l2.c == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(d.ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				d.repinBehind(ctx, j, true)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 
@@ -818,7 +893,7 @@ func (d *Daemon) recoverBehind(commitID string, mk fastAckMarker, shas []string)
 	d.trackBehind(&j, shas)
 	// The node may have lost its pins meanwhile (a restart): the blocks go
 	// to it again, pinned for the job.
-	go d.repinBehind(&j)
+	go d.repinBehind(d.ctx, &j, false)
 	return true
 }
 

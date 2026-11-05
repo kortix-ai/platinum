@@ -277,6 +277,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
 	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.pinsAPI))
+	mux.HandleFunc(PinBatchPath, s.requireDataAuth(s.pinExtendBatch))
 	mux.HandleFunc("/v1/stats", s.requireDataAuth(s.stats))
 	mux.HandleFunc("/v1/cold", s.requireDataAuth(s.cold))
 	mux.HandleFunc("/v1/has", s.requireDataAuth(s.has))
@@ -478,7 +479,9 @@ const PinHolderHeader = "X-Platinum-Pin-Holder"
 const PinCapsHeader = "X-Platinum-Pin-Caps"
 
 // PinCaps: pins are held per holder, and POST /v1/pins/<sha> extends one.
-const PinCaps = "holder,extend"
+// "batch" adds POST /v1/pins/extend, which extends many at once
+// (pinExtendBatch). A host reads the caps it knows and ignores the rest.
+const PinCaps = "holder,extend,batch"
 
 const maxPinHolderLen = 128
 
@@ -534,6 +537,56 @@ func (s *Server) pinsAPI(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// PinBatchPath is the batch extend endpoint (PinCaps "batch").
+const PinBatchPath = "/v1/pins/extend"
+
+// MaxPinBatch is how many objects one batch extend names.
+const MaxPinBatch = MaxHintBatch
+
+// PinExtendResult is the answer to a batch extend: the objects the node does
+// not have (the holder writes them again: the batch's 404s) and the ones it
+// has but could not pin (tried again later). The rest were extended.
+type PinExtendResult struct {
+	Missing []string `json:"missing,omitempty"`
+	Refused []string `json:"refused,omitempty"`
+}
+
+// pinExtendBatch serves POST /v1/pins/extend: the body names up to
+// MaxPinBatch objects, and this holder's pin of each one the node has moves
+// to the time in PinUntilHeader, as for POST /v1/pins/<sha>.
+func (s *Server) pinExtendBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set(PinCapsHeader, PinCaps)
+	if !isVolClass(r) {
+		http.Error(w, "only volume blocks are pinned", http.StatusBadRequest)
+		return
+	}
+	holder, ok := pinHolder(r)
+	if !ok {
+		http.Error(w, "bad pin holder", http.StatusBadRequest)
+		return
+	}
+	sec, err := strconv.ParseInt(r.Header.Get(PinUntilHeader), 10, 64)
+	if err != nil || sec <= 0 {
+		http.Error(w, "bad pin time", http.StatusBadRequest)
+		return
+	}
+	shas, ok := readSHABatch(w, r)
+	if !ok {
+		return
+	}
+	missing, refused := s.store.ExtendPins(shas, holder, time.Unix(sec, 0))
+	if len(refused) > 0 {
+		w.Header().Set("Retry-After", "1")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(PinExtendResult{Missing: missing, Refused: refused})
 }
 
 func isVolClass(r *http.Request) bool { return r.Header.Get(cacheClassHeader) == VolCacheClass }
