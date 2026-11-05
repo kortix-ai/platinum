@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "promo-claim",
  "pr": 2855,
- "commit": "9ab0ef71413ada73a7080e16a88a74a935ce0376",
+ "commit": "4aebc12b1e15291dee4b32fa7a7dd0e16c261c62",
  "claim": "A printed $100 promo code is claimed at platinum.dev/g4j42 once per verified person (one inbox farmed $400 before, $100 now); the credit expires in 7 days; free orgs get no inference.",
  "metrics": [
   {
@@ -83,12 +83,20 @@
    "command": "next dev against a mock API (preview + /v1/auth/me + redeem), puppeteer-core screenshots of each step; an unknown code is 404",
    "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "inference.ga.int.test.ts::enforcement on: a free org with $100 of promotion credit is refused 402 payment_required before any upstream call",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/inference.ga.int.test.ts (postgres:16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "gh/main serves the free org's request (upstream hit, 200, promo credit debited 422 \u00b5$); the CI run of the first commit showed the rule biting the old fixture: its credit-only 'paid' org got 402 instead of 200"
   }
  ],
  "eval": [
   {
    "kind": "ci",
-   "commit": "9ab0ef71413ada73a7080e16a88a74a935ce0376",
+   "commit": "4aebc12b1e15291dee4b32fa7a7dd0e16c261c62",
    "result": "pass",
    "detail": "local: promotionClaim.int 9/9, promotions.int 12/12, promotionClaim + promotions unit 28/28, db ownership/lint/globalWrites 57/57, inference unit suites 103/103, web tests 237/237 (signup-verify-return updated), web + api tsc clean, migration lint clean (243 files), giga unittest 686 ok; full api-unit 509/513 files pass, the 4 that fail (filesWatch, invmAgent.session, vol/files, installAddressAndBoot.guards) are timing/macOS-tool tests outside this change",
    "source": "local bun 1.3.14 + postgres:16 (pt-pg16-promo, both migration lanes)"
