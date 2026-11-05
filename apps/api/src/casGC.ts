@@ -317,7 +317,7 @@ async function writeSweepCursor(client: any, cfg: { prefix?: string | null }, st
 
 // The two chunk-pass throughput knobs (config.ts storage.cas_*), with the
 // constants as the fallback wherever config cannot be read.
-async function sweepKnob(key: 'CAS_SWEEP_SHARD_WORKERS' | 'CAS_QUARANTINE_COPY_CONCURRENCY', fallback: number, max: number): Promise<number> {
+async function sweepKnob(key: 'CAS_SWEEP_SHARD_WORKERS' | 'CAS_QUARANTINE_COPY_CONCURRENCY' | 'CAS_TRASH_PURGE_MIN_AGE_DAYS', fallback: number, max: number): Promise<number> {
   try {
     const { cfgNumber, K } = await import('./config');
     const v = Math.floor(Number(cfgNumber(K[key])));
@@ -562,6 +562,12 @@ async function deleteObjectsBatch(cfg: S3Cfg, keys: string[]): Promise<{ deleted
 // storage, so 14 days would have kept ~20 TiB in trash permanently.
 // OFF by default: flags.cas_trash_purge_enabled (or PT_CAS_TRASH_PURGE=1).
 export const TRASH_PURGE_MIN_AGE_DAYS = 7;
+/** The least storage.cas_trash_purge_min_age_days can say: past any upload or restore in flight. */
+export const TRASH_PURGE_MIN_AGE_FLOOR_DAYS = 2;
+/** The age floor one purge applies. Never below the floor, whatever config says. */
+export function clampTrashMinAgeDays(days: number): number {
+  return Number.isFinite(days) ? Math.max(TRASH_PURGE_MIN_AGE_FLOOR_DAYS, Math.min(30, Math.floor(days))) : TRASH_PURGE_MIN_AGE_DAYS;
+}
 const TRASH_PURGE_BATCH = 1000;
 export const TRASH_PURGE_REVALIDATE_MS = 60_000;
 // Trash shards listed and purged at once. Each holds one listing and at most
@@ -582,9 +588,12 @@ async function trashPurgeEnabled(): Promise<boolean> {
 }
 
 /** Pure: may this trash object be purged? Exported so the rule is tested directly. */
-export function trashPurgeable(o: { sha: string; lastModifiedMs: number }, isLive: (sha: string) => boolean, nowMs: number): boolean {
+export function trashPurgeable(
+  o: { sha: string; lastModifiedMs: number }, isLive: (sha: string) => boolean, nowMs: number,
+  minAgeDays: number = TRASH_PURGE_MIN_AGE_DAYS,
+): boolean {
   if (!Number.isFinite(o.lastModifiedMs)) return false; // unknown age: keep
-  if (nowMs - o.lastModifiedMs < TRASH_PURGE_MIN_AGE_DAYS * 24 * 60 * 60 * 1000) return false;
+  if (nowMs - o.lastModifiedMs < minAgeDays * 24 * 60 * 60 * 1000) return false;
   return !isLive(o.sha);
 }
 
@@ -2222,6 +2231,7 @@ async function runCasChunkGcInner(
   const trash: Partial<CasGcResult> = {};
   if (opts.dryRun || await trashPurgeEnabled()) {
     let tScanned = 0, tPurgeable = 0, tPurgeableBytes = 0, tPurged = 0, tPurgedBytes = 0;
+    const trashMinAgeDays = clampTrashMinAgeDays(await sweepKnob('CAS_TRASH_PURGE_MIN_AGE_DAYS', TRASH_PURGE_MIN_AGE_DAYS, 30));
     let tStop: string | undefined;
     const now = Date.now();
     let lastPurgeRevalidateAt = 0;
@@ -2286,7 +2296,7 @@ async function runCasChunkGcInner(
             tScanned++;
             const sha = key.slice(key.lastIndexOf('/') + 1);
             const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-            if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now)) continue;
+            if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now, trashMinAgeDays)) continue;
             const size = typeof obj.size === 'number' ? obj.size : 0;
             tPurgeable++; tPurgeableBytes += size;
             pending.push({ key, sha, size });
@@ -2311,7 +2321,7 @@ async function runCasChunkGcInner(
       trashScanned: tScanned, trashPurgeable: tPurgeable, trashPurgeableBytes: tPurgeableBytes,
       trashPurged: tPurged, trashPurgedBytes: tPurgedBytes, ...(tStop ? { trashStop: tStop } : {}),
     });
-    console.log(`[cas-gc-s3] trash ${opts.dryRun ? 'DRY-RUN' : 'purge'}: scanned=${tScanned} purgeable=${tPurgeable} `
+    console.log(`[cas-gc-s3] trash ${opts.dryRun ? 'DRY-RUN' : 'purge'}: min_age=${trashMinAgeDays}d scanned=${tScanned} purgeable=${tPurgeable} `
       + `(${(tPurgeableBytes / (1 << 30)).toFixed(2)} GiB) purged=${tPurged} (${(tPurgedBytes / (1 << 30)).toFixed(2)} GiB)`
       + (tStop ? ` | STOPPED: ${tStop}` : ''));
   }

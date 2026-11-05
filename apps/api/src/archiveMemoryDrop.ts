@@ -55,8 +55,10 @@
 // UNDO. The dropped key stays on the row. restoreDroppedArchiveMemory puts it
 // back while its chunks still exist: the sweep moves an orphaned chunk to
 // chunks-trash/ (the reader falls back there) and the trash purge removes it no
-// sooner than TRASH_PURGE_MIN_AGE_DAYS (7) later, sparing anything live again.
-// Hence the 7-day bound on the undo, measured from the drop.
+// sooner than storage.cas_trash_purge_min_age_days later, sparing anything live
+// again. Hence the bound on the undo, measured from the drop: 7 days at most,
+// and never past that trash floor (archiveMemRestoreMaxAgeDays), or an undo
+// could point a row at chunks already purged.
 import { sql } from 'drizzle-orm';
 import * as dbClient from './db/client';
 import { s3Cfg, makeClient } from './s3';
@@ -82,6 +84,11 @@ export const ARCHIVE_MEM_DROP_INTERVAL_MS = 10 * 60_000;
 export const ARCHIVE_MEM_DROP_MAX_PER_PASS = 1000;
 /** How long after a drop restoreDroppedArchiveMemory still may put the key back (see UNDO above). */
 export const ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS = 7;
+/** How old a drop an undo may reach: what was asked, capped at 7 days and at the trash floor. Unreadable floor: the least it can be. */
+export function archiveMemRestoreMaxAgeDays(requested: number | undefined, trashMinAgeDays: number): number {
+  const floor = Number.isFinite(trashMinAgeDays) && trashMinAgeDays > 0 ? trashMinAgeDays : 2;
+  return Math.max(0, Math.min(ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, floor, requested ?? ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS));
+}
 
 export type MemDropCandidate = {
   id: string; generation: string; bucket: string;
@@ -388,7 +395,7 @@ export async function restoreDroppedArchiveMemory(opts: {
   const q = opts.q ?? controlDb();
   const client = s3.client;
   const limit = Math.max(1, Math.min(ARCHIVE_MEM_DROP_MAX_PER_PASS, Math.floor(opts.limit ?? 100)));
-  const maxAgeDays = Math.max(0, Math.min(ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, opts.maxAgeDays ?? ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS));
+  const maxAgeDays = archiveMemRestoreMaxAgeDays(opts.maxAgeDays, cfgNumber(K.CAS_TRASH_PURGE_MIN_AGE_DAYS));
   const ids = (opts.ids ?? []).filter((s) => typeof s === 'string' && s.length > 0);
   const rows = await q.execute(sql`
     SELECT id, snap_refs_bucket, snap_refs_generation, snap_refs_mem_dropped_key, snap_refs_mem_dropped_size
