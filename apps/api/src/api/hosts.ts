@@ -22,6 +22,7 @@ import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
+import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
@@ -1275,13 +1276,6 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
     }
   }
 }
-
-// The directory a template's rootfs lives in, as the host names it in
-// templatePresence: the path component right after `/templates/` in
-// rootfs_path (`/var/platinum/data/templates/<dir>/rootfs.ext4` → `<dir>`).
-// Empty when rootfs_path has no `/templates/` segment (legacy `/x/rootfs.ext4`
-// fixtures), so callers can filter it out.
-const templateDirFromRootfsPath = sql`split_part(split_part(rootfs_path, '/templates/', 2), '/', 1)`;
 
 // ── Phantom reaper: absence must be SUSTAINED, not observed once ──────────────
 //
@@ -2698,18 +2692,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const present = (body.templatePresence?.templates ?? [])
         .map(t => t.name)
         .filter(n => n && n !== '_kernel' && n !== '..' && /^[a-zA-Z0-9._-]+$/.test(n));
-      if (present.length) {
-        const known = await db.execute(sql`
-          SELECT DISTINCT CASE WHEN org_id IS NULL THEN name
-                               ELSE lower(org_id) || '__' || name END AS dir
-            FROM templates
-          UNION
-          SELECT DISTINCT ${templateDirFromRootfsPath} AS dir
-            FROM templates
-           WHERE ${templateDirFromRootfsPath} <> ''`);
-        const keep = new Set((known as any[]).map((r: any) => r.dir));
-        if (keep.size > 0) reapTemplates = present.filter(n => !keep.has(n));
-      }
+      // Answered in the database for these names only, fail-closed on an
+      // empty keep-set (hostTemplateDirs.ts): the keep-set never leaves it.
+      if (present.length) reapTemplates = await orphanTemplateDirs(present);
     } catch { reapTemplates = []; }
 
     // Snapshot-template keep-list. The host holds warm CH-snapshot dirs under
@@ -2736,28 +2721,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .filter(t => t.hasRootfs)
         .map(t => t.name)
         .filter(n => n && n !== '_kernel' && /^[a-zA-Z0-9._-]+$/.test(n));
-      if (present.length) {
-        // Same two keys as the reap keep-set above: the dir a host actually
-        // holds is the rootfs_path one, so a renamed template's manifest must be
-        // reachable under that name too or its rootfs can never be evicted.
-        const rows = await db.execute(sql`
-          SELECT manifest_s3_key AS key,
-                 CASE WHEN org_id IS NULL THEN name
-                      ELSE lower(org_id) || '__' || name END AS dir,
-                 ${templateDirFromRootfsPath} AS path_dir
-            FROM templates
-           WHERE state = 'ready' AND manifest_s3_key IS NOT NULL`);
-        const byDir = new Map<string, string>();
-        for (const r of rows as any[]) {
-          if (!r.key) continue;
-          if (r.dir) byDir.set(r.dir, r.key);
-          if (r.path_dir) byDir.set(r.path_dir, r.key);
-        }
-        for (const n of present) {
-          const k = byDir.get(n);
-          if (k) templateManifests.push({ name: n, manifestS3Key: k });
-        }
-      }
+      // Same two keys as the reap keep-set above: the dir a host actually holds
+      // is the rootfs_path one, so a renamed template's manifest must be
+      // reachable under that name too or its rootfs can never be evicted.
+      // Only rows naming one of these dirs are read (hostTemplateDirs.ts).
+      if (present.length) templateManifests = await templateManifestsFor(present);
     } catch { templateManifests = []; }
 
     // Org-secrets epoch feed (design v2). Per sandbox on THIS host that has at
