@@ -1,0 +1,53 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "file-put-rides-out-agent-restart",
+ "pr": 2783,
+ "commit": "462a7d1716b697c7852d45e484af97aa41f805bb",
+ "claim": "PUT /v1/sandboxes/:id/files sends its spooled body again when the host agent restarts (refused or cut), instead of answering 500.",
+ "metrics": [
+  {
+   "name": "prod: file PUTs answered 500 in the second the fast host's agent restarted",
+   "unit": "count",
+   "before": 9,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T03:51:45Z",
+   "source": "[req] PUT /v1/sandboxes/:id/files 500 lines (org …X1M9D9) at the fast host's ActiveEnterTimestamp 03:51:45 during host roll 41960260737"
+  },
+  {
+   "name": "lane: file PUTs answered 500 across one host-agent restart",
+   "unit": "count",
+   "before": 25,
+   "n": 853,
+   "where": "lane",
+   "window": "2026-11-05T03:57Z/2026-11-05T03:58Z",
+   "source": "putroll.py on the bench: 4 loops of 4 KiB PUTs to one box, systemctl restart platinum-host-agent 4 s in; 522 x 200, 306 x 429 (org write rate limit), 25 x 500 ('Unable to connect' / 'The socket connection was closed unexpectedly'), lane CP 736ea47e7"
+  }
+ ],
+ "tests": [
+  {
+   "id": "api/sandboxFiles.restartRetry.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.restartRetry.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "refused-then-ok and reset-then-ok answer 500 after one attempt (2 of 4 fail)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "462a7d1716b697c7852d45e484af97aa41f805bb",
+   "result": "pass",
+   "detail": "sandboxFiles.restartRetry 4/4 (old 2/4), sandboxFiles.stream 16/16, misuse 9/9, atomic 10/10, head 3/3, hostAgentRestartRetry 28/28, guestFileErrors 11/11, tsc --noEmit clean",
+   "source": "local bun 1.4.2"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: the lane repro after the change (putroll.py across a host-agent restart)",
+   "why": "the lane is held by the pre-prod gate; run when it frees, expected 0 x 500"
+  }
+ ],
+ "rollback": "Revert the PR: a file upload in flight during a host-agent restart answers 500 again."
+}
