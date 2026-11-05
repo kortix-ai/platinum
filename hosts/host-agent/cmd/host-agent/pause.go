@@ -832,15 +832,41 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 // snapshot into the fresh dir until it is killed, so anything it left there is
 // swept afterwards.
 func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
+	noteStopOutcomeIfUnset(sandboxID, stopPathWedgedVMM)
+	stopKilledDiskOnly(sandboxID, v, reason, token, currentHungStop().killKeepDisk, func() {
+		// The VMM is gone: a crash-consistent final commit (no guest freeze; the
+		// journal is replayed in userspace), then the devices close.
+		volFinalCommitAndClose(sandboxID, false, false)
+	})
+}
+
+// stopHungDiskOnly is the stop of a guest that does not answer
+// (guest_liveness.go): what stopWedgedDiskOnly does, entered before any guest
+// call instead of after a failed pause, and inside hungStopBudget. No freeze
+// and no memory image are tried: a memory image of a guest whose volumes cannot
+// freeze is not resumable anyway (51.158.248.126, 2026-10-30: 30 s of quiesce
+// and 60 s of volume_finish, then "its memory image will not be resumed").
+func stopHungDiskOnly(sandboxID string, v *vmEntry, why, token string) {
+	t0 := time.Now()
+	h := currentHungStop() // read once here: the close may outlive this call
+	deadline := t0.Add(h.budget)
+	noteStopOutcome(sandboxID, stopPathHung)
+	stopKilledDiskOnly(sandboxID, v, "the guest is not answering ("+why+"); stopped disk-only without a freeze or a memory image", token, h.killKeepDisk, func() {
+		h.commitAndClose(sandboxID, deadline)
+	})
+	log.Printf("[perf] %s stop path=hung disk_only total=%dms", sandboxID, time.Since(t0).Milliseconds())
+}
+
+// stopKilledDiskOnly kills the VM (disk kept), runs commitClose for its
+// volumes, and leaves the jail as a disk-only stop.
+func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill func(string), commitClose func()) {
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
 	if v.cpu > 0 && v.ramMb > 0 {
 		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
 	}
-	stopVMKeepDisk(sandboxID)
-	// The VMM is gone: a crash-consistent final commit (no guest freeze; the
-	// journal is replayed in userspace), then the devices close.
-	volFinalCommitAndClose(sandboxID, false, false)
+	kill(sandboxID)
+	commitClose()
 	if metaErr != nil {
 		_ = os.RemoveAll(snapDir)
 		log.Printf("[host-agent] sandbox %s: %s; torn down with NO stop snapshot (disk-only meta: %v)", sandboxID, reason, metaErr)
@@ -1115,6 +1141,17 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return err
 	}
 
+	// HUNG-GUEST GATE (guest_liveness.go), before every gate below that syncs
+	// or freezes the guest: a guest that does not answer can do neither, and
+	// waiting each one out cost a minute and more per stop (main2 2026-11-04,
+	// 51.158.248.126 2026-10-30). Kill first, commit crash-consistently, stop
+	// disk-only, inside hungStopBudget.
+	if hung, why := stopTakesHungPath(sandboxID, true); hung {
+		timing.mode = "hung_disk_only"
+		stopHungDiskOnly(sandboxID, v, why, token)
+		return nil
+	}
+
 	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
 	// get DISK-ONLY stop semantics: CH v52 can't reliably re-snapshot a
 	// UFFD-ondemand-restored VM (see stopSnapMeta.DiskOnly). Flush the guest
@@ -1268,6 +1305,12 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Volume mounts first: freeze each one's filesystem and switch its epoch,
 	// held through the pause and snapshot, so the memory image and the final
 	// commit are the same point in time.
+	// A big guest takes a stop-snapshot slot first, with its VM still running
+	// and untouched (stopsnapslots.go); the slot is given back as soon as CH's
+	// snapshot returns.
+	timing.begin("snapshot_slot")
+	releaseSnapSlot := acquireStopSnapSlot(sandboxID, v.ramMb, stopSnapSlots, stopSnapBigMB, stopSnapSlotWaitMax)
+	defer releaseSnapSlot()
 	timing.begin("quiesce")
 	volPause := volQuiesceForPause(sandboxID)
 	defer volPause.release()
@@ -1317,13 +1360,17 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	}
 	timing.begin("hypervisor_snapshot")
 	timing.mode = "memory_snapshot"
-	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
+	out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir)
+	releaseSnapSlot()
+	if err != nil {
 		// Snapshot failed but pause succeeded — try to resume (bounded) so the
 		// row returns to 'running' and the user can retry. If resume ALSO fails
 		// the VM is wedged in a paused state: force it down rather than strand it.
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
 			stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
+			// What the stop kept is the disk: the [stop-timing] line says so.
+			timing.mode = "disk_only"
 			return nil
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
@@ -2194,6 +2241,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if pre != nil {
 		defer pre.abort() // every exit before the release; a no-op after it
 	}
+	// Sync a PRIVATE consumed-metadata replacement beside network setup. The
+	// original is untouched on network failure. Cleanup joins before the caller
+	// releases its lifecycle fence, even when preparation is still in flight.
+	pendingConsume := prepareConsumedStopSnapAsync(snapDir)
+	defer pendingConsume.discard()
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches,
 	// clearing any zombie of the previous life first, and re-apply the network
 	// policy onto it before CH is relaunched (prepareTapNetwork, side by side).
@@ -2239,7 +2291,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// image. Every failure below this point therefore leaves a disk-only stop
 	// snapshot, and a retry cold-boots the kept rootfs. Failures above it never
 	// launched the guest and keep the image resumable.
-	undoConsume, cerr := consumeStopSnapMemoryImage(snapDir)
+	undoConsume, cerr := pendingConsume.publish()
 	if cerr != nil {
 		teardownTAP(meta.Tap)
 		if ipIdx >= 0 {
@@ -2359,8 +2411,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// place. The stop-snap stays for a retried /start, and the mounts are
 	// parked. The volumes themselves thaw first, or an older guest agent's
 	// vol_mount waits out their freeze (volThawBeforeMountCheck).
-	volThawBeforeMountCheck(sandboxID, snapDir)
-	if err := volEnsureMountedAfterRestore(sandboxID, snapDir); err != nil {
+	// One read-only probe of the guest decides, for all three steps, whether
+	// its volumes are asked together or one at a time.
+	volTogether := volResumeTogether(sandboxID, volReadMetas(snapDir))
+	volThawBeforeMountCheck(sandboxID, snapDir, volTogether)
+	if err := volEnsureMountedAfterRestore(sandboxID, snapDir, volTogether); err != nil {
 		stopVMKeepDisk(sandboxID)
 		volCloseAll(sandboxID, false)
 		return "", fmt.Errorf("resume: %w", err)
@@ -2375,7 +2430,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			log.Printf("[host-agent] sandbox %s: guest fs thawed after resume (snapshot was I/O-quiescent)", sandboxID)
 		}
 	}
-	volAfterRestore(sandboxID, snapDir)
+	volAfterRestore(sandboxID, snapDir, volTogether)
 	guestSyncClock(sandboxID)
 	// Off the critical path. This is a best-effort keepalive against the CH-v52
 	// post-restore virtio-net RX stall: it dials and launches immediately either

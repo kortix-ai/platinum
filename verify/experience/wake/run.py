@@ -118,7 +118,7 @@ def computer_sandbox(a, name, key):
     assert code == 0, f"computer setup: {err[-300:]}"
     log(f"computer runs {out.strip()}")
     # A managed process: an exec's children end when it answers.
-    script = f"cd /root/wake && rm -f out.jsonl && PLATINUM_API_KEY=$(cat /root/.wake-key) exec /usr/bin/python3 -u driver.py {name} {a.windows} {a.scenarios} > out.jsonl 2>&1 < /dev/null"
+    script = f"cd /root/wake && rm -f out.jsonl && PLATINUM_API_KEY=$(cat /root/.wake-key) WAKE_PLAIN={os.environ.get('WAKE_PLAIN', '')} exec /usr/bin/python3 -u driver.py {name} {a.windows} {a.scenarios} > out.jsonl 2>&1 < /dev/null"
     st, v = api("POST", f"/v1/sandboxes/{pc}/processes", {"cmd": ["sh", "-c", script], "timeout_ms": 4 * 3600 * 1000})
     assert st in (200, 201), f"driver: {st} {v}"
     seen = 0
@@ -221,6 +221,13 @@ def main():
                 f"stray {[k for k, s in v['stray'].items() if s]}  modes {all(v['modes_ok'].values())}  "
                 f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}  "
                 f"bootstrap shown {[k for k, s in v.get('boot_shown', {}).items() if s]}  fragment {[k for k, s in v.get('fragment', {}).items() if s]}")
+            if "prompt_clean" in v:
+                log(f"  {v['kind']}: prompt clean {v['prompt_clean']}  terminal mouse off {v['term_mouse_off']}")
+                for k, sc in (v.get("screens") or {}).items():
+                    log(f"  window {k} prompt: {sc[0][-3:]!r}")
+                for k, ev in (v.get("mode_on") or {}).items():
+                    for e in ev[:3]:
+                        log(f"  window {k} got mode {e[1]} on at +{e[0]} s: {e[2]!r}")
             for k, s in list(v.get("boot_shown", {}).items())[:2]:
                 if s:
                     log(f"  window {k} showed: {s!r}")
@@ -234,7 +241,7 @@ def main():
         # 10 s after it ended); a scenario that kept its windows connected
         # (DNS alone failing) delivers what was typed, as it should.
         stray = []
-        ok = {b"a", b"p", b"Q", b"\x1b[<35;81;6M"}
+        ok = {b"a", b"p", b"Q", b"K", b"X", b"T", b"\x1b[<35;81;6M"}
         tok = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b|.", re.S)
         open(os.path.join(os.environ.get("WAKE_OUT", "/tmp"), f"{name}-box-input.log"), "w").write(out)
         for l in out.splitlines():
@@ -252,7 +259,7 @@ def main():
             stray.append((kind, round(float(ts) - during[0]["t_back"], 2) if during else None, d[:80]))
         for v in results:
             v["box_stray"] = [f"{t}s {d.decode('latin1')}" for k, t, d in stray if k == f"{v['kind']}:{int(v['secs'])}"][:10]
-        summary = {"label": a.label, "box": name, "results": [{k: v[k] for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean", "box_stray")} for v in results], "box_stray_n": len(stray)}
+        summary = {"label": a.label, "box": name, "results": [{k: v.get(k) for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean", "box_stray", "prompt_clean", "term_mouse_off")} for v in results], "box_stray_n": len(stray)}
         for v in results:
             log(f"box-side stray input in {v['kind']}:{int(v['secs'])}: {len(v['box_stray'])} {v['box_stray'][:4]}")
         log(f"box-side stray input outside any outage: {[d.decode('latin1') for k, t, d in stray if k == 'outside'][:4]}")

@@ -115,7 +115,7 @@ func TestVolLogApplyStalledBodyDefers(t *testing.T) {
 	volLogRetryRun = func(json.RawMessage) {}
 	t.Cleanup(func() {
 		cpURL, dataRoot, volLogRetryRun, volLogReadTimeout = prevCP, prevRoot, prevRun, prevT
-		volLogFollowUp("vm_logbody", nil)
+		volLogFollowUp("vm_logbody", nil, nil)
 	})
 	payload, _ := json.Marshal(map[string]string{"sandboxId": "sbx_logbody", "mountId": "vm_logbody"})
 	res, msg, _ := handleVolCommand(context.Background(), hostCommand{ID: "cmd_logbody", Op: "volume.logapply", Payload: payload})
@@ -168,7 +168,7 @@ func TestVolLogApplyFailedFollowUpForgetsTheMount(t *testing.T) {
 		volClientMu.Lock()
 		volClientV = prevC
 		volClientMu.Unlock()
-		volLogFollowUp(mount, nil)
+		volLogFollowUp(mount, nil, nil)
 		volLogMu.Lock()
 		delete(volLogPending, mount)
 		volLogMu.Unlock()

@@ -5,6 +5,7 @@ package vold
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,10 +21,11 @@ type epoch struct {
 	ovl      *os.File
 	bm       *epochBitmap
 	commitID string
-	crash    bool          // switched without a guest freeze: publish after journal replay
-	replay   *Scratch      // the journal replay of a crash epoch, once done
-	pause    time.Duration // how long the guest was frozen for it
-	sync     time.Duration // the guest sync before the freeze
+	crash    bool                    // switched without a guest freeze: publish after journal replay
+	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
+	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
+	pause    time.Duration           // how long the guest was frozen for it
+	sync     time.Duration           // the guest sync before the freeze
 	// cut (unix ns): every guest change that completed before it is in
 	// this epoch's image or an earlier one (the freeze or unmount wrote it
 	// back). 0: unknown (a crash epoch, or one from an earlier process).
@@ -70,6 +72,18 @@ type epoch struct {
 	// against the format 2 budget (composeKeep) so a retry does not spend it
 	// again.
 	l1Kept atomic.Int64
+	// tried: an earlier try of commitID may have run, in this process or in
+	// one before a restart or a host-agent upgrade (every recovered frozen
+	// epoch). Its next try looks the commit up before writing the commit's
+	// files (lookupLanded).
+	tried atomic.Bool
+	// users counts the retired layer sets that reference the epoch and may
+	// still be pinned by a reader (Mount.publish, layerSet.drain). free is
+	// what the mount handed the epoch's files to when it let go of it
+	// (release); it runs once, when both are done.
+	users atomic.Int64
+	free  atomic.Pointer[func()]
+	freed atomic.Bool
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {
@@ -108,7 +122,7 @@ func (e *epoch) close() {
 	j.close()
 	e.bm.close()
 	e.ovl.Close()
-	e.replay.Close()
+	e.rp().Close()
 }
 
 func replayPath(dir string, id int) string {
@@ -120,31 +134,136 @@ func replayPath(dir string, id int) string {
 // reused the directory and the number.
 func (e *epoch) remove(dir string) {
 	op, bp := epochPaths(dir, e.id)
-	for _, pf := range []struct {
+	files := []struct {
 		path string
 		f    *os.File
-	}{{op, e.ovl}, {bp, e.bm.f}} {
+	}{{op, e.ovl}, {bp, e.bm.f}}
+	if r := e.rp(); r != nil && r.f != nil {
+		files = append(files, struct {
+			path string
+			f    *os.File
+		}{r.path, r.f})
+	}
+	for _, pf := range files {
 		if a, err := pf.f.Stat(); err == nil {
 			if b, err := os.Stat(pf.path); err == nil && os.SameFile(a, b) {
 				_ = os.Remove(pf.path)
 			}
 		}
 	}
-	if e.replay != nil {
-		e.replay.Remove()
-	}
 	e.dropJournal(dir)
 	e.close()
 }
 
+// release hands the epoch's files to fn, which runs in the background once no
+// layer set that references the epoch can still be pinned by a reader. The
+// caller has published a set without it, so no set gains it again.
+func (e *epoch) release(fn func()) {
+	e.free.Store(&fn)
+	if e.users.Load() == 0 {
+		e.runFree()
+		return
+	}
+	time.AfterFunc(epochHeldWarn, func() {
+		if !e.freed.Load() {
+			log.Printf("[vold] epoch %d released %s ago is still held by %d layer sets a reader pins: its files stay open", e.id, epochHeldWarn, e.users.Load())
+		}
+	})
+}
+
+// epochHeldWarn is how long a released epoch may wait for its readers before
+// the wait is logged (a read that never ends keeps its files open).
+const epochHeldWarn = 10 * time.Minute
+
+// unuse drops one retired set's hold on the epoch.
+func (e *epoch) unuse() {
+	if e.users.Add(-1) == 0 && e.free.Load() != nil {
+		e.runFree()
+	}
+}
+
+func (e *epoch) runFree() {
+	if e.freed.CompareAndSwap(false, true) {
+		go (*e.free.Load())()
+	}
+}
+
+// releaseEpochs releases every epoch in eps to each, then runs done once each
+// has run for all of them.
+func releaseEpochs(eps []*epoch, each func(*epoch), done func()) {
+	if len(eps) == 0 {
+		go done()
+		return
+	}
+	var left atomic.Int64
+	left.Store(int64(len(eps)))
+	for _, e := range eps {
+		e.release(func() {
+			each(e)
+			if left.Add(-1) == 0 {
+				done()
+			}
+		})
+	}
+}
+
 // layerSet is an immutable snapshot of a mount's read stack. Readers pin one
-// with acquire; publishing a new set never blocks them, and files only close
-// once every set that referenced them has drained.
+// with acquire; publishing a new set never blocks them. An epoch's files
+// close only once every set that references it, current or retired at any
+// point since, has drained (epoch.users), however many sets were published
+// in between.
 type layerSet struct {
 	active *epoch   // nil for a read-only mount
 	frozen []*epoch // newest first
 	base   *ImageMap
-	refs   atomic.Int64
+	// refs: the readers pinning the set, plus setRetired once it is no
+	// longer current. One word, so whichever unpin or retire leaves it at
+	// exactly setRetired is the one that drains it.
+	refs atomic.Int64
+	// drained: its epochs no longer count it among their users.
+	drained atomic.Bool
+	// commit: a commit's own view of its epoch, which a live crash epoch's
+	// journal replay is part of. Every other reader (the guest's device)
+	// never sees that replay: the units it changed are shielded instead.
+	commit bool
+}
+
+const setRetired = int64(1) << 62
+
+func (ls *layerSet) epochs() []*epoch {
+	if ls.active == nil {
+		return ls.frozen
+	}
+	return append([]*epoch{ls.active}, ls.frozen...)
+}
+
+// drain runs once a retired set has no pin left.
+func (ls *layerSet) drain() {
+	if !ls.drained.CompareAndSwap(false, true) {
+		return
+	}
+	if ls.active != nil {
+		ls.active.unuse()
+	}
+	for _, e := range ls.frozen {
+		e.unuse()
+	}
+}
+
+// rp is the epoch's journal replay, nil until done.
+func (e *epoch) rp() *Scratch { return e.replay.Load() }
+
+// replayFor is the replay a reader of the epoch sees: none of a live crash
+// epoch's for the guest (commit=false), whose device must keep the bytes it
+// wrote (shieldReplay).
+func (e *epoch) replayFor(commit bool) *Scratch {
+	// The replay first: one stored was stored after live, so live reads
+	// true with it.
+	r := e.replay.Load()
+	if r != nil && !commit && e.live.Load() {
+		return nil
+	}
+	return r
 }
 
 // source of one unit in a layer set.
@@ -163,7 +282,7 @@ func (ls *layerSet) unitSource(u int64, skipActive bool) unitSrc {
 		}
 	}
 	for _, e := range ls.frozen {
-		if e.replay.Has(u) {
+		if e.replayFor(ls.commit).Has(u) {
 			return unitSrc{ep: e}
 		}
 		switch e.bm.state(u) {
@@ -214,7 +333,7 @@ func (ls *layerSet) dataEnd(u, lim int64) int64 {
 // set that has none never gains one.)
 func (ls *layerSet) replayPending() bool {
 	for _, e := range ls.frozen {
-		if e.crash && e.replay == nil {
+		if e.crash && e.rp() == nil {
 			return true
 		}
 	}
@@ -281,7 +400,7 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 		case src.zero:
 			clear(seg)
 		case src.ep != nil:
-			if err := src.ep.readUnits(seg, off); err != nil {
+			if err := src.ep.readUnitsAs(seg, off, ls.commit); err != nil {
 				return err
 			}
 		default:
@@ -303,9 +422,14 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 	return nil
 }
 
-// readUnits reads epoch data, honouring journal-replay overrides.
-func (e *epoch) readUnits(p []byte, off int64) error {
-	if e.replay == nil {
+// readUnits reads epoch data as the guest's device has it.
+func (e *epoch) readUnits(p []byte, off int64) error { return e.readUnitsAs(p, off, false) }
+
+// readUnitsAs reads epoch data, honouring the journal replay the reader sees
+// (replayFor).
+func (e *epoch) readUnitsAs(p []byte, off int64, commit bool) error {
+	r := e.replayFor(commit)
+	if r == nil {
 		_, err := e.ovl.ReadAt(p, off)
 		return err
 	}
@@ -313,8 +437,8 @@ func (e *epoch) readUnits(p []byte, off int64) error {
 		u := off / UnitSize
 		in := off % UnitSize
 		n := min(int64(len(p)), UnitSize-in)
-		if e.replay.Has(u) {
-			if err := e.replay.readUnit(u, in, p[:n]); err != nil {
+		if r.Has(u) {
+			if err := r.readUnit(u, in, p[:n]); err != nil {
 				return err
 			}
 		} else if _, err := e.ovl.ReadAt(p[:n], off); err != nil {
@@ -334,37 +458,35 @@ func (m *Mount) acquire() *layerSet {
 		if m.ls.Load() == ls {
 			return ls
 		}
-		ls.refs.Add(-1)
+		m.release(ls) // it may be the retired set's last pin
 	}
 }
 
-func (m *Mount) release(ls *layerSet) { ls.refs.Add(-1) }
+func (m *Mount) release(ls *layerSet) {
+	if ls.refs.Add(-1) == setRetired {
+		ls.drain()
+	}
+}
 
-// publish installs a new layer set and remembers the old one until drained.
-// Callers hold m.lsMu.
+// publish installs a new layer set. The one it replaces holds its epochs
+// (epoch.users) until its last reader unpins it. Callers hold m.lsMu.
 func (m *Mount) publish(ls *layerSet) {
 	old := m.ls.Swap(ls)
-	if old != nil {
-		m.retired = append(m.retired, old)
+	if old == nil {
+		return
 	}
-}
-
-// drainRetired waits for every retired set to be unpinned, then runs done.
-// Runs in the background so a slow cold read never holds up a commit.
-func (m *Mount) drainRetired(done func()) {
-	m.lsMu.Lock()
-	sets := m.retired
-	m.retired = nil
-	m.lsMu.Unlock()
-	go func() {
-		deadline := time.Now().Add(10 * time.Minute)
-		for _, s := range sets {
-			for s.refs.Load() > 0 && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-		}
-		done()
-	}()
+	if old.active != nil {
+		old.active.users.Add(1)
+	}
+	for _, e := range old.frozen {
+		e.users.Add(1)
+	}
+	// A pin taken before the swap is counted in refs and drains the set on
+	// its release; one taken after fails acquire's check and unpins through
+	// release too, so whichever pin goes last drains it.
+	if old.refs.Or(setRetired) == 0 {
+		old.drain()
+	}
 }
 
 // view is an ImageView over a pinned layer set.

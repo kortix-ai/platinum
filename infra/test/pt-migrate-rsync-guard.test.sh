@@ -70,6 +70,48 @@ reject "rsync" "rsync with no server/version subcommand"
 reject "rsync-evil --server . /var/platinum/data/vms/" "a program whose name merely starts with rsync"
 reject "" "an empty/interactive command"
 
+echo "== guard: options that turn a push into a peer-root write or a wipe are refused =="
+reject "rsync --server -logDtprKe.iLsfxCIvu . /var/platinum/data/vms/" "-K (--keep-dirlinks) inside the flag bundle"
+reject "rsync --server -K -logDtpre.iLsfxCIvu . /var/platinum/data/vms/" "a separate -K"
+reject "rsync --server --keep-dirlinks -logDtpre.iLsfxCIvu . /var/platinum/data/vms/" "--keep-dirlinks"
+reject "rsync --server --delete -logDtpre.iLsfxCIvu . /var/platinum/data/vms/" "--delete (a push from an empty tree wipes the data root)"
+reject "rsync --server --delete-after -logDtpre.iLsfxCIvu . /var/platinum/data/vms/" "--delete-after"
+reject "rsync --server --del -logDtpre.iLsfxCIvu . /var/platinum/data/vms/" "--del"
+
+echo "== end to end with the real rsync: the dirlink escape and the --delete wipe stay contained =="
+# The "peer" is local: a fake ssh hands the remote command to the guard exactly
+# as sshd's forced command does, and the guard execs the real rsync receiver.
+REAL_RSYNC=$(PATH=/usr/bin:/bin:/usr/local/bin command -v rsync 2>/dev/null || true)
+if [ -n "$REAL_RSYNC" ] && "$REAL_RSYNC" --version 2>/dev/null | grep -q 'rsync  version 3'; then
+  E="$T/e2e"; mkdir -p "$E/peer/vms" "$E/peer/outside"
+  cat > "$E/fakessh" <<EOS
+#!/bin/sh
+shift
+SSH_ORIGINAL_COMMAND="\$*" PATH=/usr/bin:/bin:/usr/local/bin exec sh "$GUARD" "$E/peer/vms"
+EOS
+  chmod +x "$E/fakessh"
+  push() { "$REAL_RSYNC" "$@" >/dev/null 2>&1; }
+  # The real migration push still lands.
+  mkdir -p "$E/ok/sbx_ok/snap"; echo disk > "$E/ok/sbx_ok/rootfs.img"; ln -s ../rootfs.img "$E/ok/sbx_ok/snap/link"
+  push -a -e "$E/fakessh" "$E/ok/sbx_ok" "peer:$E/peer/vms/"
+  [ -f "$E/peer/vms/sbx_ok/rootfs.img" ] && [ -L "$E/peer/vms/sbx_ok/snap/link" ] \
+    && pass "a real -a push (with a relative symlink) still lands" || fail "the real -a push no longer lands"
+  # Push 1 plants a symlink out of the root; push 2 sends a real dir of that name with -K.
+  mkdir -p "$E/a/sbx_evil"; ln -s "$E/peer/outside" "$E/a/sbx_evil/link"
+  push -a -e "$E/fakessh" "$E/a/sbx_evil" "peer:$E/peer/vms/"
+  mkdir -p "$E/b/sbx_evil/link"; echo owned > "$E/b/sbx_evil/link/cron-job"
+  push -a -K -e "$E/fakessh" "$E/b/sbx_evil" "peer:$E/peer/vms/"
+  [ ! -e "$E/peer/outside/cron-job" ] && pass "the two-push --keep-dirlinks escape writes nothing outside the root" \
+    || fail "ESCAPE: -K push wrote $E/peer/outside/cron-job"
+  # A --delete push from an empty tree must not remove another sandbox.
+  mkdir -p "$E/empty"
+  push -a --delete -e "$E/fakessh" "$E/empty/" "peer:$E/peer/vms/"
+  [ -f "$E/peer/vms/sbx_ok/rootfs.img" ] && pass "a --delete push leaves the other sandboxes alone" \
+    || fail "WIPE: a --delete push removed sbx_ok"
+else
+  echo "  SKIP: no GNU rsync 3 on this machine (CI and the fleet run it)"
+fi
+
 echo "== RED check: the ORIGINAL forced command accepted these very attacks =="
 # Reproduce the old authorized_keys forced command verbatim and show it execs an
 # out-of-tree write that the guard refuses. Proves the guard closes a real gap.

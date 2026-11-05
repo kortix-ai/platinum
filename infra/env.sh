@@ -148,6 +148,13 @@ cmd_check() {
       | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
     [ -z "$bad" ] || die "$p profile has UNENCRYPTED values: $(echo "$bad" | tr '\n' ' ')— run: bunx dotenvx encrypt -f $(profile_file "$p")"
   done
+  # The vendor account file (infra/vendors/README.md): ciphertext like the
+  # profiles, never rendered onto a node.
+  local vf="$ROOT/infra/vendors/.env.vendors"
+  if [ -f "$vf" ]; then
+    local vbad; vbad="$(grep -E '^[A-Z_0-9]+=' "$vf" | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
+    [ -z "$vbad" ] || die "infra/vendors/.env.vendors has UNENCRYPTED values: $(echo "$vbad" | tr '\n' ' ')"
+  fi
   echo "ok   no plaintext values committed"
 
   # FILE POLICY over the whole repo, not just the two known profiles. gitleaks
@@ -158,7 +165,7 @@ cmd_check() {
   # the allow-listed ciphertext/example files, it fails. Deterministic, and it
   # runs in CI with no key.
   local tracked_env allowed bad_files=""
-  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.example .env.example "
+  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.example .env.example infra/vendors/.env.vendors "
   tracked_env="$(git -C "$ROOT" ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' || true)"
   for f in $tracked_env; do
     case "$allowed" in *" $f "*) continue ;; esac

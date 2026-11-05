@@ -190,6 +190,29 @@ func TestGuardIPv6ExtraIsDestinationOnly(t *testing.T) {
 
 // If this breaks, the 60s re-apply loop flush-rebuilds forever and there is a
 // window every minute with no guard installed.
+func TestGuardRejectModeRejectsEveryAlwaysOnRule(t *testing.T) {
+	rules, _ := Rules(ModeReject, testSubnet, []string{"203.0.113.0/24", "2001:db8::/32"})
+	if len(rules) != len(AlwaysOn)+1+2 {
+		t.Fatalf("expected %d rules, got %d", len(AlwaysOn)+3, len(rules))
+	}
+	for _, r := range join(rules) {
+		switch {
+		case strings.HasPrefix(r, "ct state "):
+		case strings.HasPrefix(r, "ip6 "):
+			if !strings.HasSuffix(r, " counter reject with icmpv6 port-unreachable") {
+				t.Errorf("reject-mode ip6 rule must end in the icmpv6 reject, got %q", r)
+			}
+		default:
+			if !strings.HasSuffix(r, " counter reject with icmp port-unreachable") {
+				t.Errorf("reject-mode ip rule must end in the icmp reject, got %q", r)
+			}
+		}
+		if strings.Contains(r, " drop") {
+			t.Errorf("reject mode must not drop, got %q", r)
+		}
+	}
+}
+
 func TestGuardNormalizeRuleRoundTripsNftOutput(t *testing.T) {
 	cases := []struct{ built, printed string }{
 		{"ip daddr 169.254.0.0/16 counter drop",
@@ -202,6 +225,12 @@ func TestGuardNormalizeRuleRoundTripsNftOutput(t *testing.T) {
 			"ip saddr 10.42.0.0/16 ip daddr 203.0.113.0/24 counter packets 3 bytes 180 drop"},
 		{"ct state established,related accept",
 			"ct state { established, related } accept"},
+		// Captured from nft 1.0.9 on a Dev host: `reject` is printed with its
+		// implied ICMP type, which is why Rules spells it out.
+		{"ip daddr 169.254.0.0/16 counter reject with icmp port-unreachable",
+			"ip daddr 169.254.0.0/16 counter packets 0 bytes 0 reject with icmp port-unreachable"},
+		{"ip6 daddr fe80::/10 counter reject with icmpv6 port-unreachable",
+			"ip6 daddr fe80::/10 counter packets 0 bytes 0 reject with icmpv6 port-unreachable"},
 	}
 	for _, c := range cases {
 		if a, b := NormalizeRule(c.built), NormalizeRule(c.printed); a != b {
@@ -228,6 +257,8 @@ func TestGuardNormalizeMode(t *testing.T) {
 		"counter":  ModeCounter,
 		"DROP":     ModeDrop,
 		" drop  ":  ModeDrop,
+		"reject":   ModeReject,
+		" REJECT ": ModeReject,
 		"nonsense": ModeCounter,
 	} {
 		got, ok := NormalizeMode(in)

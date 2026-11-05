@@ -29,6 +29,7 @@ import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate, ve
 import { cfgString, K } from './config';
 import { capabilityLost } from './capabilityLoss';
 import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
+import { CLAIM_CHECK_UNJOINED } from './settlementClaimCheck';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
 // Order matters only for which subject line is chosen when several cross at once.
@@ -272,6 +273,9 @@ export async function orgPeriodSpendMicros(
  * applied (the outbox stamp follows the global commit), so it is not counted
  * twice in the instant between the two. Only unshipped rows are read, which
  * the pending index serves.
+ *
+ * The claim check is CLAIM_CHECK_UNJOINED (settlementClaimCheck.ts): see there
+ * for why it is not a join.
  */
 export async function pendingOrgAccruals(
   orgId: string, periodStartMs: number, ex: Executor = db,
@@ -282,7 +286,7 @@ export async function pendingOrgAccruals(
       FROM billing_settlement_outbox o
      WHERE o.shipped_at IS NULL AND o.target = 'org' AND o.org_id = ${orgId}
        AND o.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
-       AND NOT EXISTS (SELECT 1 FROM billing_settlement_claims c WHERE c.key = o.key)
+       AND ${CLAIM_CHECK_UNJOINED}
   `) as any[];
   return { sandbox: Number(r?.sandbox ?? 0), volume: Number(r?.volume ?? 0) };
 }

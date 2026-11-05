@@ -1,11 +1,13 @@
 // Root volumes: a sandbox whose root disk is a volume (create option
 // `root_volume`). The volume starts as a metadata-only copy of a per-template
 // seed image (built once per template build and disk size by a gateway host,
-// its blocks under _platform and shared by every root volume of that
-// template), the guest boots from it as /dev/vda, background commits keep it in
-// S3 while it runs, a stop is a final commit and a teardown, and a start boots
-// its head on any host. Off unless flags.vol_root_volume_enabled (or the org's
-// rootVolume override) is on and a create asks for it.
+// when the build finishes or on the first create that needs it, as
+// vol.root_seed_policy says; its blocks under _platform and shared by every
+// root volume of that template), the guest boots from it as /dev/vda,
+// background commits keep it in S3 while it runs, a stop is a final commit
+// and a teardown, and a start boots its head on any host. Off unless
+// flags.vol_root_volume_enabled (or the org's rootVolume override) is on and
+// a create asks for it.
 //
 // One writer, enforced in three places: the create refuses a second mount of a
 // root volume, the start re-points the mount to the next generation only once
@@ -18,16 +20,16 @@
 // org's volume limit, and is deleted once its sandbox is.
 
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { cfgBool, K } from '../config';
-import { volS3, volStorageFingerprint, volRoot, commitDir, deleteObject } from './s3';
+import { cfgBool, cfgNumber, K, platformSweepMode, rootSeedPolicy, rootVolumeEnabled } from '../config';
+import { volS3, volStorageFingerprint, commitDir, deleteObject, isNotFound, platformRootfsDir } from './s3';
 import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
-import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, resolveVolume, type Author } from './service';
+import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, newVolumeFormat, resolveVolume, VOL_FORMAT_CHUNKED, type Author } from './service';
 import { newCommitId, newVolumeId } from './paths';
 import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
@@ -35,6 +37,8 @@ import type { PreparedMount } from './mounts';
 
 type Tx = any;
 const GIB = 1024 ** 3;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 
 /** The mount path that marks a sandbox's root disk. */
 export const ROOT_MOUNT_PATH = '/';
@@ -78,11 +82,52 @@ export function rootSeedKey(tpl: TemplateLike, sizeGiB: number): string {
 const SEED_PREFIX = 'vol.rootfs.';
 const seedStateKey = (fp: string, key: string) => `${SEED_PREFIX}${fp}.${key}`;
 
+/**
+ * vol.root_seed_policy = lazy: a seed no root_volume create used for this
+ * long is retired (reapRootSeeds), and the next create of its template builds
+ * it again. Prod 2026-11-05: 1,098 seeds of 894 templates, ~1.4 TB of blocks
+ * under _platform, built by every template build for two live root volumes.
+ */
+export const seedIdleMs = (): number => Math.max(1, cfgNumber(K.VOL_ROOT_SEED_IDLE_DAYS) || 7) * DAY;
+/**
+ * How long a retired seed keeps its image.json and index.bin: the block
+ * sweep's trash window. A create that read the seed's row before it was
+ * retired copies them seconds later and is a volume, walked by every _platform
+ * sweep, long before they go; the _platform sweep roots every seed dir there is.
+ */
+export const seedGraceMs = (): number => Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+/**
+ * Whether a seed is retired in two steps (marked, then its files a grace
+ * period later): under the lazy policy, and whenever the _platform sweep runs,
+ * whose safety rests on that grace. Otherwise (the defaults) the reaper does
+ * what it did before: the row and the files go in one cycle.
+ */
+export const seedTwoPhase = (): boolean => rootSeedPolicy() === 'lazy' || platformSweepMode() !== 'off';
+/** A seed's usage is stamped at most this often (one conditional write per create past it). */
+const SEED_USED_STAMP_MS = HOUR;
+
 export async function rootSeed(fp: string, key: string, sizeGiB: number): Promise<CommitRef | null> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, seedStateKey(fp, key))).limit(1);
   const v = row?.value as any;
   if (!v?.imageSha || !v?.indexSha) return null;
+  // Retired (reapRootSeeds): serves no new create. Its files stay a grace
+  // period, so building it again (the gateway finds the dir) is quick.
+  if (v.reapedAt) return null;
   return { commitId: '', imageSha: v.imageSha, indexSha: v.indexSha, sizeBytes: Number(v.sizeBytes) || sizeGiB * GIB };
+}
+
+/**
+ * A create made a root volume from the seed: what keeps it from being
+ * retired as idle, and what tells a rebuild of its template to prebuild it.
+ * One conditional statement, at most once an hour per seed; never fails a create.
+ */
+async function markSeedUsed(fp: string, key: string): Promise<void> {
+  const at = new Date().toISOString();
+  await db.execute(sql`
+    UPDATE region_state SET value = value || ${JSON.stringify({ usedAt: at })}::jsonb, updated_at = now()
+     WHERE key = ${seedStateKey(fp, key)} AND value->>'reapedAt' IS NULL
+       AND (value->>'usedAt' IS NULL OR (value->>'usedAt')::timestamptz < ${new Date(Date.now() - SEED_USED_STAMP_MS).toISOString()}::timestamptz)
+  `);
 }
 
 /** volume.gateway.mkrootfs completion. */
@@ -92,14 +137,14 @@ export async function recordRootSeed(fp: string, key: string, r: Record<string, 
     .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostId, updatedAt: new Date() } });
 }
 
-/** Queue the seed's build (one in flight per key), on the template's host when it can serve. */
-async function ensureRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGiB: number): Promise<void> {
+/** Queue the seed's build (one in flight per key), on the template's host when it can serve. False: one was in flight. */
+async function ensureRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGiB: number): Promise<boolean> {
   const inflight = await db.execute(sql`
     SELECT 1 FROM host_commands c
      WHERE c.op = 'volume.gateway.mkrootfs' AND c.status IN ('pending', 'in_progress') AND c.payload->>'key' = ${key}
      LIMIT 1
   `) as any[];
-  if (inflight.length) return;
+  if (inflight.length) return false;
   let hostId: string | null = null;
   if (tpl.hostId) {
     const ok = await db.execute(sql`
@@ -115,6 +160,7 @@ async function ensureRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGi
     payload: { key, source: tpl.rootfsPath, sizeGiB, templateId: tpl.id, manifestS3Key: tpl.manifestS3Key ?? '',
       manifestS3Bucket: tpl.manifestS3Bucket ?? '', totalSizeBytes: Number(tpl.totalSizeBytes ?? 0) },
   });
+  return true;
 }
 
 /** The seed, waiting up to `waitMs` for a build in flight (or one this call starts). */
@@ -133,7 +179,17 @@ async function awaitRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGiB
   return null;
 }
 
-/** The disk sizes a template's seeds are built for ahead of the first create. */
+/** What a seed build and its liveness test need of a template: never build_logs. */
+const SEED_TEMPLATE_COLUMNS = {
+  id: templates.id, state: templates.state, rootfsPath: templates.rootfsPath, contentHash: templates.contentHash,
+  manifestS3Key: templates.manifestS3Key, totalSizeBytes: templates.totalSizeBytes, manifestSha256: templates.manifestSha256,
+};
+const SEED_BUILD_COLUMNS = {
+  ...SEED_TEMPLATE_COLUMNS, orgId: templates.orgId, hostId: templates.hostId, manifestS3Bucket: templates.manifestS3Bucket,
+  defaultDiskGb: templates.defaultDiskGb,
+};
+
+/** vol.root_seed_policy = eager: the disk sizes a template's seeds are built for ahead of the first create. */
 export function seedSizesFor(tpl: TemplateLike): number[] {
   const sizes = new Set<number>([Math.max(1, Number(tpl.defaultDiskGb ?? 0) || 2)]);
   for (const s of (process.env.PT_ROOT_SEED_SIZES_GB ?? '10').split(',')) {
@@ -144,28 +200,93 @@ export function seedSizesFor(tpl: TemplateLike): number[] {
 }
 
 /**
- * A template build finished: queue its root-volume seeds now, so the first
- * root_volume create does not wait for one. Only while the feature is on
- * globally (an org override alone builds lazily, on its first create).
+ * The disk sizes root volumes were made at from any build of the template
+ * within seedIdleMs: what a rebuild prebuilds. Read from the template's seed
+ * rows (usedAt, markSeedUsed), retired ones included: a rebuild retires the
+ * old build's seed, and its use is what the new build's prebuild follows.
  */
-export async function buildRootSeedsForTemplate(templateId: string): Promise<void> {
-  if (!cfgBool(K.VOL_ROOT_VOLUME)) return;
-  const s3 = volS3();
-  if (!s3) return;
-  const fp = volStorageFingerprint(s3.cfg);
-  const [tpl] = await db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
-  if (!tpl || tpl.state !== 'ready') return;
-  for (const size of seedSizesFor(tpl as any)) {
-    const key = rootSeedKey(tpl as any, size);
-    if (await rootSeed(fp, key, size)) continue;
-    await ensureRootSeed(fp, key, tpl as any, size).catch((e) => console.warn(`[rootvol] seed ${key}: ${e?.message ?? e}`));
+export async function usedSeedSizes(fp: string, templateId: string, now = Date.now()): Promise<number[]> {
+  const rows = await db.execute(sql`
+    SELECT key, value->>'usedAt' AS used FROM region_state
+     WHERE key LIKE ${`${SEED_PREFIX}${fp}.%`} AND value->>'templateId' = ${templateId} AND value->>'usedAt' IS NOT NULL
+  `) as Array<{ key: string; used: string | null }>;
+  const sizes = new Set<number>();
+  for (const r of rows) {
+    const used = Date.parse(r.used ?? '');
+    const m = r.key.match(/-(\d+)$/);
+    if (m && Number.isFinite(used) && now - used < seedIdleMs()) sizes.add(Number(m[1]));
   }
+  return [...sizes].sort((a, b) => a - b);
+}
+
+/**
+ * A template build finished: queue the seeds the first root_volume creates
+ * of this build will want, so they do not wait for one. Returns how many it
+ * queued. As vol.root_seed_policy says:
+ *
+ * - eager (default, the behaviour before the policy existed): while
+ *   flags.vol_root_volume_enabled is on globally, the template's default disk
+ *   size and PT_ROOT_SEED_SIZES_GB (an org override alone builds lazily, on its
+ *   first create).
+ * - lazy: only the sizes root volumes were made at from this template within
+ *   seedIdleMs (usedSeedSizes), while root volumes are on for its org. A
+ *   template no root volume is made from gets none: its first create builds
+ *   the seed (createRootVolume waits up to SEED_WAIT_MS for it). Every build
+ *   built two seeds under eager: prod 2026-11-05 had 1,098 seeds of 894
+ *   templates, ~1.4 TB under _platform, and two live root volumes.
+ */
+export async function buildRootSeedsForTemplate(templateId: string): Promise<number> {
+  const lazy = rootSeedPolicy() === 'lazy';
+  if (!lazy && !cfgBool(K.VOL_ROOT_VOLUME)) return 0;
+  const s3 = volS3();
+  if (!s3) return 0;
+  const fp = volStorageFingerprint(s3.cfg);
+  const [tpl] = await db.select(SEED_BUILD_COLUMNS).from(templates).where(eq(templates.id, templateId)).limit(1);
+  if (!tpl || tpl.state !== 'ready') return 0;
+  let sizes: number[];
+  if (lazy) {
+    if (!(tpl.orgId ? rootVolumeEnabled(tpl.orgId) : cfgBool(K.VOL_ROOT_VOLUME))) return 0;
+    sizes = await usedSeedSizes(fp, tpl.id);
+  } else sizes = seedSizesFor(tpl as TemplateLike);
+  let queued = 0;
+  for (const size of sizes) {
+    const key = rootSeedKey(tpl as TemplateLike, size);
+    if (await rootSeed(fp, key, size)) continue;
+    await ensureRootSeed(fp, key, tpl as TemplateLike, size).then((q) => { if (q) queued++; }, (e) => console.warn(`[rootvol] seed ${key}: ${e?.message ?? e}`));
+  }
+  return queued;
+}
+
+/**
+ * The format of a new root disk: the org's format for a new volume
+ * (newVolumeFormat), at most 2, and 2 only while the save path that makes it
+ * cost what a format 1 root's does is on (the L2 and fast ack, the same two
+ * flags mountPolicy reads).
+ *
+ * - A root never takes format 3 (whole blocks in packs): it has no fast ack.
+ * - A format 2 save writes its chunks (plan, catalog, packs, recipes) before
+ *   the commit is acknowledged, unless fast ack takes that behind the ack.
+ *   Without it a root's save of a large install takes 3-7 times as long as a
+ *   format 1 root's (2.1-5.7 s against 0.5-0.8 s for 20-50 thousand files),
+ *   which is its RPO. Small saves, the journal and logs that make most of a
+ *   root's commits, cost the same either way. With fast ack both acknowledge
+ *   alike.
+ */
+export function rootVolumeFormat(orgId: string): number {
+  const f = Math.min(newVolumeFormat(orgId), VOL_FORMAT_CHUNKED);
+  if (f >= VOL_FORMAT_CHUNKED && !(cfgBool(K.VOL_L2_ENABLED) && cfgBool(K.VOL_FAST_COMMIT_ACK))) return 1;
+  return f;
 }
 
 /**
  * A new volume whose head is a byte copy of the template's seed image:
  * metadata only, every block shared with the seed. Waits for a seed being
  * built; 503 (retry) only when that takes longer than SEED_WAIT_MS.
+ *
+ * Its format is the org's for a new volume (newVolumeFormat, rootVolumeFormat):
+ * the seed's blocks stay whole under _platform, and what the guest writes from
+ * then on is stored as format 2 stores it. As for a data volume, a format 2
+ * root needs a gateway that reads chunked blocks; with none it is format 1.
  */
 export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB: number, author: Author): Promise<VolumeRecord> {
   const s3 = volS3();
@@ -176,10 +297,25 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
   if (!seed) {
     throw new VolConflict(503, 'unavailable', 'the root volume image for this template is being prepared; retry shortly', { retry_after: 5 });
   }
-  const gw = await pickGatewayHost(fp, null, undefined, 0, false);
+  let format = rootVolumeFormat(orgId);
+  let gw = await pickGatewayHost(fp, null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0, false);
+  if (!gw && format >= VOL_FORMAT_CHUNKED) {
+    format = 1;
+    gw = await pickGatewayHost(fp, null, undefined, 0, false);
+  }
   const id = newVolumeId();
   const commitId = newCommitId();
-  await copyCommitFiles(s3, `${volRoot(s3.cfg)}_platform/rootfs/${key}/`, commitDir(s3.cfg, orgId, id, commitId));
+  try {
+    await copyCommitFiles(s3, platformRootfsDir(s3.cfg, key), commitDir(s3.cfg, orgId, id, commitId));
+  } catch (e) {
+    if (!isNotFound(e) || !seedTwoPhase()) throw e;
+    // The seed's files went under a row that still names them (the reaper
+    // deleted a retired seed's files as a create built it again): forget that
+    // row, so the retry builds the seed over again.
+    await db.delete(regionState).where(and(eq(regionState.key, seedStateKey(fp, key)), sql`${regionState.value}->>'imageSha' = ${seed.imageSha}`)).catch(() => {});
+    throw new VolConflict(503, 'unavailable', 'the root volume image for this template is being prepared; retry shortly', { retry_after: 5 });
+  }
+  void markSeedUsed(fp, key).catch((e) => console.warn(`[rootvol] seed ${key}: usage not recorded: ${e?.message ?? e}`));
   let init: any = null;
   const row = await db.transaction(async (tx: Tx) => {
     const now = new Date();
@@ -191,7 +327,7 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
       // A root filesystem is never synced into from head: one writer, explicit pulls only.
       syncMode: 'git',
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
-      temporary: false, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
+      temporary: false, volFormat: format, createdBy: author.userId ?? null, updatedAt: now,
     }).returning();
     init = await appendHead(tx, v, {
       id: commitId, kind: 'init', ref: { ...seed, commitId }, logicalBytes: 0, fileCount: 0,
@@ -265,8 +401,22 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     return p;
   };
   // One lock order for every create: by volume id, each volume once.
+  //
+  // SHARED for a volume this create mounts only shared, EXCLUSIVE for one it
+  // mounts as its root or exclusively. A delete (service.ts deleteVolumeRow)
+  // and a root or exclusive mount still exclude every other holder, so each
+  // check below still reads under a lock that orders it against them; two
+  // shared mounts of one volume have nothing to check against each other.
+  // Exclusive for all, every create and attach of a shared drive queued behind
+  // the last one's whole transaction: prod 2026-11-03, one tenant's 'Company'
+  // drive (1,349 live mounts) took ~350 of these an hour (161 attaches at 717
+  // ms p50, 145 detaches, 42 creates at 2.0 s), and the creates' w_mount_rows
+  // was 116-160 ms for 3 round trips.
   const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
-  const locks = ids.map((id) => send(tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`)));
+  const exclusiveIds = new Set(prepared.filter((p) => p.exclusive || p.mountPath === ROOT_MOUNT_PATH).map((p) => p.vol.id));
+  const locks = ids.map((id) => send(tx.execute(exclusiveIds.has(id)
+    ? sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`
+    : sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${id}`}))`)));
   // The volume row of every single-writer mount (exclusive or root), held to
   // the end of the create: the lock a commit moves head under (commits.ts
   // submitCommit, FOR NO KEY UPDATE, which the mount rows' FK KEY SHARE does
@@ -279,9 +429,20 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
   const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null }>>));
+  // Whether the volume has a live root or exclusive mount, and whether it has more than one live
+  // mount: the two facts the checks below use, not every live row. A shared Kortix drive carries
+  // 1,245 live mounts of 17,157 rows (prod 2026-11-04): reading them all was 15.5 ms and 782
+  // buffers per mount in every create. Both answers come from partial indexes
+  // (migrations/2026-11-04-volume-mounts-live-indexes.sql).
   const mounts = prepared.map((p) => send(tx.execute(sql`
-    SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
-  `) as Promise<Array<{ mount_path: string; exclusive: boolean }>>));
+    SELECT (SELECT mount_path FROM volume_mounts
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND (mount_path = '/' OR exclusive)
+             ORDER BY (mount_path = '/') DESC LIMIT 1) AS sole_path,
+           (SELECT bool_or(exclusive) FROM (SELECT exclusive FROM volume_mounts
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND (mount_path = '/' OR exclusive)) e) AS has_exclusive,
+           (SELECT count(*) FROM (SELECT 1 FROM volume_mounts
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL LIMIT 2) t)::int AS live
+  `) as Promise<Array<{ sole_path: string | null; has_exclusive: boolean | null; live: number }>>));
   // An exclusive mount (the work volume) is its volume's only mount, and
   // nothing may still be on its way to that volume's head.
   const heads = prepared.map((p) => (p.exclusive ? send(assertNothingMovesHead(p.vol, tx)) : null));
@@ -307,12 +468,12 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   }
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
-    const rows = await mounts[i];
-    const hasRoot = rows.some((r) => r.mount_path === ROOT_MOUNT_PATH);
-    if (hasRoot && rows.length > 1) {
+    const [m] = await mounts[i];
+    const many = Number(m?.live ?? 0) > 1;
+    if (m?.sole_path === ROOT_MOUNT_PATH && many) {
       throw new VolConflict(409, 'root_volume_in_use', `volume ${p.vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     }
-    if (rows.some((r) => r.exclusive === true) && rows.length > 1) {
+    if (m?.has_exclusive === true && many) {
       throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
     }
     if (heads[i]) await heads[i];
@@ -356,7 +517,10 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
  * mount of it is allowed).
  */
 export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+  // Shared: an attach is never exclusive (only a create makes one), so it need
+  // only exclude a delete and a create's exclusive or root mount, which take
+  // this lock exclusively (assertSingleWriter).
+  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${vol.id}`}))`);
   await assertVolumeLive(tx, vol);
   const rows = await tx.execute(sql`
     SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1
@@ -470,22 +634,62 @@ export async function settleStrandedExclusiveMounts(sandboxId: string, opts: Set
   return 'skipped';
 }
 
+/** A host silent this long is gone for a settle: its mounts are released without its answer. */
+export const LOST_HOST_RELEASE_MS = 10 * 60_000;
+
+/**
+ * Why a mount may be released without its host's word: its sandbox's restart
+ * fenced it off a host that could not stop it (boxRestart.ts FENCE), or its
+ * host has been silent past LOST_HOST_RELEASE_MS. Either way the generation
+ * the start opens next fences any later commit from that host, and what it
+ * had not saved is reported lost, never silently merged.
+ */
+export function fencedRelease(f: { restartFenced: boolean; hostState: string | null; hostLastHeartbeat: Date | null }, now = Date.now()):
+  null | 'fenced' | 'host_lost' {
+  // A dead host is never asked (the ask would only wait out its timeout).
+  const silent = !f.hostLastHeartbeat || now - f.hostLastHeartbeat.getTime() > LOST_HOST_RELEASE_MS;
+  if ((f.hostState === 'lost' || f.hostState === 'gone') && silent) return 'host_lost';
+  if (f.restartFenced) return 'fenced';
+  return null;
+}
+
 async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$inferSelect | null, what: string, opts: SettleOpts): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   const now = opts.now ?? Date.now();
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
-  const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  const [sbx] = await db.select({ state: sandboxes.state, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
   // before it re-points the root mount): never a sandbox that runs.
   if (!sbx || !['stopped', 'starting', 'failed-start'].includes(sbx.state)) return 'skipped';
-  if (m.updatedAt && now - new Date(m.updatedAt).getTime() < STRANDED_ROOT_GRACE_MS) return 'skipped';
+  const rs = (sbx.metadata as any)?.restart;
+  const [h] = await db.execute(sql`SELECT state, last_heartbeat AS "lastHeartbeat" FROM hosts WHERE id = ${m.hostId}`) as any[];
+  const force = fencedRelease({
+    restartFenced: !!rs?.fenced && (rs.phase === 'starting' || rs.phase === 'stopping'),
+    hostState: h?.state ?? 'gone',
+    hostLastHeartbeat: h?.lastHeartbeat ? new Date(h.lastHeartbeat) : null,
+  }, now);
+  if (!force && m.updatedAt && now - new Date(m.updatedAt).getTime() < STRANDED_ROOT_GRACE_MS) return 'skipped';
   let st: HostMountStatus | null = null;
-  try {
-    st = await (opts.ask ?? ((h, id) => askHostMountStatus(h, id, opts.waitMs ?? 20_000)))(m.hostId, m.id);
-  } catch (e: any) {
-    console.warn(`[${what}] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
+  if (force !== 'host_lost') {
+    try {
+      st = await (opts.ask ?? ((hid, id) => askHostMountStatus(hid, id, opts.waitMs ?? (force ? 5_000 : 20_000))))(m.hostId, m.id);
+    } catch (e: any) {
+      console.warn(`[${what}] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
+    }
+  }
+  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
+  if (force) {
+    // A fenced host that answers with the mount closed and its writes still
+    // uploading is saving them: those are kept (a start waits for them, as
+    // after any stop). Anything else (no answer, a dead host, a mount still
+    // open under a CH that cannot exit) is released at its last commit.
+    const draining = !!st?.known && !!st.closed && st.clean === false;
+    if (draining) return 'held';
+    return await releaseLost(sandboxId, m, what, same,
+      force === 'host_lost'
+        ? `lost: host ${m.hostId} stopped reporting; changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`
+        : `lost: host ${m.hostId} could not stop the machine and it was moved off it; changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`);
   }
   if (!st) return 'unknown';
-  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
   if (st.known || (st.onDisk?.length ?? 0) > 0) {
     if (st.known && st.closed && st.clean === false && m.state !== 'unflushed') {
       await db.update(volumeMounts).set({
@@ -499,10 +703,22 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
   }
   const lost = `lost: host ${m.hostId} no longer holds this mount (its close never reached the control plane); ` +
     `changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`;
+  return await releaseLost(sandboxId, m, what, same, lost);
+}
+
+/** Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. */
+async function releaseLost(sandboxId: string, m: typeof volumeMounts.$inferSelect, what: string, same: SQL | undefined, lost: string): Promise<'released' | 'skipped'> {
   const done = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: lost, updatedAt: new Date() })
     .where(same).returning({ id: volumeMounts.id });
   if (done.length === 0) return 'skipped'; // it moved meanwhile: the caller looks again
   notifyVol(mountKey(m.id));
+  // The start's repoint clears the mount's error a moment later; the restart
+  // record keeps what was lost, for its data statement (boxRestart.ts).
+  const loss = { mount_path: m.mountPath, saved_at: m.lastCommitAt ? new Date(m.lastCommitAt).toISOString() : null };
+  await db.execute(sql`
+    UPDATE sandboxes SET metadata = jsonb_set(metadata, '{restart,losses}',
+           COALESCE(metadata->'restart'->'losses', '[]'::jsonb) || jsonb_build_array(${JSON.stringify(loss)}::jsonb))
+     WHERE id = ${sandboxId} AND metadata->'restart'->>'phase' IN ('stopping', 'starting')`);
   console.warn(`[${what}] ${sandboxId}: mount ${m.id} released: ${lost}`);
   return 'released';
 }
@@ -744,35 +960,135 @@ export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Prom
   return n;
 }
 
+const SEED_PAGE = 1000;
+/** Retired seeds whose files go in one reaper cycle (two S3 deletes each). */
+const SEED_DELETE_MAX = 200;
+
 /**
- * Seeds no root volume can be made from any more: their template is gone,
- * failed or deprecated, or was rebuilt (the key moved on). The region_state
- * row and the seed's image.json and index.bin go; its blocks stay under
- * _platform (root volumes made from it still read them; _platform is never
- * swept).
+ * Retires the seeds no root volume will be made from: their template is
+ * gone, failed or deprecated, or was rebuilt (the key moved on). Under
+ * vol.root_seed_policy = lazy also a seed no create used within seedIdleMs
+ * (built more than that long ago, and used never or not since), and a seed
+ * from before templateId was recorded once it is idle. Retiring is always
+ * safe for the volumes made from a seed: their commits hold copies of its
+ * image.json and index.bin, and the _platform sweep keeps every block a
+ * retained commit of any volume names. It only costs the next create of that
+ * template a build.
+ *
+ * Two steps when seedTwoPhase (lazy, or the _platform sweep not off): the
+ * row is marked reapedAt (rootSeed serves it to no new create), and
+ * seedGraceMs later the seed's image.json and index.bin go, then the row.
+ * Only then does the _platform sweep (platformSweep.ts) stop rooting the seed
+ * and reclaim the blocks no volume names. Otherwise (the defaults) exactly
+ * the reaper before the policy existed: its first page of rows only, the row
+ * then the files in one cycle, a legacy seed left alone.
  */
-export async function reapRootSeeds(): Promise<number> {
+export async function reapRootSeeds(now = Date.now()): Promise<{ retired: number; deleted: number }> {
+  const out = { retired: 0, deleted: 0 };
   const s3 = volS3();
-  if (!s3) return 0;
+  if (!s3) return out;
   const fp = volStorageFingerprint(s3.cfg);
   const prefix = `${SEED_PREFIX}${fp}.`;
-  const rows = await db.select().from(regionState).where(sql`${regionState.key} LIKE ${prefix + '%'}`).limit(1000);
-  let n = 0;
-  for (const row of rows) {
-    const key = row.key.slice(prefix.length);
-    const m = key.match(/-(\d+)$/);
-    const v = row.value as any;
-    const templateId: string | null = v?.templateId ?? null;
-    if (!templateId || !m) continue; // a seed from before templateId was recorded: left alone
-    const [tpl] = await db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
-    const live = tpl && tpl.state === 'ready' && rootSeedKey(tpl as any, Number(m[1])) === key;
-    if (live) continue;
-    const at = Date.parse(v?.at ?? '');
-    if (Number.isFinite(at) && Date.now() - at < 3_600_000) continue; // a just-built seed of a template mid-update
-    await db.delete(regionState).where(eq(regionState.key, row.key));
-    const dir = `${volRoot(s3.cfg)}_platform/rootfs/${key}/`;
-    await Promise.all([deleteObject(s3, `${dir}image.json`), deleteObject(s3, `${dir}index.bin`)]).catch(() => {});
-    n++;
+  const lazy = rootSeedPolicy() === 'lazy';
+  const twoPhase = seedTwoPhase();
+  const idleMs = lazy ? seedIdleMs() : null;
+  const graceMs = seedGraceMs();
+  const retire: Array<{ rowKey: string; key: string }> = [];
+  const expired: Array<{ rowKey: string; key: string; reapedAt: string }> = [];
+  for (let after = ''; ;) {
+    const rows = twoPhase
+      ? await db.select({ key: regionState.key, value: regionState.value }).from(regionState)
+        .where(and(sql`${regionState.key} LIKE ${prefix + '%'}`, after ? sql`${regionState.key} > ${after}` : undefined))
+        .orderBy(regionState.key).limit(SEED_PAGE)
+      : await db.select({ key: regionState.key, value: regionState.value }).from(regionState).where(sql`${regionState.key} LIKE ${prefix + '%'}`).limit(SEED_PAGE);
+    if (!rows.length) break;
+    after = rows[rows.length - 1]!.key;
+    // Every seed's template in ONE read, and only the columns the liveness
+    // test below uses (state + rootSeedKey's inputs). This ran every vol GC
+    // cycle as one full-row read per seed: prod 2026-11-05 had ~850 seeds,
+    // so ~850 sequential round trips a minute, each shipping the template's
+    // build_logs (~27 KB a row), ~340 KB/s of PlanetScale egress (~0.9 TB a
+    // month) for a check that needs ~100 bytes a template.
+    const templateIds = [...new Set(rows.map((r) => (r.value as any)?.templateId).filter((v): v is string => typeof v === 'string' && v !== ''))];
+    const tplRows = templateIds.length
+      ? await db.select(SEED_TEMPLATE_COLUMNS).from(templates).where(inArray(templates.id, templateIds))
+      : [];
+    const byId = new Map<string, SeedTemplate>(tplRows.map((t) => [t.id, t as SeedTemplate] as const));
+    for (const row of rows) {
+      const key = row.key.slice(prefix.length);
+      const v = row.value as any;
+      const reapedAt = Date.parse(v?.reapedAt ?? '');
+      if (Number.isFinite(reapedAt)) {
+        // Retired earlier: its files go once the grace is over (at once if
+        // two steps are no longer asked for).
+        if (!twoPhase || now - reapedAt >= graceMs) expired.push({ rowKey: row.key, key, reapedAt: String(v.reapedAt) });
+        continue;
+      }
+      if (seedRetires(key, v, byId, now, idleMs)) retire.push({ rowKey: row.key, key });
+    }
+    if (!twoPhase || rows.length < SEED_PAGE) break;
   }
-  return n;
+  if (!twoPhase) {
+    // Before the policy existed, and still the default: the row, then the
+    // seed's image.json and index.bin, in the same cycle.
+    for (const r of retire) {
+      await db.delete(regionState).where(eq(regionState.key, r.rowKey));
+      const dir = platformRootfsDir(s3.cfg, r.key);
+      await Promise.all([deleteObject(s3, `${dir}image.json`), deleteObject(s3, `${dir}index.bin`)]).catch(() => {});
+      out.retired++;
+      out.deleted++;
+    }
+  } else if (retire.length) {
+    // One statement for every seed retired this cycle (the first lazy cycle
+    // retires most of prod's); a seed a create built again since it was read
+    // keeps its new row.
+    const marked = await db.update(regionState)
+      .set({ value: sql`${regionState.value} || ${JSON.stringify({ reapedAt: new Date(now).toISOString() })}::jsonb`, updatedAt: new Date(now) })
+      .where(and(inArray(regionState.key, retire.map((r) => r.rowKey)), sql`${regionState.value}->>'reapedAt' IS NULL`))
+      .returning({ key: regionState.key });
+    out.retired = marked.length;
+  }
+  for (const e of expired.slice(0, SEED_DELETE_MAX)) {
+    const dir = platformRootfsDir(s3.cfg, e.key);
+    try {
+      // The row only once both are gone, so a failed delete is tried again
+      // next cycle and no seed dir outlives its row unnoticed.
+      await deleteObject(s3, `${dir}index.bin`);
+      await deleteObject(s3, `${dir}image.json`);
+    } catch (err: any) {
+      console.warn(`[rootvol] retired seed ${e.key}: files not deleted: ${err?.message ?? err}`);
+      continue;
+    }
+    // Unless a create built the seed again since it was read (a new row, no
+    // reapedAt): that row names files just deleted, and the create that
+    // copies them forgets it (createRootVolume) so the next one rebuilds.
+    await db.delete(regionState).where(and(eq(regionState.key, e.rowKey), sql`${regionState.value}->>'reapedAt' = ${e.reapedAt}`));
+    out.deleted++;
+  }
+  return out;
+}
+
+type SeedTemplate = { id: string; state: string; rootfsPath: string; contentHash: string | null; manifestS3Key: string | null; totalSizeBytes: number | null; manifestSha256: string | null };
+
+/**
+ * Whether reapRootSeeds retires a seed now (pure). `v` is its region_state
+ * value; `idleMs` is null under the eager policy.
+ * - Its template is gone, not ready, or keys to another seed: retired once
+ *   it is an hour old (a just-built seed of a template mid-update stays).
+ * - Its template still keys to it: kept; under lazy, retired once idle, no
+ *   create having used it (usedAt) or built it (at) within idleMs.
+ * - From before templateId was recorded: kept; under lazy, retired once idle.
+ */
+export function seedRetires(key: string, v: any, templatesById: Map<string, SeedTemplate>, now: number, idleMs: number | null): boolean {
+  const at = Date.parse(v?.at ?? '');
+  const used = Date.parse(v?.usedAt ?? '');
+  const lastUse = Math.max(Number.isFinite(at) ? at : 0, Number.isFinite(used) ? used : 0);
+  const idle = idleMs !== null && now - lastUse >= idleMs;
+  const m = key.match(/-(\d+)$/);
+  const templateId: string | null = typeof v?.templateId === 'string' && v.templateId ? v.templateId : null;
+  if (!templateId || !m) return idle;
+  const tpl = templatesById.get(templateId);
+  const current = !!tpl && tpl.state === 'ready' && rootSeedKey(tpl, Number(m[1])) === key;
+  if (current) return idle;
+  return !(Number.isFinite(at) && now - at < HOUR);
 }

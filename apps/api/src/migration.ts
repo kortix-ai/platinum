@@ -23,6 +23,7 @@ import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { guestKernelCompatible } from './guestKernel';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 import { GENERAL_POOL } from './hostPools';
+import { cpuFeaturesCompatReason } from './cpuFeatures';
 
 export type MigrateOpts = {
   targetHostId: string; keepStopped?: boolean;
@@ -38,6 +39,14 @@ export type MigrateOpts = {
    * rolls the migration back like any other failure.
    */
   beforeStart?: (targetHostId: string) => Promise<void>;
+  /**
+   * The caller starts the box on the target next (/resume). The source keeps its
+   * copy until the target reports it running, and a start that fails there puts
+   * the box back on the source (relocationOrigin.ts), instead of this migration
+   * deleting the source's directory before anything has tried to restore it.
+   * Moves with no start behind them (drain, rebalance) release the source here.
+   */
+  keepSourceUntilRunning?: boolean;
 };
 
 // Cross-host S3 restore is safe only when every object is bound to one
@@ -56,6 +65,8 @@ export type ImmutableResumeRefs = {
   snapRefsDescriptorKey?: string | null;
   snapRefsDescriptorEtag?: string | null;
   snapRefsGeneration?: string | null;
+  /** The generation whose memory image archiveMemoryDrop.ts dropped (hasDiskOnlyImmutableResumeRefs). */
+  snapRefsMemDroppedGen?: string | null;
 };
 
 /**
@@ -108,6 +119,47 @@ export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boole
 }
 
 /**
+ * A DISK-ONLY generation: complete immutable refs whose memory image was
+ * dropped ON PURPOSE (archiveMemoryDrop.ts, flags.archive_drop_memory), so a
+ * restore rebuilds the rootfs and the stop metadata and cold-boots the disk.
+ *
+ * Explicit, not "complete minus memory": the drop records the generation it
+ * dropped from (snap_refs_mem_dropped_gen), and the shape holds only while that
+ * equals snap_refs_generation with the memory pointer absent. Refs that merely
+ * lack a memory key stay INCOMPLETE and restore from nothing but a tarball. A
+ * later stop's refs name a new generation and void the shape with no write.
+ * Everything a cold boot reads — descriptor with etag, rootfs, sidecar, bucket,
+ * all under one generation, bounded sizes — is checked exactly as
+ * hasCompleteImmutableResumeRefs checks it; host-agent's
+ * validateDiskOnlyResumeRefsEnvelope is the same rule at the host boundary.
+ *
+ * Not a memory resume: every caller that needs RAM (migrate, relocation, the
+ * start's snapRefs, the wedged-VMM exit) keeps asking hasCompleteImmutableResumeRefs,
+ * which this shape fails.
+ */
+export function hasDiskOnlyImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  const generation = refs.snapRefsGeneration ?? '';
+  if (!/^\d{10,16}-[0-9a-f]{32}$/.test(generation)) return false;
+  if (refs.snapRefsMemDroppedGen !== generation) return false;
+  if ((refs.snapRefsMemKey ?? '') !== '') return false;
+  if (Number(refs.snapRefsMemSize ?? 0) !== 0) return false;
+  const generationPath = `/generations/${generation}/`;
+  const keys = [refs.snapRefsRootfsKey, refs.snapRefsSidecarKey, refs.snapRefsDescriptorKey];
+  if (keys.some((key) => typeof key !== 'string' || !key.includes(generationPath))) return false;
+  if (!refs.snapRefsDescriptorKey!.endsWith('/resume-v2.json')) return false;
+  if (!refs.snapRefsBucket || !refs.snapRefsDescriptorEtag) return false;
+  const boundedPositiveInt = (value: number | null | undefined, max: number) =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max;
+  return boundedPositiveInt(refs.snapRefsRootfsSize, 256 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsSidecarSize, 16 * 1024 ** 2);
+}
+
+/** Either shape a refs restore can rebuild an archived box from: a memory resume, or a disk-only cold boot. */
+export function hasRestorableImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  return hasCompleteImmutableResumeRefs(refs) || hasDiskOnlyImmutableResumeRefs(refs);
+}
+
+/**
  * The agent-facing snapRefs payload for a row, or null when the refs must not
  * be handed to a host.
  *
@@ -137,6 +189,61 @@ export function snapRefsPayloadFor(row: ImmutableResumeRefs & {
     s3Bucket: row.snapRefsBucket ?? '', descriptorKey: row.snapRefsDescriptorKey ?? '',
     descriptorETag: row.snapRefsDescriptorEtag ?? '', generation: row.snapRefsGeneration ?? '',
     captureToken: row.snapCaptureToken ?? '',
+  };
+}
+
+/**
+ * The snapRefs a sandbox.unarchive carries: the memory resume when the refs are
+ * complete (snapRefsPayloadFor), else the DISK-ONLY generation when the memory
+ * image was dropped (hasDiskOnlyImmutableResumeRefs), else null and the host
+ * restores the tarball.
+ *
+ * The disk-only payload has no memory pointer at all and says so with
+ * diskOnly: true. The host (unarchive_disk_only.go) then materializes the rootfs
+ * and the stop metadata as a disk-only stop, and the start cold-boots it. The
+ * same freshness gate applies: a disk-only set from a previous stop would be a
+ * silent rollback of the disk.
+ *
+ * Only an unarchive may carry it. A sandbox.start, a migrate or a relocation
+ * needs a memory image and keeps asking snapRefsPayloadFor.
+ */
+export function unarchiveSnapRefsPayloadFor(row: ImmutableResumeRefs & {
+  snapRefsUploadedAt: Date | null;
+  stoppedAt: Date | null;
+  snapRefsCaptureToken?: string | null;
+  snapCaptureToken?: string | null;
+}): Record<string, unknown> | null {
+  const full = snapRefsPayloadFor(row);
+  if (full) return full;
+  if (!hasDiskOnlyImmutableResumeRefs(row)) return null;
+  if (!snapRefsFreshForCurrentStop(row)) return null;
+  return {
+    rootfsManifestKey: row.snapRefsRootfsKey, rootfsSizeBytes: row.snapRefsRootfsSize ?? 0,
+    sidecarS3Key: row.snapRefsSidecarKey ?? '', sidecarSizeBytes: row.snapRefsSidecarSize ?? 0,
+    s3Bucket: row.snapRefsBucket ?? '', descriptorKey: row.snapRefsDescriptorKey ?? '',
+    descriptorETag: row.snapRefsDescriptorEtag ?? '', generation: row.snapRefsGeneration ?? '',
+    captureToken: row.snapCaptureToken ?? '',
+    diskOnly: true,
+  };
+}
+
+/**
+ * The whole sandbox.unarchive payload for a row: the tarball key, the refs
+ * (unarchiveSnapRefsPayloadFor), and for a disk-only restore the box's shape,
+ * which the host uses only where the archived stop-meta predates it.
+ */
+export function unarchivePayloadFor(id: string, row: Parameters<typeof unarchiveSnapRefsPayloadFor>[0] & {
+  archiveS3Key?: string | null; cpu?: number | null; ramMb?: number | null; vsockCid?: number | null;
+}): Record<string, unknown> {
+  const snapRefs = unarchiveSnapRefsPayloadFor(row);
+  return {
+    sandboxId: id, s3Key: row.archiveS3Key ?? undefined,
+    ...(snapRefs ? { snapRefs } : {}),
+    ...(snapRefs?.diskOnly ? {
+      ...(row.cpu ? { cpu: row.cpu } : {}),
+      ...(row.ramMb ? { ramMb: row.ramMb } : {}),
+      ...(row.vsockCid ? { vsockCid: row.vsockCid } : {}),
+    } : {}),
   };
 }
 
@@ -279,6 +386,11 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
       `CPUID. Pick a ${a} target.`;
   }
+  // Same microarch is necessary, not sufficient: the kernel decides which of
+  // the CPU's features KVM offers a guest (cpuFeatures.ts; rig 2026-11-02, two
+  // EPYC 4245P hosts on different kernels, RDSEED on one only).
+  const cpu = cpuFeaturesCompatReason(src, tgt);
+  if (cpu) return `cross-kernel migration refused: ${cpu}`;
   // Host-pool fence (src/hostPools.ts). A drain, a rebalance or an operator
   // migrate moves a sandbox WITHOUT going through schedule(), so this is the
   // only place those paths learn that a dedicated pool is reserved: evacuating
@@ -371,6 +483,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   console.log(`[migrate] ${sandboxId}: ${src.id} (${srcRoot}) → ${tgt.id} (${tgtRoot})`);
   const startedRunning = sbx.state === 'running';
+  // Only a stopped move whose start the caller makes: a running migration
+  // starts the box itself and waits for it before Step 5 releases the source.
+  const keepSource = opts.keepSourceUntilRunning === true && !(startedRunning && !opts.keepStopped);
+  // The row's relocation origin before the flip, which a rollback restores.
+  let prevOrigin: string | null = null;
   // Hoisted out of the try below so the post-migration summary log can read them.
   let fastPathOk = false;
   let fetchMs = 0;
@@ -695,11 +812,15 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // either the tombstone is visible here and the row stays on the source, where
   // the delete went, or the delete runs after this commit and goes to the target.
   await db.transaction(async (tx) => {
-    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId })
       .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
     if (locked?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
     if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
-    await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+    prevOrigin = locked.origin ?? null;
+    await tx.update(sandboxes).set({
+      hostId: tgt.id,
+      ...(keepSource ? { relocationOriginHostId: sql`COALESCE(${sandboxes.relocationOriginHostId}, ${src.id})` } : {}),
+    }).where(eq(sandboxes.id, sandboxId));
   });
   flipped = true;
 
@@ -791,7 +912,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // Each rollback write is guarded too: a delete can also land DURING it.
     if (flipped) {
       await db.transaction(async (tx) => {
-        await tx.update(sandboxes).set({ hostId: src.id }).where(live);
+        // Back as it was before the flip, an earlier move's origin included.
+        await tx.update(sandboxes).set({ hostId: src.id, ...(keepSource ? { relocationOriginHostId: prevOrigin } : {}) }).where(live);
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }
@@ -823,22 +945,27 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   }
 
   // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
-  // because it has the file perms; result not awaited.
-  // FMEA G3/C4: host_commands are at-least-once; a redelivered delete_dir could
-  // RemoveAll a dir that the sandbox has since ROUND-TRIPPED back to (A→B→A) and
-  // re-materialized → data loss. Stamp the moment we scheduled the cleanup; the
-  // host-agent skips the delete if the dir's rootfs was (re)written after it.
-  await enqueueHostCommand({
-    hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
-    payload: {
-      sandboxId,
-      notAfterMs: Date.now(),
-      // A delayed at-least-once cleanup may arrive after A -> B -> A and a
-      // second stop. The source agent deletes only if its durable local marker
-      // still names this exact stopped incarnation.
-      expectedCaptureToken: cleanupCaptureToken,
-    },
-  });
+  // because it has the file perms; result not awaited. Not for a move whose
+  // start is still to come (keepSourceUntilRunning): the source's copy is the
+  // fallback until the target runs the box, and releasing it is the start
+  // completion's job (relocationOrigin.ts).
+  if (!keepSource) {
+    // FMEA G3/C4: host_commands are at-least-once; a redelivered delete_dir could
+    // RemoveAll a dir that the sandbox has since ROUND-TRIPPED back to (A→B→A) and
+    // re-materialized → data loss. Stamp the moment we scheduled the cleanup; the
+    // host-agent skips the delete if the dir's rootfs was (re)written after it.
+    await enqueueHostCommand({
+      hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
+      payload: {
+        sandboxId,
+        notAfterMs: Date.now(),
+        // A delayed at-least-once cleanup may arrive after A -> B -> A and a
+        // second stop. The source agent deletes only if its durable local marker
+        // still names this exact stopped incarnation.
+        expectedCaptureToken: cleanupCaptureToken,
+      },
+    });
+  }
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
 

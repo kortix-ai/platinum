@@ -1,0 +1,426 @@
+# placement.sh: where each byte lives on a box (docs/internal/storage-classes.md).
+#
+# Run as root by placement.rs, from `ptxp agent` (every SCAN_EVERY), at box
+# start before anything else (ensure_box_services) and right after a
+# `git worktree add` or `git clone` (the git wrapper). The header placement.rs
+# writes sets MODE (ensure|scan|plan), WORK, SCR, PT_USER, ONLY, MIGRATE,
+# REHYDRATE.
+#
+# Rules, in this order, for every repository and worktree under $WORK:
+#   - Rebuildable output has a known name next to the file that makes it:
+#     node_modules (a lockfile, or a package.json at the repository root),
+#     .next (next.config.*), .turbo (turbo.json), target (the top
+#     Cargo.toml), .venv (uv.lock, or a .venv already there).
+#   - Git must ignore it AND hold none of its files: whatever git tracks, or
+#     does not ignore, is the user's and stays on the saved disk.
+#   - A `keep <path>` rule (in $WORK/.pt/storage-rules) keeps it on the saved
+#     disk. `off` turns placement off for the box. `scratch <path>` places one
+#     more ignored, untracked folder.
+#   - It is bind-mounted from the deps filesystem ($SCR/deps). A link would be
+#     simpler, but tools that resolve real paths reject one that leaves the
+#     project (Turbopack, Astro/Vite through pnpm: measured, the doc says so).
+#     The deps filesystem is XFS with reflink in a sparse file on the scratch
+#     disk: pnpm's store lives on it too, and a clone (reflink) crosses
+#     bind mounts of one filesystem where a hard link cannot (EXDEV).
+#   - The mount list is recorded in $WORK/.pt/placed (saved with /work), so
+#     every start (same host or not) mounts each again before anything runs.
+#
+# Output: one line per decision, `place<TAB>action<TAB>path<TAB>detail`.
+set -u
+umask 022
+MODE=${MODE:-scan}
+WORK=${WORK:-/work}
+SCR=${SCR:-/scratch}
+U=${PT_USER:-dev}
+ONLY=${ONLY:-}
+MIGRATE=${MIGRATE:-1}
+REHYDRATE=${REHYDRATE:-1}
+DEPS=$SCR/deps
+IMG=$SCR/.pt/deps.xfs
+MAN=$WORK/.pt/placed
+HAD=$WORK/.pt/placed-installed   # node_modules seen installed once: rehydrated when emptied
+RULES=$WORK/.pt/storage-rules
+TRASH=$WORK/.pt/trash
+LOG=$SCR/.pt/rehydrate.log
+MAX_MIGRATE=${MAX_MIGRATE:-2}
+MOUNTINFO=${PT_MOUNTINFO:-/proc/self/mountinfo}
+T=$(printf '\t')
+
+emit() { printf 'place\t%s\t%s\t%s\n' "$1" "$2" "${3:-}"; }
+mounted() { awk -v p="$1" '$5 == p { f = 1 } END { exit !f }' "$MOUNTINFO" 2>/dev/null; }
+as_user() { if [ "$(id -u)" = 0 ] && [ "$U" != root ]; then runuser -u "$U" -- "$@"; else "$@"; fi; }
+mkdir_user() { install -d -m 755 -o "$U" -g "$U" "$@" 2>/dev/null || install -d -m 755 "$@"; }
+
+# A path is never placed when it has whitespace or a newline (mountinfo
+# escapes them; nothing here does).
+plain() { case "$1" in *[[:space:]]*|'') return 1 ;; esac; return 0; }
+
+rule() { # rule <kind>: the paths of that kind, one per line
+  [ -f "$RULES" ] && awk -v k="$1" '$1 == k { $1 = ""; sub(/^ +/, ""); print }' "$RULES"
+}
+off() { [ -f "$RULES" ] && grep -qx '[[:space:]]*off[[:space:]]*' "$RULES"; }
+kept() { # kept <path>: a keep rule names it or a folder above it
+  rule keep | while IFS= read -r k; do
+    k=${k%/}; [ -n "$k" ] || continue
+    case "$1" in "$k"|"$k"/*) echo y; break ;; esac
+  done | grep -q y
+}
+
+# A package manager or a build that writes rebuildable output runs now: a
+# folder is never moved under one.
+# One look at every process is a second or two: kept for 10 s (a file, as
+# the callers run in subshells).
+busy() {
+  [ -n "${PTXP_PLACE_BUSY+x}" ] && { [ "$PTXP_PLACE_BUSY" = 1 ]; return; }
+  bf=$SCR/.pt/busy.$$
+  if [ -f "$bf" ] && [ $(( $(date +%s) - $(stat -c %Y "$bf" 2>/dev/null || echo 0) )) -lt 10 ]; then [ "$(cat "$bf")" = 1 ]; return; fi
+  if busy_now; then echo 1 > "$bf"; return 0; fi
+  echo 0 > "$bf"; return 1
+}
+busy_now() {
+  # Not this script itself: its own command line (bash -c, and the sudo,
+  # nice and timeout above it) holds every name below.
+  for p in /proc/[0-9]*; do
+    c=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")
+    case "$c" in *"placement.sh: where each byte"*) continue ;; esac
+    printf '%s\n' "$c"
+  done | awk '
+    { n = $1; sub(/.*\//, "", n); s = $2
+      if ((n ~ /^(pnpm|npm|yarn|bun|uv|pip|pip3|poetry)$/ && s ~ /^(install|i|add|ci|update|up|upgrade|remove|rm|rebuild|sync|link|dedupe|prune)$/) ||
+          (n == "node" && $0 ~ /(pnpm|npm|yarn)(\.c?js)? (install|i|add|ci|update|remove|rebuild)( |$)/) ||
+          (n == "cargo" && s ~ /^(build|b|test|t|check|c|run|r|clippy|install|doc|bench)$/) || n == "rustc" ||
+          ($0 ~ /next(\.js)? build/) || ($0 ~ /turbo(\.js)? (run|build)/)) f = 1 }
+    END { exit !f }'
+}
+
+# ── the deps filesystem ──────────────────────────────────────────────────────
+# XFS with reflink in a sparse file on the scratch disk, at $SCR/deps. Without
+# mkfs.xfs or the xfs module it is a plain folder on the scratch disk (tools
+# then copy instead of cloning: slower, still never on a saved disk). A deps
+# filesystem that does not mount is made again: it holds nothing that is
+# anyone's only copy.
+deps_fs() {
+  mounted "$DEPS" && return 0
+  mkdir -p "$SCR/.pt" "$DEPS"
+  # A box from an image before xfsprogs: installed once per boot, in the
+  # background of nothing (a minute at most); without it the plain folder.
+  if ! command -v mkfs.xfs >/dev/null 2>&1 && [ "${PTXP_PLACE_NO_XFS:-0}" != 1 ] && [ "$MODE" != ensure ] &&
+     command -v apt-get >/dev/null 2>&1 && [ ! -e /run/pt/xfsprogs-tried ]; then
+    mkdir -p /run/pt; : > /run/pt/xfsprogs-tried
+    DEBIAN_FRONTEND=noninteractive timeout 300 apt-get install -y -q xfsprogs >/dev/null 2>&1 ||
+      { DEBIAN_FRONTEND=noninteractive timeout 300 apt-get update -q >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive timeout 300 apt-get install -y -q xfsprogs >/dev/null 2>&1; }
+    command -v mkfs.xfs >/dev/null 2>&1 && emit installed xfsprogs "for the deps filesystem"
+  fi
+  if [ "${PTXP_PLACE_NO_XFS:-0}" != 1 ] && command -v mkfs.xfs >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1 &&
+     { grep -qw xfs /proc/filesystems 2>/dev/null || modprobe xfs 2>/dev/null; }; then
+    size=$(df -B1 --output=size "$SCR" 2>/dev/null | tail -n 1 | tr -d ' ')
+    want=$(( ${size:-0} / 10 * 9 / 4096 * 4096 ))
+    for try in 1 2; do
+      if [ ! -f "$IMG" ]; then
+        rm -f "$IMG.new"
+        truncate -s "$want" "$IMG.new" && mkfs.xfs -q -f -m reflink=1 -s size=4096 -L pt-deps "$IMG.new" >/dev/null 2>&1 && mv "$IMG.new" "$IMG" || { rm -f "$IMG.new"; break; }
+        emit made "$DEPS" "xfs reflink, $(( want / 1073741824 )) GB sparse"
+      fi
+      have=$(stat -c %s "$IMG" 2>/dev/null || echo 0)
+      [ "$have" -lt "$want" ] && truncate -s "$want" "$IMG" && grow=1 || grow=
+      dev=$(losetup -j "$IMG" 2>/dev/null | head -n 1 | cut -d: -f1)
+      [ -n "$dev" ] || dev=$(losetup -f --show --direct-io=on "$IMG" 2>/dev/null || losetup -f --show "$IMG" 2>/dev/null)
+      [ -n "$grow" ] && [ -n "$dev" ] && losetup -c "$dev" 2>/dev/null
+      # What a tool wrote to the plain folder before the filesystem existed:
+      # rebuildable, and hidden for good once mounted over. Gone first.
+      [ -n "$dev" ] && [ -n "$(ls -A "$DEPS" 2>/dev/null)" ] && find "$DEPS" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+      if [ -n "$dev" ] && mount -t xfs -o noatime,discard "$dev" "$DEPS" 2>/dev/null; then
+        [ -n "$grow" ] && xfs_growfs "$DEPS" >/dev/null 2>&1
+        break
+      fi
+      # It did not mount: a crash left it beyond its own log replay. Rebuilt.
+      [ -n "$dev" ] && losetup -d "$dev" 2>/dev/null
+      emit remade "$DEPS" "the deps filesystem did not mount; made again (rebuildable only)"
+      rm -f "$IMG"
+    done
+  fi
+  chown "$U:$U" "$DEPS" 2>/dev/null
+  mkdir_user "$DEPS/store" "$DEPS/p" "$DEPS/bun" "$DEPS/uv"
+  # Shells that started before this box was moved here still name the old
+  # store under /work/.cache (now a link to $SCR/cache): the same store.
+  mkdir_user "$SCR/cache"
+  [ -e "$SCR/cache/pnpm-store" ] || [ -L "$SCR/cache/pnpm-store" ] || ln -s "$DEPS/store" "$SCR/cache/pnpm-store"
+  [ -e "$SCR/pnpm-store" ] && [ ! -L "$SCR/pnpm-store" ] && [ -z "$(ls -A "$SCR/pnpm-store" 2>/dev/null)" ] && rmdir "$SCR/pnpm-store" 2>/dev/null
+  [ -e "$SCR/pnpm-store" ] || ln -s "$DEPS/store" "$SCR/pnpm-store"
+  return 0
+}
+
+# The mount-point folder's target on the deps filesystem: one folder per
+# placed path, named by the path (readable) and a hash (unique).
+target_of() {
+  h=$(printf '%s' "$1" | sha1sum | cut -c1-10)
+  b=$(printf '%s' "${1#"$WORK"/}" | tr '/' '_' | cut -c1-80)
+  echo "$DEPS/p/$b-$h"
+}
+
+record() { # record <link> <target> <kind>
+  mkdir -p "${MAN%/*}"
+  grep -q "^$1$T" "$MAN" 2>/dev/null && return 0
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$MAN"
+}
+unrecord() {
+  [ -f "$MAN" ] || return 0
+  awk -F '\t' -v p="$1" '$1 != p' "$MAN" > "$MAN.new" && mv "$MAN.new" "$MAN"
+}
+
+bind() { # bind <link> <target>: the folder and the mount, nothing else
+  mkdir_user "$2"
+  [ -d "$1" ] || as_user mkdir -p "$1" 2>/dev/null || mkdir_user "$1"
+  mounted "$1" || mount --bind "$2" "$1"
+}
+
+# ── ensure: every recorded placement mounted (box start, every scan) ─────────
+ensure() {
+  deps_fs
+  [ -f "$MAN" ] || return 0
+  while IFS="$T" read -r link tgt kind; do
+    [ -n "$link" ] || continue
+    plain "$link" || continue
+    case "$tgt" in "$DEPS"/p/*) ;; *) continue ;; esac
+    if mounted "$link"; then continue; fi
+    parent=${link%/*}
+    [ -d "$parent" ] || continue                  # its worktree is gone: the scan's GC
+    if [ -L "$link" ] || { [ -e "$link" ] && [ ! -d "$link" ]; }; then
+      emit keep "$link" "no longer a folder here"; continue
+    fi
+    if [ -d "$link" ] && [ -n "$(ls -A "$link" 2>/dev/null)" ]; then
+      # Written while unmounted (a tool ran before this box's agent): moved
+      # to the deps filesystem by the next scan, never mounted over.
+      emit pending "$link" "has files on the saved disk; the next scan moves them"; continue
+    fi
+    bind "$link" "$tgt" && emit mounted "$link" "$kind"
+  done < "$MAN"
+}
+
+# ── candidates in one worktree ───────────────────────────────────────────────
+# candidates <root>: `<kind><TAB><path>` for each folder the rules name.
+candidates() {
+  r=$1
+  find "$r" -maxdepth 5 \( -name .git -o -name node_modules -o -name target -o -name .next -o -name .turbo -o -name .venv -o -name dist -o -name build \) -prune -o \
+    -type f \( -name package.json -o -name pnpm-lock.yaml -o -name package-lock.json -o -name yarn.lock -o -name bun.lock -o -name bun.lockb -o \
+    -name 'next.config.*' -o -name turbo.json -o -name Cargo.toml -o -name uv.lock -o -name pyproject.toml \) -print 2>/dev/null |
+  awk -v r="$r" '
+    { f = $0; d = f; sub(/\/[^\/]*$/, "", d); n = f; sub(/.*\//, "", n); files[d, n] = 1; dirs[d] = 1 }
+    END {
+      for (d in dirs) {
+        lock = ((d, "pnpm-lock.yaml") in files) || ((d, "package-lock.json") in files) || ((d, "yarn.lock") in files) || ((d, "bun.lock") in files) || ((d, "bun.lockb") in files)
+        if (lock || (d == r && ((d, "package.json") in files))) print "node_modules\t" d "/node_modules"
+        if (((d, "next.config.js") in files) || ((d, "next.config.mjs") in files) || ((d, "next.config.ts") in files) || ((d, "next.config.cjs") in files)) print "next\t" d "/.next"
+        if ((d, "turbo.json") in files) print "turbo\t" d "/.turbo"
+        if ((d, "uv.lock") in files) print "venv\t" d "/.venv"
+        if ((d, "Cargo.toml") in files) {
+          top = 1; p = d
+          while (p != r && index(p, r "/") == 1) { sub(/\/[^\/]*$/, "", p); if ((p, "Cargo.toml") in files) { top = 0; break } }
+          if (top) print "target\t" d "/target"
+        }
+      }
+    }' | sort -u
+  # A .venv already there next to a pyproject.toml (pip, poetry, venv).
+  find "$r" -maxdepth 5 \( -name .git -o -name node_modules -o -name target \) -prune -o -type d -name .venv -print -prune 2>/dev/null |
+    while IFS= read -r v; do [ -f "${v%/.venv}/pyproject.toml" ] && printf 'venv\t%s\n' "$v"; done
+  rule scratch | while IFS= read -r p; do p=${p%/}; case "$p" in "$r"/*) printf 'rule\t%s\n' "$p" ;; esac; done
+}
+
+# ignored_untracked <root> <path>: git ignores it and tracks none of its files.
+ignored_untracked() {
+  rel=${2#"$1"/}
+  as_user git -C "$1" check-ignore -q --no-index -- "$rel" 2>/dev/null || as_user git -C "$1" check-ignore -q -- "$rel/" 2>/dev/null || return 1
+  [ -z "$(as_user git -C "$1" ls-files -- "$rel" 2>/dev/null | head -n 1)" ]
+}
+
+# Moves this scan made (a file: the loops below run in subshells).
+MOVED=$SCR/.pt/moved.$$
+moved_n() { if [ -f "$MOVED" ]; then wc -l < "$MOVED" | tr -d ' '; else echo 0; fi; }
+# place <root> <kind> <path>
+place() {
+  r=$1 kind=$2 p=$3
+  plain "$p" || { emit keep "$p" "a name with spaces"; return; }
+  kept "$p" && { emit keep "$p" "a keep rule"; return; }
+  tgt=$(target_of "$p")
+  if mounted "$p"; then record "$p" "$tgt" "$kind"; return; fi
+  [ -L "$p" ] && { emit keep "$p" "a link already (yours, or ptxp work localize)"; return; }
+  [ -e "$p" ] && [ ! -d "$p" ] && { emit keep "$p" "not a folder"; return; }
+  ignored_untracked "$r" "$p" || { emit keep "$p" "git does not ignore it, or tracks files in it"; return; }
+  if [ ! -d "$p" ] || [ -z "$(ls -A "$p" 2>/dev/null)" ]; then
+    [ "$MODE" = plan ] && { emit would-place "$p" "$kind"; return; }
+    # An empty folder may be one an install just made and holds open: never
+    # mounted over while one runs. A missing one is made here first.
+    [ -d "$p" ] && busy && { emit pending "$p" "a package manager or build is running"; return; }
+    bind "$p" "$tgt" && record "$p" "$tgt" "$kind" && emit placed "$p" "$kind"
+    return
+  fi
+  # Full, on the saved disk: copied to the deps filesystem, checked that
+  # nothing wrote it meanwhile, then swapped. A process that holds files in
+  # it keeps them (the old folder goes to the trash, deleted after).
+  [ "$MODE" = plan ] && { emit would-move "$p" "$kind"; return; }
+  [ "$MIGRATE" = 1 ] || { emit keep "$p" "moving existing folders is off on this box"; return; }
+  [ "$(moved_n)" -lt "$MAX_MIGRATE" ] || { emit pending "$p" "moved by a later scan"; return; }
+  busy && { emit pending "$p" "a package manager or build is running"; return; }
+  # A move abandoned (written during its copy, or it failed) waits 30 min:
+  # a folder something keeps writing is never copied over and over.
+  bo=$SCR/.pt/backoff/$(printf '%s' "$p" | sha1sum | cut -c1-12)
+  if [ -n "$(find "$bo" -mmin -30 2>/dev/null)" ]; then emit pending "$p" "tried less than 30 min ago"; return; fi
+  if [ -n "$(find "$p" -newermt '-120 seconds' -print -quit 2>/dev/null)" ]; then emit pending "$p" "written in the last 2 minutes"; return; fi
+  need=$(du -sk "$p" 2>/dev/null | cut -f1); free=$(df -k --output=avail "$DEPS" 2>/dev/null | tail -n 1 | tr -d ' ')
+  if [ "${free:-0}" -lt $(( ${need:-0} * 12 / 10 + 1048576 )) ]; then emit pending "$p" "the scratch disk has no room for it ($(( ${need:-0} / 1024 )) MB)"; mkdir -p "${bo%/*}"; : > "$bo"; return; fi
+  stamp=$SCR/.pt/stamp.$$; : > "$stamp"
+  rm -rf "$tgt"; mkdir_user "$tgt"
+  mkdir -p "${bo%/*}"
+  if ! cp -a --reflink=auto "$p/." "$tgt/" 2>/dev/null; then rm -rf "$tgt"; rm -f "$stamp"; : > "$bo"; emit failed "$p" "copy to the deps filesystem failed"; return; fi
+  if [ -n "$(find "$p" -newer "$stamp" -print -quit 2>/dev/null)" ]; then rm -rf "$tgt"; rm -f "$stamp"; : > "$bo"; emit pending "$p" "written during the copy"; return; fi
+  rm -f "$stamp"
+  mkdir -p "$TRASH"; t=$TRASH/$(date +%s)-$(printf '%s' "$p" | sha1sum | cut -c1-8)
+  mv "$p" "$t" || { rm -rf "$tgt"; emit failed "$p" "could not move it aside"; return; }
+  if bind "$p" "$tgt"; then
+    record "$p" "$tgt" "$kind"; echo "$p" >> "$MOVED"
+    emit moved "$p" "$kind, $(du -sk "$tgt" 2>/dev/null | cut -f1) KB"
+  else
+    rmdir "$p" 2>/dev/null; mv "$t" "$p"; rm -rf "$tgt"; emit failed "$p" "mount failed; put back"
+  fi
+}
+
+# ── caches the box's older layouts left on saved disks ───────────────────────
+caches() {
+  # /work/.cache as a real folder (boxes set up before the scratch disk):
+  # pure caches, never copied, moved aside and deleted.
+  if [ -d "$WORK/.cache" ] && [ ! -L "$WORK/.cache" ] && [ ! -e "$WORK/.cache/.pt-keep" ]; then
+    if [ "$MODE" = plan ]; then emit would-move "$WORK/.cache" "caches"
+    elif [ "$MIGRATE" = 1 ] && ! busy; then
+      mkdir -p "$TRASH"; t=$TRASH/$(date +%s)-cache
+      if mv "$WORK/.cache" "$t"; then ln -s "$SCR/cache" "$WORK/.cache" && chown -h "$U:$U" "$WORK/.cache"; emit moved "$WORK/.cache" "caches: $SCR/cache"; fi
+    fi
+  fi
+  # cargo's registry and git checkouts (CARGO_HOME is on the machine disk).
+  ch=${CARGO_HOME:-/opt/pt/cargo}
+  for d in registry git; do
+    [ -d "$ch" ] || continue
+    if [ -d "$ch/$d" ] && [ ! -L "$ch/$d" ]; then
+      [ "$MODE" = plan ] && { emit would-move "$ch/$d" "cargo $d"; continue; }
+      [ "$MIGRATE" = 1 ] || continue
+      busy && continue
+      mkdir_user "$SCR/cache/cargo/$d"
+      t="$ch/.pt-trash-$d-$(date +%s)"
+      mv "$ch/$d" "$t" && ln -s "$SCR/cache/cargo/$d" "$ch/$d" && chown -h "$U:$U" "$ch/$d" && emit moved "$ch/$d" "cargo $d: refetched on use" && (nice -n 19 ionice -c 3 rm -rf "$t" &)
+    elif [ ! -e "$ch/$d" ] && [ "$MODE" != plan ]; then
+      mkdir_user "$SCR/cache/cargo/$d"; ln -s "$SCR/cache/cargo/$d" "$ch/$d" && chown -h "$U:$U" "$ch/$d"
+    fi
+  done
+  # The env names scratch paths when the mode file says scratch.
+  if [ "$MODE" != plan ] && [ -w /etc/pt-experience ] && [ "$(cat /etc/pt-experience/work 2>/dev/null)" = local ]; then
+    echo scratch > /etc/pt-experience/work && emit set /etc/pt-experience/work "scratch: new shells use the scratch caches"
+  fi
+}
+
+# ── GC: placements whose worktree is gone ────────────────────────────────────
+# in_checkout <dir>: a .git (folder or file) at or above it, under $WORK.
+in_checkout() {
+  d=$1
+  while :; do
+    [ -e "$d/.git" ] && return 0
+    case "$d" in "$WORK"|/|'') return 1 ;; esac
+    d=${d%/*}
+  done
+}
+gc() {
+  [ -f "$MAN" ] || return 0
+  while IFS="$T" read -r link tgt kind; do
+    [ -n "$link" ] || continue
+    in_checkout "${link%/*}" && continue
+    [ "$MODE" = plan ] && { emit would-free "$link" "$kind"; continue; }
+    mounted "$link" && umount -l "$link" 2>/dev/null
+    [ -d "$link" ] && rmdir "$link" 2>/dev/null
+    # The empty folders the removal left behind it, up to its worktree.
+    d=${link%/*}
+    while [ "$d" != "$WORK" ] && [ -d "$d" ] && [ -z "$(ls -A "$d" 2>/dev/null)" ]; do rmdir "$d" 2>/dev/null || break; d=${d%/*}; done
+    case "$tgt" in "$DEPS"/p/*) rm -rf "$tgt" ;; esac
+    unrecord "$link"
+    if [ -f "$HAD" ]; then grep -vxF "$link" "$HAD" > "$HAD.new"; mv "$HAD.new" "$HAD"; fi
+    emit freed "$link" "$kind"
+  done < "$MAN"
+  # Targets no placement names (a crash between copy and record).
+  if [ -d "$DEPS/p" ] && [ "$MODE" != plan ]; then
+    for tg in "$DEPS"/p/*; do
+      [ -d "$tg" ] || continue
+      grep -q "$T$tg$T" "$MAN" 2>/dev/null || { [ -n "$(find "$tg" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf "$tg"; }
+    done
+  fi
+  # The trash: what placement moved aside, deleted at the lowest priority.
+  if [ -d "$TRASH" ] && [ "$MODE" != plan ]; then
+    for x in "$TRASH"/*; do [ -e "$x" ] && nice -n 19 ionice -c 3 rm -rf "$x"; done
+  fi
+}
+
+# ── rehydrate: dependencies back after a start on an empty scratch disk ──────
+# Only node_modules, only with a lockfile, only for worktrees used in the
+# last 7 days, one install per scan, never while another runs. Build output
+# (.next, target, .turbo) comes back by itself at the next build.
+installed() { # installed <node_modules>: a finished install's marker, newer than the lockfile
+  m=; for f in .modules.yaml .package-lock.json .yarn-integrity .yarn-state.yml .bun-tag; do [ -e "$1/$f" ] && m="$1/$f" && break; done
+  d=${1%/node_modules}
+  [ -n "$m" ] || { [ -n "$(ls -A "$1" 2>/dev/null)" ] && { [ -e "$d/bun.lock" ] || [ -e "$d/bun.lockb" ]; }; return; }
+  for l in pnpm-lock.yaml package-lock.json yarn.lock bun.lock bun.lockb; do
+    [ -e "$d/$l" ] && [ "$d/$l" -nt "$m" ] && return 1
+  done
+  return 0
+}
+rehydrate() {
+  [ -f "$MAN" ] || return 0
+  [ "$MODE" = plan ] && return 0
+  # What was installed once is remembered on /work (saved): after a start on
+  # an empty scratch disk it is what comes back, and nothing else.
+  awk -F '\t' '$3 == "node_modules" { print $1 }' "$MAN" | while IFS= read -r nm; do
+    mounted "$nm" && installed "$nm" && ! grep -qxF "$nm" "$HAD" 2>/dev/null && echo "$nm" >> "$HAD"
+  done
+  [ "$REHYDRATE" = 1 ] || return 0
+  busy && return 0
+  [ -f "$HAD" ] || return 0
+  awk -F '\t' '$3 == "node_modules" { print $1 }' "$MAN" | grep -xF -f "$HAD" | while IFS= read -r nm; do
+    d=${nm%/node_modules}
+    mounted "$nm" || continue
+    installed "$nm" && continue
+    root=$(as_user git -C "$d" rev-parse --show-toplevel 2>/dev/null) || continue
+    gd=$(as_user git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)
+    [ -n "$(find "$root" "$gd/HEAD" "$gd/index" -maxdepth 0 -mtime -7 -print -quit 2>/dev/null)" ] || { emit later "$nm" "unused for 7 days: installs at its next use"; continue; }
+    if [ -e "$d/pnpm-lock.yaml" ]; then c="pnpm install --frozen-lockfile --prefer-offline"
+    elif [ -e "$d/bun.lock" ] || [ -e "$d/bun.lockb" ]; then c="bun install --frozen-lockfile"
+    elif [ -e "$d/yarn.lock" ]; then c="yarn install --frozen-lockfile --prefer-offline"
+    elif [ -e "$d/package-lock.json" ]; then c="npm install --prefer-offline --no-audit --no-fund"
+    else continue; fi
+    t0=$(date +%s)
+    printf '%s %s: %s\n' "$(date -u +%FT%TZ)" "$d" "$c" >> "$LOG"
+    if as_user nice -n 10 bash -lc "cd '$d' && CI=1 timeout 1800 $c" >> "$LOG" 2>&1 </dev/null; then
+      emit rehydrated "$nm" "$c in $(( $(date +%s) - t0 )) s"
+    else
+      emit failed "$nm" "$c failed (see $LOG); it runs again at the next scan"
+    fi
+    break
+  done
+}
+
+# ── main ─────────────────────────────────────────────────────────────────────
+if ! mounted "$SCR"; then emit skip "$SCR" "no scratch disk on this box"; exit 0; fi
+if [ "$(cat /etc/pt-experience/work 2>/dev/null)" = shared ]; then emit skip "$WORK" "a shared /work: each box keeps its own (ptxp work localize)"; exit 0; fi
+if off; then emit skip "$WORK" "off ($RULES)"; exit 0; fi
+[ "$MODE" = plan ] || mkdir -p "$SCR/.pt"
+case "$MODE" in
+  ensure) ensure; exit 0 ;;
+  plan) ;;
+  *) ensure ;;
+esac
+find "$WORK" -maxdepth 6 \( -name node_modules -o -name target -o -name .next -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" -o -path "$WORK/.pt" -o -name lost+found \) -prune -o -name .git -print -prune 2>/dev/null |
+  while IFS= read -r g; do
+    r=${g%/.git}
+    [ -n "$ONLY" ] && case "$r" in "$ONLY"|"$ONLY"/*) ;; *) continue ;; esac
+    candidates "$r" | while IFS="$T" read -r kind p; do place "$r" "$kind" "$p"; done
+  done
+caches
+gc
+rm -f "$MOVED"
+rehydrate
+rm -f "$SCR/.pt/busy.$$"
+exit 0

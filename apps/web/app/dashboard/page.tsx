@@ -19,6 +19,7 @@ import { toast } from '@/lib/toast';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
@@ -31,7 +32,14 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 const h = React.createElement as any;
 // Where an email-verification link returns: absolute and fragment-free (the
 // relative-callback allowlist has no '#'; see sendVerification below).
-const verifyReturnUrl = () => `${location.origin}/dashboard?verified=1&tab=billing`;
+// Sent here from another page (?next=, e.g. a promo claim page at /<code>): the
+// verification link returns THERE, flagged ?verified=1, so the visitor lands on
+// the step they were on instead of the dashboard's Billing tab.
+const verifyReturnUrl = () => {
+  const next = safeNext();
+  if (next) return `${location.origin}${next}${next.includes('?') ? '&' : '?'}verified=1`;
+  return `${location.origin}/dashboard?verified=1&tab=billing`;
+};
 // Fired on window when the org's balance changes in this tab (a redeemed promo),
 // so the out-of-credits banner re-reads it instead of waiting for its poll.
 const BALANCE_CHANGED = 'pt:balance-changed';
@@ -94,11 +102,7 @@ const clearToken = () => { try { localStorage.removeItem('pt_org_token'); } catc
 const API = ''; // same-origin
 // Closed-beta access requests from the sign-in screen.
 const ACCESS_MAILTO = `mailto:marko@kortix.ai?subject=${encodeURIComponent('Platinum access request')}`;
-const stateColour = (s) => ({
-  running: 'b-run', creating: 'b-stop', starting: 'b-stop', stopping: 'b-stop',
-  stopped: 'b-mut', archived: 'b-arch', archiving: 'b-arch', unarchiving: 'b-arch',
-  'failed-start': 'b-err', failed: 'b-err', error: 'b-err',
-}[s] || 'b-mut');
+const stateColour = stateBadgeClass;
 
 function fmtBytes(n) {
   if (!n && n !== 0) return '';
@@ -1423,6 +1427,11 @@ function EmptyState({ art, delay = 0, title, hint, action }) {
   );
 }
 
+// States a sandbox stays in until something acts on it. Anything else
+// (provisioning, starting, stopping, archiving, a state this list does not
+// know yet) is in motion, and the sandbox list polls fast while one is shown.
+const SETTLED_SANDBOX_STATES = new Set(['running', 'stopped', 'archived', 'failed', 'failed-start', 'error', 'deleted', 'paused']);
+
 // Polls `fn` every `intervalMs` while the document is visible and the deps
 // haven't changed. Hidden tabs make no request and a visibility return fires
 // once immediately. The interval itself is intentionally simple so teardown
@@ -2371,7 +2380,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
   useEffect(() => { api.get('/v1/runtimes').then(r => setRuntimes(r?.runtimes || [])).catch(() => {}); }, [api, authedAt]);
 
+  // When the list last asked, and whether every row it got back had settled
+  // (refs: a change must not restart the poll, see below).
+  const listAskedAt = useRef(0);
+  const listSettled = useRef(false);
   const refresh = useCallback(async () => {
+    listAskedAt.current = Date.now();
     const params = new URLSearchParams({ paginated: 'true', limit: String(limit), offset: String(offset) });
     if (stateFilter !== 'all') params.set('state', stateFilter);
     if (runtimeFilter !== 'all') params.set('runtime', runtimeFilter);
@@ -2385,6 +2399,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
       // runtime explicitly in the filter to see them here anyway.
       const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
+      listSettled.current = rows.every((s) => SETTLED_SANDBOX_STATES.has(s?.state));
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
@@ -2402,9 +2417,23 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // closure would keep the previous org's view alive until next poll tick.
   }, [api, limit, offset, stateFilter, runtimeFilter, debouncedQuery, authedAt]);
 
-  // Initial load + filter change + 4 s poll for the current page only.
+  // Initial load + filter change + a poll for the current page only.
   // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
-  usePolling(refresh, 4000, [refresh]);
+  // A 4 s tick that asks every tick while any row on the page is between
+  // states (so a start or stop shows up promptly), and at most every 15 s once
+  // every row has settled. Each ask re-reads up to `limit` full sandbox rows
+  // from the database (~2.9 KB each), billed as PlanetScale egress; a dashboard
+  // left open on a settled page was ~36 KB/s of it (prod 2026-11-05). The
+  // interval itself never changes: a poll restarted on every settled/moving
+  // flip would ask again at once on each one. Actions refresh immediately.
+  // A new filter, page or org (a new `refresh`) asks at once; the tick then
+  // skips until its own spacing is due, so that is one ask, not two.
+  useEffect(() => { if (document.visibilityState === 'visible') refresh(); }, [refresh]);
+  const listTick = useCallback(() => {
+    if (Date.now() - listAskedAt.current < (listSettled.current ? 15_000 : 3_500)) return;
+    refresh();
+  }, [refresh]);
+  usePolling(listTick, 4000, [listTick]);
 
   // Wired into the shared modal. The modal owns the form's submitting state +
   // error rendering; our job is to refresh the list + toast on success.
@@ -2417,14 +2446,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // state transition (running → stopping → stopped) is host-driven and
     // takes 1-3s. The previous "pause ok" toast confused users into thinking
     // it had already paused while the row still showed "running".
-    const transitionVerb = { pause: 'pausing', resume: 'resuming', fork: 'forking', archive: 'archiving' }[op] ?? op;
+    const transitionVerb = { pause: 'pausing', resume: 'resuming', start: 'starting', fork: 'forking', archive: 'archiving' }[op] ?? op;
     try {
       await api.post(`/v1/sandboxes/${id}/${op}`, body);
       toast.success(`${transitionVerb} ${id.slice(0, 18)}…`);
       // Optimistically mark the row in a transition state so the badge updates
       // before the next 4 s poll tick. refresh() right after picks up reality.
       setData(d => ({ ...d, rows: d.rows.map(s => s.id === id
-        ? { ...s, state: op === 'pause' ? 'stopping' : op === 'resume' ? 'starting' : s.state }
+        ? { ...s, state: op === 'pause' ? 'stopping' : (op === 'resume' || op === 'start') ? 'starting' : s.state }
         : s) }));
       await refresh();
     } catch { /* toasted */ }
@@ -2509,7 +2538,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   };
 
   // State filter dropdown — common states; "all" first.
-  const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived', 'archiving'];
+  const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'resuming', 'restoring', 'stopping', 'migrating', 'archiving', 'archived', 'unarchiving', 'failed-start', 'lost'];
 
   // Per-sandbox modals
   const [portsFor, setPortsFor] = useState(null);
@@ -2713,7 +2742,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     // never shifts; terminal is disabled until the box is running.
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
-                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, 'resume') }),
+                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, s.state === 'archived' ? 'start' : 'resume') }),
                     // A cell has no terminal (501 by the runtime gate): its action is the log
                     // read, which opens the drawer on Logs — readable stopped or running.
                     (s.runtime === 'cell')
@@ -2956,10 +2985,11 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     // competing with Stop. Delete lives in the Settings tab's Danger zone.
     h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
       h('span', { className: 'flex items-center gap-2 text-[13px]' },
-        h('span', { className: 'w-2 h-2 rounded-full ' + ({ running: 'bg-emerald-500', stopped: 'bg-zinc-500', starting: 'bg-amber-500', stopping: 'bg-amber-500', restoring: 'bg-amber-500', archived: 'bg-zinc-600', error: 'bg-red-500', failed_start: 'bg-red-500' }[s.state] || 'bg-zinc-500') }),
+        h('span', { className: 'w-2 h-2 rounded-full ' + stateDotColour(s.state) }),
         h('span', { className: 'text-zinc-200 capitalize' }, (s.state || 'unknown').replace(/_/g, ' ')),
       ),
       stopped && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
+      s.state === 'archived' && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'start') }, 'Start'),
       running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement

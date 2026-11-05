@@ -16,6 +16,7 @@
 // platform-wide 410.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { newLoadFence } from './loadFence';
 
 // Asymmetric TTLs, because the two answers carry very different risk.
 //
@@ -31,6 +32,9 @@ import { db } from './db/client';
 const TTL_POSITIVE_MS = 30_000;
 const TTL_NEGATIVE_MS = 3_000;
 const cache = new Map<string, { tombstoned: boolean; expiresAt: number }>();
+// A lookup that read "not deleted" before the tombstone committed must not
+// store that answer after invalidateOrgTombstone() ran (loadFence.ts).
+const fence = newLoadFence<string>();
 
 /** True when the org has been soft-deleted. Fail-open (false) on any error. */
 export async function isOrgTombstoned(orgId: string): Promise<boolean> {
@@ -38,12 +42,14 @@ export async function isOrgTombstoned(orgId: string): Promise<boolean> {
   const now = Date.now();
   if (hit && hit.expiresAt > now) return hit.tombstoned;
   try {
-    const rows = (await db.execute(sql`
-      SELECT EXISTS (SELECT 1 FROM org_tombstones WHERE org_id = ${orgId}) AS tombstoned
-    `)) as any[];
-    const tombstoned = rows[0]?.tombstoned === true;
-    cache.set(orgId, { tombstoned, expiresAt: now + (tombstoned ? TTL_POSITIVE_MS : TTL_NEGATIVE_MS) });
-    return tombstoned;
+    return await fence.load(orgId, async () => {
+      const rows = (await db.execute(sql`
+        SELECT EXISTS (SELECT 1 FROM org_tombstones WHERE org_id = ${orgId}) AS tombstoned
+      `)) as any[];
+      return rows[0]?.tombstoned === true;
+    }, (tombstoned) => {
+      cache.set(orgId, { tombstoned, expiresAt: now + (tombstoned ? TTL_POSITIVE_MS : TTL_NEGATIVE_MS) });
+    });
   } catch (e: any) {
     console.warn(`[org-tombstone] lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
     return false;
@@ -57,9 +63,11 @@ export async function isOrgTombstoned(orgId: string): Promise<boolean> {
  */
 export function invalidateOrgTombstone(orgId: string): void {
   cache.delete(orgId);
+  fence.invalidate(orgId);
 }
 
 /** Test seam — drop everything. */
 export function _resetOrgTombstoneCache(): void {
   cache.clear();
+  fence.invalidateAll();
 }

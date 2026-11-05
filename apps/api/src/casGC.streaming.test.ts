@@ -12,6 +12,7 @@ const chunks = Array.from({ length: 7 }, (_, i) => ({
   key: `t/chunks/00/${sha(i + 1)}`, size: 1, lastModified: new Date(Date.now() - 10 * DAY),
 }));
 let events: string[] = [];
+let listed: string[] = []; // every LIST's startAfter, in order
 let cursor: string | null = null;
 const touched = new Set<string>(); // keys a writer refreshed after classification
 let batchSizes: number[] = [];
@@ -23,16 +24,22 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
     'content-length': String(body.length), 'content-range': `bytes 0-${body.length - 1}/${body.length}`,
   } });
 } });
+// Every live-set read of sandboxes, full or delta (casGC.ts liveSnapsSince).
+let sandboxReads: Array<'full' | 'delta'> = [];
 const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const q = strings.join('?');
+  if (q.includes('SELECT now()::text AS t')) return [{ t: new Date().toISOString() }];   // readLiveSet's clock
+  if (q.includes('SET LOCAL')) return [];   // readLiveSet's own transaction (casGC.ts)
   if (q.includes('INSERT INTO leader_lease')) return [{ holder: values[1] }];
   if (q.includes('DELETE FROM leader_lease')) return [];
   if (q.includes('FROM templates')) return [{ key: 'm/live.json' }];
-  if (q.includes('FROM sandboxes')) return [];
+  if (q.includes('FROM sandboxes')) { sandboxReads.push(q.includes('OR s.snap_refs_uploaded_at IS NULL') ? 'delta' : 'full'); return []; }
   if (q.includes('FROM hosts')) return [{ id: 'h', cas_trash_v: 1 }];
   throw new Error(`unexpected fixture query: ${q}`);
 };
 const present = new Set(chunks.map((c) => c.key));
+// sql.begin(fn) hands fn the transaction, which takes the same tagged queries.
+(sql as any).begin = async (fn: (tx: typeof sql) => unknown) => fn(sql);
 mock.module('./db/client', () => ({ sql, db: {} }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
 mock.module('./leader', () => ({ isLeader: () => true }));
@@ -57,6 +64,7 @@ mock.module('./s3', () => ({
       if (!o.prefix.endsWith('/chunks/')) return { contents: [], isTruncated: false };
       const rest = chunks.filter((c) => present.has(c.key) && (!o.startAfter || c.key > o.startAfter));
       events.push(`list:${o.startAfter ? o.startAfter.slice(-2) : 'top'}`);
+      listed.push(o.startAfter ?? '');
       return { contents: rest.slice(0, 2), isTruncated: rest.length > 2 };
     },
   }),
@@ -70,17 +78,34 @@ casGC.__setBatchDeleteImpl(async (_b, keys) => {
   return { deleted: keys.length, errors: [] };
 });
 
-beforeEach(() => { events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
-afterAll(() => { server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
+beforeEach(() => { casGC.__setRevalidateReuseMs(0); casGC.__setSweepShardWorkers(4); listed = []; sandboxReads = []; events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
+afterAll(() => { casGC.__setRevalidateReuseMs(null); casGC.__setSweepShardWorkers(null); server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
 
 test('orphans are moved WHILE the listing continues, not after it', async () => {
   const r = await casGC.runCasChunkGc({ dryRun: false });
   expect(r.freed).toBe(7);
-  // A move lands before the next page is listed: the flush interleaves.
+  // A move lands before shard 00's next page is listed: the flush interleaves.
+  // (Other shards' workers list concurrently; only 00 holds these chunks.)
   const firstMove = events.findIndex((e) => e.startsWith('move:'));
-  const secondList = events.findIndex((e, i) => i > 0 && e.startsWith('list:'));
+  const shard00Pages = events
+    .map((e, i) => ({ e, i }))
+    .filter(({ e }) => e.startsWith('list:'))
+    .map(({ i }, n) => ({ i, after: listed[n]! }))
+    .filter(({ after }) => after.startsWith('t/chunks/00/'));
   expect(firstMove).toBeGreaterThan(-1);
-  expect(firstMove).toBeLessThan(secondList);
+  expect(shard00Pages.length).toBeGreaterThan(0);
+  expect(firstMove).toBeLessThan(shard00Pages[0]!.i);
+});
+
+// Prod 2026-11-05: each revalidation was a full read of sandboxes, 75% of the
+// database's disk reads while the sweep ran. It still runs before every batch;
+// between full reads it reads only what was published since the previous one.
+test('the freeze reads in full; the revalidation before each batch reads only the delta', async () => {
+  const r = await casGC.runCasChunkGc({ dryRun: false });
+  expect(r.freed).toBe(7);
+  expect(sandboxReads[0]).toBe('full');
+  expect(sandboxReads.length).toBeGreaterThan(2);
+  expect(sandboxReads.slice(1).every((m) => m === 'delta')).toBe(true);
 });
 
 test('the cursor advances after each completed flush and clears at the end', async () => {

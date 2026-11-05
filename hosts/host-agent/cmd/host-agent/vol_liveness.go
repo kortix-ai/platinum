@@ -235,3 +235,19 @@ func volStuckMount(ms []vold.MountInfo) (string, bool) {
 	return fmt.Sprintf("mount %s/g%d (sandbox %s) has held its state lock for %s",
 		worst.MountID, worst.Generation, worst.SandboxID, (time.Duration(worst.StaleMs) * time.Millisecond).Round(time.Second)), true
 }
+
+// volFaultHandoffEvery bounds how often a faulted mount hands the daemon
+// off: a fault that comes back on the next daemon must not turn into a
+// recovery of every mount on the host each tick.
+const volFaultHandoffEvery = 10 * time.Minute
+
+// volFaultedMount names a mount the daemon fenced after a memory fault in
+// its live overlay (vold MountStats.Faulted).
+func volFaultedMount(ms []vold.MountInfo) (string, bool) {
+	for _, m := range ms {
+		if m.Faulted {
+			return fmt.Sprintf("mount %s/g%d (sandbox %s) was fenced after a memory fault in its overlay", m.MountID, m.Generation, m.SandboxID), true
+		}
+	}
+	return "", false
+}

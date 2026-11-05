@@ -138,7 +138,11 @@ base64 -d > /etc/pt-experience/env-extra.sh <<'PTXP_B64'
 {extra}
 PTXP_B64
 grep -q pt-experience/env-extra.sh /etc/zsh/zshenv 2>/dev/null || echo '[ -f /etc/pt-experience/env-extra.sh ] && . /etc/pt-experience/env-extra.sh' >> /etc/zsh/zshenv
-ln -sf /etc/pt-experience/env-extra.sh /etc/profile.d/pt-experience-extra.sh
+# After pt-experience.sh in a login shell, as in zsh (zshenv): `-extra` sorted
+# before `.sh`, so a bash -l (an agent's exec, the suna tooling) had env.sh's
+# /work caches win over this file's scratch ones.
+rm -f /etc/profile.d/pt-experience-extra.sh
+ln -sf /etc/pt-experience/env-extra.sh /etc/profile.d/pt-experience.zz-extra.sh
 # PATH: the image's env.sh set it whole in every zsh (zshenv), dropping a
 # caller's own folders; path.sh adds only what is missing.
 base64 -d > /etc/pt-experience/path.sh <<'PTXP_B64'
@@ -172,7 +176,8 @@ fi
 printf '#!/bin/sh\nexec {bin} local copy\n' > /usr/local/bin/pbcopy && chmod 755 /usr/local/bin/pbcopy
 printf '#!/bin/sh\nexec {bin} local paste\n' > /usr/local/bin/pbpaste && chmod 755 /usr/local/bin/pbpaste
 # Coding agents read a pasted image with xclip / wl-paste: the computer's clipboard.
-for t in xclip wl-paste wl-copy; do printf '#!/bin/sh\nexec {bin} local %s -- "$@"\n' "$t" > /usr/local/bin/$t && chmod 755 /usr/local/bin/$t; done
+# notify-send: a tool or agent announcing a finished job reaches the computer.
+for t in xclip wl-paste wl-copy notify-send; do printf '#!/bin/sh\nexec {bin} local %s -- "$@"\n' "$t" > /usr/local/bin/$t && chmod 755 /usr/local/bin/$t; done
 # The computer's files at /mac (the link agent mounts them as dev, through
 # sudo), and its paths as they are: a screenshot dragged into a terminal is
 # /var/folders/…/T/TemporaryItems/…; a repo is /Users/<user>/…. Only where
@@ -404,6 +409,13 @@ pub fn ensure_box_services() {
             c
         };
         let _ = c.args(["-c", &script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    // Every placed folder (node_modules, .next, target, … on the scratch
+    // disk's deps filesystem) mounted again before dockerd, the session
+    // restore or a window's shell can write into its empty mount point
+    // (placement.rs). Waited for: seconds, once per start.
+    if crate::work::scratch_here() {
+        crate::placement::ensure_now();
     }
     let up = std::process::Command::new("pgrep").args(["-x", "dockerd"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     if matches!(up, Ok(s) if s.success()) {
@@ -743,7 +755,7 @@ mod tests {
             "[ -e /Users ] || [ -L /Users ] || ln -s /mac/Users /Users",
             "ln -s /mac/private/var/folders /var/folders",
             "ln -s /mac/private/var/folders /private/var/folders",
-            "for t in xclip wl-paste wl-copy",
+            "for t in xclip wl-paste wl-copy notify-send",
             "local %s -- \"$@\"",
         ] {
             assert!(b.contains(want), "box setup lacks {want}");

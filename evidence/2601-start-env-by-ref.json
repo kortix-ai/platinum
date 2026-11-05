@@ -1,0 +1,78 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "start-env-by-ref",
+ "pr": 2601,
+ "commit": "79bd8a472f0467314ec74262f3452499430bff9d",
+ "claim": "A start whose env is 16 KB or more no longer writes it into host_commands; the poll reads it from the sandbox row. One tenant's starts paid 121 ms p50 for that write, others 20-29 ms.",
+ "metrics": [
+  {
+   "name": "prod: start enqueue phase (host command INSERT), tenant with 166 KB env vs others",
+   "unit": "ms",
+   "before": 121,
+   "n": 35,
+   "where": "prod",
+   "window": "2026-11-03T20:05Z/2026-11-03T20:25Z",
+   "source": "pt-cp journal [start-timing] (read-only): ETZ3FV enqueue p50 121 (n=32), 9SXKPT 20, VKMF9C 29; after value measured once it ships"
+  },
+  {
+   "name": "prod: sandbox.start payload size, tenant ETZ3FV",
+   "unit": "bytes",
+   "before": 166114,
+   "n": 81,
+   "where": "prod",
+   "window": "2026-11-03T19:55Z/2026-11-03T20:25Z",
+   "source": "host_commands (read-only): avg octet_length(payload) 166,114, max 194,700, pg_column_size 160,398 (incompressible, ratio 1.0); 66 env keys; VKMF9C 910 bytes"
+  },
+  {
+   "name": "prod: read of one start payload from pt-cp, 166 KB vs 1 KB",
+   "unit": "ms",
+   "before": 17.2,
+   "after": 18.0,
+   "n": 4,
+   "where": "prod",
+   "source": "psql \\timing on pt-cp, read-only: 1 KB payload 17.5/17.0 ms, 166 KB payload 17.9/18.1 ms warm (79.7 cold); the read the poll adds costs a round trip, the write it removes cost ~90 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "sandboxes.start-carries-env.int.test.ts: a start whose env is big > is not copied into the command: the command names the sandbox row instead",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.start-carries-env.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's sandboxes.ts the 40 KB env is copied inline (envVarsFromSandbox absent): 2 of the new cases fail"
+  },
+  {
+   "id": "sandboxes.start-carries-env.int.test.ts: a held command is handed out again once its claim lapses, with its env",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.start-carries-env.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "fails on main's start route; here a failed env read withholds the command and the next poll delivers it with the exact env"
+  },
+  {
+   "id": "start env suite (10 cases incl. the 5 existing #1214 / resume cases) + start/resume/poll/claim/archive/cell int suites + source guards",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "small envs stay inline (the existing cases are unchanged); start.env_by_ref_min_bytes = 0 restores the old path"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "79bd8a472f0467314ec74262f3452499430bff9d",
+   "result": "pass",
+   "detail": "start-carries-env 10/10 (2 new cases fail on main); related unit and guard tests pass; tsc clean",
+   "source": "cd apps/api && bun test per file; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod start enqueue and resume after the change",
+   "why": "measured from [start-timing] and host_commands once it ships"
+  }
+ ],
+ "rollback": "PUT start.env_by_ref_min_bytes = 0 (no deploy): every start copies its env again; already-enqueued by-ref commands still get their env from the poll."
+}

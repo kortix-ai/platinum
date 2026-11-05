@@ -372,7 +372,7 @@ func volFreshItems(items []volStageItem, now map[string]volLocal) (fresh []volSt
 		l := now[it.path]
 		cur := "MISSING"
 		if l.exists {
-			cur = l.raw // "" (the per-file stat answered): unknown, kept back
+			cur = l.guard() // "" (the per-file stat answered): unknown, kept back
 		}
 		if cur != it.expect {
 			stale++
@@ -838,15 +838,15 @@ type volChunkOp struct {
 }
 
 // volChunkScript renames a chunk's staged copies into place: "path tmp id
-// expect" per file. Each rename happens only while path is still expect, a
-// few microseconds before it; otherwise the copy is dropped and the guest's
+// expect" per file. Each rename happens only while path is still expect (its
+// stat line with the ctime: volLocal.guard), a few microseconds before it; otherwise the copy is dropped and the guest's
 // newer version left alone. One line per file: OK or KEPT. A path expected
 // absent is tested with the shell's own test, not a stat process: a big
 // sync is mostly new files, and a process per check was most of its time.
 // Then one stat of every copy renamed, "C|inode|ctime" each: the rename
 // moved the ctime the copy's record is matched by (AdoptEntry.CtimeNs).
 const volChunkScript = `
-st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
+st() { stat -c '%s|%i|%F|%y|%z' -- "$1" 2>/dev/null || echo MISSING; }
 n=$(($# / 4))
 while [ $n -gt 0 ]; do
   n=$((n - 1)); t=$1; tmp=$2; exp=$4; shift 4

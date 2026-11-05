@@ -172,3 +172,24 @@ func jailIdx(h, n string) int {
 	}
 	return -1
 }
+
+func TestSourceGuardRestoreCloneTracksItsOwnAddress(t *testing.T) {
+	// Every failure after the clone is tracked tears down through stopVM, which
+	// releases the entry's ip. Tracked under the snapshot's baked address, those
+	// failures freed whichever sandbox holds that address here and leaked the
+	// clone's own allocation.
+	raw, err := os.ReadFile("snapshot.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	i := jailIdx(src, "func restoreClone(")
+	j := jailIdx(src, "func patchSnapshotConfig(")
+	if i < 0 || j < i {
+		t.Fatal("restoreClone not found")
+	}
+	body := stripComments(src[i:j])
+	if jailIdx(body, "ip: meta.GuestIP") >= 0 || jailIdx(body, "ip: newIP, mac: newMac") < 0 {
+		t.Fatal("restoreClone must track the clone under the address it allocated, not the snapshot's")
+	}
+}

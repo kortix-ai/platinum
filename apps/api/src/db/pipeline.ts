@@ -1,0 +1,109 @@
+import { fillPlaceholders, is, SQL } from 'drizzle-orm';
+import * as orm from 'drizzle-orm';
+
+// drizzle's own row mapper (drizzle-orm/utils.js), exported at runtime but not typed.
+const mapResultRow = (orm as any).mapResultRow as (fields: unknown, row: unknown[], joins: unknown) => unknown;
+
+// A drizzle query builder (select, insert, update, delete); `_prepare` is internal to drizzle.
+type Builder = PromiseLike<unknown>;
+
+/**
+ * Send statements on a transaction's connection in exactly the order given,
+ * pipelined: one round trip for all of them.
+ *
+ * The order comes from the driver's send queue, not from when each promise
+ * happens to be started. drizzle runs a query builder when it is first
+ * `.then()`ed but `tx.execute(sql)` at once, and each path takes a different
+ * number of microtasks to reach postgres.js, so `Promise.all([a, b])` can put
+ * b on the wire ahead of a. Here every statement is built first and then
+ * handed to postgres.js in one synchronous loop (`Query.execute()`), and the
+ * transaction's handler() writes them in that order.
+ *
+ * Each entry is a drizzle `sql` (answers its rows, as `tx.execute` does) or a
+ * query builder (answers what awaiting it would, mapped the same way).
+ */
+export function inOrder(tx: any, queries: ReadonlyArray<SQL | Builder>): Promise<any>[] {
+  const client = tx?.session?.client;
+  if (typeof client?.unsafe !== 'function' || !tx.dialect) throw new Error('inOrder needs a drizzle postgres-js transaction');
+  const built = queries.map((q) => {
+    if (is(q, SQL)) {
+      const { sql: text, params } = tx.dialect.sqlToQuery(q);
+      return { query: client.unsafe(text, params), map: null };
+    }
+    const p = (q as any)._prepare();
+    const params = fillPlaceholders(p.params, {});
+    if (!p.fields && !p.customResultMapper) return { query: client.unsafe(p.queryString, params), map: null };
+    return {
+      query: client.unsafe(p.queryString, params).values(),
+      map: (rows: unknown[][]) => p.customResultMapper
+        ? p.customResultMapper(rows)
+        : rows.map((row) => mapResultRow(p.fields, row, p.joinsNotNullableMap)),
+    };
+  });
+  return built.map(({ query, map }) => {
+    const sent = query.execute();
+    return map ? sent.then(map) : sent;
+  });
+}
+
+/** A transaction whose last batch carries its COMMIT (pipelinedTransaction). */
+export type PipelinedTx = {
+  [member: string]: any;
+  /**
+   * Send statements in order, in one round trip; answers theirs rows, in order.
+   * With `commit`, COMMIT goes behind them and the transaction ends with the
+   * batch. A statement that fails rejects with its own error, and nothing the
+   * batch ran is kept.
+   */
+  send(queries: ReadonlyArray<SQL | Builder>, opts?: { commit?: boolean }): Promise<any[]>;
+};
+
+const COMMIT = orm.sql`COMMIT`;
+
+/**
+ * `db.transaction` whose COMMIT goes out with its last batch of statements
+ * instead of waiting a round trip of its own. (The BEGIN already goes out with
+ * the first statements: the patched postgres.js `begin`, patches/postgres.)
+ * Everything else is `db.transaction`'s: the retry on a read-only backend, the
+ * connection, the rollback of a body that throws, the COMMIT of one that
+ * returns without sending its own.
+ *
+ * Nothing can be kept that the transaction did not finish:
+ *  - a statement that fails aborts the transaction on the server. What
+ *    happens to the COMMIT behind it depends on the Sync it travels with. With
+ *    prepared statements the first batch shares one Sync with BEGIN, and the
+ *    server skips everything up to that Sync, COMMIT included: the transaction
+ *    stays open and aborted, and the patched `begin` rolls it back (it must:
+ *    only a ReadyForQuery 'I' hands the connection back to the pool). A COMMIT
+ *    behind its own Sync runs in the aborted transaction and answers ROLLBACK,
+ *    not an error. Either way `send` rejects with the first failure in the
+ *    order sent, the statement's own error and not the 25P02 of those behind
+ *    it, and refuses a COMMIT that answered anything but COMMIT;
+ *  - a connection that drops mid-batch ends its transaction on the server, and
+ *    every statement still waiting on it is rejected, never run again on a
+ *    connection that has no transaction (the patched `begin`'s onclose).
+ * A COMMIT that was sent and not answered (the connection dropped under it) may
+ * have landed, as with any transaction: callers are idempotent on their ids.
+ *
+ * `run` may be run again on a read-only backend (readOnlyRetry.ts): it must be
+ * safe to.
+ */
+export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx: PipelinedTx) => {
+    // Once COMMIT has gone out, anything sent on this connection would run
+    // outside the transaction (autocommit): refuse it instead.
+    let ended = false;
+    tx.send = async (queries, opts = {}) => {
+      if (ended) throw new Error('statement sent after the transaction committed');
+      if (opts.commit) ended = true;
+      const promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
+      const settled = await Promise.allSettled(promises);
+      const failed = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult | undefined;
+      if (failed) throw failed.reason;
+      const rows = settled.map((s) => (s as PromiseFulfilledResult<any>).value);
+      if (opts.commit && rows[rows.length - 1]?.command !== 'COMMIT') throw new Error('the transaction did not commit');
+      return opts.commit ? rows.slice(0, -1) : rows;
+    };
+    return run(tx);
+  });
+}

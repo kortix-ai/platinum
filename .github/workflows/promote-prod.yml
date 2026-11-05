@@ -10,6 +10,22 @@ name: Promote → prod
 #
 # Fast-forward only: prod is always a strict subset of staging's history.
 # Rollback is a new revert promoted through all three lanes.
+#
+# Mandatory release proof: a commit moves prod only if the pre-prod gate PASSed
+# that exact commit (commit status `preprod-gate`: the dynamic tests and latency
+# on the load lane) and its staging deploy-cp run succeeded (the blocking test
+# suite). See infra/scripts/require-release-proof.sh. break_glass_reason skips it
+# for an actor in vars.RELEASE_BREAK_GLASS_ACTORS, for an incident only.
+#
+# Who may move prod. A workflow on prod runs with the Production secrets, so
+# whoever can put a commit on prod can read them. The push below therefore uses
+# PROMOTE_PROD_DEPLOY_KEY, a write deploy key stored ONLY in the Production
+# environment (whose branch policy admits only prod). A ruleset can then let
+# deploy keys alone update prod: no person, agent token or GITHUB_TOKEN can push
+# there, and only code already on prod can hold the key. Without the secret the
+# push falls back to GITHUB_TOKEN, which works only until that ruleset is on.
+# A deploy-key push fires push events, so deploy-cp.yml no longer listens for
+# pushes to prod; the explicit dispatch below stays the one Production deploy.
 
 on:
   workflow_dispatch:
@@ -23,6 +39,10 @@ on:
         required: false
         default: false
         type: boolean
+      break_glass_reason:
+        description: "INCIDENT ONLY: promote without the release proof (gate PASS + green staging deploy). Why? Honoured only for actors in vars.RELEASE_BREAK_GLASS_ACTORS"
+        required: false
+        type: string
 
 concurrency:
   group: promote-prod
@@ -31,6 +51,7 @@ concurrency:
 permissions:
   contents: write
   actions: write   # to dispatch deploy-cp.yml after the promotion push
+  statuses: read   # the target's preprod-gate verdict (require-release-proof.sh)
 
 jobs:
   promote:
@@ -44,23 +65,44 @@ jobs:
             echo "::error::dispatch this workflow from the prod branch so Production approval and branch policy apply to the protected release line"
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           ref: prod
       - name: Fast-forward prod → staging
         id: ff
+        env:
+          PROMOTE_PROD_DEPLOY_KEY: ${{ secrets.PROMOTE_PROD_DEPLOY_KEY }}
+          # Dispatch inputs reach the script only through env, never pasted into it:
+          # this step holds the key that may move prod, and any writer can dispatch.
+          INPUT_SHA: ${{ inputs.sha }}
+          BREAK_GLASS_REASON: ${{ inputs.break_glass_reason }}
+          BREAK_GLASS_ACTORS: ${{ vars.RELEASE_BREAK_GLASS_ACTORS }}
+          ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           echo "before=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin staging
-          TARGET="${{ inputs.sha }}"
+          git fetch origin staging main
+          TARGET="${INPUT_SHA:-}"
+          if [ -n "$TARGET" ] && ! [[ "$TARGET" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::sha must be 7-40 lowercase hex characters"
+            exit 1
+          fi
           [ -z "$TARGET" ] && TARGET="$(git rev-parse origin/staging)"
           echo "Promoting prod $(git rev-parse --short HEAD) → ${TARGET:0:9}"
           if ! git merge-base --is-ancestor "$TARGET" origin/staging; then
             echo "::error::${TARGET:0:9} is not on staging"
+            exit 1
+          fi
+          # staging has no update ruleset, so a commit pushed straight onto it
+          # could otherwise ride into prod. Only what landed on main through a
+          # pull request may reach prod.
+          if ! git merge-base --is-ancestor "$TARGET" origin/main; then
+            echo "::error::${TARGET:0:9} is on staging but not on main — only commits that landed on main through a pull request may reach prod"
             exit 1
           fi
           # Refuse anything that isn't a fast-forward: prod must stay an ancestor
@@ -69,33 +111,53 @@ jobs:
             echo "::error::prod is not an ancestor of ${TARGET:0:9} — refusing a non-fast-forward promotion"
             exit 1
           fi
+          # The release proof, on the exact commit: gate PASS and a green staging
+          # deploy. prod moved twice on 2026-11-05 while the gate was still running.
+          bash infra/scripts/require-release-proof.sh "$(git rev-parse "$TARGET")"
           git merge --ff-only "$TARGET"
-          git push origin HEAD:prod
+          if [ -z "${PROMOTE_PROD_DEPLOY_KEY:-}" ]; then
+            echo "::warning::PROMOTE_PROD_DEPLOY_KEY is not set in Production; pushing with GITHUB_TOKEN (refused once the prod update ruleset is on)"
+            git push origin HEAD:prod
+          else
+            keydir="$(mktemp -d)"
+            trap 'rm -rf "$keydir"' EXIT
+            printf '%s\n' "$PROMOTE_PROD_DEPLOY_KEY" > "$keydir/key"
+            chmod 600 "$keydir/key"
+            # github.com's published ed25519 host key (GET /meta .ssh_keys), pinned:
+            # never trust whatever answers on first use with a key that can move prod.
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keydir/known_hosts"
+            GIT_SSH_COMMAND="ssh -i $keydir/key -o IdentitiesOnly=yes -o IdentityAgent=none -o UserKnownHostsFile=$keydir/known_hosts -o StrictHostKeyChecking=yes" \
+              git push "git@github.com:${GITHUB_REPOSITORY}.git" HEAD:prod
+          fi
       - name: Deploy and verify prod on Platinum
         if: vars.PLATINUM_CI_URL != ''
         env:
           PLATINUM_CI_URL: ${{ vars.PLATINUM_CI_URL }}
           PLATINUM_CI_TOKEN: ${{ secrets.PLATINUM_CI_TOKEN }}
+          ALLOW_SWEEP: ${{ inputs.allow_sweep_interrupt }}
         run: |
+          case "$ALLOW_SWEEP" in true|false) ;; *) echo "::error::allow_sweep_interrupt must be true or false"; exit 1 ;; esac
           node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref prod \
-            --sha "$(git rev-parse HEAD)" --input "allow_sweep_interrupt=${{ inputs.allow_sweep_interrupt }}" --wait
+            --sha "$(git rev-parse HEAD)" --input "allow_sweep_interrupt=$ALLOW_SWEEP" --wait
       - name: Deploy and verify prod
         if: vars.PLATINUM_CI_URL == ''
         env:
           GH_TOKEN: ${{ github.token }}
+          ALLOW_SWEEP: ${{ inputs.allow_sweep_interrupt }}
         run: |
           set -euo pipefail
+          case "$ALLOW_SWEEP" in true|false) ;; *) echo "::error::allow_sweep_interrupt must be true or false"; exit 1 ;; esac
           # A GITHUB_TOKEN push does NOT trigger deploy-cp's push event
           # (anti-recursion), so dispatch it explicitly on the prod ref —
           # workflow_dispatch DOES fire with GITHUB_TOKEN. deploy-cp resolves
           # ref=prod → the Production GitHub Environment and rolls those nodes.
           target="$(git rev-parse HEAD)"
           dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          if [ "${{ inputs.allow_sweep_interrupt }}" = true ]; then
+          if [ "$ALLOW_SWEEP" = true ]; then
             echo "::warning::The exact Production deploy may interrupt an active CAS sweep"
           fi
           gh workflow run deploy-cp.yml --ref prod \
-            -f allow_sweep_interrupt="${{ inputs.allow_sweep_interrupt }}"
+            -f allow_sweep_interrupt="$ALLOW_SWEEP"
 
           # Tie the promotion result to the exact downstream deploy. A green
           # promotion therefore proves tests, migrations, blue-green rollout,
@@ -132,19 +194,37 @@ jobs:
           # This keeps the blocking semantics exactly: a deploy that fails, is
           # cancelled, or times out still fails this step and leaves the branch
           # promoted-but-unverified, which is the state the operator must see.
-          status=""
-          last=""
-          for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
-            status="$(gh run view "$run_id" --json status --jq .status)"
-            [ "$status" != "$last" ] && { echo "deploy production run $run_id: $status"; last="$status"; }
-            [ "$status" = completed ] && break
-            sleep 15
-          done
-          [ "$status" = completed ] || {
+          wait_run() {
+            local status="" last="" attempt
+            for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+              status="$(gh run view "$run_id" --json status --jq .status)"
+              [ "$status" != "$last" ] && { echo "deploy production run $run_id: $status"; last="$status"; }
+              [ "$status" = completed ] && return 0
+              sleep 15
+            done
             echo "::error::production deploy run $run_id did not complete within 60 minutes (status=$status)"
             exit 1
           }
+          wait_run
           conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+
+          # A failure confined to the test gate is retried once (the failed
+          # jobs and the deploy behind them run again); a failure in the deploy
+          # or smoke itself never is. See promote-staging.yml.
+          if [ "$conclusion" = failure ]; then
+            failed_jobs="$(gh run view "$run_id" --json jobs --jq '[.jobs[] | select(.conclusion == "failure") | .name]')"
+            echo "failed jobs: $failed_jobs"
+            if jq -e 'length > 0 and all(startswith("tests / "))' <<<"$failed_jobs" >/dev/null; then
+              echo "::warning::only test jobs failed in production deploy run $run_id; rerunning them once"
+              gh run rerun "$run_id" --failed
+              for _ in $(seq 1 24); do
+                [ "$(gh run view "$run_id" --json status --jq .status)" != completed ] && break
+                sleep 5
+              done
+              wait_run
+              conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+            fi
+          fi
           [ "$conclusion" = success ] || {
             echo "::error::production deploy run $run_id concluded '$conclusion' — production is promoted but NOT verified"
             exit 1

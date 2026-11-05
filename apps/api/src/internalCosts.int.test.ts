@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, cleanupOrg } from './test/factories';
-import { rollupHostCommandCosts, noteInternalCost, listInternalCosts } from './internalCosts';
+import { rollupHostCommandCosts, catchUpHostCommandCosts, noteInternalCost, listInternalCosts } from './internalCosts';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', VOL = '';
@@ -59,9 +59,11 @@ dbTest('a derivation re-enqueued every 45 s for 5 h shows up against its org, wi
                    (${`cmd_ic_${RUN}_r`}, ${HOST}, 'volume.gateway.merge', ${pg!.json({ volumeId: VOL })}, 'in_progress',
                     now() - interval '5 minutes', now() - interval '4 minutes', NULL, 0, 3)`;
 
-  // The backfill walks the 7 days host_commands keeps, a day per call.
-  let rolled = 0;
-  for (let i = 0; i < 8; i++) rolled += (await rollupHostCommandCosts()).commands;
+  // The backfill walks the 7 days host_commands keeps, an hour per step.
+  const backfill = await catchUpHostCommandCosts({ maxSteps: 7 * 24 + 2, budgetMs: 60_000 });
+  expect(backfill.behind).toBe(false);
+  expect(backfill.steps).toBeGreaterThanOrEqual(7 * 24);
+  const rolled = backfill.commands;
   expect(rolled).toBeGreaterThanOrEqual(401);
   // Rolling up again adds nothing: the cursor moved with the counters.
   const again = await rollupHostCommandCosts();
@@ -85,6 +87,37 @@ dbTest('a derivation re-enqueued every 45 s for 5 h shows up against its org, wi
   const after = await listInternalCosts({ sinceDay: '2000-01-01', orgId: ORG, limit: 50 });
   expect(after.find((r) => r.op === 'volume.gateway.merge')!.events).toBe(2);
 }, 120_000);
+
+// PROD 2026-11-02 14:22 onward: a day-wide step was cancelled at the 30 s
+// statement_timeout on every billing cycle and the cursor never moved again.
+// A step is an hour; a region that fell behind catches up a bounded number of
+// steps per cycle and says so.
+dbTest('a step rolls at most an hour of finish time; catch-up is capped and reports it is behind', async () => {
+  // Ahead of the cursor the first test left, so no window here is rolled twice:
+  // five hours of finish time behind a `now` that far ahead.
+  const [cur] = await pg!`SELECT value #>> '{}' AS at FROM region_state WHERE key = 'internal_costs.host_commands'` as any[];
+  const from = Date.parse(cur.at);
+  const at = (h: number) => new Date(from + h * 3_600_000);
+  const now = new Date(from + 5 * 3_600_000 + 120_000);
+  // One command, unattributed (no sandbox, no volume), finishing 2h20m into the backlog.
+  await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at, picked_at, finished_at, attempts, max_attempts)
+            VALUES (${`cmd_ic_${RUN}_w`}, ${HOST}, 'host.probe', ${pg!.json({})}, 'completed',
+                    ${at(2.25)}, ${at(2.25)}, ${new Date(from + 140 * 60_000)}, 0, 1)`;
+
+  const one = await rollupHostCommandCosts({ now });
+  expect(one).toMatchObject({ commands: 0, behind: true });
+  expect(Date.parse(one.through!) - from).toBe(3_600_000);
+
+  const capped = await catchUpHostCommandCosts({ now, maxSteps: 2 });
+  expect(capped).toMatchObject({ steps: 2, behind: true, commands: 1 });
+  expect(Date.parse(capped.through!) - from).toBe(3 * 3_600_000);
+
+  const rest = await catchUpHostCommandCosts({ now });
+  expect(rest).toMatchObject({ steps: 2, behind: false, commands: 0 });
+  expect(Date.parse(rest.through!) - from).toBe(5 * 3_600_000);
+  // Caught up: one step that moves nothing.
+  expect(await catchUpHostCommandCosts({ now })).toMatchObject({ steps: 1, commands: 0, behind: false, through: null });
+}, 60_000);
 
 dbTest('work that is not a host command is counted directly, and a counter never throws', async () => {
   await noteInternalCost({ orgId: ORG, source: 'vol_gc', op: 'vol.gc.sweep', outcome: 'done', secs: 12.5, units: 3000 });

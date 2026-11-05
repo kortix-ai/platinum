@@ -8,8 +8,13 @@ pub fn read() -> LinkPolicy {
     read_from(&ptxp_api::paths::link_policy())
 }
 
+/// An older release's file gets today's defaults for what its user did not
+/// choose ([`LinkPolicy::migrate`]), in memory: the file is rewritten only
+/// when the user next changes a setting.
 pub fn read_from(path: &Path) -> LinkPolicy {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut p: LinkPolicy = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    p.migrate();
+    p
 }
 
 pub fn write(p: &LinkPolicy) -> io::Result<()> {
@@ -199,12 +204,12 @@ pub fn hidden(policy: &LinkPolicy, real: &Path, home: &Path) -> bool {
 
 fn check(policy: &LinkPolicy, p: &str, real: &Path, for_write: bool, home: &Path) -> Result<(), LinkError> {
     if for_write && !policy.write {
-        return Err(LinkError::Denied("writing to this computer is not allowed (ptxp link --allow-write)".into()));
+        return Err(LinkError::Denied("writing to this computer is not allowed: the user turned it off (ptxp link --allow-write there turns it back on)".into()));
     }
     let roots = roots(policy, home);
     if roots.is_empty() {
         let why = if policy.files.is_empty() && policy.read_only.is_empty() {
-            "boxes may not reach files on this computer (ptxp link --allow-files ~)".to_string()
+            "boxes may not reach files on this computer: the user turned them off (ptxp link --allow-files ~ there turns them back on)".to_string()
         } else {
             format!("none of the folders boxes may reach exists here ({})", policy.files.iter().chain(&policy.read_only).cloned().collect::<Vec<_>>().join(", "))
         };
@@ -229,7 +234,7 @@ fn check(policy: &LinkPolicy, p: &str, real: &Path, for_write: bool, home: &Path
         let w = write_under(policy, home);
         if !w.iter().any(|r| real.starts_with(r)) {
             let to = policy.write_files.join(", ");
-            return Err(LinkError::Denied(format!("boxes may write only to {to} here (ptxp link --allow-write)")));
+            return Err(LinkError::Denied(format!("boxes may write only to {to} here: the user narrowed it (ptxp link --allow-write there widens it)")));
         }
     }
     Ok(())

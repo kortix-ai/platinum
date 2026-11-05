@@ -1,8 +1,26 @@
+Platinum patch revision 3. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea558527509c42c 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..8501b81695103cdc02242644c6ea5b10673f523c 100644
 --- a/src/connection.js
 +++ b/src/connection.js
-@@ -106,6 +106,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -75,6 +75,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       , idleTimer = timer(end, options.idle_timeout)
+       , lifeTimer = timer(end, options.max_lifetime)
+       , connectTimer = timer(connectTimedOut, options.connect_timeout)
++      , egress = options.egress || null // Platinum: bytes received, per statement (see rx)
+ 
+   let socket = null
+     , cancelMessage
+@@ -87,6 +88,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     , statementId = Math.random().toString(36).slice(2)
+     , statementCount = 1
+     , closedTime = 0
++    , connectedAt = 0
++    , lastReadyAt = 0
+     , remaining = 0
+     , hostIndex = 0
+     , retries = 0
+@@ -106,6 +109,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      , nonce = null
      , query = null
      , final = null
@@ -13,10 +31,39 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
 +    , warmSkip = false
 +    , warmStats = null
 +    , warmEligible = 0
++    , group = null
++    , groupZ = false
++    , lastData = 0
++    , rxQuery = null
++    , rxBytes = 0
  
    const connection = {
      queue: queues.closed,
-@@ -136,7 +143,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -119,7 +134,22 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     cancel,
+     end,
+     count: 0,
+-    id
++    id,
++    // Platinum: a pipelined BEGIN's reply is still due (see inGroup).
++    get grouping() { return group !== null && group.open },
++    // Platinum: when this socket last received a byte (performance.now()).
++    get lastData() { return lastData },
++    // Platinum: end a socket that went silent, the way a reset would: every
++    // statement on it fails with CONNECTION_CLOSED (`unsent` where it never
++    // left this process) and the connection reconnects. db/readOnlyRetry.ts
++    // calls it only after the server reported this backend idle or gone
++    // while a statement here had no answer for seconds.
++    destroySilent() {
++      if (!socket || terminated)
++        return false
++      socket.destroy(Object.assign(Errors.connection('CONNECTION_CLOSED', options, socket), { silent: true }))
++      return true
++    }
+   }
+ 
+   queues.closed && queues.closed.push(connection)
+@@ -136,7 +166,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(e)
        return
      }
@@ -25,18 +72,73 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      x.on('close', closed)
      x.on('drain', drain)
      return x
-@@ -170,7 +177,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -165,12 +195,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+     try {
+       q.state = backend
++      q.ptConnection = connection
+       query
+         ? sent.push(q)
          : (query = q, query.active = true)
  
        build(q)
 -      return write(toBuffer(q))
-+      const buffer = toBuffer(q)
++      q.options.pipelinedBegin && (group = { open: true })
++      let buffer = toBuffer(q)
++      group !== null && group.open && (buffer = inGroup(q, buffer))
 +      unflushed.push(q)
 +      return write(buffer)
          && !q.describeFirst
          && !q.cursorFn
          && sent.length < max_pipeline
-@@ -241,6 +250,160 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -197,6 +232,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+           : unnamed(q)
+   }
+ 
++  // Platinum: a pipelined BEGIN (index.js begin) and every statement written
++  // behind it before its reply arrives form one group with a single Sync,
++  // written when that reply arrives. Each statement in the group ends in Flush
++  // instead of Sync, so its reply comes back at once and it completes on its
++  // CommandComplete. If BEGIN fails, the server discards every message up to
++  // the group's Sync: no statement behind a failed BEGIN runs, none of them in
++  // autocommit, and each is failed with BEGIN's error. If a statement in the
++  // group fails, the ones behind it are discarded the same way; inside the
++  // transaction they would only have failed with 25P02.
++  // A simple query in the group (it carries its own ReadyForQuery) is
++  // discarded too if anything before it failed. A statement that needs a
++  // describe round trip ends the pipeline as before; its Bind/Execute/Sync goes
++  // out after the group's Sync, once its ParameterDescription is back.
++  function inGroup(q, buffer) {
++    const at = buffer.length - 5
++    q.grouped = true
++    if (q.options.simple)
++      q.synced = true
++    else if (!q.describeFirst && !q.cursorFn && at >= 0 && buffer[at] === 83 && buffer.readInt32BE(at + 1) === 4)
++      q.flushed = true, buffer[at] = 72 // Sync -> Flush
++    return buffer
++  }
++
++  // BEGIN's reply (CommandComplete or ErrorResponse) is in: end the group.
++  function closeGroup() {
++    group.open = false
++    groupZ = true
++    write(Sync)
++  }
++
++  // A statement in the group completes on its CommandComplete: no
++  // ReadyForQuery of its own is coming.
++  function complete() {
++    query.resolve(results || result)
++    query = results = null
++    result = new Result()
++    while (sent.length && (query = sent.shift()) && (query.active = true, query.cancelled))
++      Connection(options).cancel(query.state, query.cancelled.resolve, query.cancelled.reject)
++  }
++
+   function describe(q) {
+     return Buffer.concat([
+       Parse(q.statement.string, q.parameters, q.statement.types, q.statement.name),
+@@ -241,6 +316,160 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        : { string, types, name: q.prepare ? statementId + statementCount++ : '' }
  
      typeof options.debug === 'function' && options.debug(id, string, parameters, types)
@@ -197,7 +299,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
    }
  
    function write(x, fn) {
-@@ -252,9 +415,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +481,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -223,7 +325,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      return x
    }
  
-@@ -286,9 +465,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,9 +531,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -242,7 +344,68 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -365,6 +552,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -299,6 +552,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function data(x) {
++    lastData = performance.now()
+     if (incomings) {
+       incomings.push(x)
+       remaining -= x.length
+@@ -320,6 +574,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+         break
+       }
+ 
++      egress !== null && rx(length + 1)
+       try {
+         handle(incoming.subarray(0, length + 1))
+       } catch (e) {
+@@ -330,6 +585,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       remaining = 0
+       incomings = null
+     }
++
++    // Platinum: report what this read finished (see rx).
++    egress !== null && rxBytes > 0 && (query !== rxQuery || query === null) && rxFlush()
++  }
++
++  // Platinum: bytes received, per statement, for db/egressMeter.ts (the
++  // database's egress is billed per byte). The server answers statements in
++  // the order they were sent, and `query` is the one whose answer is coming
++  // in: pipelined statements wait in `sent`, and the next one becomes `query`
++  // only in the handler of the message that ends the one before it
++  // (ReadyForQuery, or CommandComplete for a statement in a pipelined BEGIN's
++  // group, see complete()). So every message is counted, whole, to the
++  // statement that is `query` when it arrives: its rows, its CommandComplete or
++  // ErrorResponse and the ReadyForQuery that ends it. A message that arrives
++  // with no statement in flight (the startup, the warm-up batch, a NOTICE
++  // between statements, the 6-byte ReadyForQuery of a group's Sync) is the
++  // connection's, reported with no statement (null).
++  // Counted in a local pair and reported once per statement, when `query`
++  // moves on: at the next message, at the end of the read that moved it, or
++  // when the socket closes. A comparison and an add per message, one call
++  // per statement; nothing is allocated.
++  function rx(n) {
++    query !== rxQuery && rxFlush()
++    rxBytes += n
++  }
++
++  function rxFlush() {
++    const q = rxQuery
++        , n = rxBytes
++    rxQuery = query
++    rxBytes = 0
++    if (n > 0) {
++      try {
++        // statement.string, not q.string: a prepared statement's is the same
++        // string every run, so the meter's lookup by it hashes it once.
++        egress(q !== null && q.statement ? q.statement.string : null, n)
++      } catch (e) { /* a meter must not break the connection */ }
++    }
+   }
+ 
+   async function connect() {
+@@ -365,9 +658,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -250,7 +413,32 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
        needsTypes = options.fetch_types
        statementId = Math.random().toString(36).slice(2)
        statementCount = 1
-@@ -425,6 +613,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
++      connectedAt = lastReadyAt = performance.now()
+       lifeTimer.start()
+       socket.on('data', data)
+       keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
+@@ -378,7 +673,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     }
+   }
+ 
++  // Tag a connection-level error with how old the connection was and how long
++  // since a statement last finished on it, so a log line for a drop can show
++  // the proxy's max-age and idle timeout. First stamp wins (the error object is
++  // shared by every statement on the socket).
++  function stamp(err) {
++    if (connectedAt === 0 || !err || typeof err !== 'object' || 'connAgeMs' in err)
++      return
++    const now = performance.now()
++    err.connAgeMs = Math.round(now - connectedAt)
++    err.connIdleMs = Math.round(now - lastReadyAt)
++  }
++
+   function error(err) {
++    stamp(err)
+     if (connection.queue === queues.connecting && options.host[retries + 1])
+       return
+ 
+@@ -425,6 +733,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -259,7 +447,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +623,74 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +743,80 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -277,6 +465,8 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
 +    result = new Result()
 +    rows = 0
 +    unflushed = []
++    group = null
++    groupZ = false
 +  }
 +
 +  // Whether a statement provably never reached a backend that could run it,
@@ -303,6 +493,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
 +  // statement that provably never ran is failed with an error marked
 +  // `unsent: true`, so a caller may safely run it again.
 +  function lost(err) {
++    stamp(err)
 +    // Warming up: nothing but the warm-up batch is on this socket, and
 +    // `initial` was never sent. Leave it to closed(), which reconnects.
 +    if (warming !== null)
@@ -321,6 +512,9 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
 +  }
 +
    async function closed(hadError) {
++    // Platinum: report what this socket received for the statement in flight
++    // (see rx); a reply that dies with the socket is still billed.
++    egress !== null && (rxFlush(), rxQuery = null)
      incoming = Buffer.alloc(0)
      remaining = 0
      incomings = null
@@ -334,7 +528,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +700,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +826,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -349,7 +543,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +714,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +840,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -360,7 +554,52 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -564,6 +823,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +918,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function ReadyForQuery(x) {
++    lastReadyAt = performance.now()
++    // Platinum: the group's Sync (see inGroup), unless a simple query in the
++    // group is in flight: its own ReadyForQuery comes first.
++    let skipped = null
++    if (groupZ && !(query && query.synced)) {
++      groupZ = false
++      group = null
++      if (query && !(query.grouped && errorResponse))
++        return // in flight behind the group's Sync; its own ReadyForQuery is to come
++      // A statement in the group failed: the server skipped the rest of it.
++      query && (skipped = errorResponse)
++    }
++
+     if (query) {
++      // A grouped statement is not retried (it would run outside the group),
++      // but a stale plan is still dropped, so the next run prepares afresh.
++      errorResponse && query.prepared && query.grouped && retryRoutines.has(errorResponse.routine) && delete statements[query.signature]
+       if (errorResponse) {
+         query.retried
+           ? errored(query.retried)
+-          : query.prepared && retryRoutines.has(errorResponse.routine)
++          : query.prepared && !query.grouped && retryRoutines.has(errorResponse.routine)
+             ? retry(query, errorResponse)
+             : errored(errorResponse)
+       } else {
+@@ -549,8 +950,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+     query = results = errorResponse = null
+     result = new Result()
++    // Platinum: CommandComplete clears this, and a statement that failed after
++    // some of its rows never gets one (statement_timeout mid-result). Left set,
++    // the next statement's rows start at this index, behind empty slots.
++    rows = 0
+     connectTimer.cancel()
+ 
++    while (skipped && sent.length && sent.peek().grouped)
++      queryError(sent.shift(), skipped)
++
+     if (initial) {
+       if (target_session_attrs) {
+         if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
+@@ -564,6 +972,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -370,7 +609,19 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -810,11 +1072,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -605,6 +1016,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
+       return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
+ 
++    if (query.flushed) {
++      query.options.pipelinedBegin && group !== null && group.open && closeGroup()
++      return complete()
++    }
++
+     if (query.options.simple)
+       return BindComplete()
+ 
+@@ -810,11 +1226,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -378,62 +629,175 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea55852
 +    // A FATAL or PANIC ends the session: the backend exits after sending it.
 +    ;(e.severity === 'FATAL' || e.severity === 'PANIC') && fatal === null && (fatal = { query })
      if (query) {
-       (query.cursorFn || query.describeFirst) && write(Sync)
+-      (query.cursorFn || query.describeFirst) && write(Sync)
 -      errorResponse = Errors.postgres(parseError(x))
++      // In a group the group's Sync ends the error (see inGroup).
++      query.grouped || (query.cursorFn || query.describeFirst) && write(Sync)
 +      errorResponse = Errors.postgres(e)
++      if (query.options.pipelinedBegin && group !== null && group.open) {
++        closeGroup()
++        try { query.options.onbeginerror && query.options.onbeginerror(errorResponse) } catch (e) { /* must not break the connection */ }
++      }
      } else {
 -      errored(Errors.postgres(parseError(x)))
 +      errored(Errors.postgres(e))
      }
    }
  
+@@ -855,6 +1279,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function CopyInResponse() {
++    // Platinum: a COPY in a pipelined BEGIN's group. The group's Sync follows
++    // the COPY on the wire, so it reaches the server in copy-in mode, which
++    // ignores Sync; the copy's end is then followed by one Sync of its own:
++    // once, after CopyDone or CopyFail, whichever goes first (the stream is
++    // destroyed after its final). The copy's bytes go to the socket directly,
++    // so the group's Sync, still in `chunk` if BEGIN's reply came in the same
++    // read as this, is flushed first: written after CopyDone it would end the
++    // group itself and the extra Sync would be one ReadyForQuery too many,
++    // shifting every later statement's result by one.
++    // A grouped statement pipelined behind the COPY already ended copy-in mode
++    // on the server (any non-copy message aborts it), so the group's Sync is
++    // not ignored and no Sync of the copy's own is due.
++    let resync = query.grouped && groupZ && !(sent.length && sent.peek().grouped)
++    resync && chunk && nextWrite()
+     stream = new Stream.Writable({
+       autoDestroy: true,
+       write(chunk, encoding, callback) {
+@@ -863,10 +1301,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       destroy(error, callback) {
+         callback(error)
+         socket.write(b().f().str(error + b.N).end())
++        resync && (resync = false, socket.write(Sync))
+         stream = null
+       },
+       final(callback) {
+         socket.write(b().c().end())
++        resync && (resync = false, socket.write(Sync))
+         final = callback
+         stream = null
+       }
+@@ -921,7 +1361,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+   /* c8 ignore next 3 */
+   function EmptyQueryResponse() {
+-    /* noop */
++    query && query.flushed && complete()
+   }
+ 
+   /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..c99e221b328c5b8657c761cc5986b6dd0f6761a4 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..acc156b401c0b725093d7fc5b8a682da5d57d26f 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -237,8 +237,37 @@ function Postgres(a, b) {
+@@ -237,13 +237,56 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
 +      , behindBegin = false
++      , failed = null
++      , committedByBody = false
++      , ownReserved = null
  
      try {
-+      // Platinum: a plain BEGIN is pipelined with the transaction's first
-+      // statements instead of costing a round trip of its own (17 ms per
-+      // transaction from the EU control plane to its database). The body
-+      // starts as soon as BEGIN is on a connection, so its statements go out
-+      // right behind it on that connection. Only a plain BEGIN: one with
-+      // options could be refused (a bad isolation level) while the statements
-+      // behind it ran outside a transaction; a plain one fails only with the
-+      // connection, which fails every statement behind it too.
-+      if (options === '') {
-+        let assigned
-+        const onConnection = new Promise(resolve => assigned = resolve)
-+        // onexecute must return nothing, exactly like the stock one: go() and
-+        // onopen() then park this connection as `full`, so the pool never
-+        // pipelines another query onto it -- another transaction's BEGIN
-+        // included, which would make two transactions one (both "began" on
-+        // one backend, every lock re-entrant). handler() below writes only
-+        // this transaction's own statements behind BEGIN.
-+        const began = sql.unsafe('begin', [], { onexecute: c => { onexecute(c); assigned() } }).execute()
-+        await Promise.race([onConnection, began])
-+        behindBegin = true
-+        const result = Promise.race([
-+          scope(connection, fn),
-+          new Promise((_, reject) => connection.onclose = reject)
-+        ])
-+        result.catch(() => {})
-+        await began
-+        return await result
-+      }
-       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
-       return await Promise.race([
+-      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+-      return await Promise.race([
++      // Platinum: BEGIN is pipelined with the transaction's first statements
++      // instead of costing a round trip of its own (14-17 ms per transaction
++      // from the control plane to its database). The body starts as soon as
++      // BEGIN is on a connection, so its statements go out right behind it on
++      // that connection. BEGIN and the statements written before its reply
++      // share one Sync (connection.js inGroup): if BEGIN is refused (a bad
++      // option, a cancel that lands on it), the server runs none of them, and
++      // every statement of the body after that fails with BEGIN's error
++      // instead of running outside a transaction.
++      let assigned
++      const onConnection = new Promise(resolve => assigned = resolve)
++      // onexecute must return nothing, exactly like the stock one: go() and
++      // onopen() then park this connection as `full`, so the pool never
++      // pipelines another query onto it -- another transaction's BEGIN
++      // included, which would make two transactions one (both "began" on
++      // one backend, every lock re-entrant). handler() below writes only
++      // this transaction's own statements behind BEGIN.
++      const began = sql.unsafe('begin' + (options ? ' ' + options.replace(/[^a-z ]/ig, '') : ''), [], {
++        simple: false,
++        prepare: false,
++        pipelinedBegin: true,
++        onexecute: c => { onexecute(c); assigned() },
++        onbeginerror: e => {
++          failed = e
++          while (queries.length)
++            queries.shift().reject(e)
++        }
++      }).execute()
++      await Promise.race([onConnection, began])
++      behindBegin = true
++      const result = Promise.race([
          scope(connection, fn),
-@@ -290,6 +319,17 @@ function Postgres(a, b) {
+-        new Promise((_, reject) => connection.onclose = reject)
++        // The connection went away: nothing more of this body may run, not
++        // in autocommit on the reconnected connection.
++        new Promise((_, reject) => connection.onclose = e => {
++          failed = failed || e
++          while (queries.length)
++            queries.shift().reject(e)
++          reject(e)
++        })
+       ])
++      result.catch(() => {})
++      await began
++      return await result
+     } catch (error) {
+       throw error
+     }
+@@ -265,17 +308,28 @@ function Postgres(a, b) {
+         if (uncaughtError)
+           throw uncaughtError
+       } catch (e) {
++        // Platinum: nor is there one to roll back after a COMMIT the body sent,
++        // once that COMMIT ran: the server answered ReadyForQuery 'I' and the
++        // pool took the connection back (it may already carry another
++        // transaction, which a ROLLBACK here would end). A COMMIT that never
++        // ran (the server skipped it behind a failed statement of the
++        // pipelined BEGIN's group, up to that group's Sync) ended nothing: the
++        // transaction is open and aborted, the connection still this one's,
++        // and only a ReadyForQuery 'I' gives it back to the pool.
+         await (name
+           ? sql`rollback to ${ sql(name) }`
+-          : sql`rollback`
++          : committedByBody && connection.reserved !== ownReserved ? null : sql`rollback`
+         )
+         throw e instanceof PostgresError && e.code === '25P02' && uncaughtError || e
+       }
+ 
+       if (!name) {
++        // Platinum: a body that sent COMMIT behind its last statements (and
++        // threw if any of them, COMMIT included, did not run) has ended the
++        // transaction in the round trip of that batch.
+         prepare
+           ? await sql`prepare transaction '${ sql.unsafe(prepare) }'`
+-          : await sql`commit`
++          : committedByBody ? null : await sql`commit`
+       }
+ 
+       return result
+@@ -290,6 +344,28 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
++        if (!name && q.strings.length === 1 && /^\s*commit\s*;?\s*$/i.test(q.strings[0])) committedByBody = true
 +        q.inTx = true // Platinum: warm on open ranks a transaction's statements first
++        if (failed)
++          return q.reject(failed) // BEGIN was refused: nothing runs outside the transaction
++        if (c.grouping && (q.cursorFn || q.onlyDescribe)) {
++          // Platinum: a cursor or a describe cannot share the pipelined BEGIN's
++          // Sync; it waits for BEGIN's reply like any queued statement.
++          behindBegin = false
++          queries.push(q)
++          c.queue === full || move(c, full)
++          return
++        }
 +        if (behindBegin && c.queue === full) {
 +          // Platinum: right behind a pipelined BEGIN, on the connection the
 +          // pool parked as full for this transaction. Stop at the first
@@ -447,7 +811,16 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..c99e221b328c5b8657c761cc5986b6dd
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -496,6 +536,23 @@ function parseOptions(a, b) {
+@@ -299,7 +375,7 @@ function Postgres(a, b) {
+     function onexecute(c) {
+       connection = c
+       move(c, reserved)
+-      c.reserved = () => queries.length
++      c.reserved = ownReserved = () => queries.length
+         ? c.execute(queries.shift())
+         : move(c, reserved)
+     }
+@@ -496,6 +572,27 @@ function parseOptions(a, b) {
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
@@ -468,6 +841,22 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..c99e221b328c5b8657c761cc5986b6dd
 +      seen: new Map(),
 +      onwarm: o.onwarm
 +    } : null,
++    // Platinum: `egress(statement, bytes)` is called once per statement with
++    // the bytes the server sent for it (connection.js rx); statement is null
++    // for bytes no statement was in flight for.
++    egress          : typeof o.egress === 'function' ? o.egress : null,
      ...mergeUserTypes(o.types)
    }
  }
+diff --git a/src/queue.js b/src/queue.js
+index c4ef97164f057db99dce1b9af3401dbb1af37e31..482fe95645c2f4222b83f42a640c8c9649e133b1 100644
+--- a/src/queue.js
++++ b/src/queue.js
+@@ -15,6 +15,7 @@ function Queue(initial = []) {
+         : (xs.splice(index, 1), x)
+     },
+     push: (x) => (xs.push(x), x),
++    peek: () => xs[index], // Platinum: connection.js ReadyForQuery, a pipelined BEGIN's group
+     shift: () => {
+       const out = xs[index++]
+ 

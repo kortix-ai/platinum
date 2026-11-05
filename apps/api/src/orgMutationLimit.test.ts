@@ -25,7 +25,7 @@ import { expect, test, beforeEach, afterEach } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  orgMutationCheck, orgMutRatePerS, orgMutBurst, orgMutationCounters,
+  orgMutationCheck, orgMutRatePerS, orgMutBurst, orgMutationCounters, orgMutationRefund,
   __resetOrgMutationForTest,
 } from './orgMutationLimit';
 import { __resetBucketsForTest } from './rateLimit';
@@ -165,4 +165,36 @@ test('the refusal is braked and its Retry-After is not a constant', () => {
 test('the effective ceiling is published on /metrics', () => {
   expect(SERVER).toContain('platinum_org_mut_rate_per_s');
   expect(SERVER).toContain('platinum_org_mut_burst');
+});
+
+// A write that changed nothing (a no-op re-expose) hands its token back, so one
+// client's periodic re-expose sweep cannot starve the same org's real writes.
+test('a refund gives back exactly one token, never above the burst', () => {
+  process.env.PT_ORG_MUT_RATE = '1';
+  process.env.PT_ORG_MUT_BURST = '3';
+  const t0 = 1_000_000;
+  for (let i = 0; i < 3; i++) expect(orgMutationCheck('org_r', t0).ok).toBe(true);
+  expect(orgMutationCheck('org_r', t0).ok).toBe(false); // drained
+  orgMutationRefund('org_r', 'sbx_a', t0);
+  expect(orgMutationCheck('org_r', t0).ok).toBe(true);  // the refunded token
+  expect(orgMutationCheck('org_r', t0).ok).toBe(false);
+  for (let i = 0; i < 5; i++) orgMutationRefund('org_r', `sbx_${i}`, t0); // capped at the burst
+  for (let i = 0; i < 3; i++) expect(orgMutationCheck('org_r', t0).ok).toBe(true);
+  expect(orgMutationCheck('org_r', t0).ok).toBe(false);
+});
+
+test('refunds are bounded per sandbox: repeated no-ops on one box are not a free budget', () => {
+  process.env.PT_ORG_MUT_RATE = '1';
+  process.env.PT_ORG_MUT_BURST = '100';
+  const t0 = 2_000_000;
+  for (let i = 0; i < 100; i++) orgMutationCheck('org_b', t0); // drain
+  for (let i = 0; i < 20; i++) orgMutationRefund('org_b', 'sbx_same', t0);
+  let allowed = 0;
+  for (let i = 0; i < 20; i++) if (orgMutationCheck('org_b', t0).ok) allowed++;
+  expect(allowed).toBe(5); // the per-sandbox refund bucket's burst
+});
+
+test('no refund when the limiter is off', () => {
+  process.env.PT_ORG_MUT_RATE = '0';
+  expect(() => orgMutationRefund('org_off', 'sbx_x')).not.toThrow();
 });

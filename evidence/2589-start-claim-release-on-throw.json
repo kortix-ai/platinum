@@ -1,0 +1,84 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "start-claim-release-on-throw",
+ "pr": 2589,
+ "commit": "6f7a4c703f61d49fee14b2b9ba2c29f78a28e3fc",
+ "claim": "A /start that throws after its claim and before queuing anything gives the claim back at once; prod's case left a box 'starting' with nothing queued for 1 min 43 s.",
+ "metrics": [
+  {
+   "name": "int: a stopped box whose /start throws a dropped connection after the claim, state right after",
+   "unit": "stuck boxes",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "sandboxes.start-lifecycle.int.test.ts P5 (prepareHostCommand throws CONNECTION_CLOSED): main's route leaves state 'starting' and nothing queued; this PR 'stopped', and the retry queues sandbox.start"
+  },
+  {
+   "name": "prod: time a box sat 'starting' with nothing queued after a /start lost its connection",
+   "unit": "s",
+   "before": 103,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-03T17:00Z/2026-11-03T17:06Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only): 17:00:55 [server] POST /v1/sandboxes/sbx_01M6AJEJ.../start transient DB connection drop (CONNECTION_CLOSED) -> 503; 17:02:38 [reconciler] starting w/ no start cmd -> stopped; the client's next /start 17:05:59 (200)"
+  },
+  {
+   "name": "prod: /start answered a dropped-connection 503, and claims the reconciler had to reset, 24 h",
+   "unit": "requests",
+   "before": 2,
+   "after": null,
+   "n": 2,
+   "where": "prod",
+   "window": "2026-11-02T17:10Z/2026-11-03T17:10Z",
+   "source": "journalctl (read-only) | grep -F '/start transient DB connection drop' (2) and 'w/ no start cmd' (1)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "sandboxes.start-lifecycle.int.test.ts P5 a stopped box: back to stopped at once, nothing queued, and the retry starts it",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.start-lifecycle.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's api/sandboxes.ts: Expected 'stopped', Received 'starting'"
+  },
+  {
+   "id": "sandboxes.start-lifecycle.int.test.ts P5 an archived box: back to archived when the unarchive could not be queued",
+   "kind": "integration",
+   "command": "same file",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's api/sandboxes.ts: Expected 'archived', Received 'unarchiving'"
+  },
+  {
+   "id": "35 integration files on start, unarchive, relocation and claims",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file, throwaway Postgres 16 with both migration lanes",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "349 pass (incl. the two full-server suites); they guard the start paths the change keeps"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6f7a4c703f61d49fee14b2b9ba2c29f78a28e3fc",
+   "result": "pass",
+   "detail": "start-lifecycle 21/21 (both P5 cases fail on main); 35 start-related integration files 349 pass; 39 unit files guarding sandboxes.ts 563 pass; tsc clean",
+   "source": "cd apps/api && bun test per file; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs a /start to lose its connection inside the window again (1 in 24 h); then the journal shows 'claim released -> stopped' instead of a reconciler reset"
+  }
+ ],
+ "rollback": "Revert the squash commit on main and promote it: control-plane code only."
+}

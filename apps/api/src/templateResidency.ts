@@ -104,11 +104,11 @@ export async function residencyFor(tpl: TemplateLike, region: string | null | un
  *
  * `t` is the templates alias in the caller's query.
  */
-export function residencySql(t: SQL): { resident: SQL; bucket: SQL } {
+export function residencySql(t: SQL): { resident: SQL; bucket: SQL; home: SQL } {
   const region = publicRegionForDatacenter(PT_REGION);
   const regional = bucketForRegion(region);
   const column = sql`${t}.manifest_s3_bucket`;
-  if (!region || !regional) return { resident: sql`true`, bucket: column };
+  if (!region || !regional) return { resident: sql`true`, bucket: column, home: column };
 
   // Rows that predate manifest_s3_bucket live in the bucket of the region that
   // built them: resolve `templates.region` (a datacenter or a public region)
@@ -123,6 +123,7 @@ export function residencySql(t: SQL): { resident: SQL; bucket: SQL } {
   return {
     resident: sql`(${t}.manifest_s3_key IS NULL OR ${home} = ${regional} OR ${copy} IS NOT NULL)`,
     bucket: sql`COALESCE(${copy}, ${column})`,
+    home,
   };
 }
 
@@ -523,11 +524,20 @@ const pending: Array<{ tpl: TemplateLike; region: string }> = [];
 const pendingKeys = new Set<string>();
 let draining: Promise<void> | null = null;
 
+/**
+ * The home buckets this control plane can copy a template out of into
+ * `target`: every bucket it holds credentials for (its own and the peer),
+ * other than the target, and none when it cannot write the target.
+ */
+export function copyableHomes(target: string): string[] {
+  const buckets = [s3Cfg(), peerS3Cfg()].filter((c): c is S3Cfg => !!c).map((c) => c.bucket);
+  if (!buckets.includes(target)) return [];
+  return [...new Set(buckets.filter((b) => b !== target))];
+}
+
 /** Can this control plane copy from `home` into `target`? Both must be configured here. */
 function canCopy(home: string | null, target: string): boolean {
-  if (!home || home === target) return false;
-  const buckets = [s3Cfg(), peerS3Cfg()].filter((c): c is S3Cfg => !!c).map((c) => c.bucket);
-  return buckets.includes(home) && buckets.includes(target);
+  return !!home && copyableHomes(target).includes(home);
 }
 
 /**
@@ -608,8 +618,19 @@ export async function followOrgsIntoRegion(
   opts: { request?: typeof requestResidency } = {},
 ): Promise<number> {
   const region = publicRegionForDatacenter(PT_REGION);
-  if (!region || !bucketForRegion(region)) return 0;
-  const { resident } = residencySql(sql`t`);
+  const regional = region ? bucketForRegion(region) : null;
+  if (!region || !regional) return 0;
+  // Only a template this control plane can copy is worth reading. EU prod
+  // holds no peer bucket, so it can copy nothing in: every pass found the
+  // same five us-east templates, requestResidency answered 'unavailable' for
+  // each, and the scan behind them (EXISTS over each org's sandboxes, 8.7k
+  // buffers) ran every reconciler tick on the request pool for nothing:
+  // [db.background.slow] timed it over 1 s 72 times in a day, up to 7.9 s,
+  // send to answer (2026-11-05). Uncopyable templates also filled the LIMIT
+  // ahead of any copyable one.
+  const homes = copyableHomes(regional);
+  if (!homes.length) return 0;
+  const { resident, home } = residencySql(sql`t`);
   const rows = await db.execute(sql`
     SELECT t.id, t.manifest_s3_key, t.manifest_s3_bucket, t.region
       FROM templates t
@@ -618,6 +639,7 @@ export async function followOrgsIntoRegion(
        AND t.org_id IS NOT NULL
        AND t.created_at > NOW() - ${sql.raw(`INTERVAL '${FOLLOW_TEMPLATE_WINDOW}'`)}
        AND NOT ${resident}
+       AND ${home} IN (${sql.join(homes.map((h) => sql`${h}`), sql`, `)})
        AND EXISTS (
          SELECT 1 FROM sandboxes s
           WHERE s.org_id = t.org_id

@@ -302,6 +302,18 @@ Every mount read carries `stale`. It is `true` when the volume has a commit the 
 
 Every mount read also carries `durability`. It is `commit` on every mount today: a write survives the loss of its host once a commit holds it, not when `fsync` returns.
 
+A volume's own `durability` says what an acknowledged `fsync` survives:
+
+- `async` (the default): a host loss loses at most the last 60 seconds of writes.
+- `fsync`: an acknowledged `fsync` survives losing the host, on a sandbox's root disk or an exclusive mount. Each `fsync` waits for a copy off the host first, so it is slower: about 40 ms per fsync while it goes to object storage. Use it for databases and ledgers, not for package installs.
+
+```bash
+curl -X PATCH "$PT_API_URL/v1/volumes/$VOL" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"durability":"fsync"}'
+```
+
+The change applies from each mount's next start.
+
 > **Warning:** A pull fails with `volume_busy` while any process has a file open on the mount or its working directory inside it. The error lists each one (`pid`, command, and path). Close those files, and `cd /` before you run `pt-vol pull /data` from a shell.
 
 ### When two sandboxes change the same files

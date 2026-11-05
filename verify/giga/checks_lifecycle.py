@@ -42,6 +42,19 @@ def get_and_list(ctx):
     code, page, _ = ctx.req("GET", "/v1/sandboxes?paginated=true&limit=5")
     if code != 200:
         raise Fail(f"paginated list -> {code}: {str(page)[:200]}")
+    # The page's total and rows come from one snapshot, and each row carries
+    # the page lookups merged onto it (#2778: page + total in one statement,
+    # lookups together).
+    rows_p, total = (page or {}).get("rows"), (page or {}).get("total")
+    if not isinstance(rows_p, list) or not isinstance(total, int) or not rows_p:
+        raise Fail(f"paginated list shape: {str(page)[:200]}")
+    if total < len(rows_p) or (page or {}).get("has_more") != (len(rows_p) < total):
+        raise Fail(f"paginated list total={total} rows={len(rows_p)} has_more={(page or {}).get('has_more')!r}")
+    for r in rows_p:
+        missing = [k for k in ("root_disk", "scratch_disk", "live_resize", "templateName") if k not in r]
+        leaked = [k for k in ("listTotal", "__tplMin") if k in r]
+        if missing or leaked:
+            raise Fail(f"paginated row {r.get('id')}: missing {missing}, internal {leaked}")
 
 
 @check("lifecycle.stop_start_wait_params", "lifecycle")

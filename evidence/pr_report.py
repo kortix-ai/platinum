@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""pr_report.py — one sticky comment per PR: every CI job with the tests it really ran, the
+feature evidence (evidence/README.md) and the pre-prod gate, in one place.
+
+  python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2487              print the report
+  python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2487 --post       create or update the comment
+  python3 evidence/pr_report.py ... --run 41482555948                           a specific Tests run
+
+Test counts come from each job's own log: bun (`N pass` / `N fail` / `N skip`), Python
+unittest (`Ran N tests in` + OK/FAILED), pytest (`N passed, M skipped`), shell suites
+(`N passed, M failed`) and Go's -json events. A job whose log has none of them says so; it is
+never counted as tests that passed. Token: GH_TOKEN or GITHUB_TOKEN, else `gh auth token`.
+Standard library only: CI runners need nothing installed.
+"""
+import argparse, base64, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check  # noqa: E402
+from gate_eval import gate_eval  # noqa: E402
+
+MARKER = "<!-- platinum-pr-report -->"
+API = "https://api.github.com"
+TESTS_WORKFLOW = "tests.yml"
+
+# ── log parsing ───────────────────────────────────────────────────────────────
+TS = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
+BUN = re.compile(r"^\s*(\d+) (pass|fail|skip|todo)$")
+UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in [\d.]+s$")
+UNITTEST_END = re.compile(r"^(OK|FAILED)(?: \((.*)\))?$")
+PYTEST = re.compile(r"^=+ (.*?) in [\d.]+s(?: \([^)]*\))? =+$")
+SHELL = re.compile(r"(?:^|: )(\d+) passed, (\d+) failed(?:, (\d+) skipped)?\s*$")
+# tests.yml infra-sh's own tally counts suite FILES, each of which printed its cases above.
+SHELL_SUITES = re.compile(r"^infra shell suites: (\d+) passed, (\d+) failed")
+GO_PKG = re.compile(r"^(ok|FAIL)\s+(\S+)\s+(?:[\d.]+s|\(cached\))")
+EVIDENCE = re.compile(r"^evidence: (\d+) file\(s\), (\d+) problem\(s\)$")
+
+
+def parse_log(text):
+    """{'pass', 'fail', 'skip', 'notes'} summed over every test runner the log shows."""
+    out = {"pass": 0, "fail": 0, "skip": 0, "notes": []}
+    seen = False
+    ran = None
+    go_tests = {"pass": 0, "fail": 0, "skip": 0}
+    go_pkgs = {"ok": 0, "FAIL": 0}
+    go_json_pkgs = {"pass": 0, "fail": 0, "skip": 0}
+    evidence_note = None
+    for raw in text.splitlines():
+        line = TS.sub("", raw).rstrip()
+        j = line.find('{"') if '"Action":' in line else -1   # a go test -json event, any key order
+        if j >= 0:
+            try:
+                e = json.loads(line[j:])
+            except ValueError:
+                e = None
+            if isinstance(e, dict) and e.get("Action") in ("pass", "fail", "skip"):
+                (go_tests if e.get("Test") else go_json_pkgs)[e["Action"]] += 1
+            continue
+        if '"kind":"native-http-calibration"' in line:
+            v = re.search(r'"verdict":"(\w+)"', line)
+            out["notes"].append(f"runtime calibration {v.group(1) if v else '?'}")
+            seen = True
+            continue
+        m = BUN.match(line)
+        if m:
+            n, kind = int(m.group(1)), m.group(2)
+            out["skip" if kind in ("skip", "todo") else kind] += n
+            seen = True
+            continue
+        m = UNITTEST_RAN.match(line)
+        if m:
+            ran = int(m.group(1))
+            continue
+        m = UNITTEST_END.match(line)
+        if m and ran is not None:
+            extra = dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", m.group(2) or ""))
+            bad = extra.get("failures", 0) + extra.get("errors", 0)
+            skipped = extra.get("skipped", 0) + extra.get("expected failures", 0)
+            out["pass"] += ran - bad - skipped
+            out["fail"] += bad
+            out["skip"] += skipped
+            ran, seen = None, True
+            continue
+        m = PYTEST.match(line)
+        if m and re.search(r"\d+ (passed|failed)", m.group(1)):
+            for n, kind in re.findall(r"(\d+) (passed|failed|skipped|errors?)", m.group(1)):
+                out[{"passed": "pass", "failed": "fail", "skipped": "skip"}.get(kind, "fail")] += int(n)
+            seen = True
+            continue
+        m = SHELL_SUITES.match(line)
+        if m:
+            out["notes"].append(f"{m.group(1)} shell suites ok" + (f", {m.group(2)} failed" if int(m.group(2)) else ""))
+            out["fail"] += int(m.group(2))
+            seen = True
+            continue
+        m = SHELL.search(line)
+        if m:
+            out["pass"] += int(m.group(1)); out["fail"] += int(m.group(2)); out["skip"] += int(m.group(3) or 0)
+            seen = True
+            continue
+        m = GO_PKG.match(line)
+        if m:
+            go_pkgs[m.group(1)] += 1
+            continue
+        m = EVIDENCE.match(line)
+        if m:
+            # The validator's own CLI tests print this too: the job's last line is check.py's.
+            evidence_note = f"{m.group(1)} evidence file(s), {m.group(2)} problem(s)"
+            seen = True
+    if any(go_tests.values()):
+        for k in go_tests:
+            out[k] += go_tests[k]
+        seen = True
+    elif go_pkgs["ok"] or go_pkgs["FAIL"]:
+        out["notes"].append(f"{go_pkgs['ok']} Go package(s) ok" + (f", {go_pkgs['FAIL']} FAIL" if go_pkgs["FAIL"] else ""))
+        out["fail"] += go_pkgs["FAIL"]
+        seen = True
+    elif any(go_json_pkgs.values()):
+        out["notes"].append("no Go tests in the package" if not go_json_pkgs["pass"] and not go_json_pkgs["fail"]
+                            else f"{go_json_pkgs['pass']} Go package(s) pass, {go_json_pkgs['fail']} fail")
+        out["fail"] += go_json_pkgs["fail"]
+        seen = True
+    if evidence_note:
+        out["notes"].append(evidence_note)
+    if not seen:
+        out["notes"].append("no test summary in the log")
+    return out
+
+
+# ── GitHub ────────────────────────────────────────────────────────────────────
+def _blob(url, tries=3, wait=2.0):
+    """A job log from GitHub's signed blob storage. That storage refuses at
+    times (2026-11-04: "HTTP 503: Egress is over the account limit" while a gate
+    posted reports on 18 PRs): try again, then fail as RuntimeError, which
+    build() turns into "log unavailable" for that one job instead of a report
+    that never posts."""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                return r.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+            last = e
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429:
+                break
+            if i + 1 < tries:
+                time.sleep(wait * (i + 1))
+    raise RuntimeError(f"job log blob: {getattr(last, 'code', '')} {str(last)[:80]}")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def _token():
+    t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if t:
+        return t
+    try:
+        return subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class GitHub:
+    def __init__(self, repo, token=None):
+        self.repo, self.token = repo, token if token is not None else _token()
+
+    def _req(self, method, path, body=None, raw=False):
+        url = path if path.startswith("http") else f"{API}{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"Accept": "application/vnd.github+json", "User-Agent": "platinum-pr-report", "X-GitHub-Api-Version": "2022-11-28"}
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        if data:
+            h["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=h)
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            with opener.open(req, timeout=60) as r:
+                payload = r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                # Job logs redirect to signed blob storage: fetch it without our token.
+                payload = _blob(e.headers["Location"])
+            else:
+                raise RuntimeError(f"GitHub {method} {path}: HTTP {e.code} {e.read()[:200]!r}") from None
+        return payload.decode("utf-8", "replace") if raw else json.loads(payload or b"null")
+
+    def pr(self, n):
+        return self._req("GET", f"/repos/{self.repo}/pulls/{n}")
+
+    def tests_run(self, sha, run_id=None):
+        """The given run, else the newest completed Tests run for this head that ran any job."""
+        if run_id:
+            return self._req("GET", f"/repos/{self.repo}/actions/runs/{run_id}")
+        runs = self._req("GET", f"/repos/{self.repo}/actions/workflows/{TESTS_WORKFLOW}/runs?head_sha={sha}&per_page=20")["workflow_runs"]
+        for r in runs:
+            if r["status"] == "completed" and r["conclusion"] not in ("skipped", "cancelled"):
+                return r
+        return runs[0] if runs else None
+
+    def jobs(self, run_id):
+        out, page = [], 1
+        while True:
+            got = self._req("GET", f"/repos/{self.repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}")["jobs"]
+            out += got
+            if len(got) < 100:
+                return out
+            page += 1
+
+    def job_log(self, job_id):
+        return self._req("GET", f"/repos/{self.repo}/actions/jobs/{job_id}/logs", raw=True)
+
+    def evidence(self, pr_number, ref):
+        """[(path, document)] for evidence/<pr>-*.json at the PR head."""
+        try:
+            listing = self._req("GET", f"/repos/{self.repo}/contents/evidence?ref={urllib.parse.quote(ref)}")
+        except RuntimeError:
+            return []
+        out = []
+        for f in listing:
+            if re.match(rf"^{pr_number}-[a-z0-9-]+\.json$", f["name"]):
+                blob = self._req("GET", f"/repos/{self.repo}/contents/{f['path']}?ref={urllib.parse.quote(ref)}")
+                try:
+                    out.append((f["path"], json.loads(base64.b64decode(blob["content"]))))
+                except ValueError as e:
+                    out.append((f["path"], {"$invalid": str(e)}))
+        return out
+
+    def contains(self, head, base):
+        """Whether commit `head` contains `base` (base is head or an ancestor of it)."""
+        c = self._req("GET", f"/repos/{self.repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}")
+        return c.get("status") in ("ahead", "identical")
+
+    def upsert_comment(self, pr_number, body):
+        page = 1
+        while True:
+            cs = self._req("GET", f"/repos/{self.repo}/issues/{pr_number}/comments?per_page=100&page={page}")
+            for c in cs:
+                if MARKER in (c.get("body") or ""):
+                    self._req("PATCH", f"/repos/{self.repo}/issues/comments/{c['id']}", {"body": body})
+                    return c["html_url"], "updated"
+            if len(cs) < 100:
+                break
+            page += 1
+        c = self._req("POST", f"/repos/{self.repo}/issues/{pr_number}/comments", {"body": body})
+        return c["html_url"], "created"
+
+
+# ── charts ────────────────────────────────────────────────────────────────────
+# The Benchmaxxer's own look (verify/giga/pr_benchmark_github.py mermaid_xy_chart): GitHub draws
+# a mermaid xychart inline, so a report needs no image host. Bars are the candidate, a line the
+# reference.
+def _chart_theme(colors):
+    axis = {k: v for k, v in (("xAxisLabelColor", "#cccccc"), ("xAxisTitleColor", "#cccccc"), ("xAxisTickColor", "#707070"),
+                              ("xAxisLineColor", "#707070"), ("yAxisLabelColor", "#cccccc"), ("yAxisTitleColor", "#cccccc"),
+                              ("yAxisTickColor", "#707070"), ("yAxisLineColor", "#707070"))}
+    return {"theme": "base", "themeVariables": {"background": "#080808", "primaryTextColor": "#e8e8e8", "fontFamily": "monospace",
+            "fontSize": "13px", "xyChart": {"backgroundColor": "#080808", "titleColor": "#e8e8e8", **axis, "plotColorPalette": colors}},
+            "xyChart": {"width": 640, "height": 280, "showTitle": True}}
+
+
+def chart(title, labels, bars, line=None, y="", colors="#f4a261, #af8de8"):
+    """A mermaid xychart block, or '' when there is nothing to draw."""
+    vals = [v for v in list(bars) + list(line or []) if isinstance(v, (int, float))]
+    if not labels or not vals:
+        return ""
+    clean = lambda t: str(t).replace('"', "'")
+    num = lambda v: str(round(v, 2) if isinstance(v, float) else v) if isinstance(v, (int, float)) else "0"
+    top = max(vals) * 1.15 or 1
+    out = ["```mermaid", "%%{init: " + json.dumps(_chart_theme(colors), separators=(",", ":")) + "}%%", "xychart-beta",
+           f'  title "{clean(title)}"', "  x-axis [" + ", ".join('"' + clean(l) + '"' for l in labels) + "]",
+           f'  y-axis "{clean(y)}" 0 --> {num(round(top, 1))}', "  bar [" + ", ".join(num(v) for v in bars) + "]"]
+    if line:
+        out.append("  line [" + ", ".join(num(v) for v in line) + "]")
+    out.append("```")
+    return "\n".join(out)
+
+
+# Units that name a state, not an amount: 503 -> 200 is a table row, not a bar.
+NOT_AMOUNTS = {"http status", "status", "state", "bool", "boolean", "verdict"}
+
+
+def effect_chart(doc):
+    """The feature's own effect: its metrics measured before AND after, in their most common
+    unit (bars after, line before, as the gate panel draws candidate against reference)."""
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    by = {}
+    for m in doc.get("metrics") or []:
+        if isinstance(m, dict) and num(m.get("before")) and num(m.get("after")) and str(m.get("unit", "")).lower() not in NOT_AMOUNTS:
+            by.setdefault(str(m.get("unit") or ""), []).append(m)
+    if not by:
+        return ""
+    unit, group = max(by.items(), key=lambda kv: len(kv[1]))   # a tie keeps the first unit seen
+    feature = doc.get("feature") or "this change"
+    # One metric per unit: one bar says little. Every pair then draws as after relative to its
+    # own before (the line is 100 %), so different units share one axis.
+    rel = [m for g in by.values() for m in g if m["before"] != 0]
+    # Or when one unit's metrics are too far apart for one axis: #2797 drew 18,573 -> 0 pages
+    # beside 1 -> 0 sandboxes, and the second pair was invisible. Relative, every pair shows.
+    peaks = [max(abs(m["before"]), abs(m["after"])) for m in group]
+    flat = len(group) >= 2 and max(peaks) > SCALE_SPREAD_MAX * max(min(peaks), 1e-9)
+    if (len(group) < 2 or flat) and len(rel) >= 2:
+        rel = rel[:6]
+        pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
+        top = max(pct)
+        capped = top > RELATIVE_CAP
+        return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
+                     _axis_labels([m.get("name") for m in rel], 24), [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
+    group = group[:6]
+    return chart(f"Effect: {feature} in {unit} (bars after, line before)",
+                 _axis_labels([m.get("name") for m in group], 24), [m["after"] for m in group], [m["before"] for m in group], y=unit)
+
+
+# A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
+RELATIVE_CAP = 400
+# Two metrics of one unit further apart than this share no axis: the smaller draws as nothing.
+SCALE_SPREAD_MAX = 20
+
+
+def tiers_chart(gate):
+    """The gate's dynamic tests per tier: bars pass, a line the checks the tier has. A gap is a failure or a skip."""
+    tiers = {k: v for k, v in ((gate.get("tests") or {}).get("tiers") or {}).items() if isinstance(v, dict) and v.get("checks")}
+    if not tiers:
+        return ""
+    t = gate.get("tests") or {}
+    lost = sum(int(v.get("fail") or 0) for v in tiers.values())
+    skipped = sum(int(v.get("skip") or 0) for v in tiers.values())
+    note = ", ".join(x for x in [f"{lost} fail" if lost else "", f"{skipped} skip" if skipped else ""] if x)
+    title = f"Pre-prod gate dynamic tests per tier ({_n(t.get('pass'))}/{_n(t.get('total'))} pass{'; ' + note if note else ''}; bars pass, line checks)"
+    return chart(title, list(tiers), [int(v.get("pass") or 0) for v in tiers.values()], [int(v.get("checks") or 0) for v in tiers.values()], y="tests")
+
+
+def _axis_labels(names, limit):
+    """Axis labels for one chart's metrics: whole words up to `limit`, never two alike. Only when
+    two would read the same are the words every name starts with dropped (a shared
+    "cp-roundtrips", cut to `limit`, was all two of #2578's bars showed); a repeat left after
+    that gets #2, #3."""
+    plain = [_words(n or "", limit) for n in names]
+    if len(set(plain)) == len(plain):
+        return plain
+    toks = [" ".join(str(n or "").split()).split(" ") for n in names]
+    k = 0
+    if len(toks) > 1:
+        while all(len(t) > k + 1 for t in toks) and len({t[k] for t in toks}) == 1:
+            k += 1
+    out, seen = [], {}
+    for t in toks:
+        lab = _words(" ".join(t[k:]), limit)
+        seen[lab] = seen.get(lab, 0) + 1
+        out.append(lab if seen[lab] == 1 else f"{lab} #{seen[lab]}")
+    return out
+
+
+def _words(s, limit):
+    """An axis label: whole words up to `limit` characters."""
+    s = " ".join(str(s).split())
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rsplit(" ", 1)[0] if " " in s[:limit] else s[: limit - 1]
+    return cut.rstrip(",;:") + "…"
+
+
+def _short(job_name):
+    return re.sub(r"^go \(hosts/(.*)\)$", r"go \1", job_name)
+
+
+# ── report ────────────────────────────────────────────────────────────────────
+ICON = {"success": "✅", "failure": "❌", "cancelled": "⚠️", "skipped": "⏭️", "timed_out": "❌", None: "⏳"}
+
+
+def _dur(a, b):
+    if not a or not b:
+        return ""
+    t = lambda s: time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+    s = int(t(b) - t(a))
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _n(v):
+    if v is None:
+        return "—"
+    if isinstance(v, float) and not v.is_integer():
+        return f"{v:,.2f}".rstrip("0").rstrip(".")
+    return f"{int(v):,}"
+
+
+def _cell(s, limit=160):
+    s = " ".join(str(s).split())
+    s = s if len(s) <= limit else s[: limit - 1] + "…"
+    return s.replace("|", "\\|")
+
+
+def summarize_jobs(jobs):
+    ran = [j for j in jobs if j.get("conclusion") != "skipped"]
+    t = {"pass": 0, "fail": 0, "skip": 0}
+    for j in ran:
+        for k in t:
+            t[k] += (j.get("tests") or {}).get(k, 0)
+    return {
+        "total": len(jobs), "ran": len(ran),
+        "ok": sum(1 for j in ran if j.get("conclusion") == "success"),
+        "failed": [j["name"] for j in ran if j.get("conclusion") in ("failure", "timed_out")],
+        # A cancelled job (a newer push superseded its run, or someone stopped it) proved
+        # nothing: counted neither ok nor failed, 15 of them read "✅ 0/15 CI jobs" (#2583).
+        "cancelled": [j["name"] for j in ran if j.get("status") == "completed" and j.get("conclusion") == "cancelled"],
+        "pending": [j["name"] for j in jobs if j.get("status") != "completed"],
+        "tests": t,
+    }
+
+
+def _pl(n, word, plural=None):
+    return f"{_n(n)} {word if n == 1 else (plural or word + 's')}"
+
+
+def live_summary(rows, base_rows=(), sha=None, target="staging"):
+    """A giga run against a live environment (its jsonl rows): pass/fail/skip, and which failures are NEW
+    against a baseline run of the same target. A known failure (it failed in the baseline too) is an
+    environment gap there, e.g. no hosts on staging; a new one is what this release broke."""
+    def last(rs):
+        out = {}
+        for r in rs:
+            if isinstance(r, dict) and r.get("check") and r.get("status"):
+                out[r["check"]] = r
+        return out
+    cur, base = last(rows), last(base_rows)
+    bad = lambda r: r.get("status") in ("fail", "error")
+    n = {k: sum(1 for r in cur.values() if r["status"] == k) for k in ("pass", "skip")}
+    fails = sorted(c for c, r in cur.items() if bad(r))
+    new = [c for c in fails if not (c in base and bad(base[c]))] if base else fails
+    fixed = sorted(c for c, r in base.items() if bad(r) and c in cur and cur[c]["status"] == "pass")
+    return {"target": target, "sha": sha, "pass": n["pass"], "skip": n["skip"], "fail": len(fails),
+            "new": new, "known": len(fails) - len(new), "fixed": fixed, "baseline": bool(base),
+            "detail": {c: str(cur[c].get("detail") or "")[:120] for c in new}}
+
+
+def measured_latency(gate):
+    """The gate's latency rows the candidate was actually measured on. A gate that stopped
+    before the lane (its roll proof failed: 9d65f2c63, 2026-11-05) has a reference and no
+    candidate; drawn as 0 ms bars and counted as "0/6 steady" it read as a collapse."""
+    return {k: r for k, r in (gate.get("latency_p50_ms") or {}).items() if isinstance(r, dict) and r.get("candidate")}
+
+
+def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
+    """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
+    `evidence` is [(path, doc, problems)]."""
+    s = summarize_jobs(jobs)
+    tt = s["tests"]
+    docs = list(evidence)
+    gates = [e for _, d, _ in docs for e in (d.get("eval") or []) if isinstance(e, dict) and e.get("kind") == "preprod-gate"]
+    # A release gate that carried this PR (--gate): the dynamic tests and latency of the build the
+    # PR shipped in, when its own head was not gated.
+    gates += [dict(g, release=True) for g in release_gates]
+    feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
+    ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
+    gate_ok = all(g.get("verdict") == "PASS" for g in gates)
+    ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
+          f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
+    ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
+    gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
+    if live:
+        gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
+    if s["pending"]:
+        icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
+    elif s["cancelled"] and not s["failed"]:
+        icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
+                            f" (superseded or stopped: no result) · {ev} · {gt}")
+    else:
+        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) else "❌"
+        head = f"{ci} · {ev} · {gt}"
+    sha = (run or {}).get("head_sha") or pr["head"]["sha"]
+    run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
+    L = [MARKER, f"## {icon} {head}", "",
+         f"`{sha[:9]}` · {run_link} · {generated or time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}", ""]
+    for p, d, _ in docs:
+        if d.get("claim"):
+            L += [f"> {_cell(d['claim'], 240)}", ""]
+    # One table: the three verdicts.
+    ci_cell = (f"{'⏳' if s['pending'] else ('❌' if s['failed'] else ('⚠️' if s['cancelled'] else '✅'))} "
+               f"{_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip")
+    if docs:
+        p, d, probs = docs[0]
+        disc = sum(1 for t in d.get("tests") or [] if isinstance(t, dict) and t.get("fails_without_change"))
+        ev_cell = (f"✅ {_pl(len(d.get('metrics') or []), 'metric')} · {_pl(disc, 'test')} {'fails' if disc == 1 else 'fail'} without the change" if not probs
+                   else f"❌ {_pl(len(probs), 'problem')}: {_cell(probs[0].split(': ', 1)[-1], 90)}")
+    else:
+        ev_cell = "❌ missing (`feature` label)" if feature else "—"
+    if gates:
+        g = gates[0]; t = g.get("tests") or {}; lat = measured_latency(g)
+        steady = sum(1 for r in lat.values() if r.get("state") in ("steady", "improved"))
+        gate_cell = (f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · "
+                     + (f"latency {steady}/{len(lat)} steady" if lat else "latency not measured")
+                     + (f" · release `{str(g.get('commit'))[:9]}` carrying this PR" if g.get('release') else ""))
+    else:
+        gate_cell = "— not run"
+    if live:
+        lv = live
+        live_cell = (f"{'✅' if not lv['new'] else '❌'} {_n(lv['pass'])} pass · "
+                     + (f"{len(lv['new'])} new fail: {', '.join('`' + c + '`' for c in lv['new'][:3])}" if lv["new"] else "0 new fail")
+                     + (f" · {lv['known']} known" if lv["known"] else "") + f" · {_n(lv['skip'])} skip"
+                     + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
+        L += [f"| CI | Evidence | Pre-prod gate | Live {lv['target']} |", "|---|---|---|---|",
+              f"| {ci_cell} | {ev_cell} | {gate_cell} | {live_cell} |", ""]
+    else:
+        L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
+    # The panel.
+    counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
+    charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
+                    [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
+    charts += [effect_chart(d) for _, d, _ in docs]
+    for g in gates:
+        charts.append(tiers_chart(g))
+        lat = measured_latency(g)
+        if lat:
+            charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
+                                [r["candidate"] for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+    if live:
+        charts.append(chart(f"Live {live['target']} dynamic tests ({_n(live['pass'])} pass, {len(live['new'])} new fail)",
+                            ["pass", "known fail", "new fail", "skip"],
+                            [live["pass"], live["known"], len(live["new"]), live["skip"]], y="checks"))
+    L += [x for c in charts if c for x in (c, "")]
+    # Problems stay visible; everything else folds.
+    for p, d, probs in docs:
+        if probs:
+            L += [f"**Evidence problems** (`python3 evidence/check.py --pr {pr['number']} --git`):", ""] + [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    for p, d, _ in docs:
+        D = []
+        ms = [m for m in d.get("metrics") or [] if isinstance(m, dict)]
+        if ms:
+            D += ["| Metric | Before | After | Unit | n | Where |", "|---|---:|---:|---|---:|---|"]
+            for m in ms:
+                n = m.get("n", f"{m.get('n_before', '—')} / {m.get('n_after', '—')}")
+                where = m.get("where") or " → ".join(x for x in [m.get("where_before"), m.get("where_after")] if x)
+                D.append(f"| {_cell(m.get('name'), 90)} | {_n(m.get('before'))} | {_n(m.get('after'))} | {_cell(m.get('unit', ''), 16)} | {_n(n) if isinstance(n, int) else n} | {where} |")
+            D.append("")
+        for t in [t for t in d.get("tests") or [] if isinstance(t, dict) and t.get("fails_without_change")]:
+            D.append(f"- ✅ `{_cell(t.get('id'), 120)}`: without the change, {_cell(t.get('without_change'), 160)}")
+        for g in [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") == "preprod-gate"]:
+            tiers = (g.get("tests") or {}).get("tiers") or {}
+            D.append(f"- ✅ gate `{g.get('run_id')}` vs `{g.get('reference')}`: " + ", ".join(f"{k} {v.get('pass')}/{v.get('checks')}" for k, v in tiers.items()))
+        for e in [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") != "preprod-gate"]:
+            D.append(f"- ✅ {e.get('kind')} `{str(e.get('commit'))[:9]}`: {_cell(e.get('detail'), 180)}")
+        for gp in [g for g in d.get("not_measured") or [] if isinstance(g, dict)]:
+            D.append(f"- ⏳ not measured: {_cell(gp.get('what'), 100)} ({_cell(gp.get('why'), 140)})")
+        if d.get("rollback"):
+            D.append(f"- ↩︎ rollback: {_cell(d['rollback'], 200)}")
+        if D:
+            L += [f"<details><summary><b>Evidence</b> <code>{p}</code></summary>", ""] + D + ["", "</details>", ""]
+    L += [f"<details><summary><b>CI jobs</b> ({s['ok']}/{s['ran']} pass)</summary>", "", "| Job | Result | Tests | Time |", "|---|---|---|---:|"]
+    for j in sorted(jobs, key=lambda j: (j.get("conclusion") == "skipped", j["name"])):
+        t = j.get("tests") or {}
+        counts = ", ".join(x for x in [f"{_n(t.get('pass'))} pass" if t.get("pass") else "",
+                                       f"**{_n(t.get('fail'))} fail**" if t.get("fail") else "",
+                                       f"{_n(t.get('skip'))} skip" if t.get("skip") else ""] if x)
+        cell = " · ".join(x for x in [counts, "; ".join(t.get("notes") or [])] if x) or ("—" if j.get("conclusion") == "skipped" else "")
+        L.append(f"| [{_cell(_short(j['name']), 40)}]({j.get('html_url', '')}) | {ICON.get(j.get('conclusion'), '⏳')} | {_cell(cell, 120)} | {_dur(j.get('started_at'), j.get('completed_at'))} |")
+    L += ["", "</details>", ""]
+    return "\n".join(L) + "\n"
+
+
+def pick_run(gh, sha, run_id=None, look=4):
+    """The Tests run to report: the given one, else of this head's newest completed runs (up to
+    `look`) the one that ran the most jobs. A label event starts a second run on the same head in
+    the same second that runs one job and skips the rest (#2601: 1 job vs 15); newest-first alone
+    reported that one as "1/1 CI jobs · 0 tests"."""
+    if run_id:
+        run = gh.tests_run(sha, run_id)
+        return run, gh.jobs(run["id"]) if run else []
+    runs = gh._req("GET", f"/repos/{gh.repo}/actions/workflows/{TESTS_WORKFLOW}/runs?head_sha={sha}&per_page=20")["workflow_runs"]
+    done = [r for r in runs if r["status"] == "completed" and r["conclusion"] not in ("skipped", "cancelled")][:look]
+    if not done:
+        run = runs[0] if runs else None
+        return run, gh.jobs(run["id"]) if run else []
+    best = None
+    for r in done:
+        jobs = gh.jobs(r["id"])
+        ran = sum(1 for j in jobs if j.get("conclusion") not in ("skipped", None))
+        if best is None or ran > best[2]:
+            best = (r, jobs, ran)
+    return best[0], best[1]
+
+
+def build(gh, pr_number, run_id=None, fetch_logs=True):
+    pr = gh.pr(pr_number)
+    sha = pr["head"]["sha"]
+    run, jobs = pick_run(gh, sha, run_id)
+    for j in jobs:
+        if fetch_logs and j.get("status") == "completed" and j.get("conclusion") not in ("skipped", "cancelled"):
+            try:
+                j["tests"] = parse_log(gh.job_log(j["id"]))
+            except RuntimeError as e:
+                j["tests"] = {"pass": 0, "fail": 0, "skip": 0, "notes": [f"log unavailable ({str(e)[:60]})"]}
+    evidence = [(p, d, check.check_doc(d, p)) for p, d in gh.evidence(pr_number, sha)]
+    return pr, run, jobs, evidence
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--pr", type=int, required=True)
+    ap.add_argument("--run", type=int, help="a Tests run id (default: the newest completed one for the PR head)")
+    ap.add_argument("--post", action="store_true", help="create or update the PR's report comment")
+    ap.add_argument("--out", help="also write the Markdown here (e.g. $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--gate", action="append", default=[], metavar="METRICS_JSON",
+                    help="a pre-prod gate run (its metrics.json) of a build that carries this PR: shown as the PR's "
+                         "dynamic tests when its own head was not gated; refused unless the build contains the PR")
+    ap.add_argument("--live", metavar="GIGA_JSONL", help="a giga run against a live environment (e.g. staging) of the build carrying this PR")
+    ap.add_argument("--live-base", metavar="GIGA_JSONL", help="a baseline run of the same target: only failures new against it count")
+    ap.add_argument("--live-sha", help="the build the live run tested")
+    ap.add_argument("--live-target", default="staging")
+    a = ap.parse_args(argv)
+    gh = GitHub(a.repo)
+    pr, run, jobs, evidence = build(gh, a.pr, a.run)
+    release_gates = []
+    for path in a.gate:
+        with open(path) as f:
+            g = gate_eval(json.load(f))
+        mine = pr.get("merge_commit_sha") if pr.get("merged_at") else pr["head"]["sha"]
+        if not g.get("commit") or not gh.contains(g["commit"], mine):
+            sys.exit(f"pr-report: gate {path} ({str(g.get('commit'))[:9]}) does not contain PR #{a.pr} ({mine[:9]})")
+        release_gates.append(g)
+    live = None
+    if a.live:
+        rows = lambda p: [json.loads(l) for l in open(p) if l.strip()] if p else []
+        live = live_summary(rows(a.live), rows(a.live_base), a.live_sha, a.live_target)
+    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live)
+    if a.out:
+        with open(a.out, "a") as f:
+            f.write(body)
+    if not a.post:
+        print(body)
+        return 0
+    if jobs and all(j.get("conclusion") == "skipped" for j in jobs):
+        # A run that admitted nothing (no ready-for-test label, a label event) must not
+        # overwrite the report of the run that did.
+        print(f"pr-report: run {run['id']} skipped every job; the comment is left as it is")
+        return 0
+    url, how = gh.upsert_comment(a.pr, body)
+    print(f"pr-report: {how} {url}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

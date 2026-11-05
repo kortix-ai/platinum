@@ -1,0 +1,79 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "fpr-snapshot-boots",
+ "pr": 2596,
+ "commit": "dd00934aa8f143ea116b28f8286fe7886dcdfc07",
+ "claim": "With the flag, a memory-snapshot box hands freed RAM back: after a 2 GiB free its stop image grows 57-69 MiB instead of 2,060 and the stop takes ~443 ms, not 1,636.",
+ "metrics": [
+  {
+   "name": "lane: stop image growth after the guest frees 2 GiB (8 GiB box)",
+   "unit": "MiB",
+   "before": 2060,
+   "after": 63,
+   "n": 4,
+   "where": "lane",
+   "source": "giga snapshot.freed_memory_leaves_the_image on the load lane (prod kernel 6.8.0-88, prod CH), same branch binary both arms: flag off 2 runs (494->2554, 502->2562 MiB allocated, +2,060 each), flag on 2 runs (492->561 +69, 504->562 +57)"
+  },
+  {
+   "name": "lane: stop after the guest frees 2 GiB (8 GiB box)",
+   "unit": "ms",
+   "before": 1636,
+   "after": 443,
+   "n": 4,
+   "where": "lane",
+   "source": "same runs: off 1638.7 and 1634.3 ms, on 448.3 and 438.3 ms; baseline stops 384-406 ms in every arm; resume to first command 128-135 ms in both arms"
+  },
+  {
+   "name": "prod: 12 GiB stop image populated per stop on .126, one tenant",
+   "unit": "MiB",
+   "before": 3500,
+   "after": 12264,
+   "n": 160,
+   "where": "prod",
+   "window": "2026-11-03T00:00Z/2026-11-03T07:00Z",
+   "source": "host-agent journal (read-only): [cas] memory upload holes= paired with each [stop-timing]; hourly median 3,151-3,934 MiB 00-03 UTC, 9,989-12,274 MiB 03-06 UTC; the regression this flag is for (after = the ratcheted state)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "live_resize_test.go: TestFreePageReportingForMemorySnapshotBootsNeedsItsOwnFlag",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run TestFreePageReporting (linux, go1.26.10)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's live_resize.go: memory-snapshot boot with both flags: got [] (no balloon)"
+  },
+  {
+   "id": "giga snapshot.freed_memory_leaves_the_image (lane, flag on)",
+   "kind": "e2e",
+   "command": "lane-run: giga.py run --target lane --check snapshot.freed_memory_leaves_the_image",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes without the balloon too (it fails only when the balloon is present and freed pages stay); here balloon_device=true in both on runs, grew 69 and 57 MiB; RAM sha + live process verified after every resume"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "dd00934aa8f143ea116b28f8286fe7886dcdfc07",
+   "result": "pass",
+   "detail": "A/B on the load lane, same binary (sha 62315a64114a) both arms; release binary 9261320d66b6 and host.env restored after",
+   "source": "/var/lib/giga/fpr-ab/{off-1,on-1}.jsonl on the bench CP"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the prod 12 GiB stop after the flip",
+   "why": "flag is off by default; measured on one canary host (DiD against the others) after the host roll"
+  },
+  {
+   "what": "live page cache",
+   "why": "not freed by the guest, so it stays in the image with or without the balloon (#1673 lane: 3 GiB kept file 3,645 -> 3,641 MiB)"
+  },
+  {
+   "what": "remote (S3 fetch) resume with the balloon on the current CH",
+   "why": "giga startkind.resume.remote did not evict on the lane (every resume source=local); #1673's lane run covered remote resumes with the balloon (16/16 same RAM) on the 10-17 CH"
+  }
+ ],
+ "rollback": "Remove PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS from host.env and restart the agent: new boots get no balloon; booted boxes keep theirs until their next cold boot."
+}

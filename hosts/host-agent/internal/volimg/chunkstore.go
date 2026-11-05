@@ -41,6 +41,26 @@ func WithFormat(ctx context.Context, format int) context.Context {
 	return context.WithValue(ctx, formatCtxKey{}, format)
 }
 
+type seedCtxKey struct{}
+
+// orgRecipeOnlyKey: a recipe read under it looks in the org only, not in
+// its trash (the seed lookup of a WithSeed read comes first).
+type orgRecipeOnlyKey struct{}
+
+// WithSeed says the reads under ctx are a root disk's, whose image is a
+// template seed's (stored whole under _platform) plus what its guest wrote
+// since. A format 2 or 3 read that finds no recipe in the org looks at the
+// seed's block next, then everywhere else in the usual order. Without it a
+// cold read of a seed block missed the recipe and its trash copy first.
+func WithSeed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, seedCtxKey{}, true)
+}
+
+func seedFirst(ctx context.Context) bool {
+	v, _ := ctx.Value(seedCtxKey{}).(bool)
+	return v
+}
+
 // formatOf is the format WithFormat named, or 0.
 func formatOf(ctx context.Context) int {
 	v, _ := ctx.Value(formatCtxKey{}).(int)
@@ -52,26 +72,84 @@ func formatOf(ctx context.Context) int {
 const chunkedOrgTTL = 10 * time.Minute
 
 var (
-	recipeCache = newCountLRU[*Recipe](8192)
+	// A recipe counts a unit per 128 spans: a block of git pack data has a
+	// few thousand (packentry.go), and the cache is bounded by what it holds.
+	recipeCache = newWeightedLRU(8192, func(r *Recipe) int { return len(r.Spans) / 128 })
 )
 
 func recipeKey(org, sha string) string { return org + "/" + sha }
 
-// assembleBlock reads block sha of org from its recipe and verifies it.
+type noRestoreKey struct{}
+
+// withoutRestore says the chunk reads under ctx must not copy a quarantined
+// pack back from trash: they follow a recipe that came from a cache, which is
+// a hint, and a hint is no proof that the pack is still wanted (the sweep
+// quarantines a pack the current recipe no longer names).
+func withoutRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRestoreKey{}, true)
+}
+
+func restoreAllowed(ctx context.Context) bool {
+	v, _ := ctx.Value(noRestoreKey{}).(bool)
+	return !v
+}
+
+// assembleBlock reads block sha of org from its recipe and verifies it. A
+// recipe from a cache (memory or disk) or a bundle is a hint: it is read
+// through without restoring quarantined packs, and if that does not give the
+// block the recipe is dropped and read afresh from the store, and only a
+// fresh recipe may restore.
 func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte, error) {
 	want, err := ParseSHA(sha)
 	if err != nil {
 		return nil, err
 	}
+	f, _ := cs.(recipeForgetter)
+	if p, ok := cs.(recipePrimer); ok {
+		// A recipe out of a bundle is a hint like one out of a cache. Primed
+		// into the cache it is handled below; should the cache drop it before
+		// the lookup, the read of it is guarded all the same (a recipe that
+		// came from a bundle says so).
+		p.PrimeRecipe(ctx, org, sha)
+	}
 	_, cached := recipeCache.get(recipeKey(org, sha))
-	buf, err := assembleOnce(ctx, cs, org, sha, want)
-	if err != nil && cached && ctx.Err() == nil {
+	cached = cached || (f != nil && f.HasRecipe(org, sha))
+	if !cached {
+		rec, err := cs.GetRecipe(ctx, org, sha)
+		if err != nil {
+			return nil, err
+		}
+		if !rec.fromBundle {
+			return assembleRecipe(ctx, cs, org, rec, sha, want)
+		}
+		buf, err := assembleRecipe(withoutRestore(ctx), cs, org, rec, sha, want)
+		if err != nil && ctx.Err() == nil {
+			dropRecipeHint(cs, org, sha)
+			return assembleOnce(ctx, cs, org, sha, want)
+		}
+		return buf, err
+	}
+	buf, err := assembleOnce(withoutRestore(ctx), cs, org, sha, want)
+	if err != nil && ctx.Err() == nil {
 		// The cached recipe may be one a later write replaced (a pack
-		// compaction moved the block): read it again once.
-		recipeCache.del(recipeKey(org, sha))
+		// compaction moved the block), or name a pack the sweep took.
+		dropRecipeHint(cs, org, sha)
 		buf, err = assembleOnce(ctx, cs, org, sha, want)
 	}
 	return buf, err
+}
+
+// dropRecipeHint forgets block sha's recipe wherever it is cached, and has
+// the store read it from recipes/<sha> next (not from a bundle).
+func dropRecipeHint(cs ChunkStore, org, sha string) {
+	recipeCache.del(recipeKey(org, sha))
+	if f, ok := cs.(recipeForgetter); ok {
+		f.ForgetRecipe(org, sha)
+	}
+	if d, ok := cs.(recipeDistruster); ok {
+		// ...or one a bundle gave: the next read is of recipes/<sha>.
+		d.DistrustRecipe(org, sha)
+	}
 }
 
 func assembleOnce(ctx context.Context, cs ChunkStore, org, sha string, want SHA) ([]byte, error) {
@@ -79,6 +157,10 @@ func assembleOnce(ctx context.Context, cs ChunkStore, org, sha string, want SHA)
 	if err != nil {
 		return nil, err
 	}
+	return assembleRecipe(ctx, cs, org, rec, sha, want)
+}
+
+func assembleRecipe(ctx context.Context, cs ChunkStore, org string, rec *Recipe, sha string, want SHA) ([]byte, error) {
 	buf := make([]byte, BlockSize)
 	if err := rec.Assemble(ctx, buf, func(ctx context.Context, refs []ChunkRef) ([][]byte, error) {
 		return cs.ReadChunks(ctx, org, refs)
@@ -113,27 +195,63 @@ func (s *S3Store) noteChunked(ctx context.Context, org string) {
 }
 
 func (s *S3Store) GetRecipe(ctx context.Context, org, sha string) (*Recipe, error) {
-	if r, ok := recipeCache.get(recipeKey(org, sha)); ok {
+	k := recipeKey(org, sha)
+	if r, ok := recipeCache.get(k); ok {
 		return r, nil
 	}
 	want, err := ParseSHA(sha)
 	if err != nil {
 		return nil, err
 	}
-	blob, err := s.getRecipeBlob(ctx, org, want)
+	if rd := s.recipeDisk.Load(); rd != nil {
+		if blob, ok := rd.get(k); ok {
+			if rec, err := decodeRecipeBlob(sha, blob); err == nil {
+				// Kept in memory unless a write or another read has
+				// replaced it since the blob was read.
+				mu := s.stripe(k)
+				mu.Lock()
+				if _, held := recipeCache.get(k); !held && rd.has(k) {
+					recipeCache.put(k, rec)
+				}
+				mu.Unlock()
+				return rec, nil
+			}
+			rd.del(k)
+		}
+	}
+	if rec, _ := s.recipeFromBundle(ctx, org, sha, want); rec != nil {
+		mu := s.stripe(k)
+		mu.Lock()
+		if _, held := recipeCache.get(k); !held {
+			recipeCache.put(k, rec)
+		}
+		mu.Unlock()
+		return rec, nil
+	}
+	rec, err := s.loadRecipe(ctx, org, sha, want, true)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := Decode(blob)
-	if err != nil {
-		return nil, err
-	}
-	rec, err := DecodeRecipe(raw)
-	if err != nil {
-		return nil, fmt.Errorf("volimg: recipe %s: %w", sha, err)
-	}
-	recipeCache.put(recipeKey(org, sha), rec)
 	return rec, nil
+}
+
+// GetRecipeFresh reads the recipe of block sha from the object store itself,
+// through neither the memory nor the disk recipe cache, and keeps nothing.
+// A commit that inherits chunk references from a base recipe takes them from
+// here: a cached recipe is a hint that another host's rewrite of the block
+// may have outdated, and a reference to a pack the sweep has since taken
+// would be written into the new recipe unclaimed.
+func (s *S3Store) GetRecipeFresh(ctx context.Context, org, sha string) (*Recipe, error) {
+	want, err := ParseSHA(sha)
+	if err != nil {
+		return nil, err
+	}
+	return s.fetchRecipe(ctx, org, sha, want, nil, false)
+}
+
+// FreshRecipeStore is a store that can read a recipe past its caches.
+type FreshRecipeStore interface {
+	GetRecipeFresh(ctx context.Context, org, sha string) (*Recipe, error)
 }
 
 // getRecipeBlob reads recipes/<sha> from the org, else from trash (and puts
@@ -144,6 +262,9 @@ func (s *S3Store) getRecipeBlob(ctx context.Context, org string, sha SHA) ([]byt
 	b, err := s.getUnverified(ctx, key)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return b, err
+	}
+	if only, _ := ctx.Value(orgRecipeOnlyKey{}).(bool); only {
+		return nil, err
 	}
 	tk := s.key(TrashKey(org, KindRecipes, sha.String()))
 	b, err = s.getUnverified(ctx, tk)
@@ -182,10 +303,32 @@ func (s *S3Store) PutRecipe(ctx context.Context, org, sha string, rec *Recipe) e
 	if err := rec.Validate(); err != nil {
 		return err
 	}
-	if err := s.put(ctx, s.key(ObjectKey(org, KindRecipes, sha)), Encode(EncodeRecipe(rec))); err != nil {
+	blob := Encode(EncodeRecipe(rec))
+	k := recipeKey(org, sha)
+	// The recipe is replaced, not kept beside an older one a cache holds, and
+	// a read of the old one in flight is not kept.
+	s.staleRecipeFlight(k)
+	recipeCache.del(k)
+	if rd := s.recipeDisk.Load(); rd != nil {
+		rd.del(k)
+	}
+	if err := s.put(ctx, s.key(ObjectKey(org, KindRecipes, sha)), blob); err != nil {
 		return err
 	}
-	recipeCache.put(recipeKey(org, sha), rec)
+	if want, err := ParseSHA(sha); err == nil {
+		// The bundles that hold an older recipe of this block are outdated
+		// until a bundle with this one is written (PutRecipeBundles).
+		s.bundles.distrustRecipe(org, want)
+		s.bundles.noteRecent(org, want, blob)
+	}
+	mu := s.stripe(k)
+	mu.Lock()
+	s.staleRecipeFlight(k) // a read that began before the write landed
+	recipeCache.put(k, rec)
+	if rd := s.recipeDisk.Load(); rd != nil {
+		rd.put(k, blob)
+	}
+	mu.Unlock()
 	return nil
 }
 
@@ -270,22 +413,24 @@ func (s *S3Store) ReadChunks(ctx context.Context, org string, refs []ChunkRef) (
 	if len(miss) > 0 {
 		ranges := planReads(miss)
 		got := make([]map[frameKey][]byte, len(ranges))
-		g, gctx := newGroup(ctx, 8)
+		g, gctx := newGroup(ctx, readWidth)
 		for i, pr := range ranges {
 			g.Go(func() error {
-				m, err := s.readPackRange(gctx, org, pr, miss)
+				m, err := s.readPackRangeOpt(gctx, org, pr, miss, restoreAllowed(gctx))
 				got[i] = m
 				return err
 			})
 		}
-		if err := g.Wait(); err != nil {
-			return nil, err
-		}
+		err := g.Wait()
 		for _, m := range got {
 			for f, b := range m {
 				frames[f] = b
 				s.frames.put(frameCacheKey(org, f), b)
 			}
+		}
+		if err != nil {
+			// The ranges that did arrive stay cached for the retry.
+			return nil, err
 		}
 	}
 	out := make([][]byte, len(refs))

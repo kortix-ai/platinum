@@ -896,6 +896,7 @@ func main() {
 			// L2 does anything from here is entirely the control plane's
 			// per-heartbeat call, not this host's boot-time wiring.
 			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
+				SeedTemplateRoot:  filepath.Join(dataRoot, "templates"),
 				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
@@ -1177,6 +1178,17 @@ func main() {
 	go func() {
 		defer guard("guestTrimLoop")
 		guestTrimLoop() // guest_trim.go
+	}()
+	// Every CH this agent owns runs with a high open-file limit, adopted ones
+	// included, and one close to its limit anyway is reported (ch_nofile.go).
+	go func() { defer guard("chFDGuard"); chFDGuardLoop() }()
+	// A CH from before this start that never finished exiting is reported, never
+	// touched (ch_stuck_exit.go). After recoverRunningVMs, so owned VMs are known.
+	go func() {
+		defer guard("chStuckExitScan")
+		if n := scanStuckCHAtStart(agentOwnsSandbox, 60*time.Second); n > 0 {
+			log.Printf("[ch-stuck] %d cloud-hypervisor process(es) from before this start are stuck exiting; reported, not touched", n)
+		}
 	}()
 	go func() {
 		defer guard("ensureNetKeepalives")
@@ -1786,6 +1798,11 @@ func heartbeatLoop(ctx context.Context) {
 		// soon as its VMM is gone; /start relocates or refuses a listed box
 		// instead of sending it a start this host can never complete.
 		body["wedgedSandboxes"] = wedgedSandboxIDs()
+		// Every CH that has not finished exiting a minute after it was killed
+		// (ch_stuck_exit.go), with what it waits on. Only when there is one.
+		if stuck := chStuckExitsReport(); len(stuck) > 0 && !chStuckExitsRefused.Load() {
+			body["chStuckExits"] = stuck
+		}
 		// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 		// scheduler handed out; this is what the filesystem actually reports
 		// after templates, CAS chunks and guest writes. Omitted entirely when
@@ -1815,6 +1832,14 @@ func heartbeatLoop(ctx context.Context) {
 		// field existed populates hosts.metadata.cpuModel on its next tick.
 		if hostCpuModel != "" {
 			body["cpuModel"] = hostCpuModel
+		}
+		// What a memory snapshot taken here needs from its restore host, and
+		// the kernel that decides it (cpu_features.go). Omitted when unknown.
+		if f := hostCPUFeatures(); len(f) > 0 {
+			body["cpuFeatures"] = f
+		}
+		if rel := hostKernelRelease(); rel != "" {
+			body["kernelRelease"] = rel
 		}
 		// Whether this host's CH skips snapshot holes on prefault (see
 		// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
@@ -2054,6 +2079,8 @@ func heartbeatLoop(ctx context.Context) {
 					// Liveness via ping (universal across agent versions); disk via
 					// disk_stats (best-effort — older baked agents lack the op).
 					alive, d, runtimeReady, runtimeReason := guestProbe(id)
+					// What a stop of this box reads to tell a hung guest (guest_liveness.go).
+					noteGuestProbe(id, alive)
 					if alive {
 						markBootReady(id) // a live box is permanently watchdog-exempt
 					}
@@ -2199,7 +2226,7 @@ func heartbeatLoop(ctx context.Context) {
 		if buildMs > 10_000 {
 			log.Printf("[host-agent] WARN heartbeat took %dms to build (tick %d): a probe is stalling the beat", buildMs, tick)
 		}
-		if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+		if err := postHeartbeat(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 			// A silently dropped heartbeat is indistinguishable from a
 			// healthy agent: the loop keeps ticking, the process keeps
 			// logging everything else, and the only symptom is the host
@@ -2467,18 +2494,22 @@ func reapStaleVM(sandboxID string) {
 
 // Long-poll tuning for command pickup.
 //
-// pollWaitMs is how long the CP holds an idle poll open. 5s is deliberately
-// conservative: it already removes ~99% of polls (25/s/host -> 0.2/s/host) while
-// keeping a wedged-connection freeze near the 3s the previous fix established.
-// The CP caps any wait at 25s regardless (MAX_POLL_WAIT_MS in api/hosts.ts), so
-// raising this later is a one-line change on this side only.
+// pollWaitMs is how long we ask the CP to hold an idle poll open, and it must
+// MATCH the CP's cap. The CP honours a wait only up to MAX_POLL_WAIT_MS
+// (apps/api/src/api/hosts.ts = 8000), so 8s both removes ~99% of polls
+// (25/s/host -> ~0.12/s/host) and keeps a wedged-connection freeze near the 3s
+// the header-timeout fix established. Asking for MORE than the cap is actively
+// harmful: the CP returns at ~8s but idleBackoff below expected ~pollWaitMs, so
+// an honored wait gets misread as an old CP (see its comment).
 //
 // pollTimeout must exceed pollWaitMs or every long-poll reads as a failure. The
 // margin covers CP scheduling plus the round trip.
 const (
-	// How long the CP holds an idle poll open. The CP caps any wait at 25s
-	// (MAX_POLL_WAIT_MS in apps/api/src/api/hosts.ts).
-	pollWaitMs = 20000
+	// How long the CP holds an idle poll open. Match the CP cap (MAX_POLL_WAIT_MS
+	// in apps/api/src/api/hosts.ts = 8000). Asking for more makes idleBackoff
+	// below misread an honored ~8s wait as an old CP and reopen a 25ms per-cycle
+	// lost-wake gap.
+	pollWaitMs = 8000
 	// Whole-request ceiling: must exceed pollWaitMs or every long-poll reads as a
 	// failure. This is NOT the wedge detector — see pollHeaderTimeout.
 	pollTimeout = 25 * time.Second
@@ -2864,6 +2895,19 @@ func handle(ctx context.Context, c hostCommand) {
 			Scratch *scratchSpec `json:"scratch,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// A redelivered create (agent restart, or past inflightCmds' grace)
+		// for a sandbox already running here reports it, and builds nothing
+		// over it: see create_admit.go.
+		admission := admitCreate(p.SandboxID)
+		defer admission.release()
+		if admission.verdict == createTracked {
+			result, stateUpdate, errMsg = trackedCreateOutcome(p.SandboxID, admission)
+			break
+		}
+		if admission.verdict == createRefused {
+			errMsg = "sandbox.create refused: " + admission.reason
+			break
+		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
@@ -3604,10 +3648,37 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string    `json:"sandboxId"`
 			S3Key     string    `json:"s3Key,omitempty"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+			// The box's shape, for a DISK-ONLY restore (unarchive_disk_only.go)
+			// whose archived stop-meta predates cpu/ram_mb/cid: its cold boot
+			// needs them. Absent on an older CP, which never sends disk-only refs.
+			Cpu      int    `json:"cpu,omitempty"`
+			RamMb    int    `json:"ramMb,omitempty"`
+			VsockCid uint32 `json:"vsockCid,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// A DISK-ONLY generation: the control plane dropped this archive's
+			// guest-RAM image (flags.archive_drop_memory). Materialize the rootfs
+			// and the stop metadata over the CAS, as a disk-only stop; the start
+			// that follows cold-boots it. Same shared CAS path, same staged
+			// publication, same tarball fallback on any refusal.
+			if unarchiveRefsMode(p.SnapRefs) == unarchiveFromDiskOnly {
+				refs := *p.SnapRefs
+				refs.coldBoot = diskOnlyShape{Cpu: p.Cpu, RamMb: p.RamMb, Cid: p.VsockCid}
+				if verr := validateDiskOnlyResumeRefsEnvelope(p.SandboxID, refs); verr != nil {
+					log.Printf("[host-agent] sandbox %s unarchive: disk-only refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
+				} else {
+					fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseUnarchive}), 30*time.Minute)
+					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, refs, true, true, false)
+					fcancel()
+					if derr == nil {
+						log.Printf("[host-agent] sandbox %s unarchived DISK-ONLY from snap_refs generation %s (memory image dropped; the start cold-boots the disk)", p.SandboxID, refs.Generation)
+						return nil
+					}
+					log.Printf("[host-agent] sandbox %s disk-only unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
+				}
+			}
 			// PREFER THE CAS. The refs point at the same stop-snap the tarball
 			// carries — rootfs, guest RAM, and the sidecar that holds
 			// stop-meta.json — except deduplicated against every other sandbox
@@ -3635,7 +3706,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// asking for another deadlocks the host as soon as two unarchives
 			// overlap (gate capacity 2), and every create, resume fetch and
 			// unarchive queued behind them waits forever (prod 2026-09-26).
-			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+			if unarchiveRefsMode(p.SnapRefs) == unarchiveFromFullRefs {
 				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
 					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
 				} else {
@@ -3668,7 +3739,12 @@ func handle(ctx context.Context, c hostCommand) {
 					p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 			}
 			_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-			out, err := exec.Command("nice", restoreTarArgs(archPath, filepath.Join(dataRoot, "vms"))...).CombinedOutput()
+			// background=false: this is the tarball-fallback path of a user
+			// resuming an archived box — a human is waiting on the extract. It must
+			// run at near-full speed (best-effort I/O, all-core decompress), NOT the
+			// idle throttle. The 2026-10-13 idle-I/O change left this at idle ionice,
+			// which a co-resident guest boot starves — ~100s vs ~10s (2026-10-14).
+			out, err := exec.Command("nice", restoreTarArgs(archPath, filepath.Join(dataRoot, "vms"), false)...).CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
@@ -4184,7 +4260,11 @@ func handle(ctx context.Context, c hostCommand) {
 		// Extract into a staging dir so we can validate before swapping into
 		// the live jail. Tar contents: <id>.rootfs.ext4 + <id>.meta.json.
 		stageDir, _ := os.MkdirTemp(bkDir, "restore-")
-		out, err := exec.Command("nice", restoreTarArgs(bkPath, stageDir)...).CombinedOutput()
+		// background=false: restore_from_backup is user-facing — the box does not
+		// come back until this rootfs is staged. Near-full speed, not the idle
+		// throttle that the 2026-10-13 idle-I/O change applied here (a co-resident
+		// guest boot starves idle-class extracts: ~100s vs ~10s, 2026-10-14).
+		out, err := exec.Command("nice", restoreTarArgs(bkPath, stageDir, false)...).CombinedOutput()
 		if err != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup tar: %v: %s", err, string(out))
@@ -4579,9 +4659,14 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string `json:"sandboxId"`
 			Runtime   string `json:"runtime,omitempty"`
+			// GuestHung: the control plane says the guest is not answering (a heal
+			// or a restart of such a box). The stop then never waits on the guest
+			// (guest_liveness.go).
+			GuestHung bool `json:"guestHung,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
+		noteStopGuestHung(p.SandboxID, p.GuestHung)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
@@ -4593,7 +4678,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if rootVol {
 			stop = func() error { return stopRootVolume(p.SandboxID) }
 		}
-		if err := stop(); err != nil {
+		stopErr := stop()
+		// The hint was for this stop only, whichever path it took.
+		noteStopGuestHung(p.SandboxID, false)
+		if err := stopErr; err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
 				// success. Report 'stopped' (the desired end state) and DON'T fail the
@@ -4636,7 +4724,9 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			// Whether this stop saved memory or downgraded to disk-only, so the
 			// stop's own answer says it rather than the next start (stop_memory.go).
-			if r := stopCompletionResult(p.SandboxID, rootVol); r != nil {
+			// And how it stopped: stopPath, and saved (crash_consistent when the
+			// guest did not answer and CH was killed before the commit).
+			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID)); r != nil {
 				result = r
 			}
 		}
@@ -5356,9 +5446,6 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg = "unknown op: " + c.Op
 	}
 
-	if errMsg == "" {
-		result = volBootResult(c.Op, result, stateUpdate)
-	}
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
@@ -5461,6 +5548,11 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		time.Sleep(backoff)
+	}
+	// The guest's caps go out after the completion, never in front of it
+	// (volBootCapsAfterComplete).
+	if status == "done" {
+		go volBootCapsAfterComplete(c.Op, c.ID, stateUpdate)
 	}
 	if cerr == nil {
 		delivered()
@@ -7280,7 +7372,9 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	markAdoptedUnhydrated(sandboxID)
 	trackVM(sandboxID, v)
+	rehydrateAdoptedVM(sandboxID)
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
 		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
@@ -7304,6 +7398,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
 	forgetPlatformAgentState(sandboxID)
+	forgetGuestLiveness(sandboxID)
 	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
@@ -8693,19 +8788,53 @@ func archiveTarArgs(archPath, vmsRoot, sandboxID string, excludes []string) []st
 }
 
 // restoreTarArgs are the arguments to `nice` for EXTRACTING a restore/unarchive
-// tarball — the inverse of archiveTarArgs, and it needs the same discipline for
-// the same reason. An unarchive (sandbox.unarchive / restore_from_backup) writes
-// a multi-GB rootfs to disk, and at the default best-effort I/O class those
-// writes compete head-to-head with a co-resident guest's cold-boot virtio-blk
-// reads — the exact disk-starvation class buildio.go isolates builds from. The
-// compress side was ioniced to idle; the extract side was left at `zstd -T0`
-// (all cores) + default I/O, so a box being LOADED onto a host stomped every
-// boot already running there. That is the dominant tail on archived-session
-// loads and on new sessions that land on a host currently receiving a box. idle
-// ionice means a boot's I/O always preempts the extract; -T2 caps the decompress
-// CPU the same way the compress side is capped.
-func restoreTarArgs(tarPath, destDir string) []string {
-	return []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
+// tarball. The I/O priority MUST follow the caller, not the tar invocation,
+// because the two cases are opposites:
+//
+//   - background=false — the USER-FACING restores: sandbox.unarchive's tarball
+//     fallback and sandbox.restore_from_backup. A human is blocked on this
+//     extract; their box does not come back until the multi-GB rootfs is on
+//     disk. It runs at near-full speed.
+//   - background=true — a genuinely background extract nobody is waiting on
+//     (none exists today; the branch is here so a future background caller
+//     inherits the throttle by asking for it, not by accident). It keeps the
+//     idle-ionice discipline so it yields the disk entirely to co-resident
+//     guest boots — the inverse/mirror of archiveTarArgs.
+//
+// Why the split exists (2026-10-14 slow-load incident): the 2026-10-13 idle-I/O
+// change made BOTH callers UNCONDITIONALLY `nice -n 19 ionice -c 3` (idle class)
+// with a 2-thread decompress — the compress-side discipline archiveTarArgs uses
+// so a STOPPED box's archive cannot starve serving VMs. But restore is the
+// opposite case: a user is waiting. The idle I/O class only gets disk time when
+// nothing in the best-effort class wants it, so a single co-resident guest
+// cold-boot's virtio-blk read stream starves the extract outright — a multi-GB
+// rootfs that extracts in ~10s at best-effort took ~100s under idle ionice. That
+// was a dominant tail on archived-session loads and on new sessions landing on a
+// host currently receiving a box.
+//
+// Foreground path is the middle ground the incident called for — fast for the
+// waiting user, still fair to co-resident boots, NOT a return to the pre-incident
+// "stomp everything" extract:
+//   - ionice -c 2 -n 4: best-effort class at NORMAL priority, not idle (-c 3).
+//     The extract shares disk fairly with a co-resident boot (also best-effort
+//     -n 4) instead of being starved by it, and does NOT preempt it either.
+//     Pinning this explicitly decouples the I/O priority from the CPU nice below
+//     (without it, nice +10 would derive a near-idle best-effort I/O priority of
+//     6 and quietly re-throttle the user).
+//   - zstd -T0: uncap the decompress to all cores instead of -T2.
+//   - nice -n 10: a light CPU nice, not the -n 19 floor — under CPU contention
+//     the extract yields to guest vCPU threads (nice 0), but it is nowhere near
+//     the old throttle, and nice has zero effect when the host is not contended.
+func restoreTarArgs(tarPath, destDir string, background bool) []string {
+	if background {
+		// Idle throttle — mirror of archiveTarArgs. ONLY for an extract nobody is
+		// waiting on: idle I/O class yields the disk entirely to co-resident boots,
+		// -T2 caps decompress CPU the same way the compress side is capped.
+		return []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
+	}
+	// User-facing: best-effort (not idle) I/O at normal priority + all-core
+	// decompress + only a light nice. Fast for the waiting user, fair to boots.
+	return []string{"-n", "10", "ionice", "-c", "2", "-n", "4", "tar", "-I", "zstd -T0", "-xf", tarPath, "-C", destDir}
 }
 
 // transferRsyncArgs are the rsync arguments for a cross-host transfer of the

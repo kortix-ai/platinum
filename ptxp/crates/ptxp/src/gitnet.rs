@@ -80,11 +80,13 @@ pub fn wrapper(real: &str, ptxp: &str) -> String {
 # holds (worktree remove, reset --hard, clean -f, branch -D, checkout/restore
 # of changed files, stash drop/clear), `ptxp git-guard` keeps a copy (`ptxp
 # recover` lists and restores it); then git runs exactly as asked.
-# PTXP_GIT_GUARD=0 skips the copy. Box setup writes this file.
+# PTXP_GIT_GUARD=0 skips the copy. After a clone or a worktree add, `ptxp
+# git-placed` puts the new checkout's rebuildable folders on the scratch disk.
+# Box setup writes this file.
 g={real}
 [ -x "$g" ] || g=/usr/bin/git
 case ${{PTXP_GIT_GUARD:-1}} in 0|off|no|false) exec "$g" "$@" ;; esac
-s= n= w=
+s= n= w= p=
 for a do
   if [ -z "$s" ]; then
     if [ -n "$n" ]; then n=; continue; fi
@@ -92,13 +94,14 @@ for a do
       -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env) n=1 ;;
       -*) ;;
       checkout|restore|clean) w=1; break ;;
+      clone) p=1; break ;;
       worktree|branch|reset|stash|switch|rm) s=$a ;;
-      add|am|annotate|apply|archive|backfill|bisect|blame|bundle|cat-file|check-attr|check-ignore|check-mailmap|check-ref-format|cherry|cherry-pick|clone|column|commit|commit-graph|commit-tree|config|count-objects|credential|credential-cache|credential-store|describe|diff|diff-files|diff-index|diff-tree|difftool|fast-export|fast-import|fetch|fetch-pack|for-each-ref|for-each-repo|format-patch|fsck|gc|get-tar-commit-id|grep|hash-object|help|index-pack|init|interpret-trailers|lfs|log|ls-files|ls-remote|ls-tree|maintenance|merge|merge-base|merge-file|merge-tree|mergetool|mktag|mktree|multi-pack-index|mv|name-rev|notes|pack-objects|pack-refs|patch-id|prune|prune-packed|pull|push|range-diff|read-tree|rebase|receive-pack|reflog|remote|repack|replace|replay|rerere|rev-list|rev-parse|revert|send-pack|shortlog|show|show-branch|show-index|show-ref|sparse-checkout|status|stripspace|submodule|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|upload-pack|var|verify-commit|verify-pack|verify-tag|version|whatchanged|write-tree) exec "$g" "$@" ;;
+      add|am|annotate|apply|archive|backfill|bisect|blame|bundle|cat-file|check-attr|check-ignore|check-mailmap|check-ref-format|cherry|cherry-pick|column|commit|commit-graph|commit-tree|config|count-objects|credential|credential-cache|credential-store|describe|diff|diff-files|diff-index|diff-tree|difftool|fast-export|fast-import|fetch|fetch-pack|for-each-ref|for-each-repo|format-patch|fsck|gc|get-tar-commit-id|grep|hash-object|help|index-pack|init|interpret-trailers|lfs|log|ls-files|ls-remote|ls-tree|maintenance|merge|merge-base|merge-file|merge-tree|mergetool|mktag|mktree|multi-pack-index|mv|name-rev|notes|pack-objects|pack-refs|patch-id|prune|prune-packed|pull|push|range-diff|read-tree|rebase|receive-pack|reflog|remote|repack|replace|replay|rerere|rev-list|rev-parse|revert|send-pack|shortlog|show|show-branch|show-index|show-ref|sparse-checkout|status|stripspace|submodule|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|upload-pack|var|verify-commit|verify-pack|verify-tag|version|whatchanged|write-tree) exec "$g" "$@" ;;
       *) w=1; break ;;
     esac
   else
     case $s in
-      worktree) case $a in remove|prune) w=1 ;; esac; break ;;
+      worktree) case $a in remove|prune) w=1 ;; add) p=1 ;; esac; break ;;
       stash) case $a in drop|clear) w=1; break ;; -*) ;; *) break ;; esac ;;
       reset) case $a in --hard) w=1; break ;; esac ;;
       branch) case $a in --delete|--force|--move|--copy) w=1; break ;; --*) ;; -*[DdfMC]*) w=1; break ;; esac ;;
@@ -108,6 +111,11 @@ for a do
   fi
 done
 if [ -n "$w" ] && [ -x {ptxp} ]; then {REAL_ENV}=$g {ptxp} git-guard "$@" </dev/null; fi
+if [ -n "$p" ] && [ -x {ptxp} ]; then
+  "$g" "$@"; rc=$?
+  [ "$rc" = 0 ] && {ptxp} git-placed "$@" </dev/null >/dev/null 2>&1
+  exit "$rc"
+fi
 exec "$g" "$@"
 "#
     )
@@ -1393,6 +1401,16 @@ pub fn guard(argv: &[String]) -> i32 {
     let real = std::env::var_os(REAL_ENV).map(PathBuf::from).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(REAL_GIT));
     for s in save_all(argv, &cwd, &real, &root()) {
         eprintln!("{}", line(&s));
+    }
+    // `worktree remove`: the worktree's placed folders (bind mounts from the
+    // scratch disk) let go first, so git can delete their mount points.
+    if let Some(inv) = parse(argv, &cwd) {
+        if inv.sub == "worktree" && inv.args.first().map(String::as_str) == Some("remove") {
+            if let Some(p) = inv.args[1..].iter().find(|a| !a.starts_with('-')) {
+                let p = if Path::new(p).is_absolute() { PathBuf::from(p) } else { inv.cwd.join(p) };
+                crate::placement::release_under(&std::fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
     }
     0
 }

@@ -281,6 +281,7 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
+	waitMemoryLock := startAgentMemoryLock(lockAgentMemory) // control.go
 	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -314,6 +315,10 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	// Preparation may overlap faulting in the control pages, but no request
+	// can run until the same best-effort lock as before has finished. This
+	// also covers the inherited-listener path during an agent upgrade.
+	waitMemoryLock()
 	if !hashEarly {
 		go currentAgentImageSHA256()
 	}
@@ -668,6 +673,7 @@ func handlePTY(c net.Conn, r req) {
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
+	toWorkCgroup(cmd.Process.Pid) // control.go
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
 	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
 	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
@@ -779,6 +785,7 @@ func doExec(args []string, timeoutMs int) resp {
 		errW.Close()
 		return resp{OK: false, Error: err.Error(), ExitCode: 127}
 	}
+	toWorkCgroup(cmd.Process.Pid) // control.go
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
 	outW.Close()

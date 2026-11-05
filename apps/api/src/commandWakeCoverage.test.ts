@@ -58,7 +58,10 @@ describe('post-commit wake coverage', () => {
         // wake is present and merely further away, so the number is load-bearing in
         // both directions — too small and it cries wolf, too large and it stops
         // distinguishing this handler from the next one.
-        const window = src.slice(at, at + 12000);
+        //
+        // RAISED from 12,000 (#2591): the create path's wake had sat ~65 chars inside
+        // it, and the spawn transaction's retry predicate grew by one line.
+        const window = src.slice(at, at + 13000);
         if (!window.includes('wakeHost(')) {
           missing.push(`${rel} @${src.slice(0, at).split('\n').length}`);
         }

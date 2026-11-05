@@ -1,0 +1,87 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "org-stored-bound",
+ "pr": 2698,
+ "commit": "991356d01d05b6a7d719263273ba7a5aef189ebe",
+ "claim": "The org stored-bytes check and /v1/volumes/limits answer from a per-org snapshot plus uploads since its cutoff, never below the exact sum, instead of one probe per volume.",
+ "metrics": [
+  {
+   "name": "prod: Kortix org-wide growth read (2,326 counted volumes), warm",
+   "unit": "ms",
+   "before": 80.3,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T18:1xZ",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp of growthSinceSweep(orgCounted(org_…ETZ3FV)): 2,326 index-only probes, Heap Fetches 32,866, shared hit=40,242, 80.327 ms"
+  },
+  {
+   "name": "prod: the same read, cold",
+   "unit": "disk reads",
+   "before": 1998,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T18:1xZ",
+   "source": "same statement ~15 min after the last warm-up: shared hit=38,242 read=1,998 written=333 (shared_buffers 335 MB)"
+  },
+  {
+   "name": "prod: mkdirs `prep` on a Kortix drive (budget check under the org lock)",
+   "unit": "ms",
+   "before": 999,
+   "n": 4,
+   "where": "prod",
+   "window": "2026-11-04T17:40Z/18:00Z",
+   "source": "pt-cp journal (read-only) [perf] vol mutate vol_01M6KTG2…: prep 818 / 994 / 1004 / 1168 ms (median 999)"
+  },
+  {
+   "name": "prod: Kortix GET /v1/volumes/limits",
+   "unit": "ms",
+   "before": 2243,
+   "n": 12,
+   "where": "prod",
+   "window": "2026-11-04T17:3xZ/17:5xZ",
+   "source": "pt-cp journal [req] GET /v1/volumes/limits org:…ETZ3FV: avg 2,243, max 9,178 (all > 1 s)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "orgStoredBound.int.test.ts (4 cases)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/orgStoredBound.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration the after-cutoff read plans a Seq Scan on volume_commit_uploads and the plan case fails (force_custom_plan: read through Seq Scan)"
+  },
+  {
+   "id": "storedBudgetBill / limitsRoutes / orgUsage / volLimits / commitUploads / volumes.nodeShare / transfer",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/storedBudgetBill.int.test.ts (and each other file, one process per file as CI runs them)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: same answers, 27 tests"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.crud_contract_quota_errors",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.crud_contract_quota_errors",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: it now asks GET /v1/volumes/limits twice and requires used_stored_bytes to be a non-negative integer on both (the second ask is the one a snapshot answers)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "after numbers on prod",
+   "why": "needs the release on prod; measure the same four rows after the roll (mkdirs prep, /limits, pm_dir) and append"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "991356d01d05b6a7d719263273ba7a5aef189ebe",
+   "result": "pass",
+   "detail": "orgStoredBound.int 4/4 with the migration (plan case fails without it: Seq Scan); 7 related int files pass alone (27 tests); lint-migrations clean (235 files); tsc clean",
+   "source": "local Postgres 16 (pt-pg16-int), Bun 1.3.14"
+  }
+ ],
+ "rollback": "Revert the PR: the check and /limits read every volume's uploads again; volume_commit_uploads_created_idx can stay or be dropped CONCURRENTLY."
+}

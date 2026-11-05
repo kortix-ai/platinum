@@ -177,23 +177,42 @@ test.skipIf(!DB_READY)('failing rows back off by attempt and stop starving a new
 });
 
 // Retention: only rows shipped past the horizon go, each with its claim. An
-// unshipped row is money owed and is never pruned however old it is.
-test.skipIf(!DB_READY)('retention prunes old shipped rows and their claims, never a pending row', async () => {
-  const { pruneShippedSettlements } = await import('./billingSettlementShip');
+// unshipped row is money owed and is never pruned however old it is, and
+// neither is the claim of one whose acknowledgement was lost (applied in the
+// global database, outbox not yet stamped): that claim is what stops the
+// retry applying it twice.
+//
+// The horizon is the module's default (a week), not one passed in: shipped
+// 8 days ago goes, shipped 6 days ago stays.
+test.skipIf(!DB_READY)('retention prunes shipped rows past a week and their claims, never a pending row or its claim', async () => {
+  const { pruneShippedSettlements, SHIPPED_RETENTION_DAYS } = await import('./billingSettlementShip');
+  expect(SHIPPED_RETENTION_DAYS).toBe(7);
   const tag = `prune:${Date.now()}`;
   const period = '2020-03-01T00:00:00.000Z';
   try {
     await q`INSERT INTO billing_settlement_outbox (key, kind, target, org_id, period_start, micros, created_at, shipped_at)
-            VALUES (${`${tag}:old`},    'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '40 days', now() - interval '40 days'),
-                   (${`${tag}:recent`}, 'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '40 days', now() - interval '1 day'),
-                   (${`${tag}:owed`},   'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '90 days', NULL)`;
-    await q`INSERT INTO billing_settlement_claims (key, org_id) VALUES (${`${tag}:old`}, ${orgId}), (${`${tag}:recent`}, ${orgId})`;
+            VALUES (${`${tag}:old`},     'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '40 days', now() - interval '40 days'),
+                   (${`${tag}:week`},    'flush',   'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '9 days',  now() - interval '8 days'),
+                   (${`${tag}:days`},    'flush',   'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '6 days',  now() - interval '6 days'),
+                   (${`${tag}:recent`},  'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '40 days', now() - interval '1 day'),
+                   (${`${tag}:owed`},    'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '90 days', NULL),
+                   (${`${tag}:lostack`}, 'flush',   'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '30 days', NULL)`;
+    await q`INSERT INTO billing_settlement_claims (key, org_id)
+            VALUES (${`${tag}:old`}, ${orgId}), (${`${tag}:week`}, ${orgId}), (${`${tag}:days`}, ${orgId}),
+                   (${`${tag}:recent`}, ${orgId}), (${`${tag}:lostack`}, ${orgId})`;
     // The fixed number of batches is the bound; the shared database may hold other suites' old rows.
-    await pruneShippedSettlements({ batch: 1000, maxBatches: 50 });
+    await pruneShippedSettlements({ batch: 1000, maxBatches: 50, pauseMs: 0 });
     const left = (await q`SELECT key FROM billing_settlement_outbox WHERE key LIKE ${`${tag}:%`} ORDER BY key`).map((r) => r.key);
-    expect(left).toEqual([`${tag}:owed`, `${tag}:recent`]);
-    const claims = (await q`SELECT key FROM billing_settlement_claims WHERE key LIKE ${`${tag}:%`}`).map((r) => r.key);
-    expect(claims).toEqual([`${tag}:recent`]);
+    expect(left).toEqual([`${tag}:days`, `${tag}:lostack`, `${tag}:owed`, `${tag}:recent`]);
+    const claims = (await q`SELECT key FROM billing_settlement_claims WHERE key LIKE ${`${tag}:%`} ORDER BY key`).map((r) => r.key);
+    expect(claims).toEqual([`${tag}:days`, `${tag}:lostack`, `${tag}:recent`]);
+    // The lost acknowledgement still resolves exactly once: the retry finds
+    // its claim, applies nothing, and only stamps the row.
+    const before = (await q`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`)[0];
+    const out = await shipSettlement(`${tag}:lostack`);
+    expect(out).toEqual({ status: 'shipped', applied: false, debitedMicros: 0 });
+    const after = (await q`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`)[0];
+    expect(after?.accrued_micros ?? null).toEqual(before?.accrued_micros ?? null);
   } finally {
     await q`DELETE FROM billing_settlement_outbox WHERE key LIKE ${`${tag}:%`}`;
     await q`DELETE FROM billing_settlement_claims WHERE key LIKE ${`${tag}:%`}`;

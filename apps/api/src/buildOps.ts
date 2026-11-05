@@ -86,6 +86,19 @@ export const BUILD_GATED_OPS_SQL = sql`(${sql.join(
   sql`, `,
 )})`;
 
+// The same list as SQL literals, for a read that must reach
+// host_commands_build_created_idx (migrations/2026-11-03-host-commands-build-created-index.sql).
+// That index holds only these ops, and the planner can use a partial index only
+// when it can prove the query's op filter implies the index's. A bound list
+// ($1..$4) proves nothing to a generic plan, and prod runs prepared statements
+// (db/prepare.ts): after five executions the read fell back to walking every
+// command of the window (local A/B, generic plan: 15.2 s vs 1.7 ms).
+// The ops are compile-time constants, checked here before they reach SQL text.
+for (const o of BUILD_GATED_OPS) {
+  if (!/^[a-z_.]+$/.test(o)) throw new Error(`[buildOps] invariant violated: build op ${o} is not a plain identifier`);
+}
+export const BUILD_GATED_OPS_LITERAL_SQL = sql.raw(`(${BUILD_GATED_OPS.map((o) => `'${o}'`).join(', ')})`);
+
 // Build slots of a host that does not report `metadata.buildSlots` (an agent
 // older than the report). Equals the size of the agent's hard-coded buildGate.
 export const DEFAULT_HOST_BUILD_SLOTS = 2;

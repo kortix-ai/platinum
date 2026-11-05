@@ -160,6 +160,14 @@ Rejected:
 
 ### RPO for work: ≤ 60 s, enforced
 
+> **Superseded by M0** ([`vol-rpo.md`](vol-rpo.md)): the bound is now 60 s
+> for work, machine and home alike, on by default for every org. It is
+> enforced by a host-side crash-consistent cut at 15 s that never waits on
+> the guest, and by backpressure in proportion to the projected unsaved age
+> (from 30 s). It alerts at 45 s (at risk) and 60 s (breach), and pages at
+> 5 minutes. The limits below are the older hosts' behaviour, kept for
+> reference.
+
 - **Measure.** vold tracks, per mount, `unsaved_age_s` (now minus the oldest
   write not yet in a commit) and `dirty_bytes`. It reports both in the mount
   heartbeat. The API exposes them on the sandbox as `work_disk`, shaped like

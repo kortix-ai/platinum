@@ -1,0 +1,488 @@
+#!/bin/sh
+# pt-guard: keeps a guest's control path alive under a write storm.
+#
+# The host installs this in every guest (guest_guard.go) and runs it from a
+# tmpfs (/run/pt), so it never reads the guest's disk once started: it uses
+# only shell builtins (read, echo, case, globs) on /proc and /sys/fs/cgroup.
+#
+#   isolation  cgroup v2 pt-control (the in-guest agent, the network
+#              keepalive, the terminal holder, this guard) and pt-work
+#              (everything else). Every second, anything else found in
+#              pt-control or the root group moves to pt-work: exec children of
+#              the agent start in its group. pt-control gets cpu.weight 1000
+#              (pt-work 100) and memory.min, so its pages and CPU survive.
+#   throttle   when the guest's io "full" pressure (PSI: every task stalled on
+#              I/O) stays at or over FULL_ON % (60) for ON_SECS (20), pt-work's writes
+#              are capped with io.max at THROTTLE_PCT (80) of the disk's rate.
+#              pt-control is never throttled. The cap lifts once pressure has
+#              stayed under FULL_OFF % for OFF_SECS.
+#   tell       each throttle, lift and kill is one line in /run/pt/events,
+#              the kernel log and a tmux message: what was writing, how fast.
+#   ceiling    the throttle never keeps the guest stalled: when io "full"
+#              stays at or over PSI_CEIL % (50) for CEIL_SECS (30) while
+#              capped, the cap is not relieving the box (its own wait is part
+#              of the stall), so it is raised by a quarter, and lifted once it
+#              reaches the disk's rate; after such a lift the guard does not
+#              cap again for HOLD_SECS (300). The guard alone thus never holds
+#              io full past the ceiling for longer than it takes to step the
+#              cap off (about 2 minutes). vold's own backpressure has its
+#              floor (vold backpressure.go bpUsable).
+#   last line  only when pressure stays at or over KILL_PCT % for KILL_SECS
+#              while throttled, the top writer is sent SIGTERM (SIGKILL 10 s
+#              later), with a line saying so. KILL_SECS=0 turns it off.
+#
+# Memory (main2 2026-11-05 16:45-16:52: something took ~30 GB of anonymous
+# memory for minutes; with no swap the kernel could only evict page cache,
+# the binaries of every process were read back from disk over and over, load
+# 190, memory PSI full 43-50 %, and nothing answered):
+#   swap       the host gives a guest with no swap a zram swap (a quarter of
+#              RAM, guest_guard.go): the kernel then compresses cold anonymous
+#              pages instead of evicting the page cache every process runs from.
+#   ceiling    with swap, pt-work's memory.high is RAM minus pt-control's
+#              ceiling minus a page-cache floor (a tenth of RAM, 1-8 GiB):
+#              past it the work's cold pages go to swap first. Without swap it
+#              stays "max" (see work_high). Followed every 10 s (a live resize
+#              changes RAM).
+#   throttle   when memory "full" pressure stays at or over MEM_ON % (20) for
+#              MEM_ON_SECS (10), the work process growing fastest (else the
+#              biggest) moves to pt-hog, whose memory.high is tiny: each of its
+#              new allocations waits on its own reclaim. Never PID 1, the
+#              control path or an interactive shell.
+#   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
+#              frozen (cgroup.freeze), so it takes nothing more.
+#   last line  still under pressure MEM_KILL_SECS (40) after that: the biggest
+#              process in pt-hog alone is killed (SIGKILL), the rest thawed.
+#   release    once pressure stays under MEM_OFF % (5) for MEM_OFF_SECS (30),
+#              pt-hog is thawed and its processes go back to pt-work.
+#   Each step is one line (events, kernel log, tmux) and, on a PTXP box, a
+#   notification on the user's computer (`ptxp local notify`).
+#
+# Tunables (environment, or /run/pt/guard.conf as KEY=value lines):
+# PT_GUARD_FULL_ON PT_GUARD_ON_SECS PT_GUARD_FULL_OFF PT_GUARD_OFF_SECS
+# PT_GUARD_THROTTLE_PCT PT_GUARD_DISK_BPS PT_GUARD_KILL_PCT PT_GUARD_KILL_SECS
+# PT_GUARD_PSI_CEIL PT_GUARD_CEIL_SECS PT_GUARD_HOLD_SECS
+# PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
+# PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
+# PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB)
+# PT_GUARD_MEM_ON PT_GUARD_MEM_ON_SECS PT_GUARD_MEM_OFF PT_GUARD_MEM_OFF_SECS
+# PT_GUARD_MEM_FREEZE_SECS PT_GUARD_MEM_KILL_SECS (0 turns the kill off)
+# PT_GUARD_HOG_HIGH (pt-hog's memory.high, bytes; default 64 MiB)
+# PT_GUARD_ROOT prefixes every path (tests run it on a fake root).
+
+R=${PT_GUARD_ROOT:-}
+G=$R/run/pt
+CG=$R/sys/fs/cgroup
+[ -r "$G/guard.conf" ] && . "$G/guard.conf"
+# Tuned on prod 2026-11-04 (16 vCPU / 64 GB, 200 MB/s): a heavy but healthy
+# storm (pnpm + a Linux clone + 12 GB written + 3.5 GB of small files) holds
+# io full near 50% for minutes while every exec answers in under 0.4 s, and a
+# cap at half the disk rate then only slowed the work and its fsyncs. The
+# guard is for the stall past that: most of the time every task waiting.
+FULL_ON=${PT_GUARD_FULL_ON:-60}
+ON_SECS=${PT_GUARD_ON_SECS:-20}
+FULL_OFF=${PT_GUARD_FULL_OFF:-20}
+OFF_SECS=${PT_GUARD_OFF_SECS:-20}
+THROTTLE_PCT=${PT_GUARD_THROTTLE_PCT:-80}
+DISK_BPS=${PT_GUARD_DISK_BPS:-200000000}
+KILL_PCT=${PT_GUARD_KILL_PCT:-80}
+KILL_SECS=${PT_GUARD_KILL_SECS:-180}
+PSI_CEIL=${PT_GUARD_PSI_CEIL:-50}
+CEIL_SECS=${PT_GUARD_CEIL_SECS:-30}
+HOLD_SECS=${PT_GUARD_HOLD_SECS:-300}
+CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-268435456}
+CONTROL_MAX=${PT_GUARD_CONTROL_MAX:-}
+CACHE_FLOOR=${PT_GUARD_CACHE_FLOOR:-}
+MEM_ON=${PT_GUARD_MEM_ON:-20}
+MEM_ON_SECS=${PT_GUARD_MEM_ON_SECS:-10}
+MEM_OFF=${PT_GUARD_MEM_OFF:-5}
+MEM_OFF_SECS=${PT_GUARD_MEM_OFF_SECS:-30}
+MEM_FREEZE_SECS=${PT_GUARD_MEM_FREEZE_SECS:-20}
+MEM_KILL_SECS=${PT_GUARD_MEM_KILL_SECS:-40}
+HOG_HIGH=${PT_GUARD_HOG_HIGH:-67108864}
+ONCE=${PT_GUARD_ONCE:-}
+TICKS=${PT_GUARD_TICKS:-}
+
+now() { read -r up _ < "$R/proc/uptime"; echo "${up%.*}"; }
+
+# nap: one second, from the tmpfs copy of sleep the installer made (the disk's
+# own may be the thing that is stalled).
+nap() { if [ -x "$G/sleep" ]; then "$G/sleep" 1; else sleep 1; fi; }
+
+say() {
+	line="pt-guard: $*"
+	echo "$(now) $line" >> "$G/events" 2>/dev/null
+	echo "$line" > "$R/dev/kmsg" 2>/dev/null
+	# tmux is a binary on the disk: never waited for.
+	if [ -z "$R" ] && command -v tmux >/dev/null 2>&1; then
+		( tmux display-message -d 10000 "$line" >/dev/null 2>&1 & ) 2>/dev/null
+	fi
+}
+
+# tell: say, and on a PTXP box a notification on the user's computer too.
+# ptxp is a binary on the disk: started in the background, bounded, never
+# waited for.
+tell() {
+	say "$@"
+	if [ -z "$R" ] && [ -e /etc/pt-experience ] && command -v ptxp >/dev/null 2>&1; then
+		if command -v timeout >/dev/null 2>&1; then
+			( timeout 20 ptxp local notify --title "Your computer on Platinum" "$*" >/dev/null 2>&1 & ) 2>/dev/null
+		else
+			( ptxp local notify --title "Your computer on Platinum" "$*" >/dev/null 2>&1 & ) 2>/dev/null
+		fi
+	fi
+}
+
+control_comm() {
+	case "$1" in
+	invm-agent|pt-ka|pt-guard|ptxp|ptxp-link|sshd|dropbear) return 0 ;;
+	esac
+	return 1
+}
+
+setup() {
+	[ -w "$CG/cgroup.subtree_control" ] || return 1
+	echo "+cpu +io +memory" > "$CG/cgroup.subtree_control" 2>/dev/null ||
+		echo "+io +memory" > "$CG/cgroup.subtree_control" 2>/dev/null || true
+	for g in pt-control pt-work pt-hog; do
+		[ -d "$CG/$g" ] || mkdir "$CG/$g" 2>/dev/null || return 1
+	done
+	echo 1000 > "$CG/pt-control/cpu.weight" 2>/dev/null
+	echo 100 > "$CG/pt-work/cpu.weight" 2>/dev/null
+	echo "$CONTROL_MIN" > "$CG/pt-control/memory.min" 2>/dev/null
+	# Never swapped (where the guest has swap at all): the control path's
+	# pages stay in RAM.
+	echo 0 > "$CG/pt-control/memory.swap.max" 2>/dev/null
+	echo $$ > "$CG/pt-control/cgroup.procs" 2>/dev/null
+	if [ -z "$CONTROL_MAX" ]; then
+		CONTROL_MAX=1073741824
+		[ -r "$R/proc/meminfo" ] && while read -r k v _; do
+			[ "$k" = MemTotal: ] && [ $((v * 1024 / 16)) -lt "$CONTROL_MAX" ] && CONTROL_MAX=$((v * 1024 / 16))
+		done < "$R/proc/meminfo"
+		[ "$CONTROL_MAX" -lt "$CONTROL_MIN" ] && CONTROL_MAX=$CONTROL_MIN
+	fi
+	return 0
+}
+
+# follow_min: pt-control's memory.min follows what the group uses, plus
+# 64 MiB, between CONTROL_MIN and CONTROL_MAX. A fixed floor left the agent's
+# and ptxp's file pages (their binaries) past it reclaimable under memory
+# pressure (main2 2026-11-05: 458 MB used against 256 MB protected), and a
+# page read back from a stalled disk stalls the exec it serves.
+follow_min() {
+	cur=
+	read -r cur 2>/dev/null < "$CG/pt-control/memory.current" || return 0
+	want=$((cur + 67108864))
+	[ "$want" -lt "$CONTROL_MIN" ] && want=$CONTROL_MIN
+	[ "$want" -gt "$CONTROL_MAX" ] && want=$CONTROL_MAX
+	have=
+	read -r have 2>/dev/null < "$CG/pt-control/memory.min"
+	# Only a change of more than 16 MiB is written: the value is not churned.
+	d=$((want - ${have:-0}))
+	[ "$d" -lt 0 ] && d=$((-d))
+	[ "$d" -gt 16777216 ] && echo "$want" > "$CG/pt-control/memory.min" 2>/dev/null
+	return 0
+}
+
+# mem_total: MemTotal in bytes (0 when unknown).
+mem_total() {
+	t=0
+	[ -r "$R/proc/meminfo" ] && while read -r k v _; do
+		[ "$k" = MemTotal: ] && { t=$((v * 1024)); break; }
+	done < "$R/proc/meminfo"
+	echo "$t"
+}
+
+# work_high: pt-work's memory.high, RAM minus pt-control's ceiling minus the
+# page-cache floor (never under half of RAM), rewritten only when it moved by
+# more than 64 MiB. Only with swap (zram): past memory.high the kernel can
+# then move the work's cold anonymous pages out. Without swap it could only
+# take the work's own page cache and stall its allocations, which is the
+# thrash itself: a 16 GB box with a 14 GB process and 32 readers ran at 0 %
+# memory pressure unguarded and at 92 % under the ceiling, its page cache
+# down from 1.2 GB to 0.24 GB (e2e 2026-11-05). Without swap it is "max".
+work_high() {
+	t=$(mem_total)
+	[ "$t" -gt 0 ] || return 0
+	if ! has_swap; then
+		have=
+		read -r have 2>/dev/null < "$CG/pt-work/memory.high"
+		[ "$have" = max ] || echo max > "$CG/pt-work/memory.high" 2>/dev/null
+		return 0
+	fi
+	fl=$CACHE_FLOOR
+	if [ -z "$fl" ]; then
+		fl=$((t / 10))
+		[ "$fl" -lt 1073741824 ] && fl=1073741824
+		[ "$fl" -gt 8589934592 ] && fl=8589934592
+	fi
+	want=$((t - CONTROL_MAX - fl))
+	[ "$want" -lt $((t / 2)) ] && want=$((t / 2))
+	have=
+	read -r have 2>/dev/null < "$CG/pt-work/memory.high"
+	case "$have" in ''|max) have=0 ;; esac
+	d=$((want - have))
+	[ "$d" -lt 0 ] && d=$((-d))
+	[ "$d" -gt 67108864 ] && echo "$want" > "$CG/pt-work/memory.high" 2>/dev/null
+	return 0
+}
+
+# has_swap: the guest has swap (SwapTotal over 0).
+has_swap() {
+	[ -r "$R/proc/meminfo" ] || return 1
+	while read -r k v _; do
+		[ "$k" = SwapTotal: ] && { [ "$v" -gt 0 ]; return; }
+	done < "$R/proc/meminfo"
+	return 1
+}
+
+# mem_full: the integer part of the memory "full" avg10.
+mem_full() {
+	v=0
+	[ -r "$R/proc/pressure/memory" ] && while read -r kind a _; do
+		[ "$kind" = full ] && { v=${a#avg10=}; v=${v%.*}; }
+	done < "$R/proc/pressure/memory"
+	echo "${v:-0}"
+}
+
+# spared <comm>: never moved, frozen or killed for memory: the control path,
+# init and an interactive shell (the one the user would fix things from).
+spared() {
+	control_comm "$1" && return 0
+	case "$1" in
+	bash|zsh|fish|sh|dash|ksh|tcsh|login|su|sudo|tmux|tmux:*|screen|mosh-server|sshd-session|systemd*|init|dbus-daemon) return 0 ;;
+	esac
+	return 1
+}
+
+# rss <pid>: its resident bytes (statm's second field, 4 KiB pages).
+rss() {
+	r=0
+	read -r _ r _ 2>/dev/null < "$R/proc/$1/statm" || r=0
+	echo $((${r:-0} * 4096))
+}
+
+# pick_hog: "<pid> <comm> <rss> <growth/s>" of the work process growing
+# fastest over 1 s, or the biggest when none grew. "0" when none qualifies.
+pick_hog() {
+	best=0 bp= bc= big=0 gp= gc=
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		eval "r0_$p=$(rss "$p")"
+	done < "$CG/pt-work/cgroup.procs"
+	nap
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+		spared "$c" && continue
+		r=$(rss "$p")
+		eval "a=\${r0_$p:-$r}"
+		d=$((r - a))
+		[ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
+		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
+	done < "$CG/pt-work/cgroup.procs"
+	if [ -n "$bp" ]; then echo "$bp $bc $br $best"
+	elif [ -n "$gp" ]; then echo "$gp $gc $big 0"
+	else echo 0; fi
+}
+
+# hog_biggest: "<pid> <comm> <rss>" of the biggest process in pt-hog.
+hog_biggest() {
+	big=0 gp= gc=
+	while read -r p; do
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+		spared "$c" && continue
+		r=$(rss "$p")
+		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
+	done < "$CG/pt-hog/cgroup.procs"
+	echo "${gp:-0} ${gc:-?} $big"
+}
+
+# hog_release: pt-hog thawed, its ceiling lifted, its processes back in pt-work.
+hog_release() {
+	echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+	echo max > "$CG/pt-hog/memory.high" 2>/dev/null
+	while read -r p; do
+		echo "$p" > "$CG/pt-work/cgroup.procs" 2>/dev/null
+	done < "$CG/pt-hog/cgroup.procs"
+}
+
+# killp <signal> <pid>: on a fake root (tests) only noted, never sent.
+killp() {
+	if [ -n "$R" ]; then echo "$1 $2" >> "$G/killed"; else kill "-$1" "$2" 2>/dev/null; fi
+}
+
+gb() { echo "$(($1 / 1000000000)).$((($1 / 100000000) % 10)) GB"; }
+
+# move_from <group dir>: every process in it that is not control goes to
+# pt-work, a control one to pt-control. PID 1 and kernel threads stay.
+move_from() {
+	[ -r "$1/cgroup.procs" ] || return 0
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || [ -n "$c" ] || continue
+		if control_comm "$c"; then
+			[ "$1" = "$CG/pt-control" ] || echo "$p" > "$CG/pt-control/cgroup.procs" 2>/dev/null
+		else
+			echo "$p" > "$CG/pt-work/cgroup.procs" 2>/dev/null
+		fi
+	done < "$1/cgroup.procs"
+}
+
+# io_full: the integer part of the io "full" avg10.
+io_full() {
+	v=0
+	while read -r kind a _; do
+		[ "$kind" = full ] && { v=${a#avg10=}; v=${v%.*}; }
+	done < "$R/proc/pressure/io"
+	echo "${v:-0}"
+}
+
+# devices: the MAJ:MIN of every virtio disk.
+devices() {
+	for d in "$R"/sys/block/vd*; do
+		[ -r "$d/dev" ] && { read -r mm < "$d/dev"; echo "$mm"; }
+	done
+}
+
+cap() {
+	for mm in $(devices); do echo "$mm wbps=$1" > "$CG/pt-work/io.max" 2>/dev/null; done
+}
+
+# top_writer: "<pid> <comm> <bytes/s>" of pt-work's busiest writer, over 1 s.
+top_writer() {
+	best=0 bp= bc= tot=0 tp=
+	while read -r p; do
+		w=0
+		while read -r k v; do [ "$k" = write_bytes: ] && w=$v; done < "$R/proc/$p/io" 2>/dev/null
+		eval "w0_$p=$w"
+	done < "$CG/pt-work/cgroup.procs"
+	nap
+	while read -r p; do
+		w=0
+		while read -r k v; do [ "$k" = write_bytes: ] && w=$v; done < "$R/proc/$p/io" 2>/dev/null
+		eval "a=\${w0_$p:-$w}"
+		d=$((w - a))
+		[ "$d" -gt "$best" ] && { best=$d bp=$p; read -r bc 2>/dev/null < "$R/proc/$p/comm"; }
+		# A writer stalled in the kernel shows no progress in a second: the
+		# one that has written most is named instead.
+		[ "$w" -gt "${tot:-0}" ] && { tot=$w tp=$p; }
+	done < "$CG/pt-work/cgroup.procs"
+	if [ -z "$bp" ] && [ -n "$tp" ]; then bp=$tp; read -r bc 2>/dev/null < "$R/proc/$tp/comm"; fi
+	echo "${bp:-0} ${bc:-?} $best"
+}
+
+mb() { echo "$(($1 / 1000000)) MB/s"; }
+
+setup || { echo "pt-guard: no cgroup v2 here; nothing to do" >&2; exit 0; }
+echo $$ > "$G/guard.pid"
+# A guard replaced while it held a hog (a new version) leaves none behind.
+hog_release
+on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
+mon=0 moff=0 mt=0 mstate= hog= lasthog=
+TH=$((DISK_BPS * THROTTLE_PCT / 100))
+while :; do
+	move_from "$CG"
+	move_from "$CG/pt-control"
+	[ $((tick % 10)) = 0 ] && { follow_min; work_high; }
+	tick=$((tick + 1))
+	# Memory first: a box short of memory also looks stalled on its disk (the
+	# evicted binaries are read back), and the cure is memory, not slower
+	# writes.
+	m=$(mem_full)
+	if [ "$m" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
+	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
+		set -- $(pick_hog)
+		if [ "${1:-0}" -gt 1 ]; then
+			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
+			echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
+			hog="$2 (pid $1)"
+			mstate=throttled mt=0
+			if [ "$1" = "$lasthog" ]; then
+				# Released once already and at it again: paused at once.
+				echo 1 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+				mstate=frozen
+				tell "the box is short of memory again (stalled ${m}%); paused $hog, which holds $(gb "$3"), as before. It resumes once memory frees up."
+			else
+				grew=
+				[ "${4:-0}" -ge 67108864 ] && grew=" and grew $(gb "$4") in the last second"
+				tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which holds $(gb "$3")$grew, so the shell and agent stay responsive."
+			fi
+			lasthog=$1
+		fi
+	elif [ -n "$mstate" ] && [ "$moff" -ge "$MEM_OFF_SECS" ]; then
+		hog_release
+		say "memory is back (stalled under ${MEM_OFF}% for ${MEM_OFF_SECS}s); $hog runs at full speed again."
+		mstate= mt=0 hog=
+	elif [ -n "$mstate" ] && [ "$m" -ge "$MEM_ON" ]; then
+		mt=$((mt + 1))
+		if [ "$mstate" = throttled ] && [ "$mt" -ge "$MEM_FREEZE_SECS" ]; then
+			# Still growing elsewhere in the work: that one is a hog too.
+			set -- $(pick_hog)
+			# (64 MiB in a second: a reader filling page cache is not one.)
+			if [ "${1:-0}" -gt 1 ] && [ "${4:-0}" -ge 67108864 ]; then
+				echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
+				hog="$hog and $2 (pid $1)"
+			fi
+			echo 1 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+			mstate=frozen mt=0
+			tell "the box is still short of memory (${m}%); paused $hog so the rest keeps running. It resumes once memory frees up."
+		elif [ "$mstate" = frozen ] && [ "$MEM_KILL_SECS" -gt 0 ] && [ "$mt" -ge "$MEM_KILL_SECS" ]; then
+			set -- $(hog_biggest)
+			if [ "${1:-0}" -gt 1 ]; then
+				killp KILL "$1"
+				tell "the box stayed out of memory (${m}%) with $hog paused; stopped $2 (pid $1, $(gb "$3")) so the box stays usable. Nothing else was stopped."
+			fi
+			echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+			mstate=throttled mt=0
+		fi
+	fi
+	f=$(io_full)
+	# Under memory pressure the disk is busy reading evicted pages back: not
+	# the writers' doing, so the writes are not slowed for it.
+	if [ "$f" -ge "$FULL_ON" ] && [ "$m" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
+	[ "$hold" -gt 0 ] && hold=$((hold - 1))
+	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ] && [ "$hold" = 0 ]; then
+		set -- $(top_writer)
+		cap "$TH"
+		capped=1 hot=0 ceil=0 cur=$TH
+		say "the disk is saturated (I/O stalled ${f}% for ${on}s); slowed writes of the box's work to $(mb "$TH") so its shell and agent stay responsive. Top writer: $2 (pid $1) at $(mb "$3")."
+	elif [ -n "$capped" ] && [ "$off" -ge "$OFF_SECS" ]; then
+		cap max
+		capped=
+		say "the disk caught up (I/O stalled under ${FULL_OFF}% for ${OFF_SECS}s); writes run at full speed again."
+	fi
+	# The ceiling: a cap that leaves the guest stalled is part of the stall.
+	if [ -n "$capped" ]; then
+		if [ "$f" -ge "$PSI_CEIL" ]; then ceil=$((ceil + 1)); else ceil=0; fi
+		if [ "$ceil" -ge "$CEIL_SECS" ]; then
+			cur=$((cur + cur / 4))
+			if [ "$cur" -ge "$DISK_BPS" ]; then
+				cap max
+				capped= hold=$HOLD_SECS
+				say "the box stayed stalled on its disk (${f}%) for ${CEIL_SECS}s with its writes slowed, so slowing them was not helping: writes run at full speed again (not slowed again for ${HOLD_SECS}s)."
+			else
+				cap "$cur"
+				say "the box stayed stalled on its disk (${f}%) for ${CEIL_SECS}s with its writes slowed: raised their limit to $(mb "$cur")."
+			fi
+			ceil=0
+		fi
+	fi
+	if [ -n "$capped" ] && [ "$KILL_SECS" -gt 0 ]; then
+		if [ "$f" -ge "$KILL_PCT" ] && [ "$m" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi
+		if [ "$hot" -ge "$KILL_SECS" ]; then
+			set -- $(top_writer)
+			if [ "${1:-0}" -gt 1 ]; then
+				say "the box stayed stalled on its disk (${f}%) for ${hot}s even slowed down; stopping its top writer $2 (pid $1, $(mb "$3")) so the box stays usable."
+				kill -TERM "$1" 2>/dev/null
+				( for _ in 1 2 3 4 5 6 7 8 9 10; do nap; done; kill -KILL "$1" 2>/dev/null ) &
+			fi
+			hot=0
+		fi
+	fi
+	[ -n "$ONCE" ] && exit 0
+	[ -n "$TICKS" ] && [ "$tick" -ge "$TICKS" ] && exit 0
+	nap
+done

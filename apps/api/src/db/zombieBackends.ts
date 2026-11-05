@@ -29,6 +29,14 @@
 //     transaction may be a request awaiting S3, HTTP or a host command before
 //     COMMIT, and terminating it would roll that operation back.
 //
+// An ABORTED transaction is ended regardless of that switch: a statement in it
+// already failed, so nothing it did can commit, and ending it loses nothing.
+// Prod 2026-11-05: pipelined chunk claims left main-pool connections idle in
+// aborted transactions with no COMMIT or ROLLBACK ever coming, 12 in 47
+// minutes, each a pool connection that never came back. Ending the backend
+// closes the socket, which fails whatever the client still waits on there and
+// gives the connection back to the pool.
+//
 // Runs on the region leader. During a handover two processes can overlap for a
 // pass, which is harmless: terminating a backend is idempotent.
 
@@ -57,7 +65,7 @@ export async function reapZombieBackends(
     SELECT pid, application_name AS app, state, wait_event,
            extract(epoch from now() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::int AS age_s,
            left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
-           CASE WHEN state = 'active' OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
+           CASE WHEN state IN ('active', 'idle in transaction (aborted)') OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
       FROM pg_stat_activity
      WHERE backend_type = 'client backend'
        AND pid <> pg_backend_pid()
@@ -68,7 +76,7 @@ export async function reapZombieBackends(
              AND state_change < now() - make_interval(secs => ${idleInTxS})))
   `) as ZombieBackend[];
   for (const r of rows) {
-    const verb = r.terminated ? 'terminated' : (r.state === 'active' ? 'could not terminate' : 'would terminate (report-only)');
+    const verb = r.terminated ? 'terminated' : (r.state === 'idle in transaction' ? 'would terminate (report-only)' : 'could not terminate');
     console.error(`[db.zombie] ${verb} backend ${r.pid} (${r.app}, ${r.state}/${r.wait_event ?? '-'} for ${r.age_s}s): ${r.query}`);
   }
   if (rows.length) {

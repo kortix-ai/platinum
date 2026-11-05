@@ -419,7 +419,11 @@ class State(Enum):
     stopping = 'stopping'
     stopped = 'stopped'
     resuming = 'resuming'
+    restoring = 'restoring'
+    migrating = 'migrating'
+    archiving = 'archiving'
     archived = 'archived'
+    unarchiving = 'unarchiving'
     failed_provision = 'failed-provision'
     failed_start = 'failed-start'
     lost = 'lost'
@@ -690,7 +694,7 @@ class VolumeMount(BaseModel):
     durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.')
     exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
     required: bool | None = Field(None, description='false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.')
-    code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
+    code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
     retry_at: str | None = Field(None, description='When the platform next tries a held "pending" optional mount; null otherwise.')
     attempts: int | None = Field(None, description='How many times the platform has tried a held optional mount again.')
     bytes: int | None = Field(None, description='sub_path_too_large: the size of the folder.')
@@ -1061,12 +1065,13 @@ class RootDisk(BaseModel):
     unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
     warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
     unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
-    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.")
+    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org.")
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org.')
 
 
 class WorkDisk(BaseModel):
     """
-    Whether a sandbox's exclusive work volume is saving (its single-writer data volume).
+    Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving.
     """
     volume_id: str
     mount_id: str
@@ -1077,6 +1082,7 @@ class WorkDisk(BaseModel):
     warning: RootDiskWarning | None = Field(..., description='Non-null when it is not being saved, or has not finished saving.')
     unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org.')
     backpressure: bool | None = Field(None, description='The host is slowing its writes until a save lands. Present only where the RPO is on for the org.')
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org.')
 
 
 class SandboxCreated(BaseModel):
@@ -1090,6 +1096,7 @@ class SandboxCreated(BaseModel):
     placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
     exposed: list[ExposedPort] | None = None
     volume_mounts: list[VolumeMount] | None = None
+    mounts_unavailable: bool | None = Field(None, description='Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.')
     volume_mount_failures: list[VolumeMountFailure] | None = Field(None, description='Present only when an optional mount (required: false) has no mount because its volume did not resolve.')
 
 
@@ -1129,3 +1136,4 @@ class SandboxState(BaseModel):
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
     work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")
+    home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")

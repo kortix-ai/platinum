@@ -12,6 +12,7 @@
 // 30s per process, never awaited by the request, and it never throws.
 
 import postgres, { type Sql } from 'postgres';
+import { egressOption } from './db/egressMeter';
 
 export const BLOCKERS_MIN_INTERVAL_MS = 30_000;
 const OVERALL_DEADLINE_MS = 5_000;
@@ -58,7 +59,7 @@ function getClient(): Sql | undefined {
   const url = process.env.DATABASE_URL;
   if (!url) return undefined;
   client ??= postgres(url, {
-    max: 1, connect_timeout: 3, idle_timeout: 10, max_lifetime: 600, prepare: false,
+    max: 1, connect_timeout: 3, idle_timeout: 10, max_lifetime: 600, prepare: false, ...egressOption('blockers'),
     connection: { application_name: `platinum-cp-blockers-${process.pid}` } as any,
   });
   return client;

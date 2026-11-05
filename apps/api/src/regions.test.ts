@@ -96,15 +96,12 @@ test('every real host datacenter + preset key maps back to its public region', (
   expect(publicRegionForDatacenter('us-east')).toBe('us-east');
 });
 
-test('installer /install.sh defaults new hosts to a real public-region preset', () => {
-  // Reads the install script embedded in server.ts and asserts every PT_REGION
-  // default it hardcodes is a VALID public region — the exact class of bug this
-  // change fixed (hosts silently defaulting to the fictional fr-par DC). Pure
-  // text read of the sibling module; no app boot.
+test('installer /install.sh hardcodes no region default', () => {
+  // A defaulted region silently mis-places a host (the fictional fr-par DC, then
+  // eu-west for every box whose operator forgot the argument). The region comes
+  // from the argument or the bootstrap token, or the install refuses
+  // (installRegion.ts, pinned in installRegion.test.ts). Pure text read.
   const src = readFileSync(`${import.meta.dir}/server.ts`, 'utf8');
-  const defaults = [...src.matchAll(/PT_REGION:-([a-z0-9-]+)/g)].map((m) => m[1]);
-  expect(defaults.length, 'expected the install script to hardcode a PT_REGION default').toBeGreaterThan(0);
-  for (const d of defaults) {
-    expect(isPublicRegion(d), `installer default region '${d}' is not a public-region preset`).toBe(true);
-  }
+  expect([...src.matchAll(/PT_REGION:-([a-z0-9-]+)/g)].map((m) => m[1])).toEqual([]);
+  expect(src).toContain('${installRegionBlock(tokenRegion)}');
 });

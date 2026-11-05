@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-env-by-ref",
+ "pr": 2608,
+ "commit": "6cb67806eac0af083bfce4b00c22eae747c975c7",
+ "claim": "A create whose env is 16 KB or more no longer writes it into the host command; the poll reads it from the row the spawn inserted. One tenant's create writes were 168-223 ms p50 for that INSERT.",
+ "metrics": [
+  {
+   "name": "prod: [create-timing] writes (the create command INSERT), tenant with 117-204 KB env",
+   "unit": "ms",
+   "before": 178,
+   "n": 27,
+   "where": "prod",
+   "window": "2026-11-03T19:40Z/2026-11-03T20:30Z",
+   "source": "pt-cp journal [create-timing] (read-only), 5-min medians 168-223 ms for ETZ3FV; VULCAN 1-15 ms with 600-1,000 byte payloads; after value from the same lines once it ships"
+  },
+  {
+   "name": "prod: sandbox.create payload size, tenant ETZ3FV",
+   "unit": "bytes",
+   "before": 175857,
+   "n": 23,
+   "where": "prod",
+   "window": "2026-11-03T19:55Z/2026-11-03T20:25Z",
+   "source": "host_commands (read-only): avg octet_length(payload) 175,857 (env 159-202 KB per 10 min), pg_column_size 162,830 (incompressible), 110 env keys"
+  }
+ ],
+ "tests": [
+  {
+   "id": "sandboxes.create-env-by-ref.int.test.ts: a create whose env is big > is not copied into the create command, and the host receives exactly the env",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.create-env-by-ref.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's sandboxes.ts the 40 KB env is copied into the create payload (envVarsFromSandbox absent)"
+  },
+  {
+   "id": "create-env-by-ref + start-carries-env + hosts.restore-cold-fallback (integration)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "17/17; a restore cold fallback keeps the reference; small env stays inline; 0 restores the old path"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6cb67806eac0af083bfce4b00c22eae747c975c7",
+   "result": "pass",
+   "detail": "new create test fails on main; 57 create/spawn/restore/env int files 407 pass, 2 shared-DB interference in hosts.release-claims (14/14 alone)",
+   "source": "cd apps/api && bun test per file"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod create writes after the change",
+   "why": "measured from [create-timing] once it ships"
+  }
+ ],
+ "rollback": "PUT create.env_by_ref_min_bytes = 0 (no deploy): creates copy their env again; enqueued by-ref commands still get it from the poll."
+}

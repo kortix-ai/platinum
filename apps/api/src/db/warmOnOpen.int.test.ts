@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
-import { applyWarmCap, armWarm } from './warmOnOpen';
+import { applyWarmCap, armWarm, seedWarm, warmEntries } from './warmOnOpen';
 
 // patches/postgres@3.4.9.patch, warm on open: a new connection prepares the
 // statements its client used recently before it runs its first query, so a
@@ -171,6 +171,55 @@ run('a warmed statement binds jsonb, arrays, timestamps, booleans and bigints ex
   } finally {
     await sql.end({ timeout: 2 });
   }
+}, 30_000);
+
+// THE REGISTRY ACROSS A RESTART (warmOnOpen.ts). A new process used to start
+// with an empty registry, so the connections a blue-green swap opens all at once
+// warmed nothing and served creates cold for one connection lifetime (prod
+// 2026-11-05 07:03:47: eligible=1-2 on 15 new connections, create p50 x2 for
+// 10-15 min). Seeded from the previous process's registry, the FIRST
+// connection is already warm.
+run('a client seeded from another client\'s registry runs the rare transaction warm on its first connection', async () => {
+  await seed();
+  await admin!`create table if not exists warm_doomed (id int primary key)`;
+  // The outgoing process: it ran the transaction, so its registry holds it.
+  const old = client(256);
+  let entries: ReturnType<typeof warmEntries>;
+  try {
+    await writerTx(old, 'p');
+    await old`select id from warm_doomed where id = ${1}`;
+    entries = warmEntries(old);
+  } finally {
+    await old.end({ timeout: 2 });
+  }
+  expect(entries.length).toBeGreaterThanOrEqual(8);
+  await admin!`drop table warm_doomed`; // the new release's migration dropped a table the old one read
+
+  const firstConnection = async (seeded: boolean) => {
+    const warms: Warm[] = [];
+    const sql = client(256, warms);
+    try {
+      const added = seeded ? seedWarm(sql as any, entries) : 0;
+      await pid(sql); // the pool's first connection opens (and warms) here
+      const t0 = performance.now();
+      await writerTx(sql, seeded ? 'q' : 'r');
+      return { rt: (performance.now() - t0) / DELAY_MS, warms, added };
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  };
+  const cold = await firstConnection(false);
+  const warm = await firstConnection(true);
+  console.log(`[warm-seed] first connection: empty registry ${cold.rt.toFixed(1)} RT, seeded ${warm.rt.toFixed(1)} RT `
+    + `(warm-up ok=${warm.warms[0]?.ok} failed=${warm.warms[0]?.failed}, ${DELAY_MS} ms per server reply)`);
+  expect(cold.warms).toEqual([]); // an empty registry: nothing to warm, as before
+  expect(cold.rt).toBeGreaterThan(10);
+  expect(warm.added).toBe(entries.length);
+  expect(warm.warms.length).toBe(1);
+  expect(warm.warms[0].failed).toBe(1); // only the statement on the dropped table
+  expect(warm.warms[0].ok).toBeGreaterThanOrEqual(7);
+  expect(warm.rt).toBeLessThan(4);
+  await admin!`create table if not exists warm_doomed (id int primary key)`;
 }, 30_000);
 
 run('a statement that no longer parses fails alone; the rest of the batch is warm and the connection serves', async () => {
@@ -350,10 +399,12 @@ run('an armed pool warms only while the live cap (limits.db_warm_on_open) is ope
 
 // Ranking (prod 2026-10-31: 296-322 statements eligible, the top 32 by use were
 // polls and heartbeats every connection prepares within seconds anyway).
-async function rtOfFirstRun(sql: ReturnType<typeof postgres>, q: () => Promise<unknown>) {
-  const t0 = performance.now();
-  await q();
-  return (performance.now() - t0) / DELAY_MS;
+/** What the warm-up prepared on this session, read from the server (max: 1, so it is the warmed one).
+ *  Deterministic where a round-trip count is not: CI 2026-11-03 measured a warmed first run at
+ *  1.66 round trips against a 1.6 bound (30 ms per round trip leaves ~18 ms for runner jitter). */
+async function preparedOn(sql: ReturnType<typeof postgres>, like: string): Promise<boolean> {
+  const [r] = await sql.unsafe(`select count(*)::int as n from pg_prepared_statements where statement like $1`, [`%${like}%`]) as any[];
+  return Number(r?.n ?? 0) > 0;
 }
 
 run('a statement used above warm_max_per_min is left to warm itself; one inside the band is warmed', async () => {
@@ -372,9 +423,9 @@ run('a statement used above warm_max_per_min is left to warm itself; one inside 
     expect(warms.length).toBe(1);
     expect(warms[0].eligible).toBe(1);
     expect(warms[0].sent).toBe(1);
-    // The band statement is prepared (one round trip); the hot one is not (describe first: two).
-    expect(await rtOfFirstRun(sql, () => sql`select id from warm_probe where v = ${'x'}`)).toBeLessThan(1.6);
-    expect(await rtOfFirstRun(sql, () => sql`select v from warm_probe where id = ${1}`)).toBeGreaterThan(1.8);
+    // The band statement is prepared on the new session; the hot one is not.
+    expect(await preparedOn(sql, 'select id from warm_probe where v = $1')).toBe(true);
+    expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
   } finally {
     await sql.end({ timeout: 2 });
   }
@@ -395,9 +446,9 @@ run('with a tight cap, a statement run inside a transaction is warmed before a b
     expect(warms.length).toBe(1);
     expect(warms[0].sent).toBe(1);
     expect(warms[0].eligible).toBe(2);
-    // Measured outside a transaction so BEGIN/COMMIT do not blur the count.
-    expect(await rtOfFirstRun(sql, () => sql`select id from warm_probe where v = ${'y'}`)).toBeLessThan(1.6);
-    expect(await rtOfFirstRun(sql, () => sql`select v from warm_probe where id = ${1}`)).toBeGreaterThan(1.8);
+    // The transaction's statement is prepared on the new session; the busier one is not.
+    expect(await preparedOn(sql, 'select id from warm_probe where v = $1')).toBe(true);
+    expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
   } finally {
     await sql.end({ timeout: 2 });
   }

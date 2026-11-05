@@ -92,6 +92,11 @@ export interface Config {
   volSaveErrorMin: number;
   volSaveStalledMin: number;
   volSaveStalledBytes: number;
+  /** guest_unreachable: consecutive missed 30 s agent probes (3 = over 60 s). */
+  guestUnreachableMisses: number;
+  /** vol_rpo_breach: the bounded RPO (vol.rpo_target_s, M0); warn past it, page past volRpoPageX times it. */
+  volRpoTargetS: number;
+  volRpoPageX: number;
   webhookUrl: string;
 }
 
@@ -221,6 +226,14 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     volSaveErrorMin:      num('PT_ALERT_VOL_SAVE_ERROR_MIN', 15),
     volSaveStalledMin:    num('PT_ALERT_VOL_SAVE_STALLED_MIN', 10),
     volSaveStalledBytes:  num('PT_ALERT_VOL_SAVE_STALLED_BYTES', 1024 * 1024),
+    // The host probes every running guest's agent every 30 s and the CP counts
+    // consecutive misses (hosts.ts). Three misses: over a minute unreachable.
+    guestUnreachableMisses: num('PT_ALERT_GUEST_UNREACHABLE_MISSES', 3),
+    // M0: the same 60 s as vol.rpo_target_s. Past it the host is already
+    // slowing the writer and has cut without the guest; a mount still past
+    // it five times over is a commit path that is down, not a burst.
+    volRpoTargetS:        num('PT_ALERT_VOL_RPO_TARGET_S', 60),
+    volRpoPageX:          num('PT_ALERT_VOL_RPO_PAGE_X', 5),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -446,6 +459,34 @@ export interface Metrics {
   // not depend on flags.vol_rpo_enabled, which is off by default.
   /** Live root or exclusive mounts with a commit error and no commit for volSaveErrorMin, or over volSaveStalledBytes unsaved and no commit for volSaveStalledMin. */
   volLiveSaveStalled: number;
+  // M0, the bounded RPO (docs/internal/vol-rpo.md): live writable mounts
+  // (root, work and home) whose oldest unsaved write, as their host reports
+  // it in volSave, is past the target, and past volRpoPageX times it.
+  /** Live writable mounts unsaved for longer than volRpoTargetS. */
+  volRpoBreached?: number;
+  /** Of those, the ones unsaved for longer than volRpoPageX * volRpoTargetS. */
+  volRpoBreachedLong?: number;
+  // Prod 2026-11-02 17:02-17:22: main2's Cloud Hypervisor ran out of file
+  // descriptors and stopped accepting on vsock.sock. The guest ran on, but every
+  // host dial into it (sync, fsfreeze, exec, the 30 s agent probe) timed out for
+  // twenty minutes. The heartbeat carried it the whole time (metadata.agent:
+  // ready=false, misses climbing) and nothing paged. A running box whose agent
+  // has missed every probe for a minute is a customer locked out of their
+  // machine with their disk not saving.
+  /** Running sandboxes whose in-VM agent has missed guestUnreachableMisses consecutive 30 s probes, on a host still reporting. */
+  guestUnreachable: number;
+  /** Cloud Hypervisors killed or dying that have not exited after 60 s, fleet-wide (hosts.metadata.chStuckExits). */
+  chStuckExits: number;
+  // The capacity plan (capacityPlan.ts), stored by this region's leader every 5
+  // minutes in region_state 'capacity.plan'. Prod 2026-11-02: the fleet's 7-day
+  // peak passed what it could place and nothing said "buy a host"; one org's
+  // spill refused every 12 GB create of another for four hours.
+  /** Hosts the plan says to buy across this region's pools. */
+  capacityHostsToBuy: number;
+  /** Pools whose allocation is past the critical share of supply, or whose capped peak exceeds it. */
+  capacityCriticalPools: number;
+  /** Seconds since the plan was last stored; 0 before the first one. */
+  capacityPlanAgeSec: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -570,7 +611,7 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail' | 'capacityDetail';
 
 export interface GatherResult {
   metrics: Metrics;
@@ -591,6 +632,8 @@ export interface GatherResult {
   volSweepPausedDetail: string;
   /** 'org: reason' for up to three orgs the last block sweep aborted, else ''. */
   volSweepAbortedDetail: string;
+  /** The capacity plan's buy summary per region, else ''. */
+  capacityDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -1009,11 +1052,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // copy is genuinely 7 h unprotected, and starting a backup does not
     // retroactively protect those hours. Suppressing it would blind the alert at
     // the exact moment the deficit is being remedied.
+    //
+    // A ROOT-VOLUME SANDBOX IS NOT UNPROTECTED. Its root disk is a volume that
+    // commits continuously and IS the off-host copy, so claimDueBackups
+    // (reconciler.ts) never backs it up: it excludes a live volume_mounts row
+    // at mount_path '/'. Without the same clause here, every root-volume box
+    // pages from FIRST_BACKUP_AFTER_MIN onward, for ever. Prod 2026-11-05: the
+    // only "stale" sandbox was one, re-paging hourly since 11-04 22:08, and its
+    // detail lateral read all 27,569 of its host_commands (18,572 pages, 3.9 s)
+    // every 2 minutes, the largest disk read on the database.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
           AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
+          AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = sandboxes.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
           AND GREATEST(COALESCE(last_backup_at, created_at),
                        COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                 GREATEST(${BACKUP_STALE_MIN}::int,
@@ -1195,6 +1248,9 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // so the row lands seconds after the ledger row, not in the same instant.
     // If the audit write is ever LOST the deletion reads as platform-caused and
     // pages — the correct direction to fail for a data-loss alert.
+    // sbx_del_backup_deleted_idx (deleted_at, partial on had_backup) answers
+    // the hour for this and destroyedDetail; without it each was a seq scan of
+    // the whole ledger every run (alert-cron.deletions-index.test.ts).
     ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions d
         WHERE had_backup
           AND deleted_at > now() - make_interval(mins => 60)
@@ -1253,6 +1309,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // exhausted backup chains since the clock started and the last one's error.
     // An aggregate lateral always yields exactly one row, so it cannot change
     // the row set the shared predicate selects.
+    //
+    // THE PREDICATE RUNS FIRST, behind OFFSET 0. The lateral walks every
+    // command of its sandbox through host_commands_sbx_idx and filters op and
+    // status row by row; the planner prices that at ~9 rows and joined it
+    // BEFORE the volume_mounts anti-join. Prod 2026-11-05, one root-volume box
+    // with 27,569 commands: 3.9-12.7 s and 18.5k pages read per run, for a row
+    // the anti-join then discarded. Fenced: 2.95 ms, nothing read from disk.
+    // The subquery keeps the name `sandboxes`, so the lateral and the shared
+    // predicate read exactly as before.
     ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
             id || ' (' || COALESCE(host_id, 'host?') || ', '
               || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
@@ -1264,7 +1329,17 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                       ELSE '' END
               || ')', ', '
             ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
-        FROM sandboxes
+        FROM (SELECT * FROM sandboxes
+       WHERE state = 'running' AND deleted_at IS NULL
+         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
+         AND backup_interval_min > 0
+         AND (metadata->>'pool') IS DISTINCT FROM 'true'
+         AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = sandboxes.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
+         AND GREATEST(COALESCE(last_backup_at, created_at),
+                      COALESCE(started_at, created_at)) < now() - make_interval(mins =>
+               GREATEST(${BACKUP_STALE_MIN}::int,
+                        backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))
+             OFFSET 0) sandboxes
         LEFT JOIN LATERAL (
               SELECT count(*)::int AS n,
                      (array_agg(c.error_message ORDER BY c.finished_at DESC))[1] AS last_err
@@ -1274,15 +1349,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                  AND c.status = 'failed'
                  AND c.attempts >= c.max_attempts
                  AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
-                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
-       WHERE state = 'running' AND deleted_at IS NULL
-         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
-         AND backup_interval_min > 0
-         AND (metadata->>'pool') IS DISTINCT FROM 'true'
-         AND GREATEST(COALESCE(last_backup_at, created_at),
-                      COALESCE(started_at, created_at)) < now() - make_interval(mins =>
-               GREATEST(${BACKUP_STALE_MIN}::int,
-                        backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true`],
 
     // ── THE COMPACT-READ BOUNDARY: USAGE COUNTED BY NEITHER REPRESENTATION ──
     //
@@ -1359,25 +1426,39 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // The writer invariants. Before the cutover a breach is caught by the
     // pre-flight and the raw rows are still authoritative; after it, the
     // segments ARE the record, and nothing else looks at these again.
+    //
+    // One open segment per (sandbox, bill_state): billing_usage_segments_open_res_uniq
+    // (0074) refuses a second while it is valid, so only a missing or invalid
+    // index is read as "count them". Counting every run re-read all open
+    // segments (never all-visible, so heap fetches for each): prod 2026-11-03,
+    // 67,216 rows, 19,930 buffers (10,484 from disk), 2.3 s of this check's
+    // 3.0 s, every 2 minutes (alert-cron.segment-invariants.int.test.ts).
     ['segmentInvariantBreaches', sql`
       WITH b AS (
         SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
           FROM app_config WHERE key = 'billing.compact_read_from'
       )
       SELECT COALESCE((SELECT
-          (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
-             WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
+          (SELECT CASE
+             WHEN EXISTS (SELECT 1 FROM pg_index i
+                           WHERE i.indexrelid = to_regclass('billing_usage_segments_open_res_uniq')
+                             AND i.indisunique AND i.indisvalid AND i.indisready
+                             AND pg_get_indexdef(i.indexrelid) LIKE '%(sandbox_id, bill_state) WHERE (ended_at IS NULL)')
+             THEN 0
+             ELSE (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
+                    WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
+           END)
         + (SELECT count(*) FROM billing_usage_segments
             WHERE ended_at IS NOT NULL AND ended_at <> settled_through
               AND ended_at > now() - interval '1 hour')
-        + (SELECT count(*) FROM billing_usage_segments
-            WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at))
-              AND (ended_at IS NULL OR ended_at > now() - interval '1 hour'))
-        + (SELECT count(*) FROM billing_usage_segments
-            WHERE close_reason IS DISTINCT FROM 'cap'
-              AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
-                  > settle_count
-              AND (ended_at IS NULL OR ended_at > now() - interval '1 hour'))
+        -- Two invariants over the same rows (open, or closed in the last hour):
+        -- one read of them, not two (each was ~13k buffers on prod).
+        + (SELECT count(*) FILTER (WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))
+                + count(*) FILTER (WHERE close_reason IS DISTINCT FROM 'cap'
+                                     AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
+                                         > settle_count)
+             FROM billing_usage_segments
+            WHERE ended_at IS NULL OR ended_at > now() - interval '1 hour')
         FROM b), 0)::int AS n`],
     // THE ONE CHECK HERE THAT IS NOT AN INFERENCE, and the only one that can see
     // an 'accumulators'-mode offender at all: that build writes no raw row and no
@@ -1626,6 +1707,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // reclaims its cache and the disk walks to the pressure valve. cas.gc runs
     // on every template delete, so a healthy host has successes in any 12 h
     // that has failures; three failures and no success is not one stall.
+    // host_commands_cas_gc_finished_idx (partial on cas.gc, finished_at INCLUDE
+    // host_id, status) answers this index-only. Without it the 12 h window was a
+    // walk of every finished command, 19.8 s on prod 2026-11-03: read only those
+    // columns (alert-cron.casgc-index.test.ts).
     ['casGcStuckHosts', sql`SELECT count(*)::int AS n FROM (
         SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
          WHERE c.op = 'cas.gc' AND h.state = 'ready'
@@ -1657,6 +1742,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // or mount rewrites, rootDisk.ts) is an idle disk, never a stall: every
     // idle box carries 4096 of them and its last commit is hours old.
     // Partial-index scan (volume_mounts_host_idx: unmounted_at IS NULL).
+    // The bounded RPO: see Metrics.volRpoBreached. unsaved_since is what the
+    // host reported in its last heartbeat (hostVolSave); a mount it stops
+    // listing is cleared there, so a silent host is host_silent's, not this.
+    ['volRpoBreached', sql`SELECT count(*)::int AS n FROM volume_mounts m
+        WHERE m.unmounted_at IS NULL AND m.read_only = false AND m.state IN ('mounted', 'unflushed')
+          AND m.unsaved_since < now() - make_interval(secs => ${cfg.volRpoTargetS})`],
+    ['volRpoBreachedLong', sql`SELECT count(*)::int AS n FROM volume_mounts m
+        WHERE m.unmounted_at IS NULL AND m.read_only = false AND m.state IN ('mounted', 'unflushed')
+          AND m.unsaved_since < now() - make_interval(secs => ${cfg.volRpoTargetS * cfg.volRpoPageX})`],
     ['volLiveSaveStalled', sql`SELECT count(*)::int AS n FROM volume_mounts m
         WHERE m.unmounted_at IS NULL AND m.state IN ('mounted', 'unflushed')
           AND m.read_only = false AND m.sub_path = '' AND (m.mount_path = '/' OR m.exclusive)
@@ -1670,6 +1764,19 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // stale page said "stuck" for days without naming it. app_config is the
     // global table, read here through this region's replica: the copy the
     // sweep's own config refresh reads. A failed check is 0: today's verdict.
+    // A running guest the host cannot reach: see Metrics.guestUnreachable. The
+    // sample must be fresh (the host is still reporting; a silent host is
+    // host_silent's), and the box must have been running for two minutes, so a
+    // guest that is still booting is not counted.
+    ['guestUnreachable', sql`SELECT count(*)::int AS n FROM sandboxes s
+        WHERE s.deleted_at IS NULL AND s.state = 'running'
+          AND s.metadata->'agent'->>'ready' = 'false'
+          AND COALESCE((s.metadata->'agent'->>'misses')::int, 0) >= ${cfg.guestUnreachableMisses}
+          AND (s.metadata->'agent'->>'at')::timestamptz > now() - interval '3 minutes'
+          AND COALESCE(s.started_at, s.created_at) < now() - interval '2 minutes'`],
+    ['chStuckExits', sql`SELECT COALESCE(sum(jsonb_array_length(h.metadata->'chStuckExits')), 0)::int AS n FROM hosts h
+        WHERE jsonb_typeof(h.metadata->'chStuckExits') = 'array' AND h.state <> 'gone'
+          AND h.last_heartbeat > now() - interval '5 minutes'`],
     ['volSweepPausedSec', sql`SELECT COALESCE((SELECT EXTRACT(EPOCH FROM now() - updated_at)::bigint FROM app_config
         WHERE key = 'vol.gc.block_sweep_paused' AND value = 'true'::jsonb), 0)::int AS n`],
     ['volSweepPausedDetail', sql`SELECT COALESCE((SELECT 'set by ' || COALESCE(updated_by, '?') || ' at '
@@ -1680,13 +1787,27 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     ['volSweepAbortedDetail', sql`SELECT COALESCE((SELECT string_agg(w.key || ': ' || left(w.value, 200), '; ')
           FROM (SELECT key, value FROM jsonb_each_text((SELECT value->'abortedWhy' FROM region_state WHERE key = 'vol.gc.block_sweep'
                   AND jsonb_typeof(value->'abortedWhy') = 'object')) ORDER BY key LIMIT 3) w), '')::text AS n`],
+    // The capacity plan the region leader stores every 5 minutes. Appended
+    // last, like every new check (the suite binds scripted rows by name).
+    ['capacityHostsToBuy', sql`SELECT COALESCE((SELECT sum(COALESCE((p->'buy'->>'hosts')::int, 0))
+          FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p
+         WHERE key = 'capacity.plan'), 0)::int AS n`],
+    ['capacityCriticalPools', sql`SELECT COALESCE((SELECT count(*) FROM region_state,
+          jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p,
+          jsonb_array_elements(CASE WHEN jsonb_typeof(p->'pools') = 'array' THEN p->'pools' ELSE '[]'::jsonb END) q
+         WHERE key = 'capacity.plan' AND q->>'status' = 'critical'), 0)::int AS n`],
+    ['capacityPlanAgeSec', sql`SELECT COALESCE((SELECT extract(epoch FROM now() - updated_at)::int
+          FROM region_state WHERE key = 'capacity.plan'), 0)::int AS n`],
+    ['capacityDetail', sql`SELECT COALESCE((SELECT string_agg((p->>'region') || ': ' || left(p->'buy'->>'summary', 400), '; ')
+          FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p
+         WHERE key = 'capacity.plan' AND p->>'status' IN ('buy', 'critical')), '')::text AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
-  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '';
+  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
   // Every check shares one run budget, attached in this same tick (see run()'s
   // ordering note): a check still unanswered at the deadline is cancelled and
   // counted failed, so the rest of the run still evaluates and delivers.
@@ -1709,6 +1830,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       else if (key === 'diskTrendDetail') diskDet = typeof n === 'string' ? n : '';
       else if (key === 'volSweepPausedDetail') sweepPaused = typeof n === 'string' ? n : '';
       else if (key === 'volSweepAbortedDetail') sweepAborted = typeof n === 'string' ? n : '';
+      else if (key === 'capacityDetail') capDetail = typeof n === 'string' ? n : '';
       // Returned as text so 'Infinity' survives the wire; a malformed value
       // degrades to Infinity, i.e. no alert.
       else if (key === 'diskDaysToValve') {
@@ -1722,7 +1844,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: checks.map((c) => c[0]) };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -1914,7 +2036,7 @@ export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepS
   return null;
 }
 
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = '', capacityDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -2195,7 +2317,34 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
         + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
         + `state is reached by enabling capture and changing nothing else. Set a retention window` });
+  if (m.guestUnreachable > 0)
+    alerts.push({ key: 'guest_unreachable', severity: 'critical', count: m.guestUnreachable,
+      message: `${m.guestUnreachable} running sandbox(es) have not answered their host for over `
+        + `${cfg.guestUnreachableMisses * 30}s: exec, terminals and links fail, and a root disk stops saving (its freeze needs the guest). `
+        + `The guest may well be running: first check its Cloud Hypervisor (host-diagnostics.yml sandbox=<id>: ch_fd_table, ch.log; `
+        + `2026-11-02 it was out of file descriptors; 2026-11-04 a freeze storm: vold's journal "guest writing hard" / "an earlier thaw never answered"). `
+        + `PTXP boxes restart by themselves after PT_BOX_HEAL_AFTER_S (boxRestart.ts, a ptxp.box.healed event); a stop is safe: the host keeps unsaved writes and the box starts only once its disk has saved. `
+        + `SELECT id, host_id, metadata->'agent' FROM sandboxes WHERE deleted_at IS NULL AND state = 'running' `
+        + `AND metadata->'agent'->>'ready' = 'false' ORDER BY (metadata->'agent'->>'misses')::int DESC` });
+  if (m.chStuckExits > 0)
+    alerts.push({ key: 'ch_stuck_exit', severity: 'critical', count: m.chStuckExits,
+      message: `${m.chStuckExits} Cloud Hypervisor process(es) were killed and have not exited for over 60 s: a task in uninterruptible I/O holds each `
+        + `(2026-10-30 .126: io_uring workers in submit_bio_wait on a ublk device no vold served). Its box is listed wedged and starts elsewhere; `
+        + `vold's orphan-device reaper (PT_VOLD_UBLK_REAP) fails the held I/O within a minute or two, which lets the process exit. If one stays: `
+        + `host-diagnostics.yml hosts=<ip> (uninterruptible_tasks, ublk_devices). Never reboot a host for it without draining. `
+        + `SELECT id, metadata->'chStuckExits' FROM hosts WHERE jsonb_typeof(metadata->'chStuckExits') = 'array'` });
   // ── Volumes v1 ───────────────────────────────────────────────────────────
+  const rpoSql = `SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.dirty_bytes, m.backpressure, now() - m.unsaved_since AS unsaved_for, m.error FROM volume_mounts m `
+    + `WHERE m.unmounted_at IS NULL AND m.read_only = false AND m.unsaved_since IS NOT NULL ORDER BY m.unsaved_since LIMIT 20`;
+  if ((m.volRpoBreachedLong ?? 0) > 0)
+    alerts.push({ key: 'vol_rpo_breach_sustained', severity: 'critical', count: m.volRpoBreachedLong!,
+      message: `${m.volRpoBreachedLong} live disk(s) have writes unsaved for over ${cfg.volRpoPageX * cfg.volRpoTargetS} s, ${cfg.volRpoPageX}x the ${cfg.volRpoTargetS} s RPO. `
+        + `Their host has already slowed the writers and saved without the guest, so the commit path itself is failing (object storage, the control plane, or that host's credentials): `
+        + `a host loss now loses those minutes of work. The error on the row says why. ${rpoSql}` });
+  else if ((m.volRpoBreached ?? 0) > 0)
+    alerts.push({ key: 'vol_rpo_breach', severity: 'warning', count: m.volRpoBreached!,
+      message: `${m.volRpoBreached} live disk(s) are past the ${cfg.volRpoTargetS} s RPO: writes older than that are not saved yet (a host loss would lose them). `
+        + `The host slows their writers and saves crash-consistently on its own; this pages if it lasts ${cfg.volRpoPageX}x the target. ${rpoSql}` });
   if (m.volLiveSaveStalled > 0)
     alerts.push({ key: 'vol_live_save_stalled', severity: 'critical', count: m.volLiveSaveStalled,
       message: `${m.volLiveSaveStalled} live root or work disk(s) are not saving: a commit error for over ${cfg.volSaveErrorMin}m, or over `
@@ -2244,6 +2393,21 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
         + `nothing of theirs was reclaimed.${volSweepAbortedDetail ? ` ${volSweepAbortedDetail}.` : ''} region_state 'vol.gc.block_sweep' -> abortedOrgs and abortedWhy name them; 'journalctl -u platinum-vol-sweep' on the CP box `
         + `(or the CP's '[vol-gc]' lines where the unit is not installed) says why` });
+  // The capacity plan. Production only (fleetCheckEnabled): dev and staging
+  // fleets are toys packed with test junk. The plan already caps every org's
+  // demand at its limit, so "buy" means the limits in force do not fit the
+  // hardware at the measured use, not that one org ran away.
+  if (cfg.fleetCheckEnabled && m.capacityCriticalPools > 0)
+    alerts.push({ key: 'capacity_critical', severity: 'critical', count: m.capacityCriticalPools,
+      message: `${m.capacityCriticalPools} host pool(s) are at or past their allocatable capacity: new creates are being or will be refused. `
+        + `${capacityDetail || 'See the admin Capacity page.'} Add hosts (infra/host-install.sh) or lower the tiers that drive the peak.` });
+  else if (cfg.fleetCheckEnabled && m.capacityHostsToBuy > 0)
+    alerts.push({ key: 'capacity_buy', severity: 'warning', count: m.capacityHostsToBuy,
+      message: `the capacity plan says buy ${m.capacityHostsToBuy} host(s): ${capacityDetail || 'see the admin Capacity page'}` });
+  if (m.capacityPlanAgeSec > 1800)
+    alerts.push({ key: 'capacity_plan_stale', severity: 'warning', count: Math.round(m.capacityPlanAgeSec / 60),
+      message: `the capacity plan is ${Math.round(m.capacityPlanAgeSec / 60)} minutes old (refreshed every 5): the region leader's planner is not running. `
+        + `Its '[capacity]' log lines on the leader CP say why; the admin Capacity page and the buy alert are stale until it runs` });
   if (m.volMetaFlushLag > 0)
     alerts.push({ key: 'vol_meta_flush_lag', severity: 'warning', count: m.volMetaFlushLag,
       message: `${m.volMetaFlushLag} volume commit(s) still hold their inline metadata only in Postgres after 5 minutes (the CP flushes it `
@@ -2670,7 +2834,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   } else {
     const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
     if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail } = await gather(sql, cfg);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
     // rolling on ticks that raise nothing — which is most of them. Placing it
@@ -2689,7 +2853,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
       const guestDisk = await trackGuestDiskFull(sql, cfg, (deps.now ?? (() => new Date()))().getTime());
       metrics.guestDiskFull = guestDisk.count;
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail);
     }
   }
   // The node's own disk, whatever the database said.

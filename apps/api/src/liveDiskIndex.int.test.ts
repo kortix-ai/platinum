@@ -33,7 +33,9 @@ const GiB = 1024 ** 3;
 // same order. Every site that sums the live set states it the same way.
 test('every live-disk query states the index predicate verbatim', () => {
   expect(MIGRATION.match(new RegExp(`state ${LIVE.replace(/[()]/g, '\\$&')};`, 'g'))?.length).toBe(2);
-  for (const f of ['scheduler.ts', 'reconciler.ts', 'api/sandboxes.ts', 'diskGrow.ts']) {
+  // orgPool.ts holds the per-org pool sum (it moved there from api/sandboxes.ts);
+  // capacitySampler.ts samples the same allocated set.
+  for (const f of ['scheduler.ts', 'reconciler.ts', 'orgPool.ts', 'capacitySampler.ts', 'diskGrow.ts']) {
     const src = readFileSync(join(import.meta.dir, f), 'utf8');
     const uses = src.match(/NOT IN \('failed-start'[^)]*\)/g) ?? [];
     expect(uses.length).toBeGreaterThan(0);

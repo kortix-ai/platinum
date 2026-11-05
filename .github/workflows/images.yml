@@ -1,0 +1,236 @@
+# Control-plane container images on GHCR:
+#   ghcr.io/kortix-ai/platinum-api   server, migrations, and the host bundle it serves
+#   ghcr.io/kortix-ai/platinum-web   web console
+#
+# Pull request -> build both, run infra/compose/smoke.sh against them. Never pushes.
+# Push to main -> the same build and smoke, then push :sha-<12 hex> and :edge.
+# Tag vX.Y.Z   -> no rebuild: the tag's commit must be on main and its :sha-<12 hex>
+#                 images (pushed only after their smoke passed) must exist; those
+#                 same digests get :X.Y.Z, and :latest when X.Y.Z is the highest
+#                 release tag. Prerelease tags (v1.2.3-rc.1) do not match.
+#
+# linux/amd64 only: the host bundle in the image (agents, pt-volfs, guest kernel)
+# is amd64, and so are the sandbox hosts it installs.
+#
+# PT_VERSION inside the image stays git:<12 hex> (the host-bundle stamp), whatever
+# registry tags point at it.
+name: images
+
+on:
+  pull_request:
+    paths:
+      - 'apps/api/**'
+      - 'apps/web/**'
+      - 'apps/edge/**'
+      - 'hosts/**'
+      - 'packages/sdk-ts/**'
+      - 'packages/mcp/**'
+      - 'infra/**'
+      - 'docs/**'
+      - 'skills/**'
+      - '.github/workflows/images.yml'
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  API_IMAGE: ghcr.io/kortix-ai/platinum-api
+  WEB_IMAGE: ghcr.io/kortix-ai/platinum-web
+
+jobs:
+  build:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Version
+        id: v
+        run: |
+          short="$(git rev-parse --short=12 HEAD)"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "stamp=git:$short" >> "$GITHUB_OUTPUT"
+          publish=false
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then publish=true; fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: Metadata (api)
+        id: meta_api
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          images: ${{ env.API_IMAGE }}
+          tags: |
+            type=raw,value=sha-${{ steps.v.outputs.short }}
+            type=raw,value=edge
+          labels: |
+            org.opencontainers.image.title=platinum-api
+            org.opencontainers.image.description=Platinum control plane: API server, migrations and the sandbox-host install bundle
+            org.opencontainers.image.version=${{ steps.v.outputs.stamp }}
+            org.opencontainers.image.licenses=Elastic-2.0
+
+      - name: Metadata (web)
+        id: meta_web
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          images: ${{ env.WEB_IMAGE }}
+          tags: |
+            type=raw,value=sha-${{ steps.v.outputs.short }}
+            type=raw,value=edge
+          labels: |
+            org.opencontainers.image.title=platinum-web
+            org.opencontainers.image.description=Platinum web console
+            org.opencontainers.image.version=${{ steps.v.outputs.stamp }}
+            org.opencontainers.image.licenses=Elastic-2.0
+
+      # Build once into the local daemon for the smoke test. The cache makes the
+      # publishing build below a cache hit for every layer.
+      - name: Build api
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64
+          build-args: VERSION=${{ steps.v.outputs.stamp }}
+          load: true
+          tags: platinum-api:ci
+          labels: ${{ steps.meta_api.outputs.labels }}
+          cache-from: type=gha,scope=platinum-api
+          cache-to: type=gha,scope=platinum-api,mode=max
+
+      - name: Build web
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: apps/web/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: platinum-web:ci
+          labels: ${{ steps.meta_web.outputs.labels }}
+          cache-from: type=gha,scope=platinum-web
+          cache-to: type=gha,scope=platinum-web,mode=max
+
+      - name: Smoke test (stack from the built images)
+        env:
+          PT_API_IMAGE: platinum-api
+          PT_WEB_IMAGE: platinum-web
+          PLATINUM_VERSION: ci
+        run: bash infra/compose/smoke.sh
+
+      - name: Log in to GHCR
+        if: steps.v.outputs.publish == 'true'
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish api
+        id: push_api
+        if: steps.v.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64
+          build-args: VERSION=${{ steps.v.outputs.stamp }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta_api.outputs.tags }}
+          labels: ${{ steps.meta_api.outputs.labels }}
+          annotations: ${{ steps.meta_api.outputs.annotations }}
+          cache-from: type=gha,scope=platinum-api
+
+      - name: Publish web
+        id: push_web
+        if: steps.v.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: apps/web/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta_web.outputs.tags }}
+          labels: ${{ steps.meta_web.outputs.labels }}
+          annotations: ${{ steps.meta_web.outputs.annotations }}
+          cache-from: type=gha,scope=platinum-web
+
+      - name: Summary
+        if: steps.v.outputs.publish == 'true'
+        run: |
+          {
+            echo "### Published ${{ steps.v.outputs.stamp }}"
+            echo '```'
+            echo "${API_IMAGE}:sha-${{ steps.v.outputs.short }}  ${{ steps.push_api.outputs.digest }}"
+            echo "${WEB_IMAGE}:sha-${{ steps.v.outputs.short }}  ${{ steps.push_web.outputs.digest }}"
+            echo '```'
+            echo "Also tagged :edge."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Validate the tag
+        id: v
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$tag is not vX.Y.Z"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main \
+            || { echo "::error::$tag points at a commit that is not on main"; exit 1; }
+          version="${tag#v}"
+          highest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "latest=$([ "$highest" = "$tag" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the main build of this commit
+        run: |
+          set -euo pipefail
+          src="sha-${{ steps.v.outputs.short }}"
+          {
+            echo "### Release ${{ steps.v.outputs.version }} (from :$src)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for img in "$API_IMAGE" "$WEB_IMAGE"; do
+            docker buildx imagetools inspect "$img:$src" >/dev/null 2>&1 \
+              || { echo "::error::$img:$src does not exist: wait for this commit's main images run to succeed, then re-run this job"; exit 1; }
+            tags=(-t "$img:${{ steps.v.outputs.version }}")
+            [ "${{ steps.v.outputs.latest }}" = true ] && tags+=(-t "$img:latest")
+            docker buildx imagetools create "${tags[@]}" "$img:$src"
+            digest="$(docker buildx imagetools inspect "$img:${{ steps.v.outputs.version }}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            echo "$img:${{ steps.v.outputs.version }}  $digest" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

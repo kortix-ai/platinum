@@ -105,8 +105,12 @@ fn access_lines(drop: &str) -> Vec<String> {
 fn write_access(lines: &[String]) {
     let dir = super::paths::state_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
-    let _ = std::fs::write(dir.join(PTXP_ACCESS_FILE), body);
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    let _ = super::config::write_atomic(&dir.join(PTXP_ACCESS_FILE), body.as_bytes(), 0o600);
 }
 
 /// PTXP is only for an org that has it: before a command reads or creates
@@ -119,10 +123,20 @@ pub async fn require_ptxp(ctx: &Ctx) -> anyhow::Result<()> {
     if access_lines("").iter().any(|l| l.split_whitespace().next() == Some(key.as_str())) {
         return Ok(());
     }
-    let me: Value = ctx.client.get("/v1/auth/me").send().await.map_err(|e| match e.status() {
-        Some(401) => anyhow::Error::from(CliError::new("your Platinum key was rejected").hint("ptxp login")),
-        _ => e.into(),
-    })?;
+    // Refused (429/503) is sent again for 8 s, not the default minute: the
+    // first call of every command says "busy" while there is time to read it.
+    let me: Value = ctx
+        .client
+        .get("/v1/auth/me")
+        .retry_refused(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| match e.status() {
+            Some(401) => anyhow::Error::from(
+                CliError::new("your Platinum key was rejected").hint("ptxp login"),
+            ),
+            _ => e.into(),
+        })?;
     let mut lines = access_lines(&key);
     if !ptxp_enabled(&me) {
         write_access(&lines);

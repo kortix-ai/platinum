@@ -1,0 +1,215 @@
+/* The claim page: the credit is a struck bar of platinum. Scoped under .pt-claim.
+ * Dark only, like the sign-in screen. Sharp edges (.landing-root forces radius 0).
+ * The metal is layered CSS: the banding, the brushing, one specular that follows the
+ * pointer (--mx/--my from claim-bar.tsx), a slow sheen on phones, an engraved inner
+ * frame. Type on the bar is letterpress: dark ink with a light lower edge. */
+
+.landing-root.pt-claim {
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  background: #0b0b0d;
+  color: #f4f4f7;
+}
+.pt-claim-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 24px 32px 0;
+  flex-shrink: 0;
+}
+.pt-claim-main {
+  flex: 1 0 auto;
+  display: grid;
+  grid-template-columns: auto minmax(0, 560px);
+  justify-content: center;
+  align-items: center;
+  gap: clamp(56px, 7vw, 104px);
+  padding: 24px 40px 64px;
+}
+
+/* ── the bar ─────────────────────────────────────────────────────────────── */
+.pt-bar-wrap {
+  width: clamp(240px, 26vw, 340px);
+  perspective: 1100px;
+}
+.pt-bar {
+  --mx: 32%;
+  --my: 22%;
+  --rx: 0deg;
+  --ry: 0deg;
+  position: relative;
+  aspect-ratio: 5 / 8;
+  container-type: inline-size;
+  overflow: hidden;
+  transform: rotateX(var(--rx)) rotateY(var(--ry));
+  transition: transform 0.18s ease-out;
+  background:
+    radial-gradient(62% 44% at var(--mx) var(--my), rgba(255, 255, 255, 0.82), rgba(255, 255, 255, 0) 72%),
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.04) 0 1px, rgba(0, 0, 0, 0.035) 1px 2px),
+    linear-gradient(118deg, #7f808b 0%, #d6d7df 16%, #a2a3ad 32%, #f4f5f7 48%, #989aa4 62%, #d2d3da 80%, #777883 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.6),
+    inset 0 0 0 2px rgba(0, 0, 0, 0.16),
+    inset 4px 4px 7px rgba(255, 255, 255, 0.38),
+    inset -4px -4px 8px rgba(0, 0, 0, 0.3),
+    0 44px 70px -28px rgba(0, 0, 0, 0.95),
+    0 14px 28px -8px rgba(0, 0, 0, 0.7);
+}
+/* the brushing: stretched noise, so the lines are uneven the way a real finish is */
+.pt-bar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.5;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='360'%3E%3Cfilter id='b'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.012 0.9' numOctaves='3' seed='7'/%3E%3CfeColorMatrix values='0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 1.4 -0.2'/%3E%3C/filter%3E%3Crect width='360' height='360' filter='url(%23b)'/%3E%3C/svg%3E");
+  background-size: 100% 100%;
+}
+/* a slow sheen, the only motion a phone gets without touching it */
+.pt-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(106deg, transparent 42%, rgba(255, 255, 255, 0.6) 50%, transparent 58%);
+  background-size: 260% 100%;
+  background-position: 140% 0;
+  mix-blend-mode: overlay;
+  animation: pt-bar-sheen 8s ease-in-out 1.2s infinite;
+}
+@keyframes pt-bar-sheen {
+  0%, 62% { background-position: 140% 0; }
+  100% { background-position: -40% 0; }
+}
+.pt-bar-face {
+  position: absolute;
+  inset: 5.5cqw;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border: 1px solid rgba(38, 38, 46, 0.5);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  padding: 8.5cqw 6cqw 6.5cqw;
+  color: #2c2d35;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.75), 0 -1px 1px rgba(0, 0, 0, 0.3);
+}
+.pt-bar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.2cqw;
+  font: 500 4.5cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.26em;
+}
+.pt-bar-brand i {
+  display: block;
+  width: 4.6cqw;
+  height: 4.6cqw;
+  background: currentColor;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+.pt-bar-value {
+  margin: auto 0 0;
+  font: 500 27cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: -0.05em;
+}
+.pt-bar-kind {
+  margin: 3.4cqw 0 auto;
+  font: 500 3.5cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+}
+.pt-bar-element {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: end;
+  width: 100%;
+  gap: 2cqw;
+  padding-top: 4cqw;
+  border-top: 1px solid rgba(38, 38, 46, 0.42);
+  box-shadow: 0 -1px 0 rgba(255, 255, 255, 0);
+  font: 500 3.6cqw/1.2 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.pt-bar-element span:nth-child(2) { font-size: 10cqw; line-height: 1; letter-spacing: -0.02em; text-transform: none; }
+.pt-bar-element span:nth-child(3) { text-align: right; }
+.pt-bar-stamp {
+  position: absolute;
+  left: 50%;
+  top: 70%;
+  padding: 2.4cqw 4.4cqw;
+  border: 0.7cqw solid #5a3fd0;
+  color: #5a3fd0;
+  font: 600 6.4cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.16em;
+  text-shadow: none;
+  text-transform: uppercase;
+  mix-blend-mode: multiply;
+  transform: translate(-50%, -50%) rotate(-7deg);
+  animation: pt-bar-strike 0.2s cubic-bezier(0.2, 0, 0.1, 1) both;
+}
+@keyframes pt-bar-strike {
+  from { opacity: 0; transform: translate(-50%, -50%) rotate(-7deg) scale(1.9); }
+  to { opacity: 0.92; transform: translate(-50%, -50%) rotate(-7deg) scale(1); }
+}
+.pt-bar.is-struck { animation: pt-bar-thud 0.24s ease-out 0.14s; }
+@keyframes pt-bar-thud {
+  0%, 100% { translate: 0 0; }
+  35% { translate: 0 3px; }
+}
+
+/* ── the words ───────────────────────────────────────────────────────────── */
+.pt-claim-copy { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.pt-claim-copy h1 {
+  margin: 0;
+  font: 500 clamp(36px, 4.1vw, 56px)/1.06 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: -0.04em;
+  color: #f4f4f7;
+  white-space: nowrap;
+}
+.pt-claim-sub { margin: 18px 0 0; max-width: 42ch; font-size: 16px; line-height: 1.55; color: #b9b9c4; }
+.pt-claim-steps { display: flex; gap: 20px; list-style: none; padding: 0; margin: 30px 0 0; }
+.pt-claim-steps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 11px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #6c6c77;
+}
+.pt-claim-steps i { width: 7px; height: 7px; border: 1px solid #6c6c77; display: block; }
+.pt-claim-steps li.is-now { color: #f4f4f7; }
+.pt-claim-steps li.is-now i { background: #a78bfa; border-color: #a78bfa; }
+.pt-claim-steps li.is-done { color: #a9a9b4; }
+.pt-claim-steps li.is-done i { background: #a9a9b4; border-color: #a9a9b4; }
+.pt-claim-act { width: 100%; min-height: 104px; margin-top: 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.pt-claim-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.pt-claim-note { font-size: 14px; line-height: 1.5; color: #b9b9c4; margin: 0; max-width: 46ch; }
+.pt-claim-note b { font-weight: 500; color: #f4f4f7; overflow-wrap: anywhere; }
+.pt-claim-title { font-size: 19px; color: #f4f4f7; }
+.pt-claim-whisper { font-size: 12.5px; color: #8a8a95; }
+.pt-claim-fine { margin: 26px 0 0; max-width: 46ch; font-size: 12.5px; line-height: 1.6; color: #8a8a95; }
+
+/* a phone: the bar, then the words, the button in reach of a thumb */
+@media (max-width: 860px) {
+  .pt-claim-top { padding: 18px 20px 0; }
+  .pt-claim-main { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 26px; padding: 18px 22px 36px; }
+  .pt-bar-wrap { width: min(52vw, 214px); }
+  .pt-claim-copy { align-items: center; text-align: center; width: 100%; max-width: 440px; }
+  .pt-claim-copy h1 { font-size: min(8.3vw, 44px); }
+  .pt-claim-sub { font-size: 15px; margin-top: 12px; }
+  .pt-claim-steps { margin-top: 20px; gap: 16px; }
+  .pt-claim-steps li { font-size: 10px; letter-spacing: 0.12em; }
+  .pt-claim-act { align-items: center; min-height: 56px; margin-top: 16px; }
+  .pt-claim-row { justify-content: center; width: 100%; }
+  .pt-claim-row > * { flex: 1 1 0; text-align: center; justify-content: center; }
+  .pt-claim-fine { margin-top: 18px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pt-bar { transition: none; }
+  .pt-bar::after, .pt-bar.is-struck, .pt-bar-stamp { animation: none; }
+  .pt-bar-stamp { opacity: 0.92; }
+}

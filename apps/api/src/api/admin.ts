@@ -29,6 +29,7 @@ import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
+import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
@@ -46,9 +47,12 @@ import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
+import { adminReadDb } from '../adminReadDb';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
+import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArchiveMemory } from '../archiveMemoryDrop';
+import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
@@ -77,7 +81,15 @@ const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_pro
 const ANALYTICS_TTL_MS = 60_000;
 // Display-only fleet counts/history may lag by ten seconds. Live host health,
 // placement limits and regional authentication are always evaluated per request.
-const CAPACITY_HISTORY_TTL_MS = 10_000;
+const CAPACITY_HISTORY_TTL_MS = 60_000;
+/** Past the TTL, serve the last value and refresh in the background for this long (analyticsCache.ts). */
+const CAPACITY_HISTORY_STALE_MS = 30 * 60_000;
+/** top-orgs.json scans every sandbox twice (prod 2026-11-03: past the 30 s statement timeout). */
+const TOP_ORGS_TTL_MS = 5 * 60_000;
+/** capacity-plan.json: fresh for a minute, served stale up to 15 min while it refreshes. */
+const CAPACITY_PLAN_TTL_MS = 60_000;
+const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
+const TOP_ORGS_STALE_MS = 60 * 60_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -574,7 +586,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // several admins may hold that tab at once. Recomputing a GROUP BY over a
     // day of billing_events per poll, per tab, is work the product never asked
     // for — see analyticsCache.ts. Keyed on `hours`, its only input.
-    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => db.execute(sql`
+    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => adminReadDb().execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
@@ -1480,6 +1492,37 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // Capacity PLAN — the demand side next to /capacity.json's supply side: every
+  // active org's tier, cap and 7-day use, the sum of the caps sold against the
+  // hosts that exist, and how many hosts of which shape to buy (capacityPlan.ts).
+  // Computed live from this region's capacity_samples; ?regions=all asks every
+  // region, because org pools are enforced and planned per region.
+  .get('/capacity-plan.json', async (c) => {
+    const [plans, peers] = await Promise.all([
+      // Served from the analytics cache, refreshed behind the request: the
+      // plan reads 7 days of capacity_samples and an hour of pool_exceeded
+      // audits, and prod answered it in 1.1 s p50, 4.6 s p90 (2026-11-03, 3 h)
+      // on an admin tab that polls it. The planner tick recomputes the same
+      // plan every 5 min anyway (capacitySampler.ts).
+      cachedAnalytics('admin:capacity-plan', CAPACITY_PLAN_TTL_MS, () => loadCapacityPlans(adminReadDb()), { staleMs: CAPACITY_PLAN_STALE_MS }),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, (body: any) => {
+            if (!Array.isArray(body?.plans) || !body.plans.every((p: any) => p && typeof p.region === 'string' && Array.isArray(p.pools) && Array.isArray(p.orgs))) {
+              throw new Error('invalid regional capacity plan');
+            }
+            return body.plans;
+          })
+        : Promise.resolve([]),
+    ]);
+    const seen = new Set(plans.map((p) => p.region));
+    const merged = [...plans];
+    for (const r of peers) if (r.ok) for (const p of r.rows as any[]) if (!seen.has(p.region)) { seen.add(p.region); merged.push(p); }
+    return c.json({
+      plans: merged,
+      unavailableRegions: peers.filter((r) => !r.ok).map((r) => ({ region: r.region, error: r.error ?? 'unknown' })),
+    });
+  })
+
   // Capacity dashboard — cluster aggregates + per-host utilization + recent
   // "no capacity" rejections + a 24-h trend of created sandboxes. The
   // recommendation field is what the operator looks at first: 🟢 / 🟡 / 🔴 +
@@ -1514,16 +1557,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE h.state != 'lost'
          ORDER BY h.ram_allocated_mb::float / NULLIF(h.ram_total_mb, 0) DESC NULLS LAST
       `),
-      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT state, count(*)::int AS n
           FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          GROUP BY state
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
-      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT created_at, org_id, resource_id, ip,
                metadata->'excluded_hosts' AS excluded_hosts,
                metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
@@ -1532,17 +1575,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND created_at > NOW() - INTERVAL '1 hour'
          ORDER BY created_at DESC, id DESC
          LIMIT 51
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
-      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT date_trunc('hour', created_at) AS hour, count(*)::int AS n
           FROM sandboxes
          WHERE org_id != 'org_pool_warm_internal'
            AND created_at > NOW() - INTERVAL '24 hours'
          GROUP BY 1
          ORDER BY 1
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Warm-pool fill rate.
       db.execute(sql`
         SELECT count(*)::int AS n
@@ -1722,7 +1765,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so
   // summing them must never be presented as physically reclaimable disk.
   .get('/top-orgs.json', async (c) => {
-    const rows = await db.execute(sql`
+    const rows = await cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(sql`
       WITH sandbox_activity AS (
         SELECT s.org_id,
                COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')      ::int AS running,
@@ -1835,7 +1878,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN region_breakdown r ON r.org_id = COALESCE(s.org_id, t.org_id)
        ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
        LIMIT 100
-    `);
+    `), { staleMs: TOP_ORGS_STALE_MS });
     // Fold the raw per-datacenter running counts up to the public region a user
     // sees (sandboxes.region stores a DC code like nl-ams; publicRegionForDatacenter
     // maps it to eu-west). Summing per public region keeps the strip honest when a
@@ -2646,6 +2689,77 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       done.status === 'done' ? 200 : 502);
   })
 
+  // PUT /internal/admin/vol/mounts/:id/rpo {target_s: seconds | -1 | null}
+  // (vol/rpoOverride.ts): override one live mount's bounded RPO now, without a
+  // restart. -1 turns it off for that mount (no throttle; unsaved data is then
+  // unbounded), null goes back to the configured target. Kept for the mount's
+  // next open. Answers the target sent to the host and its command id.
+  .put('/vol/mounts/:id/rpo', async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const target = (raw as { target_s?: unknown })?.target_s;
+    const { validRpoOverride, setMountRpoOverride, RPO_OVERRIDE_MIN_S, RPO_OVERRIDE_MAX_S } = await import('../vol/rpoOverride');
+    if (target === undefined || !validRpoOverride(target)) {
+      return c.json({ error: `target_s: seconds (${RPO_OVERRIDE_MIN_S}..${RPO_OVERRIDE_MAX_S}), -1 (off) or null (the configured target)`, code: 'bad_request' }, 400);
+    }
+    const res = await setMountRpoOverride(c.req.param('id'), target);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.code === 'not_found' ? 404 : 409);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: auth?.orgId ?? null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.rpo_override', resourceType: 'volume_mount', resourceId: res.mountId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { target_s: target, effective_s: res.target, host_id: res.hostId, command_id: res.commandId, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
+  })
+
+  // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
+  // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
+  // volume to format 2. A host writes recipes and packs for the head image and
+  // verifies every block byte for byte; the control plane then flips vol_format
+  // in one guarded statement (head unchanged, no mount). Idempotent: a converted
+  // volume answers state=converted, a running conversion is joined, a verified
+  // one that was never flipped is flipped. wait returns the host's result (with
+  // the flip's outcome in volume.vol_format). A mounted volume, a root disk
+  // (unless allow_root) and a head not yet durable are refused.
+  .post('/vol/convert', async (c) => {
+    const body = z.object({
+      volume: z.string().min(1).max(128), org_id: z.string().min(1).max(64).optional(), host_id: z.string().min(1).max(64).optional(),
+      wait: z.boolean().default(false), verify_only: z.boolean().default(false), allow_root: z.boolean().default(false),
+      batch_blocks: z.number().int().min(1).max(4096).optional(), parallel: z.number().int().min(1).max(8).optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const auth = c.get('auth');
+    const orgId = body.data.org_id ?? auth?.orgId;
+    if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
+    const { resolveVolume } = await import('../vol/service');
+    const vol = await resolveVolume(orgId, body.data.volume);
+    if (!vol) return c.json({ error: 'volume not found', code: 'not_found' }, 404);
+    const cv = await import('../vol/convert');
+    const started = await cv.startConversion(vol, {
+      hostId: body.data.host_id ?? null, verifyOnly: body.data.verify_only, allowRoot: body.data.allow_root,
+      batchBlocks: body.data.batch_blocks, parallel: body.data.parallel,
+    });
+    if (!started.ok) return c.json({ error: started.refusal.error, code: started.refusal.code }, started.refusal.status);
+    if (started.state === 'converted' || started.state === 'flipped') {
+      return c.json({ state: started.state, vol_format: started.volFormat, volume_id: vol.id });
+    }
+    await auditRaw({
+      orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.convert.request', resourceType: 'volume', resourceId: vol.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { host_id: started.hostId, command_id: started.commandId, commit_id: started.commitId, verify_only: body.data.verify_only, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    const base = { volume_id: vol.id, command_id: started.commandId, host_id: started.hostId, commit_id: started.commitId };
+    if (!body.data.wait) return c.json({ ...base, state: started.state }, 202);
+    const { waitForCommand } = await import('./_helpers');
+    const done = await waitForCommand(started.commandId, 600_000);
+    if (!done) return c.json({ ...base, state: 'running' }, 202);
+    // The completion flipped the volume (or did not) before it answered us.
+    const { volumes } = await import('../db/schema');
+    const [after] = await db.select({ f: volumes.volFormat, head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+    return c.json({ ...base, state: done.status, vol_format: Number(after?.f ?? 1), head_commit_id: after?.head ?? null,
+      ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null }, done.status === 'done' ? 200 : 502);
+  })
+
   .get('/vol/legacy', async (c) => {
     const { legacyVolumeInventory } = await import('../vol/service');
     return c.json({ legacy: await legacyVolumeInventory() });
@@ -3438,6 +3552,98 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // answers the refusal rather than a plan.
   .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
   .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
+
+  // POST /internal/admin/archive-memory/drop      body: { dryRun?: true, limit?: 50 }
+  // One archive memory drop pass by hand (archiveMemoryDrop.ts), the same pass
+  // the 10-minute loop runs. dryRun defaults TRUE; flags.archive_drop_memory
+  // and the fleet gate still apply, so with the flag off this answers the
+  // refusal rather than a plan.
+  .post('/archive-memory/drop', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().max(1000).optional() });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    let res: Awaited<ReturnType<typeof dropArchivedMemory>>;
+    // The request pool: dbControl is reserved for the timer-driven loops.
+    try { res = await dropArchivedMemory({ dryRun: body.dryRun, limit: body.limit, q: db }); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'archive memory drop failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.archive_memory_dropped', resourceType: 'sandbox', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, ...res, tib: +(res.bytes / 1024 ** 4).toFixed(3) });
+  })
+
+  // POST /internal/admin/archive-memory/restore   body: { dryRun?: true, ids?: [...], limit?: 100, maxAgeDays?: 7 }
+  // The undo: put dropped memory keys back (restoreDroppedArchiveMemory) while
+  // their chunks still exist. Refuses while flags.archive_drop_memory is on.
+  .post('/archive-memory/restore', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({
+      dryRun: z.boolean().default(true),
+      ids: z.array(z.string().min(1).max(64)).max(1000).optional(),
+      limit: z.number().int().positive().max(1000).optional(),
+      maxAgeDays: z.number().min(0).max(ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS).optional(),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    const res = await restoreDroppedArchiveMemory({ ...body, q: db });
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.archive_memory_restored', resourceType: 'sandbox', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: res.refused ? 'error' : 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, ...res }, res.refused ? 409 : 200);
+  })
+
+  // POST /internal/admin/storage-leaks/reap
+  //   body: { reaper, dryRun?: true, maxObjects?: 200, budgetMs?: 60000 }
+  // The operator's handle on the storage-leak reapers (storageLeakReap.ts),
+  // which the hourly storage-reclaim loop runs by their mode knobs. dryRun
+  // defaults TRUE and works whatever the knob says (it deletes nothing). An
+  // apply needs that reaper's knob to be 'apply' already, and is capped at
+  // storage.leak_reap_max_objects_per_pass. A listing reaper walks from the top
+  // of its prefix and keeps no cursor, so this never moves the loop's place.
+  .post('/storage-leaks/reap', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const names = Object.keys(LEAK_REAPERS) as [LeakReaper, ...LeakReaper[]];
+    const Body = z.object({
+      reaper: z.enum(names),
+      dryRun: z.boolean().default(true),
+      maxObjects: z.number().int().positive().optional(),
+      budgetMs: z.number().int().positive().max(10 * 60_000).default(60_000),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
+    const knob = reapMode(LEAK_MODE_KEY[body.reaper]);
+    if (!body.dryRun && knob !== 'apply') {
+      return c.json({ error: `${LEAK_MODE_KEY[body.reaper]} is '${knob}': set it to 'apply' before an apply run` }, 409);
+    }
+    const cap = Math.max(1, Math.floor(cfgNumber(K.LEAK_REAP_MAX_OBJECTS_PER_PASS)));
+    const maxObjects = Math.min(body.maxObjects ?? cap, cap);
+    let res: Awaited<ReturnType<(typeof LEAK_REAPERS)[LeakReaper]>>;
+    try {
+      res = await (LEAK_REAPERS[body.reaper] as any)({
+        mode: body.dryRun ? 'dry_run' : 'apply', maxObjects, budgetMs: body.budgetMs, cursor: 'none',
+      });
+    } catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: `admin.storage_leak_${body.reaper}_reaped`, resourceType: 'storage', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res, samples: res.samples.slice(0, 20) },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, knob, ...res, gib: +(res.bytes / 1024 ** 3).toFixed(3) });
+  })
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup

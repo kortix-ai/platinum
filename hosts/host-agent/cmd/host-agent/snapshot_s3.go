@@ -114,7 +114,15 @@ func snapRefsMissingFromS3(refs SnapRefs) string {
 	return ""
 }
 
-const UnarchiveRefsWireVersion = 1
+// UnarchiveRefsWireVersion (its contract is described above snapRefsMissingFromS3).
+// v2: the reader also restores a DISK-ONLY generation (SnapRefs.DiskOnly): the
+// control plane dropped an old archive's memory image (flags.archive_drop_memory,
+// apps/api/src/archiveMemoryDrop.ts), so the unarchive materializes the rootfs
+// and the stop metadata only, and the start cold-boots the disk. The control
+// plane drops no memory reference until every host advertises 2: a v1 host
+// handed disk-only refs falls back to the tarball, and a row whose tarball was
+// already reaped would have nothing that host could restore it from.
+const UnarchiveRefsWireVersion = 2
 
 type SnapRefs struct {
 	RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
@@ -129,6 +137,25 @@ type SnapRefs struct {
 	DescriptorETag    string `json:"descriptorETag,omitempty"`
 	Generation        string `json:"generation,omitempty"`
 	CaptureToken      string `json:"captureToken,omitempty"`
+	// DiskOnly: this generation's memory image was dropped on purpose (an old
+	// archive, flags.archive_drop_memory) and MemManifestKey/MemSizeBytes are
+	// empty. A restore materializes the rootfs and the sidecar's stop metadata,
+	// rewrites the stop-meta as a disk-only stop, and never reads the memory
+	// manifest the immutable descriptor still names: the start cold-boots the
+	// disk. Explicit rather than inferred from an empty memory key, so refs that
+	// merely LOST their memory pointer are still refused as incomplete.
+	DiskOnly bool `json:"diskOnly,omitempty"`
+	// The box's shape for that cold boot, from the unarchive payload. Used only
+	// where the archived stop-meta lacks it (an older agent wrote it). Never on
+	// the wire inside snapRefs.
+	coldBoot diskOnlyShape
+}
+
+// diskOnlyShape is what a cold boot needs that a memory image used to carry.
+type diskOnlyShape struct {
+	Cpu   int
+	RamMb int
+	Cid   uint32
 }
 
 const resumeDescriptorVersion = 2
@@ -189,6 +216,30 @@ var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 // shares the guest has mounted (vol_share.go): without it a cross-host resume
 // could not tell that a share the image holds is no longer served (VolCapability 11).
 var optionalSidecarFileNames = []string{volMetaFile, volShareSnapFile}
+
+// hotSidecarFileName is Cloud Hypervisor's wake-up page list (patch 0008): the
+// guest-physical pages its last on-demand restore served first, written beside
+// memory-ranges by the next snapshot (at most 65,536 pages, 512 KiB). A local
+// resume has it; a resume through CAS lost it, because the sidecar did not
+// carry it, so every remote restore warmed every data byte of the image (2.4 GB
+// for an 8 GiB guest on the bench twin) and CH had no wake-up set to replay.
+const hotSidecarFileName = "memory-hot"
+
+// sidecarCarriesHotPages reports whether the uploader packs memory-hot into the
+// sidecar. Readers accept it unconditionally; the writer waits for
+// PT_SIDECAR_MEMORY_HOT=1 because an older host refuses a sidecar with an entry
+// it does not know, so the flag goes on only once every host runs this reader.
+func sidecarCarriesHotPages() bool { return os.Getenv("PT_SIDECAR_MEMORY_HOT") == "1" }
+
+// sidecarNames lists the stop-snap files the uploader packs, in order: the
+// required trio, then the optional ones, then memory-hot when enabled.
+func sidecarNames() []string {
+	names := append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...)
+	if sidecarCarriesHotPages() {
+		names = append(names, hotSidecarFileName)
+	}
+	return names
+}
 
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever
@@ -296,7 +347,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	sidecarBuf := &bytes.Buffer{}
 	tw := tar.NewWriter(sidecarBuf)
 	var nIncluded int
-	for i, name := range append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...) {
+	for i, name := range sidecarNames() {
 		optional := i >= len(sidecarFileNames)
 		p := filepath.Join(jailDir, "stop-snap", name)
 		data, rerr := os.ReadFile(p)
@@ -434,7 +485,9 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	timing.setLogicalBytes("memory", refs.MemSizeBytes)
 	timing.setLogicalBytes("sidecar", refs.SidecarSizeBytes)
 	defer func() { timing.emit(retErr) }()
-	if err := validateImmutableResumeRefsEnvelope(sandboxID, refs); err != nil {
+	// A disk-only generation (SnapRefs.DiskOnly) has its own envelope: rootfs,
+	// sidecar and descriptor pinned as strictly, the memory pointer absent.
+	if err := validateResumeRefsEnvelope(sandboxID, refs); err != nil {
 		timing.markFailurePhase("descriptor_preflight")
 		return err
 	}
@@ -449,7 +502,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 			return fmt.Errorf("recover prior snapshot publication: %w", err)
 		}
-		if stopSnapshotMatchesRefs(jailDir, refs) {
+		if localSnapshotMatchesRefs(jailDir, refs) {
 			warmOneSnapshot(filepath.Join(jailDir, "stop-snap"))
 			return nil
 		}
@@ -460,7 +513,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 			unlock()
 			return fmt.Errorf("recover prior snapshot publication: %w", err)
 		}
-		if stopSnapshotMatchesRefs(jailDir, refs) {
+		if localSnapshotMatchesRefs(jailDir, refs) {
 			warmOneSnapshot(filepath.Join(jailDir, "stop-snap"))
 			unlock()
 			return nil
@@ -536,6 +589,15 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 			return fmt.Errorf("sidecar untar: %w", err)
 		}
 	}
+	// A disk-only generation: the sidecar above is the full stop's (validated
+	// as one), but its memory image is gone. Keep only its stop metadata, as a
+	// disk-only stop, so the start cold-boots the disk and nothing on this host
+	// claims a RAM image it does not have.
+	if refs.DiskOnly {
+		if err := downgradeSidecarToDiskOnly(snapDir, refs.coldBoot); err != nil {
+			return fmt.Errorf("disk-only sidecar: %w", err)
+		}
+	}
 	timing.begin("") // rootfs and memory phases below overlap.
 
 	// 2. Rootfs + memory in parallel (independent CAS objects; the
@@ -555,6 +617,13 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		pending++
 		go func() {
 			phaseAt := time.Now()
+			// Same host, evicted stop-snap: the disk is still in the jail
+			// (stopsnap_rootfs_reuse.go). Only memory goes through CAS then.
+			if ok, took := reuseEvictedRootfsTimed(sandboxID, jailDir, refs, filepath.Join(candidateDir, "rootfs.ext4"), rootfsManifestSHA, background); ok {
+				rootfsStats = cas.MaterializeStats{Outcome: "local_reflink", WallMS: took.Milliseconds()}
+				errs <- ferr{name: "rootfs", materializeMS: time.Since(phaseAt).Milliseconds()}
+				return
+			}
 			err := casMat.MaterializeWith(snapshotLabels(ctx, chunkclass.SnapRootfs, refs), cas.MaterializeRequest{
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
@@ -590,7 +659,22 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				// Runs inside this goroutine so it overlaps with the rootfs
 				// materialize alongside it.
 				prefaultAt := time.Now()
-				warmOneSnapshot(snapDir)
+				if !background && fetchedHotPlan(snapDir) {
+					// A foreground fetch is followed at once by the resume, and
+					// this warm is on its critical path: the memory side
+					// (materialize + full warm, ~357 + ~390 ms on the bench
+					// twin) outlasted the rootfs materialize (~550 ms) beside
+					// it. With the guest's wake-up pages in hand (memory-hot,
+					// PT_RESUME_SYNC_WARM_HOT) the resume's own sync warm reads
+					// only those (≤256 MiB instead of every data byte), so run
+					// that one here; the resume then finds them resident.
+					// Without memory-hot keep the full sequential read: the
+					// parallel data warm only moved the time into the rootfs
+					// materialize it shares the disk with (twin ABBA, 2026-11-02).
+					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+				} else {
+					warmOneSnapshot(snapDir)
+				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
 			errs <- ferr{name: "memory", err: err, materializeMS: materializeMS, prefaultMS: prefaultMS}
@@ -620,9 +704,15 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		return fmt.Errorf("%s materialize: %w", firstErr.name, firstErr.err)
 	}
 	timing.activePhase = ""
-	if err := validateStagedSnapshot(candidateDir, refs, rootfsManifestSHA, memoryManifestSHA, timing); err != nil {
+	var stagedErr error
+	if refs.DiskOnly {
+		stagedErr = validateStagedDiskOnlySnapshot(candidateDir, refs, rootfsManifestSHA, timing)
+	} else {
+		stagedErr = validateStagedSnapshot(candidateDir, refs, rootfsManifestSHA, memoryManifestSHA, timing)
+	}
+	if stagedErr != nil {
 		timing.markFailurePhase("staged_validation")
-		return fmt.Errorf("staged snapshot validation: %w", err)
+		return fmt.Errorf("staged snapshot validation: %w", stagedErr)
 	}
 	heavyOpsGate.release(background)
 	heavyHeld = false
@@ -638,7 +728,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if snapshotSandboxRunning(sandboxID, jailDir) {
 		return errors.New("refusing to publish a restored snapshot while the sandbox is running")
 	}
-	if stopSnapshotMatchesRefs(jailDir, refs) {
+	if localSnapshotMatchesRefs(jailDir, refs) {
 		return nil
 	}
 	if !allowReplacement && !sameLocalStopSnapshot(observed, observeLocalStopSnapshot(jailDir)) {
@@ -654,10 +744,13 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		return fmt.Errorf("finalize restored snapshot publication: %w", err)
 	}
+	// The record described the rootfs the publication just replaced; the live
+	// stop-snap carries the identity again.
+	_ = os.Remove(evictedStopCapturePath(jailDir))
 
-	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
+	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB disk_only=%t",
 		sandboxID, time.Since(t0).Milliseconds(),
-		refs.RootfsSizeBytes, refs.MemSizeBytes)
+		refs.RootfsSizeBytes, refs.MemSizeBytes, refs.DiskOnly)
 	return nil
 }
 
@@ -668,6 +761,11 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 // remains unaffected because it reads the already-local stop snapshot and never
 // calls this S3 download path.
 func validateImmutableResumeRefsEnvelope(sandboxID string, refs SnapRefs) error {
+	if refs.DiskOnly {
+		// A disk-only generation has no memory image: it must never pass as the
+		// memory resume this envelope vouches for.
+		return errors.New("disk-only refs are not a memory resume snapshot")
+	}
 	if refs.DescriptorKey == "" || refs.DescriptorETag == "" || refs.Generation == "" {
 		return errors.New("cross-host S3 restore requires an immutable resume descriptor")
 	}
@@ -693,6 +791,55 @@ func validateImmutableResumeRefsEnvelope(sandboxID string, refs SnapRefs) error 
 		return errors.New("immutable resume descriptor key is invalid")
 	}
 	return nil
+}
+
+// validateDiskOnlyResumeRefsEnvelope is validateImmutableResumeRefsEnvelope for
+// a generation whose memory image was dropped (SnapRefs.DiskOnly). Everything a
+// cold boot reads is pinned exactly as the full envelope pins it: the
+// descriptor with its etag, the rootfs manifest and the sidecar, all under one
+// generation of this sandbox, with bounded sizes. The memory pointer must be
+// ABSENT: refs that carry one are a contradiction, refused rather than
+// half-used.
+func validateDiskOnlyResumeRefsEnvelope(sandboxID string, refs SnapRefs) error {
+	if !refs.DiskOnly {
+		return errors.New("refs are not marked disk-only")
+	}
+	if refs.MemManifestKey != "" || refs.MemSizeBytes != 0 {
+		return errors.New("disk-only refs must not carry a memory image")
+	}
+	if refs.DescriptorKey == "" || refs.DescriptorETag == "" || refs.Generation == "" {
+		return errors.New("disk-only restore requires an immutable resume descriptor")
+	}
+	if refs.S3Bucket == "" || refs.RootfsManifestKey == "" || refs.SidecarS3Key == "" {
+		return errors.New("disk-only resume descriptor requires bucket, rootfs, and sidecar pointers")
+	}
+	if refs.RootfsSizeBytes <= 0 || refs.RootfsSizeBytes > 256<<30 ||
+		refs.SidecarSizeBytes <= 0 || refs.SidecarSizeBytes > maxResumeSidecarBytes {
+		return errors.New("disk-only resume descriptor object size is invalid")
+	}
+	if !resumeGenerationPattern.MatchString(refs.Generation) {
+		return errors.New("immutable resume generation is invalid")
+	}
+	generationPath := "/generations/" + refs.Generation + "/"
+	sandboxPath := "/vms/" + sandboxID + "/"
+	for _, key := range []string{refs.RootfsManifestKey, refs.SidecarS3Key, refs.DescriptorKey} {
+		if !strings.Contains(key, sandboxPath) || !strings.Contains(key, generationPath) {
+			return errors.New("immutable resume object is outside the sandbox generation")
+		}
+	}
+	if !strings.HasSuffix(refs.DescriptorKey, "/resume-v2.json") {
+		return errors.New("immutable resume descriptor key is invalid")
+	}
+	return nil
+}
+
+// validateResumeRefsEnvelope checks the envelope the refs claim: a memory
+// resume or a disk-only generation. Each validator refuses the other's shape.
+func validateResumeRefsEnvelope(sandboxID string, refs SnapRefs) error {
+	if refs.DiskOnly {
+		return validateDiskOnlyResumeRefsEnvelope(sandboxID, refs)
+	}
+	return validateImmutableResumeRefsEnvelope(sandboxID, refs)
 }
 
 func fetchAndValidateResumeDescriptor(ctx context.Context, sandboxID string, refs SnapRefs) (ResumeDescriptorV2, error) {
@@ -729,10 +876,60 @@ func fetchAndValidateResumeDescriptor(ctx context.Context, sandboxID string, ref
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return descriptor, errors.New("resume descriptor contains trailing data")
 	}
-	if err := validateResumeDescriptor(sandboxID, refs, descriptor); err != nil {
+	validate := validateResumeDescriptor
+	if refs.DiskOnly {
+		validate = validateDiskOnlyResumeDescriptor
+	}
+	if err := validate(sandboxID, refs, descriptor); err != nil {
 		return descriptor, err
 	}
 	return descriptor, nil
+}
+
+// validateDiskOnlyResumeDescriptor is validateResumeDescriptor for a disk-only
+// restore. The descriptor is immutable and still names the memory manifest its
+// generation was captured with; that entry is neither compared (the refs carry
+// no memory pointer, by design) nor read. Every object the restore DOES read is
+// pinned as strictly as the full check pins it.
+func validateDiskOnlyResumeDescriptor(sandboxID string, refs SnapRefs, descriptor ResumeDescriptorV2) error {
+	validSHA := func(value string) bool {
+		if len(value) != sha256.Size*2 || strings.ToLower(value) != value {
+			return false
+		}
+		_, err := hex.DecodeString(value)
+		return err == nil
+	}
+	if descriptor.Version != resumeDescriptorVersion || descriptor.SandboxID != sandboxID || descriptor.Generation == "" || descriptor.Generation != refs.Generation {
+		return errors.New("resume descriptor identity mismatch")
+	}
+	generationPath := "/generations/" + refs.Generation + "/"
+	sandboxPath := "/vms/" + sandboxID + "/"
+	if !resumeGenerationPattern.MatchString(refs.Generation) || refs.DescriptorETag == "" ||
+		!strings.Contains(refs.DescriptorKey, sandboxPath) || !strings.Contains(refs.DescriptorKey, generationPath) || !strings.HasSuffix(refs.DescriptorKey, "/resume-v2.json") ||
+		!strings.Contains(refs.RootfsManifestKey, sandboxPath) || !strings.Contains(refs.RootfsManifestKey, generationPath) ||
+		!strings.Contains(refs.SidecarS3Key, sandboxPath) || !strings.Contains(refs.SidecarS3Key, generationPath) {
+		return errors.New("resume descriptor storage identity mismatch")
+	}
+	if descriptor.CreatedAt.IsZero() || descriptor.CreatedAt.After(time.Now().UTC().Add(5*time.Minute)) {
+		return errors.New("resume descriptor creation time is invalid")
+	}
+	if descriptor.S3Bucket != refsBucket(refs) {
+		return errors.New("resume descriptor bucket mismatch")
+	}
+	if descriptor.Rootfs.ManifestKey != refs.RootfsManifestKey || descriptor.Rootfs.LogicalSize != refs.RootfsSizeBytes ||
+		descriptor.Sidecar.Key != refs.SidecarS3Key || descriptor.Sidecar.Size != refs.SidecarSizeBytes {
+		return errors.New("resume descriptor object pointer mismatch")
+	}
+	if descriptor.Rootfs.ChunkSize <= 0 || descriptor.Rootfs.ChunkSize > 16<<20 || !validSHA(descriptor.Rootfs.ManifestSHA256) {
+		return errors.New("resume descriptor manifest identity is invalid")
+	}
+	if descriptor.Rootfs.LogicalSize <= 0 || descriptor.Rootfs.LogicalSize > 256<<30 {
+		return errors.New("resume descriptor logical size is invalid")
+	}
+	if descriptor.Sidecar.Key == "" || descriptor.Sidecar.Size <= 0 || descriptor.Sidecar.Size > maxResumeSidecarBytes || !validSHA(descriptor.Sidecar.SHA256) {
+		return errors.New("resume descriptor sidecar identity is invalid")
+	}
+	return nil
 }
 
 func validateResumeDescriptor(sandboxID string, refs SnapRefs, descriptor ResumeDescriptorV2) error {
@@ -823,6 +1020,7 @@ func untarBytesInto(body []byte, destDir string) error {
 	for _, name := range optionalSidecarFileNames {
 		allowed[name] = struct{}{}
 	}
+	allowed[hotSidecarFileName] = struct{}{} // accepted whether or not this host writes it
 	seen := make(map[string]struct{}, len(sidecarFileNames))
 	for {
 		hdr, err := tr.Next()

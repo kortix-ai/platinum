@@ -1,0 +1,70 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "restart-scan-index",
+ "pr": 2633,
+ "commit": "06cb2c6e3502ce3fe591ccca48b5aff4fe98081c",
+ "claim": "The reconciler's restart pass reads a partial index of running restarts instead of seq-scanning every sandbox row (and its metadata TOAST) on each tick.",
+ "metrics": [
+  {
+   "name": "prod: advanceRestarts statement (EXPLAIN ANALYZE, read-only)",
+   "unit": "ms",
+   "before": 1904,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T10:5xZ",
+   "source": "pt-cp psql read-only: Seq Scan on sandboxes, 235,645 rows removed by filter, 0 rows, shared hit=60,913 read=45,261; ~10 s per run in pg_stat_activity under load"
+  },
+  {
+   "name": "prod: share of 1 s pg_stat_activity samples touching sandboxes that were this statement",
+   "unit": "count",
+   "before": 48,
+   "n": 63,
+   "where": "prod",
+   "window": "2026-11-04T10:5xZ",
+   "source": "pt-cp pg_stat_activity sampled 60x at 0.3 s intervals (read-only); runs lasted up to 11.3 s"
+  },
+  {
+   "name": "prod: sandboxes disk read rate (heap + TOAST)",
+   "unit": "MiB/s",
+   "before": 25.3,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T10:4xZ, 30 s",
+   "source": "pg_statio_user_tables delta over 30 s (read-only): heap 19.77 + toast 5.52 MiB/s of 45.03 MiB/s total for the database"
+  }
+ ],
+ "tests": [
+  {
+   "id": "stallReadIndexes.int.test.ts: the restart pass finds running restarts in sandboxes_restart_active_idx, not the heap",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration: 4/5 pass, this case fails (no sandboxes_restart_active_idx in the plan)"
+  },
+  {
+   "id": "src/db/lint-migrations.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "17/17: CONCURRENTLY outside a transaction, idempotent, expand-only"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "06cb2c6e3502ce3fe591ccca48b5aff4fe98081c",
+   "result": "pass",
+   "detail": "stallReadIndexes 5/5 (4/5 on main), migration lint 17/17",
+   "source": "local run-int.sh (postgres:16) + bun test"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod plan, time and sandboxes read rate with the index",
+   "why": "the index exists only after the deploy applies the migration; EXPLAIN ANALYZE and pg_statio read-only on prod then"
+  }
+ ],
+ "rollback": "DROP INDEX CONCURRENTLY sandboxes_restart_active_idx: the pass goes back to the seq scan."
+}

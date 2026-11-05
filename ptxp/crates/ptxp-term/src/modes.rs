@@ -60,7 +60,7 @@ impl State {
     /// stops sending mouse, focus and theme reports nobody reads, and the
     /// mouse selects text again). The screen is not touched.
     pub fn quiet(&self) -> State {
-        State { mouse: 0, focus: false, theme: false, ..self.clone() }
+        State { mouse: 0, encoding: 0, focus: false, theme: false, ..self.clone() }
     }
 
     /// A report or a key encoding the program asked for is on (mouse, focus,

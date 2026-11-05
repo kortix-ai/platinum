@@ -279,8 +279,19 @@ function idlePhrase(minutes: number, approx = false): string {
     : 'auto-stop disabled (stopped only by the platform idle cap, ~7d fully idle)';
 }
 
+/** How many array elements and object keys the SDK walks in ONE tool call
+ *  before it refuses the call (GHSA-46jr-4wx8-v453). Field schemas bound each
+ *  value, but a schema such as the env map's "≤ 64 keys" refine only runs after
+ *  zod has walked every key, so a request inside the body cap could still make
+ *  the server validate millions of entries. The largest legitimate input is a
+ *  few hundred (≤ 100 delete ids, ≤ 64 cidrs, ≤ 64 env vars, small maps). */
+export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
+
 export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpServer {
-  const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
+  const server = new McpServer(
+    { name: 'platinum-mcp', version: VERSION },
+    { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
+  );
   const defaults = new DefaultSandboxManager(client, {
     template: opts.defaultTemplate,
     autoStopMinutes: opts.autoStopMinutes,
@@ -393,13 +404,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           + `create a fresh sandbox with sandbox_create and continue there.`);
         let st;
         try { st = await sbx.refresh(); } catch (refreshErr) { throw resumeFailed(refreshErr); }
-        const down = st.state === 'stopped' || st.state === 'archived';
+        // stopping/archiving are on their way down: let them settle, then start.
+        const settling = st.state === 'stopping' || st.state === 'archiving';
+        const down = settling || st.state === 'stopped' || st.state === 'archived';
         if (down && !allowStart) {
           throw new Error(`Sandbox ${id} is stopped. Read tools do not start sandboxes `
             + `(read-only). Start it by running a command (run_command/run_code), then retry the read.`);
         }
         try {
           if (down) {
+            if (settling) {
+              // Waiting for running would never succeed: the box is heading to
+              // stopped/archived. Wait for that, then bring it back up.
+              await sbx.waitState(st.state === 'stopping' ? 'stopped' : 'archived', { timeoutMs: 60_000 });
+            }
             // Genuinely down — start it (unarchives if needed).
             await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
           } else if (st.state !== 'running') {

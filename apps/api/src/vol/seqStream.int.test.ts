@@ -338,3 +338,235 @@ dbTest('a hand-over records its receivers\' hand-over mark with its rows, at the
   await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'mk', ops: [put(8, 'm/g', 'g')] }, [{ id: rb, volumeId: id, epoch: 2 }]);
   expect(await mark(rb)).toBe(7);
 }, 30_000);
+
+// One round trip (sequenceFresh): taken only when its plan is known up front,
+// and then exactly the full path's decision.
+
+dbTest('one round trip decides exactly what the full path does, and only when nothing could race', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  // Twin volumes take the same hand-overs: X with the pump's hint (one round
+  // trip when it can), Y without (always the full path).
+  const X = await volume();
+  const Y = await volume();
+  // Each writer keeps mostly to its own folders; both write in s (one's
+  // folder made there, the other's files in it) and now and then in the other's.
+  const mine = {
+    a: { dirs: ['a', 'a/b', 's'], files: ['a/b/c', 'a/b/h', 'a/d', 's/x'] },
+    b: { dirs: ['e', 'e/f', 's'], files: ['e/f/g', 'e/h', 's/z'] },
+  };
+  const vids: string[] = [];
+  const cs = { a: 0, b: 0 };
+  let seed = 7;
+  const rnd = (k: number) => { // mulberry32
+    let t = (seed += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) % k;
+  };
+  const newest = async (vol: string, p: string) =>
+    (await pg`SELECT vid FROM volume_drive_log WHERE volume_id = ${vol} AND NOT contested AND path = ${p} ORDER BY seq DESC LIMIT 1`)[0]?.vid ?? '';
+  let oneTrip = 0, full = 0;
+  let prev: { w: 'a' | 'b'; ops: any[] } | null = null;
+  for (let step = 0; step < 160; step++) {
+    let w: 'a' | 'b';
+    let ops: any[];
+    if (prev && rnd(8) === 0) {
+      ({ w, ops } = prev); // a resend after a lost answer
+    } else {
+      w = rnd(4) === 0 ? 'b' : 'a';
+      ops = [];
+      for (let k = 1 + rnd(3); k > 0; k--) {
+        const from = rnd(10) === 0 ? mine[w === 'a' ? 'b' : 'a'] : mine[w];
+        const kind = ['put', 'put', 'put', 'mkdir', 'del', 'rmdir'][rnd(6)];
+        const set = kind === 'mkdir' || kind === 'rmdir' ? from.dirs : from.files;
+        const p = set[rnd(set.length)];
+        const pick = rnd(10);
+        const base = pick < 6 ? await newest(X.id, p) : pick < 8 || !vids.length ? '' : vids[rnd(vids.length)];
+        const unknown = rnd(12) === 0;
+        const v = vid();
+        vids.push(v);
+        const o: any = kind === 'put' ? put(++cs[w], p, `${w}${step}`, unknown ? '' : base, v)
+          : kind === 'mkdir' ? { clientSeq: ++cs[w], path: p, op: 'mkdir', vid: v, baseVid: unknown ? '' : base, size: 0, mode: 0o40755, uid: 0, gid: 0, mtimeNs: '1' }
+          : { clientSeq: ++cs[w], path: p, op: kind, baseVid: unknown || !base ? '' : base, ...(unknown || !base ? { baseUnknown: true } : {}) };
+        if (unknown && kind !== 'del' && kind !== 'rmdir') o.baseUnknown = true;
+        ops.push(o);
+      }
+      prev = { w, ops };
+    }
+    const send = async (v: typeof X, hint: boolean) => {
+      const [host, me, other] = w === 'a' ? [hostA, v.ra, v.rb] : [hostB, v.rb, v.ra];
+      return sequenceStream(host, { replicaId: me, epoch: 1, boot: 'd', ops }, [{ id: other, volumeId: v.id, epoch: 1 }],
+        hint ? { volumeId: v.id, orgId: ORG } : undefined);
+    };
+    const rx = await send(X, true);
+    const ry = await send(Y, false);
+    if (rx.kind !== 'ok' || ry.kind !== 'ok') throw new Error(JSON.stringify([rx, ry]));
+    rx.oneTrip ? oneTrip++ : full++;
+    expect(ry.oneTrip).toBeUndefined();
+    const shape = (r: typeof rx) => [r.acks, r.prev, r.last, r.fresh.map((e) => [e.seq, e.path, e.op, e.vid, e.baseVid, e.data ?? null])];
+    expect(shape(rx)).toEqual(shape(ry));
+    if (rx.oneTrip) expect(rx.acks.every((a) => !a.contested)).toBe(true);
+  }
+  const role = (v: typeof X, m: string) => (m === v.ra ? 'a' : m === v.rb ? 'b' : m);
+  const all = async (v: typeof X) => (await rows(v.id)).map((r: any) => [r.seq, r.path, r.op, r.vid, r.base_vid, r.contested, role(v, r.mount_id)]);
+  expect(await all(X)).toEqual(await all(Y));
+  const marks = async (v: typeof X) => (await pg`SELECT drive_log_read_seq::int AS s FROM volume_node_replicas WHERE id IN (${v.ra}, ${v.rb}) ORDER BY id = ${v.ra}`).map((r: any) => r.s);
+  expect(await marks(X)).toEqual(await marks(Y));
+  // Both ways were taken, and the plain case (one writer, no race) is the fast one.
+  expect(oneTrip).toBeGreaterThan(40);
+  expect(full).toBeGreaterThan(20);
+}, 120_000);
+
+dbTest('one round trip is fenced and refused like the full path, and writes nothing then', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra, rb } = await volume();
+  const known = { volumeId: id, orgId: ORG };
+  const send = (host: string, epoch: number, k = known) => sequenceStream(host, { replicaId: ra, epoch, boot: 'f', ops: [put(1, 'a', 'x')] }, [{ id: rb, volumeId: id, epoch: 1 }], k);
+  await pg`UPDATE volume_node_replicas SET epoch = 2 WHERE id = ${ra}`;
+  expect((await send(hostA, 1)).kind).toBe('fenced'); // a stale epoch
+  expect(((await send(hostB, 2)) as any).reply.status).toBe(403); // another host's replica
+  await pg`UPDATE hosts SET vol_v = ${VOL_V_REPLICA_SYNC} WHERE id = ${hostA}`;
+  try {
+    expect(((await send(hostA, 2)) as any).reply.body.code).toBe('stream_off');
+  } finally {
+    await pg`UPDATE hosts SET vol_v = ${VOL_V_SEQ_STREAM} WHERE id = ${hostA}`;
+  }
+  await pg`UPDATE volumes SET sync_mode = 'manual' WHERE id = ${id}`;
+  try {
+    expect(((await send(hostA, 2)) as any).reply.body.code).toBe('not_drive_writer');
+  } finally {
+    await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${id}`;
+  }
+  await pg`UPDATE volume_node_replicas SET closed_at = now(), state = 'closed' WHERE id = ${ra}`;
+  expect((await send(hostA, 2)).kind).toBe('fenced');
+  expect(await rows(id)).toHaveLength(0);
+  expect((await pg`SELECT drive_log_read_seq FROM volume_node_replicas WHERE id = ${rb}`)[0].drive_log_read_seq).toBeNull();
+  // A hint naming another volume or org never writes by it: the full path
+  // sequences the hand-over on the replica's own volume.
+  const other = await volume();
+  for (const [k, cs] of [[known, 1], [{ volumeId: other.id, orgId: 'org_other' }, 2]] as const) {
+    const r = await sequenceStream(hostA, { replicaId: other.ra, epoch: 1, boot: 'f', ops: [put(cs, `a${cs}`, 'x')] }, [], k);
+    expect(r.kind === 'ok' && [r.volumeId, r.oneTrip ?? false]).toEqual([other.id, false]);
+  }
+  expect(await rows(id)).toHaveLength(0);
+  expect((await rows(other.id)).map((r: any) => r.seq)).toEqual([1, 2]);
+}, 30_000);
+
+dbTest('a resend after a lost answer gets the seqs it had, and the next hand-over goes on from there', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra } = await volume();
+  const known = { volumeId: id, orgId: ORG };
+  const ops = [put(1, 'r/a', 'one'), put(2, 'r/b', 'two')];
+  const r1 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops }, [], known);
+  const r2 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops: [...ops, put(3, 'r/c', 'three')] }, [], known);
+  // The resend's volume goes straight to the full path once; a plain hand-over there clears that.
+  const r3 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops: [put(4, 'r/a', 'four', ops[0].vid)] }, [], known);
+  const r4 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops: [put(5, 'r/d', 'five')] }, [], known);
+  if (r1.kind !== 'ok' || r2.kind !== 'ok' || r3.kind !== 'ok' || r4.kind !== 'ok') throw new Error('not ok');
+  expect([r1.oneTrip, r2.oneTrip ?? false, r3.oneTrip ?? false, r4.oneTrip]).toEqual([true, false, false, true]);
+  expect(r2.acks.map((a) => a.seq)).toEqual([1, 2, 3]);
+  expect([r2.prev, r2.fresh.map((e) => e.seq)]).toEqual([2, [3]]);
+  expect([r3.prev, r3.last, r3.acks]).toEqual([3, 4, [{ clientSeq: 4, seq: 4, contested: false }]]);
+  expect((await rows(id)).map((r: any) => r.seq)).toEqual([1, 2, 3, 4, 5]);
+}, 30_000);
+
+dbTest('one round trip beside full-path hand-overs, commit appends and a second sequencer: one dense order, each op once, each writer in its own order', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { hostAppendDriveLog } = await import('./driveLog');
+  const { id, ra, rb } = await volume();
+  const known = { volumeId: id, orgId: ORG };
+  const opsA = Array.from({ length: 60 }, (_, i) => put(i + 1, `a/f${i % 9}`, `a${i}`));
+  const opsB = Array.from({ length: 60 }, (_, i) => put(i + 1, `b/f${i % 9}`, `b${i}`));
+  for (const ops of [opsA, opsB]) {
+    const last = new Map<string, string>();
+    for (const o of ops) { o.baseVid = last.get(o.path) ?? ''; last.set(o.path, o.vid); }
+  }
+  const acks = new Map<string, number>();
+  const send = async (host: string, replicaId: string, ops: any[], hint: boolean) => {
+    const r = await sequenceStream(host, { replicaId, epoch: 1, boot: 'c', ops }, [], hint ? known : undefined);
+    if (r.kind !== 'ok') throw new Error(JSON.stringify(r));
+    for (const a of r.acks) {
+      const key = `${replicaId}:${a.clientSeq}`;
+      if (acks.has(key)) expect(acks.get(key)).toBe(a.seq);
+      acks.set(key, a.seq);
+      expect(a.contested).toBe(false);
+    }
+  };
+  let commits = 0;
+  const commit = (i: number) => hostAppendDriveLog(hostA, ra, {
+    generation: 1, commit: { commitId: newCommitId(), imageSha: sha('c'), indexSha: sha('d'), sizeBytes: 1 },
+    entries: [{ path: `c/f${i}`, op: 'put', vid: vid(), baseVid: '', size: 1, inline: true, data: b64('c'), mode: 0o100644, uid: 0, gid: 0, mtimeNs: '1' }],
+  }).then((r) => { expect(r.status).toBe(200); commits++; });
+  for (let i = 0; i < 60; i += 6) {
+    const a = opsA.slice(i, i + 6);
+    const b = opsB.slice(i, i + 6);
+    // Two sequencers take each batch at once (one with the hint, one without),
+    // B's goes to both with the hint, and A's writer commits meanwhile.
+    await Promise.all([send(hostA, ra, a, true), send(hostA, ra, a, false), send(hostB, rb, b, true), send(hostB, rb, b, true), commit(i)]);
+  }
+  const rs = await rows(id);
+  expect(rs.map((x: any) => x.seq)).toEqual(Array.from({ length: 120 + commits }, (_, i) => i + 1));
+  expect(new Set(rs.map((x: any) => x.op_id)).size).toBe(rs.length);
+  expect(acks.size).toBe(120);
+  for (const [key, seq] of acks) {
+    const at = key.lastIndexOf(':');
+    expect(rs.find((x: any) => x.seq === seq)?.op_id).toBe(`s:${key.slice(0, at)}:1:c:${key.slice(at + 1)}`);
+  }
+  for (const r of [ra, rb]) {
+    const mine = rs.filter((x: any) => x.op_id.startsWith(`s:${r}:`)).map((x: any) => Number(x.op_id.split(':').pop()));
+    expect(mine).toEqual([...mine].sort((x, y) => x - y));
+  }
+  expect(rs.every((x: any) => !x.contested)).toBe(true);
+}, 60_000);
+
+dbTest('pump with one-round-trip hand-overs: a lost push is a gap the receiver fills from the log, in seq order', async () => {
+  const { createSeqPump } = await import('./seqPump');
+  const { id, ra, rb } = await volume();
+  const reps = [
+    { id: ra, volumeId: id, orgId: ORG, hostId: hostA, epoch: 1, ip: 'ip-a' },
+    { id: rb, volumeId: id, orgId: ORG, hostId: hostB, epoch: 1, ip: 'ip-b' },
+  ];
+  let pending: any[] = [];
+  const order: number[] = []; // seqs as B applied them
+  let cursorB = 0;
+  let pushes = 0;
+  const transport = {
+    async pull(where: string, body: any, signal: AbortSignal) {
+      for (const a of body.acks) if (a.replicaId === ra) pending = pending.filter((o) => o.clientSeq > a.upTo);
+      const end = Date.now() + 40;
+      while (Date.now() < end && !signal.aborted) {
+        if (where === 'ip-a' && pending.length) return { batches: [{ replicaId: ra, epoch: 1, boot: 'gap', ops: pending.slice() }] };
+        await Bun.sleep(2);
+      }
+      if (signal.aborted) throw new Error('aborted');
+      return { batches: [] };
+    },
+    async push(_where: string, body: any) {
+      if (++pushes === 4) throw new Error('connection reset'); // B never got this one
+      let gap = false;
+      if (cursorB && body.prev > cursorB) {
+        gap = true;
+        const missed = await pg`SELECT seq::int FROM volume_drive_log WHERE volume_id = ${id} AND seq > ${cursorB} AND seq <= ${body.prev}
+                                  AND mount_id <> ${rb} AND NOT contested ORDER BY seq`;
+        for (const m of missed) order.push(m.seq);
+        cursorB = body.prev;
+      }
+      for (const e of body.entries) if (e.seq > cursorB) { order.push(e.seq); cursorB = e.seq; }
+      cursorB = Math.max(cursorB, body.last);
+      return { cursor: cursorB, applied: body.entries.length, there: 0, kept: 0, gap };
+    },
+  };
+  const pump = createSeqPump({ isLeader: () => true, transport, list: async () => reps, waitMs: 40, log: () => {} });
+  await pump.tick();
+  for (let i = 1; i <= 12; i++) {
+    pending.push(put(i, `g/f${i}`, `v${i}`));
+    await Bun.sleep(25);
+  }
+  const end = Date.now() + 10_000;
+  while ((pending.length || cursorB < 12) && Date.now() < end) await Bun.sleep(10);
+  await pump.stop();
+  const st = pump.stats();
+  expect(order).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  expect([st.pushErrors, st.gaps]).toEqual([1, 1]);
+  expect(st.oneTrip).toBe(st.batches);
+}, 30_000);

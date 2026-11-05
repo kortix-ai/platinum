@@ -40,6 +40,11 @@ on:
         required: false
         default: ''
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   smoke:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
@@ -48,12 +53,15 @@ jobs:
     steps:
       - name: Select target environment
         id: target
+        env:
+          # Through env, never pasted into the script (this job holds the lane's CP key).
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
         run: |
-          case "${{ inputs.environment }}" in
+          case "$INPUT_ENVIRONMENT" in
             development) base=https://api-dev.platinum.dev ;;
             staging)     base=https://api-staging.platinum.dev ;;
             production)  base=https://api.platinum.dev ;;
-            *) echo "::error::invalid environment '${{ inputs.environment }}'"; exit 1 ;;
+            *) echo "::error::invalid environment"; exit 1 ;;
           esac
           hosts="${{ vars.CP_HOSTS }}"
           known="${{ vars.CP_KNOWN_HOSTS }}"
@@ -108,14 +116,21 @@ jobs:
           }
           echo "✓ $base/health 200 status:ok (TLS verified)"
 
-          code=$(curl -sS -m 10 -o /tmp/root.json -w '%{http_code}' "$base/") || code=000
+          # 000 is no answer at all, not a wrong one: the runner (a Vulcan sandbox since
+          # 2026-11-02) lost the response the CP had sent. Prod deploy 41570006033: the CP
+          # logged 'GET /v1/sandboxes 401 1ms anon' at 03:33:11, curl timed out with 0 bytes.
+          # So 000 is tried up to three times; any status that came back is judged at once.
+          get() { local out=$1 url=$2 c=000 i; for i in 1 2 3; do
+            c=$(curl -sS -m 10 -o "$out" -w '%{http_code}' "$url") || c=000
+            [ "$c" != 000 ] && break; sleep 3; done; echo "$c"; }
+          code=$(get /tmp/root.json "$base/")
           if [ "$code" != 200 ] || ! grep -q '"name":"Platinum"' /tmp/root.json; then
             echo "::error::$base/ did not return the Platinum API manifest (status=$code)"
             exit 1
           fi
           echo "✓ $base/ manifest OK"
 
-          code=$(curl -sS -m 10 -o /tmp/unauth.json -w '%{http_code}' "$base/v1/sandboxes") || code=000
+          code=$(get /tmp/unauth.json "$base/v1/sandboxes")
           case "$code" in 401|403) ;; *)
             echo "::error::auth gate broken: unauthenticated $base/v1/sandboxes returned $code"; exit 1 ;;
           esac
@@ -144,7 +159,11 @@ jobs:
           [ "$ok" = 1 ] || {
             echo "::error::$base/status.json has no performance section with create/resume/stop"; exit 1;
           }
-          code=$(curl -sS -m 10 -o /tmp/status.html -w '%{http_code}' "$base/status") || code=000
+          # 000 (no answer at all) is tried up to three times, as in the public smoke:
+          # staging deploy 41578229353 attempt 1 timed out here with 0 bytes on a Vulcan runner.
+          code=000; for i in 1 2 3; do
+            code=$(curl -sS -m 10 -o /tmp/status.html -w '%{http_code}' "$base/status") || code=000
+            [ "$code" != 000 ] && break; sleep 3; done
           [ "$code" = 200 ] && grep -qF 'Performance · last 7 days' /tmp/status.html || {
             echo "::error::$base/status did not render the performance section (status=$code)"; exit 1;
           }
@@ -152,8 +171,14 @@ jobs:
 
       - name: Verify deployed version on every node
         if: inputs.want_version != ''
+        env:
+          # Through env and validated: this step runs after the CP key is on disk.
+          WANT_VERSION: ${{ inputs.want_version }}
         run: |
-          want="${{ inputs.want_version }}"
+          want="$WANT_VERSION"
+          if ! printf %s "$want" | grep -qE '^[0-9A-Za-z.:+_-]{1,80}$'; then
+            echo "::error::want_version must be a git SHA or a plain version string"; exit 1
+          fi
           if printf %s "$want" | grep -qE '^[0-9a-f]{40}$'; then
             want="git:$(printf %s "$want" | cut -c1-12)"
           fi

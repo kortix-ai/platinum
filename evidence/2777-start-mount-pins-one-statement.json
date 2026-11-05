@@ -1,0 +1,67 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "start-mount-pins-one-statement",
+ "pr": 2777,
+ "commit": "c396040ac3f5222b1f83a9217f5429fe1bb2609b",
+ "claim": "A start asks its node-attachment and pinning-mount questions in one statement that reads only metadata->'volUnflushed', instead of three statements (two in a row) and the host's whole metadata.",
+ "metrics": [
+  {
+   "name": "prod: [start-timing] vol_mounts, Kortix starts",
+   "unit": "ms",
+   "before": 64,
+   "n": 560,
+   "where": "prod",
+   "window": "2026-11-04T23:15Z/2026-11-05T02:15Z",
+   "source": "[start-timing] lines for org …Z3FV on the EU CP journal: vol_mounts p50 64 / p90 100 ms (total p50 355)"
+  },
+  {
+   "name": "prod: hosts.metadata compressed size, general hosts",
+   "unit": "bytes",
+   "before": 28550,
+   "n": 5,
+   "where": "prod",
+   "window": "2026-11-05T02:20Z",
+   "source": "read-only pg_column_size(metadata) for the 5 ready general hosts: 26,412-28,550 bytes; fetched whole by privateMountsPinningSource on every start with a private mount"
+  },
+  {
+   "name": "local: statements one start's mount questions send",
+   "unit": "count",
+   "before": 3,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T02:20Z",
+   "source": "startMountPins.int.test.ts: postgres.js debug hook on its own connection, type fetch excluded"
+  }
+ ],
+ "tests": [
+  {
+   "id": "startMountPins.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/startMountPins.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old /start wiring, '/start asks its mount questions through startMountPins' fails (6/7); the old reads send 3 statements, one selecting hosts.metadata whole"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c396040ac3f5222b1f83a9217f5429fe1bb2609b",
+   "result": "pass",
+   "detail": "startMountPins.int 7/7 (equivalence over 5 host reports x 9 mounts), start-capacity-relocate.int 20/20, nodeShareMove.int 9/9, tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod [start-timing] vol_mounts after the deploy",
+   "why": "measured once live, same org and window length"
+  },
+  {
+   "what": "dynamic test (giga) for a start with a private mount on a full host",
+   "why": "covered by start-capacity-relocate.int (the relocation decision) and the equivalence test; the change keeps the decision and removes round trips"
+  }
+ ],
+ "rollback": "Revert the PR: /start reads its mounts and the host's whole metadata in three statements again."
+}

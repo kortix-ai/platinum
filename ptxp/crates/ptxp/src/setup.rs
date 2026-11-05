@@ -360,6 +360,150 @@ ls -1t {lib} 2>/dev/null | tail -n +4 | while read -r x; do case " $cur $ag " in
     )
 }
 
+/// What [`ensure_current`] found or did about the ptxp on a box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoxUpdate {
+    /// It runs this build (or a newer one, kept: never downgraded).
+    Current(String),
+    /// It ran `from`; `to` is linked in its place now.
+    Installed { from: String, to: String },
+}
+
+/// The probe [`ensure_current`] runs: arch, the binary's sha and version, gzip.
+fn build_probe_script() -> String {
+    format!(
+        "echo \"arch=$(uname -m)\"\necho \"sha=$(sha256sum {bin} 2>/dev/null | cut -d' ' -f1)\"\necho \"ver=$({bin} --version 2>/dev/null </dev/null | head -n1)\"\ncommand -v gzip >/dev/null 2>&1 && echo gz=yes\n",
+        bin = spec::BOX_BIN
+    )
+}
+
+/// The build to put on a box that runs `have` (its `ptxp --version`), when
+/// `cand` is newer: never the same version again, never an older one.
+pub fn wants_update(cand: &Build, have: Option<&Build>) -> bool {
+    match have {
+        None => true,
+        Some(h) => cand.newer_than(h),
+    }
+}
+
+/// The box's own ptxp brought current, without touching what runs: the
+/// newest of this computer's box build and the newest release goes up, is
+/// checked, and is renamed over /usr/local/bin/ptxp ([`install_script`]).
+/// Running holders and shells keep the binary they started with; every new
+/// window, holder and command gets the new one. A box with a newer build
+/// keeps it. main2 ran the 2026-10-27 build for a week, through stop/starts:
+/// box setup was the only thing that ever sent a build, and it runs only
+/// when a box is made or resized.
+pub async fn ensure_current(ctx: &Ctx, b: &DevBox) -> anyhow::Result<BoxUpdate> {
+    let probe = exec::exec(ctx, b, &build_probe_script(), Duration::from_secs(60)).await?;
+    anyhow::ensure!(probe.ok(), "probing the box's ptxp: {}", probe.tail(300));
+    let arch = field(&probe.stdout, "arch").to_string();
+    let have_ver = field(&probe.stdout, "ver").to_string();
+    let have_sha = field(&probe.stdout, "sha").to_string();
+    let have = Build::parse_version_line(&have_ver);
+    let have_label = have.as_ref().map_or_else(|| if have_ver.is_empty() { "none".to_string() } else { have_ver.clone() }, Build::label);
+    let target = target_for(&arch).ok_or_else(|| anyhow::anyhow!("no ptxp build for {arch:?}"))?;
+    // This computer's box build, and the newest release when it is newer.
+    let mut best: Option<(Build, Vec<u8>)> = None;
+    let t = target.to_string();
+    if let Ok(Ok(Some((bytes, _)))) = tokio::task::spawn_blocking(move || local_binary(&t)).await {
+        // Only a build that says what it is: one without a stamp could be
+        // anything, older than the box's included.
+        if let Some(bld) = Build::of_binary(&bytes) {
+            best = Some((bld, bytes));
+        }
+    }
+    if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(20), crate::update::latest(ctx.client.token())).await {
+        if let Some(rel) = Build::parse_version_line(&format!("ptxp {v}")) {
+            if best.as_ref().is_none_or(|(b, _)| rel.newer_than(b)) && wants_update(&rel, have.as_ref()) {
+                if let Ok(bytes) = fetch_release(&v, target, Some(ctx.client.token())).await {
+                    if let Some(bld) = Build::of_binary(&bytes).filter(|b| b.version == rel.version) {
+                        best = Some((bld, bytes));
+                    }
+                }
+            }
+        }
+    }
+    let Some((cand, bytes)) = best else { anyhow::bail!("no ptxp build for {target} on this computer (ptxp update fetches it)") };
+    let sha = sha_hex(&bytes);
+    if sha == have_sha || !wants_update(&cand, have.as_ref()) {
+        return Ok(BoxUpdate::Current(have_label));
+    }
+    let gz = field(&probe.stdout, "gz") == "yes";
+    if gz {
+        let s2 = sha.clone();
+        let packed = tokio::task::spawn_blocking(move || gzipped(&bytes, &s2)).await?;
+        sandbox::put_file_robust(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600).await?;
+    } else {
+        sandbox::put_file_robust(ctx, b, BOX_BIN_UP, Bytes::from(bytes), 0o600).await?;
+    }
+    let r = exec::exec(ctx, b, &format!("set -e\n{}\n{} --version </dev/null", install_script(&sha, gz), spec::BOX_BIN), Duration::from_secs(60)).await?;
+    let now = Build::parse_version_line(&r.stdout);
+    anyhow::ensure!(r.ok() && now.as_ref().is_some_and(|n| n.version == cand.version), "installing ptxp {} on {}: {}", cand.label(), b.name, r.tail(300));
+    Ok(BoxUpdate::Installed { from: have_label, to: cand.label() })
+}
+
+/// Where the box's build is recorded for `ptxp status` (this computer's).
+pub fn box_build_file(name: &str) -> PathBuf {
+    ptxp_api::paths::config_dir().join(format!("box-build-{name}"))
+}
+
+/// The build `name` was last seen running, and when (`ptxp status`).
+pub fn recorded_box_build(name: &str) -> Option<Build> {
+    let s = std::fs::read_to_string(box_build_file(name)).ok()?;
+    Build::parse_version_line(&format!("ptxp {}", s.lines().next()?.trim()))
+}
+
+/// Run by the link daemon each time it prepares the link on `b` (its start,
+/// a box start or restart, this computer's ptxp updated: the daemon re-execs)
+/// and, from [`keep_box_current`], when a newer release appears.
+pub async fn ensure_and_record(ctx: &Ctx, b: &DevBox) {
+    let mut ev = ptxp_metrics::Event::new("box.build_current", 0, true);
+    match ensure_current(ctx, b).await {
+        Ok(BoxUpdate::Current(v)) => {
+            let _ = std::fs::write(box_build_file(&b.name), format!("{v}\n"));
+            ev = ev.attr("box", v);
+        }
+        Ok(BoxUpdate::Installed { from, to }) => {
+            ptxp_link::daemon::log(&format!("{}: ptxp {from} → {to} (running sessions keep theirs; new windows get it)", b.name));
+            let _ = std::fs::write(box_build_file(&b.name), format!("{to}\n"));
+            // Its link agent too (right after this daemon started; else when it is idle).
+            ptxp_link::daemon::box_build_installed();
+            ev = ev.attr("from", from).attr("to", to);
+        }
+        Err(e) => {
+            ptxp_link::daemon::log(&format!("{}: could not bring its ptxp current: {e:#}", b.name));
+            ev.ok = false;
+        }
+    }
+    ptxp_metrics::record(ev);
+}
+
+/// While the link runs: a newer release than the box's (the newest is
+/// looked at every 15 minutes, nothing is sent to the box for it) goes up
+/// within minutes. The box is never woken for it.
+pub async fn keep_box_current(ctx: Ctx, name: String) {
+    let mut seen: Option<String> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+        let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(20), crate::update::latest(ctx.client.token())).await else { continue };
+        if seen.as_deref() == Some(v.as_str()) {
+            continue;
+        }
+        let rel = Build::parse_version_line(&format!("ptxp {v}"));
+        if rel.as_ref().is_some_and(|r| !wants_update(r, recorded_box_build(&name).as_ref())) {
+            seen = Some(v);
+            continue;
+        }
+        if let Ok(Some(b)) = ptxp_api::boxes::find(&ctx, Some(&name)).await {
+            if b.is_running() {
+                ensure_and_record(&ctx, &b).await;
+                seen = Some(v);
+            }
+        }
+    }
+}
+
 /// The link agent on a box, running from its build's own folder under
 /// [`BOX_BUILDS`]: when /usr/local/bin/ptxp comes to point at an older build
 /// (an older ptxp on some computer set the box up: it renames its build
@@ -581,7 +725,11 @@ pub fn releases() -> String {
 pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let base = release_base();
     let url = format!("{base}/ptxp-v{ver}/ptxp-{target}.tar.gz");
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION"))).build()?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION")))
+        .build()?;
     let bearer = auth.map(|s| format!("Bearer {}", s.expose()));
     let get = |u: String| {
         let http = http.clone();
@@ -605,21 +753,27 @@ pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secr
     Ok(bin)
 }
 
-fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("tar")
-        .args(["-xzOf", "-", "ptxp"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("running tar")?;
-    let mut stdin = child.stdin.take().context("tar stdin")?;
-    let data = tgz.to_vec();
-    let w = std::thread::spawn(move || stdin.write_all(&data));
-    let out = child.wait_with_output()?;
-    let _ = w.join();
-    anyhow::ensure!(out.status.success() && !out.stdout.is_empty(), "the ptxp archive has no ptxp in it");
+/// `ptxp` out of a release archive (tar, bounded: a broken archive never
+/// holds the command).
+pub fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let dir = ptxp_api::util::ScratchDir::new("ptxp-untar")
+        .context("a temporary folder for the archive")?;
+    let f = dir.path().join("ptxp.tar.gz");
+    std::fs::write(&f, tgz).with_context(|| format!("writing {}", f.display()))?;
+    let out = ptxp_api::util::output_within(
+        std::process::Command::new("tar")
+            .arg("-xzOf")
+            .arg(&f)
+            .arg("ptxp")
+            .stdin(std::process::Stdio::null()),
+        Duration::from_secs(60),
+        true,
+    )
+    .context("running tar")?;
+    anyhow::ensure!(
+        out.status.success() && !out.stdout.is_empty(),
+        "the ptxp archive has no ptxp in it"
+    );
     Ok(out.stdout)
 }
 
@@ -683,6 +837,18 @@ mod tests {
             let o = std::process::Command::new(sh).arg("-n").arg("-c").arg(crate::image::daemons_script()).output().unwrap();
             assert!(o.status.success(), "{sh}: {}", String::from_utf8_lossy(&o.stderr));
         }
+    }
+
+    #[test]
+    fn a_box_gets_a_newer_build_never_the_same_or_an_older_one() {
+        let b = |v: &str| Build::parse_version_line(&format!("ptxp {v} (abcdef123456, x86_64-linux)")).unwrap();
+        // main2: the 2026-10-27 build says `ptxp 0.1.0`.
+        let old = Build::parse_version_line("ptxp 0.1.0").unwrap();
+        assert!(wants_update(&b("0.2.4179"), Some(&old)));
+        assert!(wants_update(&b("0.2.4179"), None), "no ptxp, or one that does not say its version");
+        assert!(!wants_update(&b("0.2.4179"), Some(&b("0.2.4179"))), "the same build: left alone");
+        assert!(!wants_update(&b("0.2.4108"), Some(&b("0.2.4179"))), "never a downgrade");
+        assert!(build_probe_script().contains("--version") && build_probe_script().contains("sha256sum"));
     }
 
     #[test]

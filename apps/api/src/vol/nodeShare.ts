@@ -193,6 +193,24 @@ export type ShareColumns = {
 };
 
 /**
+ * A node request's share columns while node share is off for the org (the
+ * flag, or a platform drain): what shareColumns decides then, from config
+ * alone, with no statement. null while node share is on: the host and the
+ * template decide (shareColumns). enforceShareFallback on these columns runs
+ * no statement either (PLATFORM_OFF), so a caller can skip the savepoint it
+ * keeps for a node placement: one round trip inside every create per
+ * optional node mount (prod 2026-11-03, Kortix's two drive mounts).
+ */
+export function platformOffShareColumns(orgId: string, requested: ShareMode | undefined): ShareColumns | null {
+  if (requested !== 'node') return null;
+  const enabled = volNodeShareEnabled(orgId);
+  const draining = volNodeShareDraining();
+  if (enabled && !draining) return null;
+  const d = decideShare({ requested, enabled, draining, hostVolV: 0, guestNodefs: null, syncMode: null, mountPath: '' });
+  return { shareRequested: 'node', shareEffective: d.effective, shareFallbackReason: d.reason };
+}
+
+/**
  * The volume_mounts share columns for a new mount. A mount that did not ask
  * writes none of them (it reads as private everywhere), so callers that never
  * pass `share` insert exactly the rows they did before. Only a "node" request

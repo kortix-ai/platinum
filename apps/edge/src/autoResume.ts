@@ -3,7 +3,7 @@
 // state poll until it is running, and the request carries on. Everything the
 // edge needs from the outside world is injected, so the two failure modes that
 // bit dev on 2026-09-05 are CLAIMS (autoResume.test.ts), not comments:
-//   • a resume the control plane REFUSED (402/403/404) must not spend the
+//   • a resume the control plane REFUSED (402/403/404/429) must not spend the
 //     whole poll budget — ~60 GETs — on a box that will not come up;
 //   • a poll the control plane refuses must be SAID once per status change, not
 //     swallowed: a 403 (host key outside its allowlist) polled for 30 s and
@@ -45,7 +45,9 @@ export function parseResumeMs(raw: string | undefined): number {
 }
 
 /** The refusal statuses that end a wake at once. */
-export const REFUSED = [402, 403, 404] as const;
+// 429 = the org's pool is full (pool_exceeded, apps/api/src/orgPool.ts): the
+// box will not come up until the org frees compute, so polling only waits.
+export const REFUSED = [402, 403, 404, 429] as const;
 
 export function makeAutoResume(deps: AutoResumeDeps) {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -102,7 +104,8 @@ export function makeAutoResume(deps: AutoResumeDeps) {
         });
         log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
         // Definitive refusal — 402 = out of credits (the box will NOT come up
-        // until they top up), 403/404 = not this edge's to wake. Fail fast; a
+        // until they top up), 403/404 = not this edge's to wake, 429 = the
+        // org's pool is full. Fail fast; a
         // repeat hit fails fast again until /resume starts succeeding.
         if ((REFUSED as readonly number[]).includes(r.status)) {
           log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);

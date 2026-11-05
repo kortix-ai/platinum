@@ -121,6 +121,32 @@ dbTest('an archived box is billed for its disk at the archived price, from when 
   expect((await rows(id)).length, `not re-settled inside ${ARCHIVED_SETTLE_SECS}s`).toBe(1);
 });
 
+dbTest('hourly cadence: 30 minutes after its last settlement an archived box is left alone; past the hour every second is settled at once', async () => {
+  // Archived 3 hours ago, last settled 30 minutes ago.
+  const id = await seed('archived', 1800);
+  await pg!`UPDATE sandboxes SET billable_since = now() - interval '3 hours' WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  // It was settled every 600 s; that would bill these 30 minutes now.
+  expect((await rows(id)).length, 'not a candidate inside the hour').toBe(0);
+
+  // 61 minutes since the last settlement: one settlement bills all of it, at the
+  // archived price, none of it forgiven and none of it left for later.
+  await pg!`UPDATE sandbox_billing_watermark
+               SET storage_billed_through = now() - interval '3660 seconds', billed_through = now() - interval '3660 seconds'
+             WHERE sandbox_id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  const r = await rows(id);
+  expect(r.length).toBe(1);
+  expect(r[0].storage_tier).toBe('archive');
+  expect(r[0].p).toBe(36);
+  const secs = Number(r[0].q) / 10;
+  expect(secs).toBeGreaterThanOrEqual(3655);
+  expect(secs).toBeLessThanOrEqual(3670);
+  const [wm] = await pg!`SELECT EXTRACT(EPOCH FROM (now() - storage_billed_through))::int AS behind
+                           FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  expect(Number(wm.behind), 'the watermark is current after the one settlement').toBeLessThanOrEqual(10);
+});
+
 dbTest('archiving closes the stopped storage segment and opens one at the archived price', async () => {
   const id = await seed('stopped', 120);
   await sampleUptime(undefined, { sandboxId: id });

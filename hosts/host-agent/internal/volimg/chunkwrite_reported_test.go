@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,5 +106,21 @@ func TestChunkedReportsWaitCutShortWhenCommitCancelled(t *testing.T) {
 	}
 	if held.done.Load() != 0 {
 		t.Fatal("the stuck report recorded something")
+	}
+}
+
+// testLogf is a t.Logf that is safe to hand to code whose goroutines may log
+// after the test returns (reporters outliving a cancelled commit by
+// reportGrace): lines arriving after the test ends are dropped.
+func testLogf(t *testing.T) func(string, ...any) {
+	var mu sync.Mutex
+	done := false
+	t.Cleanup(func() { mu.Lock(); done = true; mu.Unlock() })
+	return func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !done {
+			t.Logf(format, args...)
+		}
 	}
 }
