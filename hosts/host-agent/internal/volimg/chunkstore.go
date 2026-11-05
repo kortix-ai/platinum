@@ -52,7 +52,9 @@ func formatOf(ctx context.Context) int {
 const chunkedOrgTTL = 10 * time.Minute
 
 var (
-	recipeCache = newCountLRU[*Recipe](8192)
+	// A recipe counts a unit per 128 spans: a block of git pack data has a
+	// few thousand (packentry.go), and the cache is bounded by what it holds.
+	recipeCache = newWeightedLRU(8192, func(r *Recipe) int { return len(r.Spans) / 128 })
 )
 
 func recipeKey(org, sha string) string { return org + "/" + sha }
