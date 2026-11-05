@@ -389,7 +389,7 @@ import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampl
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, archivedSettleSecs } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
@@ -824,6 +824,8 @@ export async function sampleUptime(
   // decides whether a customer is charged for an interval must not change
   // between two sandboxes of the same cycle.
   const maxArrearsSecs = Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS)));
+  // The archived cadence follows from it (an integer: it is inlined in SQL).
+  const archivedSecs = archivedSettleSecs(maxArrearsSecs);
   // Read once per cycle, beside the prices: how many orgs one settlement
   // transaction may hold a credit_accounts lock for. See settlementChunks.
   const settleOrgsPerTx = Math.max(0, Math.round(cfgNumber(K.SETTLE_ORGS_PER_TX)));
@@ -969,11 +971,12 @@ export async function sampleUptime(
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
         ${segJoin}
        WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped', 'archived')` : sql`IN ('running', 'stopping')`}
-         -- An archived box is settled every ARCHIVED_SETTLE_SECS, not every
-         -- cycle: there are far more of them and nothing about them changes.
+         -- An archived box is settled every archivedSettleSecs (hourly by
+         -- default), not every cycle: there are far more of them and nothing
+         -- about them changes.
          AND (s.state <> 'archived'
               OR COALESCE(w.storage_billed_through, w.billed_through)
-                   <= now() - ${sql.raw(`interval '${ARCHIVED_SETTLE_SECS} seconds'`)})
+                   <= now() - ${sql.raw(`interval '${archivedSecs} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
