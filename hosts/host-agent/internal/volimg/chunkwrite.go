@@ -253,16 +253,16 @@ func (g *weightGate) release(n int64) {
 // the write stores what is left without asking; the catalog is a hint.
 var catalogBudget = 60 * time.Second
 
-// batchMem bounds, host-wide, the raw bytes of batches handed to a flusher
+// flushMem bounds, host-wide, the raw bytes of batches handed to a flusher
 // and not yet resolved: the one queued and the one being resolved, per write.
 // (The batch the planner is building is the planner's, as before.) It is not
 // writeMem: a flusher holding a batch while it waits on writeMem for its
 // packs, with every other flusher doing the same, would never be woken. A
 // batch is released when it is resolved, whatever packs it made; the packs
 // are charged to writeMem from then on.
-var batchMem = newWeightGate()
+var flushMem = newWeightGate()
 
-var batchMemMax int64 = 256 << 20
+var flushMemMax int64 = 256 << 20
 
 // pollBudget bounds the time one write spends polling the catalog for
 // chunks another upload is storing, while it plans. A poll is a hint that
@@ -700,7 +700,7 @@ func (cw *chunkWriter) write(t0 time.Time) (err error) {
 	return nil
 }
 
-// flushItem is a batch handed to the flusher, and the batchMem it holds.
+// flushItem is a batch handed to the flusher, and the flushMem it holds.
 type flushItem struct {
 	batch []batchChunk
 	mem   int64
@@ -709,7 +709,7 @@ type flushItem struct {
 // handOff gives the batch built so far to the flusher, which claims it and
 // packs what is not stored while the planner goes on cutting and hashing.
 // The planner waits here while the flusher is a batch behind, and while the
-// host's handed-off batches (batchMem) are at their bound.
+// host's handed-off batches (flushMem) are at their bound.
 func (cw *chunkWriter) handOff() error {
 	batch, mem := cw.batch, int64(cw.batchBytes)
 	cw.batch, cw.batchBytes = nil, 0
@@ -719,14 +719,14 @@ func (cw *chunkWriter) handOff() error {
 	// Waiting on the host's other writers is not a stall of this one: the
 	// wait is bracketed by progress.
 	Progressed(cw.ctx)
-	if _, err := batchMem.acquire(cw.ctx, mem, func() int64 { return batchMemMax }); err != nil {
+	if _, err := flushMem.acquire(cw.ctx, mem, func() int64 { return flushMemMax }); err != nil {
 		cw.upFail(err)
 		return err
 	}
 	select {
 	case cw.flushCh <- flushItem{batch, mem}:
 	case <-cw.ctx.Done():
-		batchMem.release(mem)
+		flushMem.release(mem)
 		err := cw.ctx.Err()
 		cw.upFail(err)
 		return err
@@ -749,11 +749,11 @@ func (cw *chunkWriter) startFlusher() (stop func()) {
 		defer close(done)
 		for it := range ch {
 			if cw.upErr.Load() != nil || cw.ctx.Err() != nil {
-				batchMem.release(it.mem)
+				flushMem.release(it.mem)
 				continue
 			}
 			func() {
-				defer batchMem.release(it.mem)
+				defer flushMem.release(it.mem)
 				defer func() {
 					if r := recover(); r != nil {
 						cw.panicked.CompareAndSwap(nil, &panicValue{r})

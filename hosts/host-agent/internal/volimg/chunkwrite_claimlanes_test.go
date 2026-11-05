@@ -86,7 +86,7 @@ func TestChunkedPackClaimsNotBehindPuts(t *testing.T) {
 // handOff that is cut off by the write's context returns its error and fails
 // the upload, instead of dropping the batch and telling the planner to go on.
 func TestChunkedHandOffCancelFailsTheWrite(t *testing.T) {
-	for _, where := range []string{"batchMem", "send"} {
+	for _, where := range []string{"flushMem", "send"} {
 		t.Run(where, func(t *testing.T) {
 			var progressed atomic.Int64
 			ctx, cancel := context.WithCancel(WithProgress(context.Background(), func() { progressed.Add(1) }))
@@ -94,11 +94,11 @@ func TestChunkedHandOffCancelFailsTheWrite(t *testing.T) {
 			cw := newClaimWriter(ctx, NewMemStore(), nil)
 			cw.batch, cw.batchBytes = []batchChunk{{idx: 0, raw: []byte("x")}}, 1
 			cw.flushCh = make(chan flushItem) // nobody receives
-			if where == "batchMem" {
-				if _, err := batchMem.acquire(ctx, batchMemMax, func() int64 { return batchMemMax }); err != nil {
+			if where == "flushMem" {
+				if _, err := flushMem.acquire(ctx, flushMemMax, func() int64 { return flushMemMax }); err != nil {
 					t.Fatal(err)
 				}
-				defer batchMem.release(batchMemMax)
+				defer flushMem.release(flushMemMax)
 			}
 			go func() { time.Sleep(30 * time.Millisecond); cancel() }()
 			err := cw.handOff()
@@ -111,15 +111,15 @@ func TestChunkedHandOffCancelFailsTheWrite(t *testing.T) {
 			if progressed.Load() == 0 {
 				t.Fatal("handOff reported no progress")
 			}
-			batchMem.mu.Lock()
-			used := batchMem.used
-			batchMem.mu.Unlock()
+			flushMem.mu.Lock()
+			used := flushMem.used
+			flushMem.mu.Unlock()
 			want := int64(0)
-			if where == "batchMem" {
-				want = batchMemMax
+			if where == "flushMem" {
+				want = flushMemMax
 			}
 			if used != want {
-				t.Fatalf("batchMem holds %d, want %d: the batch's bytes leaked", used, want)
+				t.Fatalf("flushMem holds %d, want %d: the batch's bytes leaked", used, want)
 			}
 		})
 	}

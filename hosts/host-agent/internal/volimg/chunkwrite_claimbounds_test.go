@@ -464,12 +464,12 @@ func storedRefs(t *testing.T, st *MemStore, f *retryFixture, cdc *Chunker) []Chu
 }
 
 // The batches handed to the flushers are bounded host-wide: writes whose
-// resolution is slow hold no more than batchMemMax of them between them
+// resolution is slow hold no more than flushMemMax of them between them
 // (the old inline resolution held one batch per write).
 func TestChunkedHandedOffBatchesBoundedHostWide(t *testing.T) {
-	oldMax := batchMemMax
-	batchMemMax = chunkBatchBytes + 8<<20 // one batch
-	t.Cleanup(func() { batchMemMax = oldMax })
+	oldMax := flushMemMax
+	flushMemMax = chunkBatchBytes + 8<<20 // one batch
+	t.Cleanup(func() { flushMemMax = oldMax })
 	var peak atomic.Int64
 	stop := make(chan struct{})
 	sampled := make(chan struct{})
@@ -481,9 +481,9 @@ func TestChunkedHandedOffBatchesBoundedHostWide(t *testing.T) {
 				return
 			default:
 			}
-			batchMem.mu.Lock()
-			u := batchMem.used
-			batchMem.mu.Unlock()
+			flushMem.mu.Lock()
+			u := flushMem.used
+			flushMem.mu.Unlock()
 			for {
 				p := peak.Load()
 				if u <= p || peak.CompareAndSwap(p, u) {
@@ -512,12 +512,12 @@ func TestChunkedHandedOffBatchesBoundedHostWide(t *testing.T) {
 	wg.Wait()
 	close(stop)
 	<-sampled
-	if p := peak.Load(); p > batchMemMax {
-		t.Fatalf("%d MiB of handed-off batches held at once, want at most %d MiB", p>>20, batchMemMax>>20)
+	if p := peak.Load(); p > flushMemMax {
+		t.Fatalf("%d MiB of handed-off batches held at once, want at most %d MiB", p>>20, flushMemMax>>20)
 	} else if p < chunkBatchBytes {
 		t.Fatalf("peak %d MiB: no batch was ever handed off", p>>20)
 	}
-	if u := batchMem.used; u != 0 {
+	if u := flushMem.used; u != 0 {
 		t.Fatalf("%d bytes of batch memory never released", u)
 	}
 }
