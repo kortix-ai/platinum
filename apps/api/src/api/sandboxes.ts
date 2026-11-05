@@ -2620,6 +2620,8 @@ type SandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
+/** GET /v1/sandboxes at or past this logs [list-slow] with its parameters. */
+export const LIST_SLOW_MS = 5_000;
 
 // A sandbox's env, cached per id and VERSION. env_version is bumped by the
 // sandboxes_env_derived trigger on every env change, and the version a caller
@@ -5409,6 +5411,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //                                   (default returns a bare array for E2B-SDK
   //                                   compatibility)
   .get('/', async (c) => {
+    const listT0 = performance.now();
     const auth = c.get('auth');
     const stateFilter = c.req.query('state');
     // ?runtime=cell — the dashboard's runtime filter and the SDKs' list(). A
@@ -5451,6 +5454,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const parentFilter = parentQ === undefined ? sqlExpr`true`
       : parentQ === 'none' || parentQ === 'null' ? sqlExpr`parent_id IS NULL`
       : eq(sandboxes.parentId, parentQ);
+    // A slow list says which list it was: the request log carries no query
+    // string, and prod 2026-11-05 had one org's lists at 4-30 s in bursts with
+    // no way to tell which filter they used. Only the list's own parameters,
+    // each reduced to a safe token.
+    const slowList = () => {
+      const ms = performance.now() - listT0;
+      if (ms < LIST_SLOW_MS) return;
+      const tok = (v: string | undefined) => (v === undefined ? '-' : /^[A-Za-z0-9_.:-]{1,64}$/.test(v) ? v : '?');
+      console.warn(`[list-slow] org=${tok(orgId)} ${Math.round(ms)}ms state=${tok(stateFilter)} runtime=${tok(runtimeFilter)} `
+        + `worker=${tok(workerFilter)} parent=${tok(parentQ)} limit=${limit} offset=${offset} paginated=${paginated} peers=${peers.length}`);
+    };
     // A `sandbox:<id>` key sees ONLY its own sandbox and that sandbox's
     // children — never the rest of the org's list. Applied as a WHERE clause,
     // not a post-filter, so pagination counts stay honest.
@@ -5517,6 +5531,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const merged = mergeRows(out as any[], replies, { sortKey: 'createdAt' });
       const page = merged.rows.slice(offset, offset + limit);
       if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map(r => r.region).join(','));
+      slowList();
       if (!paginated) return c.json(page);
       const remote = replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
       return c.json({
@@ -5526,6 +5541,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     }
 
+    slowList();
     if (!paginated) return c.json(out);
     return c.json({ rows: out, total: localTotal, offset, limit, has_more: offset + rows.length < localTotal });
   })
