@@ -1644,9 +1644,18 @@ export type VolPolicy = {
    * blocks are mostly recipes, so the host looks for a recipe first when it
    * reads one, and a host that writes them (volChunkV >= VOL_CHUNK_WRITE_V)
    * commits changed blocks as recipes of chunks deduplicated through the
-   * chunk catalog. Such a mount has no write-behind (it stores whole
-   * blocks); fast ack acknowledges the commit before that chunk write, as
-   * for format 1. A host that predates it reads and writes whole blocks,
+   * chunk catalog. Such a mount is sent writeBehind: false, because the
+   * format 1 write-behind stores whole blocks in S3 ahead of the commit,
+   * which a chunked volume must not do. With fastAck (the operator flag and
+   * the L2) a host that has the L2 and a chunk store acknowledges the commit
+   * once its changed blocks are durable on its NVMe and the L2, and the
+   * chunk write (claims, packs, recipes) follows behind the ack, bounded per
+   * mount and per host; a commit past the bound chunk-writes the rest before
+   * the ack. The same host stages the mount's idle dirty blocks on its NVMe
+   * and the L2 ahead of the commit (nothing reaches S3 before it), so a
+   * large save acknowledges in about the time of its index and head
+   * commit. A host without that, or without fastAck, commits the chunk write
+   * before the ack. A host that predates the format reads and writes whole blocks,
    * which a format 2 volume holds as well. A git-mode mount that is not a
    * single writer and whose volume is a fork (explicitCommitMount) is sent
    * no format on a format 2 volume: it commits whole blocks on the fast
@@ -1727,15 +1736,20 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // A root disk of format 2 is told its format like a data volume is.
   if (format >= VOL_FORMAT_CHUNKED && !(explicitCommit && format < VOL_FORMAT_PACKED)) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
-    // Idle-block write-behind stores whole blocks early, and a chunked
-    // volume's sweep keeps a whole block live beside the recipe the commit
-    // writes for it: format 2 has none. Its save instead follows format 1's
-    // fast ack: with the flag on (and the L2) a host at the capability
-    // acknowledges a commit once its changed blocks are on its NVMe and the
-    // L2, and the chunk write (claims, packs, recipes) goes behind, bounded
-    // per mount (vold chunkbehind.go). A host without it ignores fastAck on
-    // a chunked mount and commits as before. Format 3 stores whole blocks in
-    // packs with locators, and keeps neither.
+    // The format 1 write-behind stores whole blocks in S3 ahead of the
+    // commit, and a chunked volume's sweep keeps a whole block live beside
+    // the recipe the commit writes for it, so a format 2 mount is sent
+    // writeBehind: false. Its idle dirty blocks are instead staged on the
+    // host's NVMe and the L2, pinned and not in S3 (vold stagebehind.go), and
+    // its save follows format 1's fast ack: with the flag on (and the L2) a
+    // host that has the L2 and a chunk store acknowledges a commit once its
+    // changed blocks (staged ones included) are on its NVMe and the L2, and
+    // the chunk write (claims, packs, recipes) goes behind the ack, bounded
+    // per mount and per host (vold chunkbehind.go). A commit past the bound
+    // chunk-writes the rest before the ack. A host without fastAck, the L2
+    // or a chunk store commits the chunk write before the ack. Format 3
+    // stores whole blocks in packs with locators, and has neither fast ack
+    // nor staging.
     policy.writeBehind = false;
     if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
     else if (!root && denseRecipesAllowed()) policy.denseRecipes = true;

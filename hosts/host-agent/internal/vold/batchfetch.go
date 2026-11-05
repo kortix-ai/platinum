@@ -41,7 +41,20 @@ type RecipeWarmer interface {
 
 // batchBlocks is how many blocks one batch reads: a demand read that joins
 // the batch waits for its chunk ranges, so it stays small.
-var batchBlocks = envInt("VOLD_RA_BATCH_BLOCKS", 8)
+var batchBlocks = clampBatchBlocks(envInt("VOLD_RA_BATCH_BLOCKS", 8))
+
+// batchBlocksCap bounds batchBlocks: a batch is planned and held as one.
+const batchBlocksCap = 64
+
+// clampBatchBlocks keeps a batch to between one block (a batch that read
+// none would never launch) and batchBlocksCap.
+func clampBatchBlocks(n int64) int64 {
+	c := min(max(n, 1), batchBlocksCap)
+	if c != n {
+		log.Printf("[vold] batch of %d blocks out of range, using %d", n, c)
+	}
+	return c
+}
 
 // recipeWarmParallel is how many recipes one mount's prefetch reads at once,
 // and recipeWarmSlots how many images' prefetches run on the host at once.

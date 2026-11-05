@@ -95,9 +95,10 @@ func restoreAllowed(ctx context.Context) bool {
 }
 
 // assembleBlock reads block sha of org from its recipe and verifies it. A
-// recipe from a cache (memory or disk) is read through without restoring
-// quarantined packs; if that does not give the block, the recipe is dropped
-// and read afresh from the store, and only a fresh recipe may restore.
+// recipe from a cache (memory or disk) or a bundle is a hint: it is read
+// through without restoring quarantined packs, and if that does not give the
+// block the recipe is dropped and read afresh from the store, and only a
+// fresh recipe may restore.
 func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte, error) {
 	want, err := ParseSHA(sha)
 	if err != nil {
@@ -105,30 +106,50 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 	}
 	f, _ := cs.(recipeForgetter)
 	if p, ok := cs.(recipePrimer); ok {
-		// A recipe out of a bundle is a hint like one out of a cache: it
-		// reads without restoring packs, and is dropped if it fails.
+		// A recipe out of a bundle is a hint like one out of a cache. Primed
+		// into the cache it is handled below; should the cache drop it before
+		// the lookup, the read of it is guarded all the same (a recipe that
+		// came from a bundle says so).
 		p.PrimeRecipe(ctx, org, sha)
 	}
 	_, cached := recipeCache.get(recipeKey(org, sha))
 	cached = cached || (f != nil && f.HasRecipe(org, sha))
 	if !cached {
-		return assembleOnce(ctx, cs, org, sha, want)
+		rec, err := cs.GetRecipe(ctx, org, sha)
+		if err != nil {
+			return nil, err
+		}
+		if !rec.fromBundle {
+			return assembleRecipe(ctx, cs, org, rec, sha, want)
+		}
+		buf, err := assembleRecipe(withoutRestore(ctx), cs, org, rec, sha, want)
+		if err != nil && ctx.Err() == nil {
+			dropRecipeHint(cs, org, sha)
+			return assembleOnce(ctx, cs, org, sha, want)
+		}
+		return buf, err
 	}
 	buf, err := assembleOnce(withoutRestore(ctx), cs, org, sha, want)
 	if err != nil && ctx.Err() == nil {
 		// The cached recipe may be one a later write replaced (a pack
 		// compaction moved the block), or name a pack the sweep took.
-		recipeCache.del(recipeKey(org, sha))
-		if f != nil {
-			f.ForgetRecipe(org, sha)
-		}
-		if d, ok := cs.(recipeDistruster); ok {
-			// ...or one a bundle gave: the next read is of recipes/<sha>.
-			d.DistrustRecipe(org, sha)
-		}
+		dropRecipeHint(cs, org, sha)
 		buf, err = assembleOnce(ctx, cs, org, sha, want)
 	}
 	return buf, err
+}
+
+// dropRecipeHint forgets block sha's recipe wherever it is cached, and has
+// the store read it from recipes/<sha> next (not from a bundle).
+func dropRecipeHint(cs ChunkStore, org, sha string) {
+	recipeCache.del(recipeKey(org, sha))
+	if f, ok := cs.(recipeForgetter); ok {
+		f.ForgetRecipe(org, sha)
+	}
+	if d, ok := cs.(recipeDistruster); ok {
+		// ...or one a bundle gave: the next read is of recipes/<sha>.
+		d.DistrustRecipe(org, sha)
+	}
 }
 
 func assembleOnce(ctx context.Context, cs ChunkStore, org, sha string, want SHA) ([]byte, error) {
@@ -136,6 +157,10 @@ func assembleOnce(ctx context.Context, cs ChunkStore, org, sha string, want SHA)
 	if err != nil {
 		return nil, err
 	}
+	return assembleRecipe(ctx, cs, org, rec, sha, want)
+}
+
+func assembleRecipe(ctx context.Context, cs ChunkStore, org string, rec *Recipe, sha string, want SHA) ([]byte, error) {
 	buf := make([]byte, BlockSize)
 	if err := rec.Assemble(ctx, buf, func(ctx context.Context, refs []ChunkRef) ([][]byte, error) {
 		return cs.ReadChunks(ctx, org, refs)

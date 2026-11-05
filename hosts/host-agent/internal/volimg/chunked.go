@@ -110,6 +110,11 @@ type RecipeSpan struct {
 type Recipe struct {
 	Chunks []ChunkRef
 	Spans  []RecipeSpan
+	// fromBundle: this recipe was read out of a recipe bundle, which is a
+	// hint (the block's own object is the truth). A read of its block follows
+	// it without restoring packs and drops it if it does not assemble the
+	// block (assembleBlock). Never encoded.
+	fromBundle bool
 }
 
 // Validate checks a recipe's internal consistency.

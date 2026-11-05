@@ -78,6 +78,21 @@ describe('mountPolicy and format 3', () => {
     expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(false);
     await seed([]);
   });
+  test('a format 2 mount is sent writeBehind false (staging and the behind-the-ack chunk write are host-side), a forked explicit-commit one keeps whole-block write-behind', async () => {
+    await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
+    // Sent as false, not left off, on a host with or without the fast commit path.
+    expect(mountPolicy(ORG, 12, false, 2).writeBehind).toBe(false);
+    expect(mountPolicy(ORG, 0, false, 2).writeBehind).toBe(false);
+    expect(mountPolicy(ORG, 12, false, 2).inlineMeta).toBe(true);
+    // Fast ack is on for format 2 and off for format 3, which stores whole blocks in packs.
+    expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(true);
+    expect(mountPolicy(ORG, 12, false, 3).fastAck).toBe(false);
+    // A fork's explicit-commit mount is sent no format: whole blocks with write-behind, as format 1.
+    const fork = mountPolicy(ORG, 12, false, 2, false, true);
+    expect(fork.format).toBeUndefined();
+    expect(fork.writeBehind).toBe(true);
+    await seed([]);
+  });
   test('format 2 stays 2; a format 2 root disk is told its format too', async () => {
     await seed([]);
     expect(mountPolicy(ORG, 12, false, 2).format).toBe(2);
@@ -97,7 +112,7 @@ describe('mountPolicy and format 3', () => {
     expect(two.fastAck).toBe(one.fastAck);
     expect(two.asyncIndex).toBe(true);
     expect(two.asyncIndex).toBe(one.asyncIndex);
-    // Idle-block write-behind stores whole blocks beside a chunked volume's recipes: format 2 has none.
+    // The whole-block write-behind (S3 ahead of the commit) is format 1's: a format 2 mount stages on the host instead.
     expect(one.writeBehind).toBe(true);
     expect(two.writeBehind).toBe(false);
     for (const k of ['backgroundMs', 'minIntervalMs', 'flushDebounceMs', 'syncBudgetMs', 'maxDeferMs', 'reportSave', 'rpoTargetS', 'rpoAlertS', 'backpressureS', 'backpressureBytes', 'inlineMeta', 'l2', 'zstdBody'] as const) {
