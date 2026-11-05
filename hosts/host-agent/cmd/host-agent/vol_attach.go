@@ -2535,62 +2535,72 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		}
 		specs[i] = spec
 	}
-	// Every mount reopens at once: each is its own generation and device, and
-	// a reopen is mostly the read of its base map, so N mounts cost one
-	// reopen, not N in a row.
+	// The first mount reopens alone: a start that has to go cold, or a daemon
+	// that refuses, shows on it before anything else is opened. The rest then
+	// reopen at once: each is its own generation and device, and a reopen is
+	// mostly the read of its base map, so N mounts cost two reopens, not N.
 	type reopened struct {
 		opened bool
 		cold   bool
 		err    error
 	}
 	res := make([]reopened, len(metas))
+	reopen := func(i int) {
+		m := metas[i]
+		mi, err := volOpen(ctx, c, specs[i])
+		if err != nil {
+			var ce *vold.CodedError
+			if errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone") {
+				res[i].cold = true
+				return
+			}
+			res[i].err = fmt.Errorf("reopen volume mount %s: %w", m.Mount.MountID, err)
+			return
+		}
+		res[i].opened = true
+		if mi.Device.NodePath != m.Node {
+			log.Printf("[host-agent] %s: volume node moved %s -> %s", sandboxID, m.Node, mi.Device.NodePath)
+		}
+		if err := volEnsureNode(mi.Device); err != nil {
+			res[i].err = err
+			return
+		}
+		if !m.ReadOnly {
+			// Copies a drive sync wrote and the stop cut off before it
+			// reported them are recorded again before the guest runs: the
+			// mount's first commit after the resume would otherwise carry
+			// them as its own changes, and the sync then keeps them as the
+			// mount's work for good (files of a tree another mount moved
+			// away stayed on this one).
+			volLoadSyncState(m.Mount.MountID)
+			volReadopt(ctx, c, m.Mount.MountID, mi.Generation)
+		}
+	}
 	var wg sync.WaitGroup
-	for i := range metas {
+	reopen(0)
+	if res[0].cold || res[0].err != nil {
+		metas = metas[:1]
+		res = res[:1]
+	}
+	for i := 1; i < len(metas) && len(res) == len(metas); i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			m := metas[i]
-			mi, err := volOpen(ctx, c, specs[i])
-			if err != nil {
-				var ce *vold.CodedError
-				if errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone") {
-					res[i].cold = true
-					return
-				}
-				res[i].err = fmt.Errorf("reopen volume mount %s: %w", m.Mount.MountID, err)
-				return
-			}
-			res[i].opened = true
-			if mi.Device.NodePath != m.Node {
-				log.Printf("[host-agent] %s: volume node moved %s -> %s", sandboxID, m.Node, mi.Device.NodePath)
-			}
-			if err := volEnsureNode(mi.Device); err != nil {
-				res[i].err = err
-				return
-			}
-			if !m.ReadOnly {
-				// Copies a drive sync wrote and the stop cut off before it
-				// reported them are recorded again before the guest runs: the
-				// mount's first commit after the resume would otherwise carry
-				// them as its own changes, and the sync then keeps them as the
-				// mount's work for good (files of a tree another mount moved
-				// away stayed on this one).
-				volLoadSyncState(m.Mount.MountID)
-				volReadopt(ctx, c, m.Mount.MountID, mi.Generation)
-			}
+			reopen(i)
 		}()
 	}
 	wg.Wait()
 	// The first mount in order that did not come back decides, as it did when
 	// they opened one after another.
-	for i, r := range res {
+	for _, r := range res {
 		if !r.cold && r.err == nil {
 			continue
 		}
+		// Every mount that reopened goes back, a mount whose node could not
+		// be made included: nothing is left open for a start that fails.
 		var back []vold.VolMount
 		for j, o := range res {
-			// A mount whose node could not be made is left open, as before.
-			if o.opened && j != i {
+			if o.opened {
 				back = append(back, metas[j].Mount)
 			}
 		}
@@ -2636,7 +2646,7 @@ func volThawBeforeMountCheck(sandboxID, snapDir string) {
 	metas := volReadMetas(snapDir)
 	// Each volume is its own device and its own guest request, so they thaw
 	// together: with N volumes the resume waits for the slowest, not the sum.
-	volEachParallel(len(metas), func(i int) {
+	volEachN(volResumeTogether(sandboxID, metas), len(metas), func(i int) {
 		m := metas[i]
 		if m.Serial == "" || m.Mount.Root || (m.ReadOnly && !m.View) || volHasMountBeneath(m, metas) {
 			return
@@ -2649,10 +2659,13 @@ func volThawBeforeMountCheck(sandboxID, snapDir string) {
 	})
 }
 
-// volEachParallel runs fn(0..n-1) at once and returns when every call has.
-func volEachParallel(n int, fn func(i int)) {
-	if n == 1 {
-		fn(0)
+// volEachN runs fn(0..n-1), at once when together and one after another in
+// order otherwise, and returns when every call has.
+func volEachN(together bool, n int, fn func(i int)) {
+	if !together || n < 2 {
+		for i := range n {
+			fn(i)
+		}
 		return
 	}
 	var wg sync.WaitGroup
@@ -2664,6 +2677,33 @@ func volEachParallel(n int, fn func(i int)) {
 		}()
 	}
 	wg.Wait()
+}
+
+// volResumeTogether reports whether a resume may ask the guest about its
+// volumes at the same moment. Not when one mounts beneath another (the outer
+// must be in place before the inner, as the image has them in order), and not
+// when the guest is served through exec: each call there may stage the host's
+// agent at the same path in the guest. A guest that cannot be asked is served
+// one at a time too.
+func volResumeTogether(sandboxID string, metas []volMeta) bool {
+	var vols []volMeta
+	for _, m := range metas {
+		if m.Serial != "" && !m.Mount.Root {
+			vols = append(vols, m)
+		}
+	}
+	if len(vols) < 2 {
+		return false
+	}
+	for _, m := range vols {
+		if volHasMountBeneath(m, vols) {
+			return false
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, caps, err := volGuestSupportFn(ctx, sandboxID, false)
+	return err == nil && !slices.Contains(caps, volExecCap)
 }
 
 // volHasMountBeneath reports whether another volume in metas mounts below m.
@@ -2687,7 +2727,7 @@ func volHasMountBeneath(m volMeta, metas []volMeta) bool {
 func volEnsureMountedAfterRestore(sandboxID, snapDir string) error {
 	metas := volReadMetas(snapDir)
 	errs := make([]error, len(metas))
-	volEachParallel(len(metas), func(i int) {
+	volEachN(volResumeTogether(sandboxID, metas), len(metas), func(i int) {
 		m := metas[i]
 		if m.Serial == "" {
 			return
@@ -2729,11 +2769,13 @@ func volAfterRestore(sandboxID, snapDir string) {
 	if json.Unmarshal(b, &metas) != nil {
 		return
 	}
-	// Each mount is thawed, then reported, in that order; the mounts go at once
-	// instead of one ~40 ms round trip after another (the CP's reportMount
-	// touches only its own row), and the resume returns only once every report
-	// has landed. Same shape as volAfterBoot (#2377).
-	volEachParallel(len(metas), func(i int) {
+	// Each mount is thawed, then reported, in that order. The thaws go at once
+	// when the guest can take them so (volResumeTogether); the reports always
+	// go at once, instead of one ~40 ms round trip after another (the CP's
+	// reportMount touches only its own row), and the resume returns only once
+	// every one has landed. Same shape as volAfterBoot (#2377).
+	var reports sync.WaitGroup
+	volEachN(volResumeTogether(sandboxID, metas), len(metas), func(i int) {
 		m := metas[i]
 		if !m.ReadOnly || m.View {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2745,8 +2787,13 @@ func volAfterRestore(sandboxID, snapDir string) {
 		// Read-only mounts too: the start left every row pending.
 		r := vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
 			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
-		volReport(sandboxID, m.Mount.MountID, r)
+		reports.Add(1)
+		go func() {
+			defer reports.Done()
+			volReport(sandboxID, m.Mount.MountID, r)
+		}()
 	})
+	reports.Wait()
 	// The memory image had to come back on the commit it was frozen at. Other
 	// mounts may have committed while the sandbox was stopped, and a merged
 	// final commit leaves the head past it, so each mount now pulls to head.

@@ -246,11 +246,10 @@ func TestCloneHygieneOrderingInTheRestorePaths(t *testing.T) {
 		t.Fatal("a same-sandbox start must keep its identity: no clone hygiene there")
 	}
 	create := main[strings.Index(main, `case "sandbox.create":`):strings.Index(main, `case "sandbox.exec":`)]
-	h := strings.Index(create, "startHygieneBesideVolumes(")
-	wait := strings.Index(create, "hygDone()")
+	h := strings.Index(create, "guestCloneHygiene(")
 	run := strings.Index(create, `"state": "running"`)
-	if h < 0 || wait < h || run < wait {
-		t.Fatal("sandbox.create must finish clone hygiene before reporting running")
+	if h < 0 || run < h {
+		t.Fatal("sandbox.create must run clone hygiene before reporting running")
 	}
 }
 

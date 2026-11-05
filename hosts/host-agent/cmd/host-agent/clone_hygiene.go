@@ -161,13 +161,6 @@ func guestCloneHygiene(sandboxID string, mode hygieneMode) (hygieneOutcome, erro
 // disk that is already this sandbox's costs no second call, and an RSA host
 // key is brought pre-generated instead of searched for on the guest's vCPU.
 func startCloneHygiene(sandboxID string, mode hygieneMode) (finish func() hygieneOutcome, err error) {
-	return startCloneHygieneOpt(sandboxID, mode, false)
-}
-
-// startCloneHygieneOpt is startCloneHygiene; with serialOnExec, an identity
-// half that needs exec runs before it returns, because exec stages the host's
-// agent into the guest and a second such call at the same moment would race it.
-func startCloneHygieneOpt(sandboxID string, mode hygieneMode, serialOnExec bool) (finish func() hygieneOutcome, err error) {
 	first, err := hygieneCall(sandboxID, mode, "crng", reseedReq{Op: "reseed"}, false)
 	if err != nil {
 		return nil, err
@@ -186,10 +179,6 @@ func startCloneHygieneOpt(sandboxID string, mode hygieneMode, serialOnExec bool)
 		if k, ok := rsaHostKeys.take(); ok {
 			r.SSHHostKeys = map[string]providedKey{"rsa": k}
 		}
-	}
-	if serialOnExec && first.path == "exec" {
-		out, _ := hygieneCall(sandboxID, mode, "identity", r, true)
-		return func() hygieneOutcome { return out }, nil
 	}
 	done := make(chan hygieneOutcome, 1)
 	go func() {
@@ -387,61 +376,4 @@ func newRSAHostKey() (providedKey, error) {
 		Public:  strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))),
 		Bits:    rsaHostKeyBits,
 	}, nil
-}
-
-// hygieneTouchedPaths are the guest paths the identity half reads and writes
-// (identity.go): a volume mounted over, or under the directories of, any of
-// them would change what it finds.
-var hygieneTouchedPaths = []string{
-	"/etc/pt-identity", "/etc/machine-id", "/var/lib/dbus/machine-id", "/etc/ssh", "/tmp",
-	"/usr/bin", "/usr/sbin", "/usr/local/bin", "/bin", "/sbin",
-}
-
-// hygieneDirs are the entries of hygieneTouchedPaths that are directories the
-// identity half creates files in, so a mount beneath one hides them too.
-var hygieneDirs = map[string]bool{"/etc/ssh": true, "/tmp": true, "/usr/bin": true, "/usr/sbin": true, "/usr/local/bin": true, "/bin": true, "/sbin": true}
-
-// volMountOverlapsHygiene reports whether a volume at mountPath can change what
-// the identity half sees.
-func volMountOverlapsHygiene(mountPath string) bool {
-	p := filepath.Clean(mountPath)
-	under := func(child, parent string) bool {
-		return child == parent || parent == "/" || strings.HasPrefix(child, parent+"/")
-	}
-	for _, t := range hygieneTouchedPaths {
-		if under(t, p) || (hygieneDirs[t] && under(p, t)) {
-			return true
-		}
-	}
-	return false
-}
-
-// startHygieneBesideVolumes starts the clone hygiene of a cold boot and
-// returns the wait for its end. The reseed is done before it returns; the
-// identity half then runs in the guest while the caller mounts the volumes.
-// A volume mounted over a path that half touches keeps the two in order, as
-// does a guest that needed exec for the reseed.
-func startHygieneBesideVolumes(sandboxID string, mode hygieneMode) (wait func()) {
-	overlap := false
-	volBootMu.Lock()
-	for _, d := range volBootDisks[sandboxID] {
-		if !d.Mount.Root && volMountOverlapsHygiene(d.Mount.MountPath) {
-			overlap = true
-		}
-	}
-	volBootMu.Unlock()
-	for _, a := range volSharesOf(sandboxID) {
-		if volMountOverlapsHygiene(a.MountPath) {
-			overlap = true
-		}
-	}
-	if overlap {
-		_, _ = guestCloneHygiene(sandboxID, mode)
-		return func() {}
-	}
-	finish, err := startCloneHygieneOpt(sandboxID, mode, true)
-	if err != nil {
-		return func() {}
-	}
-	return func() { finish() }
 }
