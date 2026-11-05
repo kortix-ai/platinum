@@ -17,7 +17,7 @@ test('the list poll interval follows whether any row is in motion', () => {
 test('the settled states are the resting ones; a transition keeps the fast poll', () => {
   const m = src.match(/const SETTLED_SANDBOX_STATES = new Set\(\[([^\]]*)\]\)/);
   expect(m).not.toBeNull();
-  const settled = new Set(m![1].split(',').map((x) => x.trim().replace(/^'|'$/g, '')));
+  const settled = new Set(m[1].split(',').map((x) => x.trim().replace(/^'|'$/g, '')));
   for (const s of ['running', 'stopped', 'archived', 'failed', 'failed-start']) expect(settled.has(s)).toBe(true);
   for (const s of ['provisioning', 'starting', 'stopping', 'archiving', 'unarchiving', 'restoring']) expect(settled.has(s)).toBe(false);
 });
