@@ -1,5 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
+import { discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -12,7 +13,8 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
-import { denyUnlessBootstrapped } from './hostBootstrapAuth';
+import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
+import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
@@ -633,8 +635,7 @@ app.get('/install.sh', async (c) => {
   // key; it is an authenticated artifact, not a public one.
   const denied = await denyUnlessBootstrapped(c);
   if (denied) return c.text(denied, 403);
-  const apiUrl = process.env.PT_PUBLIC_API_URL
-    ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+  const apiUrl = publicApiUrlForHost(c.req.header('host'));
   // The values are inserted into an unquoted shell heredoc below. Backslash
   // the three expansion metacharacters so a credential can never become shell
   // syntax while still arriving byte-for-byte in the EnvironmentFile.
@@ -807,6 +808,9 @@ fi
 
 ` : '';
   const installerSourceVersionB64 = Buffer.from(SOURCE_VERSION, 'utf8').toString('base64');
+  // The region the bootstrap token was minted for: the installer's fallback
+  // when the operator passes none (installRegion.ts).
+  const tokenRegion = await bootstrapTokenRegion(readBootstrapToken(c));
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
@@ -825,12 +829,11 @@ TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstra
 API_URL="\${2:-${apiUrl}}"
 EXPECTED_SOURCE_VERSION="\$(printf %s '${installerSourceVersionB64}' | base64 -d)"
 # Region/zone via positional args — sudo strips env vars by default, so
-# \`PT_REGION=foo sudo bash ...\` silently lands the host as eu-west. Passing
+# \`PT_REGION=foo sudo bash ...\` silently drops the region. Passing
 # them after API_URL is sudo-safe. Env vars still work if set INSIDE the
-# remote shell (e.g. sudo with env_keep configured). Default is the eu-west
-# PRESET (see DEFAULT_REGIONS); pass \`… <API_URL> us-east us-east-1\` for a US box.
-PT_REGION="\${3:-\${PT_REGION:-eu-west}}"
-PT_ZONE="\${4:-\${PT_ZONE:-\${PT_REGION}-1}}"
+# remote shell (e.g. sudo with env_keep configured). With neither, the region
+# the bootstrap token was minted for; with none at all, the install refuses.
+${installRegionBlock(tokenRegion)}
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 # HOST_IP (5th arg, or PT_HOST_IP): the address the CP reaches THIS host on, when
 # auto-detect (the public egress IP from ipify) is wrong — e.g. hosts enrolled
@@ -914,8 +917,8 @@ announce() {
   "id":"\$HOST_ID",
   "phase":"installing",
   "installStage":"\$stage",
-  "region":"\${PT_REGION:-eu-west}",
-  "zone":"\${PT_ZONE:-eu-west-1}",
+  "region":"\$PT_REGION",
+  "zone":"\$PT_ZONE",
   "publicIp":"\$(detect_public_ip)",\$HOST_IP_JSON
   "cpuTotal":\$(detect_cpu_total),
   "ramTotalMb":\$(detect_ram_total_mb),
@@ -1490,8 +1493,8 @@ app.post('/oauth/consent', async (c) => {
 // RFC 9728 protected-resource discovery for OAuth resource JWTs and the
 // backwards-compatible scoped API-key bearer path.
 app.get('/.well-known/oauth-protected-resource', (c) => c.json({
-  resource: 'https://api.platinum.dev',
-  authorization_servers: ['https://api.platinum.dev'],
+  resource: discoveryApiUrl(),
+  authorization_servers: [discoveryApiUrl()],
   bearer_methods_supported: ['header'],
   // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
   // in lockstep with it, silently, or this document would advertise a scope the
@@ -1514,7 +1517,7 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
   description: 'Run code and manage files in hardware-isolated microVM sandboxes.',
   remotes: [{
     type: 'streamable-http',
-    url: 'https://api.platinum.dev/mcp',
+    url: `${discoveryApiUrl()}/mcp`,
     supportedProtocolVersions: ['2025-11-25', '2025-06-18', '2025-03-26'],
     headers: [{
       name: 'Authorization',
@@ -1532,7 +1535,7 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
   },
   websiteUrl: 'https://platinum.dev/docs/agents',
   serverInfo: { name: 'platinum', version: '0.3.0' },
-  transport: { type: 'streamable-http', endpoint: 'https://api.platinum.dev/mcp' },
+  transport: { type: 'streamable-http', endpoint: `${discoveryApiUrl()}/mcp` },
   capabilities: { tools: {} },
 }, 200, { 'cache-control': 'public, max-age=3600' }));
 
@@ -1580,7 +1583,7 @@ const authMiddleware = async (c: any, next: any) => {
   const authHeader = c.req.header('authorization');
   const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
-    c.header('WWW-Authenticate', 'Bearer resource_metadata="https://api.platinum.dev/.well-known/oauth-protected-resource"');
+    c.header('WWW-Authenticate', `Bearer resource_metadata="${discoveryApiUrl()}/.well-known/oauth-protected-resource"`);
     // A refused HOST BOOTSTRAP token says why. The install flow hands out a
     // single-use token; when it is spent or expired the agent crash-loops on a
     // bare `unauthorized` and reprints it on every restart, with nothing telling

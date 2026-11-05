@@ -3234,6 +3234,42 @@ export async function setBillingMode(target: BillingMode, updatedBy: string): Pr
 }
 
 /**
+ * The billing mode a control plane starts in when nobody has chosen one.
+ *
+ * Billing defaults to shadow: everything is metered, nothing debited. That is
+ * the right start for a control plane that will charge, and pure cost and noise
+ * for one that never can. A control plane with no STRIPE_SECRET_KEY on a fresh
+ * database starts in 'off' instead, exactly as if the operator had set
+ * billing.mode=off; billing.mode=shadow or live later moves it on through the
+ * usual resume re-anchor.
+ *
+ * Returns 'off' only when ALL of these hold, else null (the shadow default):
+ *   - no Stripe key, so this control plane cannot charge anyone;
+ *   - no billing.write_mode and no flags.billing_enforced row, so no mode was
+ *     ever chosen (an explicit choice always wins);
+ *   - no sandbox exists (rows are never deleted), so the database is fresh.
+ *     An install that has been running is never switched under its feet.
+ */
+export function freshInstallBillingDefault(s: {
+  stripeConfigured: boolean; modeChosen: boolean; hasHistory: boolean;
+}): 'off' | null {
+  return !s.stripeConfigured && !s.modeChosen && !s.hasHistory ? 'off' : null;
+}
+
+/** Applies freshInstallBillingDefault under the billing-config lock the caller holds. True when it wrote the row. */
+async function defaultFreshInstallBillingOff(tx: Ex): Promise<boolean> {
+  const stripeConfigured = !!process.env.STRIPE_SECRET_KEY;
+  if (stripeConfigured) return false;
+  const [r] = await tx.execute(sql`
+    SELECT EXISTS (SELECT 1 FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})) AS chosen,
+           EXISTS (SELECT 1 FROM sandboxes) AS history
+  `) as Array<{ chosen: boolean; history: boolean }>;
+  if (freshInstallBillingDefault({ stripeConfigured, modeChosen: !!r?.chosen, hasHistory: !!r?.history }) !== 'off') return false;
+  await upsertRow(tx, K.BILLING_WRITE_MODE, 'disabled', 'billing.default:no-stripe');
+  return true;
+}
+
+/**
  * Boot: bring the projected rows to this build's policy (e.g. a new volume
  * price ships with a deploy). Home region only — app_config is global and the
  * lock is the billing-config lock. Never throws: a failure leaves the rows as
@@ -3247,6 +3283,7 @@ export async function syncBillingPolicyRows(): Promise<void> {
       await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
       await lockBillingConfig(tx);
       written = await projectPolicyRows(tx, `billing.policy:v${BILLING_POLICY_VERSION}`);
+      if (await defaultFreshInstallBillingOff(tx)) written.push(`${K.BILLING_WRITE_MODE}=disabled (no Stripe key, fresh install)`);
     });
     if (written.length) {
       console.log(`[billing] policy v${BILLING_POLICY_VERSION}: projected ${written.join(', ')}`);

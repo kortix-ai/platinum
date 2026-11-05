@@ -787,8 +787,12 @@ function commandSandboxId(cmd: { sandboxId: string | null; payload: unknown }): 
 }
 
 /** The ops whose completion may report their sandbox 'deleted' (host-agent
- * main.go: the delete itself, and a template snapshot that consumes its source). */
-const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot']);
+ * main.go: the delete itself, and a template snapshot that consumes its source).
+ * The template snapshot is `template.snapshot` (main.go `case "template.snapshot"`
+ * reports its builder deleted). Without it the seed-baker's builder rows stayed
+ * live until the orphan reaper, ~90 s, and pinned the template: the pre-prod gate
+ * on 4b93f5d05 saw DELETE /v1/templates/:id answer 409 template_in_use for them. */
+const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.snapshot']);
 
 type SnapshotStartRetryRefs = {
   rootfsManifestKey: string;
