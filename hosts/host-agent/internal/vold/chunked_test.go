@@ -94,6 +94,13 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 				if errors.Is(err, volimg.ErrNotFound) {
 					return nil, nil
 				}
+				if err == nil && r.ClaimBase {
+					for _, p := range rec.Packs() {
+						if cerr := st.ClaimPack(ctx, r.Org, p); cerr != nil {
+							return nil, nil
+						}
+					}
+				}
 				return rec, err
 			}}})
 	out := ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,

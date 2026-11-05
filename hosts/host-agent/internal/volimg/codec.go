@@ -80,14 +80,89 @@ func decoder() *zstd.Decoder {
 // pages. It returns raw unchanged when compression is off or does not pay,
 // except for raw bytes that start with the envelope magic: stored bare, Decode
 // would take them for zstd, so they are always wrapped.
-func Encode(raw []byte) []byte {
+func Encode(raw []byte) []byte { return encodeWith(encoder(), raw) }
+
+// Frame compression. A pack frame is written once and read many times, and
+// its stored bytes are what an org is billed for and what the compression
+// half of the dedup ratio is made of, so the full packs of a write get more
+// effort than a block or a map. The decoder is the same at every level: a
+// frame written at any level reads at the same speed, and packs written at
+// the default level stay valid. Measured on 2.9 GB of workspaces (source
+// clones, node_modules, python venvs, near-identical sessions; 256 KiB
+// frames, 1.25 GB unique): default 444 MB, best 416 MB (-6.3%), at ~130 and
+// ~30 MB/s a core.
+const (
+	// frameLevelTail compresses a write's last pack, and every pack once the
+	// write is past bulkBudget. The tail is the one compression a small
+	// commit waits for, so it keeps the default's speed.
+	frameLevelTail = zstd.SpeedDefault
+	// frameLevelBulk compresses the full packs of a write within its budget:
+	// they compress while the planner is still cutting and the earlier packs
+	// upload, so the effort hides behind them.
+	frameLevelBulk = zstd.SpeedBestCompression
+	// bulkBudget is how many new raw bytes of one write get frameLevelBulk.
+	// At ~30 MB/s a core it bounds a write's best-level work to ~17 core
+	// seconds (about 2 s across the 8 compression slots): most volumes' new
+	// bytes fit in it, and a write beyond it (a first import of tens of GiB)
+	// would spend more time compressing than uploading, so the rest is
+	// compressed at frameLevelTail.
+	bulkBudget = 512 << 20
+)
+
+// packLevel is the zstd level for a pack of a write that has made newBytes
+// of new chunks (this pack's included): full is whether the pack reached the
+// writer's pack target, whole whether the plan is a format 3 one.
+func packLevel(full, whole bool, newBytes int64) zstd.EncoderLevel {
+	if full && !whole && newBytes <= bulkBudget {
+		return frameLevelBulk
+	}
+	return frameLevelTail
+}
+
+var (
+	frameEncMu sync.Mutex
+	frameEncs  = map[zstd.EncoderLevel]*zstd.Encoder{}
+	// frameEncOverride replaces every frame encoder (tests sweep levels).
+	frameEncOverride *zstd.Encoder
+)
+
+// frameEncoder is the shared encoder of one frame level.
+func frameEncoder(level zstd.EncoderLevel) *zstd.Encoder {
+	if frameEncOverride != nil {
+		return frameEncOverride
+	}
+	if level == zstd.SpeedDefault {
+		return encoder()
+	}
+	frameEncMu.Lock()
+	defer frameEncMu.Unlock()
+	if e := frameEncs[level]; e != nil {
+		return e
+	}
+	e, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(level),
+		zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)),
+		zstd.WithLowerEncoderMem(true))
+	if err != nil {
+		panic(fmt.Sprintf("volimg: zstd frame writer: %v", err))
+	}
+	frameEncs[level] = e
+	return e
+}
+
+// EncodeFrame is Encode for a pack frame at the given level.
+func EncodeFrame(raw []byte, level zstd.EncoderLevel) []byte {
+	return encodeWith(frameEncoder(level), raw)
+}
+
+func encodeWith(e *zstd.Encoder, raw []byte) []byte {
 	framed := hasEnvelope(raw)
 	if !framed && (!compress || incompressible(raw)) {
 		return raw
 	}
 	out := make([]byte, 0, len(envelope)+len(raw)/2)
 	out = append(out, envelope[:]...)
-	out = encoder().EncodeAll(raw, out)
+	out = e.EncodeAll(raw, out)
 	if len(out) >= len(raw) && !framed {
 		return raw
 	}

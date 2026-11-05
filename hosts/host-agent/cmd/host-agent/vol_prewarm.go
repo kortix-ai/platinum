@@ -27,6 +27,11 @@ import (
 // volume.prewarm. A capability of its own, not a vol_v step.
 const volPrewarmV = 1
 
+// volConvertV is the heartbeat's volConvertV: 1 once the host runs
+// volume.gateway.convert (volgw/convert.go), the format 1 to 2 converter.
+// Like volPrewarmV, a capability of its own, not a vol_v step.
+const volConvertV = 1
+
 const volPrewarmTimeout = 5 * time.Minute
 
 func volCmdPrewarm(ctx context.Context, payload json.RawMessage) (any, error) {

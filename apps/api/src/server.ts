@@ -12,7 +12,7 @@ import { Hono } from 'hono';
 import { authBodyLimit } from './auth/bodyLimit';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
-import { applyWarmCap } from './db/warmOnOpen';
+import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
@@ -1211,6 +1211,19 @@ if [ -n "\$PT_HOST_IP" ]; then
 elif [ -n "\${PT_INTERNAL_IP:-}" ]; then
   printf 'PT_INTERNAL_IP=%s\\n' "\$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
+# The fleet profile: the host.env flags every fleet host runs with (Cloud
+# Hypervisor as an unprivileged user, per-VM network/disk limits, the guest boot
+# trims). host-install.sh's fleet_default is the one list, and the roll's gate
+# checks it. Without it a host installed here ran CH as root with no per-VM
+# limits until someone added the flags by hand. PT_FLEET_PROFILE=0 opts out.
+FLEET_ENV=\$(bash infra/scripts/fleet-profile-env.sh) || FLEET_ENV=""
+# PT_CH_UID names a user 01-bootstrap.sh creates; the agent refuses to start if
+# it is missing, so drop the flag rather than leave a host that never boots.
+if printf '%s\\n' "\$FLEET_ENV" | grep -q '^PT_CH_UID=' && ! id platinum-vmm >/dev/null 2>&1; then
+  echo "[install] WARNING: no platinum-vmm user, so Cloud Hypervisor keeps running as root"
+  FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
+fi
+[ -z "\$FLEET_ENV" ] || printf '%s\\n' "\$FLEET_ENV" >> /etc/platinum/host.env
 chmod 0600 /etc/platinum/host.env
 umask 022
 
@@ -1781,6 +1794,9 @@ app.use('/v1/*', async (c: any, next: any) => {
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
+    // A handler that finds its write changed nothing may hand this token back
+    // (orgMutationRefund); only a request that was actually charged may.
+    if (d.ok && d.class === 'mutation') c.set('orgMutCharged' as any, true);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
@@ -3143,6 +3159,21 @@ startConfigRefresh();
 // Warm on open (db/warmOnOpen.ts): the request pool starts cold and follows
 // app_config on the config refresh beat, so limits.db_warm_on_open=0 stops it
 // without a deploy, and a process that never runs this never warms.
+//
+// Seeded first from the registry the previous process left behind
+// (warmOnOpen.ts, THE REGISTRY ACROSS A RESTART): without it a freshly swapped
+// process opens its whole pool with nothing to warm, and every deploy paid
+// 10-15 minutes of cold creates and starts. Written back every minute.
+const warmPath = import.meta.main ? warmSnapshotPath() : null;
+if (warmPath) {
+  const s = await seedWarmFromSnapshot(warmPath).catch(() => null);
+  console.log(s
+    ? `[db.warm] seeded ${s.seeded} statement(s) from ${warmPath} (written ${Math.round(s.ageMs / 1000)} s ago)`
+    : `[db.warm] no usable registry at ${warmPath}; starting empty`);
+  setInterval(() => {
+    writeWarmSnapshot(warmPath).catch((e) => console.warn(`[db.warm] registry write failed: ${e?.message ?? e}`));
+  }, WARM_SNAPSHOT_EVERY_MS).unref();
+}
 applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
 setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
 // A key revoked or a member removed on ANOTHER control-plane process (the other

@@ -1291,7 +1291,7 @@ func TestResumedMemoryImageIsNeverRestoredAgain(t *testing.T) {
 func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
 	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
 	diskOnly := strings.Index(body, "if meta.DiskOnly {")
-	consume := strings.Index(body, "consumeStopSnapMemoryImage(snapDir)")
+	consume := strings.Index(body, "pendingConsume.publish()")
 	launch := strings.Index(body, "startCH(")
 	undo := strings.Index(body, "undoConsume()")
 	if diskOnly < 0 || consume < 0 || launch < 0 || undo < 0 {
@@ -1324,5 +1324,72 @@ func TestForceTerminatedStopRestampsTheLocalCapture(t *testing.T) {
 	result, fetches := runRestoreTestStart(t, "sbx-force-terminated-stop", jail, nil, nil)
 	if fetches != 0 || result.ResumedCaptureToken != restoreTestToken(3) || result.ResumedGeneration != "" {
 		t.Fatalf("fetches=%d result=%#v, want the force-terminated stop's capture", fetches, result)
+	}
+}
+
+// A redelivered create (agent restart, or past inflightCmds' 30 s grace) for a
+// sandbox already running here must report it running and build nothing: a
+// second startVM would re-clone over the live rootfs and delete the live TAP.
+// A create still in flight keeps every other create and start of the sandbox
+// out until its VM is installed.
+func TestCreateIsIdempotentForATrackedOrInFlightSandbox(t *testing.T) {
+	id := "sbx-create-redelivered"
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+		dropPending(id)
+	})
+
+	first := admitCreate(id)
+	if first.verdict != createProceed {
+		t.Fatalf("first create: verdict %d (%s)", first.verdict, first.reason)
+	}
+	if dup := admitCreate(id); dup.verdict != createRefused {
+		t.Fatalf("create while another is in flight: verdict %d", dup.verdict)
+	}
+	resumed := false
+	if _, err := runSnapshotStartLifecycle(id, t.TempDir(), nil, nil, func() (string, error) {
+		resumed = true
+		return "10.42.0.77", nil
+	}); err == nil || resumed {
+		t.Fatalf("start during an in-flight create: err=%v resumed=%v", err, resumed)
+	}
+
+	// The first create installs its VM, its guest answers, and it finishes.
+	vmsMu.Lock()
+	vms[id] = &vmEntry{ip: "10.42.0.21", bootReady: true}
+	vmsMu.Unlock()
+	first.release()
+
+	again := admitCreate(id)
+	defer again.release()
+	if again.verdict != createTracked {
+		t.Fatalf("redelivered create of a running sandbox: verdict %d (%s)", again.verdict, again.reason)
+	}
+	_, su, errMsg := trackedCreateOutcome(id, again)
+	if errMsg != "" || su["state"] != "running" || su["internalIp"] != "10.42.0.21" {
+		t.Fatalf("redelivered create outcome: state=%v err=%q", su, errMsg)
+	}
+
+	// A tracked VM whose guest never answers is neither re-created nor reported running.
+	vmsMu.Lock()
+	vms[id].bootReady = false
+	vmsMu.Unlock()
+	oldWait, oldFn := createTrackedReadyWait, waitForGuestReadyFn
+	createTrackedReadyWait = time.Millisecond
+	waitForGuestReadyFn = func(string, time.Duration) bool { return false }
+	t.Cleanup(func() { createTrackedReadyWait, waitForGuestReadyFn = oldWait, oldFn })
+	if _, su, errMsg := trackedCreateOutcome(id, admitCreate(id)); errMsg == "" || su != nil {
+		t.Fatalf("unready tracked VM: state=%v err=%q", su, errMsg)
+	}
+
+	// A hypervisor held for recovery adoption is not re-created over.
+	vmsMu.Lock()
+	delete(vms, id)
+	vmsMu.Unlock()
+	addPending(id, &pendingVM{})
+	if a := admitCreate(id); a.verdict != createRefused {
+		t.Fatalf("create of a pending-recovery sandbox: verdict %d", a.verdict)
 	}
 }

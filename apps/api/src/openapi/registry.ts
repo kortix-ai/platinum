@@ -391,7 +391,8 @@ export const COMPONENTS: Record<string, JSON> = {
       state: {
         type: 'string',
         enum: ['pending', 'provisioning', 'starting', 'running', 'stopping',
-               'stopped', 'resuming', 'archived', 'failed-provision',
+               'stopped', 'resuming', 'restoring', 'migrating', 'archiving',
+               'archived', 'unarchiving', 'failed-provision',
                'failed-start', 'lost', 'deleted'],
       },
       type: { type: 'string', enum: ['persistent', 'ephemeral'] },

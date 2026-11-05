@@ -1,0 +1,615 @@
+//go:build linux
+
+package vold
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Format 2 saves behind the ack.
+//
+// A format 2 commit stores its changed blocks as recipes of chunks: plan the
+// cuts, claim the chunks the catalog knows (and their packs), pack and PUT
+// the rest, then PUT one recipe per block. That wave is the commit (98% of a
+// save's time on the rig) and the guest waits for it. With fast ack on
+// (Policy.FastAck, the operator flag and the regional cache, exactly as for
+// format 1) the commit is acknowledged once each changed block sits durably
+// on this host's L1 and on the L2 and a marker and a job file say so; the
+// chunk write follows behind, from the committed image.
+//
+// What the ack leans on is format 1's fast ack, unchanged. The pending unit
+// is the block sha: the commit names its changed blocks as pending
+// (CommitReq.PendingBlocks), the control plane keeps a row per block and
+// holds durable_seq back, the sweep treats a pending sha as live, readers on
+// other hosts find a pending block on the L2 (a format 2 read tries the
+// recipe, then the whole block), a merge waits for it, and a host that dies
+// before the recipes land has its blocks copied from the L2 to S3 whole by
+// another host (volume.flush_l2), which a format 2 volume holds as well.
+//
+// What is new is the behind write, and why it is safe:
+//   - Order. The recipe PUTs come last in the chunk writer, after every pack
+//     it stores or reuses has been stored or claimed (the claim is the sweep
+//     fence: a HEAD, the refresh of a pack older than a day, the restore
+//     from trash). Chunks a new recipe inherits from its base block's recipe
+//     are the one reuse a synchronous commit leaves unclaimed (the base
+//     commit is head until the CAS); behind the ack it is not head, so the
+//     job claims those packs too (ChunkedReq.ClaimBase). The commit, which only names block shas, never references
+//     a chunk or a pack: the recipes do, and they are written after their
+//     claims, inside one writer run bounded by commitCap, so
+//     PackTrustedFor + commitCap stays under the 48 h trash floor
+//     (TestCommitCapKeepsTheGCMargin). A block's pending row keeps its sha
+//     live until its recipe is stored, and the recipe's own packs are
+//     younger than the trash window.
+//   - Durability. The job file (blocks, their bases, the changed units, the
+//     changed files' extents) and the marker (s3pending/c.<commit>, which
+//     says "behind") are fsynced before the control plane hears of the
+//     commit. A daemon restart pins the blocks again (pendingPins) and runs
+//     the job again (requeueFastAck): the committed image comes back through
+//     the image cache and the block store, the blocks from L1.
+//   - Progress. A try that keeps failing, or runs out of its share of the L2
+//     pin (fastAckPinFor), stores the blocks whole from L1 (the format 1
+//     flush) instead, so a pending block always ends up in S3.
+//   - Bound. A mount holds at most behindMountMax unsaved bytes, the host
+//     behindHostMax. Past either, the commit takes the synchronous path: its
+//     ack waits for S3 as it did, and the jobs already behind go on.
+//
+// Not stored behind: idle blocks of the active epoch. Format 1's
+// write-behind stores whole blocks early; for format 2 each would sit in S3
+// beside the recipe the commit writes for it (the sweep keeps a whole block
+// live while a map names it), so the mount's backlog above is the bound on
+// unsaved data and a commit's work overlaps the guest, not its idle blocks.
+
+var (
+	// behindMountMax and behindHostMax bound the unsaved (acknowledged, not
+	// yet in S3 as recipes) bytes of a mount and of the host. Vars for tests
+	// and for PT_VOL_BEHIND_MOUNT_MB / PT_VOL_BEHIND_HOST_MB.
+	behindMountMax = envMB("PT_VOL_BEHIND_MOUNT_MB", 1<<30)
+	behindHostMax  = envMB("PT_VOL_BEHIND_HOST_MB", 4<<30)
+	// behindMaxBlocks: a commit changing more blocks than this takes the
+	// synchronous path (the control plane takes at most 65536 pending).
+	behindMaxBlocks = 16384
+	// behindMaxFiles and behindMaxExtents bound what a job file keeps of the
+	// index's files and of the changed units; more means the planner cuts
+	// without them (no file alignment, every unit of a changed block dirty),
+	// which costs dedup, never correctness.
+	behindMaxFiles   = 1 << 18
+	behindMaxExtents = 1 << 16
+	// behindTries are the chunk write attempts before the blocks are stored
+	// whole; behindTryCap is one attempt's deadline.
+	behindTries  = 3
+	behindTryCap = 20 * time.Minute
+	// behindRetry is the wait between attempts.
+	behindRetry = 2 * time.Second
+)
+
+func envMB(name string, def int64) int64 {
+	if v, err := strconv.ParseInt(os.Getenv(name), 10, 64); err == nil && v > 0 {
+		return v << 20
+	}
+	return def
+}
+
+// behindBlock is one changed block of a behind job.
+type behindBlock struct {
+	Blk  int64  `json:"b"`
+	Sha  string `json:"s"`
+	Base string `json:"p,omitempty"` // the base image's sha of the block, "" for a hole
+}
+
+// behindJob is one acknowledged commit's chunk write.
+type behindJob struct {
+	Org      string        `json:"org"`
+	VolumeID string        `json:"volumeId"`
+	MountID  string        `json:"mountId"`
+	Ref      CommitRef     `json:"ref"`
+	Blocks   []behindBlock `json:"blocks"`
+	// Dirty are the units the commit changed; AllDirty: they were too many
+	// to keep, so every unit of a changed block counts as changed.
+	Dirty    []Extent  `json:"dirty,omitempty"`
+	AllDirty bool      `json:"allDirty,omitempty"`
+	L2       bool      `json:"l2,omitempty"`
+	Format   int       `json:"format"`
+	QueuedAt time.Time `json:"queuedAt"`
+	// HasFiles: <commit>.files beside the job file holds the changed files.
+	HasFiles bool `json:"hasFiles,omitempty"`
+
+	// Files are the index's changed files (kept in a file beside this one).
+	Files []FileExtents `json:"-"`
+	// gate is the mount whose unsaved bytes the job counts in (nil after a
+	// restart).
+	gate *behindGate `json:"-"`
+}
+
+func (j *behindJob) bytes() int64 { return int64(len(j.Blocks)) * BlockSize }
+
+// behindGate bounds one mount's unsaved bytes.
+type behindGate struct{ bytes atomic.Int64 }
+
+// behindState is the daemon's behind jobs.
+type behindState struct {
+	mu    sync.Mutex
+	runs  map[string]*behindRun // by commit id
+	bytes int64                 // the host's unsaved bytes (under mu)
+	// manual (tests): no job starts by itself; the test plays the restart.
+	manual bool
+}
+
+// behindRun is a job running (or waiting) in this process.
+type behindRun struct {
+	job *behindJob
+	// pins: L1 pins (and L2 pins) to release per sha once the blocks are
+	// stored; a retried commit pinned them again.
+	pins map[string]int
+	// counted: the bytes charged to the gate and the host.
+	counted int64
+}
+
+func (d *Daemon) behindDir() string { return filepath.Join(d.cfg.DataDir, "behind") }
+
+func (d *Daemon) behindJobPath(commitID string) string {
+	return filepath.Join(d.behindDir(), commitID+".json")
+}
+
+func (d *Daemon) behindFilesPath(commitID string) string {
+	return filepath.Join(d.behindDir(), commitID+".files")
+}
+
+// behindEligible reports whether a format 2 commit of this mount may be
+// acknowledged before its chunk write: the policy's fast ack (the operator
+// flag and the L2), a host that can write chunks, and a format 2 mount
+// (format 3 stores whole blocks into packs with locators).
+func (m *Mount) behindEligible(st mountState, chunked, packed bool) bool {
+	return chunked && !packed && st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
+}
+
+// behindAdmit reports whether a commit of n blocks may go behind: the mount
+// and the host stay under their bounds, and the commit is not too large.
+func (m *Mount) behindAdmit(n int) bool {
+	if n == 0 || n > behindMaxBlocks {
+		return false
+	}
+	need := int64(n) * BlockSize
+	if g := m.behind.bytes.Load(); g > 0 && g+need > behindMountMax {
+		return false
+	}
+	s := &m.d.behindS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bytes == 0 || s.bytes+need <= behindHostMax
+}
+
+// behindPlan is a commit's changed blocks, pinned on L1 and L2.
+type behindPlan struct {
+	blocks  []behindBlock
+	fa      *fastAckSet
+	done    chan struct{} // closed when the pin wave ended
+	err     error
+	handed  bool // the pins now belong to a job (or were released by a flush)
+	cancel  context.CancelFunc
+	started time.Time
+}
+
+// changedBlocks are the distinct non-zero blocks the commit stores, in block
+// order: the ones whose sha is not what the base already has. (A block that
+// composed back to its base's sha, a hole and a zero block store nothing.)
+func changedBlocks(base, next *ImageMap, dirty []int64) []behindBlock {
+	seen := map[Sha]bool{}
+	var out []behindBlock
+	for _, blk := range dirty {
+		sha := next.Blocks[blk]
+		if sha.IsZero() || sha == base.Blocks[blk] || seen[sha] {
+			continue
+		}
+		seen[sha] = true
+		b := behindBlock{Blk: blk, Sha: sha.String()}
+		if !base.Blocks[blk].IsZero() {
+			b.Base = base.Blocks[blk].String()
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// startBehindPins makes the commit's changed blocks durable on L1 and the
+// L2, in parallel with the index build. The result is read at plan.done.
+func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, blocks []behindBlock) *behindPlan {
+	ctx, cancel := context.WithCancel(ctx)
+	p := &behindPlan{blocks: blocks, fa: &fastAckSet{}, done: make(chan struct{}), cancel: cancel, started: time.Now()}
+	go func() {
+		defer close(p.done)
+		defer cancel()
+		org := m.org()
+		p.err = m.parallel(ctx, len(blocks), func(i int, buf []byte) error {
+			b := blocks[i]
+			sha, err := ParseSha(b.Sha)
+			if err != nil {
+				return err
+			}
+			if _, err := m.d.l1.ReadAt(ctx, org, b.Sha, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err != nil {
+				got, cerr := m.composeBlock(ctx, e, base, b.Blk, buf)
+				if cerr != nil {
+					return cerr
+				}
+				if got != sha {
+					return fmt.Errorf("block %d changed while frozen", b.Blk)
+				}
+			}
+			node, ok := m.d.fastAckBlock(ctx, org, b.Sha, buf)
+			if !ok {
+				return errBehindPin
+			}
+			p.fa.add(b.Sha, node)
+			return nil
+		})
+	}()
+	return p
+}
+
+var errBehindPin = errors.New("vold: a block could not be made durable on L1 and the L2")
+
+// release gives back every pin the wave took, after it ended.
+func (p *behindPlan) release(d *Daemon, org string) {
+	p.cancel()
+	<-p.done
+	shas, _, _ := p.fa.list()
+	for _, s := range shas {
+		d.l1.Unpin(org, s)
+		go d.l2.unpin(org, s)
+	}
+}
+
+// behindJobFor builds the job of a commit whose blocks are pinned. It runs
+// before the epoch merges down: the changed units come from its bitmap.
+func (m *Mount) behindJobFor(st mountState, e *epoch, ref CommitRef, p *behindPlan, files []FileExtents) *behindJob {
+	j := &behindJob{Org: m.org(), VolumeID: st.VolumeID, MountID: st.MountID, Ref: ref, Blocks: p.blocks,
+		L2: st.Policy.L2, Format: st.Policy.Format, QueuedAt: time.Now(), gate: &m.behind}
+	if ex := e.dirtyExtents(); len(ex) <= behindMaxExtents {
+		j.Dirty = ex
+	} else {
+		j.AllDirty = true
+	}
+	if len(files) <= behindMaxFiles {
+		j.Files = files
+		j.HasFiles = len(files) > 0
+	}
+	return j
+}
+
+// recordBehind makes a behind job durable: the job file, then the marker
+// that names its blocks and says "behind" (so a restart pins them and runs
+// the job). The marker is the commit's pending record: it goes last, and a
+// marker never exists without its job file.
+func (d *Daemon) recordBehind(j *behindJob, shas []string) error {
+	if err := os.MkdirAll(d.behindDir(), 0o700); err != nil {
+		return err
+	}
+	if j.HasFiles {
+		raw, err := json.Marshal(j.Files)
+		if err != nil {
+			return err
+		}
+		if err := writeFileSynced(d.behindFilesPath(j.Ref.CommitID), raw); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	if err := writeFileSynced(d.behindJobPath(j.Ref.CommitID), raw); err != nil {
+		return err
+	}
+	b, err := json.Marshal(fastAckMarker{Org: j.Org, Shas: shas, Behind: true})
+	if err != nil {
+		return err
+	}
+	return writeFileSynced(d.markerPath(j.Ref.CommitID), b)
+}
+
+func (d *Daemon) dropBehindFiles(commitID string) {
+	_ = os.Remove(d.behindJobPath(commitID))
+	_ = os.Remove(d.behindFilesPath(commitID))
+}
+
+// trackBehind starts a recorded job once the control plane has answered the
+// commit (or the commit gave up), like trackFastAck: a retried commit of the
+// same id adds its pins to the job already running instead of starting a
+// second one.
+func (d *Daemon) trackBehind(j *behindJob, shas []string) {
+	s := &d.behindS
+	s.mu.Lock()
+	if s.runs == nil {
+		s.runs = map[string]*behindRun{}
+	}
+	if r := s.runs[j.Ref.CommitID]; r != nil {
+		for _, sha := range shas {
+			r.pins[sha]++
+		}
+		s.mu.Unlock()
+		return
+	}
+	r := &behindRun{job: j, pins: map[string]int{}, counted: j.bytes()}
+	for _, sha := range shas {
+		r.pins[sha]++
+	}
+	s.runs[j.Ref.CommitID] = r
+	s.bytes += r.counted
+	s.mu.Unlock()
+	if j.gate != nil {
+		j.gate.bytes.Add(r.counted)
+	}
+	if s.manual {
+		return
+	}
+	go d.runBehind(r)
+}
+
+// BehindBacklog is the host's unsaved bytes and acknowledged commits not
+// yet stored as recipes.
+func (d *Daemon) BehindBacklog() (commits int, bytes int64) {
+	s := &d.behindS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.runs), s.bytes
+}
+
+// runBehind stores a job's blocks: the chunk write, again on a failed try,
+// then whole. It ends with the blocks reported flushed, the pins released
+// and the files gone; a daemon that stops first leaves them for the next.
+func (d *Daemon) runBehind(r *behindRun) {
+	j := r.job
+	t0 := time.Now()
+	var err error
+	for try := 0; try < behindTries; try++ {
+		if try > 0 {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-time.After(behindRetry * time.Duration(try)):
+			}
+		}
+		var res ChunkedResult
+		res, err = d.behindWrite(j)
+		if err == nil {
+			d.logBehind(j, res, t0, "")
+			break
+		}
+		if d.ctx.Err() != nil || errors.Is(err, ErrHandingOff) {
+			return // stopping: the files stay for the next daemon
+		}
+		if volumeGone(err) {
+			log.Printf("[vold] behind commit %s of %s: %v (the volume is gone; dropped)", j.Ref.CommitID, j.VolumeID, err)
+			err = nil
+			break
+		}
+		log.Printf("[vold] behind commit %s of %s: try %d: %v", j.Ref.CommitID, j.VolumeID, try+1, err)
+	}
+	if err != nil {
+		// The chunk write cannot finish: store the blocks whole from L1 (or
+		// the L2), as a format 1 fast ack does. A format 2 volume holds whole
+		// blocks as well; the sweep keeps one live while a map names it, so
+		// this is the exception, not the path.
+		var shas []string
+		for _, b := range j.Blocks {
+			shas = append(shas, b.Sha)
+		}
+		if werr := d.behindWhole(j.Org, shas); werr != nil {
+			if d.ctx.Err() != nil {
+				return
+			}
+			d.alert("vold.behind_commit_stuck", fmt.Errorf("an acknowledged format 2 commit's blocks reached S3 neither as recipes nor whole: %w", werr),
+				map[string]string{"volumeId": j.VolumeID, "commitId": j.Ref.CommitID})
+			// Pinned on L1 and the L2, marker kept: a restart tries again,
+			// and the control plane copies them from the L2 if this host dies.
+			d.forgetBehind(r)
+			return
+		}
+		d.logBehind(j, ChunkedResult{}, t0, fmt.Sprintf(" (stored whole after: %v)", err))
+	}
+	d.finishBehind(r)
+}
+
+func (d *Daemon) logBehind(j *behindJob, res ChunkedResult, t0 time.Time, note string) {
+	log.Printf("[vold] %s commit %s behind: blocks=%d recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B plan=%dms wait=%dms stored in %s, %s after the ack%s",
+		j.MountID, j.Ref.CommitID, len(j.Blocks), res.Recipes, res.RawBlocks, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.WaitedChunks,
+		res.UploadedBytes, res.PlanMs, res.WaitMs, time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond), note)
+}
+
+// behindWrite is one chunk write attempt of a job, from the committed image.
+func (d *Daemon) behindWrite(j *behindJob) (ChunkedResult, error) {
+	if d.cfg.Chunks == nil {
+		return ChunkedResult{}, errors.New("vold: no chunk writer")
+	}
+	ctx, done := d.commitCtx(d.lane(d.ctx, "behind/"+j.VolumeID))
+	defer done()
+	ctx, cancel := context.WithTimeout(ctx, behindTryCap)
+	defer cancel()
+	img, _, err := d.loadImage(ctx, j.Org, j.VolumeID, j.Ref)
+	if err != nil {
+		return ChunkedResult{}, fmt.Errorf("load image: %w", err)
+	}
+	// The commit memory a chunk write plans in, taken in turn with the
+	// host's other large writes; a refusal waits and asks again.
+	var hctx context.Context
+	var release func() int64
+	for {
+		var herr error
+		hctx, release, herr = d.hold(ctx, HoldReq{Since: j.QueuedAt, Blocks: len(j.Blocks)})
+		if herr == nil {
+			break
+		}
+		if !walkBusy(herr) {
+			return ChunkedResult{}, herr
+		}
+		select {
+		case <-ctx.Done():
+			return ChunkedResult{}, context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+	defer release()
+	blocks := make(map[int64]Sha, len(j.Blocks))
+	bases := make(map[int64]Sha, len(j.Blocks))
+	for _, b := range j.Blocks {
+		sha, err := ParseSha(b.Sha)
+		if err != nil {
+			return ChunkedResult{}, err
+		}
+		blocks[b.Blk] = sha
+		if b.Base != "" {
+			if bs, err := ParseSha(b.Base); err == nil {
+				bases[b.Blk] = bs
+			}
+		}
+	}
+	dirty := behindDirty(j)
+	v := view{ls: &layerSet{base: img}, br: imgReader{d: d, org: j.Org, l2: j.L2, format: j.Format}}
+	var res ChunkedResult
+	err = safely(func() error {
+		var werr error
+		res, werr = d.cfg.Chunks.WriteChunked(d.format(hctx, FormatChunked), ChunkedReq{
+			Org: j.Org, VolumeID: j.VolumeID, CommitID: j.Ref.CommitID,
+			Image: v, Dirty: dirty, Blocks: blocks, Base: bases, Files: j.Files, ClaimBase: true,
+		})
+		return werr
+	})
+	return res, err
+}
+
+// behindDirty is the planner's test of a changed unit: a unit of a changed
+// block it does not report is the base's.
+func behindDirty(j *behindJob) func(unit int64) bool {
+	if j.AllDirty || len(j.Dirty) == 0 {
+		return func(int64) bool { return true }
+	}
+	ex := append([]Extent(nil), j.Dirty...)
+	sort.Slice(ex, func(a, b int) bool { return ex[a].Off < ex[b].Off })
+	return func(u int64) bool {
+		off := u * UnitSize
+		i := sort.Search(len(ex), func(i int) bool { return ex[i].Off+ex[i].Len > off })
+		return i < len(ex) && ex[i].Off <= off
+	}
+}
+
+// behindWhole stores blocks whole from L1 (else the L2): the format 1 flush.
+func (d *Daemon) behindWhole(org string, shas []string) error {
+	ctx, cancel := context.WithTimeout(d.lane(d.ctx, "fastack"), 30*time.Minute)
+	defer cancel()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, max(d.cfg.Parallelism/4, 1))
+	errc := make(chan error, len(shas))
+	for _, s := range shas {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(s string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := d.putFromL1(ctx, org, s); err != nil {
+				errc <- err
+			}
+		}(s)
+	}
+	wg.Wait()
+	close(errc)
+	return <-errc
+}
+
+// finishBehind records a job's blocks stored: reported flushed, pins
+// released, the files and the marker gone.
+func (d *Daemon) finishBehind(r *behindRun) {
+	j := r.job
+	for sha, n := range r.pins {
+		for i := 0; i < n; i++ {
+			d.l1.Unpin(j.Org, sha)
+			go d.l2.unpin(j.Org, sha)
+		}
+	}
+	for _, b := range j.Blocks {
+		d.noteFlushed(j.Ref.CommitID, b.Sha)
+	}
+	d.dropBehindFiles(j.Ref.CommitID)
+	_ = os.Remove(d.markerPath(j.Ref.CommitID))
+	d.forgetBehind(r)
+}
+
+// forgetBehind drops a run from the host's books.
+func (d *Daemon) forgetBehind(r *behindRun) {
+	s := &d.behindS
+	s.mu.Lock()
+	if s.runs[r.job.Ref.CommitID] == r {
+		delete(s.runs, r.job.Ref.CommitID)
+		s.bytes -= r.counted
+	}
+	s.mu.Unlock()
+	if r.job.gate != nil {
+		r.job.gate.bytes.Add(-r.counted)
+	}
+}
+
+// recoverBehind runs the job a previous daemon left for commitID, whose
+// marker named shas (L1 pinned them again at start). False: no usable job
+// file; the caller stores the blocks whole.
+func (d *Daemon) recoverBehind(commitID string, mk fastAckMarker, shas []string) bool {
+	if d.cfg.Chunks == nil {
+		return false
+	}
+	raw, err := os.ReadFile(d.behindJobPath(commitID))
+	if err != nil {
+		return false
+	}
+	var j behindJob
+	if json.Unmarshal(raw, &j) != nil || j.Org != mk.Org || j.Ref.CommitID != commitID || len(j.Blocks) == 0 {
+		return false
+	}
+	have := map[string]bool{}
+	for _, s := range shas {
+		have[s] = true
+	}
+	for _, b := range j.Blocks {
+		if !have[b.Sha] || validSha(b.Sha) != nil || (b.Base != "" && validSha(b.Base) != nil) {
+			return false
+		}
+	}
+	if j.HasFiles {
+		// A files file that is torn or gone costs file alignment, not the job.
+		if fb, err := os.ReadFile(d.behindFilesPath(commitID)); err == nil {
+			if json.Unmarshal(fb, &j.Files) != nil {
+				j.Files = nil
+			}
+		}
+	}
+	j.QueuedAt = time.Now()
+	d.trackBehind(&j, shas)
+	return true
+}
+
+// pruneBehindFiles removes job files no marker names (a crash between the
+// two writes of recordBehind), once they are old enough that no commit of
+// this process is about to write its marker.
+func (d *Daemon) pruneBehindFiles() {
+	ents, _ := os.ReadDir(d.behindDir())
+	for _, e := range ents {
+		id, _, ok := strings.Cut(e.Name(), ".")
+		if !ok || validID(id) != nil {
+			continue
+		}
+		if info, err := e.Info(); err != nil || time.Since(info.ModTime()) < time.Hour {
+			continue
+		}
+		if _, err := os.Stat(d.markerPath(id)); errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(filepath.Join(d.behindDir(), e.Name()))
+		}
+	}
+}

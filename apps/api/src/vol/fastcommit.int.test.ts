@@ -82,14 +82,14 @@ afterAll(async () => {
 });
 
 /** A volume whose head is one init commit, with a read/write mount on `hostId`. */
-async function volume(): Promise<{ id: string; head: string; mount: string }> {
+async function volume(format = 1): Promise<{ id: string; head: string; mount: string }> {
   const id = newVolumeId();
   const head = newCommitId();
   const mount = newMountId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, durable_seq)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${otherHost}, 1, 1, 1)`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${otherHost}, ${format}, 1, 1)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${fakeSha('1')}, ${fakeSha('2')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
@@ -319,4 +319,28 @@ dbTest('a job whose blocks are still in flight ends the batch; the jobs before i
   expect(await dispatchMerge(v.id)).toBeTruthy();
   expect(await sent()).toEqual([jobs[1], jobs[2]]);
   await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id} AND state <> 'done'`;
+});
+
+dbTest('a pending block of a chunked volume is healed by its recipe, one of a format 1 volume only by the whole block', async () => {
+  const { submitCommit } = await import('./commits');
+  const { healStalePending } = await import('./fastack');
+  const common = { imageSha: fakeSha('3'), indexSha: fakeSha('4'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+  const pendingOf = async (id: string) => (await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${id}`)[0]!.n;
+  const open = async (format: number, sha: string) => {
+    const v = await volume(format);
+    const c = newCommitId();
+    await submitCommit({ ...common, volumeId: v.id, commitId: c, baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
+    await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+    return v;
+  };
+  const f2 = await open(2, fakeSha('6'));
+  const f1 = await open(1, fakeSha('7'));
+  // Only a recipe exists: the chunked volume's row goes, the format 1 volume's stays.
+  await healStalePending(async (key) => (key.includes('/recipes/') ? { size: 1 } : null));
+  expect(await pendingOf(f2.id)).toBe(0);
+  expect(await pendingOf(f1.id)).toBe(1);
+  expect((await vrow(f2.id)).durable).toBe(2);
+  // The whole block heals either.
+  await healStalePending(async (key) => (key.includes('/blocks/') ? { size: 1 } : null));
+  expect(await pendingOf(f1.id)).toBe(0);
 });

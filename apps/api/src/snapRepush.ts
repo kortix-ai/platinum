@@ -17,7 +17,12 @@
 // backfill), and a box that was asked recently is left alone for two hours —
 // the host's own retry chain covers the first eighty minutes after a failure.
 import { sql } from 'drizzle-orm';
-import { db } from './db/client';
+// The control pool, never the request pool. This pass runs every 60 s outside
+// any request; on a request connection its statement holds up every user query
+// postgres.js pipelines behind it. Prod 2026-11-05: [db.background.slow]
+// 1.0-5.6 s "on the request pool, outside any request" all night, and 6.6 s in
+// IO/DataFileRead at 07:24:30 ([db.silent]). Same move as ghostCommands (#2779).
+import { dbControl as db } from './db/client';
 import { hostCommands, hosts, sandboxes } from './db/schema';
 import { regionScope } from './regionSql';
 
@@ -48,7 +53,12 @@ export const SNAP_REPUSH_SELECT_PER_HOST = SNAP_REPUSH_PER_HOST_PER_PASS * SNAP_
  * was never asked at all.
  */
 export async function selectStaleStopSnaps(): Promise<StaleStopSnap[]> {
-  return await db.execute(sql`
+  return await db.execute(staleStopSnapsQuery()) as unknown as StaleStopSnap[];
+}
+
+/** The statement selectStaleStopSnaps runs, exported for its plan test. */
+export function staleStopSnapsQuery() {
+  return sql`
     WITH open AS (
       SELECT host_id, count(*)::int AS n FROM ${hostCommands}
        WHERE op = 'sandbox.push_snap' AND finished_at IS NULL
@@ -72,15 +82,22 @@ export async function selectStaleStopSnaps(): Promise<StaleStopSnap[]> {
        AND h.last_heartbeat > now() - interval '60 seconds'
        AND COALESCE((h.metadata->>'snapRepushV')::int, 0) >= 1
        AND ${regionScope(sql`h.region`)}
+       -- Asked recently: looked up per candidate, through host_commands_sbx_idx.
+       -- The LIMIT keeps it a per-row subplan. As a plain NOT EXISTS the planner
+       -- costed "finished in the last 2 h" at ~88 rows (a recent-timestamp
+       -- misestimate; prod 2026-11-05 had 4,359) and materialized EVERY command
+       -- of the last two hours fleet-wide to check two candidates: 2,430 pages
+       -- read, 330 ms quiet, 1-6.6 s under load. Per candidate: 32 pages, 10-21 ms.
        AND NOT EXISTS (
-         SELECT 1 FROM ${hostCommands} hc
+         SELECT 1 FROM (SELECT 1 FROM ${hostCommands} hc
           WHERE hc.sandbox_id = s.id AND hc.op = 'sandbox.push_snap'
-            AND (hc.finished_at IS NULL OR hc.finished_at > now() - make_interval(mins => ${SNAP_REPUSH_RETRY_AFTER_MIN})))
+            AND (hc.finished_at IS NULL OR hc.finished_at > now() - make_interval(mins => ${SNAP_REPUSH_RETRY_AFTER_MIN}))
+          LIMIT 1) asked)
     )
     SELECT id, host_id, snap_capture_token, open, pressured FROM stale
      WHERE rn <= ${SNAP_REPUSH_SELECT_PER_HOST}
      ORDER BY host_id, rn
-  `) as unknown as StaleStopSnap[];
+  `;
 }
 
 /** Which of the candidates to ask this pass: per host, the room under the open cap, at most the per-pass number. */

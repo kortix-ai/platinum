@@ -46,7 +46,7 @@ beforeAll(async () => {
   // The bill no longer counts: a volume billed 1 byte moves nothing.
   await vol({ logical: 4e15, unique: 1, swept: true });
   // Without forks 10×; with them (not shown) 40×.
-  const fig = (own: number, raw: number) => ({ own: { volumes: 1, logical: own, raw }, all: { volumes: 2, logical: own * 4, raw }, sampleLevel: 0, at: new Date().toISOString() });
+  const fig = (own: number, raw: number) => ({ own: { volumes: 1, logical: own, raw, stored: raw / 2 }, all: { volumes: 2, logical: own * 4, raw, stored: raw / 2 }, sampleLevel: 0, at: new Date().toISOString() });
   await pg`INSERT INTO region_state (key, value, updated_at) VALUES (${`vol.gc.dedup.org.${org}`}, ${pg.json(fig(4e14, 4e13))}, now())`;
   // An org no longer swept: its figure is stale and left out.
   await pg`INSERT INTO region_state (key, value, updated_at) VALUES (${`vol.gc.dedup.org.${org}_gone`}, ${pg.json(fig(4e15, 1))}, now() - interval '15 days')`;
@@ -67,5 +67,6 @@ dbTest('create and fork median per bucket from create_ms; dedup from the sweep\'
   expect(point('create')?.median_s).toBe(0.2);                       // {100, 300} ms
   expect(point('fork')?.median_s).toBe(0.04);                        // the 9 s root disk fork is not counted
   expect(v.dedup_ratio).toBe(10);
+  expect(v.storage_ratio).toBe(20);                                   // the same files over half the bytes: compression counts
   expect(JSON.stringify(v)).not.toMatch(/bytes|"n"|count/);          // a ratio, never inventory
 });

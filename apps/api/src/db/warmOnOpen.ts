@@ -54,13 +54,16 @@ export function warmOptsFor(pool: string, prepare: boolean, env: string | undefi
 // beat) ever warms, so a script that imports db/client (cas-sweep, migrations,
 // one-off tools) never prepares statements it was not asked to, and
 // limits.db_warm_on_open is the switch for every pool that does warm.
-const armed = new Map<{ options?: any }, number>();
+const armedPools = new Map<{ options?: any }, { ceiling: number; pool: string }>();
 
-/** Register a postgres() client built with warmOptsFor(); it stays cold until applyWarmCap(). */
-export function armWarm<T extends { options?: any }>(client: T): T {
+/**
+ * Register a postgres() client built with warmOptsFor(); it stays cold until
+ * applyWarmCap(). `pool` names it in the registry snapshot (below).
+ */
+export function armWarm<T extends { options?: any }>(client: T, pool = 'cp'): T {
   const warm = client?.options?.warm;
   if (warm) {
-    armed.set(client, warm.max);
+    armedPools.set(client, { ceiling: warm.max, pool });
     warm.max = 0;
   }
   return client;
@@ -69,7 +72,7 @@ export function armWarm<T extends { options?: any }>(client: T): T {
 /** The live cap (app_config limits.db_warm_on_open) for every armed pool, clamped to its env ceiling. */
 export function applyWarmCap(cap: number): void {
   const want = Number.isFinite(cap) ? Math.max(0, Math.floor(cap)) : 0;
-  for (const [client, ceiling] of armed) {
+  for (const [client, { ceiling }] of armedPools) {
     const warm = client.options.warm;
     const n = Math.min(want, ceiling);
     if (warm.max !== n) {
@@ -77,4 +80,126 @@ export function applyWarmCap(cap: number): void {
       warm.max = n;
     }
   }
+}
+
+// ── THE REGISTRY ACROSS A RESTART ────────────────────────────────────────────
+//
+// The registry above lives in the client's memory, so a control plane that has
+// just started has none: its first connections warm one or two statements, then
+// run cold until they are recycled (~4 minutes). A blue-green swap opens a whole
+// pool at once. Prod 2026-11-05 07:03:47, the new process's first 15
+// connections warmed `eligible=1-2` statements each, and [create-timing] total
+// p50 went from ~170 ms to 360-400 ms for 10-15 minutes. The 06:17 swap did
+// the same. Every deploy paid it.
+//
+// So a process that warms writes its registry to a file every minute, and a
+// process that starts seeds its own from that file before it opens its pool
+// to traffic. Blue and green run as the same unit template, so they share
+// systemd's StateDirectory (/var/lib/platinum).
+//
+// A seeded statement is only a candidate for a warm-up. The new code runs one
+// only when it builds exactly the same signature (postgres.js: parameter type
+// oids + text). A statement that no longer parses (a migration dropped its
+// column) fails alone in the warm-up batch, which counts it as `failed`. One
+// that this release never runs costs its slot until its score decays below
+// warm_min_per_min (5-minute half-life). The file holds statement text with
+// $n placeholders and never a parameter value.
+
+/** One remembered statement, as written to the snapshot. `score` is its decayed use count when written. */
+export type WarmEntry = { signature: string; string: string; types: number[]; score: number; tx: boolean };
+
+export const WARM_SNAPSHOT_EVERY_MS = 60_000;
+/** Older than this, a snapshot is ignored: every score in it has decayed by 2^12. */
+export const WARM_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
+const SNAPSHOT_VERSION = 1;
+
+/** Where the registry is kept: PT_DB_WARM_SNAPSHOT ('' turns it off), else $STATE_DIRECTORY/db-warm.json, else nowhere. */
+export function warmSnapshotPath(env: Record<string, string | undefined> = process.env): string | null {
+  const own = env.PT_DB_WARM_SNAPSHOT;
+  if (own !== undefined) return own.trim() || null;
+  const dir = env.STATE_DIRECTORY?.split(':')[0]?.trim();
+  return dir ? `${dir.replace(/\/+$/, '')}/db-warm.json` : null;
+}
+
+/** The statements a client remembers whose score is still warm-eligible, highest score first. */
+export function warmEntries(client: { options?: any }, now = performance.now()): WarmEntry[] {
+  const warm = client?.options?.warm;
+  if (!warm?.seen) return [];
+  const out: WarmEntry[] = [];
+  for (const e of warm.seen.values()) {
+    const score = e.n * Math.pow(0.5, (now - e.at) / warm.half_life_ms);
+    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, tx: e.tx === true });
+  }
+  return out.sort((a, b) => b.score - a.score);
+}
+
+/** An entry the driver would have built itself: the signature is exactly its types and text (connection.js build()). */
+function wellFormed(e: any): e is WarmEntry {
+  return e && typeof e.string === 'string' && e.string.length > 0 && e.string.length <= 16384
+    && Array.isArray(e.types) && e.types.length > 0 && e.types.length <= 256
+    && e.types.every((t: unknown) => Number.isInteger(t) && (t as number) >= 0)
+    && typeof e.signature === 'string' && e.signature === e.types.join(',') + e.string
+    && Number.isFinite(e.score) && e.score > 0;
+}
+
+/**
+ * Seed a client's registry with `entries`, their scores decayed by `ageMs`. A
+ * statement the client already remembers keeps its own count. Inserted lowest
+ * score first, so if the registry is full the least used are the ones evicted
+ * (the driver evicts the oldest-inserted). Returns how many were added.
+ */
+export function seedWarm(client: { options?: any }, entries: unknown[], ageMs = 0, now = performance.now()): number {
+  const warm = client?.options?.warm;
+  if (!warm?.seen || !Array.isArray(entries)) return 0;
+  const decay = Math.pow(0.5, Math.max(0, ageMs) / warm.half_life_ms);
+  const ok = entries.filter(wellFormed).map((e) => ({ ...e, score: e.score * decay }))
+    .filter((e) => e.score >= warm.min_score)
+    .sort((a, b) => a.score - b.score);
+  let added = 0;
+  for (const e of ok) {
+    if (warm.seen.has(e.signature)) continue;
+    warm.seen.set(e.signature, { signature: e.signature, string: e.string, types: e.types.slice(), n: e.score, at: now, tx: e.tx === true });
+    added++;
+    if (warm.seen.size > warm.track) warm.seen.delete(warm.seen.keys().next().value);
+  }
+  return added;
+}
+
+/** Write every warming pool's registry to `path`, atomically. Returns the statements written. */
+export async function writeWarmSnapshot(path: string, nowMs = Date.now()): Promise<number> {
+  const pools: Record<string, WarmEntry[]> = {};
+  let n = 0;
+  for (const [client, { pool }] of armedPools) {
+    if (!client.options?.warm?.max) continue; // a pool the live cap has closed records nothing
+    const entries = warmEntries(client);
+    pools[pool] = (pools[pool] ?? []).concat(entries);
+    n += entries.length;
+  }
+  if (n === 0) return 0;
+  const { writeFile, rename } = await import('node:fs/promises');
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify({ v: SNAPSHOT_VERSION, at: nowMs, pools }), { mode: 0o600 });
+  await rename(tmp, path);
+  return n;
+}
+
+/**
+ * Seed every armed pool from the snapshot at `path`. Null when there is none,
+ * it is unreadable, or it is older than WARM_SNAPSHOT_MAX_AGE_MS: the pool then
+ * starts with an empty registry, as it always did.
+ */
+export async function seedWarmFromSnapshot(path: string, nowMs = Date.now()): Promise<{ seeded: number; ageMs: number } | null> {
+  let doc: any;
+  try {
+    const { readFile } = await import('node:fs/promises');
+    doc = JSON.parse(await readFile(path, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (doc?.v !== SNAPSHOT_VERSION || !Number.isFinite(doc.at) || typeof doc.pools !== 'object' || doc.pools === null) return null;
+  const ageMs = Math.max(0, nowMs - doc.at);
+  if (ageMs > WARM_SNAPSHOT_MAX_AGE_MS) return null;
+  let seeded = 0;
+  for (const [client, { pool }] of armedPools) seeded += seedWarm(client, doc.pools[pool] ?? [], ageMs);
+  return { seeded, ageMs };
 }

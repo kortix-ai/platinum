@@ -29,6 +29,7 @@ export type HostEventKind =
   | 'start_replace_needed' // a resume was refused because its guest address is taken on that host — NOT a defect: the box is left 'stopped' so the next start re-places it, with its memory image, on a host where the address is free
   | 'resume_returned_to_origin' // a memory resume re-placed onto another host failed there; the box went back, stopped and with its memory image, to the host it came from, which had kept its copy (relocationOrigin.ts). warn: retryable, nothing lost
   | 'ch_died'                 // CH process exited unexpectedly
+  | 'state_update_refused'    // a completion's sandbox state named another sandbox than its command, or 'deleted' from an op that does not delete; dropped
   | 'ch_stuck_exit'           // a killed CH has not exited after 60 s (a task in uninterruptible I/O holds it); its box starts elsewhere, and vold's orphan reaper fails the stuck I/O (heartbeat chStuckExits)
   | 'self_test_fail'          // host-agent's 11-check self-test refused state=ready
   | 'phantom_reaped'          // heartbeat ownedSandboxes diff → sandbox marked failed-start

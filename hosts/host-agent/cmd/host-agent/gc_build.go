@@ -385,18 +385,13 @@ func podmanGraphRoot() string {
 // than from anything the scheduler believes it handed out. ok=false means "we
 // could not measure it", and the control plane treats it as absent telemetry.
 func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
+	// to a guest. Min over the loop image's host filesystem too (realdisk.go).
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		return 0, 0, false
 	}
 	const giB = 1 << 30
-	total := int64(st.Blocks) * int64(st.Bsize)
-	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
-	// to a guest.
-	avail := int64(st.Bavail) * int64(st.Bsize)
-	if total <= 0 || avail < 0 {
-		return 0, 0, false
-	}
 	return avail / giB, total / giB, true
 }
 
@@ -439,15 +434,10 @@ func shouldYieldRootfulCache(freePct int64) bool {
 // (== the data disk, since PT_BUILD_TMP lives under dataRoot) drops below the
 // low-water mark. Called from the hourly GC loop.
 func checkBuildDiskHeadroom() {
-	var st syscall.Statfs_t
 	// Stat the data root (the build scratch parent lives under it). Statfs on the
 	// parent is fine even if build-tmp/ doesn't exist yet.
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
-		return
-	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	avail := int64(st.Bavail) * int64(st.Bsize)
-	if total <= 0 {
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		return
 	}
 	freePct := avail * 100 / total

@@ -2241,6 +2241,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if pre != nil {
 		defer pre.abort() // every exit before the release; a no-op after it
 	}
+	// Sync a PRIVATE consumed-metadata replacement beside network setup. The
+	// original is untouched on network failure. Cleanup joins before the caller
+	// releases its lifecycle fence, even when preparation is still in flight.
+	pendingConsume := prepareConsumedStopSnapAsync(snapDir)
+	defer pendingConsume.discard()
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches,
 	// clearing any zombie of the previous life first, and re-apply the network
 	// policy onto it before CH is relaunched (prepareTapNetwork, side by side).
@@ -2286,7 +2291,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// image. Every failure below this point therefore leaves a disk-only stop
 	// snapshot, and a retry cold-boots the kept rootfs. Failures above it never
 	// launched the guest and keep the image resumable.
-	undoConsume, cerr := consumeStopSnapMemoryImage(snapDir)
+	undoConsume, cerr := pendingConsume.publish()
 	if cerr != nil {
 		teardownTAP(meta.Tap)
 		if ipIdx >= 0 {
@@ -2406,8 +2411,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// place. The stop-snap stays for a retried /start, and the mounts are
 	// parked. The volumes themselves thaw first, or an older guest agent's
 	// vol_mount waits out their freeze (volThawBeforeMountCheck).
-	volThawBeforeMountCheck(sandboxID, snapDir)
-	if err := volEnsureMountedAfterRestore(sandboxID, snapDir); err != nil {
+	// One read-only probe of the guest decides, for all three steps, whether
+	// its volumes are asked together or one at a time.
+	volTogether := volResumeTogether(sandboxID, volReadMetas(snapDir))
+	volThawBeforeMountCheck(sandboxID, snapDir, volTogether)
+	if err := volEnsureMountedAfterRestore(sandboxID, snapDir, volTogether); err != nil {
 		stopVMKeepDisk(sandboxID)
 		volCloseAll(sandboxID, false)
 		return "", fmt.Errorf("resume: %w", err)
@@ -2422,7 +2430,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			log.Printf("[host-agent] sandbox %s: guest fs thawed after resume (snapshot was I/O-quiescent)", sandboxID)
 		}
 	}
-	volAfterRestore(sandboxID, snapDir)
+	volAfterRestore(sandboxID, snapDir, volTogether)
 	guestSyncClock(sandboxID)
 	// Off the critical path. This is a best-effort keepalive against the CH-v52
 	// post-restore virtio-net RX stall: it dials and launches immediately either

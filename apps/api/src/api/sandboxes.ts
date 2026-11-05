@@ -32,7 +32,8 @@ import { audit as writeAudit } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating } from '../invmAgent';
+import { retryWhileHostAgentRestarts, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -42,11 +43,13 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
+import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
@@ -354,19 +357,27 @@ const SANDBOX_INVENTORY_COLUMNS = {
  * statement timeout (503); at offset 5,000 the wide read was 1,666-2,429 ms
  * (3,915 buffers from disk), this shape 3.3 ms (5).
  */
-export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false) {
   const page = sqlExpr`(
     SELECT id FROM sandboxes WHERE ${where}
      ORDER BY created_at DESC, id DESC
      LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+  return connection.select(withTotal ? { ...SANDBOX_INVENTORY_COLUMNS, listTotal: listTotalColumn(where) } : SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
 
+/**
+ * The paginated list's total as a column of its page statement: an
+ * uncorrelated subquery, so Postgres runs it once (an InitPlan), and one
+ * statement is one snapshot, so the total and the rows agree without the
+ * repeatable-read transaction the two statements needed.
+ */
+const listTotalColumn = (where: SQL) => sqlExpr<number>`(SELECT count(*)::int FROM sandboxes WHERE ${where})`.mapWith(Number);
+
 /** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
-export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false) {
   const page = sqlExpr`(
     WITH child_keys AS MATERIALIZED (
       SELECT id, created_at FROM sandboxes WHERE ${where}
@@ -374,7 +385,7 @@ export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: S
     SELECT id FROM child_keys ORDER BY created_at DESC, id DESC
     LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+  return connection.select(withTotal ? { ...SANDBOX_INVENTORY_COLUMNS, listTotal: listTotalColumn(where) } : SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
@@ -2562,11 +2573,10 @@ async function loadSbxLite(c: any) {
  *
  * Two halves. Dropping either one is a different bug:
  *
- *   RESTORABLE — `backup_s3_key IS NOT NULL AND backup_state = 'completed'`,
- *   the predicate sweepFailed.ts adopted after the 2026-08-01 loss, kept
- *   character-for-character so "the sweep spared it" and "restore reaches it"
- *   cannot disagree. Both halves matter: the key is written when a backup is
- *   ENQUEUED; only 'completed' means the object finished uploading.
+ *   RESTORABLE — `backup_s3_key IS NOT NULL`, the backup half of the
+ *   predicate in destruction.ts, so "the sweep spared it" and "restore reaches
+ *   it" cannot disagree. The key is written only by a completed backup;
+ *   backup_state is the latest attempt's status and says nothing about it.
  *
  *   SYSTEM-DESTROYED — a non-empty error_message. This is what stops the route
  *   becoming a general undelete. `error_message` on `sandboxes` is written only
@@ -2593,7 +2603,7 @@ async function loadSbxLite(c: any) {
  */
 export function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
-    && !!sbx.backupS3Key && sbx.backupState === 'completed'
+    && !!sbx.backupS3Key
     && String(sbx.errorMessage ?? '').trim() !== '';
 }
 
@@ -2619,6 +2629,12 @@ type SandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
+// Keyed by sandbox id. A row read before a write committed must not be stored
+// after invalidateSbx() ran for that write (loadFence.ts) — the stale-row exec
+// below would otherwise come back for a full TTL.
+const sbxFence = newLoadFence<string>();
+/** GET /v1/sandboxes at or past this logs [list-slow] with its parameters. */
+export const LIST_SLOW_MS = 5_000;
 
 // A sandbox's env, cached per id and VERSION. env_version is bumped by the
 // sandboxes_env_derived trigger on every env change, and the version a caller
@@ -2637,10 +2653,14 @@ export async function sandboxEnvCached(
   const version = sbx.envVersion ?? -1;
   const hit = envCache.get(sbx.id);
   if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
-  const [r] = await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
-    .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+  const r = await sbxFence.load(sbx.id,
+    async () => (await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
+      .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1))[0],
+    (r) => {
+      envCache.set(sbx.id, { version: r?.envVersion ?? version, env: (r?.envVars ?? {}) as Record<string, string>,
+        expires: Date.now() + ENV_CACHE_TTL_MS });
+    });
   const env = (r?.envVars ?? {}) as Record<string, string>;
-  envCache.set(sbx.id, { version: r?.envVersion ?? version, env, expires: Date.now() + ENV_CACHE_TTL_MS });
   if (envCache.size > 10_000) {
     for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
   }
@@ -2747,6 +2767,7 @@ export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
   envCache.delete(id);
+  sbxFence.invalidate(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -2788,8 +2809,8 @@ async function loadSbxCached(c: any) {
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
   // Same org scope as the key above (orgScope/isCrossOrgActor), every column but
   // env_vars.
-  const sbx = await sandboxLiteRowById(auth, id);
-  sbxCache.set(key, { row: sbx, expires: Date.now() + CACHE_TTL_MS });
+  const sbx = await sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+    (row) => sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }));
   // Bound the map; 10k entries is plenty for any realistic burst.
   if (sbxCache.size > 10_000) {
     for (const [k, v] of sbxCache) { if (v.expires < Date.now()) sbxCache.delete(k); if (sbxCache.size < 5_000) break; }
@@ -3204,8 +3225,20 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // destination before copying, so replaying an interrupted client body
     // would corrupt an existing file.
     spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-    upload = await spool.openReadable();
-    await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal, {}, { atomic });
+    const whole = spool;
+    // A host-agent restart (every host roll) refuses new connections and cuts
+    // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
+    // uploads in the second the fast host's agent restarted; lane: 25 of 853).
+    // The write is sent again from the complete spool, so the guest's file
+    // ends whole either way: a cut write is replaced by the full one. Only
+    // while the host heartbeats, within the restart budget.
+    await retryWhileHostAgentRestarts(async () => {
+      upload = await whole.openReadable();
+      await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic });
+    }, {
+      what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
+      budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
+    });
     return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
@@ -5408,6 +5441,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //                                   (default returns a bare array for E2B-SDK
   //                                   compatibility)
   .get('/', async (c) => {
+    const listT0 = performance.now();
     const auth = c.get('auth');
     const stateFilter = c.req.query('state');
     // ?runtime=cell — the dashboard's runtime filter and the SDKs' list(). A
@@ -5450,6 +5484,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const parentFilter = parentQ === undefined ? sqlExpr`true`
       : parentQ === 'none' || parentQ === 'null' ? sqlExpr`parent_id IS NULL`
       : eq(sandboxes.parentId, parentQ);
+    // A slow list says which list it was: the request log carries no query
+    // string, and prod 2026-11-05 had one org's lists at 4-30 s in bursts with
+    // no way to tell which filter they used. Only the list's own parameters,
+    // each reduced to a safe token.
+    const slowList = () => {
+      const ms = performance.now() - listT0;
+      if (ms < LIST_SLOW_MS) return;
+      const tok = (v: string | undefined) => (v === undefined ? '-' : /^[A-Za-z0-9_.:-]{1,64}$/.test(v) ? v : '?');
+      console.warn(`[list-slow] org=${tok(orgId)} ${Math.round(ms)}ms state=${tok(stateFilter)} runtime=${tok(runtimeFilter)} `
+        + `worker=${tok(workerFilter)} parent=${tok(parentQ)} limit=${limit} offset=${offset} paginated=${paginated} peers=${peers.length}`);
+    };
     // A `sandbox:<id>` key sees ONLY its own sandbox and that sandbox's
     // children — never the rest of the org's list. Applied as a WHERE clause,
     // not a post-filter, so pagination counts stay honest.
@@ -5471,8 +5516,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
+    const childPage = !adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null';
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
-      const rows = await (!adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null'
+      const rows = await (childPage
         ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
         : sandboxPage(connection, where!, prefix, peers.length ? 0 : offset));
       const total = paginated
@@ -5480,28 +5526,51 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         : 0;
       return { rows, total };
     };
-    // One local MVCC snapshot: a concurrent create/delete cannot change the
-    // total after the rows were read. Release it before template/peer lookups.
-    const { rows, total: localTotal } = paginated
-      ? await db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' })
-      : await readLocalPage(db);
-    // Inline-resolve template name for the UI (avoids a separate round-trip per
-    // page render). One batched lookup covers the local page or regional prefix.
-    if (rows.length) {
-      const tplIds = [...new Set(rows.map(r => r.templateId).filter((v): v is string => !!v))];
-      if (tplIds.length) {
-        const tpls = await db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds));
-        const m = new Map(tpls.map(t => [t.id, t]));
-        for (const r of rows as any[]) {
-          const t = m.get(r.templateId);
-          r.templateName = t?.name ?? null;
-          // Not a response field: liveLimits below reads it and drops it.
-          r.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
-        }
+    // The page and its total in ONE statement: one snapshot, so a concurrent
+    // create/delete cannot make them disagree, and no transaction around them.
+    // As a repeatable-read transaction of two statements it was four round
+    // trips in a row (begin, page, count, commit); prod 2026-11-05, one org
+    // polling this list ~1/s answered p50 218 ms. An empty first page proves
+    // the total is 0 in that same snapshot (prod 2026-11-05: an org with no
+    // live sandbox polling its list went 60 -> 110 ms when it paid the
+    // fallback). Only a page past the end carries no row to read the total
+    // from: that one keeps the transaction.
+    const pageOffset = peers.length ? 0 : offset;
+    const readPageWithTotal = async (): Promise<{ rows: any[]; total: number }> => {
+      const rows = await (childPage
+        ? sandboxChildPage(db, where!, prefix, pageOffset, true)
+        : sandboxPage(db, where!, prefix, pageOffset, true)) as any[];
+      if (!rows.length && pageOffset === 0) return { rows, total: 0 };
+      if (!rows.length) return db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+      const total = Number(rows[0].listTotal);
+      for (const r of rows) delete r.listTotal;
+      return { rows, total };
+    };
+    const { rows, total: localTotal } = paginated ? await readPageWithTotal() : await readLocalPage(db);
+    // The page's lookups each read only the page's rows, so they go out
+    // together, one round trip instead of three in a row: the template name
+    // for the UI (one batched lookup for the local page or regional prefix),
+    // root_disk/work_disk/home_disk (vol/rootDisk.ts) and scratch_disk.
+    const tplIds = [...new Set((rows as any[]).map((r) => r.templateId).filter((v): v is string => !!v))];
+    const base = (rows as any[]).map(withPublicRegion) as any[];
+    const [tpls, rooted, scratched] = await Promise.all([
+      tplIds.length
+        ? db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds))
+        : Promise.resolve(null),
+      withRootDisks(base),
+      withScratchDisks(base),
+    ]);
+    const tplById = new Map((tpls ?? []).map((t) => [t.id, t]));
+    const out = rooted.map((r: any, i: number) => {
+      const row: any = { ...r, scratch_disk: scratched[i]!.scratch_disk };
+      if (tpls) {
+        const t = tplById.get(row.templateId);
+        row.templateName = t?.name ?? null;
+        // Not a response field: liveLimits below reads it and drops it.
+        row.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
       }
-    }
-    // root_disk: one batched lookup for the page (vol/rootDisk.ts).
-    const out = await withScratchDisks(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
+      return row;
+    });
     // live_resize: pure, from each row's own metadata (liveResize.ts), held to
     // what /resize would accept for it (liveLimits).
     { const { liveResizeView } = await import('../liveResize');
@@ -5516,6 +5585,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const merged = mergeRows(out as any[], replies, { sortKey: 'createdAt' });
       const page = merged.rows.slice(offset, offset + limit);
       if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map(r => r.region).join(','));
+      slowList();
       if (!paginated) return c.json(page);
       const remote = replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
       return c.json({
@@ -5525,6 +5595,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     }
 
+    slowList();
     if (!paginated) return c.json(out);
     return c.json({ rows: out, total: localTotal, offset, limit, has_more: offset + rows.length < localTotal });
   })
@@ -7090,7 +7161,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
     //
-    // backup_s3_key + backup_state='completed' is a CLAIM the row makes about
+    // backup_s3_key is a CLAIM the row makes about
     // an object it does not own the lifetime of: reapS3Keys (reconciler.ts)
     // deletes the object 30 days after deleted_at while the columns stay set
     // forever. Un-tombstoning on the strength of that claim alone would take a
@@ -7864,10 +7935,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // clean after the stop's final commit remounts at head anywhere
       // (privateMountsPinningSource).
       const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
-      // Independent reads: one round trip, not two.
-      const [nodeAttachments, privateMounts] = nsm
-        ? await Promise.all([nsm.nodeAttachmentsOf(id).then((rows) => rows.length), nsm.privateMountsPinningSource(id, sbx.hostId)])
-        : [0, 0];
+      // One statement: the node rows, the private rows and the source host's
+      // unflushed list (vol/nodeShareMove.ts startMountPins).
+      const { nodeAttachments, privateMounts } = nsm
+        ? await nsm.startMountPins(id, sbx.hostId)
+        : { nodeAttachments: 0, privateMounts: 0 };
       if (nsm) timing.mark('vol_mounts');
       // Never book a wedged source: the box is leaving it regardless.
       // A cell starts where its Worker's live cells run, or waits: on any other
@@ -10069,8 +10141,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // grant itself (the first expose, a public flip, a new generation after a
     // revoke) still takes the locked path and is recorded. Marked audited so
     // the safety net never turns the skip into an unaudited_mutation row (#1712).
-    if (unchanged) c.set('audited' as any, true);
-    else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
+    if (unchanged) {
+      c.set('audited' as any, true);
+      // A re-expose that changed nothing gives its org write token back, so a client's
+      // periodic re-expose sweep cannot starve that org's real writes (orgMutationLimit.ts).
+      if (c.get('orgMutCharged' as any) && auth.orgId) orgMutationRefund(auth.orgId, id);
+    } else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
   })

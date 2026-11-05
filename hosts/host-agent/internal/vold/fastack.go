@@ -91,6 +91,10 @@ type faCommit struct {
 type fastAckMarker struct {
 	Org  string   `json:"org"`
 	Shas []string `json:"shas"`
+	// Behind: a format 2 commit whose chunk write follows its ack; a job
+	// file beside it (chunkbehind.go) says what to write. A daemon that
+	// predates the field ignores it and stores the blocks whole.
+	Behind bool `json:"behind,omitempty"`
 }
 
 func (d *Daemon) pendingPath(org, sha string) string {
@@ -323,6 +327,7 @@ func pendingPins(dataDir string) [][2]string {
 
 // requeueFastAck resumes the S3 PUTs a previous daemon left pending.
 func (d *Daemon) requeueFastAck() {
+	defer d.pruneBehindFiles()
 	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "s3pending"))
 	for _, e := range ents {
 		name := e.Name()
@@ -348,6 +353,13 @@ func (d *Daemon) requeueFastAck() {
 			if len(shas) == 0 {
 				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
 				continue
+			}
+			if mk.Behind {
+				if d.recoverBehind(id, mk, shas) {
+					continue
+				}
+				// No usable job: the blocks go whole, and the files with them.
+				d.dropBehindFiles(id)
 			}
 			d.trackFastAck(id, mk.Org, shas)
 			continue
