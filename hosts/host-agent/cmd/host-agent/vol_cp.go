@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -29,6 +30,21 @@ func volPath(format string, a ...any) string {
 }
 
 func volPost(ctx context.Context, path string, body, out any, timeout time.Duration) error {
+	return volPostEnc(ctx, path, body, out, timeout, false)
+}
+
+// volZstdMin is the smallest request body worth compressing; below it the
+// frame's overhead and the CPU buy nothing.
+const volZstdMin = 4 << 10
+
+var volZstd, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+
+// volPostEnc is volPost that sends a body of volZstdMin bytes or more as
+// Content-Encoding: zstd when zstdOK (the control plane advertised it in the
+// mount's policy, Policy.ZstdBody). A control plane that rolled back to one
+// without it refuses such a body with 400 or 415; the request is then sent
+// again as it always was, so a rollback never fails a commit.
+func volPostEnc(ctx context.Context, path string, body, out any, timeout time.Duration, zstdOK bool) error {
 	if dl, ok := ctx.Deadline(); ok {
 		if d := time.Until(dl); d < timeout {
 			timeout = d
@@ -41,17 +57,52 @@ func volPost(ctx context.Context, path string, body, out any, timeout time.Durat
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cpURL+path, &buf)
+	plain := buf.Bytes()
+	// Every /vol call is idempotent on its ids (intent and commit by
+	// commitId, reports by mount and generation). Marked so, the transport
+	// resends a request that died on a kept-alive connection the CP had just
+	// closed ("EOF" before any response), instead of failing a user's commit.
+	// The key is over the plain body, whichever way it travels.
+	idem := volIdemKey(path, plain)
+	wire, enc := plain, ""
+	if zstdOK && len(plain) >= volZstdMin {
+		wire, enc = volZstd.EncodeAll(plain, make([]byte, 0, len(plain)/8+64)), "zstd"
+	}
+	for {
+		err := volSend(ctx, path, wire, enc, idem, out, timeout)
+		var he *httpStatusError
+		if enc != "" && errors.As(err, &he) && zstdNotSupported(he) {
+			if vold.SetCPRefusesZstd() {
+				log.Printf("[host-agent] vol %s: control plane does not take a zstd body (%d); sending commits plain until a policy says it does", path, he.status)
+			}
+			wire, enc = plain, ""
+			continue
+		}
+		return err
+	}
+}
+
+// zstdNotSupported is a refusal that means the control plane cannot read a
+// zstd body, as opposed to one that found the request itself wrong: 415, or
+// the 400 a control plane without the encoding answers, which parsed the
+// compressed bytes as JSON and so saw a null body ("Expected object, received
+// null", vol/hostApi.ts fail). A genuine bad request is never sent again.
+func zstdNotSupported(e *httpStatusError) bool {
+	return e.status == http.StatusUnsupportedMediaType ||
+		(e.status == http.StatusBadRequest && strings.Contains(e.body, "received null"))
+}
+
+func volSend(ctx context.Context, path string, wire []byte, enc, idem string, out any, timeout time.Duration) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cpURL+path, bytes.NewReader(wire))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
-	// Every /vol call is idempotent on its ids (intent and commit by
-	// commitId, reports by mount and generation). Marked so, the transport
-	// resends a request that died on a kept-alive connection the CP had just
-	// closed ("EOF" before any response), instead of failing a user's commit.
-	req.Header.Set("X-Idempotency-Key", volIdemKey(path, buf.Bytes()))
+	if enc != "" {
+		req.Header.Set("Content-Encoding", enc)
+	}
+	req.Header.Set("X-Idempotency-Key", idem)
 	resp, err := (&http.Client{Transport: cpTransport, Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
@@ -99,7 +150,7 @@ func (volCP) BeginIntent(ctx context.Context, r vold.IntentReq) (vold.Intent, er
 
 func (volCP) SubmitCommit(ctx context.Context, r vold.CommitReq) (vold.CommitResp, error) {
 	var out vold.CommitResp
-	err := volPost(ctx, volPath("commits"), r, &out, 60*time.Second)
+	err := volPostEnc(ctx, volPath("commits"), r, &out, 60*time.Second, r.Zstd)
 	return out, err
 }
 

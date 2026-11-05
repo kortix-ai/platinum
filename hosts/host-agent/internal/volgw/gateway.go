@@ -240,6 +240,8 @@ type session struct {
 	overwrittenCount int
 	started          time.Time
 	steps            stepTimer
+	// planned and applied count a merge's plan actions, for its [perf] line.
+	planned, applied int
 }
 
 // stepTimer times the steps of one gateway operation for its [perf] line.
@@ -431,6 +433,9 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 			}
 		}
 		ops = append(ops, volimg.EntryOp{Entry: e})
+		if len(ops)%1024 == 0 {
+			volimg.Progressed(s.ctx) // a merge's lease (lease.go) sees the re-read move
+		}
 	}
 	s.steps.mark("entries")
 	if err := s.fs.Flush(); err != nil {

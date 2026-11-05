@@ -69,7 +69,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
@@ -3051,8 +3051,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/vol/commits', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostSubmitCommit(id, await c.req.json().catch(() => null));
-    return c.json(r.body, r.status as any);
+    // Upload time (the body read) is logged apart from the handler's own, so the
+    // access log's duration is not read as control-plane work.
+    const { readCommitBody, logCommitBody } = await import('../vol/commitBody');
+    const body = await readCommitBody(c.req.raw);
+    if (!body.ok) {
+      logCommitBody(id, body, 0, body.status);
+      return c.json({ error: body.error, code: 'invalid_body' }, body.status);
+    }
+    const t0 = performance.now();
+    let status = 500;
+    try {
+      const r = await hostSubmitCommit(id, body.json);
+      status = r.status;
+      return c.json(r.body, r.status as any);
+    } finally {
+      logCommitBody(id, body, Math.round(performance.now() - t0), status);
+    }
   })
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');
@@ -3097,6 +3112,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostCompleteMerge(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // A running merge that is making progress asks for more time (vol/hostApi.ts hostExtendMerge).
+  .post('/:id/vol/merges/:commandId/extend', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostExtendMerge(id, c.req.param('commandId'), await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
   // Fast commits: the inline metadata of a commit reached S3; fast-acked

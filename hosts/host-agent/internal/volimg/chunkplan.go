@@ -154,7 +154,7 @@ const (
 	streamAhead = 4
 	// planWorkersMax bounds a plan's workers (and so its jobs ahead) on a
 	// large host: past this the plan waits on New, not on reads or hashes.
-	planWorkersMax = 8
+	planWorkersMax = 16
 )
 
 // planExtra counts, host-wide, the workers plans run past their first.

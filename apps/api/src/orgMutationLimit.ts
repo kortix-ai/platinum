@@ -36,7 +36,7 @@
 // The limiter itself is unchanged: same token bucket, same key, same defaults,
 // same admin exemption, same `0 disables`.
 
-import { envInt, rateCheck } from './rateLimit';
+import { envInt, rateAllow, rateCheck, rateRefund } from './rateLimit';
 
 /** Documented in OPS.md. Changing either changes a published default. */
 const DEFAULT_RATE = 20;
@@ -71,6 +71,22 @@ export function orgMutationCheck(orgId: string, now: number = Date.now()): OrgMu
   if (r.ok) return { ok: true };
   denied += 1;
   return { ok: false, ratePerS, burst, retryAfterS: r.retryAfterS };
+}
+
+/**
+ * Return the org token a write was charged when the write changed nothing.
+ *
+ * A periodic client re-exposes every sandbox's ports: prod 2026-11-04, one org
+ * sent up to 92 POST /expose in one second, nearly all no-ops, and drained the
+ * 60-token burst, so 5,169 of its writes were refused in 3 h, among them the
+ * stops, starts and execs that arrived in the same second. A no-op costs one
+ * cached read. Bounded per sandbox (1/s, burst 5) so refunds cannot turn
+ * repeated no-ops on one box into an unlimited write budget.
+ */
+export function orgMutationRefund(orgId: string, sandboxId: string, now: number = Date.now()): void {
+  if (orgMutRatePerS() <= 0) return;
+  if (!rateAllow(`orgmutrefund:${sandboxId}`, 1, 5, now)) return;
+  rateRefund(`orgmut:${orgId}`, orgMutBurst());
 }
 
 /**

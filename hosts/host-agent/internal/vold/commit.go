@@ -1765,6 +1765,12 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
+	// A peer mount records which epoch this commit id is cut from before
+	// the commit can land, so a replay after a host loss always finds the
+	// head among its own commits (flushchain.go).
+	if err := m.putCommitMarker(ctx, e); err != nil {
+		return fail(err)
+	}
 	// The records as the epoch was taken, on every attempt: a commit that
 	// failed (the control plane away, S3 down) is retried with its image
 	// unchanged while syncs and the change log go on placing newer copies.
@@ -2300,7 +2306,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	req := CommitReq{
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
-		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
+		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta, Zstd: st.Policy.sendZstd(),
 		// A removal the commit carries is this mount's own change. A sub_path
 		// mount's copies are judged the same way: its index and its copy
 		// records both name paths under the mount, and a merge of a copy
@@ -2449,6 +2455,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if e.rp() != nil {
 		m.st.Replayed = true
 	}
+	// This commit is head and holds the replay's blocks (the first epoch):
+	// the chains the replay sealed are no longer needed.
+	pruneSealed := resp.Outcome == "fast" && !e.carrier && len(m.st.SealedChains) > 0
 	m.st.LastCommitID = m.st.BaseCommitID
 	m.st.LastCommitAt = now
 	wasUnflushed := !m.st.UnflushedAt.IsZero()
@@ -2459,6 +2468,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	baseImage := m.st.BaseRef.ImageSha
 	_ = m.saveStateLocked()
 	m.stMu.Unlock()
+	if pruneSealed {
+		m.pruneSealedChains()
+	}
 	// base.bin follows behind: a restart that finds it older than the state
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)
@@ -4569,6 +4581,7 @@ func (m *Mount) reopenLocked(spec MountSpec) error {
 	m.st.JailDir = spec.JailDir
 	m.st.MountPath = spec.MountPath
 	m.st.Policy = spec.Policy
+	policyApplied(spec.Policy)
 	// Synced, not the usual rename: a crash must not find the old state
 	// (closed, synced) over overlays the new guest has written into.
 	b, err := json.MarshalIndent(&m.st, "", " ")
@@ -4592,6 +4605,7 @@ func (d *Daemon) retire(m *Mount) bool {
 	m.gone.Store(true)
 	m.stashAdopt()
 	m.dropFlushHead()
+	m.dropFlushChain()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())
 	}
@@ -4621,9 +4635,7 @@ func (d *Daemon) retireOnce(m *Mount) {
 		if gone != "" {
 			_ = os.RemoveAll(gone)
 		}
-		if rest, _ := os.ReadDir(filepath.Dir(dir)); len(rest) == 0 {
-			_ = os.Remove(filepath.Dir(dir))
-		}
+		removeMountParentIfEmpty(filepath.Dir(dir))
 	})
 }
 

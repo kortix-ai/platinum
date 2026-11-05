@@ -146,8 +146,10 @@ func TestChunkedClaimGateSpentStopsClaims(t *testing.T) {
 	if res.NewChunks <= 8*catalogClaimMax {
 		t.Fatalf("only %d chunks", res.NewChunks)
 	}
-	if n := sc.claims.Load(); n != sc.answer+claimEmptyMax {
-		t.Fatalf("%d claims, want %d", n, sc.answer+claimEmptyMax)
+	// The claims in flight when the catalog turned (at most one more than
+	// the answers so far) end with nothing too, then the breaker's own.
+	if n := sc.claims.Load(); n < sc.answer+claimEmptyMax || n > 2*sc.answer+1+claimEmptyMax {
+		t.Fatalf("%d claims, want %d to %d", n, sc.answer+claimEmptyMax, 2*sc.answer+1+claimEmptyMax)
 	}
 	if res.CatalogErrors != 0 {
 		t.Fatalf("%d catalog errors for a spent budget", res.CatalogErrors)
@@ -176,11 +178,11 @@ func TestChunkedClaimGateOneEmptyKeepsClaiming(t *testing.T) {
 	sc := &flakyEmptyCatalog{memCatalog: newMemCatalog(), empty: map[int64]bool{2: true, 5: true}}
 	s := newSynthWrite(sc, 64<<20, synthAvgChunk, testLogf(t))
 	s.run(t)
-	if s.cw.catalogSpent {
+	if s.cw.lanes().plan.isDead() {
 		t.Fatal("two answers of nothing apart took the budget for spent")
 	}
-	if n := sc.claims.Load(); n < 6 || s.cw.claimAnswered != s.n-2*catalogClaimMax {
-		t.Fatalf("%d claims, %d of %d chunks answered", n, s.cw.claimAnswered, s.n)
+	if n := sc.claims.Load(); n < 6 || s.cw.lanes().plan.answeredNow() != s.n-2*catalogClaimMax {
+		t.Fatalf("%d claims, %d of %d chunks answered", n, s.cw.lanes().plan.answeredNow(), s.n)
 	}
 }
 
@@ -215,8 +217,8 @@ func TestChunkedClaimGateFirstWriterRegisters(t *testing.T) {
 	if a.cw.claimGap == 0 {
 		t.Fatal("the first write did not sample")
 	}
-	if a.cw.claimCalls*4 > a.batches*claimsPerBatch(a.perBat) {
-		t.Fatalf("%d claims on the planner's path of %d batches", a.cw.claimCalls, a.batches)
+	if a.cw.lanes().plan.calls*4 > a.batches*claimsPerBatch(a.perBat) {
+		t.Fatalf("%d claims on the planner's path of %d batches", a.cw.lanes().plan.calls, a.batches)
 	}
 	b := newSynthWrite(cat, 4<<30, synthAvgChunk, nil)
 	b.cw.w.Upload = "vc_synth_b"
@@ -351,7 +353,7 @@ type heldRegistrar struct {
 
 func (c *heldRegistrar) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
 	buf := make([]byte, 64<<10)
-	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ").registrar(") {
+	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ").registrar") {
 		c.hmu.Lock()
 		c.entered++
 		c.hmu.Unlock()

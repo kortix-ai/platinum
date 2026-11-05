@@ -19,7 +19,7 @@ import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { captureMessage } from '../observability';
-import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
+import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
@@ -1566,6 +1566,12 @@ export type VolMount = {
   generation: number; commit: CommitRef; baseCommitId: string; s3Prefix: string;
   policy: VolPolicy;
   /**
+   * The previous generation of an fsync-class mount: vold seals its flush
+   * chain and lays its acknowledged flushes over head before the guest boots
+   * (vold replay.go). Only to hosts at VOL_V_FSYNC.
+   */
+  replay?: { mountId: string; generation: number; floor?: number };
+  /**
    * A generation left unflushed on this host: vold reattaches it, overlays
    * and all. When it is gone (drained and retired before the CP heard), vold
    * opens `fallback` instead, the next generation at head, and the mount
@@ -1618,6 +1624,8 @@ export type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
+  /** This control plane takes a POST vol/commits body sent as Content-Encoding: zstd (vol/commitBody.ts). A host that predates it ignores the field and sends plain. */
+  zstdBody?: boolean;
   /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
   syncBudgetMs?: number; maxDeferMs?: number;
   /** A writable drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts); a sub_path one from VOL_V_DRIVE_LOG_SUBDIR. */
@@ -1653,6 +1661,12 @@ export type VolPolicy = {
    * it ignores it and keeps the older limits above.
    */
   rpoTargetS?: number;
+  /**
+   * What a guest fsync waits for (vold flush level). 'peer' for a single
+   * writer of an fsync-class volume on a host at VOL_V_FSYNC; absent means
+   * 'commit', today's default.
+   */
+  durability?: 'commit' | 'node' | 'peer';
 };
 
 /**
@@ -1691,6 +1705,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     minIntervalMs,
     l2,
     fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
     policy.inlineMeta = true;
@@ -1745,11 +1760,48 @@ export function singleWriterMount(row: { mountPath: string; readOnly: boolean; s
   return row.mountPath === '/' && syncMode !== 'drive';
 }
 
-export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1): VolMount {
+/**
+ * Whether a mount runs fsync-class (milestone A): the volume asked for it,
+ * the mount is its single writer (a shared mount's head moves by merges, so
+ * a replay could not be laid over it), and the host keeps flush chains.
+ */
+export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive'>, syncMode: string | null | undefined, durability: string | null | undefined, hostVolV: number): boolean {
+  return durability === 'fsync' && hostVolV >= VOL_V_FSYNC && singleWriterMount(row, syncMode);
+}
+
+/** How many generations a replay looks back at most (vold replayWalkMax). */
+export const REPLAY_WALK_MAX = 32;
+
+/**
+ * A start's fsync-class mount replays its lost flushes (vold replay.go): its
+ * last host may be gone with flushes acknowledged after the head. Only a row
+ * a start just re-pointed (pending, generation+1 at head), on any op: a start
+ * boots its root disk and exclusive mounts with sandbox.create
+ * (rootVolume.ts repointRootMount), a memory resume re-points with
+ * sandbox.start.
+ *
+ * The generation before is not always the one that holds them: a start that
+ * failed before its host opened it leaves it empty (onSandboxState parks it).
+ * So vold walks from the generation before down to `floor` and replays the
+ * newest chain that holds a flush. The floor is the generation that cut the
+ * head commit when this mount cut it (everything older is in the head);
+ * otherwise the walk's own bound. After a clean stop the replay lays nothing.
+ */
+export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>, head?: { mountId: string | null; generation: number | null } | null): VolMount {
+  if (vm.policy.durability !== 'peer' || row.state !== 'pending' || row.generation <= 1) return vm;
+  const from = row.generation - 1;
+  const cutHere = head?.mountId === row.id && head.generation != null && head.generation >= 1 && head.generation <= from;
+  const floor = cutHere ? head!.generation! : Math.max(1, from - REPLAY_WALK_MAX + 1);
+  vm.replay = { mountId: row.id, generation: from, floor };
+  return vm;
+}
+
+export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1, durability?: string | null): VolMount {
   // An exclusive mount is the volume's one writer: no drive sync, no drive
   // log, no read-only view; its commits fast-forward the head (git mode).
   const exclusive = row.exclusive === true;
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, singleWriterMount(row, syncMode));
+  if (fsyncMount(row, syncMode, durability, hostVolV)) policy.durability = 'peer';
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
   // M0: a writable shared mount (home: many writers, per-file merges) gets
@@ -1792,7 +1844,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
 }
 
 /** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
-type MountVolume = { syncMode: string; volFormat: number | null; headCommitId: string | null; head: CommitRecord | null };
+type MountVolume = { syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null };
 
 /** A row a statement sent as JSON (to_jsonb), mapped the way drizzle maps a select of `table`. */
 function rowFromJson<T>(table: Parameters<typeof getTableColumns>[0], j: Record<string, unknown>): T {
@@ -1831,19 +1883,19 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Prom
       (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
          FROM ${volumeMounts} m WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
-      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format,
+      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'durability', v.durability,
                                                   'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
          FROM ${volumes} v LEFT JOIN ${volumeCommits} c ON c.id = v.head_commit_id
         WHERE v.id IN (SELECT lm.volume_id FROM ${volumeMounts} lm WHERE lm.sandbox_id = ${sandboxId} AND lm.unmounted_at IS NULL)) AS vols,
       (SELECT json_build_object('disk_gb', s.disk_gb, 'org_id', s.org_id) FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS sbx,
       (SELECT COALESCE(json_agg(si), '[]'::json) FROM (${subimagesOfSandboxQuery(sandboxId)}) si) AS subimages
   `) as Array<Record<string, unknown>>;
-  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
+  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; durability?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
     rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
     volV: Number(r?.vol_v ?? 0),
     modes: new Map(vols.map((v) => [v.id, {
-      syncMode: v.sync_mode, volFormat: v.vol_format, headCommitId: v.head_commit_id,
+      syncMode: v.sync_mode, volFormat: v.vol_format, durability: v.durability ?? 'async', headCommitId: v.head_commit_id,
       head: v.head ? rowFromJson<CommitRecord>(volumeCommits, v.head) : null,
     }])),
     sbx: r?.sbx ? json<{ disk_gb: number; org_id: string }>(r.sbx) : undefined,
@@ -1899,7 +1951,10 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // whatever order they were read, so the boot's volMounts (and the guest's
   // device order) varied, and optionalMounts.int flaked on it (2026-11-04).
   const made = (r: MountRow) => new Date(r.createdAt as any).getTime() || 0;
-  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // Mounts made in one create share created_at, and their ulids are not
+  // monotonic within a millisecond: the path breaks that tie (as the read's
+  // ORDER BY does), the id only what is left.
+  rows.sort((a, b) => rank(a) - rank(b) || made(a) - made(b) || (a.mountPath < b.mountPath ? -1 : a.mountPath > b.mountPath ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
   const repoints: Promise<void>[] = [];
@@ -1972,11 +2027,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       // exactly what it boots on.
       const [updated] = await ex.update(volumeMounts).set({ state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() })
         .where(eq(volumeMounts.id, row.id)).returning();
-      const vm = volMountPayload(updated, ref, volV, mode, format);
+      const vm = volMountPayload(updated, ref, volV, mode, format, vinfo?.durability);
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format);
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format, vinfo?.durability);
       }
       out.push(vm); privateDisks++;
       continue;
@@ -1989,7 +2044,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
-      if (ref) { out.push(volMountPayload(row, ref, volV, mode, format)); privateDisks++; }
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability), row, c)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
@@ -2005,7 +2060,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning() as PromiseLike<MountRow[]>).then(([updated]) => {
-      out[slot] = volMountPayload(updated, at.ref, volV, mode, format);
+      out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability), updated, vinfo?.head);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }

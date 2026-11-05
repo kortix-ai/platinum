@@ -165,6 +165,14 @@ type RmLike = (path: string, options: { force?: boolean; recursive?: boolean }) 
 let statfsImpl: StatfsLike = (path) => statfs(path);
 let rmImpl: RmLike = (path, options) => rm(path, options);
 let retryDelaysMs = [1_000, 10_000, 60_000];
+/** The receive loop's idle and absolute timers. Real timers in production; a
+ *  test swaps in a virtual clock so the timeouts never depend on runner load. */
+export type ReceiveTimers = { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
+const REAL_RECEIVE_TIMERS: ReceiveTimers = {
+  set: (fn, ms) => setTimeout(fn, ms),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+let receiveTimers = REAL_RECEIVE_TIMERS;
 const HEARTBEAT_MS = 60_000;
 
 // ── state ───────────────────────────────────────────────────────────────────
@@ -638,8 +646,9 @@ export async function spoolFileUpload(
     const onIdle = () => { counters.receiveTimeouts++; cancelReader(new FileUploadReceiveTimeout('idle')); };
     const onAbsolute = () => { counters.receiveTimeouts++; cancelReader(new FileUploadReceiveTimeout('absolute')); };
     signal?.addEventListener('abort', onAbort, { once: true });
-    let idle = setTimeout(onIdle, L.idleReceiveMs);
-    const absolute = setTimeout(onAbsolute, L.absoluteReceiveMs);
+    const timers = receiveTimers;
+    let idle = timers.set(onIdle, L.idleReceiveMs);
+    const absolute = timers.set(onAbsolute, L.absoluteReceiveMs);
     try {
       while (reader) {
         if (signal?.aborted) throw abortError();
@@ -653,8 +662,8 @@ export async function spoolFileUpload(
         });
         if (receiveFailure) throw receiveFailure;
         if (next.done) break;
-        clearTimeout(idle);
-        idle = setTimeout(onIdle, L.idleReceiveMs);
+        timers.clear(idle);
+        idle = timers.set(onIdle, L.idleReceiveMs);
         const value = next.value;
         if (!value?.byteLength) continue;
         if (value.byteLength > L.maxInputChunkBytes) {
@@ -681,7 +690,7 @@ export async function spoolFileUpload(
       reader?.cancel(error).catch(() => {});
       throw error;
     } finally {
-      clearTimeout(idle); clearTimeout(absolute);
+      timers.clear(idle); timers.clear(absolute);
       signal?.removeEventListener('abort', onAbort);
       try { reader?.releaseLock(); } catch {}
     }
@@ -758,6 +767,7 @@ export function _resetFileUploadSpoolForTests() {
   statfsImpl = (path) => statfs(path);
   rmImpl = (path, options) => rm(path, options);
   retryDelaysMs = [1_000, 10_000, 60_000];
+  receiveTimers = REAL_RECEIVE_TIMERS;
   resolvedDir = undefined;
 }
 export function _setFileUploadSpoolDirForTests(path: string, fallback?: string) {
@@ -769,6 +779,7 @@ export function _setFileUploadSpoolLimitsForTests(limits: Partial<FileUploadSpoo
 export function _setFileUploadSpoolReceiveTimeoutForTests(idleMs: number, absoluteMs = Math.max(idleMs, L.absoluteReceiveMs)) {
   L = { ...L, idleReceiveMs: idleMs, absoluteReceiveMs: absoluteMs };
 }
+export function _setFileUploadSpoolReceiveTimersForTests(timers: ReceiveTimers) { receiveTimers = timers; }
 export function _setFileUploadSpoolFsForTests(fs: { statfs?: StatfsLike; rm?: RmLike; retryDelaysMs?: number[] }) {
   if (fs.statfs) statfsImpl = fs.statfs;
   if (fs.rm) rmImpl = fs.rm;

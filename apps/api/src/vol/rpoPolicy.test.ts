@@ -26,6 +26,13 @@ const row = (o: Record<string, unknown>) => ({
 }) as any;
 const ref = { commitId: 'c1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 } as any;
 
+describe('the commit body encoding is advertised', () => {
+  test('every mount policy says the control plane takes a zstd commit body, whatever the host', () => {
+    for (const hostVolV of [0, 2, 15]) expect(mountPolicy(ORG, hostVolV).zstdBody).toBe(true);
+    expect(mountPolicy(ORG, 15, true).zstdBody).toBe(true);
+  });
+});
+
 describe('the bounded RPO is on by default', () => {
   test('the defaults: 60 s target, alert at the target, warn before it', () => {
     const lim = volRpoLimits();

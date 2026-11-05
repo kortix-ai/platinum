@@ -565,7 +565,14 @@ for H in "${HOSTS[@]}"; do
     # mmap lock forever, so the read, and with it this roll, never returns.
     # comm and cgroup are read without that lock. comm is 15 chars: 'cloud-hyperviso'.
     ch_pids() { for f in /proc/[0-9]*/comm; do c=\$(cat \"\$f\" 2>/dev/null) || continue; [ \"\$c\" = cloud-hyperviso ] || continue; p=\${f#/proc/}; echo \${p%/comm}; done; }
-    live_vms() { for p in \$(ch_pids); do sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # A VMM already on its way out is not a session VM: a zombie, or a process
+    # with PF_EXITING (0x4 in /proc/PID/stat's flags) such as a VMM stuck in
+    # exit_mm, which can stay for hours after its sandbox stopped. The new
+    # agent reaps it, and counted as live it looked like a VM the restart
+    # killed (pt-host-ams-5 2026-11-04: an archived box's VMM, exiting since
+    # 17:37, aborted the 20:03 roll). /proc/PID/stat is read without the mmap lock.
+    exiting_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ \"\${3:-}\" = Z ] || [ \$(( \${9:-0} & 4 )) -ne 0 ]; }
+    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
     # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
     # POST, how many ended by a stop/delete/archive/transfer command for that
     # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
@@ -670,9 +677,14 @@ for H in "${HOSTS[@]}"; do
     sleep ${PT_RECOVERY_SETTLE_SECONDS:-30}
     post_ch=\$(ch_pids | grep -c . || true)
     post_vms=\$(live_vms)
-    # Ten seconds of slack before the restart: a stop dispatched by the old
-    # agent just before it went down still counts as a stop.
-    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 10))\" --no-pager 2>/dev/null)
+    # Two minutes of slack before the restart: a stop dispatched by the old
+    # agent before it went down still counts as a stop. A big stop runs long:
+    # pt-host-ams-5 2026-11-04, a 12 GiB stop sent 17 s before the restart
+    # waited 5 s for a snapshot slot and finished 6 s after it; with ten
+    # seconds of slack it was "unexplained" and the roll aborted. Only a
+    # command for that very sandbox excuses it, so a longer window cannot hide
+    # a VM the restart killed.
+    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 120))\" --no-pager 2>/dev/null)
     echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: a restart must never kill a VM. These are the only lines the agent
     # logs when it kills a hypervisor on its own judgement; any of them in the
@@ -755,7 +767,7 @@ for H in "${HOSTS[@]}"; do
       # count-only check failed a healthy dev roll on exactly that: 2026-11-03,
       # 51.159.110.159, 10 VMs to 7 while dev deleted a sandbox every ~2 s.
       carrier_post_vms=\$(live_vms)
-      carrier_journal=\$(journalctl -u platinum-host-agent --since \"@\$((carrier_restart_epoch - 10))\" --no-pager 2>/dev/null)
+      carrier_journal=\$(journalctl -u platinum-host-agent --since \"@\$((carrier_restart_epoch - 120))\" --no-pager 2>/dev/null)
       vm_lost \"\$carrier_pre_vms\" \"\$carrier_post_vms\" \"\$carrier_journal\"
       echo \"    carrier vm gate: \$carrier_pre_ch→\$carrier_post_ch; \$excused ended by a stop/delete command, \$lost unexplained\"
       if [ \"\$lost\" -gt 1 ]; then

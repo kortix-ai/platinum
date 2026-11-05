@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -115,10 +114,8 @@ var diskCategoryCache sync.Map // string (category name) → diskCategoryCacheEn
 func scanDiskUsage() diskUsageSnapshot {
 	out := diskUsageSnapshot{DataRoot: dataRoot}
 
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err == nil {
-		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
-		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
+	if total, avail, ok := dataDiskReal(); ok {
+		out.FsTotalBytes, out.FsAvailBytes = total, avail
 	}
 
 	now := time.Now().Unix()

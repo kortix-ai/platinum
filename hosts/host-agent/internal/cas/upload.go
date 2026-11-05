@@ -578,6 +578,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		return nil, fmt.Errorf("cas.upload manifest PUT: %w", err)
 	}
 
+	if opts.Class == chunkclass.Template {
+		rememberTemplateSeed(f, fi, localPath, manifest)
+	}
+
 	dur := time.Since(tStart)
 	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d holes=%d heads=%d known_skipped=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
 		templateID, chunkCount, uploaded.Load(), dupSkipped, holeChunks, heads.Load(), knownSkips.Load(), refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),

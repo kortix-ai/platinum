@@ -142,6 +142,17 @@ describe('a merge past its deadline', () => {
       { id: 'j1', state: 'failed', attempts: 1, failures: MERGE_MAX_DEADLINE_FAILURES + 1, error: 'x' },
     ]);
   });
+  test('parks a lone job at once when its try already had the whole 4 h cap', () => {
+    // An extended merge reaches the cap on its first try: six more 4 h tries
+    // would hold the volume's lock and FIFO for a day before it parked.
+    const f = { ...classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' }), atCap: true };
+    expect(planMergeFailure([J(1, { failures: 0 })], f, 'x', NOW)).toEqual([
+      { id: 'j1', state: 'failed', attempts: 1, failures: 1, error: 'x' },
+    ]);
+    // A batch at the cap is still split first, and below it a lone job retries.
+    expect(planMergeFailure(range(4), f, 'x', NOW).every((u) => u.state === 'pending')).toBe(true);
+    expect(planMergeFailure([J(1, { failures: 0 })], { ...f, atCap: false }, 'x', NOW)[0]!.state).toBe('pending');
+  });
   test('the batch is down to one job by then', () => {
     expect(selectMergeBatch(range(64, { failures: MERGE_MAX_DEADLINE_FAILURES }), NOW).batch).toHaveLength(1);
   });

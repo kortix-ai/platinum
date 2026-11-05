@@ -113,7 +113,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
 
 /** Was this sandbox's host heartbeating as of the lookup vsockProxyURLFor just
  *  did? Unknown (legacy PT_VSOCK_PROXY_URL path, no host row) reads as yes. */
-function hostHeartbeating(sandboxId: string): boolean {
+export function hostHeartbeating(sandboxId: string): boolean {
   return _proxyCache.get(sandboxId)?.hostHeartbeating ?? true;
 }
 

@@ -90,6 +90,17 @@ impl RootDisk {
         Some(format!("{size} GB{free}{grow}"))
     }
 
+    /// Its size and what is free, and nothing about growth: for a mount
+    /// (/work) whose growth the API does not report, so no line ever lends
+    /// it the root disk's (`98 GB, 7.8 GB free`; `92% used` without a size).
+    pub fn usage_line(&self) -> Option<String> {
+        match (self.size_gb, self.free_bytes, self.used_pct) {
+            (Some(size), free, _) => Some(format!("{size} GB{}", free.map(|f| format!(", {} free", human_bytes(f))).unwrap_or_default())),
+            (None, _, Some(p)) => Some(format!("{p}% used")),
+            _ => None,
+        }
+    }
+
     /// The warning, when the disk is not being saved.
     pub fn warning(&self) -> Option<&RootDiskWarning> {
         self.warning.as_ref().filter(|w| !w.code.is_empty() || !w.message.is_empty())

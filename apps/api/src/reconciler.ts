@@ -2106,26 +2106,15 @@ async function cycle(): Promise<void> {
   // See reconcileStalledTemplateBuilds() (bottom of file) for the full writeup.
   await reconcileStalledTemplateBuilds();
 
-  // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
-  // data path). The DB integrity migration scrubbed existing ones; this
-  // catches future drift so the count stays at 0 instead of growing.
-  // pg_stat_statements showed this query as the #1 by total exec time
-  // (56 ms × every 10 s cycle = 5 % of one core burned). Two fixes:
-  //   (a) Only check commands created in the last 7 days (older ones
-  //       were validated by a prior sweep and host_commands TTL purges
-  //       finalised ones at >7 d anyway).
-  //   (b) Only run every 30th cycle (~5 min). Ghost commands are a
-  //       legacy-drift safety net, not a hot path.
+  // 3.2) Reap ghost host_commands: their sandbox row was hard-deleted (the
+  // tombstone purge, the failed-start reapers). Every 30th cycle (~5 min).
+  // Each pass reads only the deletion ledger since the last one; the full
+  // 7-day scan runs on a process's first pass and once a day (ghostCommands.ts).
   if ((phantomTickCounter % 30) === 0) {
-    const ghosts = await db.execute(sql`
-      DELETE FROM ${hostCommands} c
-       WHERE c.sandbox_id IS NOT NULL
-         AND c.created_at > NOW() - INTERVAL '7 days'
-         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = c.sandbox_id)
-       RETURNING c.id
-    `);
-    if ((ghosts as any[]).length) {
-      console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+    const { reapGhostCommands } = await import('./ghostCommands');
+    const ghosts = await reapGhostCommands();
+    if (ghosts.deleted) {
+      console.log(`[reconciler] deleted ${ghosts.deleted} ghost host_commands (${ghosts.full ? 'full scan' : 'since the last pass'})`);
     }
   }
 
@@ -2315,23 +2304,9 @@ async function cycle(): Promise<void> {
       }
     }
 
-    // templates: hard-delete rows in state='deprecated' once zero sandboxes
-    // (live OR soft-deleted) reference them. By the time the sandbox purge
-    // above has drained, mock/inline/old-version templates have no FK refs
-    // left and can be dropped — keeping them around is just admin-view
-    // clutter and confusing for operators picking a template. On-disk
-    // rootfs.ext4 files stay until an operator runs the cleanup script;
-    // we don't auto-rm them from a reconciler because the wrong delete is
-    // unrecoverable.
-    const reapedTpls = await dbGlobal.execute(sql`
-      DELETE FROM templates t
-       WHERE t.state = 'deprecated'
-         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)
-       RETURNING id
-    `);
-    if ((reapedTpls as any[]).length > 0) {
-      console.log(`[reconciler] purged ${(reapedTpls as any[]).length} deprecated templates (0 sandbox refs)`);
-    }
+    // templates: hard-delete deprecated rows no sandbox references — hourly,
+    // on the control pool (deprecatedTemplatePurge.ts).
+    await (await import('./deprecatedTemplatePurge')).purgeDeprecatedTemplates();
   }
 
   // 3.5) Auto-lifecycle enforcement.

@@ -236,7 +236,13 @@ func hygieneCall(sandboxID string, mode hygieneMode, phase string, r reseedReq, 
 
 func logHygiene(sandboxID string, mode hygieneMode, phase string, out hygieneOutcome, err error) {
 	result := "ok"
-	if err != nil {
+	switch {
+	case err != nil && out.path == "none" && !mode.reseedRequired():
+		// Best effort, and expected: the guest's agent predates the op (a root
+		// volume keeps the agent its disk was made with) and a cold boot's CRNG
+		// is its own. Not FAILED (main2 2026-11-04 read like a broken start).
+		result = "skipped (the guest's agent is older than this op; a cold boot needs no reseed): " + err.Error()
+	case err != nil:
 		result = "FAILED: " + err.Error()
 	}
 	warn := ""

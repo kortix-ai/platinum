@@ -47,6 +47,7 @@ import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
+import { adminReadDb } from '../adminReadDb';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
@@ -583,7 +584,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // several admins may hold that tab at once. Recomputing a GROUP BY over a
     // day of billing_events per poll, per tab, is work the product never asked
     // for — see analyticsCache.ts. Keyed on `hours`, its only input.
-    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => db.execute(sql`
+    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => adminReadDb().execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
@@ -1501,7 +1502,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // audits, and prod answered it in 1.1 s p50, 4.6 s p90 (2026-11-03, 3 h)
       // on an admin tab that polls it. The planner tick recomputes the same
       // plan every 5 min anyway (capacitySampler.ts).
-      cachedAnalytics('admin:capacity-plan', CAPACITY_PLAN_TTL_MS, () => loadCapacityPlans(db), { staleMs: CAPACITY_PLAN_STALE_MS }),
+      cachedAnalytics('admin:capacity-plan', CAPACITY_PLAN_TTL_MS, () => loadCapacityPlans(adminReadDb()), { staleMs: CAPACITY_PLAN_STALE_MS }),
       wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
         ? fanOut(c, (body: any) => {
             if (!Array.isArray(body?.plans) || !body.plans.every((p: any) => p && typeof p.region === 'string' && Array.isArray(p.pools) && Array.isArray(p.orgs))) {
@@ -1554,7 +1555,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE h.state != 'lost'
          ORDER BY h.ram_allocated_mb::float / NULLIF(h.ram_total_mb, 0) DESC NULLS LAST
       `),
-      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT state, count(*)::int AS n
           FROM sandboxes
          WHERE deleted_at IS NULL
@@ -1563,7 +1564,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
-      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT created_at, org_id, resource_id, ip,
                metadata->'excluded_hosts' AS excluded_hosts,
                metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
@@ -1575,7 +1576,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
-      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT date_trunc('hour', created_at) AS hour, count(*)::int AS n
           FROM sandboxes
          WHERE org_id != 'org_pool_warm_internal'
@@ -1762,7 +1763,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so
   // summing them must never be presented as physically reclaimable disk.
   .get('/top-orgs.json', async (c) => {
-    const rows = await cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => db.execute(sql`
+    const rows = await cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(sql`
       WITH sandbox_activity AS (
         SELECT s.org_id,
                COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')      ::int AS running,

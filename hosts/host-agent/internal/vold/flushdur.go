@@ -443,6 +443,14 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 	if err != nil {
 		return err
 	}
+	// The off-host head and the fence (flushchain.go): a chain sealed by a
+	// replay elsewhere fails this flush, so it is never acknowledged.
+	if err := m.putFlushLink(ctx, mf.Seq, head, mf.Epoch); err != nil {
+		if errors.Is(err, errFlushSealed) {
+			m.d.alert("vold.flush_sealed", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
+		}
+		return err
+	}
 	b, err := json.Marshal(flushHead{Org: m.org(), Head: head, Seq: mf.Seq, Epoch: mf.Epoch})
 	if err != nil {
 		return err
