@@ -88,6 +88,11 @@ type S3Store struct {
 
 	// chunkedOrgs: org -> when a read without a format last found a recipe.
 	chunkedOrgs sync.Map
+
+	// recipeDisk: the on-disk recipe cache (SetRecipeCache), nil when off.
+	recipeDisk   atomic.Pointer[recipeDisk]
+	recipeMu     sync.Mutex
+	recipeFlight map[string]*recipeFlight
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit

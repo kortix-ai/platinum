@@ -394,6 +394,10 @@ func runVoldChild() {
 			// small metadata cache.
 			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1})
 			st.SetMetaFallback(volStoreMetaFallback)
+			// Recipes of format 2 blocks, kept on disk across restarts.
+			if err := st.SetRecipeCache(filepath.Join(volDataDir(), "recipes"), int64(envInt("VOLD_RECIPE_CACHE_BYTES", 1<<30))); err != nil {
+				log.Printf("[vold] recipe cache: %v", err)
+			}
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.

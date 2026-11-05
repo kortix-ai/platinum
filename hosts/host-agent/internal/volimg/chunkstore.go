@@ -63,12 +63,18 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
+	f, _ := cs.(recipeForgetter)
 	_, cached := recipeCache.get(recipeKey(org, sha))
+	cached = cached || (f != nil && f.HasRecipe(org, sha))
 	buf, err := assembleOnce(ctx, cs, org, sha, want)
 	if err != nil && cached && ctx.Err() == nil {
-		// The cached recipe may be one a later write replaced (a pack
-		// compaction moved the block): read it again once.
+		// The cached recipe (memory or disk) may be one a later write
+		// replaced (a pack compaction moved the block): drop it and read
+		// it again once.
 		recipeCache.del(recipeKey(org, sha))
+		if f != nil {
+			f.ForgetRecipe(org, sha)
+		}
 		buf, err = assembleOnce(ctx, cs, org, sha, want)
 	}
 	return buf, err
@@ -113,26 +119,28 @@ func (s *S3Store) noteChunked(ctx context.Context, org string) {
 }
 
 func (s *S3Store) GetRecipe(ctx context.Context, org, sha string) (*Recipe, error) {
-	if r, ok := recipeCache.get(recipeKey(org, sha)); ok {
+	k := recipeKey(org, sha)
+	if r, ok := recipeCache.get(k); ok {
 		return r, nil
 	}
 	want, err := ParseSHA(sha)
 	if err != nil {
 		return nil, err
 	}
-	blob, err := s.getRecipeBlob(ctx, org, want)
+	if rd := s.recipeDisk.Load(); rd != nil {
+		if blob, ok := rd.get(k); ok {
+			if rec, err := decodeRecipeBlob(sha, blob); err == nil {
+				recipeCache.put(k, rec)
+				return rec, nil
+			}
+			rd.del(k)
+		}
+	}
+	rec, err := s.loadRecipe(ctx, org, sha, want)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := Decode(blob)
-	if err != nil {
-		return nil, err
-	}
-	rec, err := DecodeRecipe(raw)
-	if err != nil {
-		return nil, fmt.Errorf("volimg: recipe %s: %w", sha, err)
-	}
-	recipeCache.put(recipeKey(org, sha), rec)
+	recipeCache.put(k, rec)
 	return rec, nil
 }
 
@@ -182,10 +190,20 @@ func (s *S3Store) PutRecipe(ctx context.Context, org, sha string, rec *Recipe) e
 	if err := rec.Validate(); err != nil {
 		return err
 	}
-	if err := s.put(ctx, s.key(ObjectKey(org, KindRecipes, sha)), Encode(EncodeRecipe(rec))); err != nil {
+	blob := Encode(EncodeRecipe(rec))
+	k := recipeKey(org, sha)
+	// The recipe is replaced, not kept beside an older one a cache holds.
+	recipeCache.del(k)
+	if rd := s.recipeDisk.Load(); rd != nil {
+		rd.del(k)
+	}
+	if err := s.put(ctx, s.key(ObjectKey(org, KindRecipes, sha)), blob); err != nil {
 		return err
 	}
-	recipeCache.put(recipeKey(org, sha), rec)
+	recipeCache.put(k, rec)
+	if rd := s.recipeDisk.Load(); rd != nil {
+		rd.put(k, blob)
+	}
 	return nil
 }
 
