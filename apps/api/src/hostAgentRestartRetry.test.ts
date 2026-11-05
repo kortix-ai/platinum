@@ -29,6 +29,20 @@ const fast = { budgetMs: 60, delayMs: 5 };
 // Dev deploy 41959450645) without any sleep taken; a real sleep here is 2 s.
 const noSleep = { budgetMs: 60_000, delayMs: 2_000 };
 
+/** A virtual clock: sleep() advances time instantly and is recorded, so tests
+ *  assert on what the loop DID (sleeps taken, virtual time spent) and not on how
+ *  long a loaded runner took to execute it. */
+function fakeClock() {
+  let t = 1_000_000;
+  const sleeps: number[] = [];
+  return {
+    sleeps,
+    elapsed: () => t - 1_000_000,
+    now: () => t,
+    sleep: async (ms: number) => { sleeps.push(ms); t += ms; },
+  };
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // The runtime contract. These call bun's fetch for real, so an upgrade that
 // renames the code — which would silently switch the retry off — fails here
@@ -223,11 +237,11 @@ describe('riding out a restart', () => {
 
   it('a first-attempt success costs nothing extra', async () => {
     let n = 0;
-    const started = Date.now();
+    const clock = fakeClock();
     await retryWhileHostAgentRestarts(async () => { n++; return 'ok'; },
-      { what: 'stat_file sbx_x', hostHeartbeating: true, ...noSleep });
+      { what: 'stat_file sbx_x', hostHeartbeating: true, ...noSleep, ...clock });
     expect(n).toBe(1);
-    expect(Date.now() - started).toBeLessThan(noSleep.delayMs / 2);
+    expect(clock.sleeps).toEqual([]);
   });
 });
 
@@ -256,11 +270,11 @@ describe('what must pass straight through', () => {
 describe('a host that is gone for good', () => {
   it('fails on the FIRST refusal when the host stopped heartbeating', async () => {
     let n = 0;
-    const started = Date.now();
+    const clock = fakeClock();
     const caught = await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
-      { what: 'exec sbx_x', hostHeartbeating: false, ...noSleep }).then(() => null, (e) => e);
+      { what: 'exec sbx_x', hostHeartbeating: false, ...noSleep, ...clock }).then(() => null, (e) => e);
     expect(n).toBe(1);
-    expect(Date.now() - started).toBeLessThan(noSleep.delayMs / 2);
+    expect(clock.sleeps).toEqual([]);
     expect(caught.message).toContain('has not heartbeated');
     expect(caught.cause).toBeInstanceOf(Error);
   });
@@ -269,21 +283,18 @@ describe('a host that is gone for good', () => {
     let n = 0;
     // Coarse delay relative to the budget on purpose: it is the only way to see
     // whether the deadline accounts for the sleep it is about to take. With 80ms
-    // steps the honest loop gives up at ~160ms and one that checks the clock
-    // WITHOUT the pending sleep runs to ~240ms — i.e. past its own ceiling.
-    //
-    // 80/200 and not 25/60: the same shape at 25ms left ~10ms of headroom, and
-    // the TLS fixture above pushed real runs past it about half the time. The
-    // ceiling is unchanged and so is what it discriminates; only the margin on
-    // both sides of it grew, from ~10ms to ~40ms.
+    // steps the honest loop gives up at 160ms of virtual time (a third sleep would
+    // end at 240ms, past the 200ms ceiling); one that checks the clock WITHOUT the
+    // pending sleep would take that third sleep. The clock is virtual, so this is
+    // exact rather than a margin against scheduler jitter.
     const coarse = { budgetMs: 200, delayMs: 80 };
-    const started = Date.now();
+    const clock = fakeClock();
     const caught = await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
-      { what: 'exec sbx_x', hostHeartbeating: true, ...coarse }).then(() => null, (e) => e);
-    const elapsed = Date.now() - started;
-    expect(n).toBeGreaterThan(1);
+      { what: 'exec sbx_x', hostHeartbeating: true, ...coarse, ...clock }).then(() => null, (e) => e);
+    expect(n).toBe(3);
+    expect(clock.sleeps).toEqual([80, 80]);
     // The budget is a ceiling on the CALLER's wait, sleeps included.
-    expect(elapsed).toBeLessThanOrEqual(coarse.budgetMs);
+    expect(clock.elapsed()).toBeLessThanOrEqual(coarse.budgetMs);
     expect(caught.message).toContain('an ORDINARY restart is ruled out');
     expect(caught.message).toContain('systemctl status platinum-host-agent');
     // It must not overclaim: 58.7s restarts exist (ams-3, 2026-08-08), so the

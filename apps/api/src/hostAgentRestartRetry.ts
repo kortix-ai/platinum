@@ -183,9 +183,15 @@ export async function retryWhileHostAgentRestarts<T>(
     /** Also ride out these errors. Only for an op that is safe to send again
      *  whole (a file write from a complete spool), never for exec. */
     alsoRetry?: (e: unknown) => boolean;
+    /** Clock and sleep, injectable so a test can assert on the retry schedule
+     *  without measuring wall time. Production passes neither. */
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
   },
 ): Promise<T> {
-  const started = Date.now();
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const started = now();
   const deadline = started + opts.budgetMs;
   for (let n = 1; ; n++) {
     try {
@@ -196,7 +202,7 @@ export async function retryWhileHostAgentRestarts<T>(
         // customer request was one 500 among thousands and invisible as a class.
         console.warn(
           `[vsock-rpc] rode out a host-agent restart: ${opts.what} succeeded on attempt ${n} ` +
-          `after ${Date.now() - started}ms of refused connections ` +
+          `after ${now() - started}ms of refused connections ` +
           `(total retries=${restartRetryStats.retries}, recovered=${restartRetryStats.recovered})`,
         );
       }
@@ -207,12 +213,12 @@ export async function retryWhileHostAgentRestarts<T>(
       // Check the deadline INCLUDING the sleep we are about to take, so the
       // budget is a ceiling on the caller's wait and not merely on when we stop
       // starting attempts.
-      if (Date.now() + opts.delayMs >= deadline) {
+      if (now() + opts.delayMs >= deadline) {
         restartRetryStats.exhausted++;
-        throw exhausted(e, opts.what, n, Date.now() - started);
+        throw exhausted(e, opts.what, n, now() - started);
       }
       restartRetryStats.retries++;
-      await new Promise((r) => setTimeout(r, opts.delayMs));
+      await sleep(opts.delayMs);
     }
   }
 }
