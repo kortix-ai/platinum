@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "db-egress-meter",
  "pr": 2831,
- "commit": "33f75b7a3939271e9785d0b913f4f4655d7e5fae",
+ "commit": "f523c43be5ec77fecf4b71df3b762c5b6f361384",
  "claim": "Every control-plane and cas-gc database statement's reply bytes are counted in the driver; [db.egress] logs the top 10 every 5 min and pages above 2 MB/s over 15 min.",
  "metrics": [
   {
@@ -75,14 +75,37 @@
    "result": "pass",
    "fails_without_change": true,
    "without_change": "main has no db/egressMeter.ts: the file fails to import"
+  },
+  {
+   "id": "egressMeter.int.test.ts::a child process that imports db/client.ts and queries prints exactly its own stdout, and no egress line anywhere",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the first revision of this PR (reporter started by db/client.ts, lines on stdout) the child's stdout carried '[db.egress] window=0s (exit, partial) ...' and 3 top lines after its JSON; the same leak failed requestMeter.concurrency.int.test.ts in CI with 'JSON Parse error: Unexpected identifier db', reproduced locally"
+  },
+  {
+   "id": "egressMeter.int.test.ts::a process that opts in reports its windows on stderr, never on stdout",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "first revision: the opted-in child's [db.egress] exit report went to stdout"
+  },
+  {
+   "id": "requestMeter.concurrency.int.test.ts::two independent Bun processes settle the identical receipt concurrently and charge it exactly once",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/requestMeter.concurrency.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": false
   }
  ],
  "eval": [
   {
    "kind": "ci",
-   "commit": "33f75b7a3939271e9785d0b913f4f4655d7e5fae",
+   "commit": "f523c43be5ec77fecf4b71df3b762c5b6f361384",
    "result": "pass",
-   "detail": "src/db/*.int.test.ts one process each, before -> after identical: 17 suites all pass, pgErrors and schema-columns-exist fail 1/1 both times (shared test DB not migrated: volumes.durability missing); egressMeter.int 5/5; requestSettlement int 13/13 + 1/1; 26 unit files (src/db, config, db-client-guards, capabilityLoss, dbBlockers) + 6 server/cas-gc unit files pass; giga unittest 686 ok; tsc clean; bun build scripts/cas-sweep.ts ok",
+   "detail": "on gh/main 6ea3a8e5a: all 20 src/db int suites pass (egressMeter.int 7/7); 8 requestMeter int files pass (concurrency 1/1, failed on the first revision with the CI JSON Parse error); 25 other child-spawning int tests pass; requestSettlement int 13/13 + 1/1; egressMeter unit 17/17 and related unit files pass; giga unittest 686 ok; tsc clean",
    "source": "local bun 1.4.2 + postgres:16 (pt-pg16-int)"
   }
  ],
