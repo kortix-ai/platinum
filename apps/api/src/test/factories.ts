@@ -14,6 +14,7 @@
 // sandboxes/hosts/templates are still deleted explicitly by the suite that made them.
 
 import type postgres from 'postgres';
+import { flushAudit } from '../audit';
 
 type PG = ReturnType<typeof postgres>;
 
@@ -152,6 +153,10 @@ export async function makeSandbox(
  * a cascade either. Safe to call for an org that has no billing rows.
  */
 export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
+  // Drain the buffered audit writer first: rows queued for this org (the org
+  // delete's own audit, a late invite/share event) would otherwise be inserted
+  // after the DELETEs below and trip the audit_events -> organisation FK.
+  await flushAudit();
   await pg`DELETE FROM billing_request_watermarks WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_request_journal  WHERE org_id = ${orgId}`;
   // audit_events references the org NO ACTION too, so it must go first or the
@@ -200,6 +205,9 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // once the merged tree ran everything in one process: auth.orgdelete.int
   // raised 23503 on this exact row while passing alone. Idempotent, so it is
   // free when nothing raced.
+  // Flush first so nothing buffered can land between this delete and the org
+  // delete; flushAudit awaits any in-flight batch as well as the queue.
+  await flushAudit();
   await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
   // The tier engine writes these when a test's org verifies, saves a card or
   // pays while flags.tier_auto_upgrade is on; they reference the org.
