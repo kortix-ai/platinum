@@ -6,6 +6,16 @@
  "claim": "The nightly sweep keeps revalidating before every batch but reads only snapshots published since its previous read, instead of scanning the sandboxes heap each time (75% of prod DB disk reads).",
  "metrics": [
   {
+   "name": "full sandboxes reads per sweep run (fixture: freeze + 4 batch revalidations)",
+   "unit": "reads",
+   "before": 5,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T13:33Z/2026-11-05T13:35Z",
+   "source": "casGC.streaming.test.ts 'the freeze reads in full...' with a read counter: main's casGC.ts full=5 delta=0, this change full=1 delta=4"
+  },
+  {
    "name": "prod: sandboxes disk blocks read per minute while the sweep runs (before only)",
    "unit": "blocks/min",
    "before": 209393,
