@@ -2442,17 +2442,23 @@ async function cycle(): Promise<void> {
   if ((vmPressureRows as any[]).length) {
     const { recordHostEvent } = await import('./hostEvents');
     const { freeTempSpaceInvm } = await import('./invmAgent');
+    const { vmHealStateFor, VM_HEAL_ERROR_STREAK } = await import('./vmDiskHeal');
     for (const r of (vmPressureRows as any[])) {
       const used = r.used_pct as number;
       const critical = used >= vmCritPct;
       // dedupeWithinMinutes=60: each band only emits once per hour per
-      // sandbox so a long-stuck guest doesn't bury the events feed.
+      // sandbox so a long-stuck guest doesn't bury the events feed. The row
+      // stays hourly; at critical the ERROR stops once the self-heal has
+      // freed nothing twice running (the disk is the tenant's own data), and
+      // the heal itself backs off (vmDiskHeal.ts).
+      const heal = critical ? await vmHealStateFor(r.id) : { streak: 0, waitMin: 60 };
+      const exhausted = heal.streak >= VM_HEAL_ERROR_STREAK;
       recordHostEvent({
         hostId: r.host_id,
         sandboxId: r.id,
         kind: 'vm_disk_pressure',
-        severity: critical ? 'error' : 'warn',
-        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}`,
+        severity: critical && !exhausted ? 'error' : 'warn',
+        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}${exhausted ? ', self-heal frees nothing' : ''}`,
         context: { usedPct: used, availBytes: r.avail_bytes, threshold: critical ? vmCritPct : vmWarnPct },
         dedupeWithinMinutes: 60,
       });
@@ -2464,7 +2470,7 @@ async function cycle(): Promise<void> {
         const recent = await db.execute(sql`
           SELECT 1 FROM host_events
            WHERE sandbox_id = ${r.id} AND kind = 'vm_disk_freed'
-             AND ts > NOW() - INTERVAL '1 hour' LIMIT 1
+             AND ts > NOW() - make_interval(mins => ${heal.waitMin}) LIMIT 1
         `);
         if (!(recent as any[]).length) {
           try {
