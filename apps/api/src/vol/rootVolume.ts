@@ -18,7 +18,7 @@
 // org's volume limit, and is deleted once its sandbox is.
 
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
@@ -855,6 +855,12 @@ export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Prom
   return n;
 }
 
+/** What reapRootSeeds needs of a template: its state and rootSeedKey's inputs, never build_logs. */
+const SEED_TEMPLATE_COLUMNS = {
+  id: templates.id, state: templates.state, rootfsPath: templates.rootfsPath, contentHash: templates.contentHash,
+  manifestS3Key: templates.manifestS3Key, totalSizeBytes: templates.totalSizeBytes, manifestSha256: templates.manifestSha256,
+};
+
 /**
  * Seeds no root volume can be made from any more: their template is gone,
  * failed or deprecated, or was rebuilt (the key moved on). The region_state
@@ -868,6 +874,17 @@ export async function reapRootSeeds(): Promise<number> {
   const fp = volStorageFingerprint(s3.cfg);
   const prefix = `${SEED_PREFIX}${fp}.`;
   const rows = await db.select().from(regionState).where(sql`${regionState.key} LIKE ${prefix + '%'}`).limit(1000);
+  // Every seed's template in ONE read, and only the columns the liveness test
+  // below uses (state + rootSeedKey's inputs). This ran every vol GC cycle as
+  // one full-row read per seed: prod 2026-11-05 had ~850 seeds, so ~850
+  // sequential round trips a minute, each shipping the template's build_logs
+  // (~27 KB a row), ~340 KB/s of PlanetScale egress (~0.9 TB a month) for a
+  // check that needs ~100 bytes a template.
+  const templateIds = [...new Set(rows.map((r) => (r.value as any)?.templateId).filter((v): v is string => typeof v === 'string' && v !== ''))];
+  const tplRows = templateIds.length
+    ? await db.select(SEED_TEMPLATE_COLUMNS).from(templates).where(inArray(templates.id, templateIds))
+    : [];
+  const byId = new Map(tplRows.map((t) => [t.id, t] as const));
   let n = 0;
   for (const row of rows) {
     const key = row.key.slice(prefix.length);
@@ -875,8 +892,8 @@ export async function reapRootSeeds(): Promise<number> {
     const v = row.value as any;
     const templateId: string | null = v?.templateId ?? null;
     if (!templateId || !m) continue; // a seed from before templateId was recorded: left alone
-    const [tpl] = await db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
-    const live = tpl && tpl.state === 'ready' && rootSeedKey(tpl as any, Number(m[1])) === key;
+    const tpl = byId.get(templateId);
+    const live = tpl && tpl.state === 'ready' && rootSeedKey(tpl, Number(m[1])) === key;
     if (live) continue;
     const at = Date.parse(v?.at ?? '');
     if (Number.isFinite(at) && Date.now() - at < 3_600_000) continue; // a just-built seed of a template mid-update

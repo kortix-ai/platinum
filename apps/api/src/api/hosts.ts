@@ -1020,6 +1020,25 @@ export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
   }
 }
 
+/**
+ * Which of `dirs` this host reports in templatePresence with its rootfs on
+ * disk (hasRootfs). The test runs in the database, so only the matching names
+ * come back, not the host's whole presence list (~1,100 entries, ~110 KB).
+ */
+async function materializedTemplateDirs(hostId: string, dirs: string[]): Promise<Set<string>> {
+  const unique = [...new Set(dirs)];
+  if (!unique.length) return new Set();
+  const rows = await db.execute<{ name: string }>(sql`
+    SELECT p->>'name' AS name
+      FROM ${hosts} h,
+           jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
+                                     THEN h.metadata->'templatePresence'->'templates' ELSE '[]'::jsonb END) p
+     WHERE h.id = ${hostId}
+       AND p->'hasRootfs' = 'true'::jsonb
+       AND p->>'name' IN (${sql.join(unique.map((d) => sql`${d}`), sql`, `)})`);
+  return new Set((rows as unknown as Array<{ name: string }>).map((r) => r.name));
+}
+
 // Heartbeat template-warm candidates, cached per region for 60s. This query
 // (two correlated subqueries over sandboxes per ready template) was 52% of all
 // DB time because it ran on EVERY 5s heartbeat per host — yet it only depends
@@ -1959,7 +1978,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
     if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
-      const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
+      // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
+      // prod host, which this read shipped from the database on every beat
+      // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
+      // compare it below. Without it in `before`, a beat that carries
+      // templatePresence always writes it, which costs nothing extra: the
+      // stamps this handler sets on every beat (cpu_used_at, templatePresenceAt)
+      // already rewrite the whole jsonb value each time. A beat that does not
+      // carry it leaves the stored value alone (it is in neither `md` nor
+      // `removed`).
+      const [cur] = await db.select({ md: sql<Record<string, unknown> | null>`${hosts.metadata} - 'templatePresence'` })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
@@ -2607,16 +2636,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Skipped entirely when PT_S3_* isn't configured (nothing to warm).
     let warm: Array<{ templateId: string; manifestS3Key: string; totalSizeBytes: number }> = [];
     if (process.env.PT_S3_BUCKET) {
-      const [hostRow] = await db.select({ region: hosts.region, metadata: hosts.metadata })
+      // Only what this decision reads: the region and warmedTemplates here,
+      // and below, of templatePresence (~110 KB per prod host), only whether
+      // each remaining candidate's dir is in it. Reading the whole metadata
+      // on every beat was ~90 KB/s of PlanetScale egress (2026-11-05).
+      const [hostRow] = await db.select({ region: hosts.region, warmedTemplates: sql<unknown>`${hosts.metadata}->'warmedTemplates'` })
         .from(hosts).where(eq(hosts.id, id)).limit(1);
       if (hostRow) {
-        const md: any = hostRow.metadata ?? {};
-        const presence = md?.templatePresence?.templates ?? [];
-        const alreadyMaterialized = new Set<string>(
-          (presence as any[]).filter(p => p.hasRootfs).map(p => p.name),
-        );
-        const alreadyWarmed = new Set<string>((md?.warmedTemplates as string[]) ?? []);
+        const alreadyWarmed = new Set<string>((hostRow.warmedTemplates as string[] | null) ?? []);
         const cand = await warmCandidates(hostRow.region);  // region-cached 60s (see below)
+        const eligible: Array<{ t: (typeof cand)[number]; dirName: string | null }> = [];
         for (const t of cand) {
           if (alreadyWarmed.has(t.id)) continue;
           // Popularity gate: skip unused templates.
@@ -2625,7 +2654,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Pull the on-disk dir name out of rootfs_path so we can match
           // against the host's templatePresence heartbeat.
           const m = String(t.rootfs_path || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
-          const dirName = m ? m[1] : null;
+          eligible.push({ t, dirName: m ? m[1] : null });
+        }
+        const alreadyMaterialized = await materializedTemplateDirs(id, eligible.map((e) => e.dirName).filter((d): d is string => !!d));
+        for (const { t, dirName } of eligible) {
           if (dirName && alreadyMaterialized.has(dirName)) continue;
           warm.push({
             templateId:    t.id,
