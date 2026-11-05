@@ -54,5 +54,13 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 	// The planner reads the epoch's files from its own goroutines, whose
 	// recover hands back the fault as an error: it fences the mount here.
 	m.notePanicErr("chunk plan", err)
+	if err == nil && !whole && res.Recipes > 0 {
+		// The recipes are stored: bundle them for the readers of next.
+		changed := make([]int64, 0, len(blocks))
+		for blk := range blocks {
+			changed = append(changed, blk)
+		}
+		m.d.bundleCommit(m.org(), m.key(), next, changed)
+	}
 	return res, err
 }

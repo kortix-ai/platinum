@@ -15,10 +15,25 @@ package vold
 //     slows writes in proportion once that passes half the target: a token
 //     bucket whose rate falls geometrically from bpRateHi at half the
 //     target to a quarter of the drain rate at the target and a sixteenth
-//     of it at twice the target (never under bpRateFloor). A
-//     writer faster than the uploads settles where the two meet, inside
-//     the target, instead of running into a cliff. The cut deadline that
-//     keeps commits from waiting on the guest is in commit.go (rpoCutDue).
+//     of it at twice the target. A writer faster than the uploads settles
+//     where the two meet, inside the target, instead of running into a
+//     cliff. The cut deadline that keeps commits from waiting on the guest
+//     is in commit.go (rpoCutDue).
+//   - The invariant: backpressure never holds a guest's writes below its
+//     usable floor (bpUsable: max(64 MiB/s, a quarter of the guest disk's
+//     rate)). Under the floor a box stops being usable (prod, main2
+//     2026-11-05 15:48: its /work saves were index-bound at ~35 s each, the
+//     drain read as 14 MB/s, writes were held to 13 MB/s against a steady
+//     dev load and the guest sat at io PSI full 64%). So backpressure alone
+//     can never push the guest's io "full" pressure past what a disk of
+//     that rate would; the guest's own ceiling is pt-guard's (host-agent
+//     pt-guard.sh, PT_GUARD_PSI_CEIL). Where saves cannot keep up at the
+//     floor (index-bound, or not landing), the RPO is let past its target
+//     by at most (floor - drain) bytes a second and vold.rpo_breach says
+//     so: a bounded, alerted breach, never a starved guest.
+//   - The drain is the upload's rate: a chunked commit's index runs before
+//     its upload and is a cost per commit, not per byte, so it is not in the
+//     measure (noteDrain's caller). Slowing writers cannot shorten it.
 //   - Older policies (no RpoTargetS): past Policy.BackpressureS unsaved, or
 //     BackpressureBytes dirty, writes go at bpLegacyRate.
 //   - Either way the guest sees a slow disk, never an error, and the
@@ -43,14 +58,18 @@ const (
 	// territory). From there it falls to bpLoDiv below the drain rate at
 	// the target, and to bpFloorDiv below it at twice the target: a writer
 	// faster than the uploads settles where the rate meets the drain, inside
-	// the target. bpRateFloor is the least it ever allows, so the box stays
-	// usable while the commit path is down (object storage, the control
-	// plane): unsaved data then grows by at most that much a second.
-	bpRateHi    = 1 << 30
-	bpHiMul     = 8
-	bpLoDiv     = 4
-	bpFloorDiv  = 16
-	bpRateFloor = 4 << 20
+	// the target, never under the usable floor (bpUsable), so the box stays
+	// usable while saves cannot keep up or the commit path is down (object
+	// storage, the control plane): unsaved data then grows by at most the
+	// floor less the drain a second, and vold.rpo_breach says so.
+	bpRateHi   = 1 << 30
+	bpHiMul    = 8
+	bpLoDiv    = 4
+	bpFloorDiv = 16
+	// bpUsableMin is the least backpressure ever holds a guest to (see the
+	// invariant above); a quarter of the guest disk's rate (Config
+	// GuestDiskBps) when that is more.
+	bpUsableMin = 64 << 20
 	// rpoCheckEvery is how often the commit loop resets the rate: a writer
 	// at device speed against a slow store adds tens of seconds of projected
 	// age per second, so a second between checks overshot (simulated:
@@ -77,20 +96,23 @@ func rpoCutAfter(targetS int64) time.Duration {
 	return max(time.Duration(targetS)*time.Second/4, 5*time.Second)
 }
 
+// bpUsable is the usable floor for a guest disk of diskBps (0: unknown).
+func bpUsable(diskBps int64) int64 { return max(bpUsableMin, diskBps/4) }
+
 // rpoLo is the rate at the target for a mount that drains at drain
-// bytes/s: a quarter of the drain, never under the floor.
-func rpoLo(drain int64) int64 {
+// bytes/s: a quarter of the drain, never under the usable floor.
+func rpoLo(drain, usable int64) int64 {
 	if drain <= 0 {
 		drain = drainDefault
 	}
-	return max(drain/bpLoDiv, bpRateFloor)
+	return max(drain/bpLoDiv, usable)
 }
 
 // rpoRate is the write rate (bytes/s; 0: not slowed) for a mount whose
 // oldest unsaved write is age old, with dirty bytes not yet committed that
 // its commits drain at drain bytes/s, under target; and the projected
 // unsaved age it is judged by.
-func rpoRate(age time.Duration, dirty, drain int64, target time.Duration) (int64, time.Duration) {
+func rpoRate(age time.Duration, dirty, drain, usable int64, target time.Duration) (int64, time.Duration) {
 	if drain <= 0 {
 		drain = drainDefault
 	}
@@ -99,8 +121,8 @@ func rpoRate(age time.Duration, dirty, drain int64, target time.Duration) (int64
 	if target <= 0 || proj <= soft {
 		return 0, proj
 	}
-	lo := float64(rpoLo(drain))
-	floor := float64(max(drain/bpFloorDiv, bpRateFloor))
+	lo := float64(rpoLo(drain, usable))
+	floor := float64(max(drain/bpFloorDiv, usable))
 	// At half the target: bpRateHi, or eight times the drain on a slower
 	// store (at 1 GiB/s against 30 MB/s, one check period alone added 3 s).
 	hi := max(min(float64(bpRateHi), float64(drain)*bpHiMul), lo)
@@ -110,7 +132,8 @@ func rpoRate(age time.Duration, dirty, drain int64, target time.Duration) (int64
 	} else {
 		a, b, f = lo, min(floor, lo), min(1, float64(proj-target)/float64(target))
 	}
-	return int64(a * math.Pow(b/a, f)), proj
+	// max: the float curve can land a byte under the floor it ends at.
+	return max(int64(a*math.Pow(b/a, f)), usable), proj
 }
 
 // hostDrainBps is the host's drain estimate: an EWMA over every mount's
@@ -119,6 +142,17 @@ func rpoRate(age time.Duration, dirty, drain int64, target time.Duration) (int64
 // takes, not by drainDefault (a store slower than that overshot the bound
 // once, simulated: TestRpoClosedLoopKeepsTheBound). One daemon per process.
 var hostDrainBps atomic.Int64
+
+// uploadTime is the part of a commit's wave its drain is measured over: a
+// chunked commit's index is built before its upload starts (a cost per
+// commit, not per byte), so it is left out; a format 1 commit's index runs
+// beside its upload, so the whole wave counts.
+func uploadTime(chunked bool, wave, index time.Duration) time.Duration {
+	if chunked && index < wave {
+		return wave - index
+	}
+	return wave
+}
 
 // noteDrain records how fast a commit drained the mount's dirty bytes (n
 // in d, from its cut to its blocks and metadata stored).
@@ -272,13 +306,14 @@ func (m *Mount) rpoCheck(now time.Time) {
 	}
 	age := now.Sub(since)
 	dirty := m.dirtyBytes()
+	usable := bpUsable(m.d.cfg.GuestDiskBps)
 	var rate int64
 	alertS := p.RpoAlertS
 	if p.rpoTarget() > 0 {
 		target := time.Duration(p.rpoTarget()) * time.Second
 		var proj time.Duration
-		rate, proj = rpoRate(age, dirty, m.drain(), target)
-		if lo := rpoLo(m.drain()); p.BackpressureBytes > 0 && dirty > p.BackpressureBytes && (rate == 0 || rate > lo) {
+		rate, proj = rpoRate(age, dirty, m.drain(), usable, target)
+		if lo := rpoLo(m.drain(), usable); p.BackpressureBytes > 0 && dirty > p.BackpressureBytes && (rate == 0 || rate > lo) {
 			rate = lo // more dirty than the host should hold, whatever the age
 		}
 		if alertS <= 0 {
@@ -292,7 +327,7 @@ func (m *Mount) rpoCheck(now time.Time) {
 		over := (p.BackpressureS > 0 && age > time.Duration(p.BackpressureS)*time.Second) ||
 			(p.BackpressureBytes > 0 && dirty > p.BackpressureBytes)
 		if over {
-			rate = bpLegacyRate
+			rate = max(bpLegacyRate, usable)
 		}
 	}
 	if m.closed.Load() {
@@ -301,7 +336,7 @@ func (m *Mount) rpoCheck(now time.Time) {
 	m.setRate(rate, age)
 	// Said when writes are really held (the target's brake or harder, or
 	// the old cliff's rate), not for the light touch at half the target.
-	if rate > 0 && rate <= max(bpLegacyRate, rpoLo(m.drain())) {
+	if rate > 0 && rate <= max(bpLegacyRate, rpoLo(m.drain(), usable)) {
 		m.alertOnce(&m.bpAlert, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %d B/s): %s",
 			age.Round(time.Second), dirty, rate, m.lastErrText()), age)
 	}

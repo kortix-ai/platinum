@@ -734,7 +734,12 @@ export function buildSampleRows(
 /**
  * The open segments the candidate query read back, as the planner wants them.
  *
- * Timestamps arrive as ISO text out of json_build_object and are truncated to
+ * Each segment is a POSITIONAL json array, in the order segJoin in sampleUptime
+ * builds it. It used to be a json_build_object, whose key names
+ * were ~130 of the ~270 bytes every candidate carried across PlanetScale's
+ * egress meter, ~10,000 candidates a minute. The values are the same.
+ *
+ * Timestamps arrive as ISO text out of json_build_array and are truncated to
  * milliseconds here, which is deliberate and must stay symmetric: the writer
  * stores settled_through from a JS Date, so the value round-trips exactly, and
  * the planner's continuity test (settled_through === this settlement's base) is
@@ -742,25 +747,29 @@ export function buildSampleRows(
  * value against a millisecond one and every cycle looks like a discontinuity —
  * which would close and reopen a segment every minute and reinstate exactly the
  * per-minute row growth this table removes.
+ *
+ * Exported for the candidate-read test only.
  */
-function parseOpenSegments(raw: unknown): OpenSegment[] {
+export function parseOpenSegments(raw: unknown): OpenSegment[] {
   if (raw == null) return [];
   const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!Array.isArray(arr)) return [];
   const out: OpenSegment[] = [];
   for (const g of arr) {
-    if (!g || (g.kind !== 'compute' && g.kind !== 'storage')) continue;
+    if (!Array.isArray(g)) continue;
+    const [id, kind, cpu, ramMb, diskGb, cpuPrice, ramPrice, storagePrice, periodStart, settledThrough] = g;
+    if (kind !== 'compute' && kind !== 'storage') continue;
     out.push({
-      id: String(g.id),
-      kind: g.kind,
-      cpu: g.cpu == null ? null : Number(g.cpu),
-      ramMb: g.ram_mb == null ? null : Number(g.ram_mb),
-      diskGb: g.disk_gb == null ? null : Number(g.disk_gb),
-      cpuPriceMicros: g.cpu_price == null ? null : Number(g.cpu_price),
-      ramPriceMicros: g.ram_price == null ? null : Number(g.ram_price),
-      storagePriceMicros: g.storage_price == null ? null : Number(g.storage_price),
-      periodStartMs: new Date(g.period_start).getTime(),
-      settledThroughMs: new Date(g.settled_through).getTime(),
+      id: String(id),
+      kind,
+      cpu: cpu == null ? null : Number(cpu),
+      ramMb: ramMb == null ? null : Number(ramMb),
+      diskGb: diskGb == null ? null : Number(diskGb),
+      cpuPriceMicros: cpuPrice == null ? null : Number(cpuPrice),
+      ramPriceMicros: ramPrice == null ? null : Number(ramPrice),
+      storagePriceMicros: storagePrice == null ? null : Number(storagePrice),
+      periodStartMs: new Date(periodStart).getTime(),
+      settledThroughMs: new Date(settledThrough).getTime(),
     });
   }
   return out;
@@ -868,18 +877,20 @@ export async function sampleUptime(
   //
   // The partial unique index (sandbox_id, bill_state) WHERE ended_at IS NULL is
   // what makes the LATERAL an index scan of at most two rows.
+  //
+  // Positional, not keyed: parseOpenSegments reads the elements in exactly this
+  // order. Key names were half of every candidate's segment bytes.
   const segJoin = sinks.accumulators ? sql`
         LEFT JOIN LATERAL (
-          SELECT json_agg(json_build_object(
-                   'id', g.id, 'kind', g.bill_state,
-                   'cpu', g.cpu, 'ram_mb', g.ram_mb, 'disk_gb', g.disk_gb,
-                   'cpu_price', g.cpu_price_micros, 'ram_price', g.ram_price_micros,
-                   'storage_price', g.storage_price_micros,
-                   'period_start', g.period_start, 'settled_through', g.settled_through)) AS segs
+          SELECT json_agg(json_build_array(
+                   g.id, g.bill_state, g.cpu, g.ram_mb, g.disk_gb,
+                   g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+                   g.period_start, g.settled_through)) AS segs
             FROM billing_usage_segments g
            WHERE g.sandbox_id = s.id AND g.ended_at IS NULL
         ) seg ON true` : sql``;
-  const segRead = sinks.accumulators ? sql`seg.segs AS open_segs,` : sql``;
+  const segRead = sinks.accumulators ? sql`,
+             seg.segs AS open_segs` : sql``;
   // THE BOUNDARY IS READ FROM THE DATABASE, NOT FROM THE CONFIG CACHE.
   //
   // The cache is refreshed on a timer, and loadConfig SWALLOWS a failed refresh
@@ -897,7 +908,8 @@ export async function sampleUptime(
   // a stale boundary reports a consistent older split, which is wrong-ish; a
   // writer with one corrupts the record.
   const segBoundary = sinks.accumulators
-    ? sql`(SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt,`
+    ? sql`,
+                      (SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt`
     : sql``;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
@@ -921,29 +933,37 @@ export async function sampleUptime(
     // it is the SAME anchor the stop and delete flushes advance — one source of
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
+    //
+    // EVERY BYTE HERE CROSSES PLANETSCALE'S EGRESS METER ($0.06/GB, Frankfurt ->
+    // Paris), ~10,000 candidates a minute. Prod 2026-11-05 this read was ~725 KB
+    // per 1,000-row batch, the largest single source; 442 KB now, for the same
+    // values:
+    //   - each watermark is read ONCE, as the exact text the CAS fences on. It
+    //     was also read as timestamptz, which reaches here as that same text
+    //     (drizzle's postgres-js driver passes timestamps through unparsed);
+    //   - the statement-wide values (now(), mode, resume epoch, boundary) are
+    //     joined to the FIRST row only: still one statement, so still one
+    //     snapshot and one now(), but sent once instead of once per row.
+    //   - open segments are positional (see segJoin).
     const found = await billingReadDb().execute(sql`
+      WITH c AS (
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
              CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              ${rootVolumeSbx} AS root_volume,
              s.started_at, s.created_at, s.billable_since,
-             w.billed_through         AS anchor_ts,
-             w.storage_billed_through AS storage_anchor_ts,
              -- Exact text renderings for the compare-and-swap. Postgres keeps
              -- MICROSECOND precision while a JS Date truncates to milliseconds, so
              -- fencing on a round-tripped Date silently never matches and every
              -- interval is dropped as a lost race. Comparing the DB's own text back
-             -- to itself is exact by construction.
+             -- to itself is exact by construction. The arithmetic parses the same
+             -- text (anchorMs below).
              w.billed_through::text         AS anchor_txt,
              w.storage_billed_through::text AS storage_anchor_txt,
              -- The staged-bucket fence. Read here so the claim can require that
              -- the open bucket is still the one this settlement reasoned about;
              -- a segment close moves open_* WITHOUT moving billed_through, so
              -- billed_through alone stops being a sufficient fence.
-             w.open_ver               AS open_ver,
-             ${segRead}${segBoundary}
-             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
-             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt,
-             now()                    AS sampled_at
+             w.open_ver               AS open_ver${segRead}
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
@@ -975,6 +995,14 @@ export async function sampleUptime(
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${sampleBatch}
+      )
+      SELECT c.*, h.*
+        FROM c
+        LEFT JOIN (SELECT now() AS sampled_at,
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt${segBoundary}) h
+          ON c.id = (SELECT min(id) FROM c)
+       ORDER BY c.id
     `) as any[];
     if (found.length === 0) {
       // The cursor sits past the last id — the previous cycle ended exactly on a
@@ -1017,6 +1045,13 @@ export async function sampleUptime(
       console.error('[billing] refusing to settle: billing.resume_at is invalid; watermark is untouched');
       break;
     }
+    // The statement's now(), carried by the first row only and the same instant
+    // for every candidate of the batch (one statement, one transaction).
+    const sampledAtMs = new Date(found[0]?.sampled_at).getTime();
+    if (!Number.isFinite(sampledAtMs)) {
+      console.error('[billing] refusing to settle: the candidate read carried no sample instant; watermark is untouched');
+      break;
+    }
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a
     // legal mode transition cannot be observed twice within one batch.
     const accWrite = sinks.accumulators;
@@ -1057,8 +1092,8 @@ export async function sampleUptime(
         // The persisted resume epoch floors the arithmetic only.  The CAS below
         // deliberately retains the original DB anchor text: replacing it here
         // would make every claim miss forever.
-        anchorMs: floor(r.anchor_ts == null ? null : new Date(r.anchor_ts).getTime()),
-        storageAnchorMs: floor(r.storage_anchor_ts == null ? null : new Date(r.storage_anchor_ts).getTime()),
+        anchorMs: floor(r.anchor_txt == null ? null : new Date(r.anchor_txt).getTime()),
+        storageAnchorMs: floor(r.storage_anchor_txt == null ? null : new Date(r.storage_anchor_txt).getTime()),
         // The sub-millisecond the driver truncated off the stored watermark. It
         // corrects the END of a capped settlement, never the base — see
         // anchorSubMs for why that distinction is the whole fix.
@@ -1066,7 +1101,7 @@ export async function sampleUptime(
         storageAnchorSubMs: anchorSubMs(r.storage_anchor_txt ?? r.anchor_txt),
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
-      }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage, maxArrearsSecs });
+      }, { sampledAtMs, prices, billStorage, maxArrearsSecs });
       if (built.capped) capped++;
       if (built.forgivenSecs > 0) {
         // NAMED, not aggregated away. This is the only place the system destroys
@@ -1140,7 +1175,7 @@ export async function sampleUptime(
         nextStorage: (billedStorage || settleStorageAtZero) ? storageIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
         needsResumeFence: resumeMs != null && (
-          new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
+          new Date(r.anchor_txt).getTime() < resumeMs || new Date(r.storage_anchor_txt ?? r.anchor_txt).getTime() < resumeMs),
       });
     }
 

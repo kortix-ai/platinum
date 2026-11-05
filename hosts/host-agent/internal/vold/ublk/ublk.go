@@ -806,6 +806,13 @@ func (q *queue) run(ready chan<- error) {
 		syscall.Munmap(q.bufs)
 	}()
 
+	// Before the first FETCH: the kernel reads this thread's credentials
+	// then, and a queue daemon without CAP_SYS_ADMIN keeps the host from
+	// scanning the tenant's disk for partitions (partscan.go). Failing to
+	// drop it only leaves the scan on, as it always was.
+	if err := dropQueueThreadAdmin(); err != nil {
+		log.Printf("[ublk] dev %d q%d: %v; the host will scan this disk for partitions", q.dev.ID, q.id, err)
+	}
 	for tag := 0; tag < q.depth; tag++ {
 		q.prepIO(ioFetchReq, tag, 0)
 	}

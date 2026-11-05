@@ -38,11 +38,13 @@ control plane accept commits. It is a property of the class, not of the host.
 
 **What it does not cover.**
 
-- **The commit path down.** While object storage or the control plane
-  refuses commits, no bound can hold. The writer is slowed to at most
-  `max(drain/16, 4 MiB/s)`, so unsaved data grows slowly and the box stays
-  usable. `vold.rpo_breach` fires at `T`, and `vol_rpo_breach_sustained`
-  pages at `5 T`.
+- **Saves slower than the usable floor.** Backpressure never holds a guest
+  under its usable floor, `max(64 MiB/s, guest disk rate / 4)`. When the
+  saves drain slower than that (the commit path is down, or the saves are
+  index-bound as on main2's 4.7M-file `/work`), no bound holds without
+  starving the box, so the bound gives way instead: unsaved data grows by at
+  most the floor less the drain each second, `vold.rpo_breach` fires at `T`,
+  and `vol_rpo_breach_sustained` pages at `5 T`.
 - **A cold host with a slow store.** Backpressure judges the dirty bytes by
   the drain rate the host has measured. Before any commit of at least 64 MiB
   has landed on the host, it assumes 128 MiB/s. A store slower than that can
@@ -97,8 +99,11 @@ projected = age of the oldest unsaved write + dirty bytes / drain rate
 ```
 
 `drain` is an EWMA of how fast this mount's commits move dirty bytes off the
-host (`noteDrain`, commits of at least 64 MiB). Before the mount has one, the
-host's own estimate is used, and before that, 128 MiB/s. From `projected = T/2`
+host (`noteDrain`, commits of at least 64 MiB), over the upload only: a
+chunked commit builds its file index before it uploads, a cost per commit
+that slowing the writer cannot shorten, so it is left out (`uploadTime`).
+Before the mount has one, the host's own estimate is used, and before that,
+128 MiB/s. From `projected = T/2`
 a token bucket limits the device's writes and discards. Its rate falls
 geometrically:
 
@@ -106,8 +111,17 @@ geometrically:
 |---|---|
 | ≤ `T/2` | unlimited |
 | `T/2` | `min(1 GiB/s, 8 × drain)` |
-| `T` | `drain / 4` |
-| `2 T` and past | `max(drain / 16, 4 MiB/s)` |
+| `T` | `max(drain / 4, usable)` |
+| `2 T` and past | `max(drain / 16, usable)` |
+
+`usable` is `max(64 MiB/s, guest disk rate / 4)` (`bpUsable`). The invariant:
+**backpressure never holds a guest's writes under `usable`**, so it alone can
+never push the guest's io "full" pressure past what a disk of that rate would.
+The guest's own ceiling is pt-guard's. Before this, the floor was 4 MiB/s and
+the drain counted the index: on 2026-11-05 main2's `/work` saves spent ~35 s
+in the index, the drain read 14 MB/s, writes were held to 13 MB/s against a
+steady dev load of tens of MB/s, and the guest sat at io PSI full 64% with
+its execs timing out.
 
 A writer faster than the uploads settles where the allowed rate meets the
 drain, inside the bound. One request is never held longer than 2 s, the guest
@@ -121,8 +135,9 @@ with a commit every 10 s, over 10 minutes.
 | Store (drain) | Estimate | Max unsaved age | The writer gets |
 |---|---|---|---|
 | 100 MB/s, no backpressure | – | 590 s (unbounded) | 2000 MB/s |
-| 30 MB/s | measured | 57.8 s | 29 MB/s |
-| 100 MB/s | measured | 56.4 s | 97 MB/s |
+| 30 MB/s | measured | past `T` (alerted): a bounded breach | ≥ 64 MiB/s, the floor |
+| 14 MB/s (index-bound) | measured | past `T` (alerted): a bounded breach | ≥ 64 MiB/s, the floor |
+| 100 MB/s | measured | ~81 s once (the floor is ⅔ of the drain), then inside `T` | ≥ 64 MiB/s |
 | 1 GB/s | measured | 34.8 s | 1005 MB/s |
 | 200 MB/s | cold (128 MiB/s assumed) | 44.9 s | 204 MB/s |
 | 1 GB/s | cold | 29.9 s | 998 MB/s |

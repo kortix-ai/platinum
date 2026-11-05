@@ -104,6 +104,9 @@ type S3Store struct {
 	// absent: recipes WarmRecipes found missing, and when.
 	absentMu sync.Mutex
 	absent   map[string]time.Time
+
+	// bundles: recipe bundles, a read accelerator over recipes/ (bundle.go).
+	bundles bundleState
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit

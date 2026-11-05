@@ -355,7 +355,10 @@ func runVoldChild() {
 	log.Printf("[vold] default RPO target %ds", vold.DefaultRpoTargetS())
 	l1Fixed, l1Derive := volL1Limits()
 	cfg := vold.Config{
-		DataDir:          volDataDir(),
+		DataDir: volDataDir(),
+		// Backpressure's usable floor is a quarter of the guest disk's rate
+		// when that is more than 64 MiB/s (vold backpressure.go bpUsable).
+		GuestDiskBps:     int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
 		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
 		L1MaxBytes:       l1Fixed,
 		L1MaxFn:          l1Derive,

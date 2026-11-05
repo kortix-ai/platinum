@@ -26,10 +26,16 @@ func TestMain(m *testing.M) {
 
 // The bounded RPO's rate: nothing below half the target, a light brake just
 // past it, falling smoothly (never a cliff) to a quarter of the drain at the target and
-// bpRateFloor at twice it; the dirty bytes count as the time they take to
-// drain.
+// a sixteenth of it at twice it, never under the usable floor; the dirty
+// bytes count as the time they take to drain. The curve's shape is checked
+// with a small floor (smallFloor); TestRpoRateNeverUnderTheUsableFloor
+// checks the real one.
 func TestRpoRateIsProportional(t *testing.T) {
 	T := 60 * time.Second
+	const smallFloor = 4 << 20
+	rpoRate := func(age time.Duration, dirty, drain int64, target time.Duration) (int64, time.Duration) {
+		return rpoRate(age, dirty, drain, smallFloor, target)
+	}
 	if r, _ := rpoRate(29*time.Second, 0, 100<<20, T); r != 0 {
 		t.Fatalf("below half the target: rate %d, want none", r)
 	}
@@ -56,8 +62,8 @@ func TestRpoRateIsProportional(t *testing.T) {
 	if r, _ := rpoRate(5*T, 0, 100<<20, T); r != (100<<20)/bpFloorDiv {
 		t.Fatalf("far past the target: %d, want a sixteenth of the drain %d", r, (100<<20)/bpFloorDiv)
 	}
-	if r, _ := rpoRate(5*T, 0, 20<<20, T); r != bpRateFloor {
-		t.Fatalf("far past the target on a slow store: %d, want the floor %d", r, bpRateFloor)
+	if r, _ := rpoRate(5*T, 0, 20<<20, T); r != smallFloor {
+		t.Fatalf("far past the target on a slow store: %d, want the floor %d", r, smallFloor)
 	}
 	// A fast store: a sixteenth of 1 GiB/s past twice the target.
 	if r, _ := rpoRate(5*T, 0, 1<<30, T); r != (1<<30)/bpFloorDiv {
@@ -71,6 +77,43 @@ func TestRpoRateIsProportional(t *testing.T) {
 	// Before any commit measured the drain, drainDefault is assumed.
 	if _, p := rpoRate(0, drainDefault, 0, T); p != time.Second {
 		t.Fatalf("default drain: projected %s, want 1 s", p)
+	}
+}
+
+// The invariant (backpressure.go): whatever the age, the dirty bytes and the
+// drain, a throttled guest still writes at least the usable floor: 64 MiB/s,
+// or a quarter of its disk's rate when that is more. main2 2026-11-05: an
+// index-bound /work read as a 14 MB/s drain and was held to 13 MB/s.
+func TestRpoRateNeverUnderTheUsableFloor(t *testing.T) {
+	T := 60 * time.Second
+	for _, disk := range []int64{0, 200e6, 1e9} {
+		usable := bpUsable(disk)
+		if want := max(int64(64<<20), disk/4); usable != want {
+			t.Fatalf("disk %d: usable %d, want %d", disk, usable, want)
+		}
+		for _, drain := range []int64{1 << 20, 14e6, 100 << 20, 1 << 30} {
+			for _, age := range []time.Duration{31 * time.Second, T, 2 * T, 10 * T, time.Hour} {
+				for _, dirty := range []int64{0, 1 << 30, 64 << 30} {
+					if r, _ := rpoRate(age, dirty, drain, usable, T); r != 0 && r < usable {
+						t.Fatalf("disk %d drain %d age %s dirty %d: rate %d under the usable %d", disk, drain, age, dirty, r, usable)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The drain is the upload's: main2's chunked /work spent ~35 s of every
+// commit in its index and 1-9 s uploading; the drain must read the upload.
+func TestDrainLeavesAChunkedIndexOut(t *testing.T) {
+	if d := uploadTime(true, 40*time.Second, 35*time.Second); d != 5*time.Second {
+		t.Fatalf("chunked: %s, want the 5 s after the index", d)
+	}
+	if d := uploadTime(false, 40*time.Second, 35*time.Second); d != 40*time.Second {
+		t.Fatalf("format 1 (index beside the upload): %s, want the whole wave", d)
+	}
+	if d := uploadTime(true, 2*time.Second, 3*time.Second); d != 2*time.Second {
+		t.Fatalf("an index timed past the wave: %s, want the wave", d)
 	}
 }
 
@@ -270,7 +313,7 @@ func TestRpoCheckProportionalAndAlerts(t *testing.T) {
 	age(m, 35*time.Second)
 	m.rpoCheck(now)
 	r35 := m.bpRate.Load()
-	if lo := rpoLo(0); r35 <= lo || r35 >= bpRateHi || !m.bp.Load() {
+	if lo := rpoLo(0, bpUsable(0)); r35 <= lo || r35 >= bpRateHi || !m.bp.Load() {
 		t.Fatalf("35 s unsaved: rate %d, want between %d and %d", r35, lo, bpRateHi)
 	}
 	age(m, 50*time.Second)
@@ -292,8 +335,10 @@ func TestRpoCheckProportionalAndAlerts(t *testing.T) {
 		t.Fatalf("alerts at 70 s %v, want one breach and one backpressure", alerts)
 	}
 	mu.Unlock()
-	if r := m.bpRate.Load(); r >= rpoLo(0) || r < bpRateFloor {
-		t.Fatalf("70 s: rate %d, want between the floor and %d", r, rpoLo(0))
+	// Past the target on the default drain (128 MiB/s: a quarter is under
+	// the usable floor): held at the floor, never under it.
+	if r := m.bpRate.Load(); r != bpUsable(0) {
+		t.Fatalf("70 s: rate %d, want the usable floor %d", r, bpUsable(0))
 	}
 	if _, err := m.commitEpoch(context.Background(), takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
@@ -316,14 +361,14 @@ func TestRpoCheckProportionalAndAlerts(t *testing.T) {
 func TestRpoBackpressureFlagOutlivesAGap(t *testing.T) {
 	g := &fakeGuest{caps: []string{GuestCap}}
 	m, _ := rpoMount(t, g, GuestCap)
-	m.setRate(bpRateFloor, time.Minute)
+	m.setRate(4<<20, time.Minute)
 	for range 5 {
 		m.setRate(0, 0)
 		if !m.bp.Load() || m.bpRate.Load() != 0 {
 			t.Fatalf("within the grace: bp %v rate %d", m.bp.Load(), m.bpRate.Load())
 		}
 	}
-	m.setRate(bpRateFloor, time.Minute) // pressing again: the grace resets
+	m.setRate(4<<20, time.Minute) // pressing again: the grace resets
 	m.setRate(0, 0)
 	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
 	m.setRate(0, 0)
@@ -371,7 +416,10 @@ func TestRpoThrottleBucket(t *testing.T) {
 // slowed, never stopped). Cold (nothing measured yet, drainDefault assumed)
 // the bound holds for any store at least as fast as drainDefault; a slower
 // one overshoots once, until its first large commit lands (documented in
-// docs/internal/vol-rpo.md).
+// docs/internal/vol-rpo.md). A store slower than the usable floor (64 MiB/s)
+// cannot hold the bound without starving the guest: the guest keeps the
+// floor, the age passes the target (alerted), and the writer is never held
+// under the floor (breach).
 func TestRpoClosedLoopKeepsTheBound(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -380,14 +428,19 @@ func TestRpoClosedLoopKeepsTheBound(t *testing.T) {
 		bpOn         bool
 		maxAge       float64 // 0: must exceed the target (unbounded)
 		minWriteFrac float64 // of the drain
+		breach       bool    // a store under the floor: the writer keeps the floor
 	}{
-		{"storm, no backpressure", 2e9, 100e6, true, false, 0, 0},
-		{"storm, 100 MB/s store, warm", 2e9, 100e6, true, true, 60, 0.7},
-		{"storm, 1 GB/s store, warm", 2e9, 1e9, true, true, 60, 0.7},
-		{"storm, 30 MB/s store, warm", 2e9, 30e6, true, true, 60, 0.7},
-		{"storm, 1 GB/s store, cold", 2e9, 1e9, false, true, 60, 0.7},
-		{"storm, 200 MB/s store, cold", 2e9, 200e6, false, true, 60, 0.7},
-		{"writer slower than the store", 50e6, 100e6, false, true, 60, 0},
+		{"storm, no backpressure", 2e9, 100e6, true, false, 0, 0, false},
+		// The floor (64 MiB/s) is two thirds of this drain: a burst's backlog
+		// is paid down at a third of it, so the age overshoots the target
+		// once, bounded (81 s simulated), and the writer keeps the floor.
+		{"storm, 100 MB/s store, warm", 2e9, 100e6, true, true, 90, 0.6, false},
+		{"storm, 1 GB/s store, warm", 2e9, 1e9, true, true, 60, 0.7, false},
+		{"storm, 30 MB/s store, warm: a bounded breach, never under the floor", 2e9, 30e6, true, true, 0, 0, true},
+		{"storm, 14 MB/s (index-bound) store: a bounded breach", 2e9, 14e6, true, true, 0, 0, true},
+		{"storm, 1 GB/s store, cold", 2e9, 1e9, false, true, 60, 0.7, false},
+		{"storm, 200 MB/s store, cold", 2e9, 200e6, false, true, 60, 0.7, false},
+		{"writer slower than the store", 50e6, 100e6, false, true, 60, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			est := 0.0
@@ -400,6 +453,9 @@ func TestRpoClosedLoopKeepsTheBound(t *testing.T) {
 			}
 			if tc.maxAge == 0 && maxAge <= 60 {
 				t.Fatalf("max unsaved age %.1f s: the model no longer shows the unbounded case", maxAge)
+			}
+			if rate := written / 600; tc.breach && rate < 0.95*float64(bpUsable(0)) {
+				t.Fatalf("the writer got %.0f B/s, under the usable floor %d: the guest was starved", rate, bpUsable(0))
 			}
 			if rate := written / 600; tc.minWriteFrac > 0 && rate < tc.minWriteFrac*tc.drain {
 				t.Fatalf("the writer got %.0f B/s, under %.0f%% of the %.0f B/s drain: the brake is too hard", rate, tc.minWriteFrac*100, tc.drain)
@@ -444,7 +500,7 @@ func simulateRpo(want, drain, estimate float64, bpOn bool, secs float64) (maxAge
 			nextCheck = now + rpoCheckEvery.Seconds()
 			allowed = 0
 			if bpOn && oldest >= 0 {
-				r, _ := rpoRate(time.Duration(ageS*float64(time.Second)), int64(dirty), measured, target)
+				r, _ := rpoRate(time.Duration(ageS*float64(time.Second)), int64(dirty), measured, bpUsable(0), target)
 				allowed = float64(r)
 			}
 		}

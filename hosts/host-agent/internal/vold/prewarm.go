@@ -198,6 +198,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return PrewarmResult{}, err
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
+	d.hintBase(req.OrgID, m, req.Format)
 
 	budget := req.MaxBytes
 	if budget <= 0 {

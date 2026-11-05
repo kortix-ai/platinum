@@ -243,21 +243,87 @@ export function sweepCursorKey(cfg: { prefix?: string | null }): string {
   return cfg.prefix ? `${cfg.prefix}/gc-state/cas-sweep-cursor.json` : 'gc-state/cas-sweep-cursor.json';
 }
 
-async function readSweepCursor(client: any, cfg: { prefix?: string | null }): Promise<string | null> {
+// The 256 two-hex shards of the chunk keyspace (<prefix>/chunks/<sha[:2]>/<sha>),
+// in key order. The chunk pass walks them in parallel, like the trash purge.
+export const CHUNK_SHARDS: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+/** Per-shard progress: true = swept this pass; a key = swept up to and including it. Absent = not started. */
+export type SweepCursorState = Map<string, string | true>;
+
+/**
+ * Read a stored cursor. Version 2 records each shard; a version-1 cursor
+ * (`{startAfter}`, one sequential listing) becomes "every shard before its
+ * shard is done, its shard resumes after the key". Anything unreadable is an
+ * empty state, i.e. the top of the keyspace, which is always safe.
+ */
+export function parseSweepCursor(text: string | null, chunkPrefix: string): SweepCursorState {
+  const state: SweepCursorState = new Map();
+  if (!text) return state;
+  let j: any;
+  try { j = JSON.parse(text); } catch { return state; }
+  if (j?.v === 2 && j.shards && typeof j.shards === 'object') {
+    for (const [shard, v] of Object.entries(j.shards)) {
+      if (!CHUNK_SHARDS.includes(shard)) continue;
+      if (v === true) state.set(shard, true);
+      else if (typeof v === 'string' && v.startsWith(`${chunkPrefix}${shard}/`)) state.set(shard, v);
+    }
+    return state;
+  }
+  const after = j?.startAfter;
+  if (typeof after !== 'string' || !after.startsWith(chunkPrefix)) return state;
+  const shard = after.slice(chunkPrefix.length, chunkPrefix.length + 2);
+  if (!CHUNK_SHARDS.includes(shard)) return state;
+  for (const s of CHUNK_SHARDS) { if (s < shard) state.set(s, true); }
+  if (after.startsWith(`${chunkPrefix}${shard}/`)) state.set(shard, after);
+  return state;
+}
+
+/**
+ * The version-1 `startAfter` this state is equivalent to, or null at the top:
+ * written beside the shards so a binary that predates them (a rollback)
+ * resumes no LATER than this one would. It can only re-list swept ranges.
+ */
+export function legacyStartAfter(state: SweepCursorState, chunkPrefix: string): string | null {
+  for (const s of CHUNK_SHARDS) {
+    const v = state.get(s);
+    if (v === true) continue;
+    if (typeof v === 'string') return v;
+    return s === '00' ? null : `${chunkPrefix}${s}`;
+  }
+  return null;
+}
+
+export function encodeSweepCursor(state: SweepCursorState | null, chunkPrefix: string): string {
+  const at = new Date().toISOString();
+  if (!state) return JSON.stringify({ startAfter: null, at });
+  return JSON.stringify({ startAfter: legacyStartAfter(state, chunkPrefix), v: 2, shards: Object.fromEntries(state), at });
+}
+
+async function readSweepCursor(client: any, cfg: { prefix?: string | null }, chunkPrefix: string): Promise<SweepCursorState> {
   try {
-    const text = await client.file(sweepCursorKey(cfg)).text();
-    const after = JSON.parse(text)?.startAfter;
-    return typeof after === 'string' && after.length ? after : null;
+    return parseSweepCursor(await client.file(sweepCursorKey(cfg)).text(), chunkPrefix);
   } catch {
-    return null; // absent, unreadable or corrupt: start at the top
+    return new Map(); // absent, unreadable or corrupt: start at the top
   }
 }
 
-async function writeSweepCursor(client: any, cfg: { prefix?: string | null }, startAfter: string | null): Promise<void> {
+async function writeSweepCursor(client: any, cfg: { prefix?: string | null }, state: SweepCursorState | null, chunkPrefix: string): Promise<void> {
   try {
-    await client.write(sweepCursorKey(cfg), JSON.stringify({ startAfter, at: new Date().toISOString() }));
+    await client.write(sweepCursorKey(cfg), encodeSweepCursor(state, chunkPrefix));
   } catch (e: any) {
     console.warn(`[cas-gc-s3] could not persist the sweep cursor (next run re-lists from the last saved point): ${e?.message ?? e}`);
+  }
+}
+
+// The two chunk-pass throughput knobs (config.ts storage.cas_*), with the
+// constants as the fallback wherever config cannot be read.
+async function sweepKnob(key: 'CAS_SWEEP_SHARD_WORKERS' | 'CAS_QUARANTINE_COPY_CONCURRENCY', fallback: number, max: number): Promise<number> {
+  try {
+    const { cfgNumber, K } = await import('./config');
+    const v = Math.floor(Number(cfgNumber(K[key])));
+    return Number.isFinite(v) && v >= 1 ? Math.min(v, max) : fallback;
+  } catch {
+    return fallback;
   }
 }
 
@@ -990,6 +1056,14 @@ export function liveSnapsSince(q: any, since: string, dcs: string[] | null) {
 export const REVALIDATE_FULL_EVERY_MS = 10 * 60_000;
 /** How far before the previous read a delta read starts: covers a publish whose transaction straddled it. */
 export const REVALIDATE_DELTA_SLACK_MIN = 10;
+/** How long the chunk pass's shard workers share one finished revalidation before a batch asks for a new one. */
+export const REVALIDATE_REUSE_MS = 5_000;
+let revalidateReuseMs = REVALIDATE_REUSE_MS;
+/** Test seam: how long shard workers share a finished revalidation (null = the default). */
+export function __setRevalidateReuseMs(n: number | null): void { revalidateReuseMs = n ?? REVALIDATE_REUSE_MS; }
+let shardWorkersOverride: number | null = null;
+/** Test seam: shard workers regardless of storage.cas_sweep_shard_workers (null = read the knob). */
+export function __setSweepShardWorkers(n: number | null): void { shardWorkersOverride = n; }
 
 /** Full or delta, for the sweep's next revalidation. Pure, for the tests. */
 export function revalidationMode(lastFullMs: number, nowMs: number): 'full' | 'delta' {
@@ -2226,12 +2300,11 @@ async function runCasChunkGcInner(
   // could never reach phase 4 at all, and nothing had been reclaimed since
   // ~09-20. A flush holds at most ORPHAN_FLUSH_AT keys; memory no longer scales
   // with the bucket.
-  const orphanKeys: string[] = [];
-  const orphanSizes: number[] = [];
   // The mtime each orphan had WHEN IT WAS JUDGED. quarantineChunk re-reads the
   // object's mtime in the instant before it deletes and refuses on any change,
-  // so this array is what turns "was an orphan hours ago" into "still is".
-  const orphanMtimes: number[] = [];
+  // so the per-worker `mtimes` array is what turns "was an orphan hours ago"
+  // into "still is".
+  type OrphanBuf = { keys: string[]; sizes: number[]; mtimes: number[] };
   let scanned = 0, skippedFresh = 0, bytesOrphan = 0, orphansTotal = 0;
 
   // 4) QUARANTINE (unless dry-run), bounded concurrency.
@@ -2297,14 +2370,34 @@ async function runCasChunkGcInner(
     if (stop) finalDeleteStop ??= stop;
     return stop;
   };
-  // Quarantine what the listing has classified so far, then forget it.
-  const flush = async (): Promise<string | undefined> => {
-    if (!orphanKeys.length) return undefined;
+  // ONE revalidation at a time, shared by every shard worker. Each batch still
+  // revalidates before it moves anything (casGC.revalidate.test.ts): it joins
+  // the read in flight, or reuses one that finished under REVALIDATE_REUSE_MS
+  // ago, which is fresher than the single-worker sweep ever was (a batch moved
+  // for ~25 s after its own read). N workers do not mean N reads: the full read
+  // stays once per REVALIDATE_FULL_EVERY_MS and the rest are deltas.
+  // One worker (the default) revalidates before every batch exactly as the
+  // sequential pass did: sharing only exists between workers.
+  const shardWorkers = shardWorkersOverride ?? await sweepKnob('CAS_SWEEP_SHARD_WORKERS', 1, 32);
+  const reuseMs = shardWorkers > 1 ? revalidateReuseMs : 0;
+  let revalidating: Promise<{ has(sha: string): boolean }> | null = null;
+  let revalidatedAt = 0;
+  const batchRevalidate = (): Promise<{ has(sha: string): boolean }> => {
+    if (revalidating) return revalidating;
+    if (Date.now() - revalidatedAt < reuseMs) return Promise.resolve(relive);
+    revalidating = revalidate()
+      .then((r) => { revalidatedAt = Date.now(); return r; })
+      .finally(() => { revalidating = null; });
+    return revalidating;
+  };
+  // Quarantine what one worker's listing has classified so far, then forget it.
+  const flush = async (buf: OrphanBuf): Promise<string | undefined> => {
+    if (!buf.keys.length) return undefined;
     // Copied-and-checked sources, deleted once per batch in one DeleteObjects.
     const toDelete: Array<{ key: string; size: number }> = [];
     let deletedHere = 0, deletedBytesHere = 0;
     const res = await quarantineInBatches({
-      keys: orphanKeys, sizes: orphanSizes,
+      keys: buf.keys, sizes: buf.sizes,
       gate: async () => {
         const durationStop = sweepDurationAbort(t0);
         if (durationStop) return { ok: false, reason: durationStop };
@@ -2312,10 +2405,10 @@ async function runCasChunkGcInner(
         if (leaseStop) return { ok: false, reason: leaseStop };
         return fleetCanReadQuarantine();
       },
-      revalidate,
+      revalidate: batchRevalidate,
       move: async (key, size, idx) => {
         const ok = await quarantineChunkCopyOnly(defClient, key, trashPrefix, cfg,
-          orphanMtimes[idx] ?? null, finalDeleteFence);
+          buf.mtimes[idx] ?? null, finalDeleteFence);
         if (ok) toDelete.push({ key, size });
         return ok;
       },
@@ -2342,94 +2435,140 @@ async function runCasChunkGcInner(
         return undefined;
       },
       batchSize: QUARANTINE_COPY_BATCH,
-      concurrency: QUARANTINE_COPY_CONCURRENCY,
+      concurrency: await sweepKnob('CAS_QUARANTINE_COPY_CONCURRENCY', QUARANTINE_COPY_CONCURRENCY, 128),
     });
     freed += deletedHere;
     skippedRelive += res.skippedRelive;
     bytesFreed += deletedBytesHere;
-    orphanKeys.length = 0; orphanSizes.length = 0; orphanMtimes.length = 0;
+    buf.keys.length = 0; buf.sizes.length = 0; buf.mtimes.length = 0;
     return mergeQuarantineStop(res.stoppedBy, finalDeleteStop);
   };
 
-  // RESUMABLE. A night that stops on its duration budget, its lease or memory
-  // keeps what it moved, and the next night starts after the last key whose
-  // flush completed instead of at the top of a keyspace it already cleaned.
-  // The cursor only advances after a flush SUCCEEDS, so a stop between flushes
-  // re-lists (and re-judges) the unflushed tail. Skipping a range can only
-  // delay reclaim; it can never mark a live chunk.
-  let startAfter: string | undefined = opts.dryRun ? undefined : (await readSweepCursor(defClient, cfg)) ?? undefined;
-  if (startAfter) console.log(`[cas-gc-s3] resuming after ${startAfter}`);
-  let lastKey: string | undefined;
-  let reachedEnd = false;
-  // Nothing moved yet: the pre-streaming contract, a clean "nothing deleted"
-  // abort. Something moved: a partial run, reported like a phase-4 stop.
-  const stopListing = (stop: string): CasGcResult | null => {
-    if (freed === 0) {
+  // SHARDED AND RESUMABLE. Chunk keys are <prefix>/chunks/<sha[:2]>/<sha>, so
+  // the 256 two-hex shards partition the store exactly, and storage.
+  // cas_sweep_shard_workers of them are listed and quarantined at once. Prod
+  // 2026-11-05: ONE sequential listing with one 24-wide quarantine moved ~35
+  // objects/s, the cursor crossed 1/256 of the keyspace in 8.5 h, and 308 M
+  // orphans (~86 TB of a 145 TB chunk store) had piled up behind it while
+  // stop-snapshots added ~170/s. Every decision is unchanged: the same
+  // classification, the same per-batch gate, revalidation, mtime re-check and
+  // final fence; only how many shards move at once.
+  //
+  // A night that stops on its duration budget, its lease or memory keeps what
+  // it moved, and the next night resumes each shard after its last completed
+  // flush (and skips the shards it finished). A shard's position only advances
+  // after a flush SUCCEEDS, so a stop between flushes re-lists (and re-judges)
+  // the unflushed tail. Skipping a range can only delay reclaim; it can never
+  // mark a live chunk.
+  const cursor: SweepCursorState = opts.dryRun ? new Map() : await readSweepCursor(defClient, cfg, chunkPrefix);
+  const partial = CHUNK_SHARDS.filter((x) => typeof cursor.get(x) === 'string');
+  const queue = [...partial, ...CHUNK_SHARDS.filter((x) => !cursor.has(x))];
+  const doneAtStart = CHUNK_SHARDS.length - queue.length;
+  if (doneAtStart || partial.length) {
+    console.log(`[cas-gc-s3] resuming: ${doneAtStart} of 256 shards already swept this pass, ${partial.length} part way (${partial.join(',')})`);
+  }
+  let cursorWrite: Promise<void> = Promise.resolve();
+  const saveCursor = (): Promise<void> => {
+    cursorWrite = cursorWrite.then(() => writeSweepCursor(defClient, cfg, cursor, chunkPrefix));
+    return cursorWrite;
+  };
+  // The first stop wins and every worker stands down at its next check. Where
+  // it came from decides how a run that moved nothing reports it (below).
+  let stop: string | undefined;
+  let stopFrom: 'listing' | 'list-error' | 'flush' | undefined;
+  const halt = (why: string, from: 'listing' | 'list-error' | 'flush') => { if (!stop) { stop = why; stopFrom = from; } };
+  const passT0 = Date.now();
+  let shardsDone = doneAtStart;
+  let nextShard = 0;
+  const shardWorker = async () => {
+    const buf: OrphanBuf = { keys: [], sizes: [], mtimes: [] };
+    while (!stop) {
+      const i = nextShard++;
+      if (i >= queue.length) return;
+      const shard = queue[i]!;
+      const shardKeys = `${chunkPrefix}${shard}/`;
+      const resumeAt = cursor.get(shard);
+      // Listed under chunkPrefix itself (vol/gc.test.ts pins every LIST in this
+      // file to chunkPrefix or trashPrefix), starting just before this shard's
+      // first key, or after its last completed flush, and stopping at the first
+      // key past it. startAfter, not a continuation token: a flush can pause
+      // the listing for minutes, and a key survives that where a token may not.
+      let after: string = typeof resumeAt === 'string' ? resumeAt : `${chunkPrefix}${shard}`;
+      let lastKey: string | undefined;
+      try {
+        for (;;) {
+          if (stop) return;
+          const durationStop = sweepDurationAbort(t0);
+          if (durationStop) { halt(durationStop, 'listing'); return; }
+          // The listing holds almost nothing, so this guards against the REST
+          // of the CP walking toward the limit while the sweep holds its lease.
+          const mem = sweepMemoryAbort(await readOwnMemory());
+          if (mem) { halt(mem, 'listing'); return; }
+          const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, startAfter: after });
+          const contents: any[] = page?.contents ?? [];
+          let leftShard = false;
+          for (const obj of contents) {
+            const key: string = obj.key;
+            if (!key.startsWith(shardKeys)) { leftShard = true; break; }
+            scanned++;
+            lastKey = key;
+            const sha = key.slice(key.lastIndexOf('/') + 1);
+            if (live.has(sha)) continue; // referenced — keep
+            const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
+            // Unknown/parse-failed mtime → treat as fresh (keep). Never delete on
+            // missing metadata.
+            if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
+            const size = typeof obj.size === 'number' ? obj.size : 0;
+            orphansTotal++;
+            bytesOrphan += size;
+            if (opts.dryRun) continue; // a dry run counts; it holds nothing
+            buf.keys.push(key);
+            buf.sizes.push(size);
+            buf.mtimes.push(lm);
+          }
+          if (!opts.dryRun && buf.keys.length >= orphanFlushAt) {
+            const fstop = await flush(buf);
+            if (fstop) { halt(fstop, 'flush'); return; }
+            if (lastKey) { cursor.set(shard, lastKey); await saveCursor(); }
+          }
+          if (leftShard || !page?.isTruncated || !contents.length) break;
+          after = contents[contents.length - 1].key;
+        }
+      } catch (e: any) {
+        halt(`bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, 'list-error');
+        return;
+      }
+      if (opts.dryRun) { shardsDone++; continue; }
+      if (stop) return;
+      const fstop = await flush(buf);
+      if (fstop) { halt(fstop, 'flush'); return; }
+      cursor.set(shard, true);
+      await saveCursor();
+      shardsDone++;
+      const s = (Date.now() - passT0) / 1000;
+      console.log(`[cas-gc-s3] shard ${shard} swept: pass ${shardsDone}/256 | this run scanned=${scanned} moved=${freed} `
+        + `(${(bytesFreed / (1 << 30)).toFixed(1)} GiB, ${s > 0 ? Math.round(freed / s) : 0}/s)`);
+    }
+  };
+  const workers = Math.max(1, Math.min(queue.length, shardWorkers));
+  if (queue.length) console.log(`[cas-gc-s3] chunk pass: ${queue.length} shard(s) to sweep, ${workers} at a time`);
+  await Promise.all(Array.from({ length: workers }, shardWorker));
+  await cursorWrite;
+  const reachedEnd = !stop && CHUNK_SHARDS.every((x) => cursor.get(x) === true);
+  // A clean end restarts the next run at the top of the keyspace.
+  if (!opts.dryRun && reachedEnd) await writeSweepCursor(defClient, cfg, null, chunkPrefix);
+  if (stop) {
+    if (freed === 0 && stopFrom === 'listing') {
+      // Nothing moved yet: the pre-streaming contract, a clean "nothing deleted" abort.
       return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash,
         reason: `${stop} — stopped after ${scanned} objects listed, nothing deleted; next run retries`,
         ms: Date.now() - t0 };
     }
+    if (freed === 0 && stopFrom === 'list-error') {
+      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash, reason: stop, ms: Date.now() - t0 };
+    }
+    // Something moved: a partial run, reported like a phase-4 stop.
     gateStop = stop;
-    return null;
-  };
-  try {
-    for (;;) {
-      const durationStop = sweepDurationAbort(t0);
-      if (durationStop) {
-        const r = stopListing(durationStop);
-        if (r) return r;
-        break;
-      }
-      // The listing holds almost nothing now, so this guards against the REST
-      // of the CP walking toward the limit while the sweep holds its lease.
-      const stop = sweepMemoryAbort(await readOwnMemory());
-      if (stop) {
-        const r = stopListing(stop);
-        if (r) return r;
-        break;
-      }
-      // startAfter, not a continuation token: a flush can pause the listing
-      // for minutes, and a key survives that where an opaque token may not.
-      const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, ...(startAfter ? { startAfter } : {}) });
-      const contents: any[] = page?.contents ?? [];
-      for (const obj of contents) {
-        const key: string = obj.key;
-        scanned++;
-        const sha = key.slice(key.lastIndexOf('/') + 1);
-        if (live.has(sha)) continue; // referenced — keep
-        const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-        // Unknown/parse-failed mtime → treat as fresh (keep). Never delete on
-        // missing metadata.
-        if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
-        const size = typeof obj.size === 'number' ? obj.size : 0;
-        orphansTotal++;
-        bytesOrphan += size;
-        if (opts.dryRun) continue; // a dry run counts; it holds nothing
-        orphanKeys.push(key);
-        orphanSizes.push(size);
-        orphanMtimes.push(lm);
-      }
-      if (contents.length) lastKey = contents[contents.length - 1].key;
-      if (!opts.dryRun && orphanKeys.length >= orphanFlushAt) {
-        const fstop = await flush();
-        if (fstop) { gateStop = fstop; break; }
-        if (lastKey) await writeSweepCursor(defClient, cfg, lastKey);
-      }
-      if (!page?.isTruncated || !contents.length) { reachedEnd = true; break; }
-      startAfter = lastKey;
-    }
-  } catch (e: any) {
-    const why = `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`;
-    if (freed === 0) {
-      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash, reason: why, ms: Date.now() - t0 };
-    }
-    gateStop = why;
-  }
-  if (!opts.dryRun && !gateStop) {
-    const fstop = await flush();
-    if (fstop) gateStop = fstop;
-    // A clean end restarts the next run at the top of the keyspace.
-    else if (reachedEnd) await writeSweepCursor(defClient, cfg, null);
   }
   if (!opts.dryRun && gateStop && freed === 0) {
     const stopKind = quarantineStopKind(gateStop);

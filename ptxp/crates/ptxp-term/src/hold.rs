@@ -22,6 +22,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -154,6 +155,7 @@ pub fn main(a: Action) -> i32 {
             // Started by `ptxp agent`, whose environment is not a login's: the
             // sessions get the user's own (their shell, home, a plain PATH).
             login_env();
+            reap_orphans(&d);
             let n = recs.map(|r| restore_settling(&d, &r)).unwrap_or(0);
             println!("{n} session(s) restored");
             Ok(0)
@@ -273,6 +275,68 @@ pub fn restore_all(d: &Path, recs: &Path) -> usize {
         }
     }
     n
+}
+
+/// A client this old at least, reparented, is one an older ptxp left behind
+/// (a server is reparented at once, while it starts).
+const ORPHAN_AGE: Duration = Duration::from_secs(60);
+
+/// The connections an older client left on their sessions when their
+/// window died ([`orphaned`]: a current one leaves by itself), ended. The
+/// machine's restore runs it, so they go when the box's ptxp is updated.
+fn reap_orphans(d: &Path) {
+    // SAFETY: sysconf and getuid cannot fail.
+    let (hz, uid) = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64, unsafe { libc::getuid() });
+    let pids = orphans(Path::new("/proc"), uid, hz);
+    for p in &pids {
+        // SAFETY: a signal to a process of this user's.
+        unsafe { libc::kill(*p, libc::SIGTERM) };
+    }
+    if !pids.is_empty() {
+        trace(d, &format!("ended {} connection(s) whose window was gone", pids.len()));
+    }
+}
+
+/// `ptxp hold <session>` clients of `uid` under `proc_` whose parent is gone
+/// (reparented to init) for at least [`ORPHAN_AGE`]: a terminal on stdin,
+/// no PTY of their own (a server has /dev/null and its PTY's master).
+pub fn orphans(proc_: &Path, uid: u32, hz: u64) -> Vec<i32> {
+    let Some(up) = std::fs::read_to_string(proc_.join("uptime")).ok().and_then(|u| u.split_whitespace().next()?.parse::<f64>().ok()) else { return Vec::new() };
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(proc_) else { return out };
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        let p = e.path();
+        let Ok(cmd) = std::fs::read(p.join("cmdline")) else { continue };
+        let argv: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+        let is_client = argv.len() >= 3
+            && Path::new(std::ffi::OsStr::from_bytes(argv[0])).file_name().is_some_and(|n| n == "ptxp")
+            && argv[1] == b"hold"
+            && std::str::from_utf8(argv[2]).is_ok_and(|a| !a.starts_with('-') && valid(a));
+        if !is_client {
+            continue;
+        }
+        let owned = std::fs::read_to_string(p.join("status")).ok().and_then(|st| st.lines().find_map(|l| l.strip_prefix("Uid:").and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok())));
+        if owned != Some(uid) {
+            continue;
+        }
+        // `pid (comm) state ppid …`: the fields after the command name.
+        let Some(stat) = std::fs::read_to_string(p.join("stat")).ok() else { continue };
+        let f: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r.split_whitespace().collect()).unwrap_or_default();
+        let (ppid, start) = (f.get(1).and_then(|v| v.parse::<i32>().ok()), f.get(19).and_then(|v| v.parse::<u64>().ok()));
+        let old = start.is_some_and(|t| up - (t as f64 / hz as f64) >= ORPHAN_AGE.as_secs_f64());
+        if ppid != Some(1) || !old {
+            continue;
+        }
+        let fd = |n: &str| std::fs::read_link(p.join("fd").join(n)).ok();
+        let tty_in = fd("0").is_some_and(|t| t != Path::new("/dev/null"));
+        let has_pty = std::fs::read_dir(p.join("fd")).into_iter().flatten().flatten().any(|f| std::fs::read_link(f.path()).is_ok_and(|t| t.to_string_lossy().ends_with("ptmx")));
+        if tty_in && !has_pty {
+            out.push(pid);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Something real happened in the held sessions lately (input, output, or
@@ -1269,6 +1333,10 @@ fn tty_size(fd: RawFd) -> Option<(u16, u16)> {
 
 /// The client: this terminal raw, its bytes to the session, the session's to it.
 fn attach(d: &Path, o: &HoldOpts) -> io::Result<i32> {
+    // What started this client (the window's `su`, the terminal service):
+    // once it is gone, so is the window, even when its terminal stays open.
+    // SAFETY: getppid cannot fail.
+    let parent = unsafe { libc::getppid() };
     let mut s = ensure(d, o)?;
     // SAFETY: termios calls on fd 0; a failure leaves it as it was.
     let saved = unsafe {
@@ -1311,7 +1379,7 @@ fn attach(d: &Path, o: &HoldOpts) -> io::Result<i32> {
             unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     };
-    let code = pump(&mut s, &tty);
+    let code = pump(&mut s, &tty, parent);
     if let Some(t) = saved {
         // SAFETY: restoring what we read.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
@@ -1327,12 +1395,25 @@ fn start_extra(p: &[u8]) -> Option<String> {
     Some(format!(";{total};{modes}"))
 }
 
-fn pump(s: &mut UnixStream, tty: &str) -> i32 {
+/// The process that started a client is gone: it was reparented (main2,
+/// 2026-11-05: the terminal service killed a window's `su` and kept its
+/// PTY open, so no EOF ever came, and each reconnect left one more dead
+/// connection on its session, 6 on one tab).
+fn orphaned(parent: libc::pid_t) -> bool {
+    // SAFETY: getppid cannot fail.
+    unsafe { libc::getppid() != parent }
+}
+
+fn pump(s: &mut UnixStream, tty: &str, parent: libc::pid_t) -> i32 {
     let proto2 = std::env::var(PROTO_ENV).as_deref() == Ok("2");
     let mut inbuf = Vec::new();
     let mut buf = vec![0u8; 64 << 10];
     let out = |d: &[u8]| write_all_fd(1, d);
     loop {
+        if orphaned(parent) {
+            // Its window is gone: the session stays for the next connection.
+            return 0;
+        }
         if WINCH.swap(false, std::sync::atomic::Ordering::SeqCst) {
             if let Some((c, r)) = tty_size(0) {
                 let mut p = c.to_be_bytes().to_vec();
@@ -1448,6 +1529,41 @@ mod tests {
     }
 
     const T0: u64 = 1_800_000_000;
+
+    /// main2, 2026-11-05: what an older client left on the box. Only its
+    /// connections whose window died are ended; the servers (the window's,
+    /// the restore's), a live connection, one just reparented and another
+    /// user's are left alone.
+    #[test]
+    fn only_the_connections_an_older_client_left_behind_are_reaped() {
+        let p = tempfile::tempdir().unwrap();
+        let proc_ = p.path();
+        // Up 1000 s; 100 ticks a second.
+        std::fs::write(proc_.join("uptime"), "1000.00 5000.00\n").unwrap();
+        let ps = |pid: i32, argv: &[&str], uid: u32, ppid: i32, started_s: u64, fds: &[&str]| {
+            let d = proc_.join(pid.to_string());
+            std::fs::create_dir_all(d.join("fd")).unwrap();
+            std::fs::write(d.join("cmdline"), argv.iter().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
+            std::fs::write(d.join("status"), format!("Name:\tptxp\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
+            std::fs::write(d.join("stat"), format!("{pid} (ptxp) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {} 0 0\n", started_s * 100)).unwrap();
+            for (i, t) in fds.iter().enumerate() {
+                std::os::unix::fs::symlink(t, d.join("fd").join(i.to_string())).unwrap();
+            }
+        };
+        let client = ["/usr/local/bin/ptxp", "hold", "tab-300a18", "--cols", "143", "--from", "3298534885058"];
+        let tty = ["/dev/pts/57", "/dev/pts/57", "/dev/pts/57", "socket:[377353]"];
+        ps(111590, &client, 1000, 1, 100, &tty); // its su was killed hours ago: reaped
+        ps(3516218, &client, 1000, 1, 900, &tty); // a later one: reaped
+        ps(23142, &client, 1000, 23126, 100, &tty); // its su is alive: a window
+        ps(4000, &client, 1000, 1, 990, &tty); // reparented 10 s ago: may be a server starting
+        ps(4001, &client, 0, 1, 100, &tty); // root's
+        let server = ["/dev/null", "/dev/null", "/dev/null", "/dev/pts/ptmx", "socket:[1]"];
+        ps(72139, &["/usr/local/bin/ptxp", "hold", "tab-6f91b1", "--cols", "33"], 1000, 1, 100, &server);
+        ps(715, &["/usr/local/lib/ptxp/2c025d66153fb2c7/ptxp", "hold", "--restore"], 1000, 1, 2, &server);
+        ps(560013, &["/usr/local/bin/ptxp", "agent"], 1000, 1, 100, &["/dev/null"]);
+        ps(9000, &["/usr/bin/hold", "tab-x"], 1000, 1, 100, &tty);
+        assert_eq!(orphans(proc_, 1000, 100), vec![111590, 3516218]);
+    }
 
     #[test]
     fn an_idle_agent_at_its_prompt_does_not_keep_the_box_awake() {

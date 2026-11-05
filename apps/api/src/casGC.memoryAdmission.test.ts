@@ -44,7 +44,9 @@ mock.module('./s3', () => ({
     file: (key: string) => ({ presign: () => `http://127.0.0.1:${server.port}/${key}` }),
     list: async () => {
       lists++;
-      return { contents: revalidating ? [{ key: `test/chunks/${'b'.repeat(64)}`, size: 1, lastModified: new Date(0) }] : [] };
+      // A real chunk key: <prefix>/chunks/<sha[:2]>/<sha> (cas/upload.go). The
+      // chunk pass lists shard by shard, and only shard bb holds this one.
+      return { contents: revalidating ? [{ key: `test/chunks/bb/${'b'.repeat(64)}`, size: 1, lastModified: new Date(0) }] : [] };
     },
   }),
 }));
@@ -103,7 +105,8 @@ test('healthy sweep still reads every manifest and completes classification', as
   const result = await runCasChunkGc({ dryRun: false });
   expect(result.ran).toBe(true);
   expect(gets).toBe(2);
-  expect(lists).toBe(1);
+  // One LIST per two-hex shard: the chunk pass walks all 256, each empty here.
+  expect(lists).toBe(256);
   expect(result.liveChunks).toBe(1);
   expect(releases).toBe(1);
 });

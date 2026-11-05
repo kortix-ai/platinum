@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
@@ -269,6 +270,9 @@ type ImageMap struct {
 	FS        ImageFS
 	Blocks    []Sha
 	segShas   []*string // the segment shas the blocks came from
+	// hint: the recipe bundle hint generation (+1) the store last had this
+	// map's blocks named under (Daemon.hintBase); 0 is never.
+	hint atomic.Uint64
 }
 
 // NBlocks is the number of 1 MiB blocks.

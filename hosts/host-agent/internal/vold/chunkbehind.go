@@ -665,6 +665,13 @@ func (d *Daemon) behindWrite(j *behindJob) (ChunkedResult, error) {
 		})
 		return werr
 	})
+	if err == nil && res.Recipes > 0 {
+		changed := make([]int64, 0, len(blocks))
+		for blk := range blocks {
+			changed = append(changed, blk)
+		}
+		d.bundleCommit(j.Org, j.VolumeID, img, changed)
+	}
 	return res, err
 }
 

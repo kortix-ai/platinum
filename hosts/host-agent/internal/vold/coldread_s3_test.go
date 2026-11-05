@@ -43,6 +43,8 @@ type reqTrace struct {
 	bigNs    int64
 	big      int64
 	hist     [5]int64 // ranged GETs by size: <512K, <1M, <2M, <4M, more
+	recipes  int64    // GETs of recipes/<sha>
+	bundles  int64    // GETs of rbundles/<key>
 }
 
 func (r *reqTrace) move(d int) {
@@ -71,8 +73,18 @@ func (r *reqTrace) RoundTrip(req *http.Request) (*http.Response, error) {
 		r.mu.Unlock()
 		return resp, err
 	}
-	resp.Body = &tracedBody{ReadCloser: resp.Body, r: r, t: t}
+	resp.Body = &tracedBody{ReadCloser: resp.Body, r: r, t: t, kind: reqKind(req.URL.Path)}
 	return resp, nil
+}
+
+func reqKind(path string) int {
+	switch {
+	case strings.Contains(path, "/recipes/"):
+		return 1
+	case strings.Contains(path, "/rbundles/"):
+		return 2
+	}
+	return 0
 }
 
 type tracedBody struct {
@@ -80,6 +92,7 @@ type tracedBody struct {
 	r    *reqTrace
 	t    time.Time
 	n    int64
+	kind int
 	done sync.Once
 }
 
@@ -101,6 +114,12 @@ func (b *tracedBody) finish() {
 		r.mu.Lock()
 		r.move(-1)
 		r.n++
+		switch b.kind {
+		case 1:
+			r.recipes++
+		case 2:
+			r.bundles++
+		}
 		r.bytes += b.n
 		if b.n < 256<<10 {
 			r.small++
@@ -118,6 +137,7 @@ func (r *reqTrace) reset() {
 	r.mu.Lock()
 	r.peak, r.busyNs, r.areaNs, r.n, r.bytes, r.small, r.smallNs, r.big, r.bigNs = r.inflight, 0, 0, 0, 0, 0, 0, 0, 0
 	r.hist = [5]int64{}
+	r.recipes, r.bundles = 0, 0
 	r.mu.Unlock()
 }
 
@@ -139,7 +159,7 @@ func (r *reqTrace) String() string {
 	if r.big > 0 {
 		mb = float64(r.bytes) / float64(r.big+r.small) / 1e6
 	}
-	return fmt.Sprintf("gets=%d (small %d @%.1f ms, ranged %d @%.1f ms, avg %.2f MB) %.0f MB peak_in=%d avg_in=%.1f sizes(<.5,<1,<2,<4,>=4MB)=%v", r.n, r.small, sm, r.big, bg, mb, float64(r.bytes)/1e6, r.peak, avgIn, r.hist)
+	return fmt.Sprintf("gets=%d (recipes %d, bundles %d, small %d @%.1f ms, ranged %d @%.1f ms, avg %.2f MB) %.0f MB peak_in=%d avg_in=%.1f sizes(<.5,<1,<2,<4,>=4MB)=%v", r.n, r.recipes, r.bundles, r.small, sm, r.big, bg, mb, float64(r.bytes)/1e6, r.peak, avgIn, r.hist)
 }
 
 // coldFixture is a volume of nblk blocks stored as format 2 recipes in a real
@@ -272,6 +292,19 @@ func buildColdFixture(t *testing.T, mc *minio.Client, bucket string, nblk int) *
 	if failed.Load() {
 		t.FailNow()
 	}
+	// The commit's bundles, as a host writes them once its recipes are stored.
+	// PT_COLDREAD_BUNDLES=0 leaves them out: a volume written before they were.
+	if os.Getenv("PT_COLDREAD_BUNDLES") != "0" {
+		var changed []int64
+		for b := range f.shas {
+			changed = append(changed, int64(b))
+		}
+		n, err := wr.PutRecipeBundles(ctx, f.org, len(f.shas), func(i int) [32]byte { return f.shas[i] }, changed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("fixture: %d recipe bundles", n)
+	}
 	return f
 }
 
@@ -295,7 +328,9 @@ func (f *coldFixture) mount(t *testing.T) (*Mount, *volimg.S3Store) {
 	if dir := os.Getenv("PT_COLDREAD_L1"); dir != "" {
 		l1dir := filepath.Join(dir, fmt.Sprintf("l1-%d", time.Now().UnixNano()))
 		t.Cleanup(func() { _ = os.RemoveAll(l1dir) })
-		l1, err := NewL1(l1dir, 0)
+		var l1max int64 // PT_COLDREAD_L1_MAX bounds the cache's disk (default: unbounded)
+		fmt.Sscan(os.Getenv("PT_COLDREAD_L1_MAX"), &l1max)
+		l1, err := NewL1(l1dir, l1max)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -310,6 +345,7 @@ func (f *coldFixture) mount(t *testing.T) (*Mount, *volimg.S3Store) {
 }
 
 func (f *coldFixture) drop(m *Mount, st *volimg.S3Store) {
+	st.ForgetBundles()
 	for _, s := range f.shas {
 		m.d.l1.Evict(f.org, s.String())
 		st.ForgetRecipe(f.org, s.String())
@@ -320,6 +356,8 @@ func (f *coldFixture) drop(m *Mount, st *volimg.S3Store) {
 // bucket, through the daemon's own demand and readahead paths. It runs only
 // with PT_COLDREAD_S3=1 and a host's PT_S3_* variables, under a prefix of its
 // own that it removes. PT_COLDREAD_GIB sizes the volume (default 2).
+// PT_COLDREAD_BUNDLES=0 writes the volume without recipe bundles (one that
+// predates them).
 func TestColdReadVold(t *testing.T) {
 	if os.Getenv("PT_COLDREAD_S3") != "1" {
 		t.Skip("PT_COLDREAD_S3 not set")
