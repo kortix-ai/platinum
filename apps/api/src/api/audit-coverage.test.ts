@@ -52,6 +52,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
+  'hosts.ts:POST:/:id/sandboxes/:sbxId/guest-caps': 'machine channel — a create\'s guest caps, template evidence',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
