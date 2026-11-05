@@ -1023,6 +1023,12 @@ export const sandboxes = pgTable('sandboxes', {
   archiveS3Key:      text('archive_s3_key'),
   archiveS3Etag:     text('archive_s3_etag'),
   archivedSizeBytes: bigint('archived_size_bytes', { mode: 'number' }),
+  // When the latest archive completed (api/hosts.ts sandbox.archive completion,
+  // reconcileStuckArchive). NULL for an archive older than the column. The age
+  // archiveMemoryDrop.ts measures is GREATEST(archived_at, stopped_at): an
+  // archive always follows its stop, so a stale stamp from an earlier archive
+  // cycle can never make a box look older than its last stop.
+  archivedAt:        timestamp('archived_at', { withTimezone: true }),
   // Continuous backup of *running* sandboxes. The cron
   // every 60s queues sandbox.backup for STARTED rows whose lastBackupAt is
   // older than the configured interval. backupState is orthogonal to the
@@ -1085,6 +1091,18 @@ export const sandboxes = pgTable('sandboxes', {
   // unknown (older host, or refs published before this column): time fallback.
   snapRefsCaptureToken:  text('snap_refs_capture_token'),
   snapRefsUploadedAt:    timestamp('snap_refs_uploaded_at', { withTimezone: true }),
+  // A DISK-ONLY generation (archiveMemoryDrop.ts, flags.archive_drop_memory):
+  // the memory manifest an old archive no longer references, recorded where the
+  // CAS live set does not read it (casGC.ts reads snap_refs_mem_key) so the
+  // chunk sweep reclaims its chunks, and so a mistake is undone by copying it
+  // back (restoreDroppedArchiveMemory) while those chunks are still in
+  // chunks/ or chunks-trash/. snap_refs_mem_dropped_gen is the generation it
+  // was dropped from: the row is disk-only only while it equals
+  // snap_refs_generation, so a later stop's refs void it with no extra write.
+  snapRefsMemDroppedKey:  text('snap_refs_mem_dropped_key'),
+  snapRefsMemDroppedSize: bigint('snap_refs_mem_dropped_size', { mode: 'number' }),
+  snapRefsMemDroppedGen:  text('snap_refs_mem_dropped_gen'),
+  snapRefsMemDroppedAt:   timestamp('snap_refs_mem_dropped_at', { withTimezone: true }),
   // Monotonic version number bumped on every /stop. The /internal/hosts/:hostId
   // /sandboxes/:sbxId/snap-refs endpoint bumps this atomically when the source
   // host reports its S3 upload completed — that's the moment a new snap is

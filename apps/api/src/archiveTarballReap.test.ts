@@ -9,7 +9,7 @@
 // Stated as a fleet rather than arranged as one, the same split casGC uses for
 // quarantineGate, because a safety decision should be testable without a fleet.
 import { test, expect } from 'bun:test';
-import { archiveReapGate, UNARCHIVE_REFS_WIRE_VERSION } from './archiveTarballReap';
+import { archiveReapGate, DISK_ONLY_UNARCHIVE_WIRE_VERSION, UNARCHIVE_REFS_WIRE_VERSION } from './archiveTarballReap';
 
 const host = (id: string, v: number | null) => ({ id, agentVersion: 'git:abc1234', unarchiveRefsV: v });
 const CUR = UNARCHIVE_REFS_WIRE_VERSION;
@@ -53,14 +53,38 @@ test('the refusal names at most five hosts, then elides', () => {
   expect((g as any).reason).toContain('…');
 });
 
-test('the CP constant and the host-agent constant must be bumped together', () => {
+test('the CP constants and the host-agent constant must be bumped together', () => {
   // A CP that requires more than any shipped agent advertises stalls the reaper
   // for ever; one that requires less deletes against a reader that is not there.
-  expect(UNARCHIVE_REFS_WIRE_VERSION).toBeGreaterThanOrEqual(1);
+  //
+  // Two CP requirements read the one host constant. v2 (disk-only restores,
+  // archiveMemoryDrop.ts) is a superset of v1 (refs restores, this reaper), so
+  // the host advertises the highest one and the reaper keeps asking for 1: a
+  // reaper that asked for 2 would refuse, and the skip-tarball path stop
+  // skipping, on the day this CP deployed and until every host rolled.
+  expect(UNARCHIVE_REFS_WIRE_VERSION).toBe(1);
+  expect(DISK_ONLY_UNARCHIVE_WIRE_VERSION).toBe(2);
   const go = Bun.file(`${import.meta.dir}/../../../hosts/host-agent/cmd/host-agent/snapshot_s3.go`);
   return go.text().then((src) => {
     const m = src.match(/const UnarchiveRefsWireVersion = (\d+)/);
     expect(m).not.toBeNull();
-    expect(Number(m![1])).toBe(UNARCHIVE_REFS_WIRE_VERSION);
+    expect(Number(m![1])).toBe(Math.max(UNARCHIVE_REFS_WIRE_VERSION, DISK_ONLY_UNARCHIVE_WIRE_VERSION));
   });
+});
+
+test('the archive memory drop asks the fleet for disk-only restores, not for refs restores', () => {
+  const v1 = [host('a', 1), host('b', 1)];
+  const mixed = [host('a', 2), host('b', 1)];
+  const v2 = [host('a', 2), host('b', 2)];
+  // The tarball reaper's question is unchanged by the v2 roll...
+  expect(archiveReapGate(v1).ok).toBe(true);
+  expect(archiveReapGate(mixed).ok).toBe(true);
+  // ...while the drop waits for the last host.
+  expect(archiveReapGate(v1, DISK_ONLY_UNARCHIVE_WIRE_VERSION).ok).toBe(false);
+  const g = archiveReapGate(mixed, DISK_ONLY_UNARCHIVE_WIRE_VERSION);
+  expect(g.ok).toBe(false);
+  expect((g as any).reason).toContain('need unarchiveRefsV>=2');
+  expect((g as any).reason).toContain('b(v1');
+  expect(archiveReapGate(v2, DISK_ONLY_UNARCHIVE_WIRE_VERSION).ok).toBe(true);
+  expect(archiveReapGate([], DISK_ONLY_UNARCHIVE_WIRE_VERSION).ok).toBe(false);
 });

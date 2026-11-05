@@ -60,10 +60,22 @@ import { regionScope } from './regionSql';
 
 /**
  * The reader contract this control plane requires of every host before it will
- * delete anything. Mirrors CAS_TRASH_WIRE_VERSION, and must be bumped in step
- * with host-agent's UnarchiveRefsWireVersion.
+ * delete anything. Mirrors CAS_TRASH_WIRE_VERSION. host-agent's
+ * UnarchiveRefsWireVersion is the highest of this and
+ * DISK_ONLY_UNARCHIVE_WIRE_VERSION below (archiveTarballReap.test.ts pins it):
+ * v2 is a superset of v1, and this reaper needs only v1.
  */
 export const UNARCHIVE_REFS_WIRE_VERSION = 1;
+
+/**
+ * The reader contract the archive memory drop requires (archiveMemoryDrop.ts):
+ * host-agent's UnarchiveRefsWireVersion 2, whose sandbox.unarchive restores a
+ * DISK-ONLY generation (unarchive_disk_only.go). A v1 host handed disk-only
+ * refs falls back to the tarball, and a row whose tarball was reaped would have
+ * nothing that host can restore it from, so no memory reference is dropped
+ * while any host lags.
+ */
+export const DISK_ONLY_UNARCHIVE_WIRE_VERSION = 2;
 
 /**
  * Default floor on how old an archive must be: NONE, and that is the point.
@@ -96,31 +108,31 @@ export type ReapGate = { ok: true } | { ok: false; reason: string };
  * The policy half, pure, so a safety decision can be tested by STATING a fleet
  * rather than arranging one — the same split casGC's quarantineGate uses.
  */
-export function archiveReapGate(rows: UnarchiveReaderRow[]): ReapGate {
+export function archiveReapGate(rows: UnarchiveReaderRow[], need: number = UNARCHIVE_REFS_WIRE_VERSION): ReapGate {
   // An empty fleet is not a green light. Either every host is down, in which
   // case there is no hurry to reclaim, or this control plane cannot see the
   // fleet — and that is the state in which it is least entitled to delete the
   // only copy of anything.
   if (rows.length === 0) return { ok: false, reason: 'no ready/draining hosts — refusing to reap archives' };
-  const lagging = rows.filter(h => (h.unarchiveRefsV ?? 0) < UNARCHIVE_REFS_WIRE_VERSION);
+  const lagging = rows.filter(h => (h.unarchiveRefsV ?? 0) < need);
   if (lagging.length === 0) return { ok: true };
   const named = lagging.slice(0, 5)
     .map(h => `${h.id}(v${h.unarchiveRefsV ?? 0}, agent ${h.agentVersion ?? '?'})`).join(', ');
   return {
     ok: false,
     reason: `${lagging.length} of ${rows.length} hosts cannot unarchive from snap_refs `
-      + `(need unarchiveRefsV>=${UNARCHIVE_REFS_WIRE_VERSION}): ${named}${lagging.length > 5 ? ', …' : ''}`
+      + `(need unarchiveRefsV>=${need}): ${named}${lagging.length > 5 ? ', …' : ''}`
       + ' — roll the host-agent before reaping',
   };
 }
 
-export async function fleetCanReapArchives(): Promise<ReapGate> {
-  const rows = await db.execute(sql`
+export async function fleetCanReapArchives(need: number = UNARCHIVE_REFS_WIRE_VERSION, q: { execute: (s: any) => Promise<any> } = db): Promise<ReapGate> {
+  const rows = await q.execute(sql`
     SELECT id, agent_version, unarchive_refs_v FROM hosts
      WHERE state IN ('ready', 'draining')`) as any[];
   return archiveReapGate(rows.map(r => ({
     id: r.id, agentVersion: r.agent_version, unarchiveRefsV: r.unarchive_refs_v,
-  })));
+  })), need);
 }
 
 export type ReapCandidate = {
@@ -169,6 +181,10 @@ export async function listArchiveReapCandidates(opts: { limit?: number; minAgeDa
        AND snap_refs_generation IS NOT NULL
        AND snap_refs_bucket IS NOT NULL
        AND snap_refs_rootfs_key IS NOT NULL
+       -- A DISK-ONLY row (archiveMemoryDrop.ts) is never a candidate: it fails
+       -- this and hasCompleteImmutableResumeRefs below, so its tarball, the
+       -- last copy of its guest RAM, is kept. Accepting it would make the CAS
+       -- rootfs its only copy, a separate decision from dropping the RAM.
        AND snap_refs_mem_key IS NOT NULL
        AND snap_refs_sidecar_key IS NOT NULL
        AND snap_refs_sidecar_size > 0
@@ -261,6 +277,11 @@ export async function reapArchiveTarballs(opts: { dryRun: boolean; limit?: numbe
        WHERE id = ${c.id} AND state = 'archived' AND deleted_at IS NULL
          AND archive_s3_key = ${c.archiveS3Key}
          AND snap_refs_descriptor_key = ${c.refs.descriptorKey}
+         -- Still the memory resume this row was listed with. The archive memory
+         -- drop (archiveMemoryDrop.ts) may have made it DISK-ONLY since, and
+         -- this reaper keeps the tarball of a disk-only row: the tarball still
+         -- holds the guest RAM the CAS no longer pins.
+         AND snap_refs_mem_key = ${c.refs.memKey}
          -- No command in flight for this sandbox. Belt, not brace: both
          -- /start paths already flip state to 'unarchiving' inside the claim
          -- transaction before enqueuing, and the reconciler never enqueues an

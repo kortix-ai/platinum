@@ -51,6 +51,7 @@ import { adminReadDb } from '../adminReadDb';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
+import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArchiveMemory } from '../archiveMemoryDrop';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
@@ -3527,6 +3528,56 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // answers the refusal rather than a plan.
   .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
   .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
+
+  // POST /internal/admin/archive-memory/drop      body: { dryRun?: true, limit?: 50 }
+  // One archive memory drop pass by hand (archiveMemoryDrop.ts), the same pass
+  // the 10-minute loop runs. dryRun defaults TRUE; flags.archive_drop_memory
+  // and the fleet gate still apply, so with the flag off this answers the
+  // refusal rather than a plan.
+  .post('/archive-memory/drop', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().max(1000).optional() });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    let res: Awaited<ReturnType<typeof dropArchivedMemory>>;
+    // The request pool: dbControl is reserved for the timer-driven loops.
+    try { res = await dropArchivedMemory({ dryRun: body.dryRun, limit: body.limit, q: db }); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'archive memory drop failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.archive_memory_dropped', resourceType: 'sandbox', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, ...res, tib: +(res.bytes / 1024 ** 4).toFixed(3) });
+  })
+
+  // POST /internal/admin/archive-memory/restore   body: { dryRun?: true, ids?: [...], limit?: 100, maxAgeDays?: 7 }
+  // The undo: put dropped memory keys back (restoreDroppedArchiveMemory) while
+  // their chunks still exist. Refuses while flags.archive_drop_memory is on.
+  .post('/archive-memory/restore', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({
+      dryRun: z.boolean().default(true),
+      ids: z.array(z.string().min(1).max(64)).max(1000).optional(),
+      limit: z.number().int().positive().max(1000).optional(),
+      maxAgeDays: z.number().min(0).max(ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS).optional(),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    const res = await restoreDroppedArchiveMemory({ ...body, q: db });
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.archive_memory_restored', resourceType: 'sandbox', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: res.refused ? 'error' : 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, ...res }, res.refused ? 409 : 200);
+  })
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup

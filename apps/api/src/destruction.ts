@@ -85,6 +85,16 @@ export function restorable(alias?: string) {
  * the exact predicate would reject is merely kept, not destroyed. Anything that
  * DESTROYS on the strength of refs — the tarball reaper — must use the exact
  * TypeScript predicate, and does.
+ *
+ * A DISK-ONLY generation counts. The archive memory drop (archiveMemoryDrop.ts)
+ * NULLs snap_refs_mem_key of an old archive and records the generation it
+ * dropped from; sandbox.unarchive then restores the rootfs and cold-boots it
+ * (hasDiskOnlyImmutableResumeRefs). Without this arm the drop would turn every
+ * such row without a backup or tarball into "not restorable" — exactly the
+ * input every destroying path filters on — while its disk is intact in the CAS.
+ * The arm tests snap_refs_mem_dropped_gen IS NOT NULL before comparing it: a bare
+ * NULL = … is NULL, and NOT RESTORABLE of a NULL is NULL too, which would quietly
+ * spare rows that are not restorable (archiveMemoryDrop.int.test.ts pins FALSE).
  */
 export function snapRefsRestorable(alias?: string) {
   if (alias !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
@@ -100,7 +110,9 @@ function snapRefsRestorableFrag(p: ReturnType<typeof sql.raw>) {
    AND ${p}snap_refs_generation IS NOT NULL
    AND ${p}snap_refs_bucket IS NOT NULL
    AND ${p}snap_refs_rootfs_key IS NOT NULL
-   AND ${p}snap_refs_mem_key IS NOT NULL
+   AND (${p}snap_refs_mem_key IS NOT NULL
+        OR (${p}snap_refs_mem_dropped_gen IS NOT NULL
+            AND ${p}snap_refs_mem_dropped_gen = ${p}snap_refs_generation))
    AND ${p}snap_refs_sidecar_key IS NOT NULL
    AND ${p}snap_refs_sidecar_size > 0)`;
 }
