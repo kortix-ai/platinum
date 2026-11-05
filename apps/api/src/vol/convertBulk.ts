@@ -167,7 +167,9 @@ export function renderPlan(plan: BulkPlan, opts: BulkOpts, rowLimit = 50): strin
   return L.join('\n');
 }
 
-/** Bytes started in the last hour, and conversions in flight in total and per host. */
+/** Bytes started in the last hour, and conversions in flight in total and per host.
+ *  Round 1 commands are charged; a resume of a verified volume is also round 1, so it is
+ *  charged again (deliberately conservative: it can only delay, never overspend, the budget). */
 export async function currentLoad(): Promise<{ usedBytes: number; inFlight: number; perHost: Record<string, number> }> {
   const [u] = await db.execute(sql`
     SELECT COALESCE(sum(COALESCE(NULLIF(v.logical_bytes, 0), (h.payload->'commit'->>'sizeBytes')::bigint, 0)), 0) AS n
@@ -233,7 +235,7 @@ export async function runBulkConvert(
     tracked.delete(t.row.volumeId); prog.converted++; prog.convertedBytes += t.row.bytes;
     log(`[bulk] converted ${t.row.volumeId} (${gib(t.row.bytes)})`);
   };
-  const open = async () => (await listBulkCandidates(opts, { vulcan, kortix })).filter((r) => !r.skip && !deferred.has(r.volumeId) && !failedIds.has(r.volumeId));
+  const open = async () => (await listBulkCandidates(opts, { vulcan, kortix })).filter((r) => !r.skip && !deferred.has(r.volumeId) && !failedIds.has(r.volumeId) && !tracked.has(r.volumeId));
 
   // What became of the volumes this run started.
   const reconcile = async () => {

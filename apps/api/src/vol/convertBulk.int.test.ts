@@ -232,6 +232,20 @@ dbTest('a failing volume is reported and skipped; the rest finish; after maxAtte
   expect(await convertCommands(bad.volId)).toHaveLength(1);
 });
 
+dbTest('a failure inside the settle window is reported once, not restarted, with maxAttempts above 1', async () => {
+  const { runBulkConvert, bulkDefaults } = await import('./convertBulk');
+  await capableHosts();
+  const vulcan = await newOrg();
+  const bad = await makeVolume({ org: vulcan, bytes: GIB });
+  const player = hostPlayer(new Set([bad.volId]));
+  const sleep = async () => { await player.sleep(); await new Promise((r) => setTimeout(r, 20)); };
+  const p = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], maxAttempts: 3, budgetBytesPerHour: 0, pollMs: 1 }), { sleep, settleMs: 150, log: () => {} });
+  expect(p.started).toBe(1);
+  expect(p.failed).toHaveLength(1);
+  expect(p.failed[0]).toMatchObject({ volumeId: bad.volId, code: 'host_failed' });
+  expect(await convertCommands(bad.volId)).toHaveLength(1);
+});
+
 dbTest('a restart joins what is in flight instead of starting it again, and counts it against the caps', async () => {
   const { runBulkConvert, bulkDefaults, currentLoad } = await import('./convertBulk');
   await capableHosts();
