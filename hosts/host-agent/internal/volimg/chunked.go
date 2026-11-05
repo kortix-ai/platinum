@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Volume format 2: chunked block storage.
@@ -365,7 +367,10 @@ func (p *PackBuilder) Count() int { return len(p.entries) }
 // body, its sha and every chunk's ref in it.
 //
 //	frames · "PTPF" · u16 version=1 · u16 flags · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
-func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
+func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) { return p.FinishAt(frameLevelTail) }
+
+// FinishAt is Finish compressing the frames at a zstd level (see packLevel).
+func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef) {
 	p.seal()
 	type sealed struct {
 		off      uint64
@@ -375,7 +380,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	var body []byte
 	fr := make([]sealed, len(p.frames))
 	for i, f := range p.frames {
-		enc := Encode(f)
+		enc := EncodeFrame(f, level)
 		fr[i] = sealed{off: uint64(len(body)), stored: uint32(len(enc)), frameRaw: uint32(len(f))}
 		body = append(body, enc...)
 	}

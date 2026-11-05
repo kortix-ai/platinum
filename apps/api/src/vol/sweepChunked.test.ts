@@ -5,6 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { recipePacksRaw } from './format';
+import { CHUNK_REC } from './format';
 import { HeadChunks, sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
 
@@ -232,21 +233,23 @@ describe('the dedup figure never changes or stops the sweep', () => {
       expect(got.out.bill).toEqual(base.out.bill);
       expect(got.out.quarantined).toBe(base.out.quarantined);
       if (faults.segment) expect(got.out.heads!.own.volumes).toBe(0); // left out, not failed
-      else expect(got.out.heads!.own).toEqual({ volumes: 1, logical: 3 << 20, raw: 3 << 20 }); // b1, b2 counted whole, b3 whole
+      else expect(got.out.heads!.own).toEqual({ volumes: 1, logical: 3 << 20, raw: 3 << 20, stored: 3 << 20 }); // b1, b2 counted whole, b3 whole
     }
   });
 });
 
 describe('the dedup figure\'s chunk count', () => {
   const recs = (from: number, n: number, own: boolean) => {
-    const b = Buffer.alloc(n * 36);
+    const b = Buffer.alloc(n * CHUNK_REC);
     for (let i = 0; i < n; i++) {
-      b.writeUInt32LE(8192 + ((from + i) % 31) * 8192, i * 36);
-      Buffer.from(sha(`c${from + i}`), 'hex').copy(b, i * 36 + 4);
+      b.writeUInt32LE(8192 + ((from + i) % 31) * 8192, i * CHUNK_REC);
+      b.writeUInt32LE(Math.floor((8192 + ((from + i) % 31) * 8192) / 3), i * CHUNK_REC + 4);
+      Buffer.from(sha(`c${from + i}`), 'hex').copy(b, i * CHUNK_REC + 8);
     }
     return { b, own };
   };
   const exact = (from: number, n: number) => { let t = 0; for (let i = 0; i < n; i++) t += 8192 + ((from + i) % 31) * 8192; return t; };
+  const exactStored = (from: number, n: number) => { let t = 0; for (let i = 0; i < n; i++) t += Math.floor((8192 + ((from + i) % 31) * 8192) / 3); return t; };
 
   test('exact below the cap: each chunk once, owned when any non-fork head references it', () => {
     const h = new HeadChunks();
@@ -255,6 +258,19 @@ describe('the dedup figure\'s chunk count', () => {
     h.add(recs(0, 1000, true).b, true); // again: no change
     expect(h.level).toBe(0);
     expect(h.raw()).toEqual([exact(0, 1000), exact(0, 1500)]);
+    // The stored share of each distinct chunk is counted once, like its raw bytes.
+    expect(h.totals().stored).toEqual([exactStored(0, 1000), exactStored(0, 1500)]);
+  });
+
+  test('a chunk at the format maximum keeps its raw and stored bytes apart', () => {
+    const h = new HeadChunks();
+    const b = Buffer.alloc(CHUNK_REC);
+    b.writeUInt32LE(4 << 20, 0);
+    b.writeUInt32LE(4 << 20, 4); // stored share clamps under 2^22
+    Buffer.from(sha('big'), 'hex').copy(b, 8);
+    h.add(b, true);
+    expect(h.totals().raw).toEqual([4 << 20, 4 << 20]);
+    expect(h.totals().stored).toEqual([(1 << 22) - 1, (1 << 22) - 1]);
   });
 
   // 1.2 M records, each a sha256 built here: real CPU work (~2-5 s on a
