@@ -1420,6 +1420,16 @@ describe('backup_stale', () => {
     }
   });
 
+  test('the detail query filters BEFORE its per-sandbox lateral (OFFSET 0 fence)', () => {
+    // Unfenced, the planner joined the host_commands lateral first and the
+    // root-volume anti-join after it: prod 2026-11-05, 3.9-12.7 s and 18.5k
+    // pages per 2-minute run for a box the predicate then dropped. Fenced,
+    // 2.95 ms. The fence is easy to "simplify" away; this pins it.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const detail = src.slice(src.indexOf("['staleBackupDetail'"));
+    expect(detail).toMatch(/FROM \(SELECT \* FROM sandboxes\s+WHERE state = 'running'[\s\S]*?OFFSET 0\) sandboxes\s+LEFT JOIN LATERAL/);
+  });
+
   test('MUTANT: the threshold is not an env knob', () => {
     // Every other number here is readConfig()-tunable. This one is derived from
     // measured achieved throughput, and a threshold you can tune from the
