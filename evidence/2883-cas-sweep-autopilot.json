@@ -1,0 +1,271 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "cas-sweep-autopilot",
+ "pr": 2883,
+ "commit": "02f0fe079cf05a207fa4cf8495366b0ddf439573",
+ "claim": "Every CAS sweep run writes one report row and raises cas.gc.behind when it loses to new garbage (prod: 25 moved/s against ~179/s); hourly catch-up and a self-throttle ship off by default.",
+ "metrics": [
+  {
+   "name": "chunks the sweep moved per second over a whole cycle",
+   "unit": "chunks/s",
+   "before": 25.4,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T04:09Z/2026-11-05T16:09Z",
+   "source": "journalctl -u platinum-cas-gc: run finished, freed=2194297 in ms=43204305, 50.8/s while running, over the 86400 s of a one-run-a-day cycle"
+  },
+  {
+   "name": "new garbage arriving, derived from the sweep's own counts",
+   "unit": "chunks/s",
+   "after": 179,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T04:09Z/2026-11-05T16:09Z",
+   "source": "garbageArrivalPerSec on the same run: skippedFresh=228697 of scanned=3512000 is 6.5%, of a ~530 M object store, over 48 h plus half of a ~655 min chunk pass. The bucket's growth measured ~170/s independently"
+  },
+  {
+   "name": "firings after the sweep ended, deployed over a timer-started sweep",
+   "unit": "firings",
+   "before": 0,
+   "after": 4,
+   "n": 2,
+   "where": "local",
+   "source": "real systemd 249 and 255 in ubuntu:22.04 and 24.04 containers, one minute standing in for an hour: Unit= changed under a running 100 s oneshot, then reload and enable. Reload alone left the timer running with no next elapse, watched 200 s. With a restart: 4 firings, same InvocationID, 1 sweep start. Same result on both versions"
+  },
+  {
+   "name": "slots lost restarting the timer just after a slot opens, systemd 249",
+   "unit": "slots",
+   "after": 6,
+   "n": 6,
+   "where": "local",
+   "source": "ubuntu:22.04 container, 2 min slots with 100 s RandomizedDelaySec, restart at second 1 of each slot: 0 of 6 fired, LastTriggerUSec empty after each restart. Same run on systemd 255 lost 0 of 6. This is why the deploy restarts the timer only when its file changed"
+  },
+  {
+   "name": "garbage fraction of the chunks listed",
+   "unit": "ratio",
+   "before": 0.63,
+   "n": 1,
+   "where": "prod",
+   "source": "same run: orphans=2214307 / scanned=3512000"
+  },
+  {
+   "name": "hours of sweep history the prod control plane's journal holds",
+   "unit": "h",
+   "before": 6.7,
+   "n": 1,
+   "where": "prod",
+   "source": "journalctl --list-boots on pt-cp: first entry 15:50:48, last 22:32:29, SystemMaxUse=500M at ~65 MB per 55 min. The report row is the first record of a run that outlives this"
+  },
+  {
+   "name": "TRIGGER_ variables on a timer-started unit, US control plane (systemd 249)",
+   "unit": "vars",
+   "after": 0,
+   "n": 3,
+   "where": "prod",
+   "source": "the environ file in /proc of platinum-vol-sweep, caught live on 23.227.187.215: TRIGGER_vars=0. EU (systemd 255) platinum-vol-sweep: TRIGGER_UNIT=platinum-vol-sweep.timer. This is why the gate cannot live inside the sweep's unit"
+  },
+  {
+   "name": "statements one no-op hourly firing sends to Postgres",
+   "unit": "statements",
+   "before": 4,
+   "after": 1,
+   "n_before": 10,
+   "n_after": 20,
+   "where": "local",
+   "source": "log_statement=all on postgres:16, the real scripts/cas-sweep-tick.ts fired N times, counted in the server log. Before: through db/client.ts (pool probe, two pg_type fetches, the knob). After: 20 firings, exactly 20 of SELECT value FROM app_config WHERE key = $1"
+  },
+  {
+   "name": "wall time of one no-op hourly firing, p50",
+   "unit": "ms",
+   "before": 227,
+   "after": 33,
+   "n_before": 10,
+   "n_after": 20,
+   "where": "local",
+   "source": "same runs, spawn to exit, bun 1.4.2 against postgres:16 on loopback; the journal's process start on a CP box is extra"
+  },
+  {
+   "name": "hours of the day a firing starts a run, knob off",
+   "unit": "hours",
+   "after": 1,
+   "n": 24,
+   "where": "local",
+   "source": "casSweepAutopilot.test.ts: sweepFiringDecision over 24 hours with a pass incomplete and a failed last run, knob off, returns run for hour 4 only"
+  },
+  {
+   "name": "copy width per batch, autothrottle off, against the knob's 24",
+   "unit": "copies",
+   "after": 24,
+   "n": 4,
+   "where": "local",
+   "source": "casGC.autothrottle.test.ts: in-flight copies counted through a real run of 4 batches, widths [24, 24, 24, 24], unchanged by a SlowDown"
+  },
+  {
+   "name": "CPU of the running sweep at 4 workers x 12 copies, of its 100% quota",
+   "unit": "%",
+   "before": 6,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T23:05Z, 30 s",
+   "source": "systemctl show -p CPUUsageNSec platinum-cas-gc.service, two reads 30 s apart. CPU is not what caps the rate"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/scripts/cas-sweep-tick.int.test.ts::storage.cas_sweep_catchup off",
+   "kind": "integration",
+   "command": "cd apps/api && bun test scripts/cas-sweep-tick.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "knob check removed from sweepFiringDecision: 14 pass, 2 fail, a noon firing with the knob absent or false started the sweep"
+  },
+  {
+   "id": "apps/api/scripts/cas-sweep-tick.int.test.ts::killed mid-run, it leaves a start with no end, and the tick backs off for it",
+   "kind": "integration",
+   "command": "cd apps/api && bun test scripts/cas-sweep-tick.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "start marker removed from cas-sweep.ts: 14 pass, 2 fail, a real run SIGKILLed mid-read left no sign it had started. This revert was missed until this test was written"
+  },
+  {
+   "id": "apps/api/scripts/cas-sweep-tick.int.test.ts::a run that failed an hour ago: backs off",
+   "kind": "integration",
+   "command": "cd apps/api && bun test scripts/cas-sweep-tick.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "backoff disabled: 11 pass, 5 fail, a run that failed an hour ago or was killed 30 min ago was restarted"
+  },
+  {
+   "id": "apps/api/scripts/cas-sweep-tick.test.ts::what a firing loads",
+   "kind": "shell",
+   "command": "cd apps/api && bun test scripts/cas-sweep-tick.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "casGC imported at the top of the tick: 16 pass, 1 fail, the static import check caught the sweep being loaded on a no-op firing"
+  },
+  {
+   "id": "apps/api/src/casGC.sweepreport.test.ts::the report a run leaves",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGC.sweepreport.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "report call removed: 19 pass, 13 fail. Pass start not carried: 30 pass, 2 fail. Benign guard removed: 31 pass, 1 fail. No outer catch: 31 pass, 1 fail, a completed run rejected. Foreign row built on: 31 pass, 1 fail"
+  },
+  {
+   "id": "apps/api/src/casGC.sweepreport.test.ts::a run stopped by the 12 h cap",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGC.sweepreport.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "warning level removed: 31 pass, 1 fail, cas.gc.duration stayed an error under catch-up"
+  },
+  {
+   "id": "apps/api/src/casGC.autothrottle.test.ts::storage.cas_sweep_autothrottle on",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGC.autothrottle.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "controller removed: 3 pass, 10 fail. On by default: 10 pass, 3 fail, the off tests saw a ramp. Private controller per flush: 10 pass, 3 fail. No epoch: 12 pass, 1 fail, one burst halved 4 -> 2 -> 1. Throttle count removed: 11 pass, 2 fail"
+  },
+  {
+   "id": "apps/api/src/casGC.outofprocess.test.ts::a changed timer is restarted after the reload, and an unchanged one is not",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGC.outofprocess.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "restart removed from deploy-bundle.sh: 4 pass, 2 fail. Restart made unconditional: 4 pass, 2 fail"
+  },
+  {
+   "id": "apps/api/scripts/alert-cron.test.ts::no finished CAS sweep for two days warns, naming the timer",
+   "kind": "unit",
+   "command": "cd apps/api && bun test scripts/alert-cron.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "check disabled: 156 pass, 1 fail, a sweep gone quiet for 49 h raised nothing"
+  },
+  {
+   "id": "apps/api/src/alert-cron-queries.int.test.ts::a CAS sweep gone quiet reads from its report row; no row at all is quiet",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/alert-cron-queries.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "query pointed at the wrong key: 49 pass, 1 fail"
+  },
+  {
+   "id": "apps/api/scripts/cas-sweep-tick.int.test.ts::a read that stalls past its budget is treated as off, and the tick exits 0",
+   "kind": "integration",
+   "command": "cd apps/api && bun test scripts/cas-sweep-tick.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "budget lifted to 60 s: 15 pass, 1 fail, a real table lock held the tick past its test window"
+  },
+  {
+   "id": "apps/api/scripts/cas-sweep-tick.int.test.ts::killed on its first run ever, it still reads as dead",
+   "kind": "integration",
+   "command": "cd apps/api && bun test scripts/cas-sweep-tick.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "a null endedAt falling back to at: 15 pass, 1 fail, the tick restarted a run killed on a box with no state file"
+  },
+  {
+   "id": "apps/api/src/casGC.outofprocess.test.ts::the timer fires the tick hourly, 04:00 stays the daily run, and a deploy re-arms it",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGC.outofprocess.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "daily OnCalendar, or no Unit= on the timer, or the tick unit missing from deploy-bundle.sh: 5 pass, 1 fail each"
+  },
+  {
+   "id": "apps/api/src/casSweepAutopilot.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casSweepAutopilot.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "arrival window not widened: 89 pass, 1 fail. No margin on the rate check: 89 pass, 1 fail"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "02f0fe079cf05a207fa4cf8495366b0ddf439573",
+   "result": "pass",
+   "detail": "local on this commit, bun 1.4.2 and postgres:16: autopilot 90/90, report 32/32, throttle 13/13, timer 6/6, tick 17/17, tick int 16/16, alert-cron 157/157, alert queries 50/50, sharded 10/10, streaming 9/9, tsc clean, 26 of 26 reverts failed a test",
+   "source": "apps/api: bun test on each file, one process per file, DATABASE_URL at a tmpfs postgres:16 migrated by the recipe in tests.yml"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test of the sweep report, the tick and the throttle",
+   "why": "a giga check drives the public API, and all of this runs from a systemd timer on a control-plane box, with its one route under /internal, which the edge blocks. The real scripts are driven in child processes in cas-sweep-tick.int.test.ts instead"
+  },
+  {
+   "what": "pre-prod gate on this commit",
+   "why": "the gate belongs to the release train and this PR was scoped to stop at green CI. With every knob off the sweep's request path is unchanged; the gate runs when the release is promoted"
+  },
+  {
+   "what": "live-dev eval",
+   "why": "the author was told not to merge, so this code is on no live lane. First real data is the Dev control plane's 04:00 run after merge, readable at GET /internal/gc/cas-sweep/report"
+  },
+  {
+   "what": "whether cas.gc.duration fired on the days before 2026-11-05",
+   "why": "one firing is proven, 2026-11-05 16:09:24Z. The journal holds 6.7 h and there is no Better Stack read token on this machine, so earlier firings cannot be counted. A run that leaves a pass open ends in a stop and every stop alerts, so a pass that took weeks implies one alert per run"
+  },
+  {
+   "what": "the self-throttle against a real bucket",
+   "why": "no fixture produces a real SlowDown, and prod logged none in 7 h at 4 x 12. The start of 4 and the 4x multiple come from ~200 chunks/s over 48 slots, not from tuning on prod"
+  },
+  {
+   "what": "the first deploy of the new timer on a real control plane",
+   "why": "the behaviour was proved on real systemd 249 and 255 in containers with a stand-in unit, not on a control plane. The deploy path itself first runs when this reaches Dev, and cas_sweep_stale is the check that a timer stopped firing there"
+  }
+ ],
+ "rollback": "Delete storage.cas_sweep_catchup and storage.cas_sweep_autothrottle from app_config: the next tick and run read them. PT_CAS_GC_ENABLED=0 stops tick and sweep. Reverting restores the daily timer; deploy-bundle restarts it only in this PR, so check it after a revert.",
+ "links": [
+  "apps/api/src/casSweepAutopilot.ts",
+  "apps/api/scripts/cas-sweep-tick.ts",
+  "infra/systemd/platinum-cas-gc-tick.service",
+  "infra/systemd/platinum-cas-gc.timer",
+  "infra/deploy-bundle.sh",
+  "apps/api/scripts/alert-cron.ts"
+ ]
+}
