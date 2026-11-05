@@ -20,6 +20,11 @@ func newStageRig(t *testing.T, size int64) *behindRig {
 	t.Helper()
 	r := newBehindRig(t, size)
 	r.m.d.wb = &writeBehind{d: r.m.d, enabled: true, sem: make(chan struct{}, 4), idle: 0}
+	// Staging needs a node with holder pins and extend.
+	l2 := newPinL2()
+	r.m.d.cfg.L2 = l2
+	r.m.d.l2 = newL2Tier(r.m.d.ctx, l2)
+	r.l2 = &l2.memL2
 	return r
 }
 

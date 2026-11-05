@@ -3,6 +3,7 @@
 package vold
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -41,20 +42,21 @@ import (
 // epoch waits stageRestageIdle before it is staged again, so a block the
 // guest rewrites every few seconds costs few pins.
 //
-// A node with holder pins (regionalcache.PinCaps) keeps each host's pin of
-// a block apart. On an older node a block has one pin, whoever took it, and
-// another host's acknowledged commit may lean on it: there a staged block
-// let go is never unpinned (it is not stored), its pin runs out and counts
-// against the bounds meanwhile (linger).
+// Staging needs a node that has said its pins are per holder and can be
+// extended (regionalcache.PinCaps). On an older node a block has one pin,
+// whoever took it, and another host's acknowledged commit may lean on it:
+// a staged block let go could never be unpinned there, its pin would run
+// out (an hour) counted against the bounds, and a guest that rewrites a lot
+// would fill them. There nothing is staged (the record keeps the sha, and
+// the commit pins the block at its ack, as without staging).
 //
 // Freshness: an L2 node that restarts drops its pins, so a commit takes
 // only a stage pinned (or pinned again) within stageFresh; the write-behind
-// pins a staged block again before then, for up to stageTakeMax after it
-// was staged: by extending its pin without a write where the node can (a
-// node that lost the block says so, and it is written again), else by
-// writing it again, less often (stageFreshLegacy). A stage pin is held
-// stageFreshLegacy longer than an ack's, so the job that takes one has
-// fastAckPinFor of it, as for a block the ack pins.
+// extends a staged block's pin before then, without a write, for up to
+// stageTakeMax after it was staged (a node that lost the block says so, and
+// it is written again). A stage pin is held stageFresh longer than an
+// ack's, so the job that takes one has fastAckPinFor of it, as for a block
+// the ack pins.
 //
 // Bound: staged bytes count with the mount's and the host's unsaved bytes
 // (behindBounds); past them the write-behind stages nothing more and the
@@ -90,10 +92,6 @@ var (
 	// ago; stageRefreshAfter: the write-behind pins one again past this age.
 	stageFresh        = 60 * time.Second
 	stageRefreshAfter = 40 * time.Second
-	// The same for a node that cannot extend a pin, where pinning one again
-	// is a 1 MiB write.
-	stageFreshLegacy        = 5 * time.Minute
-	stageRefreshAfterLegacy = 4 * time.Minute
 	// stageTakeMax: a block staged longer ago than this is not pinned again
 	// (the ack pins it), and not seeded past half of it.
 	stageTakeMax = 15 * time.Minute
@@ -106,8 +104,8 @@ var (
 )
 
 // stageUntil is how long a stage's L2 pin is asked for: the ack's pin plus
-// the longest freshness window, inside the node's MaxPinFor.
-func stageUntil(now time.Time) time.Time { return now.Add(fastAckPinFor + stageFreshLegacy) }
+// the freshness window, inside the node's MaxPinFor.
+func stageUntil(now time.Time) time.Time { return now.Add(fastAckPinFor + stageFresh) }
 
 // stagePin is one staged sha of a mount.
 type stagePin struct {
@@ -125,24 +123,16 @@ type stagePin struct {
 	// the seed ends. recipe is what a seed made of it (encoded).
 	seeding, dropped, refreshing bool
 	recipe                       []byte
-	// legacy: the node cannot extend its pin (stageFreshLegacy).
+	// legacy: the node stopped extending pins since: not refreshed or
+	// seeded, it goes stale and the ack pins its block again.
 	legacy bool
 }
 
-// fresh is how long after its last pin a stage may be taken.
-func (p *stagePin) fresh() time.Duration {
-	if p.legacy {
-		return stageFreshLegacy
-	}
-	return stageFresh
-}
-
-// refreshAfter is how long after its last pin a stage is pinned again.
-func (p *stagePin) refreshAfter() time.Duration {
-	if p.legacy {
-		return stageRefreshAfterLegacy
-	}
-	return stageRefreshAfter
+// stageCaps reports whether the node holding a block keeps pins per holder
+// and extends them: what staging it needs.
+func (d *Daemon) stageCaps(org, sha string) bool {
+	holder, extend := d.l2.pinCaps(org, sha)
+	return holder && extend
 }
 
 // releaseL2 lets go of one hold of an L2 pin (l2Tier.unpin). A pin left on
@@ -174,20 +164,39 @@ func (d *Daemon) lingerUntil(org, sha string, until time.Time) {
 	if until.IsZero() || !time.Now().Before(until) {
 		return
 	}
+	k := org + "/" + sha
 	d.lingerMu.Lock()
+	defer d.lingerMu.Unlock()
 	if d.linger == nil {
 		d.linger = map[string]time.Time{}
 	}
-	if until.After(d.linger[org+"/"+sha]) {
-		d.linger[org+"/"+sha] = until
+	if cur, ok := d.linger[k]; ok && !until.After(cur) {
+		return
 	}
-	d.lingerMu.Unlock()
+	d.linger[k] = until
+	heap.Push(&d.lingerQ, lingerItem{key: k, until: until})
 }
 
 func (d *Daemon) unlinger(org, sha string) {
 	d.lingerMu.Lock()
-	delete(d.linger, org+"/"+sha)
+	delete(d.linger, org+"/"+sha) // its queue entry goes when it runs out
 	d.lingerMu.Unlock()
+}
+
+// lingerBytes are the released L2 pins left to run out on the node (not
+// stored, on a node without holder pins, or an unpin that failed), until
+// they do: a running count, the expired taken off a queue by time.
+func (d *Daemon) lingerBytes() int64 {
+	d.lingerMu.Lock()
+	defer d.lingerMu.Unlock()
+	now := time.Now()
+	for d.lingerQ.Len() > 0 && !now.Before(d.lingerQ[0].until) {
+		it := heap.Pop(&d.lingerQ).(lingerItem)
+		if cur, ok := d.linger[it.key]; ok && cur.Equal(it.until) {
+			delete(d.linger, it.key)
+		}
+	}
+	return int64(len(d.linger)) * BlockSize
 }
 
 // stageOK reports whether the write-behind stages this mount's blocks
@@ -204,18 +213,24 @@ func (m *Mount) stagedBytes() int64 {
 	return int64(len(m.wb.pins)+m.wb.reserved) * BlockSize
 }
 
-// lingerBytes are the released staged L2 pins whose unpin failed, until
-// they run out.
-func (d *Daemon) lingerBytes() int64 {
-	d.lingerMu.Lock()
-	defer d.lingerMu.Unlock()
-	now := time.Now()
-	for k, until := range d.linger {
-		if now.After(until) {
-			delete(d.linger, k)
-		}
-	}
-	return int64(len(d.linger)) * BlockSize
+// lingerItem is one lingering pin's expiry; lingerQueue orders them (a
+// later entry for the same key supersedes an earlier one).
+type lingerItem struct {
+	key   string
+	until time.Time
+}
+
+type lingerQueue []lingerItem
+
+func (q lingerQueue) Len() int           { return len(q) }
+func (q lingerQueue) Less(i, j int) bool { return q[i].until.Before(q[j].until) }
+func (q lingerQueue) Swap(i, j int)      { q[i], q[j] = q[j], q[i] }
+func (q *lingerQueue) Push(x any)        { *q = append(*q, x.(lingerItem)) }
+func (q *lingerQueue) Pop() any {
+	old := *q
+	it := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return it
 }
 
 // stageHostUsed is the host's unsaved, admitted, staged and lingering bytes.
@@ -265,11 +280,15 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		return true, false
 	}
 	s.mu.Unlock()
+	org := m.org()
+	if !m.d.stageCaps(org, key) {
+		w.noCaps.Add(1)
+		return false, false
+	}
 	if !m.reserveStage() {
 		w.overBound.Add(1)
 		return false, true
 	}
-	org := m.org()
 	now := time.Now()
 	node, ok := m.d.fastAckBlockUntil(ctx, org, key, buf, stageUntil(now))
 	s.mu.Lock()
@@ -290,8 +309,7 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		m.d.stagedBytes.Add(-BlockSize)
 		return true, false
 	}
-	_, ext := m.d.l2.pinCaps(org, key)
-	s.pins[key] = &stagePin{key: key, n: 1, node: node, first: now, at: now, epoch: epoch, blk: blk, hole: hole, legacy: !ext}
+	s.pins[key] = &stagePin{key: key, n: 1, node: node, first: now, at: now, epoch: epoch, blk: blk, hole: hole}
 	w.staged.Add(1)
 	return true, false
 }
@@ -369,7 +387,7 @@ func (m *Mount) takeStaged(blocks []behindBlock) (nodes map[string]string, recip
 	defer s.mu.Unlock()
 	for _, b := range blocks {
 		p := s.pins[b.Sha]
-		if p == nil || p.refreshing || time.Since(p.at) > p.fresh() {
+		if p == nil || p.refreshing || time.Since(p.at) > stageFresh {
 			continue
 		}
 		if nodes == nil {
@@ -397,7 +415,7 @@ func (w *writeBehind) refreshStaged(m *Mount) {
 	s.mu.Lock()
 	var todo []*stagePin
 	for _, p := range s.pins {
-		if !p.refreshing && time.Since(p.at) > p.refreshAfter() && time.Since(p.first) < stageTakeMax {
+		if !p.refreshing && !p.legacy && time.Since(p.at) > stageRefreshAfter && time.Since(p.first) < stageTakeMax {
 			p.refreshing = true
 			todo = append(todo, p)
 		}
@@ -418,31 +436,31 @@ func (w *writeBehind) refreshStaged(m *Mount) {
 			defer cancel()
 			now := time.Now()
 			until := stageUntil(now)
-			ok, failed := false, false
 			s.mu.Lock()
 			node := p.node
 			s.mu.Unlock()
-			if _, ext := m.d.l2.pinCaps(org, p.key); ext {
-				// No write: the node extends this host's pin of the block it
-				// has. One it lost is written again below.
+			// No write: the node extends this host's pin of the block it
+			// has. One it lost (a holder node, so a pin of ours) is written
+			// again; a node that stopped extending leaves the stage to go
+			// stale; one not reached is tried again on the next pass.
+			ok, legacy := false, !m.d.stageCaps(org, p.key)
+			if !legacy {
 				err := m.d.l2.extendPin(ctx, org, p.key, until)
 				ok = err == nil
-				// Not reached (or refused): no write either, the next pass
-				// tries again.
-				failed = !ok && !errors.Is(err, regionalcache.ErrMiss) && !errors.Is(err, regionalcache.ErrUnsupported)
-			}
-			if !ok && !failed {
-				buf := make([]byte, BlockSize)
-				if _, err := m.d.l1.ReadAt(ctx, org, p.key, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err == nil {
-					node, err = m.d.l2.putPinned(ctx, org, p.key, buf, until)
-					ok = err == nil
+				legacy = errors.Is(err, regionalcache.ErrUnsupported)
+				if errors.Is(err, regionalcache.ErrMiss) {
+					buf := make([]byte, BlockSize)
+					if _, err := m.d.l1.ReadAt(ctx, org, p.key, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err == nil {
+						node, err = m.d.l2.putPinned(ctx, org, p.key, buf, until)
+						ok = err == nil
+					}
 				}
 			}
-			_, ext := m.d.l2.pinCaps(org, p.key)
 			s.mu.Lock()
 			p.refreshing = false
+			p.legacy = p.legacy || legacy
 			if ok {
-				p.at, p.node, p.legacy = now, node, !ext
+				p.at, p.node = now, node
 			}
 			gone := s.pins[p.key] != p // let go meanwhile (a take skips a stage being refreshed)
 			s.mu.Unlock()
@@ -464,7 +482,7 @@ func (w *writeBehind) seedStaged(m *Mount) {
 	s.mu.Lock()
 	var todo []*stagePin
 	for _, p := range s.pins {
-		if p.hole && !p.seeding && p.recipe == nil && time.Since(p.first) < stageTakeMax/2 {
+		if p.hole && !p.seeding && !p.legacy && p.recipe == nil && time.Since(p.first) < stageTakeMax/2 {
 			todo = append(todo, p)
 		}
 	}

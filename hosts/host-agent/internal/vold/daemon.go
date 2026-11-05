@@ -205,6 +205,7 @@ type Daemon struct {
 	// (stagebehind.go): counted against the bounds meanwhile.
 	lingerMu sync.Mutex
 	linger   map[string]time.Time
+	lingerQ  lingerQueue
 	// diskAt, diskFreeB: the data disk's free space, read at diskAt.
 	diskAt, diskFreeB atomic.Int64
 

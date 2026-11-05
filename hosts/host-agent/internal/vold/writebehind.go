@@ -79,12 +79,13 @@ type writeBehind struct {
 	idle      time.Duration
 
 	uploaded, reused, refused, torn atomic.Int64
-	// staged, overBound: format 2 blocks staged, and not staged for the
-	// unsaved bounds; seeds run, seedBusy while one runs, noSeed (tests)
-	// stages without seeding.
-	staged, overBound, seeds atomic.Int64
-	seedBusy                 atomic.Bool
-	noSeed                   bool
+	// staged, overBound, noCaps: format 2 blocks staged, not staged for
+	// the unsaved bounds, and not staged for an L2 node without holder pins
+	// and extend; seeds run, seedBusy while one runs, noSeed (tests) stages
+	// without seeding.
+	staged, overBound, noCaps, seeds atomic.Int64
+	seedBusy                         atomic.Bool
+	noSeed                           bool
 }
 
 // writeBehindOn: PT_VOL_WRITE_BEHIND=0 turns the write-behind off.

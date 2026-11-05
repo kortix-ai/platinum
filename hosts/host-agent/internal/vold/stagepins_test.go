@@ -175,9 +175,13 @@ func TestFailedUnpinLingersAgainstTheBound(t *testing.T) {
 	if m.stageRoom() {
 		t.Fatal("lingering pins left room past the host bound")
 	}
+	past := time.Now().Add(-time.Second)
 	m.d.lingerMu.Lock()
 	for k := range m.d.linger {
-		m.d.linger[k] = time.Now().Add(-time.Second)
+		m.d.linger[k] = past
+	}
+	for i := range m.d.lingerQ {
+		m.d.lingerQ[i].until = past
 	}
 	m.d.lingerMu.Unlock()
 	if m.d.lingerBytes() != 0 {
@@ -329,55 +333,55 @@ func TestL2PinsAreHeldPerHolder(t *testing.T) {
 	}
 }
 
-// On a node without holder pins one pin serves every host, and another
-// host's acknowledged commit may lean on it: a block not stored is never
-// unpinned there. Its pin lingers against the bounds until it runs out, and
-// a later unpin of the stored block releases it and clears the entry.
-func TestLegacyNodeNeverUnpinsAnUnstoredBlock(t *testing.T) {
+// A node that has not said its pins are per holder and extendable gets no
+// stages: one let go could never be unpinned there (another host may lean
+// on its one pin), and would count against the bounds for an hour. The
+// commit still acknowledges behind, pinning at its ack. And there a block
+// not stored is never unpinned: its pin lingers against the bounds until it
+// runs out, and a later unpin of the stored block clears the entry.
+func TestNoStagingOnANodeWithoutPinCaps(t *testing.T) {
 	const size = 48 * BlockSize
+	ctx := context.Background()
 	r, l2 := newPinStageRig(t, size)
 	l2.legacy = true
 	m := r.m
-	if err := m.writeAt(context.Background(), behindTextBytes(rand.New(rand.NewSource(59)), 33*BlockSize), 0); err != nil {
+	if err := m.writeAt(ctx, behindTextBytes(rand.New(rand.NewSource(59)), 33*BlockSize), 0); err != nil {
 		t.Fatal(err)
 	}
 	stageIdle(t, m)
-	var one string
-	m.wb.mu.Lock()
-	for k, p := range m.wb.pins {
-		if !p.legacy {
-			t.Error("a stage on a legacy node not marked legacy")
-		}
-		one = k
+	if n := stagedCount(m); n != 0 || l2.count() != 0 || m.d.wb.noCaps.Load() == 0 {
+		t.Fatalf("staged %d, %d pins on the node, %d refused for caps", n, l2.count(), m.d.wb.noCaps.Load())
 	}
-	m.wb.mu.Unlock()
-	m.releaseStaged(0, true)
-	eventually(t, "33 lingering pins", func() bool { return m.d.lingerBytes() == 33*BlockSize })
-	if n := l2.count(); n != 33 {
-		t.Fatalf("a legacy node unpinned %d unstored stages", 33-n)
+	e := takeEpoch(t, m)
+	if _, err := m.commitEpoch(ctx, e); err != nil {
+		t.Fatal(err)
 	}
-	// The same block pinned and stored later (a commit): its unpin goes to
-	// the node, and the lingering entry with it.
-	raw := behindTextBytes(rand.New(rand.NewSource(60)), BlockSize)
-	if _, err := m.d.l2.putPinnedHold(context.Background(), "org", one, raw, time.Now().Add(time.Hour)); err != nil {
+	if n := len(r.cp.reqs[0].PendingBlocks); n != 33 {
+		t.Fatalf("pending %d: the commit did not ack behind", n)
+	}
+	r.waitIdle(t)
+	m.wbForget(e.id)
+
+	one := sum([]byte("one")).String()
+	if _, err := m.d.l2.putPinnedHold(ctx, "org", one, []byte("one"), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	m.d.releaseL2("org", one, false, time.Now().Add(time.Hour))
+	if _, ok := l2.pinned("org", one); !ok || m.d.lingerBytes() != BlockSize {
+		t.Fatalf("an unstored block unpinned on a legacy node (pinned %v, lingering %d)", ok, m.d.lingerBytes())
+	}
+	if _, err := m.d.l2.putPinnedHold(ctx, "org", one, []byte("one"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	m.d.releaseL2("org", one, true, time.Time{})
-	if _, ok := l2.pinned("org", one); ok {
-		t.Fatal("a stored block stayed pinned")
-	}
-	if m.d.lingerBytes() != 32*BlockSize {
-		t.Fatalf("lingering %d blocks, want 32", m.d.lingerBytes()/BlockSize)
-	}
-	// A failed fast-ack write of an unstored block leaves its pin too.
-	if r := m.d.l2.unpin("org", sum([]byte("x")).String(), false); r != pinLeft {
-		t.Fatalf("unstored unpin on a legacy node: %v", r)
+	if _, ok := l2.pinned("org", one); ok || m.d.lingerBytes() != 0 {
+		t.Fatalf("stored: pinned %v, lingering %d", ok, m.d.lingerBytes())
 	}
 }
 
-// Refresh on a node that can extend: a pin is extended without a write, and
-// only a block the node lost is written again. On a legacy node a stage is
-// written again, and only past the longer legacy window.
+// Refresh extends pins without a write, and writes again only a block the
+// node lost. Once the node stops extending, nothing is written: the stages
+// go stale and the ack pins their blocks again.
 func TestRefreshExtendsAndRewritesOnlyWhatTheNodeLost(t *testing.T) {
 	const size = 48 * BlockSize
 	r, l2 := newPinStageRig(t, size)
@@ -414,23 +418,21 @@ func TestRefreshExtendsAndRewritesOnlyWhatTheNodeLost(t *testing.T) {
 	}
 	m.wb.mu.Lock()
 	for _, p := range m.wb.pins {
-		p.legacy = true
-		p.at = time.Now().Add(-stageFresh)
-	}
-	m.wb.mu.Unlock()
-	m.d.wb.refreshStaged(m) // inside the legacy window: nothing
-	if n := puts(); n != 34 {
-		t.Fatalf("%d pinned writes inside the legacy window, want 34", n)
-	}
-	m.wb.mu.Lock()
-	for _, p := range m.wb.pins {
-		p.at = time.Now().Add(-stageRefreshAfterLegacy - time.Second)
+		p.at = time.Now().Add(-stageRefreshAfter - time.Second)
 	}
 	m.wb.mu.Unlock()
 	m.d.wb.refreshStaged(m)
-	if n := puts(); n != 67 {
-		t.Fatalf("%d pinned writes past the legacy window, want 67", n)
+	m.d.wb.refreshStaged(m) // marked legacy: not tried again
+	if n := puts(); n != 34 {
+		t.Fatalf("%d pinned writes on a node that stopped extending, want 34", n)
 	}
+	m.wb.mu.Lock()
+	for _, p := range m.wb.pins {
+		if !p.legacy {
+			t.Error("a stage on a node that stopped extending not marked")
+		}
+	}
+	m.wb.mu.Unlock()
 }
 
 // A restarted daemon holds the L2 pins its markers name, so a stage of the
