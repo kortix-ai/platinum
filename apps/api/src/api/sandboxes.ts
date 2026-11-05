@@ -7881,10 +7881,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // clean after the stop's final commit remounts at head anywhere
       // (privateMountsPinningSource).
       const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
-      // Independent reads: one round trip, not two.
-      const [nodeAttachments, privateMounts] = nsm
-        ? await Promise.all([nsm.nodeAttachmentsOf(id).then((rows) => rows.length), nsm.privateMountsPinningSource(id, sbx.hostId)])
-        : [0, 0];
+      // One statement: the node rows, the private rows and the source host's
+      // unflushed list (vol/nodeShareMove.ts startMountPins).
+      const { nodeAttachments, privateMounts } = nsm
+        ? await nsm.startMountPins(id, sbx.hostId)
+        : { nodeAttachments: 0, privateMounts: 0 };
       if (nsm) timing.mark('vol_mounts');
       // Never book a wedged source: the box is leaving it regardless.
       // A cell starts where its Worker's live cells run, or waits: on any other
