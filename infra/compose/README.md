@@ -70,8 +70,8 @@ Mint a one-time install command. A host joins the region you name: `eu-west` or
 `us-east` by default (the region map is the `placement.regions` config key).
 
 ```bash
-source .env
-curl -s -X POST "$PT_PUBLIC_API_URL/v1/admin/hosts/bootstrap-tokens" \
+source .env    # for ADMIN_TOKEN
+curl -s -X POST "https://api.example.com/v1/admin/hosts/bootstrap-tokens" \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"label":"host-1","region":"eu-west"}'
 ```
@@ -84,7 +84,7 @@ Persistent volumes are off by default. With S3 configured, turn them on:
 
 ```bash
 for k in flags.volumes_enabled flags.vol_v1_enabled; do
-  curl -s -X PUT "$PT_PUBLIC_API_URL/internal/admin/config/$k" \
+  curl -s -X PUT "https://api.example.com/internal/admin/config/$k" \
     -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"value":true}'
 done
 ```
