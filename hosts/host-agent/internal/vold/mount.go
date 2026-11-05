@@ -1043,45 +1043,123 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 
 // readahead detects sequential streams over base reads. A run of consecutive
 // blocks opens a window ahead that is fetched straight from S3 (bulk never
-// goes through the L2), bounded by the daemon's readahead budget.
+// goes through the L2), bounded by the daemon's readahead budget. The window
+// grows with the run: a reader that keeps going is given a deeper one, so a
+// long scan is read as far ahead as the S3 round trips it must hide need.
+//
+// Several streams are followed at once: a reader walking a directory tree
+// reads file data front to back but visits the filesystem's metadata blocks
+// between files, and that is one stream plus noise, not no stream.
 type readahead struct {
-	mu     sync.Mutex
+	mu      sync.Mutex
+	streams [raStreams]raStream // most recently used first
+	n       int
+}
+
+// raStream is one run: last is the block read last, streak the blocks it
+// advanced through, high the furthest block already scheduled.
+type raStream struct {
 	last   int64
 	streak int
 	high   int64
 }
 
-const raWindow = 64
+const (
+	// raStreams is how many runs are tracked at once.
+	raStreams = 8
+	// raGap is how far past a run's last block a read may land and continue it.
+	raGap = 1
+	// raBehind is how far behind a run's last block a read may land (readers
+	// at depth reach neighbouring blocks out of order) and not start a run.
+	raBehind = 8
+)
+
+// raMin is the window of a run's second advance, raMax its largest. The
+// window doubles with each advance in between.
+var (
+	raMin = int64(envInt("VOLD_RA_MIN_BLOCKS", 16))
+	raMax = int64(envInt("VOLD_RA_MAX_BLOCKS", 512))
+)
+
+// raWindow is the readahead window of a run that has advanced streak blocks
+// (streak >= 2).
+func raWindow(streak int) int64 {
+	w := raMin
+	for i := 2; i < streak && w < raMax; i++ {
+		w *= 2
+	}
+	return min(w, raMax)
+}
+
+// note records a read of block blk and returns the range of blocks to read
+// ahead (from > to when none) and the run it belongs to.
+func (r *readahead) note(blk, nb int64) (from, to int64, s *raStream) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := -1
+	for i := 0; i < r.n; i++ {
+		st := &r.streams[i]
+		if blk >= st.last-raBehind && blk <= st.last+raGap {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		// A new run replaces the least recently used.
+		if r.n < raStreams {
+			r.n++
+		}
+		at = r.n - 1
+		r.streams[at] = raStream{last: blk, high: blk}
+	}
+	st := r.streams[at]
+	copy(r.streams[1:at+1], r.streams[:at])
+	if blk > st.last {
+		st.streak++
+		st.last = blk
+	}
+	r.streams[0] = st
+	if st.streak < 2 {
+		return 1, 0, nil
+	}
+	w := raWindow(st.streak)
+	if st.high >= blk+w/2 {
+		// Still half a window ahead: refilling now would schedule a block or
+		// two at a time, each its own recipe and ranged read. Wait for a
+		// batch's worth.
+		return 1, 0, nil
+	}
+	from = max(st.high+1, blk+1)
+	to = min(blk+w, nb-1)
+	if to > st.high {
+		r.streams[0].high = to
+	}
+	return from, to, &r.streams[0]
+}
+
+// unschedule pulls the run's scheduled blocks back to before block from: the
+// readahead of from onward found no free slot, so the next read of the run
+// asks for it again.
+func (r *readahead) unschedule(blk, from int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := 0; i < r.n; i++ {
+		if st := &r.streams[i]; st.last == blk && st.high >= from {
+			st.high = from - 1
+			return
+		}
+	}
+}
 
 func (m *Mount) noteBaseRead(blk int64) {
-	r := &m.ra
-	r.mu.Lock()
-	if blk == r.last {
-		r.mu.Unlock()
-		return
-	}
-	if blk == r.last+1 {
-		r.streak++
-	} else {
-		r.streak = 0
-		r.high = blk
-	}
-	r.last = blk
-	if r.streak < 2 {
-		r.mu.Unlock()
-		return
-	}
 	ls := m.ls.Load()
 	nb := int64(len(ls.base.Blocks))
-	from := max(r.high+1, blk+1)
-	to := min(blk+raWindow, nb-1)
-	if to > r.high {
-		r.high = to
-	}
-	r.mu.Unlock()
+	from, to, _ := m.ra.note(blk, nb)
 	if from <= to {
 		if bb := m.d.batcher(m.st.Policy.Format, false); bb != nil {
-			m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1])
+			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
+				m.ra.unschedule(blk, from+int64(done))
+			}
 			return
 		}
 	}
