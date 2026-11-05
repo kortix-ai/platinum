@@ -24,6 +24,7 @@ type boundCatalog struct {
 	maxByUp      map[string]int
 	busy         time.Duration
 	busySince    time.Time
+	first, last  time.Time // the first claim's start and the last claim's end
 	maxClaimSize int
 }
 
@@ -38,6 +39,9 @@ func (c *boundCatalog) Claim(ctx context.Context, org, vol, upload string, chunk
 	if c.in == 0 {
 		c.busySince = time.Now()
 	}
+	if c.first.IsZero() {
+		c.first = c.busySince
+	}
 	c.in++
 	c.maxIn = max(c.maxIn, c.in)
 	c.byUp[upload]++
@@ -50,6 +54,7 @@ func (c *boundCatalog) Claim(ctx context.Context, org, vol, upload string, chunk
 	if c.in--; c.in == 0 {
 		c.busy += time.Since(c.busySince)
 	}
+	c.last = time.Now()
 	c.mu.Unlock()
 	if c.failAfter > 0 && n > c.failAfter {
 		return nil, errors.New("Client.Timeout exceeded")
@@ -119,8 +124,14 @@ func TestChunkedClaimBudgetIsTight(t *testing.T) {
 	cw.claim(cw.lanes().plan, chunkReq(400*catalogClaimMax, 1))
 	cat.mu.Lock()
 	defer cat.mu.Unlock()
-	if cat.busy < catalogBudget {
-		t.Fatalf("claims were in flight %s, under the %s budget: it was never spent", cat.busy, catalogBudget)
+	// Spent: the claims went on until the budget ran out, to within one
+	// claim. Measured as the span from the first claim to the last, not as
+	// cat.busy: busy leaves out the gaps between one claim's end and the next
+	// one's start, which a loaded CI runner stretches to a few ms each. Prod
+	// host roll 42047165970 (2026-11-05) failed here with busy 292.99 ms of a
+	// 300 ms budget that was spent.
+	if span := cat.last.Sub(cat.first); span < catalogBudget-cat.delay {
+		t.Fatalf("claims ran %s, under the %s budget less one claim (%s): it was never spent", span, catalogBudget, cat.delay)
 	}
 	if limit := catalogBudget + cat.delay + 60*time.Millisecond; cat.busy > limit {
 		t.Fatalf("claims were in flight %s of a %s budget, want at most %s", cat.busy, catalogBudget, limit)
