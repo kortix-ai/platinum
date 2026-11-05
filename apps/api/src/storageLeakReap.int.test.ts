@@ -411,6 +411,8 @@ describe('template dirs with no template', () => {
     for (const d of [withRow, referenced, orphan]) bucket.put(`prod/templates/${d}/manifest.json`, { ageMs: 30 * DAY });
     bucket.put(`prod/templates/${orphan}/memory-hot`, { ageMs: 30 * DAY });
     bucket.put(`prod/templates/${youngOrphan}/manifest.json`, { ageMs: DAY });
+    const bareKey = `prod/templates/tpl_test_bare_${Date.now().toString(36)}`;   // no dir: not a template dir
+    bucket.put(bareKey, { ageMs: 30 * DAY });
 
     await reapOrphanTemplateDirs(dry);
     expect(bucket.mutations()).toBe(0);
@@ -421,5 +423,6 @@ describe('template dirs with no template', () => {
     expect(bucket.has(`prod/templates/${withRow}/manifest.json`)).toBe(true);
     expect(bucket.has(`prod/templates/${referenced}/manifest.json`)).toBe(true);
     expect(bucket.has(`prod/templates/${youngOrphan}/manifest.json`)).toBe(true);
+    expect(bucket.has(bareKey)).toBe(true);
   });
 });

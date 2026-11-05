@@ -1092,7 +1092,13 @@ export async function reapOrphanTemplateDirs(o: SweepOpts): Promise<LeakReapResu
        WHERE manifest_s3_key IS NOT NULL`) as any[];
     return new Set(refRows.map((x) => String(x.dir ?? '')).filter(Boolean));
   };
-  const dirOf = (key: string) => key.slice(listPrefix.length).split('/')[0] ?? '';
+  // A key with no object under a directory name is not a template dir: its
+  // group name cannot match TPL_RE, so it is kept as unparseable.
+  const dirOf = (key: string) => {
+    const rest = key.slice(listPrefix.length);
+    const i = rest.indexOf('/');
+    return i > 0 && i < rest.length - 1 ? rest.slice(0, i) : `?${key}`;
+  };
 
   await runListingSweep(env, {
     name: 'orphan-template-dirs',
