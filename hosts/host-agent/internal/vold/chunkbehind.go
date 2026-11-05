@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Format 2 saves behind the ack.
@@ -150,13 +152,19 @@ type behindJob struct {
 func (j *behindJob) bytes() int64 { return int64(len(j.Blocks)) * BlockSize }
 
 // behindGate bounds one mount's unsaved bytes.
-type behindGate struct{ bytes atomic.Int64 }
+type behindGate struct {
+	bytes    atomic.Int64
+	reserved atomic.Int64 // admitted by commits not yet handed to a job
+}
 
 // behindState is the daemon's behind jobs.
 type behindState struct {
 	mu    sync.Mutex
 	runs  map[string]*behindRun // by commit id
 	bytes int64                 // the host's unsaved bytes (under mu)
+	// reserved: bytes commits admitted behind the ack and have not handed
+	// to a job yet (under mu).
+	reserved int64
 	// manual (tests): no job starts by itself; the test plays the restart.
 	manual bool
 }
@@ -201,6 +209,11 @@ func (d *Daemon) behindBounds() (mount, host int64) {
 			host = min(max(mx/behindL1Share, behindHostFloor), behindHostCeil)
 		}
 	}
+	// Never past what the data disk can still take: the pins already there
+	// plus half of its free space.
+	if free, ok := d.diskFree(); ok {
+		host = min(host, d.behindUsed()+d.stagedBytes.Load()+free/2)
+	}
 	mount = behindMountMax
 	if mount <= 0 {
 		mount = max(host/2, min(host, 1<<30))
@@ -208,17 +221,60 @@ func (d *Daemon) behindBounds() (mount, host int64) {
 	return mount, host
 }
 
-// behindRoom is how many blocks a commit of this mount may still put
-// behind the ack: what is left under the mount's and the host's bounds, and
-// under behindMaxBlocks.
-func (m *Mount) behindRoom() int {
+// diskFree is the data disk's free space less a twentieth of it (cached a
+// second).
+func (d *Daemon) diskFree() (int64, bool) {
+	now := time.Now().UnixNano()
+	if at := d.diskAt.Load(); at != 0 && now-at < int64(time.Second) {
+		return d.diskFreeB.Load(), true
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(d.cfg.DataDir, &st); err != nil {
+		return 0, false
+	}
+	total, avail := int64(st.Blocks)*st.Bsize, int64(st.Bavail)*st.Bsize
+	free := max(avail-total/20, 0)
+	d.diskFreeB.Store(free)
+	d.diskAt.Store(now)
+	return free, true
+}
+
+// behindUsed is the host's unsaved bytes and those commits admitted.
+func (d *Daemon) behindUsed() int64 {
+	s := &d.behindS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bytes + s.reserved
+}
+
+// behindReserve admits up to want blocks of a commit behind the ack: what
+// is left under the mount's and the host's bounds (the unsaved bytes, what
+// other commits admitted, what other mounts staged and what staged pins the
+// L2 may still hold), and under behindMaxBlocks. The bytes are reserved
+// until release, which the commit runs once its job holds them (or it gave
+// up): concurrent commits cannot each take the whole bound.
+func (m *Mount) behindReserve(want int) (n int, release func()) {
 	mountMax, hostMax := m.d.behindBounds()
+	mine := m.stagedBytes()
+	linger := m.d.lingerBytes()
 	s := &m.d.behindS
 	s.mu.Lock()
-	host := s.bytes
+	host := s.bytes + s.reserved + max(m.d.stagedBytes.Load()-mine, 0) + linger
+	room := min(mountMax-m.behind.bytes.Load()-m.behind.reserved.Load(), hostMax-host)
+	n = int(max(min(room/BlockSize, int64(behindMaxBlocks), int64(want)), 0))
+	b := int64(n) * BlockSize
+	s.reserved += b
+	m.behind.reserved.Add(b)
 	s.mu.Unlock()
-	room := min(mountMax-m.behind.bytes.Load(), hostMax-host)
-	return int(max(min(room/BlockSize, int64(behindMaxBlocks)), 0))
+	var once sync.Once
+	return n, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.reserved -= b
+			s.mu.Unlock()
+			m.behind.reserved.Add(-b)
+		})
+	}
 }
 
 // behindPlan is a commit's changed blocks, pinned on L1 and L2.
@@ -472,6 +528,11 @@ func (d *Daemon) runBehind(r *behindRun) {
 	t0 := time.Now()
 	var err error
 	for try := 0; try < behindTries; try++ {
+		if try == behindTries-1 {
+			// The L2 pins were taken for fastAckPinFor at the ack; the last
+			// try (and the whole-block fallback after it) gets them again.
+			d.repinBehind(j)
+		}
 		if try > 0 {
 			select {
 			case <-d.ctx.Done():
@@ -485,7 +546,11 @@ func (d *Daemon) runBehind(r *behindRun) {
 			d.logBehind(j, res, t0, "")
 			break
 		}
-		if d.ctx.Err() != nil || errors.Is(err, ErrHandingOff) {
+		if errors.Is(err, ErrHandingOff) {
+			d.forgetBehind(r) // the next daemon runs it: off this one's bounds
+			return
+		}
+		if d.ctx.Err() != nil {
 			return // stopping: the files stay for the next daemon
 		}
 		if volumeGone(err) {
@@ -504,6 +569,7 @@ func (d *Daemon) runBehind(r *behindRun) {
 		for _, b := range j.Blocks {
 			shas = append(shas, b.Sha)
 		}
+		d.repinBehind(j)
 		if werr := d.behindWhole(j.Org, shas); werr != nil {
 			if d.ctx.Err() != nil {
 				return
@@ -585,6 +651,43 @@ func (d *Daemon) behindWrite(j *behindJob) (ChunkedResult, error) {
 		return werr
 	})
 	return res, err
+}
+
+// repinBehind writes a job's blocks to the L2 again, pinned for another
+// fastAckPinFor, from L1 (else the L2): what keeps them on two hosts' worth
+// of copies for a job that runs long. The holds do not change.
+func (d *Daemon) repinBehind(j *behindJob) {
+	if d.l2.c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.lane(d.ctx, "fastack"), 10*time.Minute)
+	defer cancel()
+	var wg sync.WaitGroup
+	var failed atomic.Int64
+	sem := make(chan struct{}, max(d.cfg.Parallelism/4, 1))
+	until := time.Now().Add(fastAckPinFor)
+	for _, b := range j.Blocks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(sha string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			buf := make([]byte, BlockSize)
+			if _, err := d.l1.ReadAt(ctx, j.Org, sha, buf, 0, func(c context.Context) ([]byte, error) { return d.l2.get(c, j.Org, sha) }); err != nil {
+				failed.Add(1)
+				return
+			}
+			lctx, lcancel := context.WithTimeout(ctx, 5*time.Second)
+			defer lcancel()
+			if _, err := d.l2.putPinned(lctx, j.Org, sha, buf, until); err != nil {
+				failed.Add(1)
+			}
+		}(b.Sha)
+	}
+	wg.Wait()
+	if n := failed.Load(); n > 0 {
+		log.Printf("[vold] behind commit %s of %s: %d of %d blocks not pinned again on the L2", j.Ref.CommitID, j.VolumeID, n, len(j.Blocks))
+	}
 }
 
 // behindDirty is the planner's test of a changed unit: a unit of a changed

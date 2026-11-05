@@ -67,6 +67,8 @@ type mountWB struct {
 	// under way.
 	pins     map[string]*stagePin
 	reserved int
+	// dying: staged shas let go while a seed reads them.
+	dying map[string]*stagePin
 }
 
 type writeBehind struct {
@@ -125,6 +127,11 @@ func (w *writeBehind) loop() {
 				continue
 			}
 			w.scanGuarded(m)
+			if m.stageOK(m.st) {
+				// Off the loop: both return at once when there is nothing to do.
+				go w.refreshStaged(m)
+				w.seedStaged(m)
+			}
 		}
 	}
 }
@@ -184,9 +191,6 @@ func (w *writeBehind) scan(m *Mount) {
 			}(blk)
 		}
 		wg.Wait()
-		if m.stageOK(m.st) {
-			w.seedStaged(m)
-		}
 	}()
 }
 
@@ -217,7 +221,13 @@ func (w *writeBehind) idleBlocks(m *Mount, a *epoch, dirty []int64, now time.Tim
 			continue
 		}
 		if sn, ok := s.seen[blk]; ok && sn.wseq == q {
-			if now.Sub(sn.at) >= w.idle {
+			idle := w.idle
+			if r, ok := s.recs[blk]; ok && r.staged {
+				// Staged once already in this epoch and written since: a hot
+				// block is not staged (and pinned) again on every pause.
+				idle = max(idle, stageRestageIdle)
+			}
+			if now.Sub(sn.at) >= idle {
 				todo = append(todo, blk)
 			}
 			continue

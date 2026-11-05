@@ -25,7 +25,9 @@ type behindHoldChunker struct {
 	holdIDs map[string]bool
 	release chan struct{}
 	failAll atomic.Bool
-	calls   atomic.Int32
+	// failWith fails every write with this error.
+	failWith atomic.Pointer[error]
+	calls    atomic.Int32
 }
 
 func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
@@ -39,6 +41,9 @@ func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (Chu
 		case <-ctx.Done():
 			return ChunkedResult{}, ctx.Err()
 		}
+	}
+	if e := c.failWith.Load(); e != nil {
+		return ChunkedResult{}, *e
 	}
 	if c.failAll.Load() {
 		return ChunkedResult{}, errors.New("the object store is away")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -26,15 +27,22 @@ import (
 // sweep sees nothing new, a staged block the guest writes again is only
 // a wasted copy, and a daemon that dies with blocks staged loses nothing
 // a commit referenced: its L1 pins are in memory and go with it, the L2
-// pins run out on their own (fastAckPinFor).
+// pins run out on their own.
 //
-// The pins: one L1 pin per staged sha of a mount (blocks of the same
-// content share it), released when no record names it any more, when its
-// epoch is committed, or when the mount goes; a commit takes the pins of the
-// blocks it puts behind the ack (they are then its job's). The L2 pin of a
-// sha is not refcounted by the node, so a staged block the commit does not
-// take is not unpinned on the L2: its pin runs out instead, and the
-// staging bound keeps what is left that way in check.
+// The pins: one L1 pin and one L2 hold (l2Tier.holds) per staged sha of a
+// mount (blocks of the same content share them), released when no record
+// names it any more, when its epoch is committed, or when the mount goes;
+// a commit takes the pins of the blocks it puts behind the ack (they are
+// then its job's). A released L2 pin whose unpin fails is counted against
+// the bounds until it runs out (linger), and a block staged once in an
+// epoch waits stageRestageIdle before it is staged again, so a block the
+// guest rewrites every few seconds costs few pins.
+//
+// Freshness: an L2 node that restarts drops its pins, so a commit takes
+// only a stage pinned (or pinned again) within stageFresh; the write-behind
+// pins a staged block again before then, for up to stageTakeMax after it
+// was staged. A stage pin is held stageFresh longer than an ack's, so the
+// job that takes one has fastAckPinFor of it, as for a block the ack pins.
 //
 // Bound: staged bytes count with the mount's and the host's unsaved bytes
 // (behindBounds); past them the write-behind stages nothing more and the
@@ -54,40 +62,54 @@ import (
 //     another sha, and its seed recipe is never stored.
 //   - A seed's packs are referenced by nothing until then. A pack the
 //     sweep took meanwhile (a seed older than its window) cannot be
-//     claimed, and the job plans that block itself.
+//     claimed, and the job plans that block itself. A seed is at most
+//     stageTakeMax older than the commit that takes it
+//     (TestStageKeepsTheGCMargin).
 //   - Seed recipes live in memory: a restart loses them (the job plans
 //     everything), and the seed's packs are garbage for the sweep.
+//   - The pins of a block a seed is reading are let go only once it ends.
 // A seed cuts without the file layout (the index is the commit's), so a
 // small file's chunks rarely match what the catalog has: dedup across
 // volumes is what large files keep. Edits of existing blocks are not
 // seeded (the commit inherits their unchanged units from the base).
 
-// stageTakeMax: a commit takes a staged block's pins only this soon after
-// they were made. The L2 pin lasts fastAckPinFor; the behind job that
-// inherits it needs the rest. An older one is pinned again at the ack.
-const stageTakeMax = 15 * time.Minute
+var (
+	// stageFresh: a commit takes a stage pinned on the L2 at most this long
+	// ago; stageRefreshAfter: the write-behind pins one again past this age.
+	stageFresh        = 60 * time.Second
+	stageRefreshAfter = 40 * time.Second
+	// stageTakeMax: a block staged longer ago than this is not pinned again
+	// (the ack pins it), and not seeded past half of it.
+	stageTakeMax = 15 * time.Minute
+	// stageRestageIdle: a block staged once in an epoch is staged again only
+	// after this long unwritten.
+	stageRestageIdle = 30 * time.Second
+	// seedMin, seedMax: staged blocks of new data one seed takes.
+	seedMin = 64
+	seedMax = 512
+)
+
+// stageUntil is how long a stage's L2 pin is asked for: the ack's pin plus
+// the freshness window, inside the node's MaxPinFor.
+func stageUntil(now time.Time) time.Time { return now.Add(fastAckPinFor + stageFresh) }
 
 // stagePin is one staged sha of a mount.
 type stagePin struct {
+	key   string
 	n     int // records naming it
 	node  string
-	at    time.Time
+	first time.Time // staged
+	at    time.Time // last pinned on the L2
 	epoch int
 	// blk is a block it was staged for; hole: that block's base is a hole
 	// (new data, which a seed chunks).
 	blk  int64
 	hole bool
-	// seeding: a seed has it; recipe is what a seed made of it (encoded).
-	seeding bool
-	recipe  []byte
+	// seeding: a seed reads it; dropped: let go meanwhile, released when
+	// the seed ends. recipe is what a seed made of it (encoded).
+	seeding, dropped, refreshing bool
+	recipe                       []byte
 }
-
-// seedMin, seedMax: staged blocks of new data one seed takes. Vars for
-// tests.
-var (
-	seedMin = 64
-	seedMax = 512
-)
 
 // stageOK reports whether the write-behind stages this mount's blocks
 // instead of storing them: a format 2 mount whose saves go behind the ack.
@@ -96,33 +118,54 @@ func (m *Mount) stageOK(st mountState) bool {
 	return m.behindEligible(st, chunked, st.Policy.Format == FormatPacked)
 }
 
+// stagedBytes is what this mount has staged.
+func (m *Mount) stagedBytes() int64 {
+	m.wb.mu.Lock()
+	defer m.wb.mu.Unlock()
+	return int64(len(m.wb.pins)+m.wb.reserved) * BlockSize
+}
+
+// lingerBytes are the released staged L2 pins whose unpin failed, until
+// they run out.
+func (d *Daemon) lingerBytes() int64 {
+	d.lingerMu.Lock()
+	defer d.lingerMu.Unlock()
+	now := time.Now()
+	for k, until := range d.linger {
+		if now.After(until) {
+			delete(d.linger, k)
+		}
+	}
+	return int64(len(d.linger)) * BlockSize
+}
+
+// stageHostUsed is the host's unsaved, admitted, staged and lingering bytes.
+func (d *Daemon) stageHostUsed() int64 {
+	return d.behindUsed() + d.stagedBytes.Load() + d.lingerBytes()
+}
+
 // stageRoom reports whether one more block may be staged: the mount's and
 // the host's unsaved and staged bytes stay under their bounds.
 func (m *Mount) stageRoom() bool {
 	mountMax, hostMax := m.d.behindBounds()
-	m.wb.mu.Lock()
-	staged := int64(len(m.wb.pins)+m.wb.reserved) * BlockSize
-	m.wb.mu.Unlock()
-	if m.behind.bytes.Load()+staged+BlockSize > mountMax {
+	if m.behind.bytes.Load()+m.behind.reserved.Load()+m.stagedBytes()+BlockSize > mountMax {
 		return false
 	}
-	_, host := m.d.BehindBacklog()
-	return host+m.d.stagedBytes.Load()+BlockSize <= hostMax
+	return m.d.stageHostUsed()+BlockSize <= hostMax
 }
 
 // reserveStage takes the room for one block about to be staged, under both
 // bounds at once (stagings run in parallel); stage settles it.
 func (m *Mount) reserveStage() bool {
 	mountMax, hostMax := m.d.behindBounds()
-	_, host := m.d.BehindBacklog()
-	if m.d.stagedBytes.Add(BlockSize)+host > hostMax {
+	if m.d.stagedBytes.Add(BlockSize)+m.d.behindUsed()+m.d.lingerBytes() > hostMax {
 		m.d.stagedBytes.Add(-BlockSize)
 		return false
 	}
 	s := &m.wb
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if m.behind.bytes.Load()+int64(len(s.pins)+s.reserved+1)*BlockSize > mountMax {
+	if m.behind.bytes.Load()+m.behind.reserved.Load()+int64(len(s.pins)+s.reserved+1)*BlockSize > mountMax {
 		m.d.stagedBytes.Add(-BlockSize)
 		return false
 	}
@@ -148,7 +191,8 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		return false, true
 	}
 	org := m.org()
-	node, ok := m.d.fastAckBlock(ctx, org, key, buf)
+	now := time.Now()
+	node, ok := m.d.fastAckBlockUntil(ctx, org, key, buf, stageUntil(now))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved--
@@ -160,30 +204,57 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		s.pins = map[string]*stagePin{}
 	}
 	if p := s.pins[key]; p != nil {
-		// Staged meanwhile for another block: one pin is enough.
+		// Staged meanwhile for another block: one hold is enough.
 		p.n++
 		m.d.l1.Unpin(org, key)
+		go m.d.l2.unpin(org, key)
 		m.d.stagedBytes.Add(-BlockSize)
 		return true, false
 	}
-	s.pins[key] = &stagePin{n: 1, node: node, at: time.Now(), epoch: epoch, blk: blk, hole: hole}
+	s.pins[key] = &stagePin{key: key, n: 1, node: node, first: now, at: now, epoch: epoch, blk: blk, hole: hole}
 	w.staged.Add(1)
 	return true, false
 }
 
+// dropPinLocked lets go of a staged sha (s.mu held): its bytes, its L1 pin
+// and its L2 hold. One a seed is reading goes when the seed ends.
+func (m *Mount) dropPinLocked(p *stagePin) {
+	s := &m.wb
+	delete(s.pins, p.key)
+	if p.seeding {
+		p.dropped = true
+		if s.dying == nil {
+			s.dying = map[string]*stagePin{}
+		}
+		s.dying[p.key] = p
+		return
+	}
+	m.d.stagedBytes.Add(-BlockSize)
+	org := m.org()
+	m.d.l1.Unpin(org, p.key)
+	until := stageUntil(p.at)
+	go func() {
+		if !m.d.l2.unpin(org, p.key) {
+			m.d.lingerMu.Lock()
+			if m.d.linger == nil {
+				m.d.linger = map[string]time.Time{}
+			}
+			m.d.linger[org+"/"+p.key] = until
+			m.d.lingerMu.Unlock()
+		}
+	}()
+}
+
 // unstageLocked drops one record's hold on a staged sha (s.mu held).
 func (m *Mount) unstageLocked(key string) {
-	s := &m.wb
-	p := s.pins[key]
+	p := m.wb.pins[key]
 	if p == nil {
 		return
 	}
 	if p.n--; p.n > 0 {
 		return
 	}
-	delete(s.pins, key)
-	m.d.stagedBytes.Add(-BlockSize)
-	m.d.l1.Unpin(m.org(), key)
+	m.dropPinLocked(p)
 }
 
 // releaseStaged lets go of the staged pins of epochs up to id (all: every
@@ -192,11 +263,9 @@ func (m *Mount) releaseStaged(id int, all bool) {
 	s := &m.wb
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for key, p := range s.pins {
+	for _, p := range s.pins {
 		if all || p.epoch <= id {
-			delete(s.pins, key)
-			m.d.stagedBytes.Add(-BlockSize)
-			m.d.l1.Unpin(m.org(), key)
+			m.dropPinLocked(p)
 		}
 	}
 }
@@ -220,15 +289,16 @@ func (m *Mount) stagedFirst(blocks []behindBlock) {
 }
 
 // takeStaged hands the pins of the staged blocks among blocks to a commit:
-// the sha's node, for each one taken, and the recipes seeds made of them. A
-// pin older than stageTakeMax is not taken (the ack pins its block again).
+// the sha's node, for each one taken, and the recipes seeds made of them.
+// Only a stage pinned on the L2 within stageFresh is taken (a node that
+// restarted since dropped older pins); the ack pins the others again.
 func (m *Mount) takeStaged(blocks []behindBlock) (nodes map[string]string, recipes map[Sha][]byte) {
 	s := &m.wb
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, b := range blocks {
 		p := s.pins[b.Sha]
-		if p == nil || time.Since(p.at) > stageTakeMax {
+		if p == nil || p.refreshing || time.Since(p.at) > stageFresh {
 			continue
 		}
 		if nodes == nil {
@@ -249,6 +319,55 @@ func (m *Mount) takeStaged(blocks []behindBlock) (nodes map[string]string, recip
 	return nodes, recipes
 }
 
+// refreshStaged pins the mount's staged blocks on the L2 again before they
+// stop being fresh, for up to stageTakeMax after they were staged.
+func (w *writeBehind) refreshStaged(m *Mount) {
+	s := &m.wb
+	s.mu.Lock()
+	var todo []*stagePin
+	for _, p := range s.pins {
+		if !p.refreshing && time.Since(p.at) > stageRefreshAfter && time.Since(p.first) < stageTakeMax {
+			p.refreshing = true
+			todo = append(todo, p)
+		}
+	}
+	s.mu.Unlock()
+	if len(todo) == 0 {
+		return
+	}
+	org := m.org()
+	var wg sync.WaitGroup
+	for _, p := range todo {
+		w.sem <- struct{}{}
+		wg.Add(1)
+		go func(p *stagePin) {
+			defer wg.Done()
+			defer func() { <-w.sem }()
+			ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), 5*time.Second)
+			defer cancel()
+			now := time.Now()
+			buf := make([]byte, BlockSize)
+			ok := false
+			var node string
+			if _, err := m.d.l1.ReadAt(ctx, org, p.key, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err == nil {
+				node, err = m.d.l2.putPinned(ctx, org, p.key, buf, stageUntil(now))
+				ok = err == nil
+			}
+			s.mu.Lock()
+			p.refreshing = false
+			if ok {
+				p.at, p.node = now, node
+			}
+			gone := s.pins[p.key] != p // let go meanwhile (a take skips a stage being refreshed)
+			s.mu.Unlock()
+			if ok && gone {
+				m.d.l2.unpinForeign(org, p.key)
+			}
+		}(p)
+	}
+	wg.Wait()
+}
+
 // seedStaged starts a seed of the mount's staged blocks of new data, when
 // there are enough of them and no other seed runs on the host.
 func (w *writeBehind) seedStaged(m *Mount) {
@@ -258,11 +377,9 @@ func (w *writeBehind) seedStaged(m *Mount) {
 	s := &m.wb
 	s.mu.Lock()
 	var todo []*stagePin
-	shas := map[int64]string{}
-	for key, p := range s.pins {
-		if p.hole && !p.seeding && p.recipe == nil && time.Since(p.at) < stageTakeMax/2 {
+	for _, p := range s.pins {
+		if p.hole && !p.seeding && p.recipe == nil && time.Since(p.first) < stageTakeMax/2 {
 			todo = append(todo, p)
-			shas[p.blk] = key
 		}
 	}
 	if len(todo) < seedMin {
@@ -272,24 +389,23 @@ func (w *writeBehind) seedStaged(m *Mount) {
 	}
 	sort.Slice(todo, func(a, b int) bool { return todo[a].blk < todo[b].blk })
 	if len(todo) > seedMax {
-		for _, p := range todo[seedMax:] {
-			delete(shas, p.blk)
-		}
 		todo = todo[:seedMax]
 	}
+	shas := map[int64]string{}
 	for _, p := range todo {
 		p.seeding = true
+		shas[p.blk] = p.key
 	}
 	s.mu.Unlock()
 	go func() {
 		defer w.seedBusy.Store(false)
-		w.seed(m, shas)
+		w.seed(m, todo, shas)
 	}()
 }
 
 // seed chunks staged blocks (by block, their shas) ahead of the commit and
 // keeps the recipes on their pins.
-func (w *writeBehind) seed(m *Mount, shas map[int64]string) {
+func (w *writeBehind) seed(m *Mount, pins []*stagePin, shas map[int64]string) {
 	t0 := time.Now()
 	org := m.org()
 	var res ChunkedResult
@@ -334,27 +450,35 @@ func (w *writeBehind) seed(m *Mount, shas map[int64]string) {
 			return werr
 		})
 	}()
-	s := &m.wb
-	s.mu.Lock()
-	kept := 0
-	for blk, key := range shas {
-		p := s.pins[key]
-		if p == nil {
-			continue // taken by a commit, or let go, meanwhile
-		}
-		p.seeding = false
-		if raw := res.Seeded[blk]; err == nil && raw != nil {
-			p.recipe = raw
-			kept++
-		}
-	}
-	s.mu.Unlock()
+	kept := m.seedDone(pins, res.Seeded, err)
 	if err != nil {
 		log.Printf("[vold] %s seed of %d staged blocks: %v", m.key(), len(shas), err)
 		return
 	}
 	log.Printf("[vold] %s seeded %d staged blocks (%d recipes kept): packs=%d new=%d (%d B) dedup=%d uploaded=%d B plan=%dms in %s",
 		m.key(), len(shas), kept, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.UploadedBytes, res.PlanMs, time.Since(t0).Round(time.Millisecond))
+}
+
+// seedDone ends a seed: its recipes go on the pins still staged, and the
+// pins let go while it read them are released now.
+func (m *Mount) seedDone(pins []*stagePin, seeded map[int64][]byte, err error) (kept int) {
+	s := &m.wb
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range pins {
+		p.seeding = false
+		if p.dropped {
+			// Let go while the seed read it: released now.
+			delete(s.dying, p.key)
+			m.dropPinLocked(p)
+			continue
+		}
+		if raw := seeded[p.blk]; err == nil && raw != nil && s.pins[p.key] == p {
+			p.recipe = raw
+			kept++
+		}
+	}
+	return kept
 }
 
 // stagedImage is the image a seed reads: staged blocks from L1 (pinned

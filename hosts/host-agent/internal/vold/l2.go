@@ -87,9 +87,13 @@ type l2Tier struct {
 
 	mu      sync.Mutex
 	pending map[string]struct{}
-	recent  map[string]struct{} // blocks this host wrote to the L2 lately
-	ring    []string
-	ringAt  int
+	// holds counts this host's holders of each pinned block (org/sha): the
+	// node keeps one pin per key, so it is released only when the last
+	// holder lets go (putPinnedHold, unpin).
+	holds  map[string]int
+	recent map[string]struct{} // blocks this host wrote to the L2 lately
+	ring   []string
+	ringAt int
 
 	queueB, peak                                           atomic.Int64
 	gets, hits, misses, errs, disabled, hedged, hedgeWins  atomic.Uint64
@@ -437,16 +441,64 @@ func (t *l2Tier) putPinned(ctx context.Context, org, sha string, raw []byte, unt
 	return node, nil
 }
 
-// unpin releases a putPinned block once its S3 copy exists. Best effort:
-// the pin runs out on its own.
-func (t *l2Tier) unpin(org, sha string) {
+// putPinnedHold is putPinned for a holder that lets go with unpin.
+func (t *l2Tier) putPinnedHold(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, error) {
+	node, err := t.putPinned(ctx, org, sha, raw, until)
+	if err == nil {
+		t.mu.Lock()
+		if t.holds == nil {
+			t.holds = map[string]int{}
+		}
+		t.holds[org+"/"+sha]++
+		t.mu.Unlock()
+	}
+	return node, err
+}
+
+// unpin lets go of one hold of a pinned block (once its S3 copy exists, or
+// its holder gave up). The node is asked to unpin only when no other holder
+// on this host is left; a block nobody here holds (pinned by an earlier
+// process) is unpinned at once. Best effort: the pin runs out on its own.
+// It reports whether the pin is released or still legitimately held.
+func (t *l2Tier) unpin(org, sha string) bool {
+	k := org + "/" + sha
+	t.mu.Lock()
+	if n := t.holds[k]; n > 1 {
+		t.holds[k] = n - 1
+		t.mu.Unlock()
+		return true
+	}
+	delete(t.holds, k)
+	t.mu.Unlock()
+	return t.unpinNode(org, sha)
+}
+
+// unpinForeign releases a pin another host took (volume.flush_l2), unless a
+// holder on this host pins the same block.
+func (t *l2Tier) unpinForeign(org, sha string) {
+	t.mu.Lock()
+	held := t.holds[org+"/"+sha] > 0
+	t.mu.Unlock()
+	if !held {
+		t.unpinNode(org, sha)
+	}
+}
+
+func (t *l2Tier) unpinNode(org, sha string) bool {
 	p, ok := t.c.(pinningL2)
 	if !ok {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
 	defer cancel()
-	_ = p.Unpin(ctx, regionalcache.VolKey(org, sha))
+	return p.Unpin(ctx, regionalcache.VolKey(org, sha)) == nil
+}
+
+// held reports how many holders on this host pin the block.
+func (t *l2Tier) held(org, sha string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.holds[org+"/"+sha]
 }
 
 func (t *l2Tier) stats() L2Stats {

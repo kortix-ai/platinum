@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Fast ack (policy.fastAck): a commit is acknowledged once each new block
@@ -108,6 +110,11 @@ func (d *Daemon) markerPath(commitID string) string {
 // fastAckBlock stores one block durably on L1 and on the L2 at the same
 // time. ok=false leaves nothing pinned: the caller PUTs to S3 instead.
 func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) (string, bool) {
+	return d.fastAckBlockUntil(ctx, org, sha, raw, time.Now().Add(fastAckPinFor))
+}
+
+// fastAckBlockUntil is fastAckBlock with the L2 pin held until until.
+func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, bool) {
 	d.l1.Pin(org, sha)
 	var l1err error
 	var wg sync.WaitGroup
@@ -117,7 +124,7 @@ func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) 
 		l1err = d.l1.InsertDurable(org, sha, raw)
 	}()
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	node, l2err := d.l2.putPinned(lctx, org, sha, raw, time.Now().Add(fastAckPinFor))
+	node, l2err := d.l2.putPinnedHold(lctx, org, sha, raw, until)
 	cancel()
 	wg.Wait()
 	if l1err != nil || l2err != nil {
@@ -376,6 +383,29 @@ func (d *Daemon) requeueFastAck() {
 	}
 }
 
+// hasRecipe reports whether the store holds a recipe for block sha (format
+// 2 stores a block that way, never whole). A store that keeps no recipes
+// answers false.
+func (d *Daemon) hasRecipe(ctx context.Context, org, sha string) (bool, error) {
+	var err error
+	switch st := d.cfg.Store.(type) {
+	case interface {
+		GetRecipeFresh(context.Context, string, string) (*volimg.Recipe, error)
+	}:
+		_, err = st.GetRecipeFresh(ctx, org, sha)
+	case interface {
+		GetRecipe(context.Context, string, string) (*volimg.Recipe, error)
+	}:
+		_, err = st.GetRecipe(ctx, org, sha)
+	default:
+		return false, nil
+	}
+	if errors.Is(err, volimg.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // ---- blocks-flushed reports ----
 
 const (
@@ -509,6 +539,11 @@ func (d *Daemon) FlushL2(ctx context.Context, org, node string, shas []string) (
 				// The writer may have stored it and died before it said so:
 				// a block already in S3 is flushed, never missing.
 				ok, herr := d.cfg.Store.Has(ctx, org, s)
+				if herr == nil && !ok {
+					// A format 2 block is stored as a recipe, not whole: the
+					// writer's behind job may have stored it and died.
+					ok, herr = d.hasRecipe(ctx, org, s)
+				}
 				switch {
 				case herr == nil && ok:
 					mu.Lock()
@@ -543,7 +578,7 @@ func (d *Daemon) FlushL2(ctx context.Context, org, node string, shas []string) (
 	// The control plane takes the result as the report: these rows belong
 	// to the host that wrote them, not to this one.
 	for _, s := range res.Flushed {
-		go d.l2.unpin(org, s)
+		go d.l2.unpinForeign(org, s)
 	}
 	if firstErr != nil {
 		log.Printf("[vold] flush_l2 for %s: %d flushed, %d missing, %d failed (first: %v)", org, len(res.Flushed), len(res.Missing), len(res.Failed), firstErr)

@@ -201,6 +201,12 @@ type Daemon struct {
 	// stagedBytes: format 2 blocks the write-behind staged for an ack and
 	// no commit took yet (stagebehind.go).
 	stagedBytes atomic.Int64
+	// linger: staged L2 pins let go whose unpin failed, until they run out
+	// (stagebehind.go): counted against the bounds meanwhile.
+	lingerMu sync.Mutex
+	linger   map[string]time.Time
+	// diskAt, diskFreeB: the data disk's free space, read at diskAt.
+	diskAt, diskFreeB atomic.Int64
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string

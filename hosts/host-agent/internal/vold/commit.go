@@ -2035,7 +2035,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// is chunk-written before it (below).
 		if blocks := changedBlocks(base, newMap, dirty); len(blocks) > 0 {
 			m.stagedFirst(blocks)
-			if room := m.behindRoom(); room < len(blocks) {
+			// Reserved until the job holds the bytes (trackBehind, deferred
+			// below, runs first) or the try gave up.
+			room, unreserve := m.behindReserve(len(blocks))
+			defer unreserve()
+			if room < len(blocks) {
 				mountMax, hostMax := m.d.behindBounds()
 				_, hostBytes := m.d.BehindBacklog()
 				log.Printf("[vold] %s commit %s: %d of %d changed blocks go behind the ack (unsaved: mount %d of %d MiB, host %d of %d MiB); the rest are stored before it",

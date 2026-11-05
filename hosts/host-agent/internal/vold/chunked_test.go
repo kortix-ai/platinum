@@ -27,6 +27,9 @@ func (c chunkStore) Put(ctx context.Context, org string, raw []byte) (string, bo
 func (c chunkStore) Has(ctx context.Context, org, sha string) (bool, error) {
 	return c.st.Has(ctx, org, sha)
 }
+func (c chunkStore) GetRecipe(ctx context.Context, org, sha string) (*volimg.Recipe, error) {
+	return c.st.GetRecipe(ctx, org, sha)
+}
 
 // testChunker is cmd/host-agent's volChunker in miniature: volimg.WriteChunked
 // over the same MemStore, no catalog.
