@@ -609,6 +609,9 @@ const HeartbeatBody = z.object({
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
+  // Recipes above 4096 spans (vol/denseRecipes.ts): 1 once the host reads them.
+  // Heartbeat-owned: the control plane lets mounts write them only while every host has it.
+  volRecipeSpansV: z.number().int().min(0).max(1_000_000).optional(),
   volL1Bytes: z.number().min(0).optional(),
   // The L1 cache's limit and the bytes in read/write overlays; placement
   // counts both as committed disk (scheduler.ts diskOverProvisionGate).
@@ -1955,7 +1958,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1969,6 +1972,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       else if (body.volV !== undefined) delete md.volChunkV;
       if (body.volConvertV !== undefined) md.volConvertV = body.volConvertV;
       else if (body.volV !== undefined) delete md.volConvertV;
+      if (body.volRecipeSpansV !== undefined) md.volRecipeSpansV = body.volRecipeSpansV;
+      else if (body.volV !== undefined) delete md.volRecipeSpansV;
       // Heartbeat-owned, and it must be able to go DOWN as well as up: a host
       // that stops advertising a runner has to stop attracting that runtime's
       // work. The merge below writes only what changed, so a stable value is a

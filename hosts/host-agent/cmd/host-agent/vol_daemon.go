@@ -363,7 +363,10 @@ func runVoldChild() {
 		},
 		Lane: volimg.WithLane,
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
-		Format:   volimg.WithFormat,
+		Format: volimg.WithFormat,
+		// A chunked root disk's cold reads look for the template seed's
+		// whole blocks right after the org's recipes.
+		Seed:     volimg.WithSeed,
 		Progress: volimg.WithProgress,
 		// A commit's index and chunk write share the index walks' pool.
 		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
@@ -1228,7 +1231,9 @@ func volBeatFields(body map[string]any) {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV
 		body["volConvertV"] = volConvertV
+		body["volRecipeSpansV"] = vold.VolRecipeSpansV
 	} else {
+		body["volRecipeSpansV"] = 0
 		body["volPrewarmV"] = 0
 		body["volChunkV"] = 0
 		body["volConvertV"] = 0

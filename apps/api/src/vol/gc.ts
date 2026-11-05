@@ -35,7 +35,7 @@ import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
-import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { reconcileVolumeDirectory } from './directory';
@@ -869,7 +869,7 @@ export const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${o
  * HeadDedup), for the public status page. Not billing: unique_bytes is.
  */
 export const sweepDedupKey = (org: string) => `vol.gc.dedup.org.${org}`;
-export type SweepDedupRecord = HeadDedup;
+export type SweepDedupRecord = Partial<HeadDedup> & { census?: Census };
 type PendingBill = { id: string; bytes: number; sweptAt: string };
 
 /** Add `bills` to the org's pending list; a volume keeps its newest run's figure. */
@@ -986,6 +986,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
           const measured = chunked && !v.deletedAt && v.headCommitId && v.mountPath !== '/';
           return {
             id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked,
+            logicalBytes: Number(v.logicalBytes ?? 0),
             head: measured ? { commitId: v.headCommitId!, logicalBytes: Number(v.logicalBytes), fork: !!v.forkedFromVolumeId } : undefined,
           };
         });
@@ -1132,7 +1133,7 @@ const headKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cf
  * the next run to resume from, and leaves swept_bytes and the bill untouched.
  * `sliceMs` after its walk it stops between passes (paused) and the next call resumes.
  */
-export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number; detached?: boolean } = {}): Promise<OrgSweepResult> {
+export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number; detached?: boolean; headSampleMax?: number } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
@@ -1156,7 +1157,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs });
+    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     const walk: SweepWalkStats = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
     res.walk = walk;
@@ -1171,12 +1172,15 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.ran = true;
       return res;
     }
-    if (!opts.dryRun && !opts.detached && out.heads) {
+    if (!opts.dryRun && !opts.detached && (out.heads || out.census)) {
       // A figure for the status page only: written before the bill (a bill
       // left pending must not lose it), and failing to write it fails nothing.
-      const value: SweepDedupRecord = out.heads;
+      // The dedup figure, and beside it the org's storage census.
+      const value: SweepDedupRecord = { ...(out.heads ?? {}), ...(out.census ? { census: out.census } : {}) };
+      // Without a fresh dedup figure the census is merged into the row, never over its last figure.
+      const set = out.heads ? value : sql`${regionState.value} || ${JSON.stringify(value)}::jsonb`;
       await db.insert(regionState).values({ key: sweepDedupKey(org), value, updatedBy: hostname() })
-        .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostname(), updatedAt: new Date() } })
+        .onConflictDoUpdate({ target: regionState.key, set: { value: set, updatedBy: hostname(), updatedAt: new Date() } })
         .catch((e: any) => console.warn(`[vol-gc] sweep ${org}: dedup figure not saved: ${e?.message ?? e}`));
     }
     if (!opts.dryRun && !opts.detached && out.bill) {

@@ -422,3 +422,42 @@ func TestThawBookkeepingNeverCutsOrAlertsASmallWrite(t *testing.T) {
 		})
 	}
 }
+
+// A mount whose active epoch holds only the bookkeeping the last commit's
+// thaw wrote reports no dirty bytes: no commit takes it (a commit asked for
+// it answers noop), so reported, the mount read 4096 or 8192 unsaved bytes
+// for good and anything waiting for 0 waited forever. A real write is still
+// reported.
+func TestThawBookkeepingReportsNoDirtyBytes(t *testing.T) {
+	fz := journalUnits(t)["freeze"]
+	m, _, _ := newFastMount(t, 4232*BlockSize, true) // the fixture's journal is at 4224 MiB
+	cp := &stateCP{fastCP: *newFastCP()}
+	m.d.cfg.CP = cp
+	ctx := context.Background()
+	writeUnits(t, m, map[int64][]byte{0: fz.base})
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	last := func() MountReport {
+		t.Helper()
+		if err := m.report(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cp.rmu.Lock()
+		defer cp.rmu.Unlock()
+		return cp.got[len(cp.got)-1]
+	}
+
+	writeUnits(t, m, fz.units) // the freeze and thaw
+	if !m.onlyThawNoise() || !m.UnsavedSince().IsZero() {
+		t.Fatal("the fixture's thaw does not read as bookkeeping")
+	}
+	if r := last(); r.State != "mounted" || r.DirtyBytes != 0 {
+		t.Fatalf("a mount holding only the thaw's bookkeeping reports %s with %d dirty bytes, want mounted with 0", r.State, r.DirtyBytes)
+	}
+
+	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+	if r := last(); r.State != "mounted" || r.DirtyBytes <= 0 {
+		t.Fatalf("a real write reports %s with %d dirty bytes, want them counted", r.State, r.DirtyBytes)
+	}
+}

@@ -117,7 +117,22 @@ func (d *Daemon) indexCP() IndexCP {
 // index: the policy asks, the mount never merges or logs (single writer, no
 // drive log, no sub_path, no chunked format), and the host can report it.
 func (m *Mount) asyncIndexOK(st mountState, e *epoch, chunked bool, adopt []AdoptEntry) bool {
-	return st.Policy.AsyncIndex && !m.noAsync.Load() && !chunked && !st.Policy.DriveLog && !st.Drive &&
+	return !chunked && m.singleWriterIndexOK(st, e, adopt)
+}
+
+// softIndexOK reports whether a format 2 commit of this mount keeps going
+// when its inline index cannot be built (a single writer under
+// Policy.AsyncIndex: a root disk). The index is still built before the
+// commit, because the chunk plan cuts blocks along the files it names, but
+// a failed build no longer fails the save: the commit goes without it, its
+// blocks are cut as plain pieces, and the late index follows (asyncindex.go).
+func (m *Mount) softIndexOK(st mountState, e *epoch, chunked, packed bool, adopt []AdoptEntry) bool {
+	return chunked && !packed && m.singleWriterIndexOK(st, e, adopt)
+}
+
+// singleWriterIndexOK: what both of the above need of a mount.
+func (m *Mount) singleWriterIndexOK(st mountState, e *epoch, adopt []AdoptEntry) bool {
+	return st.Policy.AsyncIndex && !m.noAsync.Load() && !st.Policy.DriveLog && !st.Drive &&
 		st.SubPath == "" && !e.carrier && len(adopt) == 0 && m.d.indexCP() != nil
 }
 

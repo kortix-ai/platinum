@@ -149,7 +149,10 @@ dbTest('an unverified, failed or mismatched answer never flips', async () => {
   const c = { id: cmd.id, hostId, payload: cmd.payload };
   await onConvertCommandComplete(c, 'done', verified(imageSha, { verified: false, failed: 3 }), null);
   await onConvertCommandComplete(c, 'failed', null, 'boom');
-  await onConvertCommandComplete(c, 'done', verified(sha('9')), null);
+  // A sha that is NOT this head's. makeVolume draws the head's from one random
+  // hex digit, so a fixed sha('9') WAS the head's 1 run in 16 and the "mismatched"
+  // answer rightly flipped it (Dev host roll 42010697660, 2026-11-05).
+  await onConvertCommandComplete(c, 'done', verified(sha(imageSha[0] === '9' ? '8' : '9')), null);
   await onConvertCommandComplete(c, 'done', { imageSha }, null);
   const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
   expect(v.vol_format).toBe(1);

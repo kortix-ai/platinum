@@ -87,6 +87,11 @@ type ChunkPlanIn struct {
 	// a watchdog tells it from a stuck one: a read or a New that never
 	// returns stops the calls.
 	Progress func()
+	// SplitSpans bounds the spans the plan adds to its blocks' recipes by
+	// cutting git packs with their ofs-delta distances out of the chunks
+	// (planSplitSpans when 0, none when negative). Every span is held until
+	// the write ends.
+	SplitSpans int64
 }
 
 // PlanChunk is one chunk a plan uses. A chunk from a base recipe has Ref
@@ -155,6 +160,14 @@ const (
 	// planWorkersMax bounds a plan's workers (and so its jobs ahead) on a
 	// large host: past this the plan waits on New, not on reads or hashes.
 	planWorkersMax = 16
+	// planSplitSpans bounds the spans one plan adds by cutting git packs with
+	// their distances out: planSpanBytes each, held with the plan, so a
+	// commit of many GiB of packs holds tens of MB for them and cuts the
+	// rest of its packs with the distances in.
+	planSplitSpans = 2 << 20
+	// planSpanBytes is what a span a plan lays out holds until the write ends
+	// (its PlanSpan and its place in the recipe being built).
+	planSpanBytes = 40
 )
 
 // planExtra counts, host-wide, the workers plans run past their first.
@@ -197,6 +210,9 @@ type planner struct {
 	segBuf   sync.Pool // *[]byte
 	pieceBuf sync.Pool // *streamBuf
 	cdcBuf   sync.Pool // *[]byte, the chunker's working buffer
+	// splitLeft is how many spans the plan may still add by taking git pack
+	// distances out of chunks (packentry.go).
+	splitLeft atomic.Int64
 }
 
 type planBlock struct {
@@ -279,6 +295,12 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	p := &planner{in: in, cdc: in.CDC, blocks: make(map[int64]*planBlock, len(in.Blocks)), byS: map[SHA]int{}, plan: &ChunkPlan{}}
 	if p.cdc == nil {
 		p.cdc = NewChunker(FileCDC)
+	}
+	switch {
+	case in.SplitSpans == 0:
+		p.splitLeft.Store(planSplitSpans)
+	case in.SplitSpans > 0:
+		p.splitLeft.Store(in.SplitSpans)
 	}
 	for _, b := range in.Blocks {
 		p.blocks[b] = &planBlock{}
@@ -643,6 +665,25 @@ func (m *streamMap) extents(pos, n int64) []Extent {
 	return out
 }
 
+// extentsOf maps the stream ranges of one chunk, in order, back onto image
+// ranges.
+func (m *streamMap) extentsOf(from []StreamRange) []Extent {
+	if len(from) == 1 {
+		return m.extents(from[0].Off, from[0].Len)
+	}
+	var out []Extent
+	for _, f := range from {
+		for _, e := range m.extents(f.Off, f.Len) {
+			if l := len(out); l > 0 && out[l-1].ImageOff+out[l-1].Len == e.ImageOff {
+				out[l-1].Len += e.Len
+				continue
+			}
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // pieceReader hands back a stream's pieces in order, read streamAhead at
 // once.
 type pieceReader struct {
@@ -708,10 +749,8 @@ func (p *planner) cutStream(ctx context.Context, j *planJob, runs []unitRun) {
 		cb = &b
 	}
 	defer p.cdcBuf.Put(cb)
-	var pos int64 // stream offset of the next chunk
-	err := p.cdc.StreamBuf(&pieceReader{next: next, free: func(b *streamBuf) { p.pieceBuf.Put(b) }, n: len(pieces)}, *cb, func(c []byte) error {
-		seg.add(c, planItem{src: m.extents(pos, int64(len(c)))})
-		pos += int64(len(c))
+	err := p.cdc.StreamPartsBudget(&pieceReader{next: next, free: func(b *streamBuf) { p.pieceBuf.Put(b) }, n: len(pieces)}, *cb, &p.splitLeft, func(c []byte, from []StreamRange) error {
+		seg.add(c, planItem{src: m.extentsOf(from)})
 		if len(seg.buf) >= planSegBytes {
 			if !p.emit(ctx, j, seg) {
 				return ctx.Err()

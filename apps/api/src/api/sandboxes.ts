@@ -28,7 +28,7 @@ import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
-import { audit as writeAudit } from '../audit';
+import { audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
@@ -48,7 +48,7 @@ import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
-import { rateAllow, envFloat, envInt } from '../rateLimit';
+import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
 import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -4363,7 +4363,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
       if (!adm.admitted) {
         if (adm.kind === 'pool') {
-          fireForget('audit', audit(auth, 'sandbox.create.pool_exceeded', adm.resource, c, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap }));
+          auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
           return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
         }
         return inflightExceeded(adm.inflight, adm.cap);
@@ -5241,7 +5241,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (outcome.kind === 'inflight_exceeded') return inflightExceeded(outcome.inflight, outcome.cap);
     if (outcome.kind === 'pool_exceeded') {
-      fireForget('audit', audit(auth, 'sandbox.create.pool_exceeded', outcome.resource, c, { resource: outcome.resource, used: outcome.used, adding: outcome.adding, cap: outcome.cap }));
+      auditPoolExceeded(auth, c, outcome.resource, { resource: outcome.resource, used: outcome.used, adding: outcome.adding, cap: outcome.cap });
       return poolExceeded(outcome.resource, outcome.used, outcome.adding, outcome.cap);
     }
     if (outcome.kind === 'insufficient_credits') {
@@ -10518,6 +10518,46 @@ const BUFFERED_ACTIONS = new Set([
   // an operator asks "who started this / who killed it" about.
   'sandbox.proc_stdin', 'sandbox.proc_resize',
 ]);
+// sandbox.create.pool_exceeded, folded per org. An org at its pool cap whose client keeps retrying
+// wrote one audit row per refusal: prod 2026-11-04, one CI fleet 8,705 rows an hour against 344
+// creates, a write each, and the org's audit retention spent on them. Now the first refusal in a
+// 10 s window is written as before; the ones after it in that window become ONE trailing row,
+// written when the window ends, with metadata.suppressed = how many others it stands for. Every refusal is
+// still on the log within ~10 s, and the capacity planner sums 1 + suppressed (capacitySampler.ts).
+// A folded refusal still marks the request audited, or the safety net writes an unaudited_mutation.
+const POOL_EXCEEDED_FOLD_MS = 10_000;
+type PoolFold = { n: number; row: AuditRow; timer: ReturnType<typeof setTimeout> };
+const poolExceededFolds = new Map<string, PoolFold>();
+function flushPoolExceededFold(key: string): void {
+  const f = poolExceededFolds.get(key);
+  if (!f) return;
+  poolExceededFolds.delete(key);
+  clearTimeout(f.timer);
+  // The row is one of the n folded refusals; suppressed counts the others (planner sums 1 + suppressed).
+  fireForget('audit', auditRaw({ ...f.row, metadata: { ...(f.row.metadata ?? {}), suppressed: f.n - 1 } }));
+}
+/** Test-only: write every pending fold now. */
+export function __flushPoolExceededFoldsForTests(): void { for (const k of [...poolExceededFolds.keys()]) flushPoolExceededFold(k); }
+function auditPoolExceeded(auth: AuthCtx, c: any, resource: string, metadata: Record<string, unknown>): void {
+  const key = `poolex:${auth.orgId ?? ''}`;
+  if (shouldAuditThrottle(key)) {
+    fireForget('audit', audit(auth, 'sandbox.create.pool_exceeded', resource, c, metadata));
+    return;
+  }
+  c.set('audited' as any, true);
+  const actor = ctxActor(c);
+  const row: AuditRow = {
+    orgId: auth.orgId ?? null, apiKeyId: actor.apiKeyId ?? null, action: 'sandbox.create.pool_exceeded',
+    resourceType: 'sandbox', resourceId: resource, metadata, ip: actor.ip, actorUserId: actor.actorUserId,
+    actorType: actor.actorType, status: 'denied', source: actor.source,
+  };
+  const f = poolExceededFolds.get(key);
+  if (f) { f.n += 1; f.row = row; return; }
+  const timer = setTimeout(() => flushPoolExceededFold(key), POOL_EXCEEDED_FOLD_MS);
+  (timer as any).unref?.();
+  poolExceededFolds.set(key, { n: 1, row, timer });
+}
+
 async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any, metadata?: Record<string, unknown>) {
   const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
   // An org at its own pool cap is the limit working, not a platform fault: a

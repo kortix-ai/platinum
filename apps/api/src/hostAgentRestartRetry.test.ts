@@ -49,7 +49,6 @@ function fakeClock() {
 // instead of on the next fleet roll.
 // ───────────────────────────────────────────────────────────────────────────
 describe('the error shape bun actually produces', () => {
-  let closedPort = 0;
   let rstServer: Server;
   let rstPort = 0;
   let silentServer: Server;
@@ -57,12 +56,6 @@ describe('the error shape bun actually produces', () => {
   const sockets = new Set<Socket>();
 
   beforeAll(async () => {
-    // Bind, read the port, close it — now nothing is listening there.
-    const tmp = createServer();
-    await new Promise<void>((r) => tmp.listen(0, '127.0.0.1', () => r()));
-    closedPort = (tmp.address() as { port: number }).port;
-    await new Promise<void>((r) => tmp.close(() => r()));
-
     // Accepts, reads the request, then RSTs: the connection carried our bytes.
     rstServer = createServer((sock) => {
       sockets.add(sock);
@@ -82,8 +75,24 @@ describe('the error shape bun actually produces', () => {
     await new Promise<void>((r) => silentServer.close(() => r()));
   });
 
+  // A port with nothing listening: bind, read the port, close it. Taken HERE,
+  // after every listener this file starts, and never one of theirs. Taken in
+  // beforeAll before rstServer's listen(0), the kernel handed the just-freed
+  // port to rstServer, and this "no listener" fetch reached its RST
+  // (Dev deploy 42015758319: Received "ECONNRESET").
+  async function closedPort(): Promise<number> {
+    const taken = new Set([rstPort, silentPort]);
+    for (;;) {
+      const tmp = createServer();
+      await new Promise<void>((r) => tmp.listen(0, '127.0.0.1', () => r()));
+      const port = (tmp.address() as { port: number }).port;
+      await new Promise<void>((r) => tmp.close(() => r()));
+      if (!taken.has(port)) return port;
+    }
+  }
+
   it('THE INCIDENT: no listener ⇒ code ConnectionRefused, and we retry it', async () => {
-    const caught = await fetch(`https://127.0.0.1:${closedPort}/v1/vsock-rpc/sbx_x`, {
+    const caught = await fetch(`https://127.0.0.1:${await closedPort()}/v1/vsock-rpc/sbx_x`, {
       method: 'POST', body: 'frame',
     }).then(() => null, (e) => e);
     expect(caught).not.toBeNull();
