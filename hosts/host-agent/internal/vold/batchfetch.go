@@ -5,6 +5,7 @@ package vold
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"time"
@@ -58,7 +59,18 @@ func (d *Daemon) batcher(format int, useL2 bool) BlockBatcher {
 // read. A block the batch cannot read as a recipe (a format 1 block inside a
 // format 2 image, a block only the L2 holds yet) is read as a single block by
 // fallback.
-func (d *Daemon) ensureBatch(ctx context.Context, bb BlockBatcher, org string, shas []Sha, fallback func(ctx context.Context, h string) ([]byte, error)) []manyResult {
+func (d *Daemon) ensureBatch(ctx context.Context, bb BlockBatcher, org string, shas []Sha, fallback func(ctx context.Context, h string) ([]byte, error)) (res []manyResult) {
+	// A panic in the batch fails its blocks; it does not take down the
+	// worker (prewarm) or the process that called.
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("[vold] batch read panicked: %v", p)
+			res = make([]manyResult, len(shas))
+			for i := range res {
+				res[i].Err = fmt.Errorf("vold: panic: %v", p)
+			}
+		}
+	}()
 	hs := make([]string, len(shas))
 	for i, s := range shas {
 		hs[i] = s.String()
@@ -77,8 +89,11 @@ func (d *Daemon) ensureBatch(ctx context.Context, bb BlockBatcher, org string, s
 	})
 }
 
-// prefetchBatch is prefetch for a run of blocks of a format 2 mount: they
-// take one readahead slot and are read together, in batches.
+// prefetchBatch is prefetch for a run of blocks of a format 2 mount: the
+// blocks are read in batches, each batch on a readahead slot of its own and
+// all of them at once, so the window is in flight as deep as the one-block
+// prefetch had it. A batch that finds no free slot is dropped, as a block
+// was.
 func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) {
 	var want []Sha
 	seen := map[Sha]bool{}
@@ -88,20 +103,23 @@ func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) {
 			want = append(want, s)
 		}
 	}
-	if len(want) == 0 || !d.l1.admits() {
-		return
-	}
-	select {
-	case d.raSem <- struct{}{}:
-	default:
-		return
-	}
-	go func() {
-		defer func() { <-d.raSem }()
-		for len(want) > 0 && d.ctx.Err() == nil && d.l1.admits() {
-			n := min(batchBlocks, len(want))
-			group := want[:n]
-			want = want[n:]
+	for len(want) > 0 {
+		n := min(batchBlocks, len(want))
+		group := want[:n]
+		want = want[n:]
+		if !d.l1.admits() {
+			return
+		}
+		select {
+		case d.raSem <- struct{}{}:
+		default:
+			return
+		}
+		go func() {
+			defer func() { <-d.raSem }()
+			if d.ctx.Err() != nil {
+				return
+			}
 			_ = safely(func() error {
 				d.ensureBatch(d.ctx, bb, org, group, func(c context.Context, h string) ([]byte, error) {
 					b, err := d.fetch(c, org, h, false)
@@ -113,21 +131,41 @@ func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) {
 				})
 				return nil
 			})
-		}
-	}()
+		}()
+	}
 }
 
-// warmRecipes reads the recipes of every block of base into the host's
+// recipeWarmBlocks bounds how many blocks of an image one mount open
+// prefetches recipes for: the start of an image, where its filesystem
+// metadata and most of a boot are read, never the whole of a large one. (The
+// blocks a boot trace names are read in batches by the prewarm, which fetches
+// their recipes itself.)
+var recipeWarmBlocks = int(envInt("VOLD_RECIPE_WARM_BLOCKS", 4096))
+
+// warmRecipes reads the recipes of the first blocks of base into the host's
 // recipe cache, in the background and in a lane of their own, so a cold read
-// of any of them is one ranged read instead of two dependent ones.
-func (d *Daemon) warmRecipes(org, key string, base *ImageMap) {
+// of any of them is one ranged read instead of two dependent ones. It ends
+// with the mount (stop) and is bounded in requests (recipeWarmBlocks) and in
+// bytes (the store's share of its disk cache).
+func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct{}) {
 	w, ok := d.cfg.Store.(RecipeWarmer)
 	if !ok {
+		return
+	}
+	select {
+	case recipeWarmSlots <- struct{}{}:
+		defer func() { <-recipeWarmSlots }()
+	case <-stop:
+		return
+	case <-d.ctx.Done():
 		return
 	}
 	var shas []string
 	seen := map[Sha]bool{}
 	for _, s := range base.Blocks {
+		if len(shas) >= recipeWarmBlocks {
+			break
+		}
 		if !s.IsZero() && !seen[s] {
 			seen[s] = true
 			shas = append(shas, s.String())
@@ -136,16 +174,17 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap) {
 	if len(shas) == 0 {
 		return
 	}
-	select {
-	case recipeWarmSlots <- struct{}{}:
-		defer func() { <-recipeWarmSlots }()
-	case <-d.ctx.Done():
-		return
-	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(d.ctx, prewarmTimeout)
+	wctx, cancel := context.WithTimeout(d.ctx, prewarmTimeout)
 	defer cancel()
-	ctx = d.format(d.lane(ctx, "ra/recipes/"+key), FormatChunked)
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-wctx.Done():
+		}
+	}()
+	ctx := d.format(d.lane(wctx, "ra/recipes/"+key), FormatChunked)
 	n := 0
 	_ = safely(func() error { n = w.WarmRecipes(ctx, org, shas, recipeWarmParallel); return nil })
 	if n > 0 {

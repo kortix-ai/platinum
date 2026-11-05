@@ -93,6 +93,10 @@ type S3Store struct {
 	recipeDisk   atomic.Pointer[recipeDisk]
 	recipeMu     sync.Mutex
 	recipeFlight map[string]*recipeFlight
+	recipeStripe [recipeStripes]sync.Mutex
+	// absent: recipes WarmRecipes found missing, and when.
+	absentMu sync.Mutex
+	absent   map[string]time.Time
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit

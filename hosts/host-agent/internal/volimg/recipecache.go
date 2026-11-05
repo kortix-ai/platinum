@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -36,9 +37,19 @@ type recipeDisk struct {
 }
 
 type recipeDiskItem struct {
-	k    string
-	size int64
+	k       string
+	size    int64
+	touched time.Time // when the file's mtime last recorded a use
 }
+
+// recipeDiskTTL is how long an entry no read used survives a restart: a
+// recipe a block's later write replaced is a hint that only gets worse with
+// age, so a cache that sat unused is not trusted to be current.
+const recipeDiskTTL = 24 * time.Hour
+
+// recipeTouchEvery bounds how often a use is written back to a file's mtime
+// (which orders the entries again after a restart).
+const recipeTouchEvery = time.Minute
 
 // openRecipeDisk opens (and indexes) the cache at dir, bounded to max bytes.
 // Files left by an earlier process count against the bound, oldest first out.
@@ -77,6 +88,10 @@ func openRecipeDisk(dir string, max int64) (*recipeDisk, error) {
 				_ = os.Remove(p)
 				continue
 			}
+			if time.Since(info.ModTime()) > recipeDiskTTL {
+				_ = os.Remove(p)
+				continue
+			}
 			all = append(all, found{o.Name() + "/" + f.Name(), info.Size(), info.ModTime()})
 		}
 	}
@@ -84,7 +99,7 @@ func openRecipeDisk(dir string, max int64) (*recipeDisk, error) {
 	sort.Slice(all, func(i, j int) bool { return all[i].mod.Before(all[j].mod) })
 	d := &recipeDisk{dir: dir, max: max, ll: list.New(), items: map[string]*list.Element{}}
 	for _, f := range all {
-		d.items[f.k] = d.ll.PushFront(recipeDiskItem{f.k, f.size})
+		d.items[f.k] = d.ll.PushFront(recipeDiskItem{f.k, f.size, f.mod})
 		d.size += f.size
 	}
 	d.mu.Lock()
@@ -95,25 +110,61 @@ func openRecipeDisk(dir string, max int64) (*recipeDisk, error) {
 
 func (d *recipeDisk) path(k string) string { return filepath.Join(d.dir, filepath.FromSlash(k)) }
 
+// has says whether k is held, and counts that as a use: a prefetch that skips
+// an entry it already holds keeps it from being evicted by what it inserts.
 func (d *recipeDisk) has(k string) bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	_, ok := d.items[k]
+	d.mu.Unlock()
+	if ok {
+		d.touch(k)
+	}
 	return ok
+}
+
+// touch moves k to the front and, at most once per recipeTouchEvery, records
+// the use in the file's mtime so the order survives a restart.
+func (d *recipeDisk) touch(k string) {
+	d.mu.Lock()
+	e, ok := d.items[k]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	d.ll.MoveToFront(e)
+	it := e.Value.(recipeDiskItem)
+	write := time.Since(it.touched) > recipeTouchEvery
+	if write {
+		it.touched = time.Now()
+		e.Value = it
+	}
+	d.mu.Unlock()
+	if write {
+		now := time.Now()
+		_ = os.Chtimes(d.path(k), now, now)
+	}
+}
+
+// sizeOf is the stored size of k, or 0.
+func (d *recipeDisk) sizeOf(k string) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if e, ok := d.items[k]; ok {
+		return e.Value.(recipeDiskItem).size
+	}
+	return 0
 }
 
 // get returns the stored bytes of k, or false.
 func (d *recipeDisk) get(k string) ([]byte, bool) {
 	d.mu.Lock()
-	e, ok := d.items[k]
-	if ok {
-		d.ll.MoveToFront(e)
-	}
+	_, ok := d.items[k]
 	d.mu.Unlock()
 	if !ok {
 		d.misses.Add(1)
 		return nil, false
 	}
+	d.touch(k)
 	b, err := os.ReadFile(d.path(k))
 	if err != nil {
 		d.del(k)
@@ -147,7 +198,7 @@ func (d *recipeDisk) put(k string, blob []byte) {
 		d.size -= e.Value.(recipeDiskItem).size
 		d.ll.Remove(e)
 	}
-	d.items[k] = d.ll.PushFront(recipeDiskItem{k, int64(len(blob))})
+	d.items[k] = d.ll.PushFront(recipeDiskItem{k, int64(len(blob)), time.Now()})
 	d.size += int64(len(blob))
 	d.evictLocked()
 	d.mu.Unlock()
@@ -216,10 +267,12 @@ func (s *S3Store) RecipeCacheStats() RecipeCacheStats {
 
 // ForgetRecipe drops block sha's cached recipe, memory and disk, and says
 // whether there was one: assembleBlock's way to read it afresh after a
-// recipe it holds failed to assemble the block.
+// recipe it holds failed to assemble the block. A read of the recipe already
+// in flight is cut loose too, so the read after this one starts its own.
 func (s *S3Store) ForgetRecipe(org, sha string) bool {
 	k := recipeKey(org, sha)
 	_, had := recipeCache.get(k)
+	s.staleRecipeFlight(k)
 	recipeCache.del(k)
 	if rd := s.recipeDisk.Load(); rd != nil && rd.del(k) {
 		had = true
@@ -246,40 +299,77 @@ func (s *S3Store) HasRecipe(org, sha string) bool {
 // RecipeWarmer fetches recipes ahead of the reads that need them.
 type RecipeWarmer interface {
 	// WarmRecipes makes the recipes of shas local (disk), parallel at a
-	// time, skipping the ones already held and the blocks that have none.
-	// It reports how many it fetched.
+	// time, skipping the ones already held, the blocks that have none and,
+	// once it has fetched a bounded share of the cache, the rest. It reports
+	// how many it fetched.
 	WarmRecipes(ctx context.Context, org string, shas []string, parallel int) int
 }
 
+// recipeWarmShare is the part of the disk cache's bound one WarmRecipes call
+// may fill: a prefetch must not push the recipes other images use out.
+const recipeWarmShare = 8
+
+// recipeAbsentTTL is how long WarmRecipes remembers a block that has no
+// recipe (a format 1 block inside a format 2 image), so a remount does not
+// ask again. Reads never consult it.
+const (
+	recipeAbsentTTL = 10 * time.Minute
+	recipeAbsentMax = 1 << 16
+)
+
+func (s *S3Store) recipeAbsent(k string) bool {
+	s.absentMu.Lock()
+	defer s.absentMu.Unlock()
+	t, ok := s.absent[k]
+	if ok && time.Since(t) > recipeAbsentTTL {
+		delete(s.absent, k)
+		return false
+	}
+	return ok
+}
+
+func (s *S3Store) noteRecipeAbsent(k string) {
+	s.absentMu.Lock()
+	defer s.absentMu.Unlock()
+	if s.absent == nil || len(s.absent) >= recipeAbsentMax {
+		s.absent = map[string]time.Time{}
+	}
+	s.absent[k] = time.Now()
+}
+
 // WarmRecipes implements RecipeWarmer. Recipes go to disk only: the memory
-// cache holds the recipes being read now, and a prefetch of a whole image
-// would push them out.
+// cache holds the recipes being read now, and a prefetch would push them out.
 func (s *S3Store) WarmRecipes(ctx context.Context, org string, shas []string, parallel int) int {
 	rd := s.recipeDisk.Load()
 	if rd == nil {
 		return 0
 	}
-	var next, fetched atomic.Int64
+	budget := rd.max / recipeWarmShare
+	var next, fetched, bytes atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < min(max(parallel, 1), max(len(shas), 1)); w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			_ = Safely(func() error {
-				for ctx.Err() == nil {
+				for ctx.Err() == nil && bytes.Load() < budget {
 					i := int(next.Add(1) - 1)
 					if i >= len(shas) {
 						return nil
 					}
-					if rd.has(recipeKey(org, shas[i])) {
+					k := recipeKey(org, shas[i])
+					if rd.has(k) || s.recipeAbsent(k) {
 						continue
 					}
 					want, err := ParseSHA(shas[i])
 					if err != nil {
 						continue
 					}
-					if _, err := s.loadRecipe(ctx, org, shas[i], want); err == nil {
+					if _, err := s.loadRecipe(ctx, org, shas[i], want, false); err == nil {
 						fetched.Add(1)
+						bytes.Add(rd.sizeOf(k))
+					} else if errors.Is(err, ErrNotFound) {
+						s.noteRecipeAbsent(k)
 					}
 				}
 				return nil
@@ -290,17 +380,43 @@ func (s *S3Store) WarmRecipes(ctx context.Context, org string, shas []string, pa
 	return int(fetched.Load())
 }
 
-// recipeFlight is one recipe read in flight, shared by its callers.
+// recipeFlight is one recipe read in flight, shared by its callers. stale is
+// set when the recipe is written or forgotten while it is in flight: what it
+// read may be the old one, so it is not kept.
 type recipeFlight struct {
-	done chan struct{}
-	rec  *Recipe
-	err  error
+	done  chan struct{}
+	rec   *Recipe
+	err   error
+	stale atomic.Bool
+}
+
+var errRecipeReadPanicked = errors.New("volimg: recipe read panicked")
+
+// recipeStripes serialise a flight's keeping of its recipe against a write of
+// that recipe (PutRecipe), per key.
+const recipeStripes = 64
+
+func (s *S3Store) stripe(k string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(k))
+	return &s.recipeStripe[h.Sum32()%recipeStripes]
+}
+
+// staleRecipeFlight cuts loose the read of k in flight: its result is not
+// kept, and the next read of k starts its own.
+func (s *S3Store) staleRecipeFlight(k string) {
+	s.recipeMu.Lock()
+	if f := s.recipeFlight[k]; f != nil {
+		f.stale.Store(true)
+		delete(s.recipeFlight, k)
+	}
+	s.recipeMu.Unlock()
 }
 
 // loadRecipe reads recipes/<sha> from S3 (the caches are checked by the
-// caller), decodes it, and keeps it on disk. Concurrent reads of one recipe
-// share a request.
-func (s *S3Store) loadRecipe(ctx context.Context, org, sha string, want SHA) (*Recipe, error) {
+// caller), decodes it, and keeps it on disk (and in memory when mem). Concurrent
+// reads of one recipe share a request.
+func (s *S3Store) loadRecipe(ctx context.Context, org, sha string, want SHA, mem bool) (*Recipe, error) {
 	k := recipeKey(org, sha)
 	s.recipeMu.Lock()
 	if f := s.recipeFlight[k]; f != nil {
@@ -317,23 +433,29 @@ func (s *S3Store) loadRecipe(ctx context.Context, org, sha string, want SHA) (*R
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return s.fetchRecipe(ctx, org, sha, want)
+		return s.fetchRecipe(ctx, org, sha, want, nil, false)
 	}
-	f := &recipeFlight{done: make(chan struct{})}
+	f := &recipeFlight{done: make(chan struct{}), err: errRecipeReadPanicked}
 	if s.recipeFlight == nil {
 		s.recipeFlight = map[string]*recipeFlight{}
 	}
 	s.recipeFlight[k] = f
 	s.recipeMu.Unlock()
-	f.rec, f.err = s.fetchRecipe(ctx, org, sha, want)
-	s.recipeMu.Lock()
-	delete(s.recipeFlight, k)
-	s.recipeMu.Unlock()
-	close(f.done)
+	defer func() {
+		s.recipeMu.Lock()
+		if s.recipeFlight[k] == f {
+			delete(s.recipeFlight, k)
+		}
+		s.recipeMu.Unlock()
+		close(f.done)
+	}()
+	f.rec, f.err = s.fetchRecipe(ctx, org, sha, want, f, mem)
 	return f.rec, f.err
 }
 
-func (s *S3Store) fetchRecipe(ctx context.Context, org, sha string, want SHA) (*Recipe, error) {
+// fetchRecipe reads and decodes the recipe, and keeps it unless the flight f
+// it is for went stale meanwhile (a nil f keeps nothing).
+func (s *S3Store) fetchRecipe(ctx context.Context, org, sha string, want SHA, f *recipeFlight, mem bool) (*Recipe, error) {
 	blob, err := s.getRecipeBlob(ctx, org, want)
 	if err != nil {
 		return nil, err
@@ -342,8 +464,19 @@ func (s *S3Store) fetchRecipe(ctx context.Context, org, sha string, want SHA) (*
 	if err != nil {
 		return nil, err
 	}
-	if rd := s.recipeDisk.Load(); rd != nil {
-		rd.put(recipeKey(org, sha), blob)
+	if f != nil {
+		k := recipeKey(org, sha)
+		mu := s.stripe(k)
+		mu.Lock()
+		if !f.stale.Load() {
+			if rd := s.recipeDisk.Load(); rd != nil {
+				rd.put(k, blob)
+			}
+			if mem {
+				recipeCache.put(k, rec)
+			}
+		}
+		mu.Unlock()
 	}
 	return rec, nil
 }

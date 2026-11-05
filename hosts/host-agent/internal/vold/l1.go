@@ -69,7 +69,15 @@ type l1Call struct {
 	// raw is set when the fetched block was not stored (admit refused), so
 	// callers that joined this fetch can still serve it.
 	raw []byte
+	// batch: claimed by EnsureMany for a batch of blocks, whose fetch lands
+	// all at once; a guest read does not wait out a whole batch (demandJoinGrace).
+	batch bool
 }
+
+// demandJoinGrace is how long a guest read that finds its block claimed by a
+// batch waits for it before reading the block itself: the batch is background
+// work (its lane has no demand reserve) and is as slow as its slowest range.
+const demandJoinGrace = 25 * time.Millisecond
 
 // NewL1 opens the cache at dir. The existing contents are indexed in the
 // background; until that finishes a lookup miss falls back to a stat.
@@ -338,13 +346,19 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 func (l *L1) ensureWaiting(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
 	l.Waiting.Add(1)
 	defer l.Waiting.Add(-1)
-	return l.Ensure(ctx, org, sha, fetch)
+	return l.ensure(ctx, org, sha, fetch, true)
 }
 
 // Ensure makes the block present. It returns the raw bytes when this call
 // fetched them (nil when the block was already there or another caller
 // fetched it).
 func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	return l.ensure(ctx, org, sha, fetch, false)
+}
+
+// ensure is Ensure; demand is a guest's read, which does not wait out a
+// batch that claimed its block.
+func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error), demand bool) ([]byte, error) {
 	key := l1Key(org, sha)
 	var c *l1Call
 	// A caller that joined another's fetch and saw it fail fetches for
@@ -357,7 +371,32 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		l.mu.Lock()
 		if other := l.flight[key]; other != nil {
 			l.mu.Unlock()
+			var grace <-chan time.Time
+			if demand && other.batch {
+				t := time.NewTimer(demandJoinGrace)
+				defer t.Stop()
+				grace = t.C
+			}
 			select {
+			case <-grace:
+				// Read it here, in this read's own lane. The batch still
+				// owns the claim and stores the block when it lands.
+				raw, err := fetch(context.WithoutCancel(ctx))
+				if err != nil {
+					return nil, err
+				}
+				if len(raw) != BlockSize {
+					return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
+				}
+				stored, err := l.insert(org, sha, raw)
+				if err != nil {
+					return nil, err
+				}
+				l.Fetches.Add(1)
+				if stored {
+					return nil, nil
+				}
+				return raw, nil
 			case <-other.done:
 				if other.err == nil && other.raw != nil {
 					return other.raw, nil

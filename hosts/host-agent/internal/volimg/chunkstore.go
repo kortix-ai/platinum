@@ -57,7 +57,25 @@ var (
 
 func recipeKey(org, sha string) string { return org + "/" + sha }
 
-// assembleBlock reads block sha of org from its recipe and verifies it.
+type noRestoreKey struct{}
+
+// withoutRestore says the chunk reads under ctx must not copy a quarantined
+// pack back from trash: they follow a recipe that came from a cache, which is
+// a hint, and a hint is no proof that the pack is still wanted (the sweep
+// quarantines a pack the current recipe no longer names).
+func withoutRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRestoreKey{}, true)
+}
+
+func restoreAllowed(ctx context.Context) bool {
+	v, _ := ctx.Value(noRestoreKey{}).(bool)
+	return !v
+}
+
+// assembleBlock reads block sha of org from its recipe and verifies it. A
+// recipe from a cache (memory or disk) is read through without restoring
+// quarantined packs; if that does not give the block, the recipe is dropped
+// and read afresh from the store, and only a fresh recipe may restore.
 func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte, error) {
 	want, err := ParseSHA(sha)
 	if err != nil {
@@ -66,11 +84,13 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 	f, _ := cs.(recipeForgetter)
 	_, cached := recipeCache.get(recipeKey(org, sha))
 	cached = cached || (f != nil && f.HasRecipe(org, sha))
-	buf, err := assembleOnce(ctx, cs, org, sha, want)
-	if err != nil && cached && ctx.Err() == nil {
-		// The cached recipe (memory or disk) may be one a later write
-		// replaced (a pack compaction moved the block): drop it and read
-		// it again once.
+	if !cached {
+		return assembleOnce(ctx, cs, org, sha, want)
+	}
+	buf, err := assembleOnce(withoutRestore(ctx), cs, org, sha, want)
+	if err != nil && ctx.Err() == nil {
+		// The cached recipe may be one a later write replaced (a pack
+		// compaction moved the block), or name a pack the sweep took.
 		recipeCache.del(recipeKey(org, sha))
 		if f != nil {
 			f.ForgetRecipe(org, sha)
@@ -136,11 +156,10 @@ func (s *S3Store) GetRecipe(ctx context.Context, org, sha string) (*Recipe, erro
 			rd.del(k)
 		}
 	}
-	rec, err := s.loadRecipe(ctx, org, sha, want)
+	rec, err := s.loadRecipe(ctx, org, sha, want, true)
 	if err != nil {
 		return nil, err
 	}
-	recipeCache.put(k, rec)
 	return rec, nil
 }
 
@@ -192,7 +211,9 @@ func (s *S3Store) PutRecipe(ctx context.Context, org, sha string, rec *Recipe) e
 	}
 	blob := Encode(EncodeRecipe(rec))
 	k := recipeKey(org, sha)
-	// The recipe is replaced, not kept beside an older one a cache holds.
+	// The recipe is replaced, not kept beside an older one a cache holds, and
+	// a read of the old one in flight is not kept.
+	s.staleRecipeFlight(k)
 	recipeCache.del(k)
 	if rd := s.recipeDisk.Load(); rd != nil {
 		rd.del(k)
@@ -200,10 +221,14 @@ func (s *S3Store) PutRecipe(ctx context.Context, org, sha string, rec *Recipe) e
 	if err := s.put(ctx, s.key(ObjectKey(org, KindRecipes, sha)), blob); err != nil {
 		return err
 	}
+	mu := s.stripe(k)
+	mu.Lock()
+	s.staleRecipeFlight(k) // a read that began before the write landed
 	recipeCache.put(k, rec)
 	if rd := s.recipeDisk.Load(); rd != nil {
 		rd.put(k, blob)
 	}
+	mu.Unlock()
 	return nil
 }
 
@@ -291,19 +316,21 @@ func (s *S3Store) ReadChunks(ctx context.Context, org string, refs []ChunkRef) (
 		g, gctx := newGroup(ctx, 8)
 		for i, pr := range ranges {
 			g.Go(func() error {
-				m, err := s.readPackRange(gctx, org, pr, miss)
+				m, err := s.readPackRangeOpt(gctx, org, pr, miss, restoreAllowed(gctx))
 				got[i] = m
 				return err
 			})
 		}
-		if err := g.Wait(); err != nil {
-			return nil, err
-		}
+		err := g.Wait()
 		for _, m := range got {
 			for f, b := range m {
 				frames[f] = b
 				s.frames.put(frameCacheKey(org, f), b)
 			}
+		}
+		if err != nil {
+			// The ranges that did arrive stay cached for the retry.
+			return nil, err
 		}
 	}
 	out := make([][]byte, len(refs))

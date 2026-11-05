@@ -82,52 +82,150 @@ func assembleBatch(ctx context.Context, cs ChunkStore, org string, shas []string
 			}
 		}
 	}
-	var got [][]byte
+	// Chunks are read through recipes that may come from a cache, so no
+	// quarantined pack is restored here: a block this cannot read is read on
+	// its own, which reads its recipe afresh before it may restore.
+	rctx := withoutRestore(ctx)
 	if len(refs) > 0 {
-		var err error
-		if got, err = cs.ReadChunks(ctx, org, refs); err != nil {
-			got = nil // every block is read on its own below
+		// Hold the batch's transient memory (the chunks it reads and the
+		// blocks it assembles) against the host-wide budget.
+		release, err := batchMem.acquire(ctx, int64(len(shas))*2*BlockSize)
+		if err != nil {
+			for i := range shas {
+				if !bad[i] {
+					done(i, nil, err)
+				}
+			}
+			return
 		}
+		defer release()
+	}
+	var got [][]byte
+	var gotErr error
+	if len(refs) > 0 {
+		got, gotErr = cs.ReadChunks(rctx, org, refs)
 	}
 	var rg sync.WaitGroup
 	for i := range shas {
 		if bad[i] {
 			continue
 		}
-		if recs[i] == nil || got == nil {
-			rg.Add(1)
-			go func() {
-				defer rg.Done()
-				_ = Safely(func() error { single(i); return nil })
-			}()
-			continue
-		}
-		buf := make([]byte, BlockSize)
-		err := recs[i].Assemble(ctx, buf, func(_ context.Context, rs []ChunkRef) ([][]byte, error) {
-			out := make([][]byte, len(rs))
-			for j, r := range rs {
-				k, ok := at[r]
-				if !ok {
-					return nil, errors.New("volimg: chunk missing from the batch")
+		rg.Add(1)
+		go func() {
+			defer rg.Done()
+			_ = Safely(func() error {
+				if recs[i] == nil {
+					single(i)
+					return nil
 				}
-				out[j] = got[k]
-			}
-			return out, nil
-		})
-		if err == nil && Sum(buf) != wants[i] {
-			err = fmt.Errorf("volimg: block %s assembled from its recipe failed verification", shas[i])
-		}
-		if err != nil {
-			// Read it on its own: a cached recipe that no longer fits is
-			// dropped and read again there.
-			rg.Add(1)
-			go func() {
-				defer rg.Done()
-				_ = Safely(func() error { single(i); return nil })
-			}()
-			continue
-		}
-		done(i, buf, nil)
+				var buf []byte
+				var err error
+				if gotErr == nil {
+					buf, err = assembleFrom(rctx, recs[i], wants[i], shas[i], func(rs []ChunkRef) ([][]byte, error) {
+						out := make([][]byte, len(rs))
+						for j, r := range rs {
+							k, ok := at[r]
+							if !ok {
+								return nil, errors.New("volimg: chunk missing from the batch")
+							}
+							out[j] = got[k]
+						}
+						return out, nil
+					})
+				} else {
+					// One range of the union failed: this block's own chunks
+					// are read alone (the ranges that arrived are cached), so
+					// one stale recipe does not cost its neighbours.
+					buf, err = assembleFrom(rctx, recs[i], wants[i], shas[i], func(rs []ChunkRef) ([][]byte, error) {
+						return cs.ReadChunks(rctx, org, rs)
+					})
+				}
+				if err != nil {
+					// Read it on its own: a cached recipe that no longer fits
+					// is dropped and read again there.
+					single(i)
+					return nil
+				}
+				done(i, buf, nil)
+				return nil
+			})
+		}()
 	}
 	rg.Wait()
+}
+
+func assembleFrom(ctx context.Context, rec *Recipe, want SHA, sha string, read func([]ChunkRef) ([][]byte, error)) ([]byte, error) {
+	buf := make([]byte, BlockSize)
+	err := rec.Assemble(ctx, buf, func(_ context.Context, rs []ChunkRef) ([][]byte, error) { return read(rs) })
+	if err == nil && Sum(buf) != want {
+		err = fmt.Errorf("volimg: block %s assembled from its recipe failed verification", sha)
+	}
+	return buf, err
+}
+
+// batchMem bounds the memory the batched reads of the whole host hold at
+// once; SetBatchMemory sizes it from the L1 budget.
+var batchMem = newMemBudget(256 << 20)
+
+// SetBatchMemory bounds the transient memory of batched block reads (the
+// chunks read and the blocks assembled, until they are handed on).
+func SetBatchMemory(bytes int64) { batchMem.resize(bytes) }
+
+// memBudget is a byte budget acquired whole, with a waiting that ends with
+// the caller's context.
+type memBudget struct {
+	mu     sync.Mutex
+	max    int64
+	used   int64
+	wakeup chan struct{}
+}
+
+func newMemBudget(max int64) *memBudget {
+	return &memBudget{max: max, wakeup: make(chan struct{})}
+}
+
+func (b *memBudget) resize(max int64) {
+	if max <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.max = max
+	b.mu.Unlock()
+	b.broadcast()
+}
+
+func (b *memBudget) broadcast() {
+	b.mu.Lock()
+	close(b.wakeup)
+	b.wakeup = make(chan struct{})
+	b.mu.Unlock()
+}
+
+// acquire waits for n bytes (at most the whole budget) and returns what
+// releases them.
+func (b *memBudget) acquire(ctx context.Context, n int64) (func(), error) {
+	for {
+		b.mu.Lock()
+		want := min(n, b.max)
+		if b.used == 0 || b.used+want <= b.max {
+			b.used += want
+			b.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					b.mu.Lock()
+					b.used -= want
+					b.mu.Unlock()
+					b.broadcast()
+				})
+			}, nil
+		}
+		w := b.wakeup
+		b.mu.Unlock()
+		select {
+		case <-w:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }

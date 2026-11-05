@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
+
+// batchFetchTimeout bounds one batch's fetch, which no caller's context ends.
+const batchFetchTimeout = 2 * time.Minute
 
 // manyResult is what EnsureMany found for one block.
 type manyResult struct {
@@ -40,7 +44,7 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 		if o := l.flight[key]; o != nil {
 			others[i] = o
 		} else {
-			c := &l1Call{done: make(chan struct{})}
+			c := &l1Call{done: make(chan struct{}), batch: true}
 			l.flight[key] = c
 			calls[i] = c
 			mine = append(mine, i)
@@ -98,8 +102,11 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 					panic(p)
 				}
 			}()
-			// The fetch outlives a cancelled caller, so others can still use it.
-			fetch(context.WithoutCancel(ctx), mine, finish)
+			// The fetch outlives a cancelled caller, so others can still use
+			// it, but not for ever.
+			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchFetchTimeout)
+			defer cancel()
+			fetch(fctx, mine, finish)
 		}()
 	}
 	for i, o := range others {

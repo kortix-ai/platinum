@@ -610,7 +610,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		go d.warmLocators(m.org(), m.ls.Load().base)
 	}
 	if spec.Policy.Format == FormatChunked && !spec.Root {
-		go d.warmRecipes(m.org(), m.key(), m.ls.Load().base)
+		go d.warmRecipes(m.org(), m.key(), m.ls.Load().base, m.stopCh)
 	}
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
 		go d.prewarmOpened(spec.VolMount)
