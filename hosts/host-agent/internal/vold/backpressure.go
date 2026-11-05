@@ -132,7 +132,8 @@ func rpoRate(age time.Duration, dirty, drain, usable int64, target time.Duration
 	} else {
 		a, b, f = lo, min(floor, lo), min(1, float64(proj-target)/float64(target))
 	}
-	return int64(a * math.Pow(b/a, f)), proj
+	// max: the float curve can land a byte under the floor it ends at.
+	return max(int64(a*math.Pow(b/a, f)), usable), proj
 }
 
 // hostDrainBps is the host's drain estimate: an EWMA over every mount's

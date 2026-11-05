@@ -388,12 +388,13 @@ func TestRPOBackpressureAndAlert(t *testing.T) {
 		t.Fatalf("alerts %v, want one breach and one backpressure", alerts)
 	}
 	mu.Unlock()
-	if r := m.bpRate.Load(); r != bpLegacyRate {
-		t.Fatalf("legacy backpressure rate %d, want %d", r, bpLegacyRate)
+	// The older policy's rate, never under the usable floor (backpressure.go).
+	if want := max(int64(bpLegacyRate), bpUsable(0)); m.bpRate.Load() != want {
+		t.Fatalf("legacy backpressure rate %d, want %d", m.bpRate.Load(), want)
 	}
-	// 4 MiB at 20 MiB/s is 200 ms of the bucket, less its 50 ms of credit:
+	// 16 MiB at 64 MiB/s is 250 ms of the bucket, less its 50 ms of credit:
 	// the next request waits for the rest.
-	m.throttle(ctx, 4<<20)
+	m.throttle(ctx, 16<<20)
 	t0 := time.Now()
 	m.throttle(ctx, 4<<20)
 	if d := time.Since(t0); d < 100*time.Millisecond {

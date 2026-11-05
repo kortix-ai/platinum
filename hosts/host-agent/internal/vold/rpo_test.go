@@ -431,7 +431,10 @@ func TestRpoClosedLoopKeepsTheBound(t *testing.T) {
 		breach       bool    // a store under the floor: the writer keeps the floor
 	}{
 		{"storm, no backpressure", 2e9, 100e6, true, false, 0, 0, false},
-		{"storm, 100 MB/s store, warm", 2e9, 100e6, true, true, 60, 0.7, false},
+		// The floor (64 MiB/s) is two thirds of this drain: a burst's backlog
+		// is paid down at a third of it, so the age overshoots the target
+		// once, bounded (81 s simulated), and the writer keeps the floor.
+		{"storm, 100 MB/s store, warm", 2e9, 100e6, true, true, 90, 0.6, false},
 		{"storm, 1 GB/s store, warm", 2e9, 1e9, true, true, 60, 0.7, false},
 		{"storm, 30 MB/s store, warm: a bounded breach, never under the floor", 2e9, 30e6, true, true, 0, 0, true},
 		{"storm, 14 MB/s (index-bound) store: a bounded breach", 2e9, 14e6, true, true, 0, 0, true},
