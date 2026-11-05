@@ -63,6 +63,9 @@ const ALLOWED: Route[] = [
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',
+  // A create's guest caps, sent after its completion (vol_attach.go
+  // volBootCapsAfterComplete) instead of holding the completion for the RPC.
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/guest-caps',
   // Degradation reports: the host telling the CP that a teardown lost something.
   // Both are best-effort on the host side — a failed report must never turn a
   // completed stop into a failed command — which is exactly why omitting them
