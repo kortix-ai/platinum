@@ -109,12 +109,16 @@ test('no file reads more heavy whole rows than its frozen budget, and every budg
   expect(problems).toEqual([]);
 });
 
-test('the root-seed reaper and the host heartbeat never read a whole template or host metadata', () => {
+test('the root-seed reaper, the dense-recipe gate and the host heartbeat never read a whole template or host metadata', () => {
   const rootVolume = code(readFileSync(join(SRC_ROOT, 'vol/rootVolume.ts'), 'utf8'));
   const reaper = rootVolume.slice(rootVolume.indexOf('export async function reapRootSeeds'));
   const reaperBody = reaper.slice(0, reaper.indexOf('\n}\n'));
   expect(reaperBody).not.toMatch(PATTERNS.templatesFullRow);
   expect(reaperBody).toContain('SEED_TEMPLATE_COLUMNS');
+
+  const dense = code(readFileSync(join(SRC_ROOT, 'vol/denseRecipes.ts'), 'utf8'));
+  expect(dense).not.toMatch(/h\.metadata\s+FROM\s+hosts/);
+  expect(dense).toContain("h.metadata->'volRecipeSpansV'");
 
   const hosts = code(readFileSync(join(SRC_ROOT, 'api/hosts.ts'), 'utf8'));
   const beat = hosts.slice(hosts.indexOf("/:id/heartbeat'"));
