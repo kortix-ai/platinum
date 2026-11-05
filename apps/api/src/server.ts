@@ -128,7 +128,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startSettlementShipper } from './billingSettlementShip';
 import { startAuditOutboxShipper } from './auditOutboxShip';
-import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId, readSweepReport } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
@@ -2948,6 +2948,9 @@ app.post('/internal/gc/cas-sweep', async (c) => {
   const res = await runCasChunkGc({ dryRun });
   return c.json(res, res.ran ? 200 : 409);
 });
+// The latest sweep report (casSweepAutopilot.ts): one primary-key read, and null
+// before the first run. Behind the /internal/* admin gate.
+app.get('/internal/gc/cas-sweep/report', async (c) => c.json(await readSweepReport()));
 // Manual trigger for the SUPERSEDED-template retention sweep. dryRun=1 lists
 // exactly what the sweep WOULD deprecate without touching a row — the intended
 // first call, because limits.template_retention_days ships at 0 (OFF) and an

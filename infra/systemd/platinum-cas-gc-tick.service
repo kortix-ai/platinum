@@ -1,0 +1,22 @@
+[Unit]
+Description=Platinum CAS chunk GC — decide whether this hour's firing starts a sweep
+After=network-online.target
+Wants=network-online.target
+# A tick that dies starts nothing, so it reports the way a dead sweep does.
+OnFailure=platinum-cas-gc-alert.service
+
+[Service]
+Type=oneshot
+# Separate from platinum-cas-gc.service so that a manual start of that unit stays
+# a sweep, and so that a broken tick starts nothing. Why it cannot live inside the
+# sweep's unit: apps/api/scripts/cas-sweep-tick.ts. Same env as the sweep: a tick
+# reads the same database and the same bucket.
+EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/node.env
+WorkingDirectory=/opt/platinum/apps/api
+ExecStart=/root/.bun/bin/bun scripts/cas-sweep-tick.ts
+Nice=10
+# One row, at most one small GET: seconds, every hour.
+MemoryMax=512M
+TimeoutStartSec=2min
+SuccessExitStatus=0

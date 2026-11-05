@@ -6,6 +6,7 @@
 // It now runs as platinum-cas-gc.service in its own cgroup. These fail if the
 // in-process scheduler becomes the default again or the timer stops shipping.
 import { test, expect } from 'bun:test';
+import { SWEEP_DAILY_HOUR_UTC } from './casSweepAutopilot';
 
 const read = (p: string) => Bun.file(`${import.meta.dir}/${p}`).text();
 
@@ -33,8 +34,6 @@ test('the timer runs the out-of-process script, capped and niced, and deploy-bun
   expect(svc).toMatch(/^CPUQuota=/m);
   expect(svc).toMatch(/^MemoryMax=/m);
   expect(svc).toMatch(/^OnFailure=platinum-cas-gc-alert\.service$/m);
-  const timer = await read('../../../infra/systemd/platinum-cas-gc.timer');
-  expect(timer).toMatch(/^OnCalendar=.*04:00:00 UTC/m);
   const bundle = await read('../../../infra/deploy-bundle.sh');
   expect(bundle).toContain('systemctl enable --now platinum-cas-gc.timer');
   expect(bundle).toContain('infra/systemd/platinum-cas-gc-alert.service');
@@ -42,4 +41,43 @@ test('the timer runs the out-of-process script, capped and niced, and deploy-bun
   expect(script).toContain('runScheduledCasSweepOnce(');
   expect(script).toContain("PT_CAS_GC_ENABLED");
   expect(script).toContain('initObservability(');
+});
+
+// The timer fires hourly since storage.cas_sweep_catchup, and 04:00 is still the
+// daily run: it is now one firing of the 24, picked out by SWEEP_DAILY_HOUR_UTC.
+// These used to assert OnCalendar=...04:00:00 directly. If this fails, the daily
+// run moved or the tick stopped being what the timer fires.
+test('the timer fires the tick hourly, 04:00 stays the daily run, and a deploy re-arms it', async () => {
+  const timer = await read('../../../infra/systemd/platinum-cas-gc.timer');
+  expect(timer).toMatch(/^OnCalendar=\*-\*-\* \*:00:00 UTC$/m);
+  // Up to 15 min past the hour, as ever: the firing can never leave the hour
+  // that sweepFiringDecision recognises it by.
+  expect(timer).toMatch(/^RandomizedDelaySec=15min$/m);
+  expect(timer).toMatch(/^Persistent=false$/m);
+  expect(SWEEP_DAILY_HOUR_UTC).toBe(4);
+  // The timer must not fire the sweep itself: nothing inside the sweep's unit can
+  // tell a firing from a manual start on systemd 249 (scripts/cas-sweep-tick.ts).
+  expect(timer).toMatch(/^Unit=platinum-cas-gc-tick\.service$/m);
+
+  const tick = await read('../../../infra/systemd/platinum-cas-gc-tick.service');
+  expect(tick).toContain('ExecStart=/root/.bun/bin/bun scripts/cas-sweep-tick.ts');
+  expect(tick).toMatch(/^Type=oneshot$/m);
+  // A tick that dies starts no sweep, so it has to say so.
+  expect(tick).toMatch(/^OnFailure=platinum-cas-gc-alert\.service$/m);
+
+  // Oneshot is half of "overlap stays impossible"; the sweep lease is the other.
+  const svc = await read('../../../infra/systemd/platinum-cas-gc.service');
+  expect(svc).toMatch(/^Type=oneshot$/m);
+  expect(svc).not.toContain('cas-sweep-tick');
+
+  // A timer already running does not notice a changed unit file until systemd
+  // re-reads it, so the reload has to sit between the install and the enable.
+  const bundle = await read('../../../infra/deploy-bundle.sh');
+  const installed = bundle.indexOf('/opt/platinum/infra/systemd/platinum-cas-gc-tick.service');
+  const timerFile = bundle.indexOf('/opt/platinum/infra/systemd/platinum-cas-gc.timer');
+  const enable = bundle.indexOf('systemctl enable --now platinum-cas-gc.timer');
+  expect(installed).toBeGreaterThan(-1);
+  expect(timerFile).toBeGreaterThan(-1);
+  expect(enable).toBeGreaterThan(Math.max(installed, timerFile));
+  expect(bundle.slice(Math.max(installed, timerFile), enable)).toContain('systemctl daemon-reload');
 });
