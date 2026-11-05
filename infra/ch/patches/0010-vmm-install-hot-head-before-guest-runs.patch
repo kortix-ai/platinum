@@ -31,8 +31,8 @@ index fe0e2d5..0da0aed 100644
 +/// thread), the guest's first ~14k faults all landed inside that window, and
 +/// guest_ready stayed at p50 337 ms (12 GiB) / 422 ms (4 GiB) while a 1-2 GiB
 +/// guest with nothing to fault answers in ~50 ms.
-+const HOT_HEAD_PAGES: usize = 16384;
-+const HOT_HEAD_THREADS: usize = 4;
++const HOT_HEAD_PAGES: usize = 65536;
++const HOT_HEAD_THREADS: usize = 8;
 +/// The restore never waits longer than this for the head; whatever is left
 +/// is replayed by the prefault thread as before.
 +const HOT_HEAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
