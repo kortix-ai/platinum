@@ -4,17 +4,27 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// slowMaps answers GetMap after a fixed delay and records how many calls were
-// in flight at once.
+// slowMaps holds every GetMap until `wave` calls are in flight at once, or
+// until `hold` passes, and records the most it ever saw in flight.
+//
+// A barrier, not a fixed sleep: with a sleep, the peak depended on the runner
+// starting all goroutines within one sleep, so a loaded CI runner could show a
+// one-wave fetch as two. With the barrier, one-wave code always reaches `wave`
+// and releases at once; code capped below `wave` never reaches it, so each call
+// waits out `hold` and the peak stays below `wave`.
 type slowMaps struct {
 	ObjectStore
 	maps         map[string][]byte
-	delay        time.Duration
+	wave         int32
+	hold         time.Duration
+	full         chan struct{}
+	fullOnce     sync.Once
 	now, maxSeen atomic.Int32
 }
 
@@ -27,12 +37,22 @@ func (s *slowMaps) GetMap(_ context.Context, _, sha string) ([]byte, error) {
 			break
 		}
 	}
-	time.Sleep(s.delay)
+	if n >= s.wave {
+		s.fullOnce.Do(func() { close(s.full) })
+	}
+	select {
+	case <-s.full:
+	case <-time.After(s.hold):
+	}
 	return s.maps[sha], nil
 }
 
 // A 100 GiB image has 25 map segments; a cold open fetches all of them in one
 // wave, not two.
+//
+// The claim is the peak number of GETs in flight, not a wall-clock bound: the
+// old `took > 75ms` check failed on a loaded runner at 77 ms with all 25 GETs
+// in flight at once (Dev deploy 41981154278).
 func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	dir := t.TempDir()
 	for _, sub := range []string{"images", "maps"} {
@@ -48,7 +68,7 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	if len(bodies) != 25 {
 		t.Fatalf("%d segments, want 25", len(bodies))
 	}
-	store := &slowMaps{maps: map[string][]byte{}, delay: 40 * time.Millisecond}
+	store := &slowMaps{maps: map[string][]byte{}, wave: 25, hold: 2 * time.Second, full: make(chan struct{})}
 	for s, body := range bodies {
 		store.maps[*desc.Segments[s]] = body
 	}
@@ -64,9 +84,8 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	if _, _, err := d.loadImage(context.Background(), "org", "vol_1", ref); err != nil {
 		t.Fatal(err)
 	}
-	took := time.Since(t0)
-	t.Logf("25 segments, 40 ms per GET: %v, %d in flight at most", took, store.maxSeen.Load())
-	if store.maxSeen.Load() < 25 || took > 75*time.Millisecond {
-		t.Fatalf("took %v with %d in flight at most; one wave is ~40 ms with all 25 at once", took, store.maxSeen.Load())
+	t.Logf("25 segments: %d in flight at most, %v", store.maxSeen.Load(), time.Since(t0))
+	if got := store.maxSeen.Load(); got < 25 {
+		t.Fatalf("%d map GETs in flight at most; one wave puts all 25 in flight at once", got)
 	}
 }
