@@ -158,7 +158,7 @@ func (d *metaDisk) put(kind Kind, org string, sha SHA, raw []byte) {
 	over := d.size > d.max
 	d.mu.Unlock()
 	if over {
-		go d.evict()
+		go d.tryEvict()
 	}
 }
 
@@ -173,13 +173,25 @@ func (d *metaDisk) remove(p string, n int64) {
 	}
 }
 
-// evict removes the least recently used files until the cache is at 90% of
-// its bound. One eviction runs at a time; puts meanwhile only add.
-func (d *metaDisk) evict() {
+// tryEvict is evict unless one is running already (a put over the bound
+// starts it; puts meanwhile only add).
+func (d *metaDisk) tryEvict() {
 	if !d.evictMu.TryLock() {
 		return
 	}
 	defer d.evictMu.Unlock()
+	d.evictLocked()
+}
+
+// evict removes the least recently used files until the cache is at 90% of
+// its bound, after any eviction already running.
+func (d *metaDisk) evict() {
+	d.evictMu.Lock()
+	defer d.evictMu.Unlock()
+	d.evictLocked()
+}
+
+func (d *metaDisk) evictLocked() {
 	type file struct {
 		p   string
 		n   int64
