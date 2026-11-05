@@ -50,10 +50,17 @@ export const bauthUser = pgTable('bauth_user', {
 // sessions. So the bytes live here, and bauth_user.image only ever holds a
 // SHORT reference: our `/v1/auth/users/:id/avatar?v=…` URL for uploads, or the
 // provider's https URL for OAuth logins. One row per user; cascades on delete.
+//
+// The bytes themselves sit in object storage when PT_S3_* is configured
+// (s3_key set, data null) and in `data` otherwise, so a self-hosted install
+// with no bucket still has avatars. Rows written before the bucket existed
+// move across on first read (src/avatarStore.ts).
 export const bauthUserAvatar = pgTable('bauth_user_avatar', {
   userId:      text('user_id').primaryKey().references(() => bauthUser.id, { onDelete: 'cascade' }),
   contentType: text('content_type').notNull(),       // e.g. image/jpeg
-  data:        bytea('data').notNull(),               // raw image bytes
+  data:        bytea('data'),                         // raw image bytes; null once in object storage
+  s3Key:       text('s3_key'),                        // object key (prefix applied); null = bytes in `data`
+  s3Bucket:    text('s3_bucket'),                     // bucket holding s3_key: regions have their own
   updatedAt:   timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

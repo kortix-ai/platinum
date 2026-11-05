@@ -21,6 +21,7 @@ import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
+import { AVATAR_REDIRECT_MAX_AGE, avatarObjectUrl, deleteAvatarObject, migrateAvatarRow, putAvatarObject } from '../avatarStore';
 import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
@@ -275,7 +276,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Update the caller's OWN avatar.
   //
-  // The uploaded bytes go into bauth_user_avatar (a side table); bauth_user.image
+  // The uploaded bytes go to object storage, or bauth_user_avatar.data when no
+  // bucket is configured (src/avatarStore.ts); bauth_user.image
   // only ever holds a SHORT reference — our `/v1/auth/users/:id/avatar?v=…` URL
   // here, or a provider https URL for OAuth logins. This split is load-bearing:
   // bauth_user.image is serialised into Better Auth's session-cookie cache, so a
@@ -306,7 +308,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Clear → drop the avatar row and null the reference.
     if (!dataUrl) {
-      await dbGlobal.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
+      const gone = await dbGlobal.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId))
+        .returning({ bucket: bauthUserAvatar.s3Bucket, key: bauthUserAvatar.s3Key });
+      await deleteAvatarObject(gone[0]);
       await dbGlobal.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
       await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
         metadata: { field: 'image', cleared: true } });
@@ -325,12 +329,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [, contentType, base64] = m;
     const bytes = Buffer.from(base64, 'base64');   // stored raw (bytea), not base64
 
-    // Upsert the bytes, then point bauth_user.image at the serving URL with a
-    // cache-busting ?v= so a new upload is fetched immediately (the old URL is
-    // cached hard). The URL is short → cookie-cache safe.
+    // Store the bytes (bucket first, the row as the fallback), upsert the row,
+    // then point bauth_user.image at the serving URL with a cache-busting ?v=
+    // so a new upload is fetched immediately (the old URL is cached hard). The
+    // URL is short → cookie-cache safe. The previous object is deleted only
+    // once the row no longer names it.
+    const [prev] = await dbGlobal.select({ bucket: bauthUserAvatar.s3Bucket, key: bauthUserAvatar.s3Key })
+      .from(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId)).limit(1);
+    const obj = await putAvatarObject(auth.userId, bytes, contentType, now);
+    const stored = obj
+      ? { contentType, data: null, s3Bucket: obj.bucket, s3Key: obj.key, updatedAt: now }
+      : { contentType, data: bytes, s3Bucket: null, s3Key: null, updatedAt: now };
     await dbGlobal.insert(bauthUserAvatar)
-      .values({ userId: auth.userId, contentType, data: bytes, updatedAt: now })
-      .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: bytes, updatedAt: now } });
+      .values({ userId: auth.userId, ...stored })
+      .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: stored });
+    if (prev?.key && (prev.key !== obj?.key || prev.bucket !== obj?.bucket)) await deleteAvatarObject(prev);
     const url = `/v1/auth/users/${auth.userId}/avatar?v=${now.getTime()}`;
     await dbGlobal.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
     await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
@@ -364,6 +377,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [row] = await db.select().from(bauthUserAvatar)
       .where(and(eq(bauthUserAvatar.userId, userId), visible)).limit(1);
     if (!row) return c.json({ error: 'no avatar' }, 404);
+
+    // In the bucket: send the browser there. No ETag on the redirect: a 304
+    // would revive a cached redirect whose signature may have expired, so it
+    // is cached for less than the signed URL lives and then fetched afresh.
+    if (row.s3Key && row.s3Bucket) {
+      const to = await avatarObjectUrl({ bucket: row.s3Bucket, key: row.s3Key });
+      if (!to) return c.json({ error: 'avatar storage unavailable' }, 503);
+      return new Response(null, { status: 302, headers: {
+        location: to, 'cache-control': `private, max-age=${AVATAR_REDIRECT_MAX_AGE}` } });
+    }
+    if (!row.data) return c.json({ error: 'no avatar' }, 404);
+    // Still in the row: answer from it, and move it to the bucket if there is one.
+    void migrateAvatarRow(row);
 
     // ETag derived from updated_at — the same value drives the ?v= cache-buster,
     // so it changes iff the avatar changes. A revalidating client (e.g. a big

@@ -50,6 +50,7 @@ import {
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
+import { deleteUserAvatarObjects } from '../avatarStore';
 import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
@@ -989,6 +990,8 @@ export const auth = betterAuth({
           if (stale.length) await recordAuthInvalidations(tx, stale);
         });
       },
+      // The avatar row cascaded with the user; its object in the bucket did not.
+      afterDelete: async (user) => { await deleteUserAvatarObjects(user.id); },
     },
   },
 

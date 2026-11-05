@@ -61,12 +61,14 @@ export function peerS3Cfg(): S3Cfg | null {
  * header-signed calls with the same key worked. aws4fetch (already a
  * dependency, casGC.ts) encodes per RFC 3986. Imported lazily like there.
  */
-export async function presignObjectUrl(cfg: S3Cfg, key: string, opts: { method: 'GET' | 'PUT'; expiresIn: number }): Promise<string> {
+export async function presignObjectUrl(cfg: S3Cfg, key: string, opts: { method: 'GET' | 'PUT'; expiresIn: number; query?: Record<string, string> }): Promise<string> {
   const { AwsClient } = await import('aws4fetch');
   const aws = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3' });
   const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
   const url = new URL(`${cfg.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(cfg.bucket)}/${enc(key)}`);
   url.searchParams.set('X-Amz-Expires', String(Math.max(1, Math.floor(opts.expiresIn))));
+  // Signed along with the rest, e.g. response-cache-control on a GET.
+  for (const [k, v] of Object.entries(opts.query ?? {})) url.searchParams.set(k, v);
   const signed = await aws.sign(url.toString(), { method: opts.method, aws: { signQuery: true } });
   return signed.url.toString();
 }

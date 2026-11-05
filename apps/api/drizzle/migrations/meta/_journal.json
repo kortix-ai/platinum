@@ -1142,6 +1142,13 @@
       "when": 1793825225510,
       "tag": "0171_vol_durability",
       "breakpoints": true
+    },
+    {
+      "idx": 172,
+      "version": "7",
+      "when": 1793836652910,
+      "tag": "0172_user_avatar_s3",
+      "breakpoints": true
     }
   ]
 }

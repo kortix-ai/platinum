@@ -22,6 +22,8 @@ let updateCalls: any[] = [];     // db.update(...).set(payload)
 let avatarUpserts: any[] = [];   // db.insert(bauth_user_avatar).values(payload)
 let deleteCount = 0;             // db.delete(bauth_user_avatar)
 let selectQueue: any[][] = [];   // successive .limit() resolutions (GET avatar row)
+let deletedRow: any[] = [];      // what db.delete(...).returning() hands back
+let updateReturning: any[] = []; // what db.update(...).where(...).returning() hands back
 
 const selectChain: any = {
   from() { return this; },
@@ -33,7 +35,11 @@ const selectChain: any = {
 mock.module('../db/client', () => {
   const db = {
     select: () => selectChain,
-    update: () => ({ set: (v: any) => { updateCalls.push(v); return { where: async () => undefined }; } }),
+    update: () => ({ set: (v: any) => { updateCalls.push(v); return { where: () => {
+      const p: any = Promise.resolve(undefined);
+      p.returning = async () => updateReturning;
+      return p;
+    } }; } }),
     insert: () => ({ values: (v: any) => {
       // Thenable so both `await db.insert().values()` (other routes) and
       // `db.insert().values().onConflictDoUpdate()` (avatar upsert) work.
@@ -42,13 +48,39 @@ mock.module('../db/client', () => {
       p.onConflictDoUpdate = async () => undefined;
       return p;
     } }),
-    delete: () => ({ where: async () => { deleteCount++; } }),
+    delete: () => ({ where: () => {
+      deleteCount++;
+      const p: any = Promise.resolve(undefined);
+      p.returning = async () => deletedRow;
+      return p;
+    } }),
     execute: async () => [],
   };
   return { db, sql: {}, url: '' };
 });
 
+// ── object storage stub ─────────────────────────────────────────────────────
+// The real s3 module, with the config and the client swapped for a bucket in a
+// Map. presignObjectUrl stays real: it only signs, never calls out.
+const realS3 = await import('../s3');
+const CFG = { bucket: 'b', endpoint: 'https://s3.example.test', access: 'AK', secret: 'SK', region: 'r', prefix: 'local' };
+let bucketOn = false;
+let failWrites = false;
+const objects = new Map<string, { bytes: Buffer; type: string }>();
+const fakeClient = {
+  async write(key: string, bytes: Buffer, opts: { type: string }) {
+    if (failWrites) throw new Error('503 SlowDown');
+    objects.set(key, { bytes: Buffer.from(bytes), type: opts.type });
+  },
+  async delete(key: string) { objects.delete(key); },
+  async list({ prefix }: { prefix: string }) {
+    return { contents: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })), isTruncated: false };
+  },
+};
+mock.module('../s3', () => ({ ...realS3, s3Cfg: () => (bucketOn ? CFG : null), makeClient: () => fakeClient }));
+
 const { authRoute } = await import('./auth');
+const store = await import('../avatarStore');
 
 let currentAuth: any;
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -67,7 +99,10 @@ async function patchProfile(body: unknown, auth: any = USER) {
   return { res, json: (await res.json().catch(() => null)) as any };
 }
 
-beforeEach(() => { updateCalls = []; avatarUpserts = []; deleteCount = 0; selectQueue = []; });
+beforeEach(() => {
+  updateCalls = []; avatarUpserts = []; deleteCount = 0; selectQueue = []; deletedRow = []; updateReturning = [];
+  bucketOn = false; failWrites = false; objects.clear();
+});
 
 const PNG_1PX = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pY7AAAAAElFTkSuQmCC';
 
@@ -216,4 +251,92 @@ test('avatar bytes are stored raw (bytea), and the serve path supports condition
 test('PATCH /profile caps the stored avatar size', () => {
   expect(AUTH_SRC.includes("code: 'image_too_large'")).toBe(true);
   expect(/256\s*\*\s*1024/.test(AUTH_SRC)).toBe(true);
+});
+
+// ── object storage ───────────────────────────────────────────────────────
+
+test('with a bucket: bytes go to the bucket, the row keeps only the key', async () => {
+  bucketOn = true;
+  const { res, json } = await patchProfile({ image: PNG_1PX });
+  expect(res.status).toBe(200);
+  const v = json.image.split('v=')[1];
+  const key = `local/avatars/usr_1/${v}`;
+  expect(objects.get(key)?.type).toBe('image/png');
+  expect(objects.get(key)!.bytes.toString('base64')).toBe(PNG_1PX.split(',')[1]);
+  expect(avatarUpserts[0]).toMatchObject({ userId: 'usr_1', data: null, s3Bucket: 'b', s3Key: key });
+});
+
+test('a re-upload deletes the previous object once the row has moved off it', async () => {
+  bucketOn = true;
+  objects.set('local/avatars/usr_1/1', { bytes: Buffer.from('old'), type: 'image/png' });
+  selectQueue = [[{ bucket: 'b', key: 'local/avatars/usr_1/1' }]];
+  await patchProfile({ image: PNG_1PX });
+  expect(objects.has('local/avatars/usr_1/1')).toBe(false);
+  expect(objects.size).toBe(1);
+});
+
+test('a failed bucket write keeps the bytes in the row instead of failing the save', async () => {
+  bucketOn = true; failWrites = true;
+  const { res } = await patchProfile({ image: PNG_1PX });
+  expect(res.status).toBe(200);
+  expect(Buffer.isBuffer(avatarUpserts[0].data)).toBe(true);
+  expect(avatarUpserts[0].s3Key).toBe(null);
+});
+
+test('clearing deletes the object too', async () => {
+  bucketOn = true;
+  objects.set('local/avatars/usr_1/1', { bytes: Buffer.from('x'), type: 'image/png' });
+  deletedRow = [{ bucket: 'b', key: 'local/avatars/usr_1/1' }];
+  await patchProfile({ image: null });
+  expect(objects.size).toBe(0);
+});
+
+test('a bucket-backed avatar redirects to a signed URL, cached for less than it lives', async () => {
+  bucketOn = true;
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: null, s3Bucket: 'b', s3Key: 'local/avatars/usr_1/1', updatedAt: new Date(1) }]];
+  currentAuth = USER;
+  const res = await app.request('/users/usr_1/avatar');
+  expect(res.status).toBe(302);
+  const to = new URL(res.headers.get('location')!);
+  expect(to.pathname).toBe('/b/local/avatars/usr_1/1');
+  expect(to.searchParams.get('X-Amz-Signature')).toBeTruthy();
+  expect(Number(to.searchParams.get('X-Amz-Expires'))).toBeGreaterThan(store.AVATAR_REDIRECT_MAX_AGE);
+  expect(res.headers.get('cache-control')).toBe(`private, max-age=${store.AVATAR_REDIRECT_MAX_AGE}`);
+  expect(res.headers.get('etag')).toBe(null);
+});
+
+test('a bucket this CP has no credentials for answers 503, not a broken redirect', async () => {
+  bucketOn = true;
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: null, s3Bucket: 'other-region', s3Key: 'k', updatedAt: new Date(1) }]];
+  currentAuth = USER;
+  const res = await app.request('/users/usr_1/avatar');
+  expect(res.status).toBe(503);
+});
+
+test('a row still holding bytes is served from the row and moved to the bucket', async () => {
+  bucketOn = true;
+  const RAW = Buffer.from(PNG_1PX.split(',')[1], 'base64');
+  const row = { userId: 'usr_1', contentType: 'image/png', data: RAW, s3Key: null, updatedAt: new Date(1700000000000) };
+  updateReturning = [{ userId: 'usr_1' }];
+  await store.migrateAvatarRow(row);
+  expect(objects.get('local/avatars/usr_1/1700000000000')!.bytes.equals(RAW)).toBe(true);
+  expect(updateCalls[0]).toEqual({ s3Bucket: 'b', s3Key: 'local/avatars/usr_1/1700000000000', data: null });
+});
+
+test('a migration that loses to a re-upload deletes the object it wrote', async () => {
+  bucketOn = true;
+  const row = { userId: 'usr_1', contentType: 'image/png', data: Buffer.from('old'), s3Key: null, updatedAt: new Date(5) };
+  updateReturning = [];                                    // row changed under us
+  selectQueue = [[{ s3Bucket: 'b', s3Key: 'local/avatars/usr_1/9' }]];  // a newer upload owns the row
+  await store.migrateAvatarRow(row);
+  expect(objects.has('local/avatars/usr_1/5')).toBe(false);
+});
+
+test('deleting the account reaps every object under the user', async () => {
+  bucketOn = true;
+  objects.set('local/avatars/usr_1/1', { bytes: Buffer.from('a'), type: 'image/png' });
+  objects.set('local/avatars/usr_1/2', { bytes: Buffer.from('b'), type: 'image/png' });
+  objects.set('local/avatars/usr_10/1', { bytes: Buffer.from('c'), type: 'image/png' });
+  await store.deleteUserAvatarObjects('usr_1');
+  expect([...objects.keys()]).toEqual(['local/avatars/usr_10/1']);
 });
