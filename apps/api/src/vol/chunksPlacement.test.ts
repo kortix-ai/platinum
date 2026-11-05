@@ -66,21 +66,28 @@ describe('format 2 mount policy', () => {
 
   test('only a writable whole-volume git mount that is not a single writer is explicit-commit', () => {
     const row = { mountPath: '/mnt/x', readOnly: false, subPath: '' };
-    expect(explicitCommitMount(row, 'git', false)).toBe(true);
-    expect(explicitCommitMount(row, 'drive', false)).toBe(false);
-    expect(explicitCommitMount(row, 'git', true)).toBe(false);
-    expect(explicitCommitMount({ ...row, readOnly: true }, 'git', false)).toBe(false);
-    expect(explicitCommitMount({ ...row, subPath: 'a' }, 'git', false)).toBe(false);
-    expect(explicitCommitMount({ ...row, mountPath: '/' }, 'git', false)).toBe(false);
+    expect(explicitCommitMount(row, 'git', false, true)).toBe(true);
+    // A volume that is not a fork (a workspace) keeps chunked commits.
+    expect(explicitCommitMount(row, 'git', false, false)).toBe(false);
+    expect(explicitCommitMount(row, 'git', false)).toBe(false);
+    expect(explicitCommitMount(row, 'drive', false, true)).toBe(false);
+    expect(explicitCommitMount(row, 'git', true, true)).toBe(false);
+    expect(explicitCommitMount({ ...row, readOnly: true }, 'git', false, true)).toBe(false);
+    expect(explicitCommitMount({ ...row, subPath: 'a' }, 'git', false, true)).toBe(false);
+    expect(explicitCommitMount({ ...row, mountPath: '/' }, 'git', false, true)).toBe(false);
   });
 
-  test('the payload of a git-mode f2 mount carries no format; a drive-mode or exclusive one keeps it', () => {
+  test('the payload of a forked git-mode f2 mount carries no format; a non-fork, drive-mode or exclusive one keeps it', () => {
     const base = { id: 'vm_1', orgId: 'org_x', volumeId: 'vol_1', mountPath: '/mnt/x', readOnly: false, subPath: '', generation: 1, baseCommitId: 'vc_1', exclusive: false, required: true } as any;
     const ref = { commitId: 'vc_1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 };
-    expect(volMountPayload(base, ref, 9, 'git', 2).policy.format).toBeUndefined();
-    expect(volMountPayload(base, ref, 9, 'drive', 2).policy.format).toBe(2);
-    expect(volMountPayload({ ...base, exclusive: true }, ref, 9, 'git', 2).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, 9, 'git', 3).policy.format).toBe(3);
+    // fork (sticky disk): whole-block fast path
+    expect(volMountPayload(base, ref, 9, 'git', 2, undefined, true).policy.format).toBeUndefined();
+    // non-fork (workspace): chunked commits
+    expect(volMountPayload(base, ref, 9, 'git', 2).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'git', 2, undefined, false).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'drive', 2, undefined, true).policy.format).toBe(2);
+    expect(volMountPayload({ ...base, exclusive: true }, ref, 9, 'git', 2, undefined, true).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'git', 3, undefined, true).policy.format).toBe(3);
   });
 });
 
