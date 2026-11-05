@@ -122,3 +122,14 @@ test('the root-seed reaper and the host heartbeat never read a whole template or
   expect(beatBody.length).toBeGreaterThan(1000);
   expect(beatBody).not.toMatch(/\b\w+:\s*hosts\.metadata\s*[,}]/);
 });
+
+// loadSbx(c) reads the FULL sandbox row, env_vars included: ~175 KB for a
+// Kortix sandbox (prod 2026-11-05), billed PlanetScale egress on every call.
+// A handler that only needs state or host fields uses loadSbxLite(c) or the
+// narrow by-id reads. Frozen like the budgets above: lower it when you remove
+// one, never raise it without a reason in the PR.
+const LOADSBX_FULL_BUDGET = 19;
+test('api/sandboxes.ts loads the full row (env_vars included) no more often than its frozen budget', () => {
+  const n = (code(readFileSync(join(SRC_ROOT, 'api/sandboxes.ts'), 'utf8')).match(/await loadSbx\(c\)/g) ?? []).length;
+  expect(n).toBe(LOADSBX_FULL_BUDGET);
+});
