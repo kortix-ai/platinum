@@ -342,15 +342,18 @@ func runVoldChild() {
 	// sent rpoTargetS get it the moment this host rolls. 0 turns it off.
 	vold.SetDefaultRpoTargetS(int64(parseEnvInt("PT_VOL_RPO_TARGET_S", int(vold.DefaultRpoTargetS()))))
 	log.Printf("[vold] default RPO target %ds", vold.DefaultRpoTargetS())
+	l1Fixed, l1Derive := volL1Limits()
 	cfg := vold.Config{
-		DataDir:     volDataDir(),
-		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),
-		L1MaxBytes:  volL1Max(),
-		CP:          volCP{},
-		Guest:       volGuest{},
-		Backend:     envOr("PT_VOL_BACKEND", "ublk"),
-		Parallelism: parseEnvInt("PT_VOL_PARALLELISM", 64),
-		Helper:      volHelperPath,
+		DataDir:          volDataDir(),
+		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
+		L1MaxBytes:       l1Fixed,
+		L1MaxFn:          l1Derive,
+		L1EvictPassBytes: l1PassBytes(),
+		CP:               volCP{},
+		Guest:            volGuest{},
+		Backend:          envOr("PT_VOL_BACKEND", "ublk"),
+		Parallelism:      parseEnvInt("PT_VOL_PARALLELISM", 64),
+		Helper:           volHelperPath,
 		Alert: func(err error, tags map[string]string) {
 			where := tags["where"]
 			if where == "" {
@@ -535,21 +538,6 @@ func voldMemoryLimit(env string, memTotal int64) int64 {
 		return 0
 	}
 	return memTotal / voldMemoryShare
-}
-
-// volL1Max is PT_VOL_L1_MAX_BYTES, default derived from the data filesystem's
-// real free space (realdisk.go), never its apparent size.
-func volL1Max() int64 {
-	if v := os.Getenv("PT_VOL_L1_MAX_BYTES"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	total, avail, ok := realDisk(sysDiskProbe, dataRoot)
-	if !ok {
-		return 20 << 30
-	}
-	return l1DefaultMax(total, avail)
 }
 
 // ---- supervisor (in host-agent) ----

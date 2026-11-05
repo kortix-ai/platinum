@@ -29,12 +29,18 @@ type Config struct {
 	DataDir    string // /var/platinum/data/vol (overlays, state)
 	L1Dir      string // /var/platinum/data/vol-blocks
 	L1MaxBytes int64
-	Store      BlockStore
-	Objects    ObjectStore
-	CP         CPClient
-	Guest      Guest // used by background commits
-	L2         L2    // optional; used per mount when policy.l2 is set
-	Index      IndexBuilder
+	// L1MaxFn, when set, derives the L1 limit instead of L1MaxBytes: it is
+	// asked every 30 s, once the start scan has run, with the cache's current
+	// size (first: this is the first answer). Until then the cache is unbounded.
+	L1MaxFn func(l1Bytes int64, first bool) int64
+	// L1EvictPassBytes, when set, caps the bytes one size-triggered eviction frees.
+	L1EvictPassBytes int64
+	Store            BlockStore
+	Objects          ObjectStore
+	CP               CPClient
+	Guest            Guest // used by background commits
+	L2               L2    // optional; used per mount when policy.l2 is set
+	Index            IndexBuilder
 	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
 	// such a mount commits whole blocks, which its volume reads as well.
 	Chunks ChunkWriter
@@ -273,10 +279,15 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	// Blocks a fast-ack commit acknowledged before their S3 PUT are pinned
 	// in L1 before the cache's first eviction can run.
-	l1, err := newL1(cfg.L1Dir, cfg.L1MaxBytes, pendingPins(cfg.DataDir))
+	maxBytes := cfg.L1MaxBytes
+	if cfg.L1MaxFn != nil {
+		maxBytes = 0
+	}
+	l1, err := newL1(cfg.L1Dir, maxBytes, pendingPins(cfg.DataDir))
 	if err != nil {
 		return nil, err
 	}
+	l1.passMax.Store(cfg.L1EvictPassBytes)
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
 		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
@@ -294,6 +305,9 @@ func New(cfg Config) (*Daemon, error) {
 	go d.requeueMetaFlush()
 	d.wb = newWriteBehind(d)
 	go d.mapGCLoop()
+	if cfg.L1MaxFn != nil {
+		go l1.deriveMaxLoop(d.ctx, cfg.L1MaxFn)
+	}
 	return d, nil
 }
 

@@ -22,9 +22,12 @@ import (
 // reading fine (unlink does not affect open fds), and a reader that loses its
 // fd to the fd LRU reopens.
 type L1 struct {
-	dir    string
-	max    int64
-	maxFDs int
+	dir string
+	max atomic.Int64
+	// passMax, when set, caps the bytes one size-triggered eviction frees, so a
+	// cache far over its limit shrinks over several inserts, not one unlink burst.
+	passMax atomic.Int64
+	maxFDs  int
 
 	mu      sync.Mutex
 	entries map[string]*l1Entry
@@ -80,11 +83,12 @@ func newL1(dir string, maxBytes int64, pins [][2]string) (*L1, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	l := &L1{dir: dir, max: maxBytes, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(),
+	l := &L1{dir: dir, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(),
 		flight: map[string]*l1Call{}, pinned: map[string]int{}}
 	for _, p := range pins {
 		l.pinned[l1Key(p[0], p[1])]++
 	}
+	l.max.Store(maxBytes)
 	go l.scan()
 	return l, nil
 }
@@ -122,7 +126,11 @@ func (l *L1) PinnedBytes() int64 {
 }
 
 // Max is the cache's size limit (0: unbounded).
-func (l *L1) Max() int64 { return l.max }
+func (l *L1) Max() int64 { return l.max.Load() }
+
+// SetMax changes the size limit (0: unbounded). Blocks over a lowered limit
+// go at the next size-triggered eviction.
+func (l *L1) SetMax(n int64) { l.max.Store(max(n, 0)) }
 
 // InsertDurable stores a block (or keeps the stored one) and makes it
 // durable across a host crash.
@@ -558,14 +566,19 @@ func (l *L1) Demote(org string, shas []Sha) int {
 var demotedMtime = time.Unix(1, 0)
 
 func (l *L1) maybeEvict() {
-	if l.max <= 0 {
+	limit := l.max.Load()
+	if limit <= 0 {
 		return
 	}
 	l.mu.Lock()
-	over := l.bytes > l.max
+	cur := l.bytes
 	l.mu.Unlock()
-	if over {
-		l.EvictTo(l.max * 9 / 10)
+	if cur > limit {
+		target := limit * 9 / 10
+		if p := l.passMax.Load(); p > 0 {
+			target = max(target, cur-p)
+		}
+		l.EvictTo(target)
 	}
 }
 
@@ -588,6 +601,35 @@ func (l *L1) EvictTo(target int64) int64 {
 	l.mu.Unlock()
 	l.Evictions.Add(l.unlinkVictims(victims))
 	return freed
+}
+
+// l1MaxInterval is how often a derived limit is re-derived.
+const l1MaxInterval = 30 * time.Second
+
+// deriveMaxLoop keeps a limit derived from the disk current: once the start
+// scan has indexed what the cache holds (until then it is unbounded, so the
+// scan's own inserts evict nothing), it sets fn's answer every interval.
+// first is true for the first answer.
+func (l *L1) deriveMaxLoop(ctx context.Context, fn func(l1Bytes int64, first bool) int64) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	first, next := true, time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !l.scanned.Load() || time.Now().Before(next) {
+			continue
+		}
+		if n := fn(l.Bytes(), first); n > 0 {
+			l.SetMax(n)
+			l.maybeEvict()
+			first = false
+		}
+		next = time.Now().Add(l1MaxInterval)
+	}
 }
 
 // writeFileSynced replaces p atomically and durably across a host crash:

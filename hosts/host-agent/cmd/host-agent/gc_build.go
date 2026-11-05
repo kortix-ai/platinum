@@ -387,7 +387,7 @@ func podmanGraphRoot() string {
 func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
 	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
 	// to a guest. Min over the loop image's host filesystem too (realdisk.go).
-	total, avail, ok := realDisk(sysDiskProbe, dataRoot)
+	total, avail, ok := dataDiskReal()
 	if !ok {
 		return 0, 0, false
 	}
@@ -434,15 +434,10 @@ func shouldYieldRootfulCache(freePct int64) bool {
 // (== the data disk, since PT_BUILD_TMP lives under dataRoot) drops below the
 // low-water mark. Called from the hourly GC loop.
 func checkBuildDiskHeadroom() {
-	var st syscall.Statfs_t
 	// Stat the data root (the build scratch parent lives under it). Statfs on the
 	// parent is fine even if build-tmp/ doesn't exist yet.
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
-		return
-	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	avail := int64(st.Bavail) * int64(st.Bsize)
-	if total <= 0 {
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		return
 	}
 	freePct := avail * 100 / total

@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -77,13 +79,61 @@ func realDisk(p diskProbe, path string) (total, avail int64, ok bool) {
 	return total, avail, true
 }
 
+// dataDiskReal is the one measurement of the data disk every guard uses.
+func dataDiskReal() (total, avail int64, ok bool) { return realDisk(sysDiskProbe, dataRoot) }
+
 // l1MinBytes keeps a nearly full disk from yielding 0, which means unbounded.
 const l1MinBytes = 1 << 30
 
-// l1DefaultMax is the block cache limit when none is configured: a fifth of
-// the real capacity, and never more than half of what is really free.
-func l1DefaultMax(total, avail int64) int64 {
-	return max64(min64(total/5, avail/2), l1MinBytes)
+// l1DeriveMax is the block cache limit when none is configured: the cache may
+// grow by half of the real free space above the data-disk reserve, up to a
+// fifth of the real capacity.
+//
+//   - first (the first answer after start): never below what the cache holds,
+//     so a deploy evicts nothing it did not before.
+//   - later: never below the previous limit. A disk that is only tight for a
+//     moment does not shrink the cache; shrinking under pressure belongs to
+//     the pressure valve and volYieldToLine. Only the capacity share
+//     (total/5) can lower it.
+//   - never 0, which means unbounded.
+func l1DeriveMax(total, avail, l1Bytes, prev int64, first bool) int64 {
+	ceiling := total / 5
+	if first {
+		ceiling = max64(ceiling, l1Bytes)
+	}
+	c := l1Bytes + max64(avail-dataDiskReserveBytes(total), 0)/2
+	c = max64(c, prev)
+	return max64(min64(c, ceiling), l1MinBytes)
+}
+
+// l1PassBytes bounds one size-triggered L1 eviction, like the pressure valve's pass.
+func l1PassBytes() int64 {
+	total, _, ok := dataDiskReal()
+	if !ok {
+		return 8 << 30
+	}
+	return evictPassMaxBytes(total)
+}
+
+var l1DerivedMax atomic.Int64
+
+// volL1Limits is the daemon's L1 configuration: PT_VOL_L1_MAX_BYTES when set,
+// else a limit re-derived from the real disk (l1DeriveMax) as the daemon asks.
+func volL1Limits() (fixed int64, derive func(l1Bytes int64, first bool) int64) {
+	if v := os.Getenv("PT_VOL_L1_MAX_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n, nil
+		}
+	}
+	return 0, func(l1Bytes int64, first bool) int64 {
+		total, avail, ok := dataDiskReal()
+		if !ok {
+			return 20 << 30
+		}
+		n := l1DeriveMax(total, avail, l1Bytes, l1DerivedMax.Load(), first)
+		l1DerivedMax.Store(n)
+		return n
+	}
 }
 
 // The package tests shadow the builtins min and max with int-only versions.

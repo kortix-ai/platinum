@@ -53,18 +53,24 @@ func TestRealDiskPlainAndUnmeasurable(t *testing.T) {
 	}
 }
 
-func TestL1DefaultMax(t *testing.T) {
+func TestL1DeriveMax(t *testing.T) {
+	// 1000 GB disk: reserve is 6% = 60 GB.
 	cases := []struct {
-		name         string
-		total, avail int64
-		want         int64
+		name                   string
+		total, avail, l1, prev int64
+		first                  bool
+		want                   int64
 	}{
-		{"healthy disk: a fifth of capacity", 1000 * gb, 900 * gb, 200 * gb},
-		{"sparse image on a full SSD: half of real free", 7000 * gb, 100 * gb, 50 * gb},
-		{"nearly full: floor, never 0 (unbounded)", 1000 * gb, 0, l1MinBytes},
+		{"headroom grows the cache by half of free above the reserve", 1000 * gb, 200 * gb, 20 * gb, 0, true, 90 * gb},
+		{"capped at a fifth of capacity", 1000 * gb, 900 * gb, 100 * gb, 0, false, 200 * gb},
+		{"first answer never below what the cache holds", 1000 * gb, 100 * gb, 459 * gb, 0, true, 459 * gb},
+		{"first answer over the capacity share keeps the cache whole", 1000 * gb, 0, 459 * gb, 0, true, 459 * gb},
+		{"a transiently tight disk keeps the previous limit", 1000 * gb, 10 * gb, 100 * gb, 150 * gb, false, 150 * gb},
+		{"only the capacity share lowers it", 1000 * gb, 500 * gb, 300 * gb, 350 * gb, false, 200 * gb},
+		{"never 0 (unbounded)", 1000 * gb, 0, 0, 0, false, l1MinBytes},
 	}
 	for _, c := range cases {
-		if got := l1DefaultMax(c.total, c.avail); got != c.want {
+		if got := l1DeriveMax(c.total, c.avail, c.l1, c.prev, c.first); got != c.want {
 			t.Errorf("%s: got %d GB, want %d GB", c.name, got/gb, c.want/gb)
 		}
 	}
