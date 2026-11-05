@@ -2384,8 +2384,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}
 	// How fast this mount's cuts drain: what the backpressure projects the
-	// unsaved age with (backpressure.go rpoRate).
-	m.noteDrain(e.bm.setUnits.Load()*UnitSize, tWave)
+	// unsaved age with (backpressure.go rpoRate). The upload's rate only: a
+	// chunked commit builds its index before it uploads, a cost per commit
+	// that slowing the writer cannot shorten (main2 2026-11-05: ~35 s of
+	// index on every commit read as a 14 MB/s drain).
+	m.noteDrain(e.bm.setUnits.Load()*UnitSize, uploadTime(chunked, tWave, tIndex))
 	// The image and its segments are this host's own from now on.
 	_ = writeFile(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON)
 	for _, b := range bodies {
