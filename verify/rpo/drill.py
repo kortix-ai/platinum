@@ -52,6 +52,7 @@ import urllib.request
 EVIDENCE = {"checks": {}}
 WORKLOAD = "storm"
 TEMPLATE = "pt-experience-4"
+WORKLOAD, BIG_FILES, BIG_PREFILL_S = "storm", 4_000_000, 1800
 
 
 def check(name, ok, **facts):
@@ -341,6 +342,45 @@ du -sh /work/rpo-storm/suna/node_modules /work/rpo-storm/wt-1/node_modules /work
 log all done
 '''
 
+# A /work the size of main2's (millions of files) under pnpm churn: the shape
+# whose saves were index-bound on prod (2026-11-04, 4.7M files). FILES small
+# files fan out over 1000 dirs first, then the suna install loops into fresh
+# worktrees (each a new node_modules) until SECS have passed.
+BIGTREE = r"""
+set -u
+mkdir -p /work/.rpo
+log() { echo "$(date -u +%FT%T.%3NZ) $*" >> /work/.rpo/storm.log; }
+log "prefill start files=$FILES"
+python3 - <<'P'
+import os
+n = int(os.environ["FILES"]); root = "/work/rpo-big"
+os.makedirs(root, exist_ok=True)
+per = max(1, n // 1000)
+for d in range(1000):
+    dp = f"{root}/d{d:03d}"
+    os.makedirs(dp, exist_ok=True)
+    for i in range(per):
+        fd = os.open(f"{dp}/f{i:05d}", os.O_WRONLY | os.O_CREAT, 0o644)
+        os.write(fd, b"x"); os.close(fd)
+P
+log "prefill done $(df -i /work | tail -1 | tr -s ' ' | cut -d' ' -f3) inodes"
+sync
+log "settle"; sleep "${SETTLE:-120}"
+export PNPM_STORE_DIR=/work/.cache/pnpm-store npm_config_store_dir=/work/.cache/pnpm-store COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+command -v pnpm >/dev/null || npm i -g pnpm@9 >/dev/null 2>&1
+mkdir -p /work/rpo-storm; cd /work/rpo-storm
+log "churn start"
+[ -d suna ] || git clone -q --depth 1 https://github.com/kortix-ai/suna.git suna >/work/rpo-storm/clone.out 2>&1
+end=$(( $(date +%s) + SECS )); i=0
+while [ "$(date +%s)" -lt "$end" ] && [ ! -e /work/rpo-churn.stop ]; do
+  i=$((i+1)); w=/work/rpo-storm/wt-$((i % 3))
+  git -C suna worktree remove --force "$w" >/dev/null 2>&1; rm -rf "$w"
+  git -C suna worktree add -q -f -b "rpo-wt-$i" "$w" >/dev/null 2>&1
+  log "install $i start"; (cd "$w" && pnpm install --frozen-lockfile --ignore-scripts >/work/rpo-storm/install.out 2>&1); log "install $i done $? $(df -i /work | tail -1 | tr -s ' ' | cut -d' ' -f3) inodes"
+done
+log all done
+"""
+
 WRITER = r'''
 python3 - <<'P'
 import os, time
@@ -411,8 +451,13 @@ def read_at(api, volume_id, commit_id, path):
 def storm(api, sid, target, secs, rounds=3):
     poll = Poller(api, sid)
     poll.start()
-    script = SUNA if WORKLOAD == "suna" else STORM
-    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", script, env={"ROUNDS": str(rounds), "WT": "2"})
+    script = {"suna": SUNA, "bigtree": BIGTREE}.get(WORKLOAD, STORM)
+    env = {"ROUNDS": str(rounds), "WT": "2"}
+    if WORKLOAD == "bigtree":
+        # The prefill and its settle run before the churn; the window covers both.
+        env.update({"FILES": str(BIG_FILES), "SECS": str(secs), "SETTLE": "120"})
+        secs += BIG_PREFILL_S
+    ok = detach(api, sid, "probe", PROBE, env={"SECS": str(secs)}) and detach(api, sid, "storm", script, env=env)
     check("storm_started", ok)
     t0 = time.time()
     done = False
@@ -558,7 +603,9 @@ def main():
     ap.add_argument("--storm-secs", type=int, default=1500)
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--storm-rounds", type=int, default=3)
-    ap.add_argument("--workload", choices=["storm", "suna"], default="storm", help="suna: a suna monorepo install into fresh worktrees while other agents work")
+    ap.add_argument("--workload", choices=["storm", "suna", "bigtree"], default="storm", help="suna: a suna monorepo install into fresh worktrees while other agents work; bigtree: --files small files on /work first, then pnpm installs into fresh worktrees for --storm-secs")
+    ap.add_argument("--files", type=int, default=4_000_000, help="bigtree: files made on /work before the churn")
+    ap.add_argument("--prefill-secs", type=int, default=1800, help="bigtree: time allowed for the prefill and its settle, on top of --storm-secs")
     ap.add_argument("--fault", choices=["", "ch_kill", "host_agent_restart"], default="")
     ap.add_argument("--ssh-hosts", default="", help="hosts to find the box's host among (--fault)")
     ap.add_argument("--cpu", type=int, default=4)
@@ -569,8 +616,8 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--allow-prod", action="store_true", help="the founder approved throwaway e2e boxes on production: no --fault there")
     a = ap.parse_args()
-    global WORKLOAD
-    WORKLOAD = a.workload
+    global WORKLOAD, BIG_FILES, BIG_PREFILL_S
+    WORKLOAD, BIG_FILES, BIG_PREFILL_S = a.workload, a.files, a.prefill_secs
     prod = a.api.split("//")[-1].rstrip("/") == "api.platinum.dev"
     if prod and not a.allow_prod:
         raise SystemExit("production needs --allow-prod")
