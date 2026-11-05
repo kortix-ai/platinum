@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,6 +136,52 @@ func TestPtGuardIsolatesAndThrottles(t *testing.T) {
 	ev := readFile(t, root, "run/pt/events")
 	if !strings.Contains(ev, "slowed writes of the box's work to 160 MB/s") || !strings.Contains(ev, "Top writer: node (pid 77)") {
 		t.Errorf("events %q", ev)
+	}
+}
+
+// pt-control's memory.min follows what the group uses (plus 64 MiB),
+// between the floor and the smaller of 1 GiB and 1/16 of RAM, and its swap is
+// off: the control path's pages are never reclaimed under memory pressure.
+func TestPtGuardControlMemoryFollowsUse(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name          string
+		current, memK int64
+		want          string
+	}{
+		{"use plus headroom", 500 << 20, 66700008, "591396864"},
+		{"capped at 1 GiB", 2 << 30, 66700008, "1073741824"},
+		{"capped at a sixteenth of a small guest", 500 << 20, 4194304, "268435456"},
+		{"never under the floor", 10 << 20, 66700008, "268435456"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			cg := "sys/fs/cgroup/"
+			writeFile(t, root, cg+"cgroup.subtree_control", "")
+			writeFile(t, root, cg+"cgroup.procs", "1\n")
+			writeFile(t, root, "proc/1/comm", "pt-init\n")
+			writeFile(t, root, "proc/uptime", "123.45 1.0\n")
+			writeFile(t, root, "proc/pressure/io", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\n", c.memK))
+			writeFile(t, root, "run/pt/.keep", "")
+			for _, g := range []string{"pt-control", "pt-work"} {
+				writeFile(t, root, cg+g+"/cgroup.procs", "")
+			}
+			writeFile(t, root, cg+"pt-control/memory.current", fmt.Sprintf("%d\n", c.current))
+			cmd := exec.Command("sh", "pt-guard.sh")
+			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("guard: %v\n%s", err, out)
+			}
+			if got := readFile(t, root, cg+"pt-control/memory.min"); got != c.want {
+				t.Errorf("memory.min %s, want %s", got, c.want)
+			}
+			if got := readFile(t, root, cg+"pt-control/memory.swap.max"); got != "0" {
+				t.Errorf("memory.swap.max %q, want 0", got)
+			}
+		})
 	}
 }
 

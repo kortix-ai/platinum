@@ -25,7 +25,8 @@
 # Tunables (environment, or /run/pt/guard.conf as KEY=value lines):
 # PT_GUARD_FULL_ON PT_GUARD_ON_SECS PT_GUARD_FULL_OFF PT_GUARD_OFF_SECS
 # PT_GUARD_THROTTLE_PCT PT_GUARD_DISK_BPS PT_GUARD_KILL_PCT PT_GUARD_KILL_SECS
-# PT_GUARD_CONTROL_MIN (memory.min bytes of pt-control).
+# PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
+# PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
 # PT_GUARD_ROOT prefixes every path (tests run it on a fake root).
 
 R=${PT_GUARD_ROOT:-}
@@ -46,6 +47,7 @@ DISK_BPS=${PT_GUARD_DISK_BPS:-200000000}
 KILL_PCT=${PT_GUARD_KILL_PCT:-80}
 KILL_SECS=${PT_GUARD_KILL_SECS:-180}
 CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-268435456}
+CONTROL_MAX=${PT_GUARD_CONTROL_MAX:-}
 ONCE=${PT_GUARD_ONCE:-}
 
 now() { read -r up _ < "$R/proc/uptime"; echo "${up%.*}"; }
@@ -81,7 +83,37 @@ setup() {
 	echo 1000 > "$CG/pt-control/cpu.weight" 2>/dev/null
 	echo 100 > "$CG/pt-work/cpu.weight" 2>/dev/null
 	echo "$CONTROL_MIN" > "$CG/pt-control/memory.min" 2>/dev/null
+	# Never swapped (where the guest has swap at all): the control path's
+	# pages stay in RAM.
+	echo 0 > "$CG/pt-control/memory.swap.max" 2>/dev/null
 	echo $$ > "$CG/pt-control/cgroup.procs" 2>/dev/null
+	if [ -z "$CONTROL_MAX" ]; then
+		CONTROL_MAX=1073741824
+		[ -r "$R/proc/meminfo" ] && while read -r k v _; do
+			[ "$k" = MemTotal: ] && [ $((v * 1024 / 16)) -lt "$CONTROL_MAX" ] && CONTROL_MAX=$((v * 1024 / 16))
+		done < "$R/proc/meminfo"
+		[ "$CONTROL_MAX" -lt "$CONTROL_MIN" ] && CONTROL_MAX=$CONTROL_MIN
+	fi
+	return 0
+}
+
+# follow_min: pt-control's memory.min follows what the group uses, plus
+# 64 MiB, between CONTROL_MIN and CONTROL_MAX. A fixed floor left the agent's
+# and ptxp's file pages (their binaries) past it reclaimable under memory
+# pressure (main2 2026-11-05: 458 MB used against 256 MB protected), and a
+# page read back from a stalled disk stalls the exec it serves.
+follow_min() {
+	cur=
+	read -r cur 2>/dev/null < "$CG/pt-control/memory.current" || return 0
+	want=$((cur + 67108864))
+	[ "$want" -lt "$CONTROL_MIN" ] && want=$CONTROL_MIN
+	[ "$want" -gt "$CONTROL_MAX" ] && want=$CONTROL_MAX
+	have=
+	read -r have 2>/dev/null < "$CG/pt-control/memory.min"
+	# Only a change of more than 16 MiB is written: the value is not churned.
+	d=$((want - ${have:-0}))
+	[ "$d" -lt 0 ] && d=$((-d))
+	[ "$d" -gt 16777216 ] && echo "$want" > "$CG/pt-control/memory.min" 2>/dev/null
 	return 0
 }
 
@@ -148,11 +180,13 @@ mb() { echo "$(($1 / 1000000)) MB/s"; }
 
 setup || { echo "pt-guard: no cgroup v2 here; nothing to do" >&2; exit 0; }
 echo $$ > "$G/guard.pid"
-on=0 off=0 hot=0 capped=
+on=0 off=0 hot=0 capped= tick=0
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
 	move_from "$CG/pt-control"
+	[ $((tick % 10)) = 0 ] && follow_min
+	tick=$((tick + 1))
 	f=$(io_full)
 	if [ "$f" -ge "$FULL_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
 	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ]; then
