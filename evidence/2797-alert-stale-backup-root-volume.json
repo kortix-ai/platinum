@@ -12,7 +12,7 @@
    "after": 2.95,
    "n": 1,
    "where": "prod",
-   "window": "2026-11-05T06:55Z/2026-11-05T07:15Z",
+   "window": "2026-11-05T06:50Z/2026-11-05T07:00Z",
    "source": "EXPLAIN (ANALYZE, BUFFERS) on the EU prod DB: main's query 3,869 ms (12,687 ms on a busier run); predicate + OFFSET 0 fence 2.95 ms"
   },
   {
@@ -22,7 +22,7 @@
    "after": 0,
    "n": 1,
    "where": "prod",
-   "window": "2026-11-05T06:55Z/2026-11-05T07:15Z",
+   "window": "2026-11-05T06:50Z/2026-11-05T07:00Z",
    "source": "EXPLAIN BUFFERS: read=18,573 (host_commands via host_commands_sbx_idx, 27,569 rows removed by filter) -> hit=408 read=0, lateral never executed"
   },
   {
@@ -32,7 +32,7 @@
    "after": 0,
    "n": 1,
    "where": "prod",
-   "window": "2026-11-05T06:55Z/2026-11-05T07:15Z",
+   "window": "2026-11-05T06:50Z/2026-11-05T07:00Z",
    "source": "the only one, sbx_01M5YXAZ98X6T6CCH1PQ1D4N5Q (org ...9SXKPT), has a live root volume mount; backup_stale re-paged at 04:08, 05:09, 06:09"
   }
  ],
