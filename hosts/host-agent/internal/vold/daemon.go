@@ -878,7 +878,6 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 
 func (d *Daemon) newMount(dir string) *Mount {
 	m := &Mount{d: d, dir: dir, flushCh: make(chan struct{}, 1), commitCh: make(chan *commitWaiter, 16)}
-	m.ra.last = -2
 	return m
 }
 

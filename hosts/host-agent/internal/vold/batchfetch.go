@@ -41,7 +41,7 @@ type RecipeWarmer interface {
 
 // batchBlocks is how many blocks one batch reads: a demand read that joins
 // the batch waits for its chunk ranges, so it stays small.
-const batchBlocks = 8
+var batchBlocks = envInt("VOLD_RA_BATCH_BLOCKS", 8)
 
 // recipeWarmParallel is how many recipes one mount's prefetch reads at once,
 // and recipeWarmSlots how many images' prefetches run on the host at once.
@@ -120,35 +120,30 @@ func (d *Daemon) ensureBatch(ctx context.Context, bb BlockBatcher, org string, s
 // blocks are read in batches, each batch on a readahead slot of its own and
 // all of them at once, so the window is in flight as deep as the one-block
 // prefetch had it. A batch that finds no free slot is dropped, as a block
-// was.
-func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) {
-	var want []Sha
+// was. It returns how many of the leading shas it dealt with (scheduled, or
+// already in L1), so a caller can ask again for the rest.
+func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) int {
+	var group []Sha
 	seen := map[Sha]bool{}
-	for _, s := range shas {
-		if !s.IsZero() && !seen[s] && !d.l1.Has(org, s.String()) {
-			seen[s] = true
-			want = append(want, s)
-		}
-	}
-	for len(want) > 0 {
-		n := min(batchBlocks, len(want))
-		group := want[:n]
-		want = want[n:]
+	first := 0 // index in shas of group's first block
+	launch := func() bool {
 		if !d.l1.admits() {
-			return
+			return false
 		}
 		select {
 		case d.raSem <- struct{}{}:
 		default:
-			return
+			return false
 		}
+		g := group
+		group = nil
 		go func() {
 			defer func() { <-d.raSem }()
 			if d.ctx.Err() != nil {
 				return
 			}
 			_ = safely(func() error {
-				d.ensureBatch(d.ctx, bb, org, group, func(c context.Context, h string) ([]byte, error) {
+				d.ensureBatch(d.ctx, bb, org, g, func(c context.Context, h string) ([]byte, error) {
 					b, err := d.fetch(c, org, h, false)
 					if errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 						// A fast-acked block is on the L2 before it is in S3.
@@ -159,7 +154,25 @@ func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) {
 				return nil
 			})
 		}()
+		return true
 	}
+	for i, s := range shas {
+		if s.IsZero() || seen[s] || d.l1.Has(org, s.String()) {
+			continue
+		}
+		seen[s] = true
+		if len(group) == 0 {
+			first = i
+		}
+		group = append(group, s)
+		if len(group) == int(batchBlocks) && !launch() {
+			return first
+		}
+	}
+	if len(group) > 0 && !launch() {
+		return first
+	}
+	return len(shas)
 }
 
 // recipeWarmBlocks bounds how many blocks of an image one mount open
