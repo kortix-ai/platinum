@@ -52,7 +52,7 @@ async function reaped(o: {
        SET error_message = ${o.err ?? REAPED},
            backup_state  = ${bk},
            backup_s3_key = ${bk ? `prod/backups/${id}.tar.zst` : null},
-           last_backup_at = ${bk === 'completed' ? pg!`now() - make_interval(mins => ${o.backupMin ?? 20})` : null},
+           last_backup_at = ${bk ? pg!`now() - make_interval(mins => ${o.backupMin ?? 20})` : null},
            backup_interval_min = ${o.intervalMin ?? 60},
            stopped_at = now() - make_interval(mins => ${o.stoppedMin ?? 5}),
            metadata = ${o.restoredAgo == null ? null
@@ -121,16 +121,18 @@ describe('what gets auto-restored', () => {
     const id = await reaped({ intervalMin: 0, backupMin: 5000 });
     expect(await eligible()).toContain(id);
   });
+
+  dbTest('a newer backup attempt in flight does not hide the completed one', async () => {
+    // backup_s3_key and last_backup_at are written only by a completed backup;
+    // backup_state 'pending' is the NEXT attempt, claimed before the reap.
+    const id = await reaped({ backup: 'pending' });
+    expect(await eligible()).toContain(id);
+  });
 });
 
 describe('what must never be auto-restored', () => {
   dbTest('no backup at all — nothing to restore from', async () => {
     const id = await reaped({ backup: null });
-    expect(await eligible()).not.toContain(id);
-  });
-
-  dbTest('a half-written backup is not restorable', async () => {
-    const id = await reaped({ backup: 'pending' });
     expect(await eligible()).not.toContain(id);
   });
 

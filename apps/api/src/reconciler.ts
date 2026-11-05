@@ -976,7 +976,7 @@ const PAST_PURGE_DAYS = sql`(
 
 /** Past retention: past 30 days, and past 90 when the exemption covers the row.
  *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
- *  half-written backup or snap ref, and the old CASE sent a NULL to its ELSE
+ *  half-written snap ref, and the old CASE sent a NULL to its ELSE
  *  (30 days). Plain NOT would hold those rows to 90 days. */
 const PURGE_ELIGIBLE = sql`(
   ${PAST_PURGE_DAYS}
@@ -4171,7 +4171,8 @@ export async function restorePhantomReaped(): Promise<void> {
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
-       AND s.backup_state = 'completed'
+       -- The key alone: it is written only by a completed backup, while
+       -- backup_state is the latest attempt's (destruction.ts).
        AND s.backup_s3_key IS NOT NULL
        AND s.last_backup_at IS NOT NULL
        -- The marks that mean "we freed the resource on suspicion" — one shared
