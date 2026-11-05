@@ -3053,16 +3053,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     // Upload time (the body read) is logged apart from the handler's own, so the
     // access log's duration is not read as control-plane work.
-    const { readCommitBody } = await import('../vol/commitBody');
+    const { readCommitBody, logCommitBody } = await import('../vol/commitBody');
     const body = await readCommitBody(c.req.raw);
     if (!body.ok) {
-      console.log(`[vol] commit body host=${id} refused ${body.status} wire=${body.wireBytes}B enc=${body.encoding} read=${body.readMs}ms`);
+      logCommitBody(id, body, 0, body.status);
       return c.json({ error: body.error, code: 'invalid_body' }, body.status);
     }
     const t0 = performance.now();
-    const r = await hostSubmitCommit(id, body.json);
-    console.log(`[vol] commit body host=${id} wire=${body.wireBytes}B raw=${body.rawBytes}B enc=${body.encoding} read=${body.readMs}ms handle=${Math.round(performance.now() - t0)}ms status=${r.status}`);
-    return c.json(r.body, r.status as any);
+    let status = 500;
+    try {
+      const r = await hostSubmitCommit(id, body.json);
+      status = r.status;
+      return c.json(r.body, r.status as any);
+    } finally {
+      logCommitBody(id, body, Math.round(performance.now() - t0), status);
+    }
   })
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');

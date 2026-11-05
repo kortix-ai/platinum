@@ -25,6 +25,7 @@ type zstdCP struct {
 	got  [][]byte
 	wire []int
 	old  bool
+	bad  bool // a genuine bad request, whatever the encoding
 }
 
 func (c *zstdCP) handler(t *testing.T) http.HandlerFunc {
@@ -36,9 +37,13 @@ func (c *zstdCP) handler(t *testing.T) http.HandlerFunc {
 		enc := r.Header.Get("Content-Encoding")
 		c.encs = append(c.encs, enc)
 		c.wire = append(c.wire, len(b))
+		if c.bad {
+			http.Error(w, `{"error":"volumeId: Required","code":"bad_request"}`, http.StatusBadRequest)
+			return
+		}
 		if enc == "zstd" {
 			if c.old {
-				http.Error(w, `{"error":"invalid commit body"}`, http.StatusBadRequest)
+				http.Error(w, `{"error":": Expected object, received null","code":"bad_request"}`, http.StatusBadRequest)
 				return
 			}
 			var err error
@@ -136,5 +141,15 @@ func TestZstdRefusedByAnOldControlPlaneIsSentPlain(t *testing.T) {
 	_ = json.NewEncoder(&plain).Encode(r)
 	if !bytes.Equal(c.got[0], plain.Bytes()) {
 		t.Fatal("the plain retry differs from the original body")
+	}
+}
+
+func TestAGenuineBadRequestIsNotSentAgain(t *testing.T) {
+	c := &zstdCP{bad: true}
+	if err := postCommit(t, c, aCommit(true)); err == nil {
+		t.Fatal("a 400 for a bad request must reach the caller")
+	}
+	if len(c.encs) != 1 {
+		t.Fatalf("a genuine 400 was sent %d times: %v", len(c.encs), c.encs)
 	}
 }

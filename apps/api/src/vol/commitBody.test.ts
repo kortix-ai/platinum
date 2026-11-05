@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { constants, gzipSync, zstdCompressSync as zstdSync } from 'node:zlib';
-import { readCommitBody } from './commitBody';
+import { COMMIT_BODY_MAX_DECODED_BYTES, logCommitBody, readCommitBody } from './commitBody';
 
 // What a small save carries: two 128 KiB map segments, mostly zeros, base64 in JSON.
 const seg = (n: number) => { const b = Buffer.alloc(128 << 10); for (let i = 0; i < b.length; i += 4096) b[i] = n + (i >> 12); return b; };
@@ -76,8 +76,31 @@ test('the size cap applies after decompression (zip bomb)', async () => {
   expect((await post(bomb, 'zstd', `?cap=${16 << 20}`)).status).toBe(400);
 });
 
-test('a plain body over the cap is a 413', async () => {
-  expect((await post(plain, undefined, '?cap=1000')).status).toBe(413);
+test('the default cap fits the biggest commit the schema allows, and stays under the 128 MiB request limit', async () => {
+  const biggest = 64 * (Math.ceil((1 << 20) / 3) * 4 + 4 + 256) + 2 * 65_536 * 67;
+  expect(COMMIT_BODY_MAX_DECODED_BYTES).toBeGreaterThan(biggest);
+  expect(COMMIT_BODY_MAX_DECODED_BYTES).toBeLessThan(128 << 20);
+  expect((await post(zstdCompressSync(Buffer.alloc(COMMIT_BODY_MAX_DECODED_BYTES + 1)), 'zstd')).status).toBe(413);
+});
+
+test('the commit log line: refusals and anomalies always, a quiet 200 only when sampled', () => {
+  const lines: string[] = [];
+  const orig = console.log;
+  console.log = (m: string) => { lines.push(m); };
+  try {
+    const ok = { ok: true as const, json: {}, wireBytes: 900, rawBytes: 350_000, encoding: 'zstd' as const, readMs: 3 };
+    logCommitBody('h', ok, 40, 200, 0.5);
+    expect(lines).toHaveLength(0);
+    logCommitBody('h', ok, 40, 200, 0.001);
+    logCommitBody('h', ok, 40, 503, 0.5);
+    logCommitBody('h', ok, 1500, 200, 0.5);
+    logCommitBody('h', { ...ok, readMs: 2000 }, 40, 200, 0.5);
+    logCommitBody('h', { ...ok, wireBytes: 2 << 20 }, 40, 200, 0.5);
+    logCommitBody('h', { ok: false, status: 400, error: 'x', wireBytes: 5, encoding: 'zstd', readMs: 1 }, 0, 400, 0.5);
+    expect(lines).toHaveLength(6);
+    expect(lines[5]).toContain('refused');
+    expect(lines[0]).toContain('wire=900B raw=350000B enc=zstd read=3ms handle=40ms status=200');
+  } finally { console.log = orig; }
 });
 
 test('an encoding this control plane does not decode is a 415', async () => {

@@ -71,13 +71,25 @@ func volPostEnc(ctx context.Context, path string, body, out any, timeout time.Du
 	for {
 		err := volSend(ctx, path, wire, enc, idem, out, timeout)
 		var he *httpStatusError
-		if enc != "" && errors.As(err, &he) && (he.status == http.StatusBadRequest || he.status == http.StatusUnsupportedMediaType) {
-			log.Printf("[host-agent] vol %s: control plane refused a zstd body (%d); sending it plain", path, he.status)
+		if enc != "" && errors.As(err, &he) && zstdNotSupported(he) {
+			if vold.SetCPRefusesZstd() {
+				log.Printf("[host-agent] vol %s: control plane does not take a zstd body (%d); sending commits plain until a policy says it does", path, he.status)
+			}
 			wire, enc = plain, ""
 			continue
 		}
 		return err
 	}
+}
+
+// zstdNotSupported is a refusal that means the control plane cannot read a
+// zstd body, as opposed to one that found the request itself wrong: 415, or
+// the 400 a control plane without the encoding answers, which parsed the
+// compressed bytes as JSON and so saw a null body ("Expected object, received
+// null", vol/hostApi.ts fail). A genuine bad request is never sent again.
+func zstdNotSupported(e *httpStatusError) bool {
+	return e.status == http.StatusUnsupportedMediaType ||
+		(e.status == http.StatusBadRequest && strings.Contains(e.body, "received null"))
 }
 
 func volSend(ctx context.Context, path string, wire []byte, enc, idem string, out any, timeout time.Duration) error {
