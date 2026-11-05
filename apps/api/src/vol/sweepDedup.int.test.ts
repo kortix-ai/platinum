@@ -258,8 +258,15 @@ dbTest('an org past the slice threshold is measured across slices, and its censu
   // The status page's two ratios, side by side.
   const { queryVolumes } = await import('../status');
   const v = await queryVolumes();
-  expect(v.storage_ratio).toBe(Math.round((6 * MiB / stored) * 100) / 100);
-  expect(v.bill_ratio).toBe(Math.round((12 * MiB / c.billed) * 100) / 100);
+  // Other suites' orgs may have left figures: the ratios are over all of them.
+  const [agg] = await pg`SELECT sum((value->'all'->>'logical')::float8) FILTER (WHERE value->'all'->>'stored' IS NOT NULL) AS sl,
+      sum((value->'all'->>'stored')::float8) AS ss,
+      sum((value->'census'->>'logical')::float8) FILTER (WHERE (value->'census'->>'billed')::float8 > 0) AS bl,
+      sum((value->'census'->>'billed')::float8) AS bb
+    FROM region_state WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'`;
+  expect(v.storage_ratio).toBe(Math.round((Number(agg!.sl) / Number(agg!.ss)) * 100) / 100);
+  expect(v.bill_ratio).toBe(Math.round((Number(agg!.bl) / Number(agg!.bb)) * 100) / 100);
+  expect(Number(agg!.ss)).toBeGreaterThanOrEqual(stored);
 
   // A call that is not sliced measures every head, and the sample goes.
   const r3 = await sweepOrg(org, { now: Date.now() + 1000 });
@@ -270,4 +277,38 @@ dbTest('an org past the slice threshold is measured across slices, and its censu
   expect(d3.all.volumes).toBe(6);
   expect(d3.all.raw).toBe(7 * MiB);
   expect(d3.census.kinds.packs.atHead).toBe(7 * pack);
+}, 120_000);
+
+dbTest('a run resumed and re-measured keeps no blended at-head split, and a census-only sweep keeps the last figure', async () => {
+  org = await makeOrg(pg);
+  orgs.push(org);
+  const sharedPack = putPack('s2', 4);
+  const shared = block('s2', chunks('s2'), sharedPack);
+  for (let k = 1; k <= 4; k++) await volume({ format: 2, logical: 2 * MiB, commits: [[shared, block(`p${k}`, chunks(`p${k}`), putPack(`p${k}`, 4))]] });
+  const { sweepOrg, sweepDedupKey } = await import('./gc');
+  // One slice, sampled; then a call that is not sliced resumes the run and measures every head.
+  const r1 = await sweepOrg(org, { sliceMs: 1, headSampleMax: 2 });
+  expect(r1.paused).toBe(true);
+  const r2 = await sweepOrg(org);
+  expect(r2.reason).toBeUndefined();
+  expect(r2.paused).toBeUndefined();
+  const [row] = await pg`SELECT value FROM region_state WHERE key = ${sweepDedupKey(org)}`;
+  const d = row!.value as any;
+  expect(d.sample).toBeUndefined();
+  expect(d.all.volumes).toBe(4);
+  const [bill] = await pg`SELECT sum(unique_bytes)::float8 AS n FROM volumes WHERE org_id = ${org}`;
+  expect(d.census.billed).toBe(Number(bill!.n));
+  for (const k of Object.values(d.census.kinds) as any[]) expect(k.atHead).toBeUndefined();
+
+  // An org with no format 2 volume yields a census and no figure: the row's last figure stays.
+  org = await makeOrg(pg);
+  orgs.push(org);
+  await volume({ format: 1, logical: MiB, commits: [[block('f1', [], '')]] });
+  await pg`INSERT INTO region_state (key, value) VALUES (${sweepDedupKey(org)}, ${pg.json({ own: { volumes: 1, logical: 5, raw: 1, stored: 1 }, all: { volumes: 1, logical: 5, raw: 1, stored: 1 }, sampleLevel: 0, at: 1 })})`;
+  const r3 = await sweepOrg(org);
+  expect(r3.reason).toBeUndefined();
+  const [row3] = await pg`SELECT value FROM region_state WHERE key = ${sweepDedupKey(org)}`;
+  const d3 = row3!.value as any;
+  expect(d3.own.logical).toBe(5);
+  expect(d3.census.logical).toBe(MiB);
 }, 120_000);

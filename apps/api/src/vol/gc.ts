@@ -1177,8 +1177,10 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       // left pending must not lose it), and failing to write it fails nothing.
       // The dedup figure, and beside it the org's storage census.
       const value: SweepDedupRecord = { ...(out.heads ?? {}), ...(out.census ? { census: out.census } : {}) };
+      // Without a fresh dedup figure the census is merged into the row, never over its last figure.
+      const set = out.heads ? value : sql`${regionState.value} || ${JSON.stringify(value)}::jsonb`;
       await db.insert(regionState).values({ key: sweepDedupKey(org), value, updatedBy: hostname() })
-        .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostname(), updatedAt: new Date() } })
+        .onConflictDoUpdate({ target: regionState.key, set: { value: set, updatedBy: hostname(), updatedAt: new Date() } })
         .catch((e: any) => console.warn(`[vol-gc] sweep ${org}: dedup figure not saved: ${e?.message ?? e}`));
     }
     if (!opts.dryRun && !opts.detached && out.bill) {

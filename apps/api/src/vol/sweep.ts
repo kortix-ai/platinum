@@ -1172,7 +1172,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let unsaved: unknown = null;
   const save = () => {
     if (opts.dryRun) return saving;
-    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters }, ...(heads ? { heads } : {}), ...(headObjs ? { headObjs: headObjs.toJSON() } : {}), census: JSON.parse(JSON.stringify(census)) };
+    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters }, ...(heads ? { heads } : {}), ...(headObjs ? { headObjs: headObjs.toJSON() } : {}), ...(censusPartial ? {} : { census: JSON.parse(JSON.stringify(census)) }) };
     saving = saving.then(() => io.saveProgress(snap)).then(() => { unsaved = null; }, (e) => { unsaved = e; });
     return saving;
   };
@@ -1541,7 +1541,12 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           at: now,
           ...(sampled ? { sample: sampled } : {}),
         };
-        headObjs = tally.objs;
+        if (done.size > 0) {
+          // Shards already done were split by another sample (or none): blending
+          // two would be wrong, so the rest of this run has no at-head split.
+          headObjs = null;
+          for (const k of Object.values(census.kinds)) if (k) delete k.atHead;
+        } else headObjs = tally.objs;
       }
     }
     await spill.seal();

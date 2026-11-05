@@ -213,6 +213,17 @@ function wholeOrg(w: World) {
 
 const keys = (w: World) => [...w.store.keys()].sort();
 
+test('a census resumed from progress that lacks one stays absent, saved or not', async () => {
+  const progress: { p: SweepProgress | null } = { p: { now: NOW, shards: 16, done: [0, 1], bill: {}, counters: { live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } };
+  const io = fakeIO(clone(world(1, 4, 6)), progress);
+  const a = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 1, sliceMs: 0, parallel: 4 });
+  expect(a.complete).toBe(false);
+  expect(progress.p!.census).toBeUndefined();
+  const b = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 1, parallel: 4 });
+  expect(b.complete).toBe(true);
+  expect(b.census).toBeUndefined();
+});
+
 describe('sharded sweep equals the whole-org sweep', () => {
   const layouts: Array<{ shards: number; perPass: number; cache: number }> = [
     { shards: 1, perPass: 1, cache: 1_000_000 },
