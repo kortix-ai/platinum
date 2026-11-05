@@ -1420,6 +1420,11 @@ function EmptyState({ art, delay = 0, title, hint, action }) {
   );
 }
 
+// States a sandbox stays in until something acts on it. Anything else
+// (provisioning, starting, stopping, archiving, a state this list does not
+// know yet) is in motion, and the sandbox list polls fast while one is shown.
+const SETTLED_SANDBOX_STATES = new Set(['running', 'stopped', 'archived', 'failed', 'failed-start', 'error', 'deleted', 'paused']);
+
 // Polls `fn` every `intervalMs` while the document is visible and the deps
 // haven't changed. Hidden tabs make no request and a visibility return fires
 // once immediately. The interval itself is intentionally simple so teardown
@@ -2399,9 +2404,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // closure would keep the previous org's view alive until next poll tick.
   }, [api, limit, offset, stateFilter, runtimeFilter, debouncedQuery, authedAt]);
 
-  // Initial load + filter change + 4 s poll for the current page only.
+  // Initial load + filter change + a poll for the current page only.
   // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
-  usePolling(refresh, 4000, [refresh]);
+  // 4 s while any row on the page is between states (so a start or stop shows
+  // up promptly), 15 s once every row has settled. Each poll re-reads up to
+  // `limit` full sandbox rows from the database (~2.9 KB each), billed as
+  // PlanetScale egress; a dashboard left open on a settled page was ~36 KB/s
+  // of it (prod 2026-11-05). Actions refresh immediately (act, onSpawnCreated).
+  const listPollMs = (data.rows || []).some((s) => !SETTLED_SANDBOX_STATES.has(s?.state)) ? 4000 : 15000;
+  usePolling(refresh, listPollMs, [refresh, listPollMs]);
 
   // Wired into the shared modal. The modal owns the form's submitting state +
   // error rendering; our job is to refresh the list + toast on success.
