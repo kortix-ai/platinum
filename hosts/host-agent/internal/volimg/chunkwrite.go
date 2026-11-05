@@ -430,6 +430,13 @@ type pendingChunk struct {
 	sha   SHA
 	raw   uint32
 	since time.Time
+	// polled: a poll while planning saw it pending, so it has been watched
+	// since `since`. A chunk no poll reached gets its PendingWait from the
+	// final poll, as the wait ran after the plan before the polls overlapped
+	// it. unusable: a poll was told it is stored but could not use that
+	// (not raw, not a valid ref, or its pack is gone); the final poll stores
+	// it again, so the polls while planning skip it.
+	polled, unusable bool
 }
 
 type batchChunk struct {
@@ -616,7 +623,7 @@ func (cw *chunkWriter) memWait(n int64) error {
 	return err
 }
 
-func (cw *chunkWriter) write(t0 time.Time) error {
+func (cw *chunkWriter) write(t0 time.Time) (err error) {
 	in := cw.w.Plan
 	in.New = func(idx int, sha SHA, raw []byte) error {
 		cw.batch = append(cw.batch, batchChunk{idx: idx, sha: sha, raw: append([]byte(nil), raw...)})
@@ -635,7 +642,20 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	defer stopPrefetch()
 	stopFlusher := cw.startFlusher()
 	defer stopFlusher()
+	// A registrar's panic is the write's, on whatever path it returns; a
+	// write that fails does not wait for what it still has queued.
+	defer func() {
+		if err != nil {
+			cw.upFail(err)
+		}
+		cw.stopRegister()
+	}()
 	plan, err := PlanChunks(in)
+	if err != nil {
+		// The write is failing: the flusher skips the batch it has queued
+		// instead of resolving it (claims, packs, a PUT) first.
+		cw.upFail(err)
+	}
 	// The batches handed off are resolved before the plan is final: the
 	// planning that remains was waiting on them.
 	stopFlusher()
@@ -696,14 +716,22 @@ func (cw *chunkWriter) handOff() error {
 	if cw.flushCh == nil {
 		return cw.flushChunks(batch)
 	}
+	// Waiting on the host's other writers is not a stall of this one: the
+	// wait is bracketed by progress.
+	Progressed(cw.ctx)
 	if _, err := batchMem.acquire(cw.ctx, mem, func() int64 { return batchMemMax }); err != nil {
-		return cw.upErrNow()
+		cw.upFail(err)
+		return err
 	}
 	select {
 	case cw.flushCh <- flushItem{batch, mem}:
 	case <-cw.ctx.Done():
 		batchMem.release(mem)
+		err := cw.ctx.Err()
+		cw.upFail(err)
+		return err
 	}
+	Progressed(cw.ctx)
 	return cw.upErrNow()
 }
 
@@ -918,7 +946,7 @@ func (cw *chunkWriter) registrar(ch <-chan []CatalogChunk, done chan<- struct{})
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for req := range ch {
-		for len(req) > 0 {
+		for len(req) > 0 && cw.upErr.Load() == nil {
 			ok, n := cw.startClaim(l, len(req))
 			if !ok {
 				break
@@ -947,6 +975,9 @@ func (cw *chunkWriter) stopRegister() {
 	if cw.regCh == nil {
 		return
 	}
+	// The planner and the flusher are done: the registrations left have
+	// the write's whole width, as the commit waits on them.
+	cw.lanes().reg.uncap()
 	close(cw.regCh)
 	<-cw.regDone
 	cw.regCh = nil
@@ -963,6 +994,12 @@ var claimWidthMax = 12
 
 var claimSlots = make(chan struct{}, 32)
 
+// regClaimMax: claims the registrar keeps in flight. It is off the critical
+// path (it only says whether the catalog has these chunks), so it never
+// holds more than a few of the write's width, and takes width and slots only
+// when they are free.
+var regClaimMax = 3
+
 // claimLanes are a write's claim lanes and the width they share.
 type claimLanes struct {
 	plan, reg, poll *claimLane
@@ -973,7 +1010,7 @@ func (cw *chunkWriter) lanes() *claimLanes {
 	cw.lanesOnce.Do(func() {
 		cw.claimLns = &claimLanes{
 			plan:  &claimLane{budget: func() time.Duration { return catalogBudget }, name: "claims"},
-			reg:   &claimLane{budget: func() time.Duration { return catalogBudget }},
+			reg:   &claimLane{budget: func() time.Duration { return catalogBudget }, maxCap: regClaimMax, shed: true},
 			poll:  &claimLane{budget: func() time.Duration { return pollBudget }, name: "polls"},
 			width: make(chan struct{}, max(1, claimWidthMax)),
 		}
@@ -994,6 +1031,12 @@ func (cw *chunkWriter) lanes() *claimLanes {
 type claimLane struct {
 	budget func() time.Duration
 	name   string // logged as: chunk catalog <name> ...; empty: silent
+	// maxCap > 0 caps the claims in flight below the write's width, and
+	// shed makes the lane take its width and host slot only when one is
+	// free, dropping the claim otherwise: a hint that never queues in front
+	// of the planner's and the flusher's claims.
+	maxCap int
+	shed   bool
 
 	mu                 sync.Mutex
 	fails, empty       int // failed, and answered nothing, in a row
@@ -1020,7 +1063,25 @@ func (l *claimLane) openLocked(ctx context.Context) bool {
 }
 
 func (l *claimLane) capLocked() int {
+	if l.maxCap > 0 {
+		return min(1+l.streak, l.maxCap)
+	}
 	return 1 + l.streak
+}
+
+func (l *claimLane) sheds() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.shed
+}
+
+// uncap lifts the lane's cap and shedding: nothing is left for it to make way
+// for (the planning is over), and what it has queued is all that is left.
+func (l *claimLane) uncap() {
+	l.mu.Lock()
+	l.maxCap, l.shed = 0, false
+	l.signalLocked()
+	l.mu.Unlock()
 }
 
 func (l *claimLane) signalLocked() {
@@ -1157,18 +1218,34 @@ func (cw *chunkWriter) startClaim(l *claimLane, want int) (ok bool, n int) {
 			return false, 0
 		}
 	}
-	select {
-	case ls.width <- struct{}{}:
-	case <-cw.ctx.Done():
-		l.unreserve()
-		return false, 0
-	}
-	select {
-	case claimSlots <- struct{}{}:
-	case <-cw.ctx.Done():
-		<-ls.width
-		l.unreserve()
-		return false, 0
+	if l.sheds() {
+		select {
+		case ls.width <- struct{}{}:
+		default:
+			l.unreserve()
+			return false, 0
+		}
+		select {
+		case claimSlots <- struct{}{}:
+		default:
+			<-ls.width
+			l.unreserve()
+			return false, 0
+		}
+	} else {
+		select {
+		case ls.width <- struct{}{}:
+		case <-cw.ctx.Done():
+			l.unreserve()
+			return false, 0
+		}
+		select {
+		case claimSlots <- struct{}{}:
+		case <-cw.ctx.Done():
+			<-ls.width
+			l.unreserve()
+			return false, 0
+		}
 	}
 	// The slots may have been waited for while other claims ran.
 	if !l.begin(cw.ctx) {
@@ -1280,7 +1357,7 @@ type panicValue struct{ v any }
 // rethrow panics, on the calling goroutine, with what a goroutine of the
 // write panicked with.
 func (cw *chunkWriter) rethrow() {
-	if p := cw.panicked.Load(); p != nil {
+	if p := cw.panicked.Swap(nil); p != nil {
 		panic(p.v)
 	}
 }
@@ -1314,9 +1391,12 @@ func (cw *chunkWriter) claimPacks(packs []SHA) {
 			defer cw.capturePanic()
 			defer func() { <-sem }()
 			_ = cw.claimPack(p)
+			Progressed(cw.ctx)
 		}()
 	}
+	Progressed(cw.ctx)
 	wg.Wait()
+	Progressed(cw.ctx)
 	cw.rethrow()
 }
 
@@ -1389,10 +1469,24 @@ func (cw *chunkWriter) claimPackCtx(ctx context.Context, p SHA) error {
 	}
 }
 
-// storeClaim is the store request of a pack's claim (a HEAD, and a copy onto
-// itself when the pack is old), under writePuts like the write's other store
-// requests: the claims of every write on the host, the prefetch's and the
-// batches', stay within the store's share together. A panic out of the store
+// packClaims bounds, host-wide, the store requests of pack claims (a HEAD,
+// and a copy onto itself when the pack is old). They are small, so they have
+// a gate of their own: queued behind pack PUTs (multi-second, writePuts) the
+// flusher's batch would wait on upload throughput.
+var packClaims = newWeightGate()
+
+var packClaimWidthMax int64 = 16
+
+func (cw *chunkWriter) packClaimWidth() int64 {
+	if cw.w.Parallel > 0 {
+		return int64(cw.w.Parallel)
+	}
+	return packClaimWidthMax
+}
+
+// storeClaim is the store request of a pack's claim, under packClaims: the
+// claims of every write on the host, the prefetch's and the batches', stay
+// within its width together. A panic out of the store
 // ends the claim as failed, so no other waiter on the pack waits for it.
 func (cw *chunkWriter) storeClaim(ctx context.Context, c *packClaim, p SHA) (err error) {
 	finished := false
@@ -1404,7 +1498,14 @@ func (cw *chunkWriter) storeClaim(ctx context.Context, c *packClaim, p SHA) (err
 			cw.mu.Unlock()
 		}
 	}()
-	err = cw.put(ctx, func() error { return cw.w.Store.ClaimPack(ctx, cw.w.Org, p) })
+	if _, err = packClaims.acquire(ctx, 1, cw.packClaimWidth); err != nil {
+		finished = true
+		return err
+	}
+	err = func() error {
+		defer packClaims.release(1)
+		return cw.w.Store.ClaimPack(ctx, cw.w.Org, p)
+	}()
 	finished = true
 	return err
 }
@@ -1670,8 +1771,18 @@ func (cw *chunkWriter) pollPending(final bool) error {
 	cw.lastPoll = time.Now()
 	polled, rest, lane := cw.pending, []pendingChunk(nil), cw.lanes().plan
 	if !final {
-		n := min(len(polled), catalogClaimMax)
-		polled, rest, lane = polled[:n], polled[n:], cw.lanes().poll
+		lane = cw.lanes().poll
+		polled = nil
+		for _, p := range cw.pending {
+			if len(polled) < catalogClaimMax && !p.unusable {
+				polled = append(polled, p)
+			} else {
+				rest = append(rest, p)
+			}
+		}
+		if len(polled) == 0 {
+			return nil
+		}
 	}
 	req := make([]CatalogChunk, len(polled))
 	for i, p := range polled {
@@ -1694,10 +1805,15 @@ func (cw *chunkWriter) pollPending(final bool) error {
 			cw.res.DedupChunks++
 			cw.res.WaitedChunks++
 		case !final:
+			p.polled = true
+			p.unusable = ok && e.State == CatalogStored
 			still = append(still, p)
-		case ok && e.State == CatalogPending && time.Since(p.since) < cw.w.PendingWait:
+		case ok && e.State == CatalogPending && cw.pendingWithin(&p):
 			still = append(still, p)
 		default:
+			if cw.ctx.Err() != nil {
+				return cw.ctx.Err()
+			}
 			if ok && e.State == CatalogPending {
 				cw.expired++
 			}
@@ -1709,6 +1825,16 @@ func (cw *chunkWriter) pollPending(final bool) error {
 	// The chunks not polled go first, so the next poll asks about others.
 	cw.pending = append(rest, still...)
 	return nil
+}
+
+// pendingWithin says whether a chunk the final poll found pending is still
+// within PendingWait: counted from when a poll while planning first saw it
+// pending, or, for a chunk no poll reached, from now.
+func (cw *chunkWriter) pendingWithin(p *pendingChunk) bool {
+	if !p.polled {
+		p.polled, p.since = true, time.Now()
+	}
+	return time.Since(p.since) < cw.w.PendingWait
 }
 
 // resolvePending waits for chunks another upload is storing, and stores
