@@ -8,8 +8,8 @@ throwaway machine `e2e-memhog-<id>` and measures whether the box answers:
 
   load     a dev-like load: a tree of small files read and hashed over and
            over (page cache), plus a CPU loop
-  hog      one process allocating and touching memory in 256 MiB steps up to
-           384 MiB short of the box's RAM, then holding it: no OOM kill, the
+  hog      one process allocating and touching memory in 128 MiB steps up to
+           1 GiB short of what the box had available, then holding it: no OOM kill, the
            page cache squeezed out, as on main2
   probe    an exec of `true` every 2 s through the API for --seconds: the
            worst answer time and the misses
@@ -49,30 +49,30 @@ LOAD = r"""
 mkdir -p /scratch/e2e-load 2>/dev/null || mkdir -p /tmp/e2e-load
 d=/scratch/e2e-load; [ -w "$d" ] || d=/tmp/e2e-load
 i=0; while [ $i -lt 4000 ]; do head -c 8192 /dev/urandom > "$d/f$i"; i=$((i+1)); done
-nohup sh -c "while :; do cat $d/f* /usr/bin/* 2>/dev/null | sha1sum >/dev/null; done" >/dev/null 2>&1 &
-nohup sh -c 'while :; do :; done' >/dev/null 2>&1 &
+end=$(($(date +%s) + SECS))
+( while [ $(date +%s) -lt $end ]; do :; done ) &
 echo load-started
+# Many readers of the box's binaries and libraries, as a dev box's dozens of
+# node, bun, eslint and chrome processes are (main2: load 190).
+j=0; while [ $j -lt READERS ]; do
+  ( while [ $(date +%s) -lt $end ]; do cat $d/f* /usr/bin/* /usr/lib/x86_64-linux-gnu/* 2>/dev/null | sha1sum >/dev/null; done ) &
+  j=$((j+1))
+done
+wait
 """
 
 HOG = r"""
-cat > /run/e2e-hog.py <<'PY'
-import mmap, time
-t = 0
-with open('/proc/meminfo') as f:
-    for l in f:
-        if l.startswith('MemTotal:'):
-            t = int(l.split()[1]) * 1024
-step, got, held = 256 << 20, 0, []
-while got < t - (384 << 20):
-    m = mmap.mmap(-1, step)
-    for o in range(0, step, 4096):
-        m[o] = 1
-    held.append(m); got += step
-    time.sleep(0.2)
-time.sleep(3600)
-PY
-nohup python3 /run/e2e-hog.py >/dev/null 2>&1 &
-echo hog-started $!
+# perl is in every Debian/Ubuntu image (perl-base is essential); python3 is not.
+cat > /run/e2e-hog.pl <<'PL'
+my $t = 0;
+open(my $f, '<', '/proc/meminfo') or die;
+while (<$f>) { if (/^MemAvailable:\s+(\d+)/) { $t = $1 * 1024; } }
+my ($step, $got, @held) = (128 << 20, 0);
+while ($got < $t - (1024 << 20)) { my $s = ""; vec($s, $step - 1, 8) = 1; push @held, \$s; $got += $step; select(undef, undef, undef, 0.1); }
+sleep SECS;
+PL
+echo $$ > /run/e2e-hog.pid
+exec perl /run/e2e-hog.pl
 """
 
 
@@ -82,17 +82,25 @@ def zram_snippet():
     return "R=\n" + m.group(1)
 
 
-def install_guard(lane, sid):
+def guard_script(secs):
+    # Run in the foreground of its own exec: the in-VM agent ends whatever an
+    # exec started once the exec returns. The box's own guard is stopped first
+    # and this checkout's runs for the test.
     b = base64.b64encode(open(GUARD, "rb").read()).decode()
-    script = (
+    return (
         "mkdir -p /run/pt; grep -qs ' /run/pt tmpfs ' /proc/mounts || mount -t tmpfs -o size=16m,mode=0755 pt-run /run/pt; "
-        f"echo {b} | base64 -d > /run/pt/pt-guard.new && chmod 755 /run/pt/pt-guard.new && mv -f /run/pt/pt-guard.new /run/pt/pt-guard; "
+        f"mkdir -p /run/pt/e2e; echo {b} | base64 -d > /run/pt/e2e/pt-guard && chmod 755 /run/pt/e2e/pt-guard; "
         "cp -L $(command -v sleep) /run/pt/sleep 2>/dev/null; "
-        "gp=$(cat /run/pt/guard.pid 2>/dev/null); [ -n \"$gp\" ] && kill $gp 2>/dev/null; "
-        "setsid /run/pt/pt-guard </dev/null >/dev/null 2>&1 & sleep 1; echo e2e > /run/pt/guard.version; "
-        "cat /sys/fs/cgroup/pt-work/memory.high"
+        "gp=$(cat /run/pt/guard.pid 2>/dev/null); [ -n \"$gp\" ] && kill $gp 2>/dev/null; sleep 1; "
+        f"exec timeout {secs} /run/pt/e2e/pt-guard"
     )
-    return hang.root_exec(lane, sid, script, timeout_ms=30000)
+
+
+def bg(lane, sid, script, secs):
+    # A managed process (POST /processes): it outlives the request, unlike an
+    # /exec's children, which the in-VM agent ends when the exec returns.
+    st, v = lane.http("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": ["sh", "-c", script], "timeout_ms": int(secs * 1000)}, timeout=60)
+    return st, v
 
 
 def main():
@@ -101,8 +109,10 @@ def main():
     ap.add_argument("--api", default="https://api-dev.platinum.dev")
     ap.add_argument("--profile", default="dev")
     ap.add_argument("--ram", default="4g")
-    ap.add_argument("--seconds", type=int, default=240)
+    ap.add_argument("--seconds", type=int, default=180, help="probe span; at most 200 (an exec lasts at most 300 s)")
     ap.add_argument("--max-gap", type=float, default=15.0)
+    ap.add_argument("--readers", type=int, default=16)
+    ap.add_argument("--cpu", default="2")
     ap.add_argument("--guard", action="store_true")
     ap.add_argument("--zram", action="store_true")
     ap.add_argument("--keep", action="store_true")
@@ -116,7 +126,7 @@ def main():
     lane = hang.Lane(a.api, hang.token(a.profile), a.bin, f"home-e2e-memhog-{tag}")
     ok = True
     try:
-        code, out, took = lane.ptxp("up", name, "--fresh", "--cpu", "2", "--ram", a.ram, timeout=1200)
+        code, out, took = lane.ptxp("up", name, "--fresh", "--cpu", a.cpu, "--ram", a.ram, timeout=1200)
         if not hang.check("create", code == 0, machine=name, took_s=took, tail=out[-300:]):
             return 1
         code, out, _ = lane.ptxp("-o", "json", "status", "-v", timeout=60)
@@ -128,13 +138,19 @@ def main():
         if a.zram:
             st, c, o = hang.root_exec(lane, sid, zram_snippet() + "\ncat /proc/swaps", timeout_ms=30000)
             hang.check("zram", c == 0 and "zram0" in o, out=o.strip()[-200:])
+        a.seconds = min(a.seconds, 200)
+        span = a.seconds + 60
         if a.guard:
-            st, c, o = install_guard(lane, sid)
-            hang.check("guard_installed", c == 0 and o.strip().isdigit(), work_high=o.strip())
-        st, c, o = hang.root_exec(lane, sid, LOAD, timeout_ms=120000)
-        hang.check("load", "load-started" in o)
-        st, c, o = hang.root_exec(lane, sid, HOG, timeout_ms=30000)
-        hang.check("hog", "hog-started" in o, out=o.strip())
+            st, _v = bg(lane, sid, guard_script(span + 20), span + 30)
+            hang.check("guard_started", st in (200, 201, 202), status=st)
+            time.sleep(4)
+            st, c, o = hang.root_exec(lane, sid, "cat /sys/fs/cgroup/pt-work/memory.high; cat /run/pt/guard.pid", timeout_ms=30000)
+            hang.check("guard_installed", c == 0 and o.split()[0].isdigit(), out=o.strip())
+        st, _v = bg(lane, sid, LOAD.replace("SECS", str(span)).replace("READERS", str(a.readers)), span + 60)
+        time.sleep(20)
+        st2, _v = bg(lane, sid, HOG.replace("SECS", str(span)), span + 60)
+        hang.check("load_hog_started", st in (200, 201, 202) and st2 in (200, 201, 202), load=st, hog=st2)
+        time.sleep(3)
         worst, misses, n, t_end = 0.0, 0, 0, time.time() + a.seconds
         while time.time() < t_end:
             t0 = time.time()
@@ -144,16 +160,21 @@ def main():
             worst = max(worst, dt)
             if not (st == 200 and c == 0):
                 misses += 1
+            if n in (20, 45, 70):
+                st, c, o = hang.root_exec(lane, sid, "grep full /proc/pressure/memory; grep full /proc/pressure/io; grep -E 'MemAvailable|^Cached' /proc/meminfo; cat /proc/loadavg; grep VmRSS /proc/$(cat /run/e2e-hog.pid)/status 2>/dev/null || echo hog-gone", timeout_ms=int(a.max_gap * 1000))
+                hang.check(f"sample_{n}", True, out=o.strip())
             time.sleep(max(0, 2 - dt))
-        st, c, ev = hang.root_exec(lane, sid, "cat /run/pt/events 2>/dev/null | tail -20; echo ---; cat /proc/pressure/memory; grep -E 'MemAvailable|SwapTotal|SwapFree' /proc/meminfo; pgrep -f e2e-hog.py >/dev/null && echo hog-alive || echo hog-gone", timeout_ms=60000)
+        st, c, ev = hang.root_exec(lane, sid, "cat /run/pt/events 2>/dev/null | tail -20; echo ---; dmesg | grep -iE 'killed process|out of memory' | tail -3; cat /proc/pressure/memory; grep -E 'MemAvailable|SwapTotal|SwapFree' /proc/meminfo; kill -0 $(cat /run/e2e-hog.pid) 2>/dev/null && echo hog-alive || echo hog-gone; grep -E 'VmRSS' /proc/$(cat /run/e2e-hog.pid)/status 2>/dev/null", timeout_ms=60000)
         hang.check("evidence", st == 200, out=ev[-1500:])
         answered = misses == 0 and worst <= a.max_gap
         ok &= hang.check("answers", answered, probes=n, misses=misses, worst_s=round(worst, 1), max_gap_s=a.max_gap)
         if a.guard:
-            mem_lines = [l for l in ev.splitlines() if "short of memory" in l or "out of memory" in l or "paused" in l]
-            named_hog = any("python3" in l for l in mem_lines)
+            # What the guard did, if anything: never a shell or the agent, and
+            # nothing at all on a box that never ran short (a kill there is a
+            # false positive).
+            mem_lines = [l for l in ev.splitlines() if "pt-guard:" in l and "memory" in l]
             spared = not any(re.search(r"\b(zsh|bash|invm-agent|ptxp)\b", l) for l in mem_lines)
-            ok &= hang.check("guard_acted", bool(mem_lines) and named_hog and spared, lines=mem_lines[-4:])
+            ok &= hang.check("guard_sane", spared, lines=mem_lines[-4:])
         return 0 if ok else 1
     finally:
         if not a.keep:

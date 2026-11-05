@@ -26,11 +26,14 @@
 # memory for minutes; with no swap the kernel could only evict page cache,
 # the binaries of every process were read back from disk over and over, load
 # 190, memory PSI full 43-50 %, and nothing answered):
-#   ceiling    pt-work's memory.high is RAM minus pt-control's ceiling minus a
-#              page-cache floor (a tenth of RAM, 1-8 GiB). Past it the kernel
-#              reclaims and throttles the work's own allocations, so the box's
-#              page cache never collapses under it. Followed every 10 s (a
-#              live resize changes RAM).
+#   swap       the host gives a guest with no swap a zram swap (a quarter of
+#              RAM, guest_guard.go): the kernel then compresses cold anonymous
+#              pages instead of evicting the page cache every process runs from.
+#   ceiling    with swap, pt-work's memory.high is RAM minus pt-control's
+#              ceiling minus a page-cache floor (a tenth of RAM, 1-8 GiB):
+#              past it the work's cold pages go to swap first. Without swap it
+#              stays "max" (see work_high). Followed every 10 s (a live resize
+#              changes RAM).
 #   throttle   when memory "full" pressure stays at or over MEM_ON % (20) for
 #              MEM_ON_SECS (10), the work process growing fastest (else the
 #              biggest) moves to pt-hog, whose memory.high is tiny: each of its
@@ -178,10 +181,21 @@ mem_total() {
 
 # work_high: pt-work's memory.high, RAM minus pt-control's ceiling minus the
 # page-cache floor (never under half of RAM), rewritten only when it moved by
-# more than 64 MiB.
+# more than 64 MiB. Only with swap (zram): past memory.high the kernel can
+# then move the work's cold anonymous pages out. Without swap it could only
+# take the work's own page cache and stall its allocations, which is the
+# thrash itself: a 16 GB box with a 14 GB process and 32 readers ran at 0 %
+# memory pressure unguarded and at 92 % under the ceiling, its page cache
+# down from 1.2 GB to 0.24 GB (e2e 2026-11-05). Without swap it is "max".
 work_high() {
 	t=$(mem_total)
 	[ "$t" -gt 0 ] || return 0
+	if ! has_swap; then
+		have=
+		read -r have 2>/dev/null < "$CG/pt-work/memory.high"
+		[ "$have" = max ] || echo max > "$CG/pt-work/memory.high" 2>/dev/null
+		return 0
+	fi
 	fl=$CACHE_FLOOR
 	if [ -z "$fl" ]; then
 		fl=$((t / 10))
@@ -197,6 +211,15 @@ work_high() {
 	[ "$d" -lt 0 ] && d=$((-d))
 	[ "$d" -gt 67108864 ] && echo "$want" > "$CG/pt-work/memory.high" 2>/dev/null
 	return 0
+}
+
+# has_swap: the guest has swap (SwapTotal over 0).
+has_swap() {
+	[ -r "$R/proc/meminfo" ] || return 1
+	while read -r k v _; do
+		[ "$k" = SwapTotal: ] && { [ "$v" -gt 0 ]; return; }
+	done < "$R/proc/meminfo"
+	return 1
 }
 
 # mem_full: the integer part of the memory "full" avg10.
@@ -370,7 +393,9 @@ while :; do
 				mstate=frozen
 				tell "the box is short of memory again (stalled ${m}%); paused $hog, which holds $(gb "$3"), as before. It resumes once memory frees up."
 			else
-				tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which holds $(gb "$3") and grew $(gb "$4") in the last second, so the shell and agent stay responsive."
+				grew=
+				[ "${4:-0}" -ge 67108864 ] && grew=" and grew $(gb "$4") in the last second"
+				tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which holds $(gb "$3")$grew, so the shell and agent stay responsive."
 			fi
 			lasthog=$1
 		fi
@@ -383,7 +408,8 @@ while :; do
 		if [ "$mstate" = throttled ] && [ "$mt" -ge "$MEM_FREEZE_SECS" ]; then
 			# Still growing elsewhere in the work: that one is a hog too.
 			set -- $(pick_hog)
-			if [ "${1:-0}" -gt 1 ] && [ "${4:-0}" -gt 0 ]; then
+			# (64 MiB in a second: a reader filling page cache is not one.)
+			if [ "${1:-0}" -gt 1 ] && [ "${4:-0}" -ge 67108864 ]; then
 				echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
 				hog="$hog and $2 (pid $1)"
 			fi

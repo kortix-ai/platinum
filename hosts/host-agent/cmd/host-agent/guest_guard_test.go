@@ -239,9 +239,9 @@ func runGuard(t *testing.T, root string, env ...string) {
 	}
 }
 
-// pt-work's memory.high leaves pt-control's ceiling and a page-cache floor
-// (a tenth of RAM, 1-8 GiB) out of RAM, so the work is reclaimed and
-// throttled before the box's page cache collapses; never under half of RAM.
+// With swap, pt-work's memory.high leaves pt-control's ceiling and a
+// page-cache floor (a tenth of RAM, 1-8 GiB) out of RAM, never under half of
+// RAM; without swap it is "max" (a ceiling there only stalls the work).
 func TestPtGuardWorkMemoryHighLeavesTheCacheFloor(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
@@ -260,7 +260,7 @@ func TestPtGuardWorkMemoryHighLeavesTheCacheFloor(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root := memRoot(t)
-			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\n", c.memK))
+			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\nSwapTotal:      %d kB\n", c.memK, c.memK/4))
 			writeFile(t, root, "proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
 			runGuard(t, root, "PT_GUARD_ONCE=1")
 			if got := readFile(t, root, "sys/fs/cgroup/pt-work/memory.high"); got != fmt.Sprint(c.want) {
@@ -268,6 +268,16 @@ func TestPtGuardWorkMemoryHighLeavesTheCacheFloor(t *testing.T) {
 			}
 		})
 	}
+	t.Run("no swap", func(t *testing.T) {
+		root := memRoot(t)
+		writeFile(t, root, "proc/meminfo", "MemTotal:       66700008 kB\nSwapTotal:             0 kB\n")
+		writeFile(t, root, "sys/fs/cgroup/pt-work/memory.high", "60000000000\n")
+		writeFile(t, root, "proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+		runGuard(t, root, "PT_GUARD_ONCE=1")
+		if got := readFile(t, root, "sys/fs/cgroup/pt-work/memory.high"); got != "max" {
+			t.Errorf("pt-work memory.high %s without swap, want max", got)
+		}
+	})
 }
 
 // Sustained full memory pressure: the biggest work process (never the shell,
