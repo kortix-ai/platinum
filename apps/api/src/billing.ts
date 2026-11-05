@@ -17,9 +17,11 @@ import { flushRequestUsage } from './requestMeter';
 // GET /v1/billing/usage  returns roll-ups for the caller's org.
 
 import { db } from './db/client';
+import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
 import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
 import { sql } from 'drizzle-orm';
+export { billingReadDb };
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
 import { useCredits } from './credits';
@@ -37,7 +39,7 @@ import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
-import { rollupHostCommandCosts } from './internalCosts';
+import { catchUpHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
@@ -193,7 +195,10 @@ export function startBillingSampler(): void {
       // every billing mode.
       if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
         lastInternalCostsAt = Date.now();
-        try { await rollupHostCommandCosts(); } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
+        try {
+          const r = await catchUpHostCommandCosts();
+          if (r.behind) console.log(`[billing] internal-costs behind: through=${r.through} after ${r.steps} steps (${r.commands} commands)`);
+        } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
@@ -916,7 +921,7 @@ export async function sampleUptime(
     // it is the SAME anchor the stop and delete flushes advance — one source of
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
-    const found = await db.execute(sql`
+    const found = await billingReadDb().execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
              CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              ${rootVolumeSbx} AS root_volume,

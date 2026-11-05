@@ -24,17 +24,23 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           ref: staging
       - name: Fast-forward staging → main
+        env:
+          # Through env, never pasted into the script: any writer can dispatch.
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git fetch origin main
-          target="${{ inputs.sha }}"
+          target="${INPUT_SHA:-}"
+          if [ -n "$target" ] && ! [[ "$target" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::sha must be 7-40 lowercase hex characters"; exit 1
+          fi
           [ -n "$target" ] || target="$(git rev-parse origin/main)"
           git merge-base --is-ancestor "$target" origin/main || {
             echo "::error::${target:0:12} is not on main"; exit 1;
@@ -96,19 +102,40 @@ jobs:
           # This keeps the blocking semantics exactly: a deploy that fails, is
           # cancelled, or times out still fails this step and leaves the branch
           # promoted-but-unverified, which is the state the operator must see.
-          status=""
-          last=""
-          for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
-            status="$(gh run view "$run_id" --json status --jq .status)"
-            [ "$status" != "$last" ] && { echo "deploy staging run $run_id: $status"; last="$status"; }
-            [ "$status" = completed ] && break
-            sleep 15
-          done
-          [ "$status" = completed ] || {
+          wait_run() {
+            local status="" last="" attempt
+            for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+              status="$(gh run view "$run_id" --json status --jq .status)"
+              [ "$status" != "$last" ] && { echo "deploy staging run $run_id: $status"; last="$status"; }
+              [ "$status" = completed ] && return 0
+              sleep 15
+            done
             echo "::error::staging deploy run $run_id did not complete within 60 minutes (status=$status)"
             exit 1
           }
+          wait_run
           conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+
+          # A failure confined to the test gate is retried once: the run's
+          # failed jobs (and the deploy and smoke behind them) run again. Both
+          # red staging promotions of 2026-11-05 were flakes there (a dropped
+          # database connection in api-int, a timing test in host-agent) that a
+          # manual rerun passed. A failure in deploy or smoke is never retried.
+          if [ "$conclusion" = failure ]; then
+            failed_jobs="$(gh run view "$run_id" --json jobs --jq '[.jobs[] | select(.conclusion == "failure") | .name]')"
+            echo "failed jobs: $failed_jobs"
+            if jq -e 'length > 0 and all(startswith("tests / "))' <<<"$failed_jobs" >/dev/null; then
+              echo "::warning::only test jobs failed in staging deploy run $run_id; rerunning them once"
+              gh run rerun "$run_id" --failed
+              # The rerun shows as completed until GitHub requeues it.
+              for _ in $(seq 1 24); do
+                [ "$(gh run view "$run_id" --json status --jq .status)" != completed ] && break
+                sleep 5
+              done
+              wait_run
+              conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+            fi
+          fi
           [ "$conclusion" = success ] || {
             echo "::error::staging deploy run $run_id concluded '$conclusion' — staging is promoted but NOT verified"
             exit 1

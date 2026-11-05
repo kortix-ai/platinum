@@ -61,20 +61,19 @@ export type SettlementRow = {
 
 /** Insert the rows a writer owes, inside the writer's own regional transaction. Duplicate keys are ignored. */
 export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
-  const keys: string[] = [];
-  for (const r of rows) {
-    const micros = Math.round(r.micros);
-    if (!(micros > 0)) continue;
-    await tx.execute(sql`
+  // Sent together, not one after another: the inserts are independent (one key each, ON CONFLICT
+  // DO NOTHING) and share the writer's transaction, which pipelines them into one round trip. A
+  // failure still aborts that transaction as before. A delete's finalize writes three (org, user,
+  // debit): two round trips fewer on every stop and delete (cp-roundtrips delete).
+  const due = rows.map((r) => ({ r, micros: Math.round(r.micros) })).filter(({ micros }) => micros > 0);
+  await Promise.all(due.map(({ r, micros }) => tx.execute(sql`
       INSERT INTO billing_settlement_outbox
         (key, kind, target, org_id, user_id, sandbox_id, period_start, micros, settles, bump_debited, metadata)
       VALUES (${r.key}, ${r.kind}, ${r.target}, ${r.orgId}, ${r.userId ?? null}, ${r.sandboxId ?? null},
               ${r.periodStart}::timestamptz, ${micros}, ${r.settles ?? 1}, ${r.bumpDebited ?? false},
               ${r.metadata ? JSON.stringify(r.metadata) : null}::jsonb)
-      ON CONFLICT (key) DO NOTHING`);
-    keys.push(r.key);
-  }
-  return keys;
+      ON CONFLICT (key) DO NOTHING`)));
+  return due.map(({ r }) => r.key);
 }
 
 export type ShipOutcome =
@@ -330,9 +329,18 @@ export async function pruneShippedSettlements(
   const batch = Math.max(1, Math.trunc(opts.batch ?? PRUNE_BATCH));
   let outbox = 0, claims = 0;
   for (let i = 0; i < (opts.maxBatches ?? PRUNE_MAX_BATCHES); i++) {
+    // Found by created_at, oldest first (billing_settlement_outbox_created_idx).
+    // A row ships after it is recorded, both stamped by the database clock, so
+    // shipped before the horizon implies created before it: the same rows.
+    // The old read filtered on shipped_at alone, which no index holds, and
+    // was a sequential scan of the whole table per batch. PROD 2026-11-03
+    // 07:02: 3.84M rows, 1.17 GB; two batches of 11-20 s each on the request
+    // pool, each re-sent by the hedge at 5 s, so four scans at once.
     const rows = await db.execute(sql`
       SELECT key FROM billing_settlement_outbox
-       WHERE shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       WHERE created_at < now() - make_interval(days => ${days})
+         AND shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       ORDER BY created_at
        LIMIT ${batch}`) as unknown as Array<{ key: string }>;
     if (!rows.length) break;
     const keys = sql.join(rows.map((r) => sql`${r.key}`), sql`, `);

@@ -21,7 +21,7 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'node:path';
 import { networkInterfaces } from 'node:os';
-import { startFakePostgres, TEXT, JSONB } from './fakePostgres.fixture';
+import { startFakePostgres, TEXT, JSONB, BOOL } from './fakePostgres.fixture';
 
 const HOST_A = 'host_64C819JXWMPWYE3FKG4AESPMMQ';   // the edge under test
 const HOST_B = 'host_12592VNS37J85Q1PYZ4SWQCDK1';   // another host in the region
@@ -91,9 +91,9 @@ beforeAll(async () => {
         columns: [
           { name: 'id', type: TEXT }, { name: 'internal_ip', type: TEXT }, { name: 'exposed_ports', type: JSONB },
           { name: 'org_id', type: TEXT }, { name: 'deleted_at', type: TEXT }, { name: 'state', type: TEXT },
-          { name: 'metadata', type: JSONB }, { name: 'host_id', type: TEXT }, { name: 'auto_resume', type: JSONB },
+          { name: 'metadata', type: JSONB }, { name: 'host_id', type: TEXT }, { name: 'auto_resume', type: BOOL },
         ],
-        rows: r ? [[`sbx_${short.toUpperCase()}`, r.ip, '[8080]', 'org_t', null, r.state, JSON.stringify({ exposures: r.exposures }), r.host, 'true']] : [],
+        rows: r ? [[`sbx_${short.toUpperCase()}`, r.ip, '[8080]', 'org_t', null, r.state, JSON.stringify({ exposures: r.exposures }), r.host, 't']] : [],
       };
     }
     if (/token_revocations/.test(sql)) return { columns: [{ name: 'token', type: TEXT }], rows: [] };

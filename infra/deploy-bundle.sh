@@ -255,6 +255,13 @@ fi
 if [ -s /tmp/platinum-deploy/dist/invm-agent ]; then
   install -m 0755 /tmp/platinum-deploy/dist/invm-agent /opt/platinum/dist/invm-agent
 fi
+# pt-volfs + pt-ka ride in the /install bundle too, so a host installed from
+# the CP gets volumes and template builds get the keepalive.
+for b in pt-volfs pt-ka; do
+  if [ -s /tmp/platinum-deploy/dist/\$b ]; then
+    install -m 0755 /tmp/platinum-deploy/dist/\$b /opt/platinum/dist/\$b
+  fi
+done
 # vmlinux: optional in operator's local dist/. When present it bundles into
 # /install/source.tar.gz so fresh hosts get the canonical guest kernel
 # without depending on a public mirror (azureedge has 404'd). The --filter

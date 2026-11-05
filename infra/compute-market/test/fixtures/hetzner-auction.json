@@ -1,0 +1,607 @@
+{
+ "server": [
+  {
+   "Id": 3105640,
+   "Hardware": {
+    "CPU": {
+     "Name": "Intel Core i7-7700",
+     "CoreCount": 1
+    },
+    "RAM": {
+     "RealSize": 16384,
+     "Size": 64,
+     "SizeUnit": "GB",
+     "Amount": 4,
+     "ecc": false
+    },
+    "Storage": {
+     "RealSize": 24576,
+     "Size": 8192,
+     "SizeUnit": "GB",
+     "Amount": 3,
+     "Disks": [
+      "8.0 TB Enterprise HDD",
+      "8.0 TB Enterprise HDD",
+      "8.0 TB Enterprise HDD"
+     ],
+     "Details": {
+      "nvme": [],
+      "sata": [],
+      "hdd": [
+       8000,
+       8000,
+       8000
+      ],
+      "general": [
+       8000
+      ]
+     }
+    }
+   },
+   "Prices": {
+    "monthly": {
+     "EUR": 53,
+     "USD": 59
+    },
+    "hourly": {
+     "EUR": 0.0849,
+     "USD": 0.0946
+    },
+    "setup": {
+     "EUR": 0,
+     "USD": 0
+    },
+    "fixed": false
+   },
+   "IPPrices": {
+    "monthly": {
+     "EUR": 1.7,
+     "USD": 1.9
+    },
+    "hourly": {
+     "EUR": 0.0027,
+     "USD": 0.003
+    },
+    "Amount": 1
+   },
+   "Details": {
+    "Description": [
+     "IPv4",
+     "iNIC",
+     "ENT.HDD",
+     "INIC",
+     "Intel Core i7-7700",
+     "4x RAM 16384 MB DDR4",
+     "3x HDD SATA 8,0 TB Enterprise",
+     "NIC 1 Gbit - Intel I219-LM"
+    ],
+    "Information": [
+     "4 x RAM 16384 MB DDR4",
+     "3 x HDD SATA 8,0 TB Enterprise",
+     "NIC 1 Gbit - Intel I219-LM"
+    ],
+    "Specials": [
+     "IPv4",
+     "iNIC"
+    ],
+    "Traffic": "unlimited",
+    "Bandwidth": 1000,
+    "OS": [
+     "Rescue system"
+    ],
+    "Datacenter": {
+     "Name": "FSN1-DC1",
+     "Datacenter": "#FSN1-DC1"
+    }
+   },
+   "Timer": {
+    "ReduceNext": 132146,
+    "ReduceNextHr": true,
+    "ReduceNextTimestamp": 1793801069
+   }
+  },
+  {
+   "Id": 3105518,
+   "Hardware": {
+    "CPU": {
+     "Name": "AMD Ryzen 7 3700X",
+     "CoreCount": 1
+    },
+    "RAM": {
+     "RealSize": 32768,
+     "Size": 64,
+     "SizeUnit": "GB",
+     "Amount": 2,
+     "ecc": true
+    },
+    "Storage": {
+     "RealSize": 2048,
+     "Size": 1024,
+     "SizeUnit": "GB",
+     "Amount": 2,
+     "Disks": [
+      "1 TB SSD",
+      "1 TB SSD"
+     ],
+     "Details": {
+      "nvme": [
+       1000,
+       1000
+      ],
+      "sata": [],
+      "hdd": [],
+      "general": [
+       1000
+      ]
+     }
+    }
+   },
+   "Prices": {
+    "monthly": {
+     "EUR": 115,
+     "USD": 128
+    },
+    "hourly": {
+     "EUR": 0.1843,
+     "USD": 0.2051
+    },
+    "setup": {
+     "EUR": 0,
+     "USD": 0
+    },
+    "fixed": false
+   },
+   "IPPrices": {
+    "monthly": {
+     "EUR": 1.7,
+     "USD": 1.9
+    },
+    "hourly": {
+     "EUR": 0.0027,
+     "USD": 0.003
+    },
+    "Amount": 1
+   },
+   "Details": {
+    "Description": [
+     "IPv4",
+     "NVME",
+     "SSD",
+     "ECC",
+     "AMD Ryzen 7 3700X",
+     "2x RAM 32768 MB DDR4 ECC",
+     "2x SSD M.2 NVMe 1 TB"
+    ],
+    "Information": [
+     "2 x RAM 32768 MB DDR4 ECC",
+     "2 x SSD M.2 NVMe 1 TB"
+    ],
+    "Specials": [
+     "IPv4",
+     "ECC"
+    ],
+    "Traffic": "unlimited",
+    "Bandwidth": 1000,
+    "OS": [
+     "Rescue system"
+    ],
+    "Datacenter": {
+     "Name": "HEL1-DC6",
+     "Datacenter": "#HEL1-DC6"
+    }
+   },
+   "Timer": {
+    "ReduceNext": 21293,
+    "ReduceNextHr": true,
+    "ReduceNextTimestamp": 1793690216
+   }
+  },
+  {
+   "Id": 3105638,
+   "Hardware": {
+    "CPU": {
+     "Name": "Intel Core i5-13500",
+     "CoreCount": 1
+    },
+    "RAM": {
+     "RealSize": 32768,
+     "Size": 64,
+     "SizeUnit": "GB",
+     "Amount": 2,
+     "ecc": false
+    },
+    "Storage": {
+     "RealSize": 3840,
+     "Size": 960,
+     "SizeUnit": "GB",
+     "Amount": 4,
+     "Disks": [
+      "960 GB Datacenter SSD",
+      "960 GB Datacenter SSD",
+      "512 GB SSD",
+      "512 GB SSD"
+     ],
+     "Details": {
+      "nvme": [
+       512,
+       512,
+       960,
+       960
+      ],
+      "sata": [],
+      "hdd": [],
+      "general": [
+       512,
+       960
+      ]
+     }
+    }
+   },
+   "Prices": {
+    "monthly": {
+     "EUR": 104,
+     "USD": 116
+    },
+    "hourly": {
+     "EUR": 0.1667,
+     "USD": 0.1859
+    },
+    "setup": {
+     "EUR": 0,
+     "USD": 0
+    },
+    "fixed": true
+   },
+   "IPPrices": {
+    "monthly": {
+     "EUR": 1.7,
+     "USD": 1.9
+    },
+    "hourly": {
+     "EUR": 0.0027,
+     "USD": 0.003
+    },
+    "Amount": 1
+   },
+   "Details": {
+    "Description": [
+     "IPv4",
+     "DC",
+     "NVME",
+     "SSD",
+     "+2x512.00GB",
+     "NVME",
+     "SSD",
+     "Intel Core i5-13500",
+     "2x RAM 32768 MB DDR4",
+     "2x SSD U.2 NVMe 960 GB Datacenter",
+     "2x SSD M.2 NVMe 512 GB"
+    ],
+    "Information": [
+     "2 x RAM 32768 MB DDR4",
+     "2 x SSD U.2 NVMe 960 GB Datacenter",
+     "2 x SSD M.2 NVMe 512 GB"
+    ],
+    "Specials": [
+     "IPv4"
+    ],
+    "Traffic": "unlimited",
+    "Bandwidth": 1000,
+    "OS": [
+     "Rescue system"
+    ],
+    "Datacenter": {
+     "Name": "FSN1-DC6",
+     "Datacenter": "#FSN1-DC6"
+    }
+   },
+   "Timer": {
+    "ReduceNext": 0,
+    "ReduceNextHr": true,
+    "ReduceNextTimestamp": 1793668923
+   }
+  },
+  {
+   "Id": 3088656,
+   "Hardware": {
+    "CPU": {
+     "Name": "AMD EPYC 7502P",
+     "CoreCount": 1
+    },
+    "RAM": {
+     "RealSize": 32768,
+     "Size": 128,
+     "SizeUnit": "GB",
+     "Amount": 4,
+     "ecc": true
+    },
+    "Storage": {
+     "RealSize": 960,
+     "Size": 960,
+     "SizeUnit": "GB",
+     "Amount": 1,
+     "Disks": [
+      "960 GB Datacenter SSD"
+     ],
+     "Details": {
+      "nvme": [
+       960
+      ],
+      "sata": [],
+      "hdd": [],
+      "general": [
+       960
+      ]
+     }
+    }
+   },
+   "Prices": {
+    "monthly": {
+     "EUR": 342,
+     "USD": 380
+    },
+    "hourly": {
+     "EUR": 0.5481,
+     "USD": 0.609
+    },
+    "setup": {
+     "EUR": 0,
+     "USD": 0
+    },
+    "fixed": false
+   },
+   "IPPrices": {
+    "monthly": {
+     "EUR": 1.7,
+     "USD": 1.9
+    },
+    "hourly": {
+     "EUR": 0.0027,
+     "USD": 0.003
+    },
+    "Amount": 1
+   },
+   "Details": {
+    "Description": [
+     "IPv4",
+     "iNIC",
+     "DC",
+     "NVME",
+     "SSD",
+     "ECC",
+     "INIC",
+     "AMD EPYC 7502P",
+     "4x RAM 32768 MB DDR4 ECC reg.",
+     "1x SSD U.2 NVMe 960 GB Datacenter",
+     "NIC 1 Gbit - Intel I350"
+    ],
+    "Information": [
+     "4 x RAM 32768 MB DDR4 ECC reg.",
+     "1 x SSD U.2 NVMe 960 GB Datacenter",
+     "NIC 1 Gbit - Intel I350"
+    ],
+    "Specials": [
+     "IPv4",
+     "iNIC",
+     "ECC"
+    ],
+    "Traffic": "unlimited",
+    "Bandwidth": 1000,
+    "OS": [
+     "Rescue system"
+    ],
+    "Datacenter": {
+     "Name": "HEL1-DC12",
+     "Datacenter": "#HEL1-DC12"
+    }
+   },
+   "Timer": {
+    "ReduceNext": 6307,
+    "ReduceNextHr": true,
+    "ReduceNextTimestamp": 1793675230
+   }
+  },
+  {
+   "Id": 3102593,
+   "Hardware": {
+    "CPU": {
+     "Name": "Intel Xeon E5-1650V3",
+     "CoreCount": 1
+    },
+    "RAM": {
+     "RealSize": 16384,
+     "Size": 128,
+     "SizeUnit": "GB",
+     "Amount": 8,
+     "ecc": true
+    },
+    "Storage": {
+     "RealSize": 960,
+     "Size": 480,
+     "SizeUnit": "GB",
+     "Amount": 2,
+     "Disks": [
+      "480 GB Datacenter SSD",
+      "480 GB Datacenter SSD"
+     ],
+     "Details": {
+      "nvme": [],
+      "sata": [
+       480,
+       480
+      ],
+      "hdd": [],
+      "general": [
+       480
+      ]
+     }
+    }
+   },
+   "Prices": {
+    "monthly": {
+     "EUR": 107,
+     "USD": 119
+    },
+    "hourly": {
+     "EUR": 0.1715,
+     "USD": 0.1907
+    },
+    "setup": {
+     "EUR": 0,
+     "USD": 0
+    },
+    "fixed": false
+   },
+   "IPPrices": {
+    "monthly": {
+     "EUR": 1.7,
+     "USD": 1.9
+    },
+    "hourly": {
+     "EUR": 0.0027,
+     "USD": 0.003
+    },
+    "Amount": 1
+   },
+   "Details": {
+    "Description": [
+     "IPv4",
+     "iNIC",
+     "DC",
+     "SSD",
+     "ECC",
+     "INIC",
+     "Intel Xeon E5-1650V3",
+     "8x RAM 16384 MB DDR4 ECC reg.",
+     "2x SSD SATA 480 GB Datacenter",
+     "NIC 1 Gbit - Intel I210"
+    ],
+    "Information": [
+     "8 x RAM 16384 MB DDR4 ECC reg.",
+     "2 x SSD SATA 480 GB Datacenter",
+     "NIC 1 Gbit - Intel I210"
+    ],
+    "Specials": [
+     "IPv4",
+     "iNIC",
+     "ECC"
+    ],
+    "Traffic": "unlimited",
+    "Bandwidth": 1000,
+    "OS": [
+     "Rescue system"
+    ],
+    "Datacenter": {
+     "Name": "FSN1-DC12",
+     "Datacenter": "#FSN1-DC12"
+    }
+   },
+   "Timer": {
+    "ReduceNext": 17604,
+    "ReduceNextHr": true,
+    "ReduceNextTimestamp": 1793686527
+   }
+  },
+  {
+   "Id": 3104640,
+   "Hardware": {
+    "CPU": {
+     "Name": "Intel Xeon W-2295",
+     "CoreCount": 1
+    },
+    "RAM": {
+     "RealSize": 32768,
+     "Size": 128,
+     "SizeUnit": "GB",
+     "Amount": 4,
+     "ecc": true
+    },
+    "Storage": {
+     "RealSize": 960,
+     "Size": 960,
+     "SizeUnit": "GB",
+     "Amount": 1,
+     "Disks": [
+      "960 GB Datacenter SSD"
+     ],
+     "Details": {
+      "nvme": [
+       960
+      ],
+      "sata": [],
+      "hdd": [],
+      "general": [
+       960
+      ]
+     }
+    }
+   },
+   "Prices": {
+    "monthly": {
+     "EUR": 216,
+     "USD": 240
+    },
+    "hourly": {
+     "EUR": 0.3462,
+     "USD": 0.3846
+    },
+    "setup": {
+     "EUR": 0,
+     "USD": 0
+    },
+    "fixed": false
+   },
+   "IPPrices": {
+    "monthly": {
+     "EUR": 1.7,
+     "USD": 1.9
+    },
+    "hourly": {
+     "EUR": 0.0027,
+     "USD": 0.003
+    },
+    "Amount": 1
+   },
+   "Details": {
+    "Description": [
+     "IPv4",
+     "iNIC",
+     "DC",
+     "NVME",
+     "SSD",
+     "ECC",
+     "INIC",
+     "Intel Xeon W-2295",
+     "4x RAM 32768 MB DDR4 ECC reg.",
+     "1x SSD U.2 NVMe 960 GB Datacenter",
+     "NIC 1 Gbit - Intel I210"
+    ],
+    "Information": [
+     "4 x RAM 32768 MB DDR4 ECC reg.",
+     "1 x SSD U.2 NVMe 960 GB Datacenter",
+     "NIC 1 Gbit - Intel I210"
+    ],
+    "Specials": [
+     "IPv4",
+     "iNIC",
+     "ECC"
+    ],
+    "Traffic": "unlimited",
+    "Bandwidth": 1000,
+    "OS": [
+     "Rescue system"
+    ],
+    "Datacenter": {
+     "Name": "FSN1-DC6",
+     "Datacenter": "#FSN1-DC6"
+    }
+   },
+   "Timer": {
+    "ReduceNext": 9838,
+    "ReduceNextHr": true,
+    "ReduceNextTimestamp": 1793678761
+   }
+  }
+ ],
+ "serverCount": 6
+}

@@ -1,4 +1,13 @@
-// The per-org in-flight cap for a create that skips the per-org spawn lock.
+// The per-org in-flight cap AND aggregate resource pool for a create that skips
+// the per-org spawn lock.
+//
+// THE POOL (2026-11-02). The org's aggregate CPU/RAM/disk pool used to be
+// counted only inside the create transaction, which is race-free only under the
+// spawn lock, so only orgs with an UNLIMITED pool could skip the lock. There are
+// no unlimited orgs now (config.ts orgPoolLimits), so the same admission
+// statement checks the pool too: sandbox_spawn_admit_pool (migration 0168)
+// sums the org's allocated sandboxes plus its live admissions' resources and
+// records this create's resources on its admission row.
 //
 // THE BUG THIS CLOSES. The create transaction enforces orgLimits().inflight by
 // counting the org's provisioning/starting sandboxes and refusing at the cap.
@@ -62,9 +71,16 @@ export const ADMISSION_TTL_S = 60;
 
 export type InflightAdmission =
   // gated=false: the admission statement failed and this create was let
-  // through without it (see admitInflight); the caller keeps its old count.
+  // through without it (see admitInflight); the caller keeps its old counts.
   | { admitted: true; id: string; inflight: number; gated: boolean }
-  | { admitted: false; inflight: number; cap: number };
+  | { admitted: false; kind?: 'inflight'; inflight: number; cap: number }
+  | { admitted: false; kind: 'pool'; resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number };
+
+/** What one create asks for, and the org's pool it must fit in. */
+export type PoolAsk = {
+  cpu: number; ramMb: number; diskGb: number;
+  maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number;
+};
 
 let lastFailLogAt = 0;
 
@@ -79,17 +95,27 @@ let lastFailLogAt = 0;
  * admission id is still returned, so a statement that committed but lost its
  * answer is consumed or given back like any other.
  */
-export async function admitInflight(orgId: string, cap: number): Promise<InflightAdmission> {
+export async function admitInflight(orgId: string, cap: number, pool?: PoolAsk): Promise<InflightAdmission> {
   const id = `spa_${ulid()}`;
   try {
-    const rows = await db.execute(sql`
-      SELECT admitted, inflight FROM sandbox_spawn_admit(${id}, ${orgId}, ${cap}, ${ADMISSION_TTL_S})
-    `) as unknown as Array<{ admitted: boolean; inflight: number }>;
+    const rows = (pool
+      ? await db.execute(sql`
+          SELECT admitted, inflight, resource, used, cap FROM sandbox_spawn_admit_pool(
+            ${id}, ${orgId}, ${cap}, ${ADMISSION_TTL_S},
+            ${pool.cpu}, ${pool.ramMb}, ${pool.diskGb},
+            ${pool.maxTotalCpu}, ${pool.maxTotalRamMb}, ${pool.maxTotalDiskGb})
+        `)
+      : await db.execute(sql`
+          SELECT admitted, inflight FROM sandbox_spawn_admit(${id}, ${orgId}, ${cap}, ${ADMISSION_TTL_S})
+        `)) as unknown as Array<{ admitted: boolean; inflight: number; resource?: string | null; used?: number | string | null; cap?: number | string | null }>;
     const r = rows[0];
     if (!r) throw new Error('sandbox_spawn_admit returned no row');
-    return r.admitted
-      ? { admitted: true, id, inflight: Number(r.inflight), gated: true }
-      : { admitted: false, inflight: Number(r.inflight), cap };
+    if (r.admitted) return { admitted: true, id, inflight: Number(r.inflight), gated: true };
+    if (pool && (r.resource === 'cpu' || r.resource === 'ram_mb' || r.resource === 'disk_gb')) {
+      const adding = r.resource === 'cpu' ? pool.cpu : r.resource === 'ram_mb' ? pool.ramMb : pool.diskGb;
+      return { admitted: false, kind: 'pool', resource: r.resource, used: Number(r.used), adding, cap: Number(r.cap) };
+    }
+    return { admitted: false, kind: 'inflight', inflight: Number(r.inflight), cap };
   } catch (e: any) {
     if (Date.now() - lastFailLogAt > 10_000) {
       lastFailLogAt = Date.now();

@@ -133,9 +133,35 @@ function bodyIsHoldable(req: Request): boolean {
   return Number.isFinite(length) && length >= 0 && length <= REMEMBERED_BODY_MAX;
 }
 
-async function hostRegionOf(sandboxId: string): Promise<{ region: string | null; exists: boolean }> {
+// The read in flight per sandbox: a prefetch and the router's own call share one query.
+const regionInflight = new Map<string, Promise<{ region: string | null; exists: boolean }>>();
+
+/**
+ * Starts the host-region read for a request sandboxRegionRouter will decide
+ * (/v1/sandboxes/sbx_…/<sub>, not a WebSocket upgrade) as soon as the request is
+ * authenticated, so it overlaps the org gates instead of waiting behind them: on
+ * prod each was its own ~14 ms round trip to the database, one after the other.
+ * The router's own call then reuses the result (or the error). Single-region
+ * control planes never read it, so they skip this too. Never throws.
+ */
+export function prefetchSandboxRegion(req: Request): void {
+  if (!myDatacenters()) return;
+  const m = /^\/v1\/sandboxes\/([^/]+)\/./.exec(new URL(req.url).pathname);
+  if (!m || !m[1].startsWith('sbx_') || !isProxyableRequest(req)) return;
+  hostRegionOf(m[1]).catch(() => {});
+}
+
+function hostRegionOf(sandboxId: string): Promise<{ region: string | null; exists: boolean }> {
   const hit = regionOf.get(sandboxId);
-  if (hit && hit.expires > Date.now()) return hit;
+  if (hit && hit.expires > Date.now()) return Promise.resolve(hit);
+  const pending = regionInflight.get(sandboxId);
+  if (pending) return pending;
+  const read = readHostRegion(sandboxId).finally(() => regionInflight.delete(sandboxId));
+  regionInflight.set(sandboxId, read);
+  return read;
+}
+
+async function readHostRegion(sandboxId: string): Promise<{ region: string | null; exists: boolean }> {
   const rows = await db.execute(sql`
     SELECT COALESCE(h.region, s.region) AS host_region
       FROM ${sandboxes} s
@@ -155,7 +181,7 @@ async function hostRegionOf(sandboxId: string): Promise<{ region: string | null;
 }
 
 /** Test-only. */
-export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); ownerOf.clear(); ownerTtlMs = PLACED_TTL_MS; }
+export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); regionInflight.clear(); ownerOf.clear(); ownerTtlMs = PLACED_TTL_MS; }
 
 /** Test-only: shorten how long a discovered owner is remembered. */
 export function __setRememberedOwnerTtlForTests(ms: number): void { ownerTtlMs = ms; }

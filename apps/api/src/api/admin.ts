@@ -29,6 +29,7 @@ import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
+import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
@@ -46,6 +47,7 @@ import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
+import { adminReadDb } from '../adminReadDb';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
@@ -77,7 +79,15 @@ const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_pro
 const ANALYTICS_TTL_MS = 60_000;
 // Display-only fleet counts/history may lag by ten seconds. Live host health,
 // placement limits and regional authentication are always evaluated per request.
-const CAPACITY_HISTORY_TTL_MS = 10_000;
+const CAPACITY_HISTORY_TTL_MS = 60_000;
+/** Past the TTL, serve the last value and refresh in the background for this long (analyticsCache.ts). */
+const CAPACITY_HISTORY_STALE_MS = 30 * 60_000;
+/** top-orgs.json scans every sandbox twice (prod 2026-11-03: past the 30 s statement timeout). */
+const TOP_ORGS_TTL_MS = 5 * 60_000;
+/** capacity-plan.json: fresh for a minute, served stale up to 15 min while it refreshes. */
+const CAPACITY_PLAN_TTL_MS = 60_000;
+const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
+const TOP_ORGS_STALE_MS = 60 * 60_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -574,7 +584,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // several admins may hold that tab at once. Recomputing a GROUP BY over a
     // day of billing_events per poll, per tab, is work the product never asked
     // for — see analyticsCache.ts. Keyed on `hours`, its only input.
-    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => db.execute(sql`
+    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => adminReadDb().execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
@@ -1480,6 +1490,37 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // Capacity PLAN — the demand side next to /capacity.json's supply side: every
+  // active org's tier, cap and 7-day use, the sum of the caps sold against the
+  // hosts that exist, and how many hosts of which shape to buy (capacityPlan.ts).
+  // Computed live from this region's capacity_samples; ?regions=all asks every
+  // region, because org pools are enforced and planned per region.
+  .get('/capacity-plan.json', async (c) => {
+    const [plans, peers] = await Promise.all([
+      // Served from the analytics cache, refreshed behind the request: the
+      // plan reads 7 days of capacity_samples and an hour of pool_exceeded
+      // audits, and prod answered it in 1.1 s p50, 4.6 s p90 (2026-11-03, 3 h)
+      // on an admin tab that polls it. The planner tick recomputes the same
+      // plan every 5 min anyway (capacitySampler.ts).
+      cachedAnalytics('admin:capacity-plan', CAPACITY_PLAN_TTL_MS, () => loadCapacityPlans(adminReadDb()), { staleMs: CAPACITY_PLAN_STALE_MS }),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, (body: any) => {
+            if (!Array.isArray(body?.plans) || !body.plans.every((p: any) => p && typeof p.region === 'string' && Array.isArray(p.pools) && Array.isArray(p.orgs))) {
+              throw new Error('invalid regional capacity plan');
+            }
+            return body.plans;
+          })
+        : Promise.resolve([]),
+    ]);
+    const seen = new Set(plans.map((p) => p.region));
+    const merged = [...plans];
+    for (const r of peers) if (r.ok) for (const p of r.rows as any[]) if (!seen.has(p.region)) { seen.add(p.region); merged.push(p); }
+    return c.json({
+      plans: merged,
+      unavailableRegions: peers.filter((r) => !r.ok).map((r) => ({ region: r.region, error: r.error ?? 'unknown' })),
+    });
+  })
+
   // Capacity dashboard — cluster aggregates + per-host utilization + recent
   // "no capacity" rejections + a 24-h trend of created sandboxes. The
   // recommendation field is what the operator looks at first: 🟢 / 🟡 / 🔴 +
@@ -1514,16 +1555,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE h.state != 'lost'
          ORDER BY h.ram_allocated_mb::float / NULLIF(h.ram_total_mb, 0) DESC NULLS LAST
       `),
-      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT state, count(*)::int AS n
           FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          GROUP BY state
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
-      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT created_at, org_id, resource_id, ip,
                metadata->'excluded_hosts' AS excluded_hosts,
                metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
@@ -1532,17 +1573,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND created_at > NOW() - INTERVAL '1 hour'
          ORDER BY created_at DESC, id DESC
          LIMIT 51
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
-      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
+      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => adminReadDb().execute(sql`
         SELECT date_trunc('hour', created_at) AS hour, count(*)::int AS n
           FROM sandboxes
          WHERE org_id != 'org_pool_warm_internal'
            AND created_at > NOW() - INTERVAL '24 hours'
          GROUP BY 1
          ORDER BY 1
-      `)),
+      `), { staleMs: CAPACITY_HISTORY_STALE_MS }),
       // Warm-pool fill rate.
       db.execute(sql`
         SELECT count(*)::int AS n
@@ -1722,7 +1763,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so
   // summing them must never be presented as physically reclaimable disk.
   .get('/top-orgs.json', async (c) => {
-    const rows = await db.execute(sql`
+    const rows = await cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(sql`
       WITH sandbox_activity AS (
         SELECT s.org_id,
                COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')      ::int AS running,
@@ -1835,7 +1876,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN region_breakdown r ON r.org_id = COALESCE(s.org_id, t.org_id)
        ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
        LIMIT 100
-    `);
+    `), { staleMs: TOP_ORGS_STALE_MS });
     // Fold the raw per-datacenter running counts up to the public region a user
     // sees (sandboxes.region stores a DC code like nl-ams; publicRegionForDatacenter
     // maps it to eu-west). Summing per public region keeps the strip honest when a
@@ -2644,6 +2685,54 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!done) return c.json({ command_id: id, commit_id: commit.id, state: 'running' }, 202);
     return c.json({ command_id: id, commit_id: commit.id, state: done.status, ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null },
       done.status === 'done' ? 200 : 502);
+  })
+
+  // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
+  // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
+  // volume to format 2. A host writes recipes and packs for the head image and
+  // verifies every block byte for byte; the control plane then flips vol_format
+  // in one guarded statement (head unchanged, no mount). Idempotent: a converted
+  // volume answers state=converted, a running conversion is joined, a verified
+  // one that was never flipped is flipped. wait returns the host's result (with
+  // the flip's outcome in volume.vol_format). A mounted volume, a root disk
+  // (unless allow_root) and a head not yet durable are refused.
+  .post('/vol/convert', async (c) => {
+    const body = z.object({
+      volume: z.string().min(1).max(128), org_id: z.string().min(1).max(64).optional(), host_id: z.string().min(1).max(64).optional(),
+      wait: z.boolean().default(false), verify_only: z.boolean().default(false), allow_root: z.boolean().default(false),
+      batch_blocks: z.number().int().min(1).max(4096).optional(), parallel: z.number().int().min(1).max(8).optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const auth = c.get('auth');
+    const orgId = body.data.org_id ?? auth?.orgId;
+    if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
+    const { resolveVolume } = await import('../vol/service');
+    const vol = await resolveVolume(orgId, body.data.volume);
+    if (!vol) return c.json({ error: 'volume not found', code: 'not_found' }, 404);
+    const cv = await import('../vol/convert');
+    const started = await cv.startConversion(vol, {
+      hostId: body.data.host_id ?? null, verifyOnly: body.data.verify_only, allowRoot: body.data.allow_root,
+      batchBlocks: body.data.batch_blocks, parallel: body.data.parallel,
+    });
+    if (!started.ok) return c.json({ error: started.refusal.error, code: started.refusal.code }, started.refusal.status);
+    if (started.state === 'converted' || started.state === 'flipped') {
+      return c.json({ state: started.state, vol_format: started.volFormat, volume_id: vol.id });
+    }
+    await auditRaw({
+      orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.convert.request', resourceType: 'volume', resourceId: vol.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { host_id: started.hostId, command_id: started.commandId, commit_id: started.commitId, verify_only: body.data.verify_only, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    const base = { volume_id: vol.id, command_id: started.commandId, host_id: started.hostId, commit_id: started.commitId };
+    if (!body.data.wait) return c.json({ ...base, state: started.state }, 202);
+    const { waitForCommand } = await import('./_helpers');
+    const done = await waitForCommand(started.commandId, 600_000);
+    if (!done) return c.json({ ...base, state: 'running' }, 202);
+    // The completion flipped the volume (or did not) before it answered us.
+    const { volumes } = await import('../db/schema');
+    const [after] = await db.select({ f: volumes.volFormat, head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+    return c.json({ ...base, state: done.status, vol_format: Number(after?.f ?? 1), head_commit_id: after?.head ?? null,
+      ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null }, done.status === 'done' ? 200 : 502);
   })
 
   .get('/vol/legacy', async (c) => {

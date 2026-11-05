@@ -58,11 +58,12 @@ func TestPollTimeoutExceedsWait(t *testing.T) {
 	}
 }
 
-// The CP caps any wait at 25s (MAX_POLL_WAIT_MS in apps/api/src/api/hosts.ts). Asking
+// The CP caps any wait at MAX_POLL_WAIT_MS (apps/api/src/api/hosts.ts = 8000). Asking
 // for more would mean the server returns before we expect it, and idleBackoff would
-// then misread a real wait as an old CP and re-introduce the busy-loop.
+// then misread a real ~8s wait as an old CP and re-introduce the 25ms busy-loop sleep
+// (the 2026-10-14 MAX_POLL_WAIT_MS 25s->8s regression: pollWaitMs=20000 > cap=8000).
 func TestPollWaitWithinServerCap(t *testing.T) {
-	const serverCapMs = 25000
+	const serverCapMs = 8000 // MAX_POLL_WAIT_MS in apps/api/src/api/hosts.ts
 	if pollWaitMs > serverCapMs {
 		t.Fatalf("pollWaitMs %d exceeds the CP cap %d", pollWaitMs, serverCapMs)
 	}

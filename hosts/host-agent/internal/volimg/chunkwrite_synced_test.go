@@ -51,7 +51,7 @@ func TestChunkedSyncedCopyOnAnotherHostStoresNoChunks(t *testing.T) {
 	write := func(st *S3Store, upload string) ChunkedResult {
 		t.Helper()
 		res, err := WriteChunked(context.Background(), ChunkedWrite{
-			Org: "org", VolumeID: "vol", Upload: upload, Store: st, Catalog: cat, Shas: shas, Logf: t.Logf,
+			Org: "org", VolumeID: "vol", Upload: upload, Store: st, Catalog: cat, Shas: shas, Logf: testLogf(t),
 			Plan: ChunkPlanIn{
 				Blocks: blocks, Files: []FileExtents{file},
 				Read:  func(off int64, p []byte) error { copy(p, img[off:]); return nil },

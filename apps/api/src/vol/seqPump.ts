@@ -23,7 +23,7 @@
 // flag off for every org, the pump holds no connection at all.
 
 import { eachLimited } from './driveLog';
-import { sequenceStream, streamReplicas, type HandTo, type SequenceResult, type StreamReplica } from './seqStream';
+import { sequenceStream, streamReplicas, type HandTo, type KnownReplica, type SequenceResult, type StreamReplica } from './seqStream';
 import { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, vsockProxyTLSOpts } from '../invmAgent';
 
 export type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
@@ -68,6 +68,8 @@ export const httpTransport: Transport = {
 export type PumpStats = {
   hosts: number; replicas: number; pulls: number; pullErrors: number; batches: number; ops: number;
   pushes: number; pushErrors: number; gaps: number; fenced: number; refused: number; lastPushMs: number;
+  /** Hand-overs sequenced in one round trip (seqStream.ts sequenceFresh). */
+  oneTrip: number;
 };
 
 /** Where a hand-over's time went, from the poll that brought it to the push that delivered it. */
@@ -102,9 +104,11 @@ export type PumpOpts = {
    * Sequence one hand-over. `handTo` is who its rows will be pushed to: the
    * sequencer records each one's hand-over mark (driveLog.ts
    * recordLogHanded) in the same transaction, so the mark is down before
-   * any push goes out and costs no round trip of its own.
+   * any push goes out and costs no round trip of its own. `known` is the
+   * replica's volume and org as the replica list has them: with it a
+   * hand-over whose plan is known up front takes one round trip.
    */
-  sequence?: (hostId: string, body: unknown, handTo: HandTo[]) => Promise<SequenceResult>;
+  sequence?: (hostId: string, body: unknown, handTo: HandTo[], known?: KnownReplica) => Promise<SequenceResult>;
   refreshMs?: number;
   waitMs?: number;
   log?: (msg: string) => void;
@@ -116,7 +120,7 @@ export function createSeqPump(opts: PumpOpts) {
   const sequence = opts.sequence ?? sequenceStream;
   const waitMs = opts.waitMs ?? PULL_WAIT_MS;
   const log = opts.log ?? ((m: string) => console.log(m));
-  const stats: PumpStats = { hosts: 0, replicas: 0, pulls: 0, pullErrors: 0, batches: 0, ops: 0, pushes: 0, pushErrors: 0, gaps: 0, fenced: 0, refused: 0, lastPushMs: 0 };
+  const stats: PumpStats = { hosts: 0, replicas: 0, pulls: 0, pullErrors: 0, batches: 0, ops: 0, pushes: 0, pushErrors: 0, gaps: 0, fenced: 0, refused: 0, lastPushMs: 0, oneTrip: 0 };
   const seqW = window(), pushW = window(), totalW = window();
   const slow: HandOverTiming[] = [];
   const now = () => performance.now();
@@ -221,7 +225,9 @@ export function createSeqPump(opts: PumpOpts) {
   async function handle(hostId: string, b: PullBatch, polled: number): Promise<SeqAck> {
     const upTo = Math.max(0, ...b.ops.map((o) => Number(o.clientSeq) || 0));
     const ack: SeqAck = { replicaId: b.replicaId, epoch: b.epoch, boot: b.boot, upTo };
-    const volumeId = byId.get(b.replicaId)?.volumeId ?? b.replicaId;
+    const rep = byId.get(b.replicaId);
+    const volumeId = rep?.volumeId ?? b.replicaId;
+    const known = rep && rep.hostId === hostId ? { volumeId: rep.volumeId, orgId: rep.orgId } : undefined;
     stats.batches++;
     stats.ops += b.ops.length;
     const res = await withVolume(volumeId, async () => {
@@ -229,9 +235,10 @@ export function createSeqPump(opts: PumpOpts) {
       // Pushed to exactly the replicas whose marks the transaction records.
       const targets = replicas.filter((t) => t.volumeId === volumeId && t.id !== b.replicaId);
       const handTo = targets.map((t) => ({ id: t.id, volumeId: t.volumeId, epoch: t.epoch }));
-      const r = await sequence(hostId, b, handTo);
+      const r = await sequence(hostId, b, handTo, known);
       const sequenced = now();
       seqW.add(sequenced - locked);
+      if (r.kind === 'ok' && r.oneTrip) stats.oneTrip++;
       if (r.kind === 'ok' && r.fresh.length) {
         const clock: Clock = { replicaId: b.replicaId, polled, lockMs: locked - polled, seqMs: sequenced - locked, queued: sequenced };
         if (r.volumeId === volumeId) for (const t of targets) queuePush(t, r, clock);

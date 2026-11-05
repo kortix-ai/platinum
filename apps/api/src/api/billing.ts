@@ -15,6 +15,7 @@
 // pre-auth route (see src/api/stripeWebhook.ts + its mount in server.ts) — it
 // can't live here because everything under /v1/* requires auth.
 
+import { configuredPublicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -179,7 +180,8 @@ async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise
 // allowlist gate matters — a redirect target taken from an unvetted Origin header
 // is an open redirect with a Stripe session id attached to it.
 function appOrigin(c: any): string {
-  if (process.env.PT_PUBLIC_APP_ORIGIN) return process.env.PT_PUBLIC_APP_ORIGIN;
+  const configured = configuredPublicAppOrigin();
+  if (configured) return configured;
   const hdr = c.req.header('origin') || '';
   if (hdr && isDashboardOrigin(hdr)) return hdr;
   const ref = c.req.header('referer') || '';

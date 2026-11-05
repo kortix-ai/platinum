@@ -45,8 +45,12 @@ const WAIT = /\bawait waitForCommand\(/;
 /**
  * Handing work to a host is the ACT that must not happen on a stale claim. A
  * command carries the sandbox id to a machine that will touch its files.
+ *
+ * A command split with prepareHostCommand (hostCommandPolicy.ts) is handed over
+ * by its `insert()`, not by the prepare: the prepare only sends the row's reads,
+ * so /start can send them beside its claim re-check and insert after it.
  */
-const ENQUEUE = /\bawait enqueueHostCommand\(|\bawait writeWithVsockCid\(/;
+const ENQUEUE = /\bawait enqueueHostCommand\(|\bawait writeWithVsockCid\(|\bawait \w+\.insert\(\)/;
 
 /**
  * What a re-check looks like. Either form is accepted because both are used and

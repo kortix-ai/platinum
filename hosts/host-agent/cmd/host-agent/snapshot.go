@@ -1040,6 +1040,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
 	cloneSnapDir := filepath.Join(jailDir, "snap")
 	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 	// The clone's jail/snap holds symlinks to this shared template snapshot; CH
@@ -1054,12 +1055,14 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
 	if err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
 	if err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 	tapName := fmt.Sprintf("pt-clo-%d", ipOct)
@@ -1068,6 +1071,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// the baked-IP L2 collision that used to force per-template serialization.
 	if err := setupTAPDetached(tapName, newMac); err != nil {
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
@@ -1075,11 +1079,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", err
 	}
 	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones.
@@ -1088,6 +1094,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
+			cleanupJailIfOurs()
 			return "", fmt.Errorf("symlink %s: %w", f, err)
 		}
 	}
@@ -1126,17 +1133,24 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
 	// entry to publish failed-start if CH dies during setup.
+	//
+	// ip is the address allocIP reserved for THIS clone, not the snapshot's
+	// baked one, from the moment the entry exists. Every failure below tears
+	// down through stopVM, which releases v.ip: an entry naming the baked
+	// address freed the slot of whatever holds it on this host (the snapshot's
+	// source, or a neighbour since handed it) and leaked ipOct.
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
-		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
+		vsockCid: 0, tapName: tapName, ip: newIP, mac: newMac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
@@ -1195,6 +1209,23 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Clone hygiene, FIRST: every clone of this snapshot resumed the same
+	// kernel CRNG, machine-id and host keys (clone_hygiene.go). Before the TAP
+	// joins the bridge and before anything else talks to the guest, so nothing
+	// it hands out is drawn from the shared state. Refused rather than served:
+	// a clone that cannot be reseeded would hand its user the same keys,
+	// tokens and UUIDs as every sibling, and nothing downstream could tell.
+	// The control plane falls back to a cold boot of the same sandbox
+	// (restoreColdFallback.ts), whose CRNG is its own.
+	// The new machine-id and host keys are made alongside the network steps
+	// below and waited for before the clone is reported running.
+	finishHygiene, err := startCloneHygiene(sandboxID, hygieneSharedImage)
+	if err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: %w", err)
+	}
+	tHygiene := time.Now()
+
 	// Trust installation is necessary before the credential can arm, but it is
 	// independent of the mandatory MAC/IP move and reachability gate below.
 	// Run both at once so the CA does not become a second readiness phase.
@@ -1252,12 +1283,6 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
 
-	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
-	// IP momentarily until its `ip addr flush` completes (microseconds).
-	vmsMu.Lock()
-	vms[sandboxID].ip = newIP
-	vmsMu.Unlock()
-
 	// HARD gate: confirm the guest actually owns newIP on the bridge before this
 	// spare can be claimed. reconfigure_net is fire-and-forget (replies before
 	// the guest's async flush+add); without this verify a silently-failed
@@ -1287,6 +1312,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		}
 		markGuestCAReady(sandboxID, guestCA)
 	}
+	// The identity half of the clone hygiene, started right after the reseed.
+	tIdentity := time.Now()
+	finishHygiene()
+	msIdentityWait := time.Since(tIdentity).Milliseconds()
 
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
 	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
@@ -1307,14 +1336,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
 		msClone,
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
-		tReconf.Sub(tReady).Milliseconds(),
+		tHygiene.Sub(tReady).Milliseconds(),
+		tReconf.Sub(tHygiene).Milliseconds(),
+		msIdentityWait,
 		meta.GuestIP, newIP, tapName,
 	)
 	return newIP, nil
@@ -1482,7 +1513,7 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	defer conn.Close()
 	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
 	script := fmt.Sprintf("printf '%%s' '%s' | base64 -d > /etc/pt-env", enc)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		return fmt.Errorf("exec write: %w", err)
 	}
 	var r guestResp
@@ -1760,7 +1791,7 @@ func setGuestMAC(sandboxID, mac string) {
 	script := fmt.Sprintf(`cur=$(cat /sys/class/net/eth0/address 2>/dev/null); `+
 		`if [ "$cur" != %q ]; then ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
 		`printf '%%s' "$(cat /sys/class/net/eth0/address 2>/dev/null)"`, mac, mac)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s set-mac write: %v", sandboxID, err)
 		return
 	}
@@ -1822,20 +1853,29 @@ func startGuestNetKeepalive(sandboxID string) {
 	// Singleton via `flock -n` — NOT pgrep: a pgrep for a marker self-matches this
 	// launcher's OWN cmdline (the marker string is in the script), so it always
 	// thought a keepalive was already running and never launched (the ka=0-
-	// everywhere bug). flock holds /tmp/pt-ka.lock for the keepalive's whole
+	// everywhere bug). flock holds /run/pt/ka.lock for the keepalive's whole
 	// lifetime; a redundant launch (e.g. the 30s ensurer) fails to acquire it and
 	// exits without starting a duplicate. The `# pt-netkeepalive` marker is kept
 	// only for ps/verification visibility, no longer load-bearing.
-	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
+	//
+	// The lock is on /run/pt, a tmpfs (guest_guard.go), not /tmp: /tmp is a
+	// loop file on the guest's root disk, and the 30 s ensurer's open of it
+	// blocked with everything else on that disk under a write storm (prod
+	// 2026-11-04 19:06, main2). A running pt-ka is found by its comm with
+	// shell builtins first, so a keepalive started under the old /tmp lock is
+	// not doubled.
+	script := strings.ReplaceAll(guestRunTmpfs, "\n", "; ") +
+		`for c in /proc/[0-9]*/comm; do n=; read -r n 2>/dev/null < "$c"; [ "$n" = pt-ka ] && { echo running-ka; exit 0; }; done; ` +
+		`GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
 		// Prefer the static pt-ka binary (baked into templates by
 		// template-from-docker.sh) — it has no python3 dependency, which slim
 		// images (debian-slim, alpine) don't ship; their stateful forks used
 		// to run with NO keepalive. Same flock singleton + setsid escape as
 		// the python fallback below; ` + "`# pt-netkeepalive`" + ` marker kept for
 		// ps visibility.
-		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /tmp/pt-ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
+		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /run/pt/ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
-		`setsid flock -n /tmp/pt-ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
+		`setsid flock -n /run/pt/ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
 def ck(d):
  s=0
  for i in range(0,len(d)-1,2): s+=(d[i]<<8)+d[i+1]
@@ -1858,7 +1898,7 @@ while 1:
 		// always wins, THEN report. (This is why an un-slept launch vanished ~half
 		// the time, leaving spares uncovered.)
 		`sleep 0.05; echo started`
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s net-keepalive write: %v", sandboxID, err)
 		return
 	}

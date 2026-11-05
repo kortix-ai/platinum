@@ -47,10 +47,15 @@ package vold
 // traceStableMounts of the last traceStableOf mounts read it: a startup set
 // read every time qualifies from the third mount on, a one-off read never
 // does. And the trace remembers how its last prefetch did: a prefetch fetches
-// at most twice what the last one saw read, plus traceGrowBlocks, and one
-// whose blocks were read less than half the time makes the next mounts skip
-// the prefetch (1, 2, 4 ... traceMaxSkip mounts), while still recording. An
-// unhelpful trace costs one mount's prefetch, not every mount's.
+// its boot set (the stable blocks the last mount read too), then other blocks
+// up to the larger of the boot set and what the last one saw read, plus
+// traceSlackBlocks (never more than twice what it read plus
+// traceGrowBlocks). The blocks past the boot set are fetched only while no
+// read on the host waits on a fetch, and skipped from the first that finds
+// one waiting. One whose blocks were hardly read (under 1 in traceSkipBelow) makes the
+// next mounts skip the prefetch (1, 2, 4 ... traceMaxSkip mounts), while
+// still recording. An unhelpful trace costs one mount's prefetch, not every
+// mount's, and a prefetch the guest uses is never skipped.
 //
 // What was just written is prefetched too. A checkpoint handoff is a
 // writer saving a large file and a new sandbox, on any host, opening the
@@ -110,6 +115,17 @@ const (
 	// traceGrowBlocks: a prefetch takes at most twice the blocks the last
 	// prefetch saw read, plus these.
 	traceGrowBlocks = 64
+	// traceSlackBlocks: a prefetch takes at most the larger of its boot set
+	// and what the last prefetch saw read, plus these.
+	traceSlackBlocks = 32
+	// traceRecentFirst bounds the recent blocks of a prefetch that has no
+	// feedback yet (the trace was never prefetched): 1 GiB. Once a prefetch
+	// has run, the recent blocks share its limit with the traced ones.
+	traceRecentFirst = 1024
+	// traceSkipBelow: a prefetch whose guest read fewer than 1 in this many
+	// of its blocks makes the next mounts skip theirs. One read better than
+	// that is never skipped; the usage limit shrinks what it left unread.
+	traceSkipBelow = 8
 	// traceMaxSkip bounds the mounts a poor prefetch makes skip theirs.
 	traceMaxSkip = 16
 	// traceLocalKeep bounds the traces kept in the data dir.
@@ -143,6 +159,21 @@ func (e traceEntry) stable() bool {
 	return bits.OnesCount8(e.Seen&(1<<traceStableOf-1)) >= traceStableMounts
 }
 
+// isBoot reports whether the entry is of the boot set: stable, and read by
+// the latest recorded mount too.
+func (e traceEntry) isBoot() bool { return e.stable() && e.Seen&1 != 0 }
+
+// bootLen is how many of plan's blocks, its first, are the boot set.
+func (d *bootTraceDoc) bootLen() int {
+	n := 0
+	for _, e := range d.Entries {
+		if n < traceMaxBlocks && e.isBoot() {
+			n++
+		}
+	}
+	return n
+}
+
 // bootTraceDoc is a stored trace.
 type bootTraceDoc struct {
 	Entries []traceEntry
@@ -162,25 +193,46 @@ func (d *bootTraceDoc) plan() []int64 {
 	if d == nil || d.Skip > 0 {
 		return nil
 	}
-	limit := traceMaxBlocks
-	if d.Fetched > 0 {
-		limit = min(limit, 2*int(d.Used)+traceGrowBlocks)
-	}
 	var out []int64
 	in := map[int64]bool{}
+	// The boot set: stable blocks the last recorded mount read as well.
+	// Every mount reads them, so they are prefetched whatever the limit;
+	// the limit shrinks only the rest.
 	for _, e := range d.Entries {
-		if len(out) == limit {
+		if len(out) == traceMaxBlocks {
 			break
 		}
-		if e.stable() {
+		if e.isBoot() {
+			out = append(out, e.Blk)
+			in[e.Blk] = true
+		}
+	}
+	limit := traceMaxBlocks
+	if d.Fetched > 0 {
+		used := int(d.Used)
+		limit = min(limit, 2*used+traceGrowBlocks, max(len(out), used)+traceSlackBlocks)
+	}
+	limit = max(limit, len(out))
+	for _, e := range d.Entries {
+		if len(out) >= limit {
+			break
+		}
+		if e.stable() && !in[e.Blk] {
 			out = append(out, e.Blk)
 			in[e.Blk] = true
 		}
 	}
 	recent := slices.Clone(d.Recent)
 	slices.Sort(recent)
+	// Recent blocks obey the same limit as the traced ones, so a prefetch
+	// whose blocks went unread shrinks them too; before any feedback they
+	// are held to traceRecentFirst.
+	rlimit := limit
+	if d.Fetched == 0 {
+		rlimit = min(limit, len(out)+traceRecentFirst)
+	}
 	for _, b := range recent {
-		if len(out) == traceMaxBlocks {
+		if len(out) >= rlimit {
 			break
 		}
 		if !in[b] {
@@ -302,8 +354,8 @@ func decodeTrace(b []byte) (*bootTraceDoc, error) {
 // it read; a block none of the last traceStableOf mounts read, or past the
 // image's nb blocks, is dropped; at most traceMaxBlocks, stable blocks
 // first. Its prefetch record: prefetched are the blocks this mount's
-// prefetch took (nil: none ran), and a prefetch whose blocks were read less
-// than half the time makes the next mounts skip theirs.
+// prefetch took (nil: none ran), and a prefetch whose blocks were hardly
+// read (under 1 in traceSkipBelow) makes the next mounts skip theirs.
 func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) bootTraceDoc {
 	if inh == nil {
 		inh = &bootTraceDoc{}
@@ -348,7 +400,7 @@ func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) b
 			}
 		}
 		out.Fetched, out.Used = uint32(len(prefetched)), uint32(used)
-		if 2*used < len(prefetched) {
+		if traceSkipBelow*used < len(prefetched) {
 			out.Backoff = min(max(1, 2*inh.Backoff), traceMaxSkip)
 			out.Skip = out.Backoff
 		}
@@ -359,6 +411,13 @@ func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) b
 		out.Fetched, out.Used, out.Backoff = inh.Fetched, inh.Used, inh.Backoff
 	}
 	return out
+}
+
+// carriedTrace is a commit a mount gave its trace, with that commit's
+// recent blocks.
+type carriedTrace struct {
+	ref    CommitRef
+	recent []int64
 }
 
 // bootTrace is a mount's recording (Mount.trace).
@@ -383,6 +442,16 @@ type bootTrace struct {
 	// cur is what the mount's commits carry: the inherited trace until the
 	// window ends, the merged one after.
 	cur atomic.Pointer[bootTraceDoc]
+	// carried: the newest commit given a trace while the window was open,
+	// and its recent blocks (nil: none). Such a commit holds the inherited
+	// trace, without what this mount read and how its prefetch did, and it
+	// is the commit the next mount opens: the window's end stores the
+	// merged trace for it too.
+	carried *carriedTrace
+	// storeMu orders the mount's trace stores. Each writes the trace that
+	// is current when it runs, so a carry that runs late never puts the
+	// inherited trace back over the merged one.
+	storeMu sync.Mutex
 	// timer ends the window traceWindow after start.
 	timer *time.Timer
 	// stop ends the mount's prefetch (on close).
@@ -435,15 +504,21 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	if doc == nil {
 		return
 	}
-	blks := doc.plan()
+	blks, boot := doc.plan(), 0
+	if len(blks) > 0 {
+		boot = min(doc.bootLen(), len(blks))
+	}
 	if nb := int64(len(m.ls.Load().base.Blocks)); len(blks) > 0 {
-		kept := blks[:0:0]
-		for _, b := range blks {
+		kept, kb := blks[:0:0], 0
+		for i, b := range blks {
 			if b < nb {
 				kept = append(kept, b)
+				if i < boot {
+					kb++
+				}
 			}
 		}
-		blks = kept
+		blks, boot = kept, kb
 	}
 	t := &m.trace
 	t.mu.Lock()
@@ -462,7 +537,7 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	}
 	ev0 := m.d.l1.Evictions.Load()
 	res, err := m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: ref, L2: st.Policy.L2,
-		Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks})
+		Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks, BootBlocks: boot})
 	if res.Joined {
 		return
 	}
@@ -499,7 +574,8 @@ func (m *Mount) noteTrace(blk int64) {
 }
 
 // endTrace ends the recording window (once) and stores, in the background,
-// what it recorded for the image the mount opened at.
+// what it recorded for the image the mount opened at and for the newest
+// commit the mount made while it recorded.
 func (m *Mount) endTrace() {
 	t := &m.trace
 	t.mu.Lock()
@@ -512,15 +588,19 @@ func (m *Mount) endTrace() {
 	}
 	read := t.order
 	t.order, t.seen = nil, nil
+	carried := t.carried
+	t.carried = nil
 	var merged bootTraceDoc
-	if len(read) > 0 {
+	// A prefetch that ran but saw no read still records that it went unused.
+	record := len(read) > 0 || len(t.prefetched) > 0
+	if record {
 		merged = mergeTrace(read, t.inherited, t.prefetched, int64(len(m.ls.Load().base.Blocks)))
 		merged.Recent = t.inheritedRecent
 		t.cur.Store(&merged)
 		t.wg.Add(1)
 	}
 	t.mu.Unlock()
-	if len(read) == 0 {
+	if !record {
 		return
 	}
 	go func() {
@@ -534,7 +614,18 @@ func (m *Mount) endTrace() {
 		}
 		log.Printf("[vold] %s boot trace recorded: %d blocks read, %d kept (%d stable); prefetch used %d/%d, skip %d",
 			m.key(), len(read), len(merged.Entries), stable, merged.Used, merged.Fetched, merged.Skip)
+		t.storeMu.Lock()
+		defer t.storeMu.Unlock()
 		m.storeTrace(st, st.MountedCommit, merged)
+		// The mount's own commits made during the window (a writable
+		// mount's first writes, the filesystem's own among them) carried
+		// the inherited trace: the next mount opens the newest of them, and
+		// without this it would repeat a prefetch this one found unused.
+		if carried != nil && carried.ref.CommitID != st.MountedCommit.CommitID {
+			own := merged
+			own.Recent = carried.recent
+			m.storeTrace(st, carried.ref, own)
+		}
 	}()
 }
 
@@ -551,22 +642,32 @@ func (m *Mount) closeTrace() {
 
 // carryTrace gives a commit of the mount the mount's trace with recent as
 // its recent blocks, in the background. It is called while the commit's
-// blocks upload: a commit that never lands leaves a hint nothing reads.
+// blocks upload: a commit that never lands leaves a hint nothing reads. A
+// commit made while the window is open is noted, so that the window's end
+// gives it the merged trace.
 func (m *Mount) carryTrace(ref CommitRef, recent []int64) {
-	if !m.trace.carry.Load() {
+	t := &m.trace
+	if !t.carry.Load() || ref.CommitID == "" {
 		return
 	}
-	var doc bootTraceDoc
-	if p := m.trace.cur.Load(); p != nil {
-		doc = *p
+	t.mu.Lock()
+	if t.on.Load() {
+		t.carried = &carriedTrace{ref: ref, recent: recent}
 	}
-	doc.Recent = recent
-	if (len(doc.Entries) == 0 && len(doc.Recent) == 0) || ref.CommitID == "" {
-		return
-	}
-	m.trace.wg.Add(1)
+	t.wg.Add(1)
+	t.mu.Unlock()
 	go func() {
-		defer m.trace.wg.Done()
+		defer t.wg.Done()
+		t.storeMu.Lock()
+		defer t.storeMu.Unlock()
+		var doc bootTraceDoc
+		if p := t.cur.Load(); p != nil {
+			doc = *p
+		}
+		doc.Recent = recent
+		if len(doc.Entries) == 0 && len(doc.Recent) == 0 {
+			return
+		}
 		m.storeTrace(m.snapshotState(), ref, doc)
 	}()
 }

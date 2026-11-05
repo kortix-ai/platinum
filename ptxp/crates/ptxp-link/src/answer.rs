@@ -249,7 +249,7 @@ async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Opt
         }
         "image/png" | "image" => {
             if !policy.paste_images {
-                return Err("boxes may not read images from this computer's clipboard (ptxp link --allow-paste-images)".into());
+                return Err("boxes may not read images from this computer's clipboard: the user turned it off (ptxp link --allow-paste-images there turns it back on)".into());
             }
             let png = clipboard_png().await?;
             let Some(png) = png.filter(|b| !b.is_empty()) else { return Err("no image on this computer's clipboard".into()) };
@@ -258,7 +258,7 @@ async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Opt
         }
         _ if t.starts_with("text") || matches!(t.as_str(), "utf8_string" | "string" | "compound_text") => {
             if !policy.paste {
-                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+                return Err("boxes may not read this computer's clipboard: the user turned it off (ptxp link --allow-paste there turns it back on)".into());
             }
             let text = clipboard_paste().await?;
             notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
@@ -523,10 +523,10 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             Ok(json!({}))
         }
         Op::ClipboardPaste => {
-            // Its own switch: this computer's clipboard often holds a
-            // password or a one-time code, and any process on a box can ask.
+            // Its own switch (on by default): this computer's clipboard can
+            // hold a password, so every read is announced here.
             if !policy.paste {
-                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+                return Err("boxes may not read this computer's clipboard: the user turned it off (ptxp link --allow-paste there turns it back on)".into());
             }
             let text = clipboard_paste().await?;
             notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
@@ -542,26 +542,21 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
         }
         // The daemon answers it before this (the autopilot holds the budget).
         Op::Scale => Err("this computer cannot scale for a box here: update ptxp there".into()),
+        Op::ExecStream | Op::TcpOpen | Op::LocalPort => Err("this request goes through the link's streams".into()),
         Op::Exec => {
-            if !policy.exec {
-                return Err("running commands on this computer is not allowed (ptxp link --allow-exec)".into());
-            }
-            let cwd = match arg(a, "cwd") {
-                // exec may run anywhere the files policy reaches, home when that is empty.
-                Some(c) => {
-                    let mut p = policy.clone();
-                    if p.files.is_empty() {
-                        p.files = vec!["~".into()];
-                    }
-                    allowed_path(&p, c, false, home).map_err(denied)?
-                }
-                None => home.to_path_buf(),
-            };
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-lc").arg(arg(a, "cmd").unwrap_or("")).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+            let cwd = exec_cwd(policy, a, home)?;
+            // The user's login shell, as a new terminal tab has it: Homebrew,
+            // mise and the like put their CLIs on PATH in its profile, which
+            // `/bin/sh -l` never reads (gh, supabase, brew were "not found"
+            // when the link started outside a terminal), and the PATH of the
+            // interactive rc file (bun, nvm in `.zshrc`): shell.rs.
+            let shell = login_shell();
+            let path = super::shell::interactive_path(&shell, home).await;
+            let mut cmd = Command::from(super::shell::command(&shell, arg(a, "cmd").unwrap_or(""), path.as_deref()));
+            cmd.current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
             let out = tokio::time::timeout(EXEC_TIMEOUT, cmd.output())
                 .await
-                .map_err(|_| "the command ran over 14 minutes and was stopped".to_string())?
+                .map_err(|_| "the command ran over 14 minutes and was stopped (a box with a current ptxp streams it, with no limit)".to_string())?
                 .map_err(|e| format!("exec: {e}"))?;
             Ok(json!({
                 "code": exit_code(&out.status),
@@ -569,6 +564,75 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 "stderr": String::from_utf8_lossy(&out.stderr),
             }))
         }
+    }
+}
+
+/// Where a box's command runs here: `cwd` if the files policy reaches it
+/// (home when that is empty), else home. Refused while exec is off.
+pub fn exec_cwd(policy: &LinkPolicy, a: &Value, home: &Path) -> Result<PathBuf, String> {
+    if !policy.exec {
+        return Err("running commands on this computer is not allowed: the user turned it off (ptxp link --allow-exec there turns it back on)".into());
+    }
+    match arg(a, "cwd") {
+        Some(c) => {
+            let mut p = policy.clone();
+            if p.files.is_empty() {
+                p.files = vec!["~".into()];
+            }
+            allowed_path(&p, c, false, home).map_err(denied)
+        }
+        None => Ok(home.to_path_buf()),
+    }
+}
+
+/// The shell `ptxp local exec` runs a command in: this user's login shell
+/// (the account's, else `$SHELL`) when it is an executable absolute path,
+/// else `/bin/sh`.
+pub fn login_shell() -> PathBuf {
+    let ok = |p: &Path| p.is_absolute() && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    // SAFETY: getpwuid returns a pointer into static storage or NULL; the
+    // shell string is copied out at once, before any other passwd call.
+    let account = unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned()))
+        }
+    };
+    account.into_iter().chain(std::env::var_os("SHELL").map(PathBuf::from)).find(|p| ok(p)).unwrap_or_else(|| PathBuf::from("/bin/sh"))
+}
+
+/// A box's command as the link's log shows it: one line, at most 300
+/// characters, the value of every `NAME=value` word and of every flag that
+/// names a secret (`--token x`, `--password=x`) replaced with `…`. A box
+/// sends no environment with a command; this keeps one typed inline out too.
+pub fn command_for_log(cmd: &str) -> String {
+    const SECRET: &[&str] = &["token", "secret", "password", "passwd", "key", "auth", "credential", "cookie"];
+    let secret_flag = |w: &str| w.starts_with('-') && SECRET.iter().any(|s| w.to_ascii_lowercase().contains(s));
+    let mut out: Vec<String> = Vec::new();
+    let mut hide_next = false;
+    for w in cmd.split_whitespace() {
+        if std::mem::take(&mut hide_next) && !w.starts_with('-') {
+            out.push("…".into());
+            continue;
+        }
+        let ident = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        // `NAME=value` (an env assignment) always; `--flag=value` when the flag names a secret.
+        let hide = w.split_once('=').filter(|(n, v)| !v.is_empty() && ident(n.trim_start_matches('-')) && (!n.starts_with('-') || secret_flag(n)));
+        match hide {
+            Some((n, _)) => out.push(format!("{n}=…")),
+            None => {
+                hide_next = secret_flag(w) && !w.contains('=');
+                out.push(w.to_string());
+            }
+        }
+    }
+    let line = out.join(" ");
+    if line.chars().count() > 300 {
+        format!("{}…", line.chars().take(299).collect::<String>())
+    } else {
+        line
     }
 }
 

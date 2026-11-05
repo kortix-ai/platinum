@@ -6,7 +6,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 //   const dn = new Platinum({ token: process.env.PT_TOKEN! });
 //   const sbx = await dn.sandboxes.create({
 //     template: 'kortix-computer',
-//     type:     'ephemeral',     // auto-stop 15m, archive 7d, delete 30d
+//     auto_stop_minutes: 15,
 //     region:   'fr-par',
 //     env:      { OPENAI_API_KEY: '…' },
 //   });
@@ -46,6 +46,9 @@ export interface PlatinumOptions {
   timeoutMs?: number;    // per-request default; file I/O calls override per call
 }
 
+/** @deprecated The API ignores `type`; set `auto_stop_minutes`,
+ *  `auto_archive_days` and `auto_delete_days` instead. Removed in the next
+ *  minor release. */
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
 
@@ -86,7 +89,9 @@ export interface SandboxSpec {
    *  template on-demand, then boots the sandbox in one call. With
    *  `waitForRunning: true`, the create resolves when the VM is ready. */
   image?:             SandboxImageSpec | { toImageSpec(): Record<string, unknown> };
-  /** persistent (default) | ephemeral (auto-stop 15m, archive 7d, delete 30d). */
+  /** @deprecated Ignored by the API and no longer sent. Set
+   *  `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` instead.
+   *  Removed in the next minor release. */
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
@@ -118,7 +123,7 @@ export interface SandboxSpec {
   ssh_keys?:          string[];
   /** Default language for `runCode` calls. */
   language?:          ExecLang;
-  /** Auto-lifecycle overrides — 0 = disabled. Defaults set by `type`. */
+  /** Auto-lifecycle overrides — 0 = disabled. Omitted = the server defaults. */
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
@@ -674,8 +679,10 @@ export interface SandboxState {
   templateId: string;
   hostId: string | null;
   state: 'pending' | 'provisioning' | 'starting' | 'running' | 'stopping'
-       | 'stopped' | 'resuming' | 'restoring' | 'archiving' | 'archived' | 'unarchiving'
+       | 'stopped' | 'resuming' | 'restoring' | 'migrating' | 'archiving' | 'archived' | 'unarchiving'
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
+  /** @deprecated The API does not return `type`; this is always undefined.
+   *  Removed in the next minor release. */
   type?: SandboxType;
   region: string | null;
   /** The API origin that owns this sandbox (its region's control plane), e.g.
@@ -867,7 +874,7 @@ export {
   PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
   VolumeNotFoundError, VolumeExistsError, VolumeBusyError, QuotaExceededError,
-  ReadOnlyMountError, CommitFailedError,
+  ReadOnlyMountError, CommitFailedError, VolumeLockedError,
 } from './errors.js';
 export type { VolumeHolder } from './errors.js';
 
@@ -1150,6 +1157,8 @@ export class Platinum {
       opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
     ): Promise<Sandbox> => {
       const body: Record<string, unknown> = { ...spec };
+      // `type` is deprecated and ignored by the API; never put it on the wire.
+      delete body.type;
       // Convert a Template builder into the wire shape Platinum expects.
       if (spec.image && typeof (spec.image as { toImageSpec?: unknown }).toImageSpec === 'function') {
         body.image = (spec.image as { toImageSpec(): Record<string, unknown> }).toImageSpec();
@@ -1175,7 +1184,7 @@ export class Platinum {
       const startedAt = Date.now();
       const rpcMs = wait ? waitMs + 30_000 : this.timeoutMs;
       const created = await this.request<{
-        id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
+        id: string; name?: string | null; state: string; host_id: string;
         api_url?: string; placed_pool?: string | null;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
@@ -1184,7 +1193,7 @@ export class Platinum {
       // The handle talks to the control plane that OWNS the sandbox (its region);
       // the client object itself keeps talking to the global endpoint.
       const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, {
-        state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
+        state: created.state, name: created.name ?? null, hostId: created.host_id,
         placedPool: created.placed_pool ?? null,
         exposed: created.exposed,
       });
@@ -1441,7 +1450,6 @@ export interface SandboxInit {
   state?: string;
   name?:  string | null;
   hostId?: string | null;
-  warm?:  boolean;
   /** Host pool it landed in (create's `placed_pool`). */
   placedPool?: string | null;
   /** Ports the create() call already exposed via the inline `expose:` field
@@ -1473,8 +1481,6 @@ export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
 export class Sandbox {
   public readonly id: string;
-  /** True if the create() returned a warm-pool VM (claim, not spawn). */
-  readonly warm: boolean;
   /** Display label set at create (or via .rename()), or null if none. */
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
@@ -1512,7 +1518,6 @@ export class Sandbox {
 
   constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
     this.id = resourceIdSegment(id, 'sandbox id');
-    this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
     this.placedPool = init.placedPool ?? null;
@@ -1542,7 +1547,9 @@ export class Sandbox {
   }
 
   /** Block until the sandbox reaches `target` (e.g. 'stopped' after .stop()
-   *  or .pause()). Throws PlatinumError on a terminal failure state and
+   *  or .pause()). Throws PlatinumError on a terminal failure state, and when
+   *  waiting for 'running' on a sandbox that is settled `stopped` or
+   *  `archived` (it will not start on its own: call start() first), and
    *  PlatinumTimeoutError when the deadline expires. The whole wait — each
    *  poll's request included — is bounded by `timeoutMs`; an aborted `signal`
    *  rejects at once with PlatinumConnectionError. Always polls at least
@@ -1552,7 +1559,7 @@ export class Sandbox {
     opts?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal },
   ): Promise<SandboxState> {
     return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 30_000), {
-      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true,
+      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true, failFastSettled: true,
     });
   }
 
@@ -1566,7 +1573,7 @@ export class Sandbox {
   async _waitUntil(
     target: SandboxState['state'] | 'paused',
     deadline: number,
-    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string } },
+    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string }; failFastSettled?: boolean },
   ): Promise<SandboxState> {
     // A paused sandbox is reported as `stopped` (pause is an alias for stop).
     if (target === 'paused') target = 'stopped';
@@ -1609,6 +1616,11 @@ export class Sandbox {
       if (s.state.startsWith('failed') || s.state === 'lost' || s.state === 'deleted') {
         const detail = s.errorMessage ? `: ${s.errorMessage}` : '';
         throw new PlatinumError(0, s, `sandbox ${this.id} entered terminal state: ${s.state}${detail}`, 'terminal_state');
+      }
+      // A stopped or archived sandbox never becomes running by itself, so
+      // polling on would only spin to the deadline.
+      if (opts.failFastSettled && target === 'running' && (s.state === 'stopped' || s.state === 'archived')) {
+        throw new PlatinumError(0, s, `sandbox ${this.id} is ${s.state}, not starting: call start() before waiting for running`, 'not_running');
       }
       if (Date.now() + intervalMs >= deadline) throw timeout();
       if (!(await abortableSleep(intervalMs, signal))) throw aborted();

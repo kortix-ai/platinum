@@ -106,7 +106,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger
@@ -120,6 +120,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'billing_usage_export_rollup', 'billing_usage_export_gaps',
   // per-region scratch state (the sampler cursor)
   'region_state',
+  // this region's allocation per org and host pool, every 5 minutes: the
+  // demand side of the capacity plan (capacitySampler.ts)
+  'capacity_samples',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
   // one row per named-model inference request, written by the serving region
   'inference_requests',

@@ -185,7 +185,8 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
     pricing: { input: 0.3, cached_input: 0.006, output: 1.2 },
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
     reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
-  expect(j.data.map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);
+  // The public named models end the public list; an admin also sees the private ones (inference.private.test.ts).
+  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
 });
 
@@ -292,4 +293,25 @@ test('the vendor-trace check masks only our own id shape', () => {
   expect(callerVisible('{"id":"gen-1761234567-abc"}')).toMatch(VENDOR_TRACE);
   expect(callerVisible('{"id":"chatcmpl-zen-upstream-id"}')).toMatch(VENDOR_TRACE);
   expect(callerVisible('{"id":"chatcmpl-01m61q00eabzen360ega3khvhaX"}')).toMatch(VENDOR_TRACE);
+});
+
+test('a messages array with a null entry or a null content part is a 400 before any upstream, and is recorded uncharged', async () => {
+  const bad: unknown[] = [
+    [null],
+    [{ role: 'user', content: 'hi' }, null],
+    ['text'],
+    'nope',
+    [{ role: 'user', content: [{ type: 'text', text: 'a' }, null] }],
+  ];
+  for (const messages of bad) {
+    const res = await chat({ model: 'glm-5.3-flash', messages });
+    expect(res.status).toBe(400);
+    const j = await res.json() as any;
+    expect(j.error.type).toBe('invalid_request_error');
+    expect(j.error.code).toBe('invalid_messages');
+  }
+  expect(hits.length).toBe(0);
+  const ok = await chat({ model: 'glm-5.3-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'a' }] }] });
+  expect(ok.status).toBe(200);
+  expect(hits.length).toBe(1);
 });

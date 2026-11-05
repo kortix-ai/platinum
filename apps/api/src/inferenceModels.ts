@@ -24,7 +24,7 @@ import { createHmac } from 'node:crypto';
 /** µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served from its cache. */
 export type TokenPrice = { input: number; cachedInput: number; output: number };
 
-export type UpstreamName = 'morph' | 'zen' | 'openrouter';
+export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google';
 
 /**
  * Our own inference (a GPU box serving an OpenAI-compatible API), configured,
@@ -40,6 +40,10 @@ export type ChainStep =
   | SelfStep
   /** Morph direct. `cost` is what Morph charges; it bills from this table. */
   | { upstream: 'morph'; model: string; cost: TokenPrice }
+  /** Groq direct (OpenAI-compatible). `cost` is Groq's list price; it bills from this table. */
+  | { upstream: 'groq'; model: string; cost: TokenPrice }
+  /** Google's Gemini API through its OpenAI-compatible endpoint. `cost` is Google's list price. */
+  | { upstream: 'google'; model: string; cost: TokenPrice }
   /** OpenCode Zen. Serves the public id unchanged; reports no cost. */
   | { upstream: 'zen'; cost: TokenPrice }
   /** OpenRouter, confined to `pool`. Reports its own `usage.cost`. */
@@ -61,6 +65,18 @@ export type InferenceModel = {
   reasoningEfforts: readonly string[];
   price: TokenPrice;
   chain: readonly ChainStep[];
+  /**
+   * Served only to the orgs granted it (limits.org_overrides[org].inferenceModels,
+   * config.ts orgMayUseInferenceModel): absent from every other org's /models,
+   * and a request for it answers 404 as for a model that does not exist.
+   */
+  private?: true;
+  /**
+   * `false`: the upstream's own retention applies, so /models claims neither
+   * zero retention nor `data_collection: 'deny'`. Private models only: every
+   * public model's chain is zero-retention (the header above).
+   */
+  zdr?: false;
 };
 
 const USD = (perMillion: number) => Math.round(perMillion * 1_000_000);
@@ -128,7 +144,90 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
       },
     ],
   },
+  // ── Private: granted per org (the Kortix voice), absent for everyone else ──
+  // A realtime voice makes several small calls per turn before its first word
+  // (end of turn, routing, a quick answer), so time to first token is the
+  // product. Groq's first token: 165 ms median for qwen/qwen3.8-27b and 96 ms
+  // for openai/gpt-oss-20b (n=10 each, from a Platinum box in eu-west,
+  // 2026-11-03); the fastest public model above, deepseek-v4.1-flash: 716 ms
+  // (n=5, prod, from a client in Belgrade, same day). Groq's list prices
+  // (console.groq.com/docs/models; Groq's cache read is half of input).
+  {
+    id: 'qwen3.8-27b',
+    name: 'Qwen3.8 27B',
+    contextLength: 131_072,
+    maxOutputTokens: 16_384,
+    vision: true,
+    reasoningEfforts: ['none', 'default', 'low', 'medium', 'high'],
+    price: price(0.8, 0.4, 4),
+    chain: [{ upstream: 'groq', model: 'qwen/qwen3.8-27b', cost: price(0.8, 0.4, 4) }],
+    private: true,
+    zdr: false,
+  },
+  {
+    id: 'gpt-oss-20b',
+    name: 'gpt-oss 20B',
+    contextLength: 131_072,
+    maxOutputTokens: 65_536,
+    vision: false,
+    reasoningEfforts: ['low', 'medium', 'high'],
+    price: price(0.075, 0.0375, 0.3),
+    chain: [{ upstream: 'groq', model: 'openai/gpt-oss-20b', cost: price(0.075, 0.0375, 0.3) }],
+    private: true,
+    zdr: false,
+  },
+  // Reads a shared screen. Google's own Gemini API first (it read a slide's
+  // churn figure in 0.86-1.13 s, 2026-11-03), then Google's endpoints through
+  // OpenRouter, zero retention by the pool's zdr filter. Private, so only the
+  // orgs that chose this host send it data; no other customer's data reaches it.
+  {
+    id: 'gemini-3.5-flash-lite',
+    name: 'Gemini 3.5 Flash-Lite',
+    contextLength: 1_048_576,
+    maxOutputTokens: 65_536,
+    vision: true,
+    reasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+    price: price(0.3, 0.03, 2.5),
+    chain: [{ upstream: 'google', model: 'gemini-3.5-flash-lite', cost: price(0.3, 0.03, 2.5) }, {
+      upstream: 'openrouter',
+      model: 'google/gemini-3.5-flash-lite',
+      pool: [{ tag: 'google-vertex' }, { tag: 'google-ai-studio' }],
+      maxPrice: { prompt: 0.3, completion: 2.5 },
+    }],
+    private: true,
+  },
 ];
+
+/**
+ * Audio models /v1/inference/audio/* serves by name. All private (granted per
+ * org, like the private chat models). Transcription is priced per hour of
+ * audio with Groq's 10 s minimum per request; speech per 1M input characters.
+ * Groq and Inworld list prices (console.groq.com/docs/speech-to-text,
+ * inworld.ai/pricing), sold at list like every model here.
+ */
+export type AudioModel =
+  | { id: string; name: string; kind: 'transcription'; upstream: 'groq'; model: string;
+      /** µ$ per hour of audio. */ pricePerHour: number; minSeconds: number; private: true }
+  | { id: string; name: string; kind: 'speech'; upstream: 'inworld'; model: string;
+      /** µ$ per 1M input characters. */ pricePerMillionChars: number; private: true };
+
+export const AUDIO_MODELS: readonly AudioModel[] = [
+  { id: 'whisper-large-v3', name: 'Whisper Large v3', kind: 'transcription', upstream: 'groq', model: 'whisper-large-v3',
+    pricePerHour: USD(0.111), minSeconds: 10, private: true },
+  { id: 'whisper-large-v3-turbo', name: 'Whisper Large v3 Turbo', kind: 'transcription', upstream: 'groq', model: 'whisper-large-v3-turbo',
+    pricePerHour: USD(0.04), minSeconds: 10, private: true },
+  { id: 'inworld-tts-2', name: 'Inworld TTS-2', kind: 'speech', upstream: 'inworld', model: 'inworld-tts-2',
+    pricePerMillionChars: USD(25), private: true },
+  { id: 'inworld-tts-2-flash', name: 'Inworld TTS-2 Flash', kind: 'speech', upstream: 'inworld', model: 'inworld-tts-2-flash',
+    pricePerMillionChars: USD(15), private: true },
+];
+
+const AUDIO_BY_ID = new Map(AUDIO_MODELS.map((m) => [m.id, m] as const));
+
+export function audioModel(id: unknown, kind: AudioModel['kind']): AudioModel | undefined {
+  const m = typeof id === 'string' ? AUDIO_BY_ID.get(id) : undefined;
+  return m?.kind === kind ? m : undefined;
+}
 
 const BY_ID = new Map(INFERENCE_MODELS.map((m) => [m.id, m] as const));
 
@@ -140,7 +239,14 @@ const UPSTREAM_DEFAULT_URL: Record<UpstreamName, string> = {
   morph: 'https://api.morphllm.com/v1',
   zen: 'https://opencode.ai/zen/v1',
   openrouter: 'https://openrouter.ai/api/v1',
+  groq: 'https://api.groq.com/openai/v1',
+  // Inworld's key is its Basic credential (inferenceAudio speech), not a bearer token.
+  inworld: 'https://api.inworld.ai',
+  google: 'https://generativelanguage.googleapis.com/v1beta/openai',
 };
+
+/** The Authorization header an upstream takes: Inworld's key is its Basic credential, every other a bearer token. */
+export const upstreamAuth = (name: UpstreamName, key: string) => (name === 'inworld' ? `Basic ${key}` : `Bearer ${key}`);
 
 /** Base URL + key of an upstream. Read per request, so a key rotation needs no restart. */
 export function upstreamAccess(name: UpstreamName): { url: string; key: string } | null {
@@ -161,11 +267,14 @@ export function toStrictChat(body: Record<string, any>): Record<string, unknown>
   if (out.reasoning_effort === undefined && typeof out.reasoning?.effort === 'string') out.reasoning_effort = out.reasoning.effort;
   for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
   if (!Array.isArray(out.messages)) return out;
-  out.messages = out.messages.map(({ reasoning, reasoning_details, annotations, ...message }: Record<string, any>) => {
+  out.messages = out.messages.map((original: Record<string, any>) => {
+    // The route rejects non-object messages (malformedMessages); an internal caller gets them back untouched.
+    if (typeof original !== 'object' || original === null) return original;
+    const { reasoning, reasoning_details, annotations, ...message } = original;
     const details = Array.isArray(reasoning_details) ? reasoning_details.map((d) => d?.text ?? '').join('') : '';
     const prior = details || (typeof reasoning === 'string' ? reasoning : '');
     if (message.reasoning_content === undefined && prior) message.reasoning_content = prior;
-    if (Array.isArray(message.content)) message.content = message.content.map(({ cache_control, ...part }: Record<string, unknown>) => part);
+    if (Array.isArray(message.content)) message.content = message.content.map((part: any) => (typeof part === 'object' && part !== null ? (({ cache_control, ...rest }) => rest)(part) : part));
     return message;
   });
   return out;
@@ -325,6 +434,19 @@ export function upstreamRequest(
   switch (step.upstream) {
     case 'morph':
       return { upstream: 'morph', step, url, headers, body: { ...body, model: step.model } };
+    case 'groq': {
+      // OpenAI fields plus Groq's own (`reasoning_format`); OpenRouter's
+      // extensions answer 400 there, as on Zen.
+      const out: Record<string, unknown> = { ...body, model: step.model };
+      for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
+      return { upstream: 'groq', step, url, headers, body: out };
+    }
+    case 'google': {
+      // OpenAI fields only: Gemini's OpenAI-compatible endpoint refuses others with 400.
+      const out: Record<string, unknown> = { ...body, model: step.model };
+      for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
+      return { upstream: 'google', step, url, headers, body: out };
+    }
     case 'zen':
       return {
         upstream: 'zen', step, url,

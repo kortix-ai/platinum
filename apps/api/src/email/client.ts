@@ -15,6 +15,8 @@
 // Each request is bounded by a 10s AbortSignal timeout so a slow/hung provider
 // can't stall the invite handler or pile up in-flight workers.
 
+import { configuredPublicAppOrigin, HOSTED_APP_ORIGIN } from '../publicUrl';
+
 const RESEND_SEND_URL = 'https://api.resend.com/emails';
 const MAILTRAP_SEND_URL = 'https://send.api.mailtrap.io/api/send';
 
@@ -84,7 +86,7 @@ export function emailFrom(): { email: string; name: string } {
 // (the invite accept URL). Prefers the existing PT_PUBLIC_APP_ORIGIN so the link
 // matches wherever the app actually runs (incl. localhost in dev).
 export function appBaseUrl(): string {
-  return (process.env.PT_PUBLIC_APP_ORIGIN || process.env.APP_BASE_URL || 'https://platinum.dev').replace(/\/+$/, '');
+  return (configuredPublicAppOrigin() || process.env.APP_BASE_URL || HOSTED_APP_ORIGIN).replace(/\/+$/, '');
 }
 
 export type SendArgs = {

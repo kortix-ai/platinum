@@ -18,7 +18,8 @@ import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
+import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
@@ -71,6 +72,10 @@ import { volumeFileRate } from '../vol/fileRate';
  * org polling every ~30 s, 1,201 s of DB time in that hour. The number is a
  * display figure between sweeps (the bill's own cap); the budget a write must
  * fit is still checked live in assertStoredBudget.
+ *
+ * A miss answers from the org's growth snapshot (vol/service.ts
+ * orgStoredBound): prod 2026-11-04, Kortix polled every 2-4 minutes, so nearly
+ * every call missed the two minutes and paid the 2,326-volume read (1-9 s).
  */
 const LIMITS_STORED_TTL_MS = 120_000;
 const limitsStored = new Map<string, { at: number; bytes: Promise<number> }>();
@@ -79,7 +84,7 @@ function orgStoredBytesForLimits(orgId: string): Promise<number> {
   const hit = limitsStored.get(orgId);
   if (hit && now - hit.at < LIMITS_STORED_TTL_MS) return hit.bytes;
   if (limitsStored.size >= 10_000) limitsStored.clear();
-  const bytes = orgStoredBytes(orgId);
+  const bytes = orgStoredBytes(orgId, undefined, { bounded: true });
   limitsStored.set(orgId, { at: now, bytes });
   // A failure is not remembered: the next caller asks again.
   bytes.catch(() => { if (limitsStored.get(orgId)?.bytes === bytes) limitsStored.delete(orgId); });
@@ -418,10 +423,13 @@ export const volumesRoute = new Hono<Env>()
   .patch('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    if (body.name === undefined && body.sync_mode === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name and/or sync_mode');
+    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode and/or durability');
     // One validated update: a refused rename no longer leaves the sync_mode
     // of the same request applied.
-    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode });
+    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability });
+    if (r.durabilityChanged) {
+      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });
+    }
     if (r.syncModeChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { sync_mode: r.row.syncMode } });
       if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
@@ -883,19 +891,20 @@ async function handoffWait(c: any, volumeId: string, mountId: string | null) {
  */
 async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMountId: string): Promise<{ cmdId: string; joined: boolean }> {
   const out = await db.transaction(async (tx: any) => {
-    // The lock is started first (.then) and the read pipelined behind it: the
-    // server runs the read once the lock is held, with its own snapshot, in
-    // the same round trip.
-    const locked = tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`).then(() => undefined);
-    const [, [row]] = await Promise.all([locked, tx.execute(sql`
-      SELECT id FROM host_commands
-       WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
-         AND status = 'pending' AND picked_at IS NULL
-         AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
-       ORDER BY created_at DESC LIMIT 1`) as Promise<Array<{ id: string }>>]);
-    if (row) return { cmdId: row.id, joined: true };
-    const id = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx);
-    return { cmdId: id, joined: false };
+    // The lock, then one statement that joins a pending commit or enqueues a
+    // new one, both in one round trip. inOrder puts the lock first on the
+    // transaction's connection, so the enqueue runs once the lock is held,
+    // and its check and insert share one snapshot.
+    const [locked] = inOrder(tx, [sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`]);
+    const [, enq] = await Promise.all([locked, enqueueHostCommandUnless(
+      { hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx,
+      sql`SELECT id FROM host_commands
+           WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
+             AND status = 'pending' AND picked_at IS NULL
+             AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
+           ORDER BY created_at DESC LIMIT 1`,
+    )]);
+    return { cmdId: enq.id, joined: enq.joined };
   });
   if (!out.joined) wakeHost(sbx.hostId);
   return out;
@@ -985,6 +994,19 @@ async function isSameAttach(orgId: string, row: MountRow, req: { volume: string;
   return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned, share: req.share });
 }
 
+/**
+ * The command a replayed attach waits on: the mount's own, while it is still
+ * pending. A mounted row is the answer as it stands, whatever its commandId
+ * names. That is not always the attach: a detach keeps its command on the row
+ * after it gives up (gc.ts settleStuckMountCommands), and waiting on that
+ * failed detach answered every attach of the same volume at the same path 503
+ * "could not be attached; retry" while the mount sat there attached (rig
+ * 2026-11-02, a host agent restarted mid-detach).
+ */
+function attachCommandOf(row: Pick<MountRow, 'state' | 'commandId'>): string | null {
+  return row.state === 'mounted' ? null : (row.commandId ?? null);
+}
+
 /** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
 async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean, clock?: PhaseClock) {
   const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
@@ -1024,6 +1046,8 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
     // A detach, stop or delete took the mount while this command waited.
     case 'mount_gone': return new VolConflict(404, 'mount_not_found', 'the mount was detached, or its sandbox stopped, while the operation waited');
     case 'commit_failed': return new VolConflict(503, 'commit_failed', 'the commit did not complete; retry', { retryable: true });
+    // A detach the host's volume daemon could not take yet (vol/hostApi.ts sends it again).
+    case 'volume_unavailable': return new VolConflict(503, 'unavailable', 'the volume service on the sandbox\'s host is restarting; the detach is retried by itself', { retryable: true, retry_after: 10 });
     default: return fallback === 'commit_failed'
       ? new VolConflict(503, 'commit_failed', 'the volume operation did not complete; retry', { retryable: true })
       : new VolConflict(503, 'unavailable', 'the volume could not be attached; retry', { retryable: true });
@@ -1141,7 +1165,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const live = await liveP;
     clock.mark('replay');
     if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share, required })) {
-      return answerAttach(c, live.id, live.commandId, true);
+      return answerAttach(c, live.id, attachCommandOf(live), true);
     }
     const set = await prepareMountSet(auth.orgId, [spec], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
     clock.mark('prepare');
@@ -1192,7 +1216,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // flight): the sandbox row lock serialized them, so this one sees the
       // first one's row and answers with it rather than a 409.
       if (clash && !isHeld(clash) && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null, share })) {
-        return { row: clash, cmd: clash.commandId as string | null, replayed: true };
+        return { row: clash, cmd: attachCommandOf(clash), replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
       // A volume some sandbox boots from, or mounts exclusively, has one
@@ -1217,7 +1241,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const cmd = row.shareEffective === 'node'
         ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
         : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol)) }, tx);
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };

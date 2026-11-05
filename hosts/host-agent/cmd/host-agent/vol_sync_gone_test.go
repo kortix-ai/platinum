@@ -66,7 +66,7 @@ func TestVolAdoptOpsTakesSymlinks(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ops := []volimg.EntryOp{{Path: "ln", Entry: c.entry}}
-			settled := volAdoptOps(ops, []vold.AdoptEntry{{Path: "ln", Vid: head, Size: 3, MtimeMs: 5, Ino: 12}})
+			settled := volAdoptOps(ops, []vold.AdoptEntry{{Path: "ln", Vid: head, Size: 3, MtimeMs: 5, Ino: 12}}, nil)
 			if !reflect.DeepEqual(settled, []string{"ln"}) {
 				t.Fatalf("settled = %v", settled)
 			}
@@ -88,7 +88,7 @@ func TestVolAdoptOpsTakesDirectoriesByInode(t *testing.T) {
 	}{{"the directory the sync made", 7, true}, {"removed and made again since", 8, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			e := &volimg.Entry{Path: "d", Type: volimg.TypeDir, MtimeNs: 99_000_000, Ino: c.ino}
-			volAdoptOps([]volimg.EntryOp{{Path: "d", Entry: e}}, []vold.AdoptEntry{{Path: "d", Vid: head, Ino: 7, Dir: true}})
+			volAdoptOps([]volimg.EntryOp{{Path: "d", Entry: e}}, []vold.AdoptEntry{{Path: "d", Vid: head, Ino: 7, Dir: true}}, nil)
 			if got := volimg.VidString(e.Vid) == head; got != c.adopt {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
 			}
@@ -117,7 +117,7 @@ func TestVolAdoptOpsTakesCopiesRecordedAhead(t *testing.T) {
 		{"a file where it recorded a directory", &volimg.Entry{Path: "f", Type: volimg.TypeFile, Size: 1, Ino: 5}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			volAdoptOps([]volimg.EntryOp{{Path: c.entry.Path, Entry: c.entry}}, pending)
+			volAdoptOps([]volimg.EntryOp{{Path: c.entry.Path, Entry: c.entry}}, pending, nil)
 			if got := volimg.VidString(c.entry.Vid) == head; got != c.adopt {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
 			}
@@ -201,17 +201,17 @@ func TestVolAdoptRecordOutlivesACommitBeforeTheRename(t *testing.T) {
 	if len(ops) != 1 || ops[0].Path != "g" {
 		t.Fatalf("the staged temp reached the commit's ops: %+v", ops)
 	}
-	if settled := volAdoptOps(ops, rec); len(settled) != 0 {
+	if settled := volAdoptOps(ops, rec, nil); len(settled) != 0 {
 		t.Fatalf("a commit that never saw the copy settled %v", settled)
 	}
 	// The next commit: the renamed copy.
 	copied := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 5, MtimeNs: 1000 * 1_000_000, Ino: 42}
-	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: copied}}, rec); len(settled) != 1 || volimg.VidString(copied.Vid) != head {
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: copied}}, rec, nil); len(settled) != 1 || volimg.VidString(copied.Vid) != head {
 		t.Fatalf("the renamed copy was not adopted: settled=%v vid=%s", settled, volimg.VidString(copied.Vid))
 	}
 	// A guest edit at the path in the window: settled (dropped), not adopted.
 	edit := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 9, MtimeNs: 2000 * 1_000_000, Ino: 42}
-	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: edit}}, rec); len(settled) != 1 || volimg.VidString(edit.Vid) == head {
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: edit}}, rec, nil); len(settled) != 1 || volimg.VidString(edit.Vid) == head {
 		t.Fatalf("the guest's own edit: settled=%v vid=%s", settled, volimg.VidString(edit.Vid))
 	}
 }
@@ -293,7 +293,7 @@ func TestVolDropDirTimes(t *testing.T) {
 		{Path: "was-file", B: file("1"), M: dir("2", 0o40755)},        // type change
 	}
 	var got []string
-	for _, ch := range volDropDirTimes(slices.Clone(changes)) {
+	for _, ch := range volDropDirTimes(slices.Clone(changes), nil) {
 		got = append(got, ch.Path)
 	}
 	want := []string{"mode", "k", "k/sub", "k/sub/new.txt", "new", "gone", "was-file"}
@@ -363,5 +363,84 @@ func TestVolSyncRecordsHeadsFolderRemovalsFirst(t *testing.T) {
 		func(context.Context, volimg.Change) error { n++; return nil }, func() {})
 	if err == nil || n != 0 {
 		t.Fatalf("err %v, %d removed unrecorded", err, n)
+	}
+}
+
+// A receiver's commit holds a writer's folder; the change log then removes it
+// from the guest (the writer's rmdir), and the writer makes it again. The
+// sync's diff sees the folder at both ends, only its version moved: taken as
+// times alone (or as a removal of the guest's own), it was left out, the
+// mount was handed head's folder anyway, and its next commit took that folder
+// out of head for every mount, its writer's too. The sync makes it. A removal
+// of the version head still holds stays, as does one with no log record (the
+// guest's own).
+func TestVolSyncMakesAFolderTheLogRemovedAndItsWriterMadeAgain(t *testing.T) {
+	removed, remadeVid := vidAt(1_000, 'a'), vidAt(4_000, 'b')
+	dir := func(vid string) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755}
+		v, err := volimg.ParseULID(vid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Vid = v
+		return e
+	}
+	changes := []volimg.Change{
+		{Path: "w/e04", B: dir(removed), M: dir(remadeVid)}, // the log removed it; head's is newer
+		{Path: "w/e05", B: dir(removed), M: dir(removed)},   // the log removed the version head still holds
+		{Path: "w/e06", B: dir(removed), M: dir(remadeVid)}, // the guest removed it itself
+	}
+	logApplied := []vold.AdoptEntry{
+		{Path: "w/e04", Vid: removed, Gone: true, LogAt: 1},
+		{Path: "w/e05", Vid: removed, Gone: true, LogAt: 1},
+	}
+	remade := volLogRemadeFolders(changes, logApplied)
+	if !reflect.DeepEqual(remade, map[string]bool{"w/e04": true}) {
+		t.Fatalf("remade %v, want only w/e04", remade)
+	}
+	var kept []string
+	for _, ch := range volDropDirTimes(slices.Clone(changes), remade) {
+		kept = append(kept, ch.Path)
+	}
+	if !reflect.DeepEqual(kept, []string{"w/e04"}) {
+		t.Fatalf("the sync applies %v, want w/e04 only", kept)
+	}
+	// None of them is in the guest: only e06's removal (the guest's own)
+	// stays for its next commit.
+	gone := volGoneDirs(changes, map[string]volLocal{})
+	for p := range remade {
+		delete(gone, p)
+	}
+	if !reflect.DeepEqual(gone, map[string]bool{"w/e05": true, "w/e06": true}) {
+		t.Fatalf("left removed %v", gone)
+	}
+	if got := volLogRemadeFolders(changes, nil); len(got) != 0 {
+		t.Fatalf("remade %v with no log records", got)
+	}
+}
+
+// The log removes a folder at v1, a sync makes head's v2 and the mount
+// commits it (its commit holds v2), and the user then removes it. The log's
+// record of the v1 removal still lives: the next sync must not make the
+// folder again over the user's rmdir.
+func TestVolSyncKeepsTheUsersRemovalOfAFolderTheLogRemovedEarlier(t *testing.T) {
+	v1, v2, v3 := vidAt(1_000, 'a'), vidAt(2_000, 'b'), vidAt(3_000, 'c')
+	dir := func(vid string) *volimg.Entry {
+		v, err := volimg.ParseULID(vid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755, Vid: v}
+	}
+	changes := []volimg.Change{{Path: "w/d", B: dir(v2), M: dir(v3)}}
+	logApplied := []vold.AdoptEntry{{Path: "w/d", Vid: v1, Gone: true, LogAt: 1}}
+	if remade := volLogRemadeFolders(changes, logApplied); len(remade) != 0 {
+		t.Fatalf("remade %v over the user's removal of the committed folder", remade)
+	}
+	if kept := volDropDirTimes(slices.Clone(changes), nil); len(kept) != 0 {
+		t.Fatalf("applies %v", kept)
+	}
+	if gone := volGoneDirs(changes, map[string]volLocal{}); !gone["w/d"] {
+		t.Fatalf("the user's removal does not stay: %v", gone)
 	}
 }

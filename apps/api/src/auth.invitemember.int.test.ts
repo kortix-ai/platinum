@@ -22,6 +22,7 @@
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from './test/integration';
+import { lateServer } from './test/lateServer';
 import { cleanupOrg } from './test/factories';
 import type { AuthCtx } from './auth';
 
@@ -96,9 +97,8 @@ const invitationRow = async (id: string) => {
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
-  const port = reservation.port;
-  reservation.stop(true);
+  const late = lateServer();
+  const port = late.port;
   base = `http://127.0.0.1:${port}`;
   process.env.PT_AUTH_BASE_URL = base;
   process.env.PT_PUBLIC_API_URL = base;
@@ -108,7 +108,7 @@ beforeAll(async () => {
   const { auth } = await import('./auth/index');
   ({ authRoute } = await import('./api/auth'));
   ({ INVITE_TTL_MS } = await import('./invites'));
-  server = Bun.serve({ port, fetch: (req) => auth.handler(req) });
+  server = late.serve((req) => auth.handler(req));
 
   const owner = await signUp(ownerEmail, 'Invite Owner');
   ownerId = owner.id;

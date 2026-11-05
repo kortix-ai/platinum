@@ -24,6 +24,8 @@
 #   PT_BOOTSTRAP_TOKEN  (for auto-trust) bootstrap token authenticating the POST
 #   PUBLIC_IP           (optional) this host's public IP for the cert SAN; auto-detected if unset
 #   PT_INTERNAL_IP      (optional) private-net IP, added to the SAN when set (CP may dial it)
+#   PT_CP_PRIVATE_IPS   (optional) space-separated CP private IPv4s; each one on-link on
+#                       PT_INTERNAL_IP's interface is allowed to :18048 too
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "setup-vsock-rpc: must run as root"; exit 1; }
 : "${PT_VSOCK_RPC_TOKEN:?need PT_VSOCK_RPC_TOKEN = the CP PT_VSOCK_PROXY_TOKEN}"
@@ -96,8 +98,34 @@ if ! nft list chain inet platinum_filter input | grep 'jump vsock_rpc' >/dev/nul
     nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
   fi
 fi
-nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
+# The CP dials a host with an internal_ip on THAT address (probeHostProxy in
+# invmAgent.ts), so the SYN comes from the CP's own address on the private
+# network, not from PT_CP_IP. Allow each CP private address the installer passes
+# (PT_CP_PRIVATE_IPS) that this host reaches directly on the interface holding
+# PT_INTERNAL_IP: on-link there, no gateway. Anything else (the sandbox bridge,
+# a Docker bridge, a routed address) stays dropped. Without this a host on the
+# private network registered ready and was never schedulable
+# (proxy_reachable=false) until an operator added the rule by hand (node-7, 2026-11-04).
+CP_ALLOW=("$PT_CP_IP")
+INT_DEV=""
+if [ -n "${PT_INTERNAL_IP:-}" ] && [ "${PT_INTERNAL_IP:-}" != "${PUBIP:-}" ]; then
+  INT_DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$PT_INTERNAL_IP" '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')
+fi
+for cp_priv in ${PT_CP_PRIVATE_IPS:-}; do
+  [[ "$cp_priv" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+  [ "$cp_priv" != "$PT_CP_IP" ] && [ -n "$INT_DEV" ] || continue
+  route=$(ip -o -4 route get "$cp_priv" 2>/dev/null || true)
+  if [[ "$route" == *" dev $INT_DEV "* && "$route" != *" via "* ]]; then
+    CP_ALLOW+=("$cp_priv")
+  else
+    echo "setup-vsock-rpc: not allowing CP private address $cp_priv (not on-link on ${INT_DEV})"
+  fi
+done
+for cp_ip in "${CP_ALLOW[@]}"; do
+  nft add rule inet platinum_filter vsock_rpc ip saddr "$cp_ip" accept
+done
 nft add rule inet platinum_filter vsock_rpc drop
+CP_ALLOW_RULES=$(printf '        ip saddr %s accept\n' "${CP_ALLOW[@]}")
 
 # Persist the same rules for boot as a marked block at the top of $NFT_CONF,
 # rewritten on each run. Only Platinum's own table goes in the file: never
@@ -155,7 +183,7 @@ table inet platinum_filter {
 flush chain inet platinum_filter vsock_rpc
 table inet platinum_filter {
     chain vsock_rpc {
-        ip saddr $PT_CP_IP accept
+$CP_ALLOW_RULES
         drop
     }
 }
@@ -166,7 +194,7 @@ NFT
 chmod 600 "$tmp"
 mv "$tmp" "$NFT_CONF"
 nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
-  && echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted $NFT_CONF" \
+  && echo "setup-vsock-rpc: firewalled :18048 to ${CP_ALLOW[*]} + persisted $NFT_CONF" \
   || echo "setup-vsock-rpc: WARN $NFT_CONF failed validation — check before reboot"
 
 # 3. Auto-trust: hand the cert to the CP so it trusts this host LIVE — no manual

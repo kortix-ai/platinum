@@ -1626,7 +1626,7 @@ export interface components {
             templateId?: string;
             hostId?: string | null;
             /** @enum {string} */
-            state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "archived" | "failed-provision" | "failed-start" | "lost" | "deleted";
+            state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "restoring" | "migrating" | "archiving" | "archived" | "unarchiving" | "failed-provision" | "failed-start" | "lost" | "deleted";
             /** @enum {string} */
             type?: "persistent" | "ephemeral";
             region?: string | null;
@@ -1672,6 +1672,8 @@ export interface components {
             scratch_disk?: components["schemas"]["ScratchDisk"] | null;
             /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
             work_disk?: components["schemas"]["WorkDisk"] | null;
+            /** @description The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
+            home_disk?: components["schemas"]["WorkDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
         RootDisk: {
@@ -1687,8 +1689,10 @@ export interface components {
             warning: components["schemas"]["RootDiskWarning"] | null;
             /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org. */
             unsaved_age_s?: number | null;
-            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org. */
+            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org. */
             backpressure?: boolean;
+            /** @description The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org. */
+            rpo_target_s?: number;
         };
         /** @description A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it. */
         ScratchDisk: {
@@ -1703,7 +1707,7 @@ export interface components {
             /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
             expires_at: string | null;
         };
-        /** @description Whether a sandbox's exclusive work volume is saving (its single-writer data volume). */
+        /** @description Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving. */
         WorkDisk: {
             volume_id: string;
             mount_id: string;
@@ -1721,6 +1725,8 @@ export interface components {
             unsaved_age_s?: number | null;
             /** @description The host is slowing its writes until a save lands. Present only where the RPO is on for the org. */
             backpressure?: boolean;
+            /** @description The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org. */
+            rpo_target_s?: number;
         };
         RootDiskWarning: {
             /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */
@@ -1736,7 +1742,6 @@ export interface components {
             state: string;
             host_id?: string;
             via?: string;
-            warm?: boolean;
             /** @description Host pool requested; null = none. */
             pool?: string | null;
             /** @description 'any' | 'none'; null without a pool. */
@@ -1745,6 +1750,8 @@ export interface components {
             placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
+            /** @description Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them. */
+            mounts_unavailable?: boolean;
             /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
             volume_mount_failures?: components["schemas"]["VolumeMountFailure"][];
         };
@@ -1936,7 +1943,7 @@ export interface components {
             exclusive?: boolean;
             /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */
             required?: boolean;
-            /** @description Machine code of the mount's last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume's head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response's volume_mount_failures. */
+            /** @description Machine code of the mount's last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume's head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response's volume_mount_failures. */
             code?: string | null;
             /** @description When the platform next tries a held "pending" optional mount; null otherwise. */
             retry_at?: string | null;

@@ -140,6 +140,11 @@ concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
   cancel-in-progress: false # never interrupt an in-flight health-gated roll
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   # THE SAME GATE deploy-cp.yml has, for the same reason, and it was missing.
   # deploy-cp runs tests.yml via workflow_call and `needs:` it before any node is
@@ -177,7 +182,7 @@ jobs:
     outputs:
       superseded_by: ${{ steps.check.outputs.superseded_by }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Is a newer host-path commit already on main?
@@ -208,7 +213,7 @@ jobs:
     # cancelled between a restart and its authoritative CP readback.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # build-host-binaries.sh stamps the version from `git rev-parse`
 
@@ -455,7 +460,15 @@ jobs:
           # A control-plane blue/green rollout can take several minutes. Fail
           # closed before host mutation, but wait long enough for the matching
           # main deployment to finish rather than racing it on the same push.
-          PT_MANIFEST_VERIFY_ATTEMPTS: '180'
+          #
+          # 60 min, not 15: deploy-cp never cancels a running deploy, so the
+          # one for this push can queue behind one in flight (~25 min each with
+          # its test gate). 15 min gave up just before the control plane that
+          # would satisfy it landed, on push after push: Development hosts went
+          # hours without a roll on 2026-11-04 (41871773849, 41881865668:
+          # control-plane-behind-on-protocol-change). Any later control plane
+          # passes too (the candidate is its ancestor), so the wait converges.
+          PT_MANIFEST_VERIFY_ATTEMPTS: '720'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
         run: |
           set -euo pipefail
@@ -486,6 +499,9 @@ jobs:
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
+          # A Production host without the fleet's host.env profile is refused before it is
+          # touched (deploy-hosts.sh fleet profile gate; node-7, 2026-11-04). Dev and staging warn.
+          PT_FLEET_PROFILE_GATE: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && 'enforce' || 'warn' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # Live resize headroom for new cold boots: off | root | all, and its
           # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.

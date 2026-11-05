@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "pr-report",
+  "pr": 2489,
+  "commit": "484aa3837e7dfb91ad7e4396ae1602484c5a0c94",
+  "claim": "Every PR gets one comment with each CI job's result and real test count, its evidence and its gate; PR 2487's run reads 15/15 jobs and 16,001 tests.",
+  "metrics": [
+    {
+      "name": "tests counted from the 15 job logs of PR 2487 Tests run 41482555948",
+      "unit": "tests",
+      "after": 16001,
+      "n": 15,
+      "where": "ci",
+      "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2487 (job logs via the Actions API)"
+    },
+    {
+      "name": "infra-sh tests counted (its 'infra shell suites: 66 passed' line counts suite files)",
+      "unit": "tests",
+      "before": 230,
+      "after": 164,
+      "n": 1,
+      "where": "local",
+      "source": "pr_report.parse_log on the downloaded infra-sh log of run 41482555948, before and after the SHELL_SUITES rule"
+    },
+    {
+      "name": "evidence files on main that pass check.py --git",
+      "unit": "files",
+      "before": 2,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "python3 evidence/check.py --git on main 0293440852dd: 2484-feature-evidence.json was refused (its commit lives on the squashed branch)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "evidence/pr_report_test.py: ParseLogTests.test_shell_suites_tally_counts_files_not_tests",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SHELL_SUITES rule removed it counted (103, 0, 1) instead of (37, 0, 1)"
+    },
+    {
+      "id": "evidence/check_test.py: GitAndCliTests.test_a_squash_merged_pr_is_in_history_through_its_squash_commit",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the old check.py --git refused 2484-feature-evidence.json on main: commit 64f6b1fc not in HEAD's history"
+    },
+    {
+      "id": "evidence/pr_report_test.py: RenderTests and CommentTests (green, failing job, running, missing evidence, REVIEW gate, one comment updated, skipped run never posts)",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py' (31 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "484aa3837e7dfb91ad7e4396ae1602484c5a0c94",
+      "result": "pass",
+      "detail": "posted live reports: PR 2487 shows 15/15 jobs and 16,001 tests; PR 2486 shows 15/15 jobs and the gate PASS with 213/214 and 6/6 latency steps steady",
+      "source": "https://github.com/kortix-ai/platinum/pull/2487#issuecomment-6583307684 and https://github.com/kortix-ai/platinum/pull/2486#issuecomment-6583317402"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pr-report.yml workflow_run trigger itself",
+      "why": "workflow_run fires only from the default branch; the first PR whose Tests run completes after merge must get its comment by itself"
+    }
+  ],
+  "rollback": "git revert this PR's commit: removes pr_report.py, its tests and pr-report.yml; the squash rule in check.py goes with it",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2489"
+  ]
+}

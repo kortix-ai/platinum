@@ -1046,6 +1046,19 @@ export const sandboxes = pgTable('sandboxes', {
   // Set on /restore-from-backup so we can show lineage in the panel and
   // unwind a bad migration ("which host was this on before?").
   prevHostId:         text('prev_host_id'),
+  // A memory resume moved to another host: the host it left, set in the same
+  // write that moves host_id, and kept until the new host reports the box
+  // running (relocationOrigin.ts). While set, that host keeps the sandbox's
+  // directory, and a start that fails on the new host sends the box back to it.
+  relocationOriginHostId: text('relocation_origin_host_id'),
+  // The CPU features (hosts.metadata.cpuFeatures, cpuFeatures.ts) and kernel of
+  // the host this box last stopped on, stamped by that stop. cloud-hypervisor
+  // compares a memory snapshot against the CPUID of the host it was taken on,
+  // so a memory resume elsewhere is placed by this, not by whatever that host
+  // reports later. Null for a stop from before the column (or a host that
+  // reported none): placement then reads the stop host's current report.
+  stopCpuFeatures: jsonb('stop_cpu_features').$type<Record<string, number>>(),
+  stopKernelRelease: text('stop_kernel_release'),
   // Cross-host fast-resume — S3 refs for this sandbox's pause-time state.
   // Set by the source host-agent's async upload after pauseAndSave. When
   // present, the migration path enqueues sandbox.fetch_snap on the target
@@ -1231,8 +1244,35 @@ export const sandboxSpawnAdmissions = pgTable('sandbox_spawn_admissions', {
   orgId:     text('org_id').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  // The resources this create asks for, so a concurrent admission counts them
+  // against the org's aggregate pool before the sandbox row exists
+  // (sandbox_spawn_admit_pool, migration 0168). 0 on rows written by the
+  // in-flight-only sandbox_spawn_admit.
+  cpu:       integer('cpu').default(0).notNull(),
+  ramMb:     integer('ram_mb').default(0).notNull(),
+  diskGb:    integer('disk_gb').default(0).notNull(),
 }, (t) => ({
   orgExpiresIdx: index('sandbox_spawn_admissions_org_expires_idx').on(t.orgId, t.expiresAt),
+}));
+
+// Allocated compute per org, region and host pool, sampled every 5 minutes by
+// the leader (capacitySampler.ts). The demand side of the capacity plan: its
+// peak and p95 over 7 days, against the fleet's allocatable capacity, say how
+// many hosts to buy (capacityPlan.ts). pool is the pool the sandboxes LANDED in
+// (sandboxes.placed_pool), so a dedicated pool's spill onto the general fleet
+// counts against the general fleet. Kept 35 days.
+export const capacitySamples = pgTable('capacity_samples', {
+  ts:        timestamp('ts', { withTimezone: true }).notNull(),
+  region:    text('region').notNull(),
+  pool:      text('pool').notNull(),
+  orgId:     text('org_id').notNull(),
+  sandboxes: integer('sandboxes').notNull(),
+  cpu:       integer('cpu').notNull(),
+  ramMb:     bigint('ram_mb', { mode: 'number' }).notNull(),
+  diskGb:    integer('disk_gb').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.ts, t.region, t.pool, t.orgId] }),
+  orgTsIdx: index('capacity_samples_org_ts_idx').on(t.orgId, t.ts),
 }));
 
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
@@ -1450,6 +1490,12 @@ export const volumes = pgTable('volumes', {
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
   syncMode: text('sync_mode').notNull().default('git'),
+  // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
+  // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
+  // 'fsync': an acknowledged fsync survives the host, on a single-writer
+  // mount (root, exclusive) on a host at vol_v >= 15. Rows from before the
+  // column are async.
+  durability: text('durability').notNull().default('async'),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.
@@ -1581,6 +1627,20 @@ export const volumeCommits = pgTable('volume_commits', {
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
+}));
+
+// Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit
+// that uploaded any, written by a trigger on volume_commits (0166). The
+// stored-bytes measure sums a volume's uploads since its sweep
+// (vol/service.ts growthSinceSweep); read from volume_commits that is one wide
+// heap page per commit, here it is an index-only range.
+export const volumeCommitUploads = pgTable('volume_commit_uploads', {
+  commitId: text('commit_id').primaryKey().references(() => volumeCommits.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  uploadedBytes: bigint('uploaded_bytes', { mode: 'number' }).notNull(),
+}, (t) => ({
+  volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
 }));
 
 // Commit metadata the host sent inline with the commit (image.json, index.bin,

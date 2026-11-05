@@ -34,6 +34,7 @@ import { GENERAL_POOL } from '../hostPools';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
+import { specSteps } from './templateSpecSteps';
 import { s3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
@@ -849,7 +850,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const [parent] = await db.select().from(templates).where(eq(templates.id, parentId)).limit(1);
     if (!parent || (auth.role !== 'admin' && parent.orgId != null && parent.orgId !== auth.orgId)) {
-      return c.json({ error: 'template not found' }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     }
     if (parent.state !== 'ready') {
       return c.json({ error: `parent template is ${parent.state}, not ready` }, 409);
@@ -1063,7 +1064,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
       version:        z.string().default('1.0.0'),
       base_image:     z.string().min(1).max(256),
-      steps:          z.array(z.record(z.unknown())).default([]),
+      steps:          specSteps.default([]),
       entrypoint:     z.string().optional(),
       ready_cmd:      z.string().optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
@@ -1553,11 +1554,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'template not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     // Org-scoped visibility: caller must own the template OR it's global,
     // OR they're a super-admin. Mirrors the list-view filter.
     if (auth.role !== 'admin' && tpl.orgId != null && tpl.orgId !== auth.orgId) {
-      return c.json({ error: 'template not found' }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     }
     // The template is visible (own-org or global), but its build internals are
     // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
@@ -1582,7 +1583,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       entrypoint:     z.string().nullable().optional(),
     }).parse(await c.req.json());
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
@@ -1627,7 +1628,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
@@ -1716,7 +1717,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
-    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     // Admins can delete any template; non-admin can only delete their own org's.
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);

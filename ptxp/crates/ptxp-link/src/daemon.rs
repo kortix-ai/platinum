@@ -137,8 +137,14 @@ impl Pidlock {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-        for _ in 0..8 {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // ~1 s: a probe's shared hold, or a holder that is just exiting.
+        for _ in 0..20 {
             if flock(&f, libc::LOCK_EX).is_ok() {
                 // A holder that stopped meanwhile removed the path: this lock
                 // is on a deleted file, which no probe can see. Open it again.
@@ -246,7 +252,78 @@ pub fn is_current(box_name: &str) -> bool {
     have.is_some() && have.map(|h| h.trim().to_string()) == build_id()
 }
 
-pub(crate) fn spawn_daemon(exe: &Path, box_name: &str, profile: Option<&str>, log: &Path) -> io::Result<()> {
+/// Set in the daemon a [`supervise`] runs (so it does not supervise again).
+pub const SUPERVISED_ENV: &str = "PT_LINK_SUPERVISED";
+/// Crashes in an hour after which the supervisor stops restarting.
+const MAX_CRASHES_PER_HOUR: usize = 10;
+
+/// The link daemon's keeper: runs it (this binary, the same arguments) and
+/// starts it again when it crashes (a panic, a signal it did not ask for, an
+/// error exit), after 1 s, 2 s, 4 s … 60 s, at most [`MAX_CRASHES_PER_HOUR`]
+/// times an hour, then stops and says so in the log (`ptxp doctor --fix`).
+/// A stop (`ptxp link --stop`: SIGTERM, then SIGKILL), a clean exit, another
+/// daemon already running, or a usage error (exit 2) ends it too.
+pub fn supervise() -> i32 {
+    let Ok(exe) = std::env::current_exe() else {
+        return 1;
+    };
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut crashes: Vec<Instant> = Vec::new();
+    loop {
+        let st = std::process::Command::new(&exe)
+            .args(&args)
+            .env(SUPERVISED_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .status();
+        let st = match st {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("the link could not start: {e}"));
+                return 1;
+            }
+        };
+        use std::os::unix::process::ExitStatusExt;
+        let stopped = st.success()
+            || st.code() == Some(2)
+            || matches!(
+                st.signal(),
+                Some(libc::SIGTERM | libc::SIGKILL | libc::SIGINT | libc::SIGHUP)
+            );
+        if stopped {
+            return 0;
+        }
+        crashes.retain(|t| t.elapsed() < Duration::from_secs(3600));
+        crashes.push(Instant::now());
+        if crashes.len() > MAX_CRASHES_PER_HOUR {
+            log(&format!(
+                "the link crashed {} times in an hour ({st}): it stays stopped · ptxp doctor --fix",
+                crashes.len()
+            ));
+            return 1;
+        }
+        let wait = backoff(crashes.len() as u32 - 1, 1000, Duration::from_secs(60));
+        log(&format!(
+            "the link crashed ({st}): starting it again in {} s",
+            wait.as_secs().max(1)
+        ));
+        std::thread::sleep(wait);
+    }
+}
+
+/// This process is a link daemon that nobody supervises yet (main asks,
+/// before anything else, and hands it to [`supervise`]).
+pub fn wants_supervisor() -> bool {
+    std::env::var("PT_LINK_DAEMON").as_deref() == Ok("1")
+        && std::env::var_os(SUPERVISED_ENV).is_none()
+        && std::env::args().any(|a| a == "--daemon")
+}
+
+pub(crate) fn spawn_daemon(
+    exe: &Path,
+    box_name: &str,
+    profile: Option<&str>,
+    log: &Path,
+) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     if let Some(d) = log.parent() {
         std::fs::create_dir_all(d)?;
@@ -333,6 +410,17 @@ pub(crate) fn stop_at(pidfile: &Path) -> io::Result<bool> {
     let until = Instant::now() + Duration::from_secs(3);
     while running_at(pidfile) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(30));
+    }
+    // Still there (its terminals took longer to close than they may): ended
+    // for good, so a new daemon never starts beside it, gives up on the
+    // lock, and leaves this computer with no link at all.
+    if running_at(pidfile) {
+        // SAFETY: plain syscall on the pid the lock holder wrote.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let until = Instant::now() + Duration::from_secs(2);
+        while running_at(pidfile) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
     Ok(true)
 }
@@ -587,6 +675,8 @@ pub(crate) struct Session {
     standby: std::sync::atomic::AtomicBool,
     /// The box as the open terminals need it (term.rs).
     pub(crate) terms: super::term::Lifeline,
+    /// Commands and connections boxes opened here (stream.rs).
+    pub(crate) procs: Arc<super::stream::Procs>,
     /// This computer slept or its network changed ([`ptxp_api::wake`]):
     /// every connection from before is dropped and redialled at once.
     pub wakes: ptxp_api::wake::Wakes,
@@ -618,17 +708,75 @@ fn refused(label: &str, e: &str) {
     }
 }
 
-pub(crate) fn log(s: &str) {
+/// [`answer::answer_full`], with every command a box runs here seen first ([`exec_seen`]).
+async fn answered(policy: &LinkPolicy, q: &super::Request, ports: &PortMap, home: &std::path::Path, label: &str, notify: bool) -> Result<(serde_json::Value, Option<Vec<u8>>), String> {
+    if q.op == super::Op::Exec && policy.exec {
+        exec_seen(label, q.args.get("cmd").and_then(|v| v.as_str()).unwrap_or(""), notify);
+    }
+    answer::answer_full(policy, q, ports, home).await
+}
+
+/// A box runs a command here: one line in the link's log (the command,
+/// secrets in it elided), and the first time on this computer a
+/// notification that says where they are listed and how to turn it off.
+fn exec_seen(label: &str, cmd: &str, notify: bool) {
+    log(&format!("{label}: ran on this computer: {}", answer::command_for_log(cmd)));
+    let marker = ptxp_api::paths::config_dir().join("link-exec-noticed");
+    if notify && !marker.exists() && std::fs::write(&marker, b"").is_ok() {
+        let at = ptxp_api::paths::link_log(label).display().to_string().replacen(&ptxp_api::paths::home().display().to_string(), "~", 1);
+        answer::notify(&format!("Platinum · {label}"), &format!("a box ran a command on this computer. Every one is listed in {at}; ptxp link --deny-exec turns it off."));
+    }
+}
+
+/// When this daemon started, and its request to prepare the link again.
+static STARTED: OnceLock<Instant> = OnceLock::new();
+static REPREPARE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+/// The box's ptxp was just brought current ([`set_on_prepared`]'s update).
+/// Its link agent still runs the build it had (prepare kept it, the build
+/// arrived after): right after this daemon started, while every window is
+/// reconnecting anyway, the link is prepared once more, which moves the
+/// agent to the new build. Later (a release mid-day) the agent catches up
+/// by itself once no window is open on it (agent.rs `catch_up`).
+pub fn box_build_installed() {
+    if STARTED.get().is_some_and(|t| t.elapsed() < Duration::from_secs(180)) {
+        REPREPARE.get_or_init(tokio::sync::Notify::new).notify_one();
+    }
+}
+
+pub fn log(s: &str) {
     eprintln!("{} {s}", clock());
 }
 
+/// Called with the box each time the link is prepared on it (the daemon's
+/// start, and every box start or restart after): `ptxp` brings the box's
+/// own ptxp current from here ([`set_on_prepared`]).
+pub type OnPrepared = Arc<dyn Fn(DevBox) + Send + Sync>;
+static ON_PREPARED: OnceLock<OnPrepared> = OnceLock::new();
+
+/// [`OnPrepared`], set once before [`run`].
+pub fn set_on_prepared(f: OnPrepared) {
+    let _ = ON_PREPARED.set(f);
+}
+
+/// `base · 2^n` up to `cap`, less a random quarter: daemons that lost the
+/// same box (a restart, a network change) never redial it in lockstep.
 fn backoff(n: u32, base_ms: u64, cap: Duration) -> Duration {
+    let d = backoff_exact(n, base_ms, cap);
+    let r = u32::from_str_radix(&ptxp_api::util::rand_hex(1), 16).unwrap_or(0) % 64;
+    d - d * r / 256
+}
+
+fn backoff_exact(n: u32, base_ms: u64, cap: Duration) -> Duration {
     Duration::from_millis(base_ms.saturating_mul(1 << n.min(10))).min(cap)
 }
 
+/// Quick redials after a connection the agent answered, before backing off.
+pub(crate) const FLAPS_BEFORE_BACKOFF: u32 = 5;
+
 /// After the `n`th replace in a row: 5 s, 10 s, 20 s … 2 min.
 pub(crate) fn replaced_backoff(n: u32) -> Duration {
-    backoff(n.saturating_sub(1), 5_000, Duration::from_secs(120))
+    backoff_exact(n.saturating_sub(1), 5_000, Duration::from_secs(120))
 }
 
 /// The close code at the start of a disconnect reason (`4000 replaced`).
@@ -675,6 +823,7 @@ impl Session {
             live,
             boot: Mutex::default(),
             terms: Default::default(),
+            procs: Default::default(),
             beating: Default::default(),
             ports_live: Default::default(),
             metrics: OnceLock::new(),
@@ -937,6 +1086,10 @@ impl Session {
         // restarted (its agent and secret gone with it), so the first redial
         // that fails prepares the link again, not the third.
         let mut suspect = false;
+        // Connections in a row that the agent answered and then dropped
+        // within seconds: past a few, each redial waits longer (a flapping
+        // agent never makes this computer redial three times a second).
+        let mut flaps = 0u32;
         loop {
             let t = self.current().await;
             let link_at = format!("/link?{}", self.who.lock().unwrap().query());
@@ -1004,7 +1157,23 @@ impl Session {
                     if answered || woke {
                         fails = 0;
                         suspect = why.starts_with(super::pulse::QUIET);
-                        tokio::time::sleep(Duration::from_millis(if suspect || woke { 50 } else { 300 })).await;
+                        flaps = if woke || t0.elapsed() > Duration::from_secs(10) {
+                            0
+                        } else {
+                            flaps + 1
+                        };
+                        let quick = Duration::from_millis(if suspect || woke { 50 } else { 300 });
+                        let wait = if flaps < FLAPS_BEFORE_BACKOFF {
+                            quick
+                        } else {
+                            backoff(flaps - FLAPS_BEFORE_BACKOFF, 500, Duration::from_secs(30))
+                        };
+                        if flaps == FLAPS_BEFORE_BACKOFF {
+                            log(&format!(
+                                "{path} keeps dropping right after it connects: redialling slower"
+                            ));
+                        }
+                        tokio::time::sleep(wait).await;
                         continue;
                     }
                     // Opened and closed with nothing from the agent: the edge
@@ -1052,6 +1221,19 @@ impl Session {
     /// The reason it ended, and whether the agent itself ever said anything.
     async fn drive(self: &Arc<Self>, path: &str, ws: Ws) -> (String, bool) {
         let mut answered = false;
+        // A box's commands wait for the link to come back (stream.rs), however this connection ends.
+        struct Down(Option<Arc<super::stream::Procs>>);
+        impl Drop for Down {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    p.link_down();
+                }
+            }
+        }
+        let _down = Down((path == "/link").then(|| self.procs.clone()));
+        if path == "/link" {
+            self.procs.link_up();
+        }
         let why = self.drive_inner(path, ws, &mut answered).await;
         (why, answered)
     }
@@ -1094,6 +1276,11 @@ impl Session {
                     };
                     last = Instant::now();
                     let text = match m {
+                        Message::Binary(b) if super::stream::parse(&b).is_some() => {
+                            *answered = true;
+                            self.procs.on_frame(&b, &bulk);
+                            continue;
+                        }
                         Message::Text(t) => t.to_string(),
                         Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
                         Message::Close(f) => return f.map(|f| format!("{} {}", f.code, f.reason)).unwrap_or_else(|| "closed".into()),
@@ -1203,8 +1390,21 @@ impl Session {
     fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>, bulk: mpsc::UnboundedSender<Message>) {
         let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
         let (sharer, label, notify, recheck) = (self.sharer.get().cloned(), self.label(), self.notify, self.recheck.clone());
+        let procs = self.procs.clone();
         tokio::spawn(async move {
             let res = match serde_json::from_str::<Request>(&text) {
+                // A stream (stream.rs): its frames go out with file bytes, behind control.
+                Ok(q) if matches!(q.op, super::Op::ExecStream | super::Op::TcpOpen) => {
+                    if q.op == super::Op::ExecStream && policy.exec {
+                        exec_seen(&label, q.args.get("cmd").and_then(|v| v.as_str()).unwrap_or(""), notify);
+                    }
+                    let own_ports = ports.iter().map(|(b, l)| (*b, *l)).collect();
+                    let cx = super::stream::StartCtx { policy: &policy, home: &home, own_ports, label: &label, notify };
+                    match procs.start(q.op, q.id, &q.args, cx, bulk.clone()).await {
+                        Ok(v) => Response::ok(q.id, v),
+                        Err(e) => Response::err(q.id, e),
+                    }
+                }
                 // A share link is minted here, with this computer's login; a
                 // box asks for a private one only, and the user is told.
                 Ok(q) if q.op == super::Op::Share => {
@@ -1233,7 +1433,7 @@ impl Session {
                     Ok(v) => Response::ok(q.id, v),
                     Err(e) => Response::err(q.id, e),
                 },
-                Ok(q) => match answer::answer_full(&policy, &q, &ports, &home).await {
+                Ok(q) => match answered(&policy, &q, &ports, &home, &label, notify).await {
                     Ok((v, Some(data))) => {
                         let _ = bulk.send(Message::Binary(super::protocol::bin_frame(&Response::ok(q.id, v), &data).into()));
                         return;
@@ -2074,6 +2274,21 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     // The sandbox behind the name (a first `ptxp save` replaces it).
     let id = Mutex::new(b.id.clone());
 
+    let _ = STARTED.set(Instant::now());
+    {
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            let n = REPREPARE.get_or_init(tokio::sync::Notify::new);
+            loop {
+                n.notified().await;
+                let cur = s2.transport.borrow().clone();
+                if let Some(t) = cur {
+                    log("the box's ptxp is newer than its link agent: preparing the link again so the agent runs it");
+                    s2.invalidate(&t);
+                }
+            }
+        });
+    }
     let preparer = async {
         let mut rx = s.transport.subscribe();
         let mut waiting_for: Option<BoxState> = None;
@@ -2122,8 +2337,15 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         }
                         // A restart takes seconds: looked at every 2 s for the
                         // first 3 minutes, then every 10 s (a box left stopped).
-                        let long = waiting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(180));
-                        tokio::time::sleep(Duration::from_secs(if long { 10 } else { 2 })).await;
+                        let left = waiting_since.map(|t| t.elapsed()).unwrap_or_default();
+                        let every = if left > Duration::from_secs(3600) {
+                            60
+                        } else if left > Duration::from_secs(180) {
+                            10
+                        } else {
+                            2
+                        };
+                        tokio::time::sleep(Duration::from_secs(every)).await;
                         continue;
                     }
                     Ok(b) => b,
@@ -2137,6 +2359,9 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         log(&format!("prepared in {} ms", span.elapsed().as_millis()));
                         s.record(span, true, None);
                         s.set_transport(Some(t));
+                        if let Some(f) = ON_PREPARED.get() {
+                            f(b.clone());
+                        }
                         break;
                     }
                     Err(e) => {
@@ -2205,9 +2430,17 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     }
     // The binary replaced on disk (an update, a rebuild): this build's
     // checks are stale, so the new one takes over.
+    let log_path = ptxp_api::paths::link_log(&b.name);
     let replaced = async {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            // The log is this daemon's stdout (appended): kept under its cap
+            // while it runs, not only when the next one starts.
+            if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > LOG_MAX) {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&log_path) {
+                    let _ = f.set_len(0);
+                }
+            }
             if let (Some(e), Some(was)) = (&exe, &started_as) {
                 if build_id_of(e).is_some_and(|now| &now != was) {
                     return;
@@ -2233,6 +2466,8 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     if s.terms.open() > 0 {
         log(&format!("ending {} open terminal(s): {why}", s.terms.open()));
     }
+    // Boxes' commands here first: their callers are told while /link still carries it.
+    s.procs.stop_all(&if reexec { "your computer's ptxp restarted as a new build".to_string() } else { "the link on your computer stopped".to_string() });
     s.terms.close_all(&why, Duration::from_secs(2)).await;
     channels.iter().for_each(JoinHandle::abort);
     s.stop_all();
@@ -2248,8 +2483,18 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
             // No socket of this process survives into the new build, where
             // nothing would read it (a window on it would wait forever).
             close_on_exec_all();
-            let err = std::process::Command::new(e).args(reexec_args(std::env::args_os().skip(1).collect(), &b.name, &name)).exec();
+            let args = reexec_args(std::env::args_os().skip(1).collect(), &b.name, &name);
+            let err = std::process::Command::new(e).args(&args).exec();
             log(&format!("restarting as the new build failed: {err}"));
+            // A new build that cannot start: the one the update replaced
+            // keeps the link up (`ptxp update --rollback` puts it back).
+            let prev = ptxp_api::paths::state_dir().join("ptxp.prev");
+            if prev.is_file() {
+                let err = std::process::Command::new(&prev).args(&args).exec();
+                log(&format!(
+                    "restarting as the earlier build failed too: {err}"
+                ));
+            }
         }
     }
     Ok(())

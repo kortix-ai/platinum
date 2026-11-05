@@ -31,11 +31,19 @@ import { sql } from 'drizzle-orm';
  * when it holds a complete stop-snapshot in the CAS (snap_refs) that unarchive
  * and resume can rebuild it from. Either is a copy a restore can reach.
  *
- * Both halves matter: backup_s3_key is written when a backup is ENQUEUED, but
- * only backup_state='completed' means the object finished uploading, and
- * restore-from-backup on a half-written key fails.
+ * backup_s3_key IS the completed-backup record. It is written in one place, the
+ * sandbox.backup completion in api/hosts.ts, and only on status 'done', after
+ * the host has uploaded the object and checked its size (it is never written at
+ * enqueue). A later attempt that fails or is still pending leaves it alone, and
+ * the host uploads to the same key, so the object there is always a whole one.
  *
- * This is the same pair POST /:id/restore-from-backup itself keys off, so "the
+ * backup_state is NOT part of this. It is the status of the LATEST attempt:
+ * 'pending' from the moment the next backup is claimed, 'error' after one fails.
+ * Gating on it made a box with a good older backup read as unrestorable for as
+ * long as a newer attempt was in flight or had failed, which handed it to the
+ * failed-start sweep and kept it from the failover restore.
+ *
+ * This is the same key POST /:id/restore-from-backup itself keys off, so "the
  * caller kept it" and "restore would work" cannot disagree. It is exported from
  * ONE place on purpose: the 08-01 fix was a copy that lived inside sweepFailed,
  * and a second copy is how the definition drifts apart from the restore path it
@@ -50,7 +58,7 @@ export function restorable(alias?: string) {
   }
   const p = sql.raw(alias ? `${alias}.` : '');
   return sql`(
-       (${p}backup_s3_key IS NOT NULL AND ${p}backup_state = 'completed')
+       ${p}backup_s3_key IS NOT NULL
     OR ${snapRefsRestorableFrag(p)})`;
 }
 
@@ -218,10 +226,11 @@ export const DESTROY_SITES = {
   // job; this guard's job is to stop an unlisted EIGHTH from appearing.
   'host-reports-deleted': {
     file: 'api/hosts.ts', sites: 1, safety: 'UNSAFE',
-    why: "UNFIXED. POST /:id/commands/complete stamps deleted_at on ANY host-reported state='deleted'. "
-       + 'The host only reports it after a CP-issued sandbox.delete, so this amplifies an upstream '
+    why: "POST /:id/commands/complete stamps deleted_at on a host-reported state='deleted'. It is accepted "
+       + 'only from a sandbox.delete or sandbox.snapshot command issued for that same sandbox, from the host '
+       + 'the row is placed on, so this amplifies an upstream '
        + 'decision rather than making one — but it is the write that made the 08-12 row vanish, and it '
-       + 'checks nothing. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
+       + 'still does not check RESTORABLE itself. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
   },
   'reconciler-auto-delete-days': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',

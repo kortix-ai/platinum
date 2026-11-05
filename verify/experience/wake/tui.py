@@ -61,6 +61,17 @@ try:
         log.write(b"%.3f %s\n" % (time.time(), d.hex().encode()))
         if d == b"Q":
             break
+        # Exits normally (its modes turned off, below).
+        if d == b"X":
+            break
+        # Killed with the mouse on: nothing turns anything off.
+        if d == b"K":
+            os.kill(pid, signal.SIGKILL)
+        # Killed like that in 10 s (while the network is down).
+        if d == b"T":
+            signal.signal(signal.SIGALRM, lambda *_: os.kill(pid, signal.SIGKILL))
+            signal.alarm(10)
+            continue
         # Mouse and focus reports are logged only; keys show on the keys line.
         typed = re.sub(rb"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]", b"", d)
         if typed:

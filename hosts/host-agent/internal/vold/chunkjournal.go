@@ -771,15 +771,19 @@ func (m *Mount) journal(e *epoch) *chunkJournal {
 	return e.journal
 }
 
-// dropJournal removes the epoch's journal once its commit landed.
+// dropJournal removes the epoch's journal once its commit landed. It
+// returns with the file gone: the epoch's removal, which runs once the
+// retired layer sets drain, may be dropping the same journal, and a caller
+// that finds it already taken waits for that removal (jmu is held across
+// it) rather than returning while the file is still on disk.
 func (e *epoch) dropJournal(dir string) {
 	e.jmu.Lock()
+	defer e.jmu.Unlock()
 	j := e.journal
 	e.journal = nil
 	if j == nil {
 		e.removeOldJournal(dir)
 	}
-	e.jmu.Unlock()
 	j.remove()
 }
 

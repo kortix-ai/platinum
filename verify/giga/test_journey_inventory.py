@@ -77,7 +77,10 @@ class JourneyInventoryTests(unittest.TestCase):
         self.dependency.write_text("changed static import identity")
         self.assertEqual(self.load()["availability"], "available")
         self.assertEqual(self.run.call_count, 3)
-        self.bun.write_text("changed executable identity")
+        # Another size as well: a same-size rewrite within one kernel timestamp
+        # tick keeps (ino, size, mtime_ns, ctime_ns), and the cache rightly hit
+        # (deploy-cp 41794384777, 2026-11-04).
+        self.bun.write_text("changed executable identity, revision two")
         self.assertEqual(self.load()["availability"], "available")
         self.assertEqual(self.run.call_count, 4)
 

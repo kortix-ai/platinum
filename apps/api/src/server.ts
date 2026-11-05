@@ -1,5 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
+import { discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -8,9 +9,12 @@ import { proxyAdmissionStats } from './proxyAdmission';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
+import { authBodyLimit } from './auth/bodyLimit';
+import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
-import { applyWarmCap } from './db/warmOnOpen';
-import { denyUnlessBootstrapped } from './hostBootstrapAuth';
+import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
+import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
+import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
@@ -45,7 +49,7 @@ import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
-import { sandboxRegionRouter } from './crossRegionProxy';
+import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -73,6 +77,7 @@ import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
+import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startSeqPump } from './vol/seqPump';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
@@ -94,8 +99,9 @@ import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startCapacityPlanner } from './capacitySampler';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startInferenceWarmer } from './inferenceWarm';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
@@ -133,6 +139,8 @@ import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
+import { hostDeployKeyStage } from './hostDeployKey';
+import { scopeServe } from './db/backgroundStatements';
 
 type Variables = { auth: AuthCtx };
 
@@ -459,6 +467,18 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
     fs.copyFileSync(invmAgentBin, p.join(binStage, 'invm-agent'));
     fs.chmodSync(p.join(binStage, 'host-agent'), 0o755);
     fs.chmodSync(p.join(binStage, 'invm-agent'), 0o755);
+    // pt-volfs (the volume helper) and pt-ka (the guest RX keepalive that
+    // template builds bake in). Optional so a CP whose dist/ predates them
+    // still serves an installer; a host without pt-volfs takes no volumes.
+    for (const extra of ['pt-volfs', 'pt-ka']) {
+      const src = p.join(distDir, extra);
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, p.join(binStage, extra));
+        fs.chmodSync(p.join(binStage, extra), 0o755);
+      } else {
+        console.warn(`[install-bundle] dist/${extra} missing — installed hosts go without it`);
+      }
+    }
     const vmlinuxBin = p.join(distDir, 'vmlinux');
     if (fs.existsSync(vmlinuxBin)) {
       fs.copyFileSync(vmlinuxBin, p.join(binStage, 'vmlinux'));
@@ -517,6 +537,7 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
 //   ./VERSION                   one-line text version stamp
 //   ./bin/host-agent            statically-linked, linux/amd64
 //   ./bin/invm-agent            statically-linked, linux/amd64
+//   ./bin/pt-volfs, ./bin/pt-ka  volume helper + guest keepalive (when the CP has them)
 //   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
 //   ./infra/systemd/            platinum-*.service unit templates
 //   ./infra/scripts/            template-from-docker.sh + helpers
@@ -614,8 +635,7 @@ app.get('/install.sh', async (c) => {
   // key; it is an authenticated artifact, not a public one.
   const denied = await denyUnlessBootstrapped(c);
   if (denied) return c.text(denied, 403);
-  const apiUrl = process.env.PT_PUBLIC_API_URL
-    ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+  const apiUrl = publicApiUrlForHost(c.req.header('host'));
   // The values are inserted into an unquoted shell heredoc below. Backslash
   // the three expansion metacharacters so a credential can never become shell
   // syntax while still arriving byte-for-byte in the EnvironmentFile.
@@ -640,6 +660,9 @@ app.get('/install.sh', async (c) => {
   // at the vsock stage (set -e + the script's required-var check). Degrade instead
   // to "installs + registers, unschedulable until vsock is wired".
   const vsockEnabled = !!vsockToken && /^\d+\.\d+\.\d+\.\d+$/.test(cpIp);
+  // The CP's own private addresses: a host with an internal_ip is probed on it, from
+  // one of these (cpPrivateIps.ts). Validated IPv4s only, so safe inside the quotes.
+  const cpPrivateIps = vsockToken ? cpPrivateIpv4s().filter((ip) => ip !== cpIp).join(' ') : '';
   if (vsockToken && !vsockEnabled) {
     // A host that installs, registers, heartbeats and is then NEVER scheduled is
     // indistinguishable from a healthy idle host on every dashboard we have. The
@@ -659,7 +682,7 @@ app.get('/install.sh', async (c) => {
 # with || so a vsock hiccup never aborts the install — the host still reboots +
 # registers (worst case: unschedulable until a re-run).
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
-PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_API_URL="\$API_URL" \\
+PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}' PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
   PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\
@@ -754,6 +777,7 @@ fi
 echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/ || echo 000))"
 
 ` : '';
+  const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
   const migrateKeyB64 = process.env.PT_MIGRATE_SSH_KEY_B64 ?? '';
   const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
 # ONE shared cluster keypair is the whole-fleet migration identity. The private
@@ -784,23 +808,32 @@ fi
 
 ` : '';
   const installerSourceVersionB64 = Buffer.from(SOURCE_VERSION, 'utf8').toString('base64');
+  // The region the bootstrap token was minted for: the installer's fallback
+  // when the operator passes none (installRegion.ts).
+  const tokenRegion = await bootstrapTokenRegion(readBootstrapToken(c));
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
 #           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
+# Keep a copy of everything this script prints: it ends in a reboot, which takes
+# the terminal (and any stage output an operator did not save) with it.
+# Root-only: a failing stage can print a token or key it was handed.
+PT_INSTALL_LOG="\${PT_INSTALL_LOG:-/var/log/platinum-install.log}"
+( umask 077; : >> "\$PT_INSTALL_LOG" )
+exec > >(tee -a "\$PT_INSTALL_LOG") 2>&1
+echo "[install] \$(date -u +%Y-%m-%dT%H:%M:%SZ) start — full log: \$PT_INSTALL_LOG"
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
 EXPECTED_SOURCE_VERSION="\$(printf %s '${installerSourceVersionB64}' | base64 -d)"
 # Region/zone via positional args — sudo strips env vars by default, so
-# \`PT_REGION=foo sudo bash ...\` silently lands the host as eu-west. Passing
+# \`PT_REGION=foo sudo bash ...\` silently drops the region. Passing
 # them after API_URL is sudo-safe. Env vars still work if set INSIDE the
-# remote shell (e.g. sudo with env_keep configured). Default is the eu-west
-# PRESET (see DEFAULT_REGIONS); pass \`… <API_URL> us-east us-east-1\` for a US box.
-PT_REGION="\${3:-\${PT_REGION:-eu-west}}"
-PT_ZONE="\${4:-\${PT_ZONE:-\${PT_REGION}-1}}"
+# remote shell (e.g. sudo with env_keep configured). With neither, the region
+# the bootstrap token was minted for; with none at all, the install refuses.
+${installRegionBlock(tokenRegion)}
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 # HOST_IP (5th arg, or PT_HOST_IP): the address the CP reaches THIS host on, when
 # auto-detect (the public egress IP from ipify) is wrong — e.g. hosts enrolled
@@ -884,8 +917,8 @@ announce() {
   "id":"\$HOST_ID",
   "phase":"installing",
   "installStage":"\$stage",
-  "region":"\${PT_REGION:-eu-west}",
-  "zone":"\${PT_ZONE:-eu-west-1}",
+  "region":"\$PT_REGION",
+  "zone":"\$PT_ZONE",
   "publicIp":"\$(detect_public_ip)",\$HOST_IP_JSON
   "cpuTotal":\$(detect_cpu_total),
   "ramTotalMb":\$(detect_ram_total_mb),
@@ -976,6 +1009,13 @@ if [ "$BUNDLE_READY" != 1 ]; then
   echo "[install] FATAL: no control-plane listener served one exact $EXPECTED_SOURCE_VERSION host artifact" >&2
   exit 1
 fi
+# Replace, don't overlay: files a previous install left behind (a script or unit
+# since removed, a bin/vmlinux this bundle no longer ships) would otherwise be
+# picked up by the steps below. Only the paths the bundle ships; host.env, data
+# and edge node_modules live elsewhere or are kept.
+case "$INSTALL_DIR" in /|"") echo "[install] FATAL: refusing to install into '$INSTALL_DIR'" >&2; exit 1 ;; esac
+rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/infra" "$INSTALL_DIR/VERSION" "$INSTALL_DIR/apps/edge/src" \\
+  "$INSTALL_DIR/apps/edge/package.json" "$INSTALL_DIR/apps/edge/bun.lock" "$INSTALL_DIR/apps/edge/tsconfig.json"
 tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"
 rm -f "$BUNDLE_FILE"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
@@ -989,6 +1029,14 @@ echo "[install] version: \$(sed -n '1p' /etc/platinum/install-version)"
 # host-agent goes to /usr/local/bin — outside the XFS mount, install it now.
 install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
 echo "[install] host-agent installed at /usr/local/bin/host-agent"
+# pt-volfs: the agent probes it at startup and a host without it reports no
+# volume support, so the CP never places a sandbox with a volume here.
+if [ -s "$INSTALL_DIR/bin/pt-volfs" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-volfs" /usr/local/bin/pt-volfs
+  echo "[install] pt-volfs installed at /usr/local/bin/pt-volfs"
+else
+  echo "[install] WARNING: bundle has no pt-volfs; this host will not take sandboxes with volumes"
+fi
 
 cd "$INSTALL_DIR"
 
@@ -1009,6 +1057,12 @@ PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
 mkdir -p /var/platinum/data/builds
 install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/platinum/data/builds/invm-agent
 echo "[install] invm-agent installed at /var/platinum/data/builds/invm-agent (inside XFS mount)"
+# pt-ka: baked into templates built on this host; without it a restored guest
+# falls back to a slower in-guest keepalive. Same XFS-mount ordering as above.
+if [ -s "$INSTALL_DIR/bin/pt-ka" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-ka" /var/platinum/data/builds/pt-ka
+  echo "[install] pt-ka installed at /var/platinum/data/builds/pt-ka"
+fi
 # Phase 2: bridge + NAT + persistent systemd unit
 stage "3/10 network (bridge + NAT)"
 bash infra/03-network.sh
@@ -1062,7 +1116,17 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
   fi
 else
   echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
-  bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  # 01-bootstrap.sh pinned the host kernel (pin-host-kernel.sh sets GRUB_DEFAULT),
+  # but this install still runs the image's newer kernel until the reboot below.
+  # Stage the PINNED kernel, not uname -r: a guest kernel off the fleet's makes
+  # the scheduler's guest-kernel gate refuse this host every template (node-7,
+  # 2026-11-04: staged 6.8.0-146, ready and never placed on).
+  PINNED_KVER=\$(sed -n 's/^GRUB_DEFAULT=".*with Linux \\(.*\\)"\$/\\1/p' /etc/default/grub 2>/dev/null)
+  if [ -n "\$PINNED_KVER" ] && [ -e "/boot/vmlinuz-\$PINNED_KVER" ]; then
+    PT_GUEST_KVER="\$PINNED_KVER" bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  else
+    bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
+  fi
 fi
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
@@ -1145,30 +1209,36 @@ ${vsockEnv}EOF
 # of auto-detecting (PUBLIC_IP), and the CP dials :18048 on it (PT_INTERNAL_IP).
 if [ -n "\$PT_HOST_IP" ]; then
   printf 'PUBLIC_IP=%s\\nPT_INTERNAL_IP=%s\\n' "\$PT_HOST_IP" "\$PT_HOST_IP" >> /etc/platinum/host.env
+# An operator-exported PT_INTERNAL_IP (a private network next to the public IP)
+# is already in the :18048 cert SAN; without it here the host registers with no
+# internal_ip and the CP rejects that cert (node-7, 2026-11-04).
+elif [ -n "\${PT_INTERNAL_IP:-}" ]; then
+  printf 'PT_INTERNAL_IP=%s\\n' "\$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
+# The fleet profile: the host.env flags every fleet host runs with (Cloud
+# Hypervisor as an unprivileged user, per-VM network/disk limits, the guest boot
+# trims). host-install.sh's fleet_default is the one list, and the roll's gate
+# checks it. Without it a host installed here ran CH as root with no per-VM
+# limits until someone added the flags by hand. PT_FLEET_PROFILE=0 opts out.
+FLEET_ENV=\$(bash infra/scripts/fleet-profile-env.sh) || FLEET_ENV=""
+# PT_CH_UID names a user 01-bootstrap.sh creates; the agent refuses to start if
+# it is missing, so drop the flag rather than leave a host that never boots.
+if printf '%s\\n' "\$FLEET_ENV" | grep -q '^PT_CH_UID=' && ! id platinum-vmm >/dev/null 2>&1; then
+  echo "[install] WARNING: no platinum-vmm user, so Cloud Hypervisor keeps running as root"
+  FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
+fi
+[ -z "\$FLEET_ENV" ] || printf '%s\\n' "\$FLEET_ENV" >> /etc/platinum/host.env
 chmod 0600 /etc/platinum/host.env
 umask 022
 
-${migrateStage}${edgeStage}# Authorize the control-plane deploy key (PUBLIC; the private half is the
-# CP_DEPLOY_SSH_KEY GitHub Actions secret) so this host is rollable via the
-# admin "roll host" button / deploy-hosts.yml the MOMENT it registers. Without
-# this a one-command host installs fine but can never be rolled ("Permission
-# denied (publickey)") — the gap that left the first prod hosts unrollable and
-# had to be hand-patched. Idempotent; skipped if there's no ubuntu user (the
-# account deploy-hosts.yml SSHes in as).
-if id -u ubuntu >/dev/null 2>&1; then
-  install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/.ssh
-  touch /home/ubuntu/.ssh/authorized_keys
-  grep -qF 'BgLwl' /home/ubuntu/.ssh/authorized_keys \
-    || echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBx48ifDTBm/VusrxhmdtzCvhN20yrnJ+4bGfhCBgLwl cp-deploy' >> /home/ubuntu/.ssh/authorized_keys
-  chown ubuntu:ubuntu /home/ubuntu/.ssh/authorized_keys
-  chmod 0600 /home/ubuntu/.ssh/authorized_keys
-fi
-
-# Install the shipped unit. No drop-in override needed — the unit already
+${migrateStage}${edgeStage}${deployKeyStage}# Install the shipped unit. No drop-in override needed — the unit already
 # points at /etc/platinum/host.env.
 stage "7/10 systemd unit + enable"
+# pt-vms.slice / pt-builds.slice: the agent puts each VM and build in these. It
+# only probes for them, and without them VMs run with no memory or CPU limits.
 install -m 0644 \
+  infra/systemd/pt-vms.slice \
+  infra/systemd/pt-builds.slice \
   infra/systemd/platinum-host-agent.service \
   infra/systemd/platinum-host-agent-alert.service \
   /etc/systemd/system/
@@ -1424,8 +1494,8 @@ app.post('/oauth/consent', async (c) => {
 // RFC 9728 protected-resource discovery for OAuth resource JWTs and the
 // backwards-compatible scoped API-key bearer path.
 app.get('/.well-known/oauth-protected-resource', (c) => c.json({
-  resource: 'https://api.platinum.dev',
-  authorization_servers: ['https://api.platinum.dev'],
+  resource: discoveryApiUrl(),
+  authorization_servers: [discoveryApiUrl()],
   bearer_methods_supported: ['header'],
   // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
   // in lockstep with it, silently, or this document would advertise a scope the
@@ -1448,7 +1518,7 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
   description: 'Run code and manage files in hardware-isolated microVM sandboxes.',
   remotes: [{
     type: 'streamable-http',
-    url: 'https://api.platinum.dev/mcp',
+    url: `${discoveryApiUrl()}/mcp`,
     supportedProtocolVersions: ['2025-11-25', '2025-06-18', '2025-03-26'],
     headers: [{
       name: 'Authorization',
@@ -1466,7 +1536,7 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
   },
   websiteUrl: 'https://platinum.dev/docs/agents',
   serverInfo: { name: 'platinum', version: '0.3.0' },
-  transport: { type: 'streamable-http', endpoint: 'https://api.platinum.dev/mcp' },
+  transport: { type: 'streamable-http', endpoint: `${discoveryApiUrl()}/mcp` },
   capabilities: { tools: {} },
 }, 200, { 'cache-control': 'public, max-age=3600' }));
 
@@ -1505,10 +1575,16 @@ const authMiddleware = async (c: any, next: any) => {
   const path = new URL(c.req.url).pathname;
   if (PUBLIC_AUTH_PATHS.has(path)) return next();
   if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
+  // A sandbox preview is same-site with this API, so the visitor's session
+  // cookie rides along on its requests (auth/previewCsrf.ts). Refused before
+  // any credential is even read.
+  if (isPreviewCsrf(c.req.method, c.req.raw.headers)) {
+    return c.json({ error: 'a sandbox preview cannot make changes with your session', code: 'sandbox_origin_forbidden' }, 403);
+  }
   const authHeader = c.req.header('authorization');
   const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
-    c.header('WWW-Authenticate', 'Bearer resource_metadata="https://api.platinum.dev/.well-known/oauth-protected-resource"');
+    c.header('WWW-Authenticate', `Bearer resource_metadata="${discoveryApiUrl()}/.well-known/oauth-protected-resource"`);
     // A refused HOST BOOTSTRAP token says why. The install flow hands out a
     // single-use token; when it is spent or expired the agent crash-loops on a
     // bare `unauthorized` and reprints it on every restart, with nothing telling
@@ -1568,6 +1644,9 @@ const authMiddleware = async (c: any, next: any) => {
 // Escape hatches mirror the /v1 allowlist: creating a replacement org, making
 // one active, and leaving the dead org.
 const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
+// Before every /api/auth handler and middleware: no auth code reads an
+// over-cap body (auth/bodyLimit.ts).
+app.use('/api/auth/*', authBodyLimit);
 app.use('/api/auth/organization/*', async (c: any, next: any) => {
   const m = c.req.method;
   if (m === 'GET' || m === 'HEAD') return next();
@@ -1688,6 +1767,10 @@ const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
+  // sandboxRegionRouter's host-region read starts now, beside the org gates
+  // below, instead of after them (one sequential DB round trip fewer per
+  // /v1/sandboxes/:id/* request on a multi-region control plane).
+  if (auth) prefetchSandboxRegion(c.req.raw);
   // Per-org mutation ceiling. The only layer here that constrains an
   // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
   // rotatable the way a forwarded IP is. Admins exempt, matching the spawn
@@ -1715,6 +1798,9 @@ app.use('/v1/*', async (c: any, next: any) => {
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
+    // A handler that finds its write changed nothing may hand this token back
+    // (orgMutationRefund); only a request that was actually charged may.
+    if (d.ok && d.class === 'mutation') c.set('orgMutCharged' as any, true);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
@@ -2938,6 +3024,9 @@ const hiddenApiPrefixes = (): string[] => [
   PTXP_ADMIN_PATH,
   // PTXP agent links (api/ptxpAgentLink.ts): private beta, never in the public spec.
   '/v1/ptxp',
+  // Audio inference (api/inference.ts): private models only, granted per org,
+  // so never in the public spec, the docs or the SDKs.
+  '/v1/inference/audio',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
@@ -3074,6 +3163,21 @@ startConfigRefresh();
 // Warm on open (db/warmOnOpen.ts): the request pool starts cold and follows
 // app_config on the config refresh beat, so limits.db_warm_on_open=0 stops it
 // without a deploy, and a process that never runs this never warms.
+//
+// Seeded first from the registry the previous process left behind
+// (warmOnOpen.ts, THE REGISTRY ACROSS A RESTART): without it a freshly swapped
+// process opens its whole pool with nothing to warm, and every deploy paid
+// 10-15 minutes of cold creates and starts. Written back every minute.
+const warmPath = import.meta.main ? warmSnapshotPath() : null;
+if (warmPath) {
+  const s = await seedWarmFromSnapshot(warmPath).catch(() => null);
+  console.log(s
+    ? `[db.warm] seeded ${s.seeded} statement(s) from ${warmPath} (written ${Math.round(s.ageMs / 1000)} s ago)`
+    : `[db.warm] no usable registry at ${warmPath}; starting empty`);
+  setInterval(() => {
+    writeWarmSnapshot(warmPath).catch((e) => console.warn(`[db.warm] registry write failed: ${e?.message ?? e}`));
+  }, WARM_SNAPSHOT_EVERY_MS).unref();
+}
 applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
 setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
 // A key revoked or a member removed on ANOTHER control-plane process (the other
@@ -3142,6 +3246,9 @@ setInterval(() => { if (globalLeader.isLeader()) void promoteMeteringIfReady(); 
 // reconciler, with its own leadership check per pass for the same reason as
 // startBoundarySentinel. Each reaper's flag still gates it.
 startStorageReclaimLoop(() => regionLeader.isLeader());
+// The capacity plan: this region's allocation per org every 5 minutes, and the
+// hosts it must own against the limits its orgs hold (capacitySampler.ts).
+startCapacityPlanner(() => regionLeader.isLeader());
 // The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
 // streaming host and the ordered pushes, on the region leader. It holds no
 // connection while no volume streams (flags.vol_seq_stream).
@@ -3216,7 +3323,10 @@ startCellPairingWatch(() => globalLeader.isLeader());
 // Raw TCP exposures (tcpIngress.ts): every CP node binds its region's ports.
 startTcpIngress();
 
-const server = Bun.serve({
+// scopeServe: every request and WebSocket event runs inside requestScope, so the
+// request pool can tell the statements a background loop sends on it apart
+// (db/backgroundStatements.ts, [db.background.slow]).
+const server = Bun.serve(scopeServe({
   port,
   // SO_REUSEPORT: lets a new CP instance bind this same port alongside the old
   // one during a blue-green deploy, so the port is never left unserved (proven:
@@ -3696,7 +3806,7 @@ const server = Bun.serve({
       try { (ws.data as any).sock?.end(); } catch {}
     },
   },
-});
+}));
 
 // Worker storage on its own listener, for bodies past the cap above (see
 // workerStorageServeOptions). The DNS-only PT_WORKER_STORAGE_URL site proxies here.
@@ -3757,6 +3867,10 @@ const HEALTH_INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2,
  * fails and keeps the old colour — both of which are what a misconfiguration
  * should look like.
  */
+// The public status page's 10-minute sections, loaded before the first request
+// (the health port reports `status_warm`, and cp-swap waits for it).
+void warmStatusCaches();
+
 if (healthPort > 0) {
   if (healthPort === port) {
     console.error(
@@ -3785,7 +3899,7 @@ if (healthPort > 0) {
         };
         try { await sql`select 1`; }
         catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
-        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
+        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version, status_warm: statusWarm() });
       },
     });
   } catch (e: any) {

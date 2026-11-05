@@ -13,31 +13,86 @@ import "context"
 // It stops at the first difference, so a changed subtree costs a few pages
 // however large it is. pages counts the path pages it read.
 func SubtreeSame(ctx context.Context, a, b *Index, dir string) (same bool, pages int, err error) {
+	same = true
+	pages, err = subtreeCompare(ctx, a, b, dir, func(Change) bool {
+		same = false
+		return false
+	})
+	return same && err == nil, pages, err
+}
+
+// SubtreeDiff lists every path at dir and below that differs between a and
+// b, in path order, by the same test as SubtreeSame: a path only one side
+// has, or one whose vid or content (Entry.SameContent) differs. Pages the
+// two indexes share whole are skipped unread, so the cost follows the size
+// of the change, not of the folder. pages counts the path pages it read.
+func SubtreeDiff(ctx context.Context, a, b *Index, dir string) (out []Change, pages int, err error) {
+	pages, err = subtreeCompare(ctx, a, b, dir, func(c Change) bool {
+		out = append(out, c)
+		return true
+	})
+	if err != nil {
+		return nil, pages, err
+	}
+	return out, pages, nil
+}
+
+// subtreeCompare merges the ranges of a and b at dir by path and hands fn
+// each difference until fn returns false.
+func subtreeCompare(ctx context.Context, a, b *Index, dir string, fn func(Change) bool) (pages int, err error) {
 	count := func(int) { pages++ }
 	ra := newRangeIter(ctx, a, dir, count)
 	rb := newRangeIter(ctx, b, dir, count)
+	var ea, eb *Entry
 	for {
-		for !ra.past() && !rb.past() {
-			sa, oka := ra.it.AtPageStart()
-			sb, okb := rb.it.AtPageStart()
-			if !oka || !okb || sa != sb {
-				break
+		if ea == nil && eb == nil {
+			// Both stand between entries: a page both share whole holds
+			// the same entries on each side.
+			for !ra.past() && !rb.past() {
+				sa, oka := ra.it.AtPageStart()
+				sb, okb := rb.it.AtPageStart()
+				if !oka || !okb || sa != sb {
+					break
+				}
+				ra.it.SkipPage()
+				rb.it.SkipPage()
 			}
-			ra.it.SkipPage()
-			rb.it.SkipPage()
 		}
-		ea, eb := ra.next(), rb.next()
+		if ea == nil {
+			ea = ra.next()
+		}
+		if eb == nil {
+			eb = rb.next()
+		}
 		if err := ra.it.Err(); err != nil {
-			return false, pages, err
+			return pages, err
 		}
 		if err := rb.it.Err(); err != nil {
-			return false, pages, err
+			return pages, err
 		}
-		if ea == nil || eb == nil {
-			return ea == nil && eb == nil, pages, nil
+		var c Change
+		switch {
+		case ea == nil && eb == nil:
+			return pages, nil
+		case eb == nil || (ea != nil && ea.Path < eb.Path):
+			x := *ea
+			c = Change{Path: x.Path, Del: true, B: &x}
+			ea = nil
+		case ea == nil || eb.Path < ea.Path:
+			y := *eb
+			c = Change{Path: y.Path, M: &y}
+			eb = nil
+		default:
+			same := ea.Vid == eb.Vid && ea.SameContent(eb)
+			x, y := *ea, *eb
+			ea, eb = nil, nil
+			if same {
+				continue
+			}
+			c = Change{Path: y.Path, B: &x, M: &y}
 		}
-		if ea.Path != eb.Path || ea.Vid != eb.Vid || !ea.SameContent(eb) {
-			return false, pages, nil
+		if !fn(c) {
+			return pages, nil
 		}
 	}
 }

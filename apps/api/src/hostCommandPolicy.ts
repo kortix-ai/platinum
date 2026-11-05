@@ -179,10 +179,16 @@ const POLICIES: Record<string, OpPolicy> = {
   // merge past its deadline on the same deadline instead of failing it so the
   // next dispatch doubles it (mergeVisibilityTimeoutS). One that died with the
   // agent is failed, and its jobs go straight back to the FIFO
-  // (vol/hostApi.ts afterVolCommandsDiedWithAgent).
+  // (vol/hostApi.ts afterVolCommandsDiedWithAgent). A merge that is making
+  // progress extends its own deadline (vol/hostApi.ts hostExtendMerge), so
+  // this and mergeVisibilityTimeoutS bound how long one may go without any.
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
+  // Format 1 to 2 (vol/convert.ts): re-chunks a head image, writing no
+  // commit. One attempt: a conversion that died is started again by the
+  // caller and resumes from what the host stored (volgw/convert.go).
+  'volume.gateway.convert':       { visibilityTimeoutS: 14400, maxAttempts: 1 },
   'volume.gateway.mkrootfs':      { visibilityTimeoutS: 1800, maxAttempts: 2 },
   // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
   // sends another if this one never finishes.
@@ -646,7 +652,12 @@ export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
  *  The estimate knows only the sides: a few small files merged onto a head of
  *  millions can still run past it, and a deadline failure is never charged to
  *  a job, so the same 600 s came back on every retry and the FIFO never moved.
- *  Each retryable failure of the batch's jobs doubles the deadline instead. */
+ *  Each retryable failure of the batch's jobs doubles the deadline instead.
+ *
+ *  Both still guessed too low for a healthy merge onto a large head: it was
+ *  killed mid-apply, started over, and the volume's next job began at 600 s
+ *  again. A merge now asks for more while it makes progress (hostExtendMerge),
+ *  so this is how long one may run without any, up to MERGE_VISIBILITY_MAX_S. */
 export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number, failures = 0): number {
   const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
   const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;
@@ -801,6 +812,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',
+  'volume.gateway.convert':       'no-tap',
   'volume.gateway.mkrootfs':      'no-tap',
   'volume.flush_l2':              'no-tap',
   'volume.replica.open':          'no-tap',
@@ -836,8 +848,9 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
-import { sql, type SQL } from 'drizzle-orm';
+import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
+import { inOrder } from './db/pipeline';
 import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
@@ -950,6 +963,11 @@ export interface EnqueueArgs {
   // status page's create time includes, host_commands.created_at being its
   // start).
   replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
+  // Told how long each read and the INSERT took (ms), so the create path can
+  // break its enqueue down in [create-timing] (createPhaseClock charge()):
+  // enq_replay, enq_vol, enq_scratch, enq_insert. Prod 2026-11-04: a create
+  // with drive mounts spent p50 241 ms in its enqueue with nothing to say where.
+  phase?: (name: string, ms: number) => void;
 }
 
 /**
@@ -1122,11 +1140,36 @@ function withStartShape(payload: unknown, row: any): unknown {
   return { ...shape, ...(payload as Record<string, unknown>) };
 }
 
+type EnqueueIn<O extends string> = Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>;
+
 export async function enqueueHostCommand<O extends string>(
-  argsIn: Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>,
+  argsIn: EnqueueIn<O>,
   tx?: any,
 ): Promise<string> {
   const args = argsIn as EnqueueArgs;
+  return insertCommand(args, await commandRow(args, tx), tx);
+}
+
+/**
+ * enqueueHostCommand in two halves, for a caller with a write of its own to make
+ * first: the reads that build the row (the egress replay, the size read, the
+ * mounts) go out NOW, beside that write, and the INSERT waits for insert().
+ * /start reads beside its claim re-check this way, instead of after it: one
+ * sequential database round trip fewer per start (scripts/cp-roundtrips.sh).
+ *
+ * Never transactional. A read failure surfaces from insert(), exactly as from
+ * enqueueHostCommand; a caller that returns without inserting leaves nothing
+ * written and no rejection unhandled.
+ */
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>): { insert: () => Promise<string> } {
+  const args = argsIn as EnqueueArgs;
+  const row = commandRow(args);
+  row.catch(() => {});
+  return { insert: async () => insertCommand(args, await row) };
+}
+
+/** The row enqueueHostCommand inserts, with the reads it takes to build it. */
+async function commandRow(args: EnqueueArgs, tx?: any) {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1139,9 +1182,31 @@ export async function enqueueHostCommand<O extends string>(
   // the order the two queries are issued in is unchanged. The size read never
   // rejects (it degrades), so a replay refusal leaves nothing unhandled.
   // Inside a transaction both stay in order on its one connection.
+  const t0 = performance.now();
+  const timed = <T>(name: string, p: Promise<T>): Promise<T> => {
+    if (!args.phase) return p;
+    const t = performance.now();
+    return p.then((v) => { args.phase!(name, performance.now() - t); return v; });
+  };
   const replayP = withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
+  args.phase?.('enq_replay', performance.now() - t0);
+  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
+  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
+  // and the row moves to that host. Only sandboxes with volume mounts can have
+  // one (root volumes), so every other boot pays nothing.
+  const scratchWanted = !!args.sandboxId && !!replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
+    && replay.payload !== null && typeof replay.payload === 'object' && !Array.isArray(replay.payload);
+  const scratchMove = () => import('./scratchDisk').then((m) => m.scratchForCommand(dbOrTx, args.sandboxId!, args.hostId));
+  // The spawn transaction (the one caller that passes replayKnown) sends the
+  // move with the reads below, not after them: it reads nothing they answer,
+  // and waited for alone it was a round trip in every create with a mount
+  // (cp-roundtrips create_mounts, prod 2026-11-03). Every failure there rolls
+  // the whole spawn back, the move with it. Any other caller keeps the move
+  // after the reads that can refuse the command.
+  const scratchEarly = scratchWanted && tx && args.replayKnown ? scratchMove() : null;
+  scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
@@ -1161,18 +1226,13 @@ export async function enqueueHostCommand<O extends string>(
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true));
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
   }
-  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
-  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
-  // and the row moves to that host. Only sandboxes with volume mounts can have
-  // one (root volumes), so every other boot pays nothing. A caller's
-  // `scratch.from` (a fork's first boot) is kept.
-  if (args.sandboxId && replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
-      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
-    const scratch = await (await import('./scratchDisk')).scratchForCommand(dbOrTx, args.sandboxId, args.hostId);
+  // The scratch disk's size (above). A caller's `scratch.from` (a fork's first boot) is kept.
+  if (scratchWanted) {
+    const scratch = await timed('enq_scratch', scratchEarly ?? scratchMove());
     if (scratch) {
       const given = (payload as Record<string, unknown>).scratch;
       const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
@@ -1185,7 +1245,7 @@ export async function enqueueHostCommand<O extends string>(
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
-  const command = {
+  return {
     id,
     hostId: args.hostId,
     sandboxId: args.sandboxId ?? null,
@@ -1195,6 +1255,11 @@ export async function enqueueHostCommand<O extends string>(
     visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   };
+}
+
+async function insertCommand(args: EnqueueArgs, command: Awaited<ReturnType<typeof commandRow>>, tx?: any): Promise<string> {
+  const dbOrTx = tx ?? db;
+  const id = command.id;
 
   // cas.gc is a host-wide idempotent sweep. The partial unique index on
   // (host_id) for pending/in_progress cas.gc rows is the authority here:
@@ -1237,7 +1302,9 @@ export async function enqueueHostCommand<O extends string>(
     return existingId;
   }
 
+  const ti = performance.now();
   await dbOrTx.insert(hostCommands).values(command);
+  args.phase?.('enq_insert', performance.now() - ti);
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
   // a reader. With no transaction the INSERT above autocommits, so a woken host will
   // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a
@@ -1256,3 +1323,39 @@ export async function enqueueHostCommand<O extends string>(
   if (!tx) wakeHost(args.hostId);
   return id;
 }
+
+/**
+ * enqueueHostCommand, unless `existing` (a SELECT of one `id`) finds a row to
+ * join: one statement, so the check and the insert share one snapshot and
+ * cost one round trip. Inside the caller's transaction (who wakes the host
+ * after COMMIT, as for enqueueHostCommand with a tx). Returns the joined row's
+ * id, or the new one's. A lock the check relies on is sent before this is
+ * called (inOrder), so the statement runs once it is held.
+ */
+export async function enqueueHostCommandUnless<O extends string>(
+  argsIn: EnqueueIn<O>,
+  tx: any,
+  existing: SQL,
+): Promise<{ id: string; joined: boolean }> {
+  const args = argsIn as EnqueueArgs;
+  if (args.op === 'cas.gc') throw new Error('enqueueHostCommandUnless: cas.gc has its own unique index');
+  const command = await commandRow(args, tx);
+  const cols = getTableColumns(hostCommands) as Record<string, any>;
+  const keys = Object.keys(command);
+  const names = sql.join(keys.map((k) => sql.identifier(cols[k].name)), sql`, `);
+  const values = sql.join(keys.map((k) => sql`${cols[k].mapToDriverValue((command as Record<string, unknown>)[k])}::${sql.raw(cols[k].getSQLType())}`), sql`, `);
+  const [sent] = inOrder(tx, [sql`
+    WITH existing AS (${existing}),
+    ins AS (
+      INSERT INTO host_commands (${names})
+      SELECT ${values} WHERE NOT EXISTS (SELECT 1 FROM existing)
+      RETURNING id
+    )
+    SELECT (SELECT id FROM existing) AS joined, (SELECT id FROM ins) AS inserted`]);
+  const rows = await sent as Array<{ joined: string | null; inserted: string | null }>;
+  const row = rows[0];
+  if (row?.joined) return { id: row.joined, joined: true };
+  if (!row?.inserted) throw new Error(`enqueue of ${args.op} for ${args.sandboxId ?? args.hostId} inserted nothing`);
+  return { id: row.inserted, joined: false };
+}
+

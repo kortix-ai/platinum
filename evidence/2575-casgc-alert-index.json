@@ -1,0 +1,68 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "casgc-alert-index",
+ "pr": 2575,
+ "commit": "9235b69d8f310948750ff6579117c817d075939d",
+ "claim": "alert-cron's casGcStuckHosts predicate (19.8 s on prod, 42,017 buffers) becomes an index-only range over cas.gc rows: 4 buffers, 0.26 ms at prod's shape.",
+ "metrics": [
+  {
+   "name": "prod: casGcStuckHosts predicate, read-only EXPLAIN ANALYZE",
+   "unit": "ms",
+   "before": 19777,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-03T15:20Z/2026-11-03T15:30Z",
+   "source": "ssh pt-cp psql in BEGIN READ ONLY (statement_timeout 40s), EXPLAIN (ANALYZE, BUFFERS) of the alert-cron.ts predicate: Index Scan on host_commands_finished_idx, Rows Removed by Filter 43,759, shared hit=26,862 read=15,155"
+  },
+  {
+   "name": "prod: [db-blockers] dumps naming this predicate as the longest statement",
+   "unit": "dumps",
+   "before": 2,
+   "after": null,
+   "n": 13,
+   "where": "prod",
+   "window": "2026-11-03T00:00Z/2026-11-03T15:20Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -24h | grep '[db-blockers] after 57014': 13:04:15 (14 s) and 14:15:02 (12 s) of 13 dumps"
+  },
+  {
+   "name": "local: predicate buffers at prod's shape, without vs with host_commands_cas_gc_finished_idx",
+   "unit": "buffers",
+   "before": 3370,
+   "after": 4,
+   "n": 575888,
+   "where": "local",
+   "source": "$CLAUDE_JOB_DIR/tmp/sql/casgc-ab.sql on Postgres 16 (pt-pg16-int), random_page_cost 1.1, 575k commands + 888 cas.gc, 499 MB heap: Index Scan on host_commands_finished_idx 108.3 ms -> Index Only Scan on host_commands_cas_gc_finished_idx, Heap Fetches 0, 0.263 ms; index 56 kB"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scripts/alert-cron.casgc-index.test.ts: the predicate, its columns and the partial index stay paired",
+   "kind": "unit",
+   "command": "cd apps/api && ~/.bun-142/bin/bun test scripts/alert-cron.casgc-index.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the migration file removed: 'host_commands_cas_gc_finished_idx holds that window, partial on cas.gc' fails with ENOENT (2 pass, 1 fail)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9235b69d8f310948750ff6579117c817d075939d",
+   "result": "pass",
+   "detail": "local: the new unit file 3/3 on bun 1.4.2; the change is a hand-lane index migration plus an alert-cron comment, no runtime code path in apps/api/src changes",
+   "source": "cd apps/api && ~/.bun-142/bin/bun test scripts/alert-cron.casgc-index.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate",
+   "why": "no runtime code changes (apps/api/src, hosts/, edge, guest untouched); the gate exercises sandbox lifecycle, not alert-cron predicates"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane migration at deploy and promotion; then a read-only EXPLAIN ANALYZE of the predicate on prod and no [db-blockers] dump naming it"
+  }
+ ],
+ "rollback": "Revert the commit on main. The index is expand-only and 56 kB; drop it CONCURRENTLY in a later contract migration if wanted."
+}

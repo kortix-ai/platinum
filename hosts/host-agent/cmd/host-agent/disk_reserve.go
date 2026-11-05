@@ -56,7 +56,6 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
@@ -83,15 +82,8 @@ func dataDiskReserveBytes(totalBytes int64) int64 {
 // dataDiskStatfs returns (avail, total) of the data filesystem, Bavail like
 // dataDiskUsedPct. ok is false when statfs fails.
 func dataDiskStatfs() (avail, total int64, ok bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
-		return 0, 0, false
-	}
-	total = int64(st.Blocks) * int64(st.Bsize)
-	if total <= 0 {
-		return 0, 0, false
-	}
-	return int64(st.Bavail) * int64(st.Bsize), total, true
+	total, avail, ok = dataDiskReal()
+	return avail, total, ok
 }
 
 // volumeCacheReserveBytes is where the VOLUME caches stop: half again the

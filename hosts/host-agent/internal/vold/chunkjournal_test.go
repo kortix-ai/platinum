@@ -1000,3 +1000,40 @@ func TestJournalDropRacesEpochRemoval(t *testing.T) {
 		}
 	}
 }
+
+// A drop that finds the journal already taken by the epoch's removal returns
+// only once that removal has deleted the file, so a landed commit never
+// returns with its journal still on disk.
+func TestJournalDropWaitsForConcurrentRemoval(t *testing.T) {
+	dir := t.TempDir()
+	e, err := openEpoch(dir, 2, 4*BlockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.journal = newChunkJournal(dir, testJournalHdr)
+	j := e.journal
+	j.begin()
+	addPacks(j, testRefs(0, 1000, 100))
+	j.end()
+	j.mu.Lock() // stalls the first drop inside remove, before it deletes the file
+	first := make(chan struct{})
+	go func() { defer close(first); e.dropJournal(dir) }()
+	for e.jmu.TryLock() { // until the first drop has taken the journal
+		e.jmu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	second := make(chan struct{})
+	go func() { defer close(second); e.dropJournal(dir) }()
+	select {
+	case <-second:
+		j.mu.Unlock()
+		t.Fatal("a second drop returned while the first still held the file")
+	case <-time.After(50 * time.Millisecond):
+	}
+	j.mu.Unlock()
+	<-first
+	<-second
+	if _, err := os.Stat(journalPath(dir, 2)); !os.IsNotExist(err) {
+		t.Fatal("the dropped journal is still on disk")
+	}
+}

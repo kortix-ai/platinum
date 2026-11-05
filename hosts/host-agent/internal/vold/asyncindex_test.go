@@ -388,21 +388,29 @@ func TestRPOBackpressureAndAlert(t *testing.T) {
 		t.Fatalf("alerts %v, want one breach and one backpressure", alerts)
 	}
 	mu.Unlock()
+	if r := m.bpRate.Load(); r != bpLegacyRate {
+		t.Fatalf("legacy backpressure rate %d, want %d", r, bpLegacyRate)
+	}
+	// 4 MiB at 20 MiB/s is 200 ms of the bucket, less its 50 ms of credit:
+	// the next request waits for the rest.
+	m.throttle(ctx, 4<<20)
 	t0 := time.Now()
-	m.throttle(ctx)
-	if d := time.Since(t0); d < bpDelay {
+	m.throttle(ctx, 4<<20)
+	if d := time.Since(t0); d < 100*time.Millisecond {
 		t.Fatalf("a write under backpressure waited %v", d)
 	}
 	m.freezing.Store(true)
 	t0 = time.Now()
-	m.throttle(ctx)
-	if d := time.Since(t0); d >= bpDelay {
+	m.throttle(ctx, 4<<20)
+	if d := time.Since(t0); d >= 20*time.Millisecond {
 		t.Fatalf("the freeze's write-back waited %v", d)
 	}
 	m.freezing.Store(false)
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
+	m.rpoCheck(time.Now())
+	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano()) // past the flag's grace
 	m.rpoCheck(time.Now())
 	if m.bp.Load() {
 		t.Fatal("backpressure stayed after the commit")
@@ -593,7 +601,7 @@ func TestUnsavedSinceIgnoresThawNoise(t *testing.T) {
 	if !markThawNoise(t, m) {
 		t.Skip("this test image has no journal superblock to rewrite")
 	}
-	if !onlyThawNoise(m.ls.Load().active) {
+	if !m.onlyThawNoise() {
 		t.Skip("the write did not read as thaw noise here")
 	}
 	if !m.UnsavedSince().IsZero() {

@@ -16,6 +16,7 @@ import { limitRefusal, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
+import { entryOut, listEntryOut } from './listEntry';
 
 export const MERGE_WAIT_MS = 30_000;
 
@@ -134,10 +135,10 @@ export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: 
   const r = await gatewayCall(vol, 'GET', 'ls', {
     query: { ...refQuery(refOf(at)), path: apiPath(q.path), recursive: q.recursive ? '1' : '0', limit: String(q.limit), cursor: q.cursor || undefined },
   });
-  return { entries: (r?.entries ?? []).map(entryOut), next_cursor: r?.nextCursor ?? null, commit_id: at.id };
+  return { entries: (r?.entries ?? []).map(listEntryOut), next_cursor: r?.nextCursor ?? null, commit_id: at.id };
 }
 
-const entryOut = (e: any) => ({ path: e.path, type: e.type, size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0) });
+
 
 export type DiffSide = { type: string; size: number; mode: number; mtime: number };
 export type DiffChangeApi = {
@@ -319,8 +320,11 @@ export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) 
  * path is a 404: the caller may only read the volume, and a commit is a write.
  * Returns the volume as it now stands.
  */
-export async function ensureDir(vol: VolumeRecord, subPath: string, opts: { create: boolean }): Promise<VolumeRecord> {
-  const head = await headOf(vol);
+export async function ensureDir(vol: VolumeRecord, subPath: string, opts: { create: boolean; head?: CommitRecord }): Promise<VolumeRecord> {
+  // A caller that read the volume a moment ago passes the commit its head
+  // names: the folder is stat-ed there, without reading the volume and its
+  // head again (a mount's prepare, vol/mounts.ts prepareOne: two round trips).
+  const head = opts.head && opts.head.id === vol.headCommitId ? opts.head : await headOf(vol);
   try {
     const st = await statFile(vol, head, subPath);
     if (st.type !== 'dir') throw new VolConflict(409, 'not_a_directory', `${apiPath(subPath)} exists and is not a directory`, { path: apiPath(subPath) });

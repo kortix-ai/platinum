@@ -42,6 +42,10 @@ const FALLBACK_FAILURES = [
   /reconfigure_net/i,
   /restoreClone IP verify/i,
   /attach tap to bridge/i,
+  // The host refused to serve a clone it could not reseed (host-agent
+  // clone_hygiene.go): every clone of the image would share CRNG output. A cold
+  // boot of the same sandbox has its own CRNG, so it is the right fallback.
+  /clone hygiene: CRNG reseed refused/i,
 ];
 
 export function isRestoreColdFallbackFailure(errorMessage: string | null | undefined): boolean {

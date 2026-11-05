@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "spawn-retry-drop-before-commit",
+ "pr": 2591,
+ "commit": "6432863cf2155ec933dac50eea6b36bc494b6b2f",
+ "claim": "A create whose DB connection drops inside the spawn transaction, before COMMIT, is re-run and answers 201 instead of 503; prod had 8 such user creates in 6 h.",
+ "metrics": [
+  {
+   "name": "int: create whose first in-tx enqueue throws CONNECTION_CLOSED, answer",
+   "unit": "http status",
+   "before": 500,
+   "after": 201,
+   "n": 1,
+   "where": "local",
+   "source": "src/api/sandboxes.create-drop-retry.int.test.ts on main's api/sandboxes.ts (500 here; prod's apiOnError answers 503) vs this commit (201, one sandbox, one sandbox.create)"
+  },
+  {
+   "name": "prod: user creates answered 503 for a dropped DB connection, 6 h",
+   "unit": "requests",
+   "before": 8,
+   "after": null,
+   "n": 8,
+   "where": "prod",
+   "window": "2026-11-03T10:30Z/2026-11-03T16:30Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only) | grep 'POST /v1/sandboxes transient DB connection drop'; one more at 18:07:30 (Kortix, 549 ms, '[spawn] reservation ... kept after a spawn transaction threw')"
+  }
+ ],
+ "tests": [
+  {
+   "id": "sandboxes.create-drop-retry.int.test.ts: a connection dropped inside the spawn transaction is re-run",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.create-drop-retry.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's api/sandboxes.ts: Expected 201, Received 500 (the dropped connection reaches the error handler)"
+  },
+  {
+   "id": "sandboxes.create-drop-retry.int.test.ts: any other error inside the spawn transaction is not re-run",
+   "kind": "integration",
+   "command": "same file",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes on both: guards that only transient connection errors before COMMIT are re-run (1 call)"
+  },
+  {
+   "id": "26 integration files that create through POST /v1/sandboxes",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file, throwaway Postgres 16 with both migration lanes",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "235/235; they guard the create paths the change keeps"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6432863cf2155ec933dac50eea6b36bc494b6b2f",
+   "result": "pass",
+   "detail": "create-drop-retry 2/2 (the retry case fails on main); 26 create-path integration files 235/235; tsc clean",
+   "source": "cd apps/api && bun test per file; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then 'POST /v1/sandboxes transient DB connection drop' lines should be replaced by [db.retry] re-runs and 201s"
+  }
+ ],
+ "rollback": "Revert the squash commit on main and promote it: control-plane code only."
+}

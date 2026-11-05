@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +67,9 @@ func volGatewayInit() {
 		Parallelism: par,
 		CP:          volGWCP{},
 		Logf:        log.Printf,
+		// A conversion's chunks are deduplicated through the control
+		// plane's chunk catalog, as a mount's format 2 commits are.
+		Catalog: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} },
 		// One drive merge in this many checks its indexes against full
 		// walks (0: 32, below 0: never), on heads up to the entry cap. The
 		// check reports and never fails a merge unless ENFORCE is 1.
@@ -121,6 +125,40 @@ func (volGWCP) CompleteMerge(ctx context.Context, body volgw.MergeComplete) (vol
 		err := volPost(ctx, volPath("merges/complete"), body, &out, 120*time.Second)
 		return out, err
 	})
+}
+
+// volExtendMerge asks the control plane to hold running merge cmdID for d
+// more from now (vol/hostApi.ts hostExtendMerge), and returns what it
+// granted.
+func volExtendMerge(cmdID string) func(ctx context.Context, d time.Duration) (time.Duration, error) {
+	return func(ctx context.Context, d time.Duration) (time.Duration, error) {
+		var out struct {
+			RemainingS int64 `json:"remainingS"`
+		}
+		err := volPost(ctx, volPath("merges/%s/extend", url.PathEscape(cmdID)), map[string]any{"seconds": int64(d / time.Second)}, &out, 20*time.Second)
+		if err != nil {
+			return 0, volExtendErr(err)
+		}
+		return time.Duration(out.RemainingS) * time.Second, nil
+	}
+}
+
+// volExtendErr reads a refused extension. 409: the control plane no longer
+// holds the merge. A control plane without the route answers 404, or 403
+// host_credential_confined (its host-credential allowlist predates it): the
+// run keeps its deadline instead of asking on every tick.
+func volExtendErr(err error) error {
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.status == http.StatusConflict:
+			return volgw.ErrLeaseLost
+		case se.status == http.StatusNotFound,
+			se.status == http.StatusForbidden && strings.Contains(se.body, "host_credential_confined"):
+			return fmt.Errorf("%w: %v", volgw.ErrLeaseUnsupported, err)
+		}
+	}
+	return err
 }
 
 // volMergeCompleteBudget bounds how long a finished merge keeps resending
@@ -277,16 +315,13 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 		req.CommandID = c.ID
 		// The control plane sizes the merge's deadline to its side commits
 		// (mergeVisibilityTimeoutS) and fails it there; its hand-off is then
-		// refused. Running on would only hold the volume's lock against the
-		// retry, so the run ends at the same instant.
-		mctx := ctx
+		// refused. The run asks it for more while it makes progress
+		// (volgw.MergeLease), and ends when that deadline passes: running
+		// on would only hold the volume's lock against the retry.
 		if dl, ok := cmdExecDeadline(c); ok {
-			var cancel context.CancelFunc
-			mctx, cancel = context.WithDeadlineCause(ctx, dl,
-				fmt.Errorf("merge ran past the control plane's %ds deadline: %w", *c.VisibilityTimeoutS, context.DeadlineExceeded))
-			defer cancel()
+			req.Lease = &volgw.MergeLease{Until: dl, Window: time.Duration(*c.VisibilityTimeoutS) * time.Second, Extend: volExtendMerge(c.ID)}
 		}
-		res, err = gw.Merge(mctx, req)
+		res, err = gw.Merge(ctx, req)
 	case "volume.gateway.subimage":
 		var req volgw.SubImageReq
 		if err = json.Unmarshal(c.Payload, &req); err != nil {
@@ -294,6 +329,16 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		res, err = gw.SubImage(ctx, req)
+	case "volume.gateway.convert":
+		// Format 1 to 2 (volgw/convert.go): recipes and packs for the head
+		// image's blocks, verified. Writes no commit; the control plane flips
+		// the volume's format on the verified result.
+		var req volgw.ConvertReq
+		if err = json.Unmarshal(c.Payload, &req); err != nil {
+			err = fmt.Errorf("volume.gateway.convert: invalid payload: %w", err)
+			break
+		}
+		res, err = gw.Convert(ctx, req)
 	case "volume.gateway.mkempty":
 		var req struct {
 			SizeGiB int `json:"sizeGiB"`

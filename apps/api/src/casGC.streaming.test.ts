@@ -25,6 +25,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
 } });
 const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const q = strings.join('?');
+  if (q.includes('SET LOCAL')) return [];   // readLiveSet's own transaction (casGC.ts)
   if (q.includes('INSERT INTO leader_lease')) return [{ holder: values[1] }];
   if (q.includes('DELETE FROM leader_lease')) return [];
   if (q.includes('FROM templates')) return [{ key: 'm/live.json' }];
@@ -33,6 +34,8 @@ const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   throw new Error(`unexpected fixture query: ${q}`);
 };
 const present = new Set(chunks.map((c) => c.key));
+// sql.begin(fn) hands fn the transaction, which takes the same tagged queries.
+(sql as any).begin = async (fn: (tx: typeof sql) => unknown) => fn(sql);
 mock.module('./db/client', () => ({ sql, db: {} }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
 mock.module('./leader', () => ({ isLeader: () => true }));

@@ -764,7 +764,20 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
 /// The commits `remote` has now (`git ls-remote`) that are also here: the
 /// bundle's exclusions. None when the remote cannot be asked.
 fn remote_has(p: &Path, remote: &str) -> Option<Vec<String>> {
-    let ls = git(p, &["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15", "ls-remote", "--heads", "--tags", remote]);
+    let ls = super::git::git_within(
+        p,
+        &[
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=15",
+            "ls-remote",
+            "--heads",
+            "--tags",
+            remote,
+        ],
+        std::time::Duration::from_secs(60),
+    );
     if !ls.ok {
         return None;
     }

@@ -280,18 +280,18 @@ describe('limitsForTier', () => {
       value: { pro: { maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, inflight: 50, templates: 50 } },
     }]);
     expect(limitsForTier('pro')).toEqual({
-      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 320,   // poolDiskGb unset on the tier → default
+      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 2000,  // poolDiskGb unset on the stored tier → the registry's pro bundle
       maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50,
       inflight: 50, templates: 50,
     });
   });
 
-  test('pool 0 survives as UNLIMITED — not replaced by the default (0 is authoritative for pool fields only)', async () => {
+  test('pool 0 is NOT unlimited — a stored 0 falls through to the registry tier (prod 2026-11-02)', async () => {
     await seed([{ key: K.TIERS, value: { enterprise: { maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } } }]);
     const lim = limitsForTier('enterprise');
-    expect(lim.poolCpu).toBe(0);
-    expect(lim.poolRamMb).toBe(0);
-    expect(lim.poolDiskGb).toBe(0);
+    expect(lim.poolCpu).toBe(512);
+    expect(lim.poolRamMb).toBe(1048576);
+    expect(lim.poolDiskGb).toBe(16000);
     // the spec/count fields are untouched by the tier entry → still default
     expect(lim.maxCpu).toBe(2);
     expect(lim.inflight).toBe(10);

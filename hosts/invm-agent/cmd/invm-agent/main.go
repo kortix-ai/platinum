@@ -88,6 +88,13 @@ type req struct {
 	// in-sync guest is left alone (0 = always set).
 	UnixNs     int64 `json:"unix_ns,omitempty"`
 	MinDriftNs int64 `json:"min_drift_ns,omitempty"`
+	// reseed (identity.go): host entropy for the CRNG, and the sandbox id the
+	// disk should carry; new_identity says this is a new sandbox.
+	Entropy     []byte `json:"entropy,omitempty"`
+	Identity    string `json:"identity,omitempty"`
+	NewIdentity bool   `json:"new_identity,omitempty"`
+	// Host keys the host generated for this guest, by type (identity.go).
+	SSHHostKeys map[string]providedKey `json:"ssh_host_keys,omitempty"`
 	// Group is a POINTER because its default is true: absent must mean "signal
 	// the whole process group", which is the only form that stops a shell's
 	// children, while an explicit false must still mean the direct child only.
@@ -226,6 +233,8 @@ type resp struct {
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
 	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
+	// reseed (identity.go): what the reseed and the identity step did.
+	Reseed *reseedResult `json:"reseed,omitempty"`
 	// run_env: the keys refused because they are not POSIX names.
 	Rejected []string `json:"rejected,omitempty"`
 }
@@ -272,6 +281,7 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
+	waitMemoryLock := startAgentMemoryLock(lockAgentMemory) // control.go
 	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -305,6 +315,10 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	// Preparation may overlap faulting in the control pages, but no request
+	// can run until the same best-effort lock as before has finished. This
+	// also covers the inherited-listener path during an agent upgrade.
+	waitMemoryLock()
 	if !hashEarly {
 		go currentAgentImageSHA256()
 	}
@@ -610,6 +624,8 @@ func handle(c net.Conn) {
 			out = doAgentInfo()
 		case "clock_set":
 			out = doClockSet(r)
+		case "reseed":
+			out = doReseed(r)
 		// A volume root's env and egress CA, kept in a tmpfs. See runenv.go.
 		case "run_env":
 			out = doRunEnv(r)
@@ -657,6 +673,7 @@ func handlePTY(c net.Conn, r req) {
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
+	toWorkCgroup(cmd.Process.Pid) // control.go
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
 	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
 	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
@@ -768,6 +785,7 @@ func doExec(args []string, timeoutMs int) resp {
 		errW.Close()
 		return resp{OK: false, Error: err.Error(), ExitCode: 127}
 	}
+	toWorkCgroup(cmd.Process.Pid) // control.go
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
 	outW.Close()

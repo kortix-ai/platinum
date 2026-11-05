@@ -140,6 +140,27 @@ run('a backend idle inside an open transaction is reported, and terminated only 
   expect(await until(async () => (await backends(app)).length === 0)).toBe(true);
 });
 
+run('a backend idle inside an ABORTED transaction is terminated even with idle-in-transaction reaping off', async () => {
+  const app = `${APP}-aborted`;
+  const c = postgres(url!, { max: 1, prepare: false, ssl: false, onnotice: () => {},
+    connection: { application_name: app } as any });
+  clients.push(c);
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  // A statement fails inside the transaction and the body then waits without
+  // sending ROLLBACK: the backend sits idle in an aborted transaction.
+  const tx = c.begin(async (t) => { await t`select 1/0`.catch(() => {}); await held; }).catch(() => {});
+  expect(await until(async () => (await backends(app)).some((b) => b.state === 'idle in transaction (aborted)'))).toBe(true);
+  await Bun.sleep(1200);
+  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 1, appPrefix: APP, reapIdleInTx: false });
+  expect(reaped.map((r) => [r.state, r.terminated])).toEqual([['idle in transaction (aborted)', true]]);
+  expect(await until(async () => (await backends(app)).length === 0)).toBe(true);
+  release();
+  await tx;
+  // The client is not wedged: its pool opens a fresh connection.
+  expect((await c`select 3 as v`)[0].v).toBe(3);
+});
+
 run('only backends under the prefix are considered', async () => {
   const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 0, idleInTxS: 0, appPrefix: `${APP}-nobody` });
   expect(reaped).toEqual([]);

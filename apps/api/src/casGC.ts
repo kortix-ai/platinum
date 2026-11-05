@@ -896,7 +896,18 @@ async function readLiveSet(): Promise<LiveSetRows> {
   // Host-independent on purpose, so one read can serve every host
   // (liveManifestKeysForHost). Whether a row pins on a GIVEN host is decided
   // in snapPinsLocal() from the facts selected here.
-  const snaps = (await sql`
+  //
+  // In physical order, not through an index. This reads every live snapshotted
+  // sandbox (prod 2026-11-03: 66,849 of 221k rows), and with random_page_cost
+  // 1.1 the planner walks sandboxes_created_idx instead, fetching the heap in
+  // created_at order, page after page out of order: ~29 s, so a host's
+  // POST /internal/gc/chunk-manifests answered 503 at ~35 s on 15 of 34 calls
+  // in a day, each re-sent by the read hedge at 5 s. The same read in heap
+  // order (sequential or bitmap scan) took 3.4 s (read-only EXPLAIN ANALYZE).
+  // SET LOCAL holds for this one transaction only.
+  const snaps = (await sql.begin(async (tx: any) => {
+    await tx`SET LOCAL enable_indexscan = off`;
+    return tx`
     SELECT s.id, s.host_id, s.state, s.snap_version::text AS snap_version,
            snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
            (s.state = 'stopped'
@@ -908,7 +919,8 @@ async function readLiveSet(): Promise<LiveSetRows> {
      WHERE s.deleted_at IS NULL
        AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
        AND (${dcs === null} OR s.region IS NULL OR s.region = ''
-            OR s.region = ANY(${dcs ?? []}::text[]))`) as any[];
+            OR s.region = ANY(${dcs ?? []}::text[]))`;
+  })) as any[];
   const pressured = (await sql`
     SELECT id FROM hosts
      WHERE (metadata->>'cordoned') = 'true'

@@ -59,6 +59,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   for (const v of VOLS) {
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volumes WHERE id = ${v}`;
@@ -149,6 +150,113 @@ dbTest('a merge the old agent was running sends its jobs on at once, not at the 
   const next = await dispatchMerge(vol);
   expect(next).toBeTruthy();
   expect(next).not.toBe(cmd);
+});
+
+// Rig 2026-11-02 (vvsmall, allen-metal): the agent restarted two minutes into a
+// volume.unmount. The restarted agent failed the claim, the mount sat 'unmounting'
+// until the stuck-command reaper put it back to mounted with "the detach did not
+// finish; detach again", and an attach of the same volume at the same path then
+// answered 503 until someone detached it by hand. The detach is sent again to the
+// new agent instead (it is idempotent on the host), under a command the row names.
+async function detaching(o: { sandboxState?: string; resumes?: number } = {}) {
+  const vol = newVolumeId(), head = newCommitId(), mount = newMountId();
+  VOLS.push(vol);
+  await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
+            VALUES (${vol}, ${ORG}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 1)`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+            VALUES (${head}, ${vol}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
+  await pg!`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
+  const sbx = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: o.sandboxState ?? 'running' });
+  const payload = { sandboxId: sbx, mountId: mount, commit: true, ...(o.resumes ? { detachResumes: o.resumes } : {}) };
+  const cmd = await makeHostCommand(pg!, { hostId: HOST, sandboxId: sbx }, { op: 'volume.unmount', status: 'in_progress', maxAttempts: policyFor('volume.unmount').maxAttempts });
+  await pg!`UPDATE host_commands SET payload = ${pg!.json(payload)}, picked_at = now() - interval '20 seconds', acked_at = now() - interval '20 seconds'
+             WHERE id = ${cmd}`;
+  await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, command_id)
+            VALUES (${mount}, ${vol}, ${ORG}, ${sbx}, ${HOST}, '/v', 1, ${head}, ${head}, 'unmounting', ${cmd})`;
+  return { sbx, mount, cmd, vol };
+}
+const mountRow = async (id: string) => (await pg!`SELECT state, command_id, unmounted_at FROM volume_mounts WHERE id = ${id}`)[0] as any;
+const unmountsOf = (mount: string) => pg!`SELECT id, status, payload FROM host_commands
+  WHERE host_id = ${HOST} AND op = 'volume.unmount' AND payload->>'mountId' = ${mount} ORDER BY created_at`;
+
+dbTest('a detach the old agent was running is sent again to the new agent, and its completion ends the mount', async () => {
+  const { sbx, mount, cmd } = await detaching();
+  const body = await (await release(HOST)).json() as any;
+  expect(body.ops).toContain('volume.unmount');
+  expect((await row(cmd)).status).toBe('failed');
+  const cmds = await unmountsOf(mount);
+  expect(cmds).toHaveLength(2);
+  const again = cmds[1]!;
+  expect(again.status).toBe('pending');
+  expect(again.payload).toEqual({ sandboxId: sbx, mountId: mount, commit: true, detachResumes: 1 });
+  expect(await mountRow(mount)).toMatchObject({ state: 'unmounting', command_id: again.id });
+
+  // The new agent runs it: the mount ends, as any detach's completion ends it.
+  await pg!`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${again.id}`;
+  asHost = HOST;
+  const res = await app.request(`/${HOST}/commands/complete`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandId: again.id, status: 'done', result: { finalCommit: null } }),
+  });
+  expect(res.status).toBe(200);
+  // The volume half of a completion runs just after its commit.
+  let m = await mountRow(mount);
+  for (let i = 0; i < 100 && m.state !== 'unmounted'; i++) { await Bun.sleep(20); m = await mountRow(mount); }
+  expect(m.state).toBe('unmounted');
+  expect(m.unmounted_at).not.toBeNull();
+});
+
+dbTest('the heartbeat finds a detach the agent no longer holds and sends it again', async () => {
+  const { mount, cmd } = await detaching();
+  const { failVolCommandsOfDeadAgent } = await import('../vol/hostApi');
+  await failVolCommandsOfDeadAgent(HOST, []);
+  expect((await row(cmd)).status).toBe('failed');
+  const cmds = await unmountsOf(mount);
+  expect(cmds.map((c: any) => c.status)).toEqual(['failed', 'pending']);
+  expect((await mountRow(mount)).command_id).toBe(cmds[1]!.id);
+});
+
+dbTest('a detach still held by the running agent is left alone', async () => {
+  const { mount, cmd } = await detaching();
+  const { failVolCommandsOfDeadAgent } = await import('../vol/hostApi');
+  await failVolCommandsOfDeadAgent(HOST, [cmd]);
+  expect((await row(cmd)).status).toBe('in_progress');
+  expect(await unmountsOf(mount)).toHaveLength(1);
+  await pg!`UPDATE host_commands SET status = 'done' WHERE id = ${cmd}`;
+});
+
+dbTest('not sent again when the sandbox stopped meanwhile, or after the third time', async () => {
+  for (const o of [{ sandboxState: 'stopping' }, { resumes: 3 }]) {
+    const { mount, cmd } = await detaching(o);
+    await release(HOST);
+    expect((await row(cmd)).status).toBe('failed');
+    expect(await unmountsOf(mount)).toHaveLength(1);
+    // The stuck-command reaper takes it from here, as before.
+    expect(await mountRow(mount)).toMatchObject({ state: 'unmounting', command_id: cmd });
+  }
+});
+
+// The re-sent detach can reach the new agent while its volume daemon is still
+// coming back. The host answers volume_unavailable (it changed nothing), and the
+// mount is NOT parked unflushed as a failed final commit would be: it stays
+// 'unmounting' and the detach is sent again a moment later.
+dbTest('a detach the volume daemon could not take yet is sent again, and the mount is never parked unflushed', async () => {
+  process.env.PT_DETACH_RESEND_DELAY_MS = '30';
+  try {
+    const { mount, cmd } = await detaching();
+    asHost = HOST;
+    const res = await app.request(`/${HOST}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commandId: cmd, status: 'failed', errorMessage: 'volume daemon unavailable on this host; the detach changed nothing',
+        result: { code: 'volume_unavailable', retryable: true } }),
+    });
+    expect(res.status).toBe(200);
+    let cmds = await unmountsOf(mount);
+    for (let i = 0; i < 100 && cmds.length < 2; i++) { await Bun.sleep(20); cmds = await unmountsOf(mount); }
+    expect(cmds.map((c: any) => c.status)).toEqual(['failed', 'pending']);
+    expect(cmds[1]!.payload).toMatchObject({ mountId: mount, detachResumes: 1 });
+    expect(await mountRow(mount)).toMatchObject({ state: 'unmounting', command_id: cmds[1]!.id });
+  } finally { delete process.env.PT_DETACH_RESEND_DELAY_MS; }
 });
 
 dbTest('an UNACKED claim is left to the poll redelivery, which hands it to the new agent', async () => {

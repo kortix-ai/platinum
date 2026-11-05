@@ -318,6 +318,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.prewarm') return true;
   // A late index (vol/lateIndex.ts) is retried by its reconciler.
   if (op === 'volume.index') return true;
+  // A conversion that failed is reported to whoever asked for it, and started again by them.
+  if (op === 'volume.gateway.convert') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 

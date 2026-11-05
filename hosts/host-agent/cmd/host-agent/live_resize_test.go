@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -626,10 +627,41 @@ func TestFreePageReportingIsOptInAndRootOnly(t *testing.T) {
 	if a := freePageReportingArgs("sbx_fpr", 0, true); strings.Join(a, " ") != "--balloon size=0,deflate_on_oom=on,free_page_reporting=on" {
 		t.Fatalf("got %v", a)
 	}
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS", "")
 	for name, a := range map[string][]string{
 		"a disk box (memory snapshots)": freePageReportingArgs("sbx_fpr", 0, false),
 		"gpu":                           freePageReportingArgs("sbx_fpr", 1, true),
 		"boot test":                     freePageReportingArgs("boottest-x", 0, true),
+	} {
+		if a != nil {
+			t.Errorf("%s got a balloon: %v", name, a)
+		}
+	}
+}
+
+// A box whose stop is a memory snapshot gets the balloon only with the second
+// flag, so its freed RAM leaves the stop image; builders, boot tests and GPU
+// boxes never do, and the second flag alone does nothing.
+func TestFreePageReportingForMemorySnapshotBootsNeedsItsOwnFlag(t *testing.T) {
+	want := "--balloon size=0,deflate_on_oom=on,free_page_reporting=on"
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", "")
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS", "1")
+	if a := freePageReportingArgs("sbx_fprs", 0, false); a != nil {
+		t.Fatalf("the snapshot flag alone must not add a balloon, got %v", a)
+	}
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", "1")
+	if a := freePageReportingArgs("sbx_fprs", 0, false); strings.Join(a, " ") != want {
+		t.Fatalf("memory-snapshot boot with both flags: got %v", a)
+	}
+	if a := freePageReportingArgs("sbx_fprs", 0, true); strings.Join(a, " ") != want {
+		t.Fatalf("root-volume boot: got %v", a)
+	}
+	noteLiveResizeOptOut("sbx_fprs_builder", true)
+	defer noteLiveResizeOptOut("sbx_fprs_builder", false)
+	for name, a := range map[string][]string{
+		"warm-pool builder": freePageReportingArgs("sbx_fprs_builder", 0, false),
+		"gpu":               freePageReportingArgs("sbx_fprs", 1, false),
+		"boot test":         freePageReportingArgs("boottest-y", 0, false),
 	} {
 		if a != nil {
 			t.Errorf("%s got a balloon: %v", name, a)
@@ -677,5 +709,59 @@ func TestTheFloorNeedsOnlyTheModuleDisk(t *testing.T) {
 	body := string(src)[i : i+strings.Index(string(src)[i:], "\n}")]
 	if strings.Contains(body, "platformAgentEnabled") || !strings.Contains(body, `guestKmodDiskSpec() != ""`) {
 		t.Fatalf("liveResizePlugAtBoot: %s", body)
+	}
+}
+
+// A guest whose agent predates live resize never loads virtio_mem itself: the
+// boot plug lands only once the host kicks it (guestComputeViaExec). The kick
+// is the first thing done for a short guest, not something waited 2 s for.
+// Prod 2026-11-04: every such boot's bootPlug was 2,261-2,314 ms (n=8 in an
+// hour), of which the plug itself took ~260 ms.
+func TestBootPlugKicksAnOldAgentAtOnce(t *testing.T) {
+	const id = "sbx_bootplug_kick"
+	oldGuest, oldInfo, oldPoll := liveResizeGuest, liveResizeInfo, liveResizePoll
+	var mu sync.Mutex
+	kicks := 0
+	liveResizeGuest = func(string) (*liveGuestCompute, error) {
+		mu.Lock()
+		kicks++
+		mu.Unlock()
+		return &liveGuestCompute{VirtioMem: true}, nil
+	}
+	liveResizeInfo = func(string) (chCompute, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if kicks == 0 {
+			return chCompute{State: "Running", ActualMb: 2048}, nil // old agent: nothing plugged until kicked
+		}
+		return chCompute{State: "Running", ActualMb: 4096}, nil
+	}
+	liveResizePoll = 5 * time.Millisecond
+	vmsMu.Lock()
+	vms[id] = &vmEntry{apiSock: "/nonexistent/api.sock", liveRange: &liveResizeRange{MinRamMb: 2048, MaxRamMb: 16384, PlugMb: 2048}}
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		liveResizeGuest, liveResizeInfo, liveResizePoll = oldGuest, oldInfo, oldPoll
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+	})
+
+	t0 := time.Now()
+	waitBootPlug(id, 10*time.Second)
+	took := time.Since(t0)
+	mu.Lock()
+	defer mu.Unlock()
+	if kicks != 1 {
+		t.Fatalf("kicks = %d, want 1", kicks)
+	}
+	if took > 500*time.Millisecond {
+		t.Fatalf("waitBootPlug took %s for a guest that plugs as soon as it is kicked; want < 500ms", took)
+	}
+	vmsMu.Lock()
+	plug := vms[id].liveRange.PlugMb
+	vmsMu.Unlock()
+	if plug != 0 {
+		t.Fatalf("PlugMb = %d after the plug landed, want 0", plug)
 	}
 }

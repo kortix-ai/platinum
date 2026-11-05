@@ -179,3 +179,91 @@ func TestVolViewLogMoveRemovesItsSource(t *testing.T) {
 		t.Fatal("the move removed a source the view holds at another version")
 	}
 }
+
+// A view's catch-up stages head's version of p and q, and in one of its
+// yields a change-log batch looks at both: it puts q (recorded before its
+// rename) and leaves p alone (its entry's base is a version it cannot place,
+// since the catch-up forgot p's copy). The catch-up drops its rename of q,
+// never of p. Dropped, p kept its old version under a commit that names
+// head's, with nothing owed: stale for good (rig soak 2026-11-03, 24 files of
+// one read-only mount).
+func TestVolViewCatchUpDropsOnlyWhatTheLogWrote(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prev })
+	const mountID = "mnt_viewlog_drop"
+	t.Cleanup(func() { volViewLogForget(mountID) })
+	mi := vold.MountInfo{}
+	mi.MountID, mi.Generation = mountID, 2
+	if volViewLogOf(mi) == nil {
+		t.Fatal("no view state")
+	}
+	v2, v3 := viewTestVid(2), viewTestVid(3)
+	// An earlier batch's put of p, before the catch-up began.
+	if err := volViewLogRecord(mountID, mi.Generation, []vold.AdoptEntry{{Path: "p", Vid: volimg.VidString(v2)}}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Millisecond)
+	touched, untrack := volLogTrackExact(mountID)
+	defer untrack()
+	wrote := volViewLogWroteSince(mountID, touched, time.Now())
+
+	// The batch in the yield: it looks at p, q and their folder, and puts q.
+	volLogTouch(mountID, []string{"d", "d/p", "d/q", "p", "q"})
+	if err := volViewLogRecord(mountID, mi.Generation, []vold.AdoptEntry{{Path: "q", Vid: volimg.VidString(v3)}, {Path: "d/q", Vid: volimg.VidString(v3)}}); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{"q": true, "d/q": true, "p": false, "d/p": false, "r": false} {
+		if got := wrote(p); got != want {
+			t.Errorf("log wrote %s = %v, want %v", p, got, want)
+		}
+	}
+}
+
+// A record a change-log batch makes while a catch-up stages (one of its
+// yields) is a change the catch-up never saw: the catch-up's landing drops
+// only the records it settled, as it read them.
+func TestVolViewLogSettleKeepsANewerRecord(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prev })
+	ctx := context.Background()
+	const mountID = "mnt_viewlog_resettle"
+	t.Cleanup(func() { volViewLogForget(mountID) })
+	mi := vold.MountInfo{}
+	mi.MountID, mi.Generation = mountID, 1
+	if volViewLogOf(mi) == nil {
+		t.Fatal("no view state")
+	}
+	v2, v3 := viewTestVid(2), viewTestVid(3)
+	st := volimg.NewMemStore()
+	headV2 := viewTestIndex(t, st, map[string][16]byte{"p": v2})
+	headV3 := viewTestIndex(t, st, map[string][16]byte{"p": v3})
+	if err := volViewLogRecord(mountID, mi.Generation, []vold.AdoptEntry{{Path: "p", Vid: volimg.VidString(v2)}}); err != nil {
+		t.Fatal(err)
+	}
+	owed, settled, waiting, err := volViewOwed(ctx, mountID, headV2, nil, time.Now())
+	if err != nil || len(owed) != 1 || len(settled) != 1 || waiting != 0 {
+		t.Fatalf("owed=%v settled=%v waiting=%d err=%v", owed, settled, waiting, err)
+	}
+	// The batch in the catch-up's yield puts v3 at p.
+	if err := volViewLogRecord(mountID, mi.Generation, []vold.AdoptEntry{{Path: "p", Vid: volimg.VidString(v3)}}); err != nil {
+		t.Fatal(err)
+	}
+	volViewLogSettle(mountID, mi.Generation, settled)
+	if r, ok := volLogRecFor(mountID, "p"); !ok || r.vid != v3 {
+		t.Fatalf("the batch's record of p was dropped by a catch-up that settled the one before it (%v %v)", r, ok)
+	}
+	if !volViewLogOwes(mountID) {
+		t.Fatal("the view owes nothing for p")
+	}
+	// The next catch-up, once head has v3, settles it.
+	owed, settled, _, _ = volViewOwed(ctx, mountID, headV3, nil, time.Now())
+	if len(owed) != 1 || owed[0].M == nil || owed[0].M.Vid != v3 {
+		t.Fatalf("owed=%v", owed)
+	}
+	volViewLogSettle(mountID, mi.Generation, settled)
+	if volViewLogOwes(mountID) {
+		t.Fatal("record not settled")
+	}
+}

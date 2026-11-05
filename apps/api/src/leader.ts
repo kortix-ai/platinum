@@ -76,6 +76,14 @@ export function createLeader(scope: string): Leader {
 
   let _isLeader = false;
   let _ticking = false;
+  // Set once by release(): no tick may claim the lease after it, or a renew
+  // landing in the shutdown window re-inserts the row and the standby waits out
+  // the whole TTL instead of one renew tick.
+  let _released = false;
+  let _timer: ReturnType<typeof setInterval> | null = null;
+  // The tick in flight, so overlapping slow ticks don't stack and release() can
+  // wait for a claim already sent before it deletes the row.
+  let _inflight: Promise<void> | null = null;
   const _pending: Array<() => void> = []; // starts not yet fired
 
   // Fire every start registered before/after we won — each exactly once.
@@ -107,7 +115,13 @@ export function createLeader(scope: string): Leader {
     return rows.length > 0 && rows[0]!.holder === SELF;
   };
 
-  const tick = async () => {
+  const tick = (): Promise<void> => {
+    if (_released || _inflight) return _inflight ?? Promise.resolve();
+    _inflight = tickOnce().finally(() => { _inflight = null; });
+    return _inflight;
+  };
+
+  const tickOnce = async () => {
     let won: boolean;
     try {
       // A read-only backend is retried inside the db client itself
@@ -126,9 +140,12 @@ export function createLeader(scope: string): Leader {
       // standby can claim while the DB is unreachable to it either, so staying
       // leader is safe (fail-open, matching the previous behaviour).
       console.warn(`[leader] tick error (scope=${SCOPE}, keeping role=${_isLeader ? 'leader' : 'follower'}): ${e?.message ?? e}`);
-      if (_isLeader) drainStarts();
+      if (_isLeader && !_released) drainStarts();
       return;
     }
+    // release() ran while this claim was in flight: it waits for us and then
+    // deletes the row, so just record the outcome and start nothing.
+    if (_released) { if (won) _isLeader = true; return; }
     if (won) {
       if (!_isLeader) console.log(`[leader] acquired lease (scope=${SCOPE}, self=${SELF})`);
       _isLeader = true;
@@ -148,12 +165,19 @@ export function createLeader(scope: string): Leader {
     if (_isLeader) { try { start(); } catch (e: any) { console.error(`[leader] start threw (scope=${SCOPE}): ${e?.stack ?? e}`); } return; }
     _pending.push(start);
     if (_ticking) return;
+    if (_released) return;
     _ticking = true;
     void tick();                      // immediate first attempt
-    setInterval(tick, RENEW_MS).unref();
+    _timer = setInterval(() => { void tick(); }, RENEW_MS);
+    _timer.unref();
   };
 
   const release = async (): Promise<void> => {
+    _released = true;
+    if (_timer) { clearInterval(_timer); _timer = null; }
+    // A claim sent just before release() may commit after our DELETE and
+    // re-insert the row; wait for it so the DELETE below is the last word.
+    if (_inflight) { try { await _inflight; } catch {} }
     if (!_isLeader) return;
     _isLeader = false;
     try {

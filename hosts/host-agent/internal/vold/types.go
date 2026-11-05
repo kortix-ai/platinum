@@ -8,6 +8,7 @@ package vold
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +32,22 @@ const (
 	// up after 15 s and runs on as if the volume were never frozen, so one
 	// that lands later would be held by nobody.
 	PauseFreezeTimeout = 12 * time.Second
+	// CrashFallbackAfter bounds how long a running guest whose agent does
+	// not freeze (unreachable, wedged, starved) keeps a mount from saving.
+	// Past it, and after crashFallbackTries failed freezes in a row, each
+	// commit takes the device as it stands (crash-consistent: what a power
+	// loss would leave) instead of failing; the first freeze that answers
+	// ends it. It stays well under the default RPO throttle (15 minutes),
+	// and over a host-wide stall that passes in a few minutes.
+	CrashFallbackAfter = 5 * time.Minute
+	// crashFallbackCeiling: while hostStallMounts or more mounts of the host
+	// fail their freezes within hostStallWindow, the fallback waits for the
+	// host to recover, up to this long.
+	crashFallbackCeiling = 10 * time.Minute
+	hostStallMounts      = 4
+	hostStallWindow      = time.Minute
+
+	crashFallbackTries = 3
 
 	GuestCap = "vol1"
 )
@@ -43,6 +60,26 @@ type CommitRef struct {
 	SizeBytes int64  `json:"sizeBytes"`
 	SubPath   string `json:"subPath,omitempty"`
 }
+
+// cpRefusesZstd is set once the control plane has refused a zstd commit body
+// as unsupported (a control plane rolled back to a build without it), so the
+// commits after it go out plain at once instead of failing first. A mount
+// policy that advertises zstdBody, applied next, clears it: that policy came
+// from a control plane that takes it.
+var cpRefusesZstd atomic.Bool
+
+// SetCPRefusesZstd records the refusal; it reports whether this call set it.
+func SetCPRefusesZstd() bool { return cpRefusesZstd.CompareAndSwap(false, true) }
+
+// policyApplied is called wherever a mount takes a policy from the control plane.
+func policyApplied(p Policy) {
+	if p.ZstdBody {
+		cpRefusesZstd.Store(false)
+	}
+}
+
+// sendZstd is whether this mount's commit bodies may go out compressed.
+func (p Policy) sendZstd() bool { return p.ZstdBody && !cpRefusesZstd.Load() }
 
 // Policy is the per-mount commit policy from the control plane.
 type Policy struct {
@@ -66,6 +103,10 @@ type Policy struct {
 	// flushed it to S3, and accepts a commit without an intent. Sent only to
 	// hosts that advertise volV >= VolCapability.
 	InlineMeta bool `json:"inlineMeta,omitempty"`
+	// ZstdBody: the control plane takes a commit request body sent with
+	// Content-Encoding: zstd. The host compresses a large body only when this
+	// is set, so a control plane without it never receives one.
+	ZstdBody bool `json:"zstdBody,omitempty"`
 	// WriteBehind allows the write-behind uploads for this mount; the host
 	// runs them only where it has them enabled (writebehind.go).
 	WriteBehind bool `json:"writeBehind,omitempty"`
@@ -113,10 +154,57 @@ type Policy struct {
 	RpoAlertS         int64 `json:"rpoAlertS,omitempty"`
 	BackpressureS     int64 `json:"backpressureS,omitempty"`
 	BackpressureBytes int64 `json:"backpressureBytes,omitempty"`
+	// RpoTargetS is the mount's bounded RPO (M0, docs/internal/vol-rpo.md):
+	// the most seconds of acknowledged writes a host loss may cost it. When
+	// set it replaces BackpressureS (an older control plane still sends
+	// that one for older hosts) and drives, from the age of the oldest
+	// unsaved write:
+	//   - the cut deadline (rpoCutAfter, a quarter of it): a cadence commit
+	//     past it is taken crash-consistently from the host side, without
+	//     asking the guest for a sync or a freeze;
+	//   - proportional backpressure (rpoRate): writes are slowed smoothly
+	//     once the projected unsaved age (age + dirty bytes / upload rate)
+	//     passes half the target, hardest at the target, never failed;
+	//   - vold.rpo_at_risk past three quarters of it, and vold.rpo_breach
+	//     past it (RpoAlertS, when the control plane sends none).
+	// Zero (a policy from before M0: a mount opened before the roll, or an
+	// older control plane) takes the host's default (SetDefaultRpoTargetS); negative is
+	// the control plane's off switch for the org.
+	RpoTargetS int64 `json:"rpoTargetS,omitempty"`
 	// ReportSave puts the mount in the heartbeat's volSave list (its dirty
 	// bytes and the age of its oldest unsaved write), so the control plane
 	// can show and enforce its RPO between commits.
 	ReportSave bool `json:"reportSave,omitempty"`
+}
+
+// defaultRpoTargetS is the bounded RPO of a writable mount whose policy
+// names none (Policy.RpoTargetS zero): the host agent sets it from
+// PT_VOL_RPO_TARGET_S (0 turns the default off). It makes the bound hold for
+// every mount a host serves the moment the host rolls, not only for mounts
+// opened since. Atomic: every stats call (heartbeats, reports, the commit
+// loop's rpoCheck) reads it while the agent may set it.
+var defaultRpoTargetS atomic.Int64
+
+func init() { defaultRpoTargetS.Store(60) }
+
+// SetDefaultRpoTargetS sets the host's default bounded RPO (seconds; 0: off).
+func SetDefaultRpoTargetS(s int64) { defaultRpoTargetS.Store(max(s, 0)) }
+
+// DefaultRpoTargetS is the host's default bounded RPO (seconds; 0: off).
+func DefaultRpoTargetS() int64 { return defaultRpoTargetS.Load() }
+
+// rpoTarget is the mount's bounded RPO in seconds (0: none).
+func (p Policy) rpoTarget() int64 { return p.rpoTargetWith(defaultRpoTargetS.Load()) }
+
+// rpoTargetWith is rpoTarget with the host default def.
+func (p Policy) rpoTargetWith(def int64) int64 {
+	switch {
+	case p.RpoTargetS > 0:
+		return p.RpoTargetS
+	case p.RpoTargetS < 0:
+		return 0
+	}
+	return max(def, 0)
 }
 
 // Flush durability levels (Policy.Durability).
@@ -158,7 +246,21 @@ const (
 // commit may arrive with indexPending and no index; the host reports the
 // index later through POST vol/commits/:id/index), the RPO policy
 // (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
-const VolCapability = 12
+// 13: a volume.logapply may carry its append's rows (prev, last, entries:
+// cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
+// applies them before it reads the log (it still reads it after them).
+// 14: a volume.logapply that arrives while the mount's run goes on hands its
+// rows to that run, which applies them instead of reading them from the log
+// again (13 dropped them, and every carried row crossed the link twice); a
+// run that fails is run again, backing off, and a run deferred past its
+// tries goes on at a slow pace instead of stopping; and a run that left
+// entries to the merge has the mount synced once the log goes quiet. The
+// control plane carries rows only to hosts at 14 (VOL_V_DRIVE_LOG_INLINE).
+// 15: a `peer` mount keeps its flush chain in object storage, create-only,
+// with a commit marker before each submit, and a fresh open replays the
+// generation VolMount.Replay names (flushchain.go, replay.go); the control
+// plane sends durability peer and Replay only to hosts at 15 (VOL_V_FSYNC).
+const VolCapability = 15
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -223,8 +325,12 @@ type VolMount struct {
 	// When the generation is gone (drained and retired before the control
 	// plane heard), Open opens Fallback instead (the next generation, at
 	// head), or fails with generation_gone when there is none.
-	Reopen   bool      `json:"reopen,omitempty"`
-	Fallback *VolMount `json:"fallback,omitempty"`
+	Reopen bool `json:"reopen,omitempty"`
+	// Replay names the previous generation of an fsync-class mount: a fresh
+	// open seals its flush chain and lays its acknowledged flushes over the
+	// head commit before the guest boots (replay.go).
+	Replay   *FlushReplay `json:"replay,omitempty"`
+	Fallback *VolMount    `json:"fallback,omitempty"`
 	// View: a read-only mount of a drive-mode volume. Its device is writable
 	// (the guest shows it read-only), so head's changes can be written into
 	// it file by file; nothing written there is ever committed.
@@ -306,6 +412,11 @@ type CommitResult struct {
 	// HeadRef is the head a merge wait saw land (the derived image for a
 	// sub_path mount), so a pull can open it without asking again.
 	HeadRef *CommitRef `json:"headRef,omitempty"`
+	// Finished: the host commands (CommitOpts.CommandID) the control plane
+	// finished with this result at the head CAS (CommitReq.Command). Like
+	// Ref, between vold and host-agent only: the agent clears it before it
+	// completes the command, so its completion carries what was recorded.
+	Finished []string `json:"finished,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.
@@ -381,6 +492,9 @@ type CommitReq struct {
 	// policy.inlineMeta). The host flushes them to S3 after the ack and reports
 	// meta-flushed.
 	Meta []MetaObject `json:"meta,omitempty"`
+	// Zstd (Policy.ZstdBody) lets the CP client send this request zstd
+	// compressed. Not part of the body.
+	Zstd bool `json:"-"`
 	// PendingBlocks are the blocks a fast-acked commit wrote to the host's L1
 	// and the L2 but not yet to S3 (reported flushed as they land). L2Node is
 	// the cache node the first of them went to.
@@ -393,6 +507,13 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// FoldersOnly (IndexResult.FoldersOnly): a foreign-only commit that holds
+	// no copy, only its own folders' times. The control plane still settles
+	// it as a side commit, but takes it onto head when its base is head and
+	// nothing is queued (a lone writer's temp file made and removed between
+	// two commits looks the same, and a side commit there would leave the
+	// mount's base behind head for good).
+	FoldersOnly bool `json:"foldersOnly,omitempty"`
 	// Unchanged: the commit's file index is its base's (IndexResult.Unchanged),
 	// so a merge of it would change nothing on head. The image still moved
 	// (the mount and unmount rewrite ext4's own metadata), so the commit is
@@ -404,6 +525,18 @@ type CommitReq struct {
 	// only as a fast-forward of a single-writer mount; anything else is
 	// refused with index_required and the mount indexes inline again.
 	IndexPending bool `json:"indexPending,omitempty"`
+	// Command: the volume.commit host commands this commit answers, and the
+	// result each would be completed with if the commit lands on the head.
+	// The control plane finishes them in the head CAS's transaction and
+	// names them in CommitResp.CommandsFinished; one that does not know the
+	// field ignores it, and the host completes them as before.
+	Command *CommitCommand `json:"command,omitempty"`
+}
+
+// CommitCommand is CommitReq.Command.
+type CommitCommand struct {
+	IDs    []string     `json:"ids"`
+	Result CommitResult `json:"result"`
 }
 
 // IndexReport is the file index of a commit accepted without one
@@ -428,6 +561,9 @@ type CommitResp struct {
 	HeadCommitID string `json:"headCommitId"`
 	Seq          *int64 `json:"seq,omitempty"`
 	MergeJobID   string `json:"mergeJobId,omitempty"`
+	// CommandsFinished: the ids of CommitReq.Command finished with this
+	// commit as their answer (CommitReq.Command's result).
+	CommandsFinished []string `json:"commandsFinished,omitempty"`
 }
 
 type HeadResp struct {
@@ -438,6 +574,14 @@ type HeadResp struct {
 	// Unsettled (settled heads only): a merge of the mount's own commits was
 	// still waiting when the wait ran out, so head may not contain them.
 	Unsettled bool `json:"unsettled,omitempty"`
+	// A sub_path mount's sync that named the commit its mount shows (from):
+	// Behind, Head is the folder's image at an earlier head (HeadCommitID is
+	// the head) that already contains the mount's commits; Deriving, there is
+	// no newer image of the folder yet (Head is empty). Either way the control
+	// plane sends the mount another sync once the head's image is derived.
+	Behind       bool   `json:"behind,omitempty"`
+	Deriving     bool   `json:"deriving,omitempty"`
+	HeadCommitID string `json:"headCommitId,omitempty"`
 }
 
 type MountReport struct {
@@ -477,6 +621,16 @@ type MetaCP interface {
 	// GetMeta reads a metadata object the control plane still holds for a
 	// commit whose flush has not landed. ErrMetaNotFound when it has none.
 	GetMeta(ctx context.Context, kind, org, volumeID, sha string) ([]byte, error)
+}
+
+// CommitLookupCP reads what the control plane recorded for a commit id: its
+// ref, or nil when the id is not recorded. A try of a commit that an earlier
+// try may have landed asks before it writes the commit's index.bin (see
+// lookupLanded), and so does a late index before it stores one. verify asks
+// the control plane to repair the commit's row to its stored index first,
+// when they differ (a base whose index no longer loads).
+type CommitLookupCP interface {
+	LookupCommit(ctx context.Context, volumeID, mountID, commitID string, verify bool) (*CommitRef, error)
 }
 
 // BlocksCP reports fast-acked blocks that reached S3.
@@ -581,6 +735,12 @@ type IndexReq struct {
 	DriveLog bool
 	// Files asks for IndexResult.Files (a format 2 commit).
 	Files bool
+	// Drive: the mount is a read/write mount of a drive-mode volume
+	// (Mount.Drive), whose merge never applies a folder whose times alone
+	// moved: IndexResult.ForeignOnly is decided for it even with no copy
+	// recorded (a sync or a change-log batch stages its copies before it
+	// records them).
+	Drive bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
@@ -662,6 +822,9 @@ type IndexResult struct {
 	// moving with its children. Nothing in it is this mount's own, so there
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
+	// FoldersOnly: ForeignOnly from a drive mount's own folders' times alone,
+	// no copy (see CommitReq.FoldersOnly).
+	FoldersOnly bool
 	// Unchanged: the delta against the base index is empty and no placed
 	// copy went missing. Every path is as the base's index has it, so a merge
 	// (which works from the index alone) has nothing to fold in; what moved
@@ -792,6 +955,12 @@ type ChunkedReq struct {
 	// Whole (format 3): each block is stored whole, one chunk, packed in
 	// block order; Files is not needed.
 	Whole bool
+	// ClaimBase: the write runs after the commit was acknowledged (a behind
+	// job), so the base commit no longer holds the packs the new recipes
+	// inherit from it. The writer claims each pack of a base recipe it
+	// inherits from before it uses it, as it claims any pack it reuses, and
+	// stores the chunks again when one is gone.
+	ClaimBase bool
 	// OnStored is handed each pack's chunks once the pack is stored, from
 	// the upload that stored it (concurrently): what the next try passes as
 	// Known. A memory refusal fails this attempt before publication; records
@@ -868,4 +1037,7 @@ var (
 	// bringing back the mounts an earlier daemon served (Server.SetRecovering):
 	// a mount not back yet must not read as absent.
 	ErrRecovering = &CodedError{Code: "unavailable", Msg: "the volume daemon is recovering its mounts; retry shortly", Retryable: true}
+	// ErrHandingOff answers every mount call while the daemon hands its
+	// mounts to the next one (Daemon.Handoff).
+	ErrHandingOff = &CodedError{Code: "unavailable", Msg: "the volume daemon is handing off to a new one; retry shortly", Retryable: true}
 )

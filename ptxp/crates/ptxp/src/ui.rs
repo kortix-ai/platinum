@@ -121,10 +121,11 @@ impl Sink for Tk {
 
 /// The first line of an error, for a task's detail.
 pub fn short(e: &anyhow::Error) -> String {
-    let s = match (e.downcast_ref::<ptxp_api::CliError>(), e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>())) {
-        (Some(c), _) => c.message.clone(),
-        (None, Some(a)) => a.human(),
-        _ => format!("{e:#}"),
+    let s = match e.downcast_ref::<ptxp_api::CliError>() {
+        Some(c) => c.message.clone(),
+        None => crate::diagnose(e)
+            .map(|d| d.0)
+            .unwrap_or_else(|| format!("{e:#}")),
     };
     s.lines().next().unwrap_or("").to_string()
 }

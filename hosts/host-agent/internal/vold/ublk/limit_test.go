@@ -46,3 +46,28 @@ func TestDeviceCapRaisedAndNearLimit(t *testing.T) {
 		t.Fatalf("EnsureLimit lowered a higher cap to %d", got)
 	}
 }
+
+// List names every device by its char entry, whoever made it: the orphan
+// reaper's view of the host.
+func TestListNamesEveryDevice(t *testing.T) {
+	dir := t.TempDir()
+	old := charDir
+	charDir = dir
+	t.Cleanup(func() { charDir = old })
+	for _, n := range []string{"ublkc0", "ublkc10", "ublkc24", "other", "ublkcx"} {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	if len(ids) != 3 || !got[0] || !got[10] || !got[24] {
+		t.Fatalf("List = %v, want 0, 10 and 24", ids)
+	}
+}

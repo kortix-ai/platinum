@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
 	"os"
 	"os/exec"
@@ -264,6 +265,10 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 		case <-done:
 		case <-time.After(chTermGrace):
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			// Followed off this path (ch_stuck_exit.go): one still here
+			// chStuckExitAfter from now is reported and alerted, even if the
+			// agent restarts meanwhile (its start scan finds it again).
+			watchKilledCHExit(filepath.Base(jailDir), pid)
 			// Wait for the reap, but not forever. A hypervisor restored with
 			// memory_restore_mode=ondemand can deadlock in its OWN exit: every
 			// thread parks in exit_mm waiting for mmap_lock to read, uffd-handler
@@ -307,6 +312,7 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 	// those paths get — and teardownVM must not release an address on a
 	// process that is still running.
 	for _, pid := range killCHForJailPids(jailDir) { // gated above already
+		watchKilledCHExit(filepath.Base(jailDir), pid)
 		if !containsPid(survivors, pid) {
 			survivors = append(survivors, pid)
 		}
@@ -423,6 +429,7 @@ func sweepUnusedTemplateRootfs() {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		cas.RemoveTemplateSeed(rootfsPath)
 		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s last-touched=%s (>%dh) → rootfs.ext4 removed (chunks kept for re-materialize)",

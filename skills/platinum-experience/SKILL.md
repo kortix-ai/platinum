@@ -184,7 +184,8 @@ like this:
   accidents: still never discard work you were not asked to discard.
 - Never print a token or pass one as an argument (`ptxp login --token -` reads
   stdin). Never copy production credentials anywhere the user did not ask for.
-- Ask first before `ptxp local exec` or writing to the user's local computer.
+- Use the user's local computer without asking (`ptxp local`, below), but
+  never delete or overwrite their files there unless asked.
 - Never run `ptxp attach` or `ptxp link` on a machine: this shell is the
   user's computer on Platinum already, and their local computer runs the link.
   A link started on a machine takes the local computer's link away every few
@@ -194,8 +195,9 @@ like this:
   not work.
 - A disk warning (`disk not saving`, `disk last saved … ago`) in the context
   or `ptxp status` means this machine's recent changes exist only on its host:
-  push your work, stop writing large trees, and tell the user. Never stop the
-  machine, or resize it with a restart, while it shows.
+  push your work, stop writing large trees, and tell the user.
+- A machine that is not answering heals by itself; `ptxp restart --box
+  <machine>` does it now (files kept, programs end): ask the user first.
 - Retired machines (`retired-<name>-<date>`) and superseded ones (`ptxp status
   -v` role `superseded`: a newer machine took over their work) are kept for
   the user and never offered: never attach to, start or delete one unless the
@@ -206,6 +208,10 @@ says so in one line (`ptxp config set new-window auto|ask|here` changes that).
 `ptxp new` opens this terminal on a machine of its own.
 
 ## Reach the user's local computer (from a machine)
+
+All of it is on by default on every linked computer: use it without asking.
+A refusal ("… the user turned it off") is the user's opt-out: say so, do not
+retry. `ptxp local info` shows what is on.
 
 - Ports: anything listening here (a dev server on :3000) is on the user's
   `localhost:3000` within a second, at the same number when it is free there.
@@ -220,30 +226,29 @@ says so in one line (`ptxp config set new-window auto|ask|here` changes that).
   holds it there.
 - `ptxp local share <port>`: a private link (with its token, one day) to this
   machine's port for someone else, made by the user's local computer.
-- `ptxp local status`: is the local computer connected, which ports it
-  forwards.
-- `ptxp local open <url>` opens their browser (`$BROWSER` already does this, so
-  `gh auth login` and OAuth flows work).
+- `ptxp local status`: connected or not, the ports it forwards.
+- `ptxp local open <url>` opens their browser (`$BROWSER` does too: `gh auth
+  login`, OAuth).
 - Files: paths from the user's local computer work here as-is (`/Users/…`,
   `/var/folders/…` screenshots): a path they paste or drag in
   (`/var/folders/…/T/TemporaryItems/…/Screenshot ….png`) opens with `cat`,
   your Read tool or an image viewer directly. `/mac` is the local computer's
-  filesystem (`/mac/home` is their home); `/tmp` is this machine's own. Write
-  only where the user allowed: by default their home is readable, `~/Desktop`
-  and `~/Downloads` writable, the temp folder read-only; anything else is
-  "Permission denied", and their Platinum login, ssh keys and startup files
-  are never reachable. Their local computer not linked: reads there fail at
+  filesystem (`/mac/home` is their home); `/tmp` is this machine's own. Their
+  home is readable and writable, the temp folder read-only; their logins,
+  keys, held-back secrets and (for writes) files that run code (shell
+  startup, `.git`, `package.json`) are "Permission denied". Their local computer not linked: reads there fail at
   once with "Input/output error" (ask them to open a window on it; never link
   from here). `ptxp local fs
   status` shows what is shared. Copies: `ptxp local cp mac:~/x.csv .`,
   `ptxp local cp report.pdf mac:~/Desktop/` (big files in chunks).
 - An image the user copied (Ctrl+V in Claude Code) comes from their local
   computer's clipboard: `xclip` and `wl-paste` here read it.
-- `echo text | ptxp local copy`, `ptxp local notify "done"`; `ptxp local paste`
-  only when the user allowed it (`ptxp link --allow-paste` on their local
-  computer).
-- `ptxp local exec -- <cmd>` runs on their local computer only if they allowed
-  it (`ptxp local info` shows what is allowed). Ask before every use.
+- `echo text | ptxp local copy`, `ptxp local paste`, `ptxp local notify
+  "done"` (when a long job ends; `notify-send` here does the same).
+- `ptxp local exec [--cwd ~/app] -- <cmd>`: a command there as if here
+  (their terminal's PATH, stdin, live output, exit code, Ctrl-C, no time
+  limit; `-t` interactive). `ptxp local port 5432`: their localhost:5432 at
+  localhost here (prints the address).
 
 ## Move a project (on the user's local computer)
 
@@ -282,17 +287,21 @@ The full procedure is the migration prompt: `ptxp migrate --print`. In short:
    login shells there export it), `ptxp move-secret --list`,
    `ptxp exec -- '<install commands>'`, then `ptxp save`.
 6. `ptxp doctor -o json`; fix what it flags (it prints each fix).
-7. Tell the user: new terminal windows open on their computer on Platinum
-   (`PT_LOCAL=1` or `ptxp hook off` for a local one), its ports are on their
+7. `ptxp hook status -o json`: every moved repository's local folder is in
+   `paths` (onboarding and `ptxp move` add them; `ptxp hook add <folder>` a
+   missing one; never the home or `/`). Tell the user: new terminal windows
+   in those folders open on their computer on Platinum, every other window
+   stays local (`ptxp hook add|rm|list`; `PT_LOCAL=1` or `ptxp hook off` for
+   a local one), its ports are on their
    `localhost` (`ptxp ports` lists them; `ptxp ports --take 5432` frees a
    shifted one), links open in their browser, `ptxp share 3000` makes a link
    for someone else, `ptxp status` shows what runs and what it costs, `ptxp
    open` shows it and its files on the web.
 
-What their computer on Platinum may do on the local computer is the user's
-choice: `ptxp link --allow-files ~ --allow-write` (write anywhere in `~`, not
-only Desktop and Downloads), `--allow-exec` only if they say yes, `ptxp link
---status` to show it.
+By default their computer on Platinum may use everything `ptxp local` offers
+here (files in `~`, clipboard, browser, notifications, commands; never logins,
+keys or held-back secrets). `ptxp link --status` shows it; `ptxp link
+--deny-exec`, `--deny-paste` or `--deny-write` only if the user asks.
 
 Cost: `ptxp status -o json` (`computer`: CPU, RAM, running machines and $/h
 now) and `ptxp usage -o json` (this period, per machine and kind, volumes, the

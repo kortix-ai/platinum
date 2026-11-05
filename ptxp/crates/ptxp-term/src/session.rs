@@ -217,6 +217,18 @@ pub(crate) struct Tuning {
     pub kill: Duration,
     /// A ready session keeps reconnecting this long (the session stays on the box after).
     pub reconnect_for: Duration,
+    /// A window the hook opened falls back to the local shell when its
+    /// session is not ready this long after it started connecting (a wake
+    /// excluded): a hung box never holds a new terminal (2026-11-04, main2).
+    pub first_ready: Duration,
+    /// Keys sent with no output at all for this long: the box is asked
+    /// (one exec) whether it still answers.
+    pub unanswered: Duration,
+    /// How long that question may take.
+    pub probe: Duration,
+    /// A ready window whose box runs but does not take its terminal back
+    /// for this long says so, once, with the way out and the fix.
+    pub stuck_note: Duration,
 }
 
 impl Default for Tuning {
@@ -237,6 +249,10 @@ impl Default for Tuning {
             idle: Duration::from_millis(2500),
             kill: Duration::from_secs(5),
             reconnect_for: RECONNECT_FOR,
+            first_ready: HOOK_FIRST_READY,
+            unanswered: Duration::from_secs(5),
+            probe: Duration::from_secs(4),
+            stuck_note: Duration::from_secs(12),
         }
     }
 }
@@ -439,6 +455,10 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         wakes: None,
         title_at: None,
         discard_until: None,
+        hook_deadline: None,
+        opened: false,
+        stuck: false,
+        stuck_noted: false,
     };
     s.wakes = Some(s.term.wakes.get_or_insert_with(ptxp_api::wake::Wakes::spawn).subscribe());
     let r = s.run().await;
@@ -482,6 +502,10 @@ const RENAME_CHECK: Duration = Duration::from_secs(2);
 const CTRL_C_TWICE: Duration = Duration::from_secs(2);
 /// Plain terminal state: main screen, cursor shown, no mouse/focus/paste modes, attributes reset.
 pub(crate) const TERMINAL_SANE: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[0m";
+
+/// [`Tuning::first_ready`]: a healthy box is ready in under a second; a
+/// busy one's login shell took 2-3 s (prod 2026-11-01).
+pub(crate) const HOOK_FIRST_READY: Duration = Duration::from_secs(6);
 
 /// A new window that is still blank after this says what it is waiting for
 /// (one faint line the first output clears).
@@ -548,6 +572,15 @@ struct Session<'a, R: Remote> {
     /// The machine stopped under a live shell (a stop, a restart, a resize):
     /// its shell was stopped, it did not exit.
     went_down: bool,
+    /// A hooked window not ready by then stays local ([`Tuning::first_ready`]).
+    hook_deadline: Option<tokio::time::Instant>,
+    /// A connection opened at least once (the platform answered).
+    opened: bool,
+    /// The box stopped answering under a connected window: keys got no
+    /// output and an exec did not come back. Two Ctrl-C leave.
+    stuck: bool,
+    /// The one note saying the box is not answering was shown.
+    stuck_noted: bool,
 }
 
 impl<R: Remote> Session<'_, R> {
@@ -586,6 +619,9 @@ impl<R: Remote> Session<'_, R> {
         if !self.titled {
             self.titled = true;
             self.term.out.write(b"\x1b[22;0t");
+            if self.term.tty {
+                raw::title_pushed(true);
+            }
         }
         self.term.out.write(format!("\x1b]2;{s}\x07").as_bytes());
     }
@@ -593,6 +629,7 @@ impl<R: Remote> Session<'_, R> {
     fn untitle(&mut self) {
         if std::mem::take(&mut self.titled) {
             self.term.out.write(b"\x1b[23;0t");
+            raw::title_pushed(false);
         }
     }
 
@@ -689,6 +726,20 @@ impl<R: Remote> Session<'_, R> {
             self.term.out.write(&b);
         }
         self.local_quiet = true;
+    }
+
+    /// The modes the input filter lets reports through for: the program's,
+    /// exactly as a local tab would, none while the terminal's reports are
+    /// off for an outage. (No report reaches a shell at its prompt: the
+    /// holder drops them and turns a dead program's modes off, hold.rs.
+    /// #2485 also failed closed over an older holder, so Claude Code's
+    /// wheel became arrow keys in its input: never again.)
+    fn input_state(&self) -> crate::modes::State {
+        if self.local_quiet {
+            self.modes.state.quiet()
+        } else {
+            self.modes.state.clone()
+        }
     }
 
     /// The window says it is reconnecting (its title) and its terminal stops
@@ -801,6 +852,9 @@ impl<R: Remote> Session<'_, R> {
         let mut ever_ready = false;
         let mut looked_up = false;
         let mut attempt: u32 = 0;
+        if self.opts.from_hook {
+            self.hook_deadline = Some(tokio::time::Instant::now() + self.tune.first_ready);
+        }
         loop {
             if attempt > 0 {
                 // Before any connection: the hook's window falls back to the local shell soon.
@@ -873,6 +927,10 @@ impl<R: Remote> Session<'_, R> {
                             return Err(self.lost());
                         }
                         let asleep = matches!(nb.state, BoxState::Stopped | BoxState::Stopping | BoxState::Archived | BoxState::Paused);
+                        // Running, the platform answers, and still no terminal.
+                        if nb.is_running() && self.down_since.is_some_and(|t| t.elapsed() >= self.tune.stuck_note) {
+                            self.stuck_note(true);
+                        }
                         self.b = nb;
                         if asleep {
                             if let Err(r) = self.asleep(ever_ready).await {
@@ -907,12 +965,19 @@ impl<R: Remote> Session<'_, R> {
                     // Never connected (a cached box that stopped, moved or is gone): look it up once.
                     if !ever_open && !looked_up {
                         looked_up = true;
-                        if e.status() == Some(409) {
+                        let waking = e.status() == Some(409);
+                        if waking {
                             self.slow_note(&format!("waking {}…", label(&self.b.name)));
+                            // A wake is a wait the user sees (and Ctrl-C ends): not a hang.
+                            self.hook_deadline = None;
+                            ptxp_ui::guard::watchdog::disarm();
                         }
                         self.times.lookups += 1;
                         match guard!(self, remote.lookup(&b), ever_ready) {
                             Ok(nb) => {
+                                if waking && self.opts.from_hook {
+                                    self.hook_deadline = Some(tokio::time::Instant::now() + self.tune.first_ready);
+                                }
                                 self.b = nb;
                                 remote.remember(&self.b);
                                 continue;
@@ -935,6 +1000,7 @@ impl<R: Remote> Session<'_, R> {
             } else {
                 self.times.connect_ms = Some(self.ms());
                 ever_open = true;
+                self.opened = true;
             }
             if let Some(g) = self.gate.take() {
                 let mut ws = ws;
@@ -1000,6 +1066,11 @@ impl<R: Remote> Session<'_, R> {
         let caps = caps.at_width((self.term.size)().0);
         self.term.out.write(format!("\r\x1b[K{}", pick.render(&caps)).as_bytes());
         let asked = Instant::now();
+        // The hook's backstop waits out the question (its own timeout opens
+        // here), then the box's first-ready time again.
+        ptxp_ui::guard::watchdog::extend(
+            g.timeout + self.tune.first_ready + Duration::from_secs(3),
+        );
         let timeout = tokio::time::sleep(g.timeout);
         tokio::pin!(timeout);
         // Unanswered (the timeout, or the input ended): the window opens on
@@ -1039,6 +1110,13 @@ impl<R: Remote> Session<'_, R> {
         if choice == here {
             // Back to a blank window waiting for its prompt.
             self.slow_at = Some(tokio::time::Instant::now() + SLOW);
+            // The question's own time never counts against the box: a hooked
+            // window answered late (or by its timeout) waits its full
+            // first-ready time again, instead of falling back at once.
+            if self.opts.from_hook && self.hook_deadline.is_some() {
+                self.hook_deadline = Some(tokio::time::Instant::now() + self.tune.first_ready);
+                ptxp_ui::guard::watchdog::extend(self.tune.first_ready + Duration::from_secs(3));
+            }
             Gated::Here
         } else {
             Gated::Elsewhere
@@ -1053,7 +1131,7 @@ impl<R: Remote> Session<'_, R> {
     /// During a reconnect: give up, the session stays.
     fn give_up(&mut self, ever_ready: bool) -> anyhow::Result<i32> {
         if ever_ready {
-            Err(self.lost())
+            Err(self.leave())
         } else {
             Ok(130)
         }
@@ -1099,8 +1177,57 @@ impl<R: Remote> Session<'_, R> {
                 Some(ev) = self.term.events.recv() => if let Event::Hangup = ev { return Err(self.hangup(ever_ready).await) },
                 _ = sleep_until(self.slow_at) => self.slow(),
                 _ = sleep_until(self.title_at) => self.show_reconnecting(),
+                _ = sleep_until(self.hook_deadline), if !ever_ready => return Err(Err(self.no_answer())),
             }
         }
+    }
+
+    /// A hooked window that was not ready in time: the box did not answer
+    /// (the platform did), or nothing could be reached at all.
+    fn no_answer(&self) -> anyhow::Error {
+        if self.opened {
+            self.not_answering(false)
+        } else {
+            self.unreachable()
+        }
+    }
+
+    /// The platform answers but the box does not (a hung guest: its shells
+    /// never start, keys get no output). The fix is a restart; a session
+    /// that was open stays on the box.
+    fn not_answering(&self, session: bool) -> anyhow::Error {
+        let kept = if session { "; your session is kept" } else { "" };
+        CliError::new(format!("{} is not answering{kept}", label(&self.b.name))).hint(cmd("restart", &self.b.name)).into()
+    }
+
+    /// Leaving a window that was ready: the box hung, or the connection is lost.
+    fn leave(&self) -> anyhow::Error {
+        if self.stuck || self.stuck_noted {
+            self.not_answering(true)
+        } else {
+            self.lost()
+        }
+    }
+
+    /// Once: the box runs, the platform answers, and the window still has
+    /// no terminal: what is wrong, the way out and the fix.
+    fn stuck_note(&mut self, ready: bool) {
+        if std::mem::replace(&mut self.stuck_noted, true) {
+            return;
+        }
+        self.trace("not answering: note shown");
+        let (back, leave) = if ready { ("comes back", "Ctrl-C twice leaves (your session is kept)") } else { ("opens", "Ctrl-C leaves") };
+        let msg = format!(
+            "{} is not answering. This window {back} by itself when it does, and Platinum restarts it if it stays like this. {leave} · {} restarts it now.",
+            label(&self.b.name),
+            cmd("restart", &self.b.name)
+        );
+        if self.slow_shown {
+            // The faint status line goes: the note says it all.
+            self.term.out.write(b"\r\x1b[K");
+            self.slow_shown = false;
+        }
+        self.note(&msg);
     }
 
     /// The window closed: end the session with it (unless --keep), exit 0.
@@ -1156,6 +1283,10 @@ impl<R: Remote> Session<'_, R> {
         let mut idle_at = self.stdin_ended.then(|| tokio::time::Instant::now() + tune.idle);
         // The last output (a box running tmux itself: `[exited]`, `[detached …]`).
         let mut tail: Vec<u8> = Vec::new();
+        // Keys went out and nothing came back since: when to ask the box.
+        let mut unanswered: Option<tokio::time::Instant> = None;
+        // That question (an exec): None back means the box does not answer.
+        let mut probing: Option<BoxFut<'_, Option<String>>> = None;
 
         macro_rules! ready {
             ($self:ident) => {{
@@ -1174,6 +1305,11 @@ impl<R: Remote> Session<'_, R> {
                 $self.down_since = None;
                 $self.title_at = None;
                 $self.ctrl_c_at = None;
+                $self.hook_deadline = None;
+                // The box's shell is on screen: the hook's backstop stands down.
+                ptxp_ui::guard::watchdog::disarm();
+                $self.stuck = false;
+                $self.stuck_noted = false;
                 $self.untitle();
                 let seen = $self.size_seen.replace((b.cpu, b.ram_mb));
                 // Asked to resume, got a new session: the box restarted under us.
@@ -1247,6 +1383,17 @@ impl<R: Remote> Session<'_, R> {
                         self.times.first_byte_ms.get_or_insert(self.ms());
                     }
                     self.echoed(data.len(), link);
+                    if reveal.is_open() {
+                        // The box answers: whatever the window thought, it is back.
+                        unanswered = None;
+                        probing = None;
+                        if std::mem::take(&mut self.stuck) {
+                            self.trace("answering again");
+                            self.ctrl_c_at = None;
+                            self.stuck_noted = false;
+                            self.untitle();
+                        }
+                    }
                     if idle_at.is_some() {
                         idle_at = Some(tokio::time::Instant::now() + tune.idle);
                     }
@@ -1294,6 +1441,17 @@ impl<R: Remote> Session<'_, R> {
                     // and the connection from before is dropped.
                     Some(Input::Data(_)) if ran_at.elapsed() > STALLED => return self.resumed(ran_at),
                     Some(Input::Data(d)) if !reveal.is_open() => {
+                        // The holder has not answered (a hung box takes the socket but never
+                        // starts a shell): Ctrl-C still leaves, as before any connection.
+                        if self.term.tty && d.contains(&CTRL_C) {
+                            if !*ever_ready || self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_TWICE) {
+                                close(&mut ws).await;
+                                return End::Done(self.give_up(*ever_ready));
+                            }
+                            self.ctrl_c_at = Some(Instant::now());
+                            self.title(&format!("⬡ {} · reconnecting… (Ctrl-C again to leave)", label(&self.b.name)));
+                            continue;
+                        }
                         if *ever_ready {
                             self.hold_typed(&d, true);
                         } else {
@@ -1309,13 +1467,26 @@ impl<R: Remote> Session<'_, R> {
                     Some(Input::Data(d)) => {
                         // Mouse/focus reports the box never asked for (a local terminal left in
                         // tracking mode) would be typed into whatever reads the box's terminal.
-                        let d = Bytes::from(self.filter.keys(&self.modes.state, &d));
+                        let d = Bytes::from(self.filter.keys(&self.input_state(), &d));
                         self.filter_at = self.filter.waiting().then(|| tokio::time::Instant::now() + crate::modes::Filter::WAIT);
                         if d.is_empty() {
                             continue;
                         }
                         let key = d.len() <= ECHO_KEY_MAX;
                         self.typed = true;
+                        // A box that stopped answering: the Ctrl-C still goes (it may
+                        // come back), and a second one soon leaves the window.
+                        if self.stuck && self.term.tty && d.contains(&CTRL_C) {
+                            if self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_TWICE) {
+                                close(&mut ws).await;
+                                return End::Done(Err(self.not_answering(true)));
+                            }
+                            self.ctrl_c_at = Some(Instant::now());
+                            self.title(&format!("⬡ {} · not answering (Ctrl-C again to leave)", label(&self.b.name)));
+                        }
+                        if unanswered.is_none() && probing.is_none() && !self.stuck {
+                            unanswered = Some(tokio::time::Instant::now() + tune.unanswered);
+                        }
                         if !send(&mut ws, Message::Binary(d.clone()), self.tune.dead).await {
                             // Not delivered: it goes with the reconnect.
                             if self.held.len() + d.len() <= HOLD_INPUT_MAX {
@@ -1358,7 +1529,7 @@ impl<R: Remote> Session<'_, R> {
                 _ = sleep_until(self.slow_at) => self.slow(),
                 _ = sleep_until(self.filter_at) => {
                     self.filter_at = None;
-                    let d = self.filter.flush(&self.modes.state);
+                    let d = self.filter.flush(&self.input_state());
                     if !d.is_empty() && reveal.is_open() && !send(&mut ws, Message::Binary(Bytes::from(d)), self.tune.dead).await {
                         return End::Dropped;
                     }
@@ -1390,10 +1561,23 @@ impl<R: Remote> Session<'_, R> {
                     self.trace("the holder has not answered yet: waiting");
                     if *ever_ready {
                         self.show_reconnecting();
+                        // The socket opened (the platform answers); the box does not.
+                        if self.down_since.is_some_and(|t| t.elapsed() >= tune.stuck_note) {
+                            self.stuck_note(true);
+                        }
+                    } else if self.t0.elapsed() >= tune.stuck_note {
+                        self.stuck_note(false);
                     } else if !self.slow_shown {
                         self.slow();
                     }
                     reveal_at.as_mut().reset(tokio::time::Instant::now() + tune.reveal);
+                }
+                // A hooked window whose box took the socket but never started its
+                // shell: the local shell, now (the socket opened, so it is the box).
+                _ = sleep_until(self.hook_deadline), if !*ever_ready && !reveal.is_open() => {
+                    self.trace("not ready in time: staying local");
+                    close(&mut ws).await;
+                    return End::Done(Err(self.not_answering(false)));
                 }
                 _ = sleep_until(resize_at), if resizing.is_none() => {
                     resize_at = None;
@@ -1407,6 +1591,22 @@ impl<R: Remote> Session<'_, R> {
                     // A drag that went on while the exec ran.
                     if want != applied {
                         resize_at = Some(tokio::time::Instant::now());
+                    }
+                }
+                // Keys got no output for a while: one exec asks the box whether
+                // it still answers (a quiet program does; a hung guest does not).
+                _ = sleep_until(unanswered), if probing.is_none() => {
+                    unanswered = None;
+                    self.trace("keys unanswered: asking the box");
+                    probing = Some(Box::pin(async { tokio::time::timeout(tune.probe, remote.exec(&b, "true".to_string())).await.ok().flatten() }));
+                }
+                r = async { probing.as_mut().unwrap().await }, if probing.is_some() => {
+                    probing = None;
+                    if r.is_none() {
+                        self.trace("the box did not answer an exec: not answering");
+                        self.stuck = true;
+                        self.title(&format!("⬡ {} · not answering (Ctrl-C twice leaves)", label(&self.b.name)));
+                        self.stuck_note(true);
                     }
                 }
                 _ = ping.tick() => {

@@ -1,0 +1,77 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "alert-segment-invariants",
+ "pr": 2586,
+ "commit": "c00973c7bf05f5fa48b48820aec3aba25faec6ad",
+ "claim": "The every-2-min segment-invariant alert drops from 2,964 ms and 47,261 buffers to 608 ms and 14,310 on prod, with the same answer and the duplicate count kept as a fallback.",
+ "metrics": [
+  {
+   "name": "prod: segmentInvariantBreaches, read-only EXPLAIN ANALYZE",
+   "unit": "buffers",
+   "before": 47261,
+   "after": 14310,
+   "n": 8179018,
+   "where": "prod",
+   "window": "2026-11-03T16:50Z/2026-11-03T17:15Z",
+   "source": "ssh pt-cp psql BEGIN READ ONLY: $CLAUDE_JOB_DIR/tmp/sql/cut.sql (main's predicate: 2,964 ms, hit=33,349 read=13,912; the open-duplicates GroupAggregate over billing_usage_segments_open_res_uniq 2,302 ms, 67,216 rows) vs seg-after2.sql (this PR: 608 ms, hit=1,225 read=13,085, the duplicate scan never executed)"
+  },
+  {
+   "name": "prod: the merged invariants, old form vs new form",
+   "unit": "rows",
+   "before": 0,
+   "after": 0,
+   "n": 69363,
+   "where": "prod",
+   "window": "2026-11-03T17:10Z/2026-11-03T17:15Z",
+   "source": "seg-after2.sql: old_34 = 0, new_34 = 0 over the open or closed-in-the-hour segments"
+  },
+  {
+   "name": "prod: active-session samples running the cutover predicates",
+   "unit": "samples",
+   "before": 27,
+   "after": null,
+   "n": 240,
+   "where": "prod",
+   "window": "2026-11-03T15:59Z/2026-11-03T16:01Z",
+   "source": "pg_stat_activity every 0.5 s for 120 s ($CLAUDE_JOB_DIR/tmp/sql/ash.sql): 27 samples of the WITH b AS (... billing.compact_read_from) predicates from platinum-alert-cron, all on IO"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scripts/alert-cron.segment-invariants.int.test.ts: 0 and no duplicate scan while the unique index is valid; duplicates counted without it; both merged invariants counted",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55432/platinum_test ~/.bun-142/bin/bun test scripts/alert-cron.segment-invariants.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with alert-cron.ts from gh/main fcc7af8ba: 2 pass, 1 fail; the duplicate scan ran (Actual Loops Expected 0, Received 1)"
+  },
+  {
+   "id": "scripts/alert-cron*.test.ts unit suites (budget test updated to the merged form)",
+   "kind": "unit",
+   "command": "cd apps/api && ~/.bun-142/bin/bun test scripts/alert-cron.test.ts scripts/alert-cron.budget.test.ts scripts/alert-cron.billing-budget.test.ts scripts/alert-cron.agecount.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "170/170 with the change; the budget test pins the shape, so main's predicate fails its new expectations (3 bounds, no FILTER)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c00973c7bf05f5fa48b48820aec3aba25faec6ad",
+   "result": "pass",
+   "detail": "local: the new int file 3/3 on Postgres 16 and the four alert-cron unit files 170/170 on bun 1.4.2; tsc --noEmit reports nothing in scripts/alert-cron.ts",
+   "source": "$CLAUDE_JOB_DIR/tmp/bin/int1.sh apps/api scripts/alert-cron.segment-invariants.int.test.ts; ~/.bun-142/bin/bun test scripts/alert-cron*.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate",
+   "why": "no runtime code changes (apps/api/src, hosts/, edge, guest untouched); the change is an alert-cron predicate"
+  },
+  {
+   "what": "prod effect over a day",
+   "why": "needs merge and promotion; then the predicate's buffers in a read-only EXPLAIN on prod and its share of an active-session sample"
+  }
+ ],
+ "rollback": "Revert the commit on main: the predicate returns to its three separate counts."
+}
