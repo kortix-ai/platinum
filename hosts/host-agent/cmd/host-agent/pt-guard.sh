@@ -18,6 +18,15 @@
 #              stayed under FULL_OFF % for OFF_SECS.
 #   tell       each throttle, lift and kill is one line in /run/pt/events,
 #              the kernel log and a tmux message: what was writing, how fast.
+#   ceiling    the throttle never keeps the guest stalled: when io "full"
+#              stays at or over PSI_CEIL % (50) for CEIL_SECS (30) while
+#              capped, the cap is not relieving the box (its own wait is part
+#              of the stall), so it is raised by a quarter, and lifted once it
+#              reaches the disk's rate; after such a lift the guard does not
+#              cap again for HOLD_SECS (300). The guard alone thus never holds
+#              io full past the ceiling for longer than it takes to step the
+#              cap off (about 2 minutes). vold's own backpressure has its
+#              floor (vold backpressure.go bpUsable).
 #   last line  only when pressure stays at or over KILL_PCT % for KILL_SECS
 #              while throttled, the top writer is sent SIGTERM (SIGKILL 10 s
 #              later), with a line saying so. KILL_SECS=0 turns it off.
@@ -51,6 +60,7 @@
 # Tunables (environment, or /run/pt/guard.conf as KEY=value lines):
 # PT_GUARD_FULL_ON PT_GUARD_ON_SECS PT_GUARD_FULL_OFF PT_GUARD_OFF_SECS
 # PT_GUARD_THROTTLE_PCT PT_GUARD_DISK_BPS PT_GUARD_KILL_PCT PT_GUARD_KILL_SECS
+# PT_GUARD_PSI_CEIL PT_GUARD_CEIL_SECS PT_GUARD_HOLD_SECS
 # PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
 # PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
 # PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB)
@@ -76,6 +86,9 @@ THROTTLE_PCT=${PT_GUARD_THROTTLE_PCT:-80}
 DISK_BPS=${PT_GUARD_DISK_BPS:-200000000}
 KILL_PCT=${PT_GUARD_KILL_PCT:-80}
 KILL_SECS=${PT_GUARD_KILL_SECS:-180}
+PSI_CEIL=${PT_GUARD_PSI_CEIL:-50}
+CEIL_SECS=${PT_GUARD_CEIL_SECS:-30}
+HOLD_SECS=${PT_GUARD_HOLD_SECS:-300}
 CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-268435456}
 CONTROL_MAX=${PT_GUARD_CONTROL_MAX:-}
 CACHE_FLOOR=${PT_GUARD_CACHE_FLOOR:-}
@@ -367,7 +380,7 @@ setup || { echo "pt-guard: no cgroup v2 here; nothing to do" >&2; exit 0; }
 echo $$ > "$G/guard.pid"
 # A guard replaced while it held a hog (a new version) leaves none behind.
 hog_release
-on=0 off=0 hot=0 capped= tick=0
+on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
 mon=0 moff=0 mt=0 mstate= hog= lasthog=
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
@@ -430,15 +443,32 @@ while :; do
 	# Under memory pressure the disk is busy reading evicted pages back: not
 	# the writers' doing, so the writes are not slowed for it.
 	if [ "$f" -ge "$FULL_ON" ] && [ "$m" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
-	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ]; then
+	[ "$hold" -gt 0 ] && hold=$((hold - 1))
+	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ] && [ "$hold" = 0 ]; then
 		set -- $(top_writer)
 		cap "$TH"
-		capped=1 hot=0
+		capped=1 hot=0 ceil=0 cur=$TH
 		say "the disk is saturated (I/O stalled ${f}% for ${on}s); slowed writes of the box's work to $(mb "$TH") so its shell and agent stay responsive. Top writer: $2 (pid $1) at $(mb "$3")."
 	elif [ -n "$capped" ] && [ "$off" -ge "$OFF_SECS" ]; then
 		cap max
 		capped=
 		say "the disk caught up (I/O stalled under ${FULL_OFF}% for ${OFF_SECS}s); writes run at full speed again."
+	fi
+	# The ceiling: a cap that leaves the guest stalled is part of the stall.
+	if [ -n "$capped" ]; then
+		if [ "$f" -ge "$PSI_CEIL" ]; then ceil=$((ceil + 1)); else ceil=0; fi
+		if [ "$ceil" -ge "$CEIL_SECS" ]; then
+			cur=$((cur + cur / 4))
+			if [ "$cur" -ge "$DISK_BPS" ]; then
+				cap max
+				capped= hold=$HOLD_SECS
+				say "the box stayed stalled on its disk (${f}%) for ${CEIL_SECS}s with its writes slowed, so slowing them was not helping: writes run at full speed again (not slowed again for ${HOLD_SECS}s)."
+			else
+				cap "$cur"
+				say "the box stayed stalled on its disk (${f}%) for ${CEIL_SECS}s with its writes slowed: raised their limit to $(mb "$cur")."
+			fi
+			ceil=0
+		fi
 	fi
 	if [ -n "$capped" ] && [ "$KILL_SECS" -gt 0 ]; then
 		if [ "$f" -ge "$KILL_PCT" ] && [ "$m" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi

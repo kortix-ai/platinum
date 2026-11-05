@@ -185,6 +185,52 @@ func TestPtGuardControlMemoryFollowsUse(t *testing.T) {
 	}
 }
 
+// The ceiling: a cap that leaves the guest stalled at or over PSI_CEIL is
+// raised by a quarter, and lifted once that reaches the disk's rate, with a
+// line saying so: the guard never keeps io full past the ceiling by itself.
+func TestPtGuardThrottleStepsOffUnderTheCeiling(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		throttlePct  string
+		wantIoMax    string
+		wantSaidPart string
+	}{
+		{"50", "253:16 wbps=125000000", "raised their limit to 125 MB/s"},
+		{"80", "253:16 wbps=max", "writes run at full speed again (not slowed again for 300s)"},
+	} {
+		t.Run(c.throttlePct, func(t *testing.T) {
+			root := t.TempDir()
+			cg := "sys/fs/cgroup/"
+			writeFile(t, root, cg+"cgroup.subtree_control", "")
+			writeFile(t, root, cg+"cgroup.procs", "1\n77\n")
+			writeFile(t, root, "proc/1/comm", "pt-init\n")
+			writeFile(t, root, "proc/77/comm", "node\n")
+			writeFile(t, root, "proc/77/io", "write_bytes: 1000\n")
+			writeFile(t, root, "proc/uptime", "123.45 1.0\n")
+			writeFile(t, root, "proc/pressure/io", "some avg10=95.00 avg60=0 avg300=0 total=1\nfull avg10=91.50 avg60=0 avg300=0 total=1\n")
+			writeFile(t, root, "sys/block/vdb/dev", "253:16\n")
+			writeFile(t, root, "run/pt/.keep", "")
+			for _, g := range []string{"pt-control", "pt-work"} {
+				writeFile(t, root, cg+g+"/cgroup.procs", "")
+			}
+			cmd := exec.Command("sh", "pt-guard.sh")
+			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1", "PT_GUARD_ON_SECS=1", "PT_GUARD_CEIL_SECS=1",
+				"PT_GUARD_THROTTLE_PCT="+c.throttlePct, "PT_GUARD_DISK_BPS=200000000")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("guard: %v\n%s", err, out)
+			}
+			if got := readFile(t, root, cg+"pt-work/io.max"); got != c.wantIoMax {
+				t.Errorf("pt-work io.max %q, want %q", got, c.wantIoMax)
+			}
+			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, c.wantSaidPart) {
+				t.Errorf("events %q, want %q", ev, c.wantSaidPart)
+			}
+		})
+	}
+}
+
 // The install fits in a heredoc and names its version; the guard script is
 // valid sh.
 func TestPtGuardInstall(t *testing.T) {
