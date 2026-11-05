@@ -42,6 +42,9 @@ describe('hosted platinum.dev envs keep the canonical discovery apex', () => {
     test(url, () => {
       env({ PT_PUBLIC_API_URL: url });
       expect(discoveryApiUrl()).toBe('https://api.platinum.dev');
+      expect(oauthIssuer()).toBe('http://localhost:3000');
+      env({ PT_PUBLIC_API_URL: url, PT_PRODUCTION: '1' });
+      expect(oauthIssuer()).toBe('https://api.platinum.dev');
     });
   }
 
@@ -57,10 +60,16 @@ describe('env set: the custom URL everywhere', () => {
     expect(publicApiUrl()).toBe('https://sbx-api.example.com');
     expect(publicApiUrlForHost('other.host')).toBe('https://sbx-api.example.com');
     expect(discoveryApiUrl()).toBe('https://sbx-api.example.com');
+    expect(oauthIssuer()).toBe('https://sbx-api.example.com');
     expect(oauthResource()).toBe('https://sbx-api.example.com');
     expect(publicAppOrigin()).toBe('https://sbx.example.com');
     expect(configuredTrustedOrigins(['https://platinum.dev', 'https://api.platinum.dev']))
       .toEqual(['https://sbx.example.com', 'https://sbx-api.example.com']);
+  });
+
+  test('PT_AUTH_BASE_URL still overrides the issuer', () => {
+    env({ PT_PUBLIC_API_URL: 'https://sbx-api.example.com', PT_AUTH_BASE_URL: 'https://auth.example.com/' });
+    expect(oauthIssuer()).toBe('https://auth.example.com');
   });
 });
 

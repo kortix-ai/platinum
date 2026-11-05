@@ -48,12 +48,21 @@ export function publicAppOrigin(fallback: string = HOSTED_APP_ORIGIN): string {
  * a self-hosted control plane and publishes its own origin.
  */
 export function discoveryApiUrl(): string {
+  return selfHostedApiOrigin() ?? HOSTED_API_URL;
+}
+
+/**
+ * The origin of PT_PUBLIC_API_URL when it names a domain other than
+ * platinum.dev, i.e. a self-hosted control plane; undefined when it is unset,
+ * unparseable, or on the platinum.dev fleet.
+ */
+export function selfHostedApiOrigin(): string | undefined {
   const raw = configuredPublicApiUrl()?.trim();
-  if (!raw) return HOSTED_API_URL;
+  if (!raw) return undefined;
   let u: URL;
-  try { u = new URL(raw); } catch { return HOSTED_API_URL; }
+  try { u = new URL(raw); } catch { return undefined; }
   const h = u.hostname.toLowerCase();
-  if (h === 'platinum.dev' || h.endsWith('.platinum.dev')) return HOSTED_API_URL;
+  if (h === 'platinum.dev' || h.endsWith('.platinum.dev')) return undefined;
   return u.origin;
 }
 

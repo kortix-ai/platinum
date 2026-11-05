@@ -3,7 +3,7 @@
 // imports so metadata and claim mapping remain cheap to unit test.
 
 import { normalizeScopes } from './scopes';
-import { HOSTED_API_URL, publicApiUrl } from './publicUrl';
+import { HOSTED_API_URL, publicApiUrl, selfHostedApiOrigin } from './publicUrl';
 import { isSandboxPreviewHost } from './auth/sandboxOrigins';
 
 export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] as const;
@@ -53,7 +53,10 @@ export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_IDENTITY_SCOPES, ...OAUTH_RESOUR
 
 export function oauthIssuer(): string {
   const isProd = process.env.PT_PRODUCTION === '1';
+  // A self-hosted control plane's issuer is its own public API URL unless
+  // PT_AUTH_BASE_URL says otherwise; the platinum.dev fleet is unchanged.
   return (process.env.PT_AUTH_BASE_URL
+    ?? selfHostedApiOrigin()
     ?? (isProd ? HOSTED_API_URL : 'http://localhost:3000')).replace(/\/+$/, '');
 }
 
