@@ -163,7 +163,7 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha, base *ImageMap
 		return false
 	}
 	useL2 := m.st.Policy.L2
-	ctx := d.format(d.lane(d.ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
+	ctx := m.readCtx(d.lane(d.ctx, "ra/meta/"+m.key()))
 	go func() {
 		defer func() { <-d.metaSem }()
 		if m.closed.Load() || d.commitUploads.Load() > 0 {
@@ -192,7 +192,7 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha, base *ImageMap
 // reads stay inside the host's metadata prefetch bound. It stops once the
 // mount closes.
 func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, p []byte) error {
-	ctx = m.d.format(m.d.lane(ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
+	ctx = m.readCtx(m.d.lane(ctx, "ra/meta/"+m.key()))
 	org, useL2 := m.org(), m.st.Policy.L2
 	read := func(s Sha, blk int64, p []byte, in int64) error {
 		if m.d.metaSem != nil && !m.d.l1.Has(org, s.String()) {

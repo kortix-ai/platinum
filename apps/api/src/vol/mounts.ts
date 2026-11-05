@@ -1714,7 +1714,8 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
-  if (format >= VOL_FORMAT_CHUNKED && !root) {
+  // A root disk of format 2 is told its format like a data volume is.
+  if (format >= VOL_FORMAT_CHUNKED) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     // Idle-block write-behind stores whole blocks early, and a chunked
     // volume's sweep keeps a whole block live beside the recipe the commit
@@ -1739,9 +1740,13 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. Never a chunked mount (its blocks are cut along the
-  // files the index names).
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
+  // RPO is enforced. A chunked mount's blocks are cut along the files the
+  // index names, so a chunked data mount builds it inline and fails its save
+  // with it. A chunked root disk (format 2) is told asyncIndex too: its host
+  // still builds the index inline, but a failed build no longer fails the
+  // save (the commit goes without it and the late index follows), which is
+  // all a format 1 root's async index guarantees.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || (root && policy.format === VOL_FORMAT_CHUNKED))) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its

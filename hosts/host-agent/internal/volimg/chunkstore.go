@@ -41,6 +41,26 @@ func WithFormat(ctx context.Context, format int) context.Context {
 	return context.WithValue(ctx, formatCtxKey{}, format)
 }
 
+type seedCtxKey struct{}
+
+// orgRecipeOnlyKey: a recipe read under it looks in the org only, not in
+// its trash (the seed lookup of a WithSeed read comes first).
+type orgRecipeOnlyKey struct{}
+
+// WithSeed says the reads under ctx are a root disk's, whose image is a
+// template seed's (stored whole under _platform) plus what its guest wrote
+// since. A format 2 or 3 read that finds no recipe in the org looks at the
+// seed's block next, then everywhere else in the usual order. Without it a
+// cold read of a seed block missed the recipe and its trash copy first.
+func WithSeed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, seedCtxKey{}, true)
+}
+
+func seedFirst(ctx context.Context) bool {
+	v, _ := ctx.Value(seedCtxKey{}).(bool)
+	return v
+}
+
 // formatOf is the format WithFormat named, or 0.
 func formatOf(ctx context.Context) int {
 	v, _ := ctx.Value(formatCtxKey{}).(int)
@@ -197,6 +217,9 @@ func (s *S3Store) getRecipeBlob(ctx context.Context, org string, sha SHA) ([]byt
 	b, err := s.getUnverified(ctx, key)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return b, err
+	}
+	if only, _ := ctx.Value(orgRecipeOnlyKey{}).(bool); only {
+		return nil, err
 	}
 	tk := s.key(TrashKey(org, KindRecipes, sha.String()))
 	b, err = s.getUnverified(ctx, tk)

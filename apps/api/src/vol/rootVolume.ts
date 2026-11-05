@@ -27,7 +27,7 @@ import { cfgBool, K } from '../config';
 import { volS3, volStorageFingerprint, volRoot, commitDir, deleteObject } from './s3';
 import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
-import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, resolveVolume, type Author } from './service';
+import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, newVolumeFormat, resolveVolume, VOL_FORMAT_CHUNKED, type Author } from './service';
 import { newCommitId, newVolumeId } from './paths';
 import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
@@ -163,9 +163,35 @@ export async function buildRootSeedsForTemplate(templateId: string): Promise<voi
 }
 
 /**
+ * The format of a new root disk: the org's format for a new volume
+ * (newVolumeFormat), at most 2, and 2 only while the save path that makes it
+ * cost what a format 1 root's does is on (the L2 and fast ack, the same two
+ * flags mountPolicy reads).
+ *
+ * - A root never takes format 3 (whole blocks in packs): it has no fast ack.
+ * - A format 2 save writes its chunks (plan, catalog, packs, recipes) before
+ *   the commit is acknowledged, unless fast ack takes that behind the ack.
+ *   Without it a root's save of a large install takes 3-7 times as long as a
+ *   format 1 root's (2.1-5.7 s against 0.5-0.8 s for 20-50 thousand files),
+ *   which is its RPO. Small saves, the journal and logs that make most of a
+ *   root's commits, cost the same either way. With fast ack both acknowledge
+ *   alike.
+ */
+export function rootVolumeFormat(orgId: string): number {
+  const f = Math.min(newVolumeFormat(orgId), VOL_FORMAT_CHUNKED);
+  if (f >= VOL_FORMAT_CHUNKED && !(cfgBool(K.VOL_L2_ENABLED) && cfgBool(K.VOL_FAST_COMMIT_ACK))) return 1;
+  return f;
+}
+
+/**
  * A new volume whose head is a byte copy of the template's seed image:
  * metadata only, every block shared with the seed. Waits for a seed being
  * built; 503 (retry) only when that takes longer than SEED_WAIT_MS.
+ *
+ * Its format is the org's for a new volume (newVolumeFormat, rootVolumeFormat):
+ * the seed's blocks stay whole under _platform, and what the guest writes from
+ * then on is stored as format 2 stores it. As for a data volume, a format 2
+ * root needs a gateway that reads chunked blocks; with none it is format 1.
  */
 export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB: number, author: Author): Promise<VolumeRecord> {
   const s3 = volS3();
@@ -176,7 +202,12 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
   if (!seed) {
     throw new VolConflict(503, 'unavailable', 'the root volume image for this template is being prepared; retry shortly', { retry_after: 5 });
   }
-  const gw = await pickGatewayHost(fp, null, undefined, 0, false);
+  let format = rootVolumeFormat(orgId);
+  let gw = await pickGatewayHost(fp, null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0, false);
+  if (!gw && format >= VOL_FORMAT_CHUNKED) {
+    format = 1;
+    gw = await pickGatewayHost(fp, null, undefined, 0, false);
+  }
   const id = newVolumeId();
   const commitId = newCommitId();
   await copyCommitFiles(s3, `${volRoot(s3.cfg)}_platform/rootfs/${key}/`, commitDir(s3.cfg, orgId, id, commitId));
@@ -191,7 +222,7 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
       // A root filesystem is never synced into from head: one writer, explicit pulls only.
       syncMode: 'git',
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
-      temporary: false, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
+      temporary: false, volFormat: format, createdBy: author.userId ?? null, updatedAt: now,
     }).returning();
     init = await appendHead(tx, v, {
       id: commitId, kind: 'init', ref: { ...seed, commitId }, logicalBytes: 0, fileCount: 0,
