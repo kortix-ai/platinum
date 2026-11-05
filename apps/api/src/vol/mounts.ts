@@ -1645,7 +1645,9 @@ export type VolPolicy = {
    * commits changed blocks as recipes of chunks deduplicated through the
    * chunk catalog. Such a mount has no write-behind and no fast ack: both
    * store whole blocks. A host that predates it reads and writes whole
-   * blocks, which a format 2 volume holds as well.
+   * blocks, which a format 2 volume holds as well. A git-mode mount that
+   * is not a single writer (explicitCommitMount) is sent no format on a
+   * format 2 volume: it commits whole blocks on the fast path.
    */
   format?: number;
   /**
@@ -1696,7 +1698,7 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
   const l2 = cfgBool(K.VOL_L2_ENABLED);
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -1713,7 +1715,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
-  if (format >= VOL_FORMAT_CHUNKED && !root) {
+  if (format >= VOL_FORMAT_CHUNKED && !root && !(explicitCommit && format < VOL_FORMAT_PACKED)) {
     policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     policy.writeBehind = false;
     policy.fastAck = false;
@@ -1761,6 +1763,20 @@ export function singleWriterMount(row: { mountPath: string; readOnly: boolean; s
 }
 
 /**
+ * A writable whole-volume mount of a git-mode volume that is not a single
+ * writer (a forked build cache, a sticky disk): its changes move only by an
+ * explicit commit, are never merged, and most such copies are thrown away.
+ * Its commits want the host's fast path, not chunk deduplication. On a
+ * format 2 volume it is sent no `format`, so the host stores its changed
+ * blocks whole (inline metadata, write-behind) as it does for format 1,
+ * reads the volume's recipes as it reads any block it does not find whole,
+ * and the volume stays format 2: GC reaches whole blocks and recipes alike.
+ */
+export function explicitCommitMount(row: { mountPath: string; readOnly: boolean; subPath: string }, syncMode: string | null | undefined, singleWriter: boolean): boolean {
+  return syncMode === 'git' && !singleWriter && !row.readOnly && !row.subPath && row.mountPath !== '/';
+}
+
+/**
  * Whether a mount runs fsync-class (milestone A): the volume asked for it,
  * the mount is its single writer (a shared mount's head moves by merges, so
  * a replay could not be laid over it), and the host keeps flush chains.
@@ -1800,7 +1816,8 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   // An exclusive mount is the volume's one writer: no drive sync, no drive
   // log, no read-only view; its commits fast-forward the head (git mode).
   const exclusive = row.exclusive === true;
-  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, singleWriterMount(row, syncMode));
+  const single = singleWriterMount(row, syncMode);
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, single, explicitCommitMount(row, syncMode, single));
   if (fsyncMount(row, syncMode, durability, hostVolV)) policy.durability = 'peer';
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;

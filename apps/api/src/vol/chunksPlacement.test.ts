@@ -2,7 +2,7 @@
 // mounts only on a host that reads chunked blocks, and its mounts are told
 // the format and get no write-behind or fast ack.
 import { describe, expect, test } from 'bun:test';
-import { hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, VOL_CHUNK_PACKED_V, VOL_CHUNK_READ_V } from './mounts';
+import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, volMountPayload, VOL_CHUNK_PACKED_V, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
 
 const vol = (volFormat: number | null, fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat } as any });
@@ -52,6 +52,35 @@ describe('format 2 mount policy', () => {
 
   test('a root disk keeps format 1 behaviour', () => {
     expect(mountPolicy('org_x', 9, true, 2).format).toBeUndefined();
+  });
+
+  test('an explicit-commit mount of a format 2 volume stores whole blocks on the fast path', () => {
+    const p = mountPolicy('org_x', 9, false, 2, false, true);
+    expect(p.format).toBeUndefined();
+    expect(p.writeBehind).toBe(true);
+    expect(p.inlineMeta).toBe(true);
+    // Format 3 already stores whole blocks and reads through locators: unchanged.
+    expect(mountPolicy('org_x', 9, false, 3, false, true).format).toBe(3);
+    expect(mountPolicy('org_x', 9, false, 1, false, true).format).toBeUndefined();
+  });
+
+  test('only a writable whole-volume git mount that is not a single writer is explicit-commit', () => {
+    const row = { mountPath: '/mnt/x', readOnly: false, subPath: '' };
+    expect(explicitCommitMount(row, 'git', false)).toBe(true);
+    expect(explicitCommitMount(row, 'drive', false)).toBe(false);
+    expect(explicitCommitMount(row, 'git', true)).toBe(false);
+    expect(explicitCommitMount({ ...row, readOnly: true }, 'git', false)).toBe(false);
+    expect(explicitCommitMount({ ...row, subPath: 'a' }, 'git', false)).toBe(false);
+    expect(explicitCommitMount({ ...row, mountPath: '/' }, 'git', false)).toBe(false);
+  });
+
+  test('the payload of a git-mode f2 mount carries no format; a drive-mode or exclusive one keeps it', () => {
+    const base = { id: 'vm_1', orgId: 'org_x', volumeId: 'vol_1', mountPath: '/mnt/x', readOnly: false, subPath: '', generation: 1, baseCommitId: 'vc_1', exclusive: false, required: true } as any;
+    const ref = { commitId: 'vc_1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 };
+    expect(volMountPayload(base, ref, 9, 'git', 2).policy.format).toBeUndefined();
+    expect(volMountPayload(base, ref, 9, 'drive', 2).policy.format).toBe(2);
+    expect(volMountPayload({ ...base, exclusive: true }, ref, 9, 'git', 2).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, 9, 'git', 3).policy.format).toBe(3);
   });
 });
 
