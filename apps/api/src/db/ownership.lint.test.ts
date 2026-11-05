@@ -46,7 +46,6 @@ const RAW_ALLOWLIST = new Set<string>([
   // (scripts/regional-grants.ts).
   'api/admin.ts:bauth_organization', 'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
   'api/billing.ts:audit_events', 'api/billing.ts:billing_customers',
-  'api/promotionsAdmin.ts:billing_promotions',
   // auth/index.ts:org_tombstones is GONE on purpose: Better Auth's
   // /organization/delete is served by every control plane, a regional one
   // included, so softDeleteOrganization writes the tombstone through dbGlobal
@@ -173,12 +172,10 @@ const TX_ALLOWLIST = new Set<string>([
   // ACCOUNT AND BILLING WORK IS HOME-REGION WORK — same policy as RAW_ALLOWLIST
   // above: ledger, balances, promotions, tiers, top-ups and the billing paired
   // config keys, each committed with its claim/lock row in one transaction.
-  'api/promotionsAdmin.ts:billing_promotions',
   'autoTopup.ts:topup_attempts',
   'billingCutover.ts:app_config',
   'config.ts:appConfig', 'config.ts:app_config', 'config.ts:credit_accounts',
   'credits.ts:credit_accounts', 'credits.ts:credit_ledger',
-  'promotions.ts:billing_promotion_redemptions', 'promotions.ts:billing_promotions',
   'tierUpgrade.ts:billing_milestone_claims', 'tierUpgrade.ts:billing_tier_grants', 'tierUpgrade.ts:org_auto_tier',
 ]);
 

@@ -91,6 +91,18 @@ export type SamplePrices = {
  * sampler's write load for nothing. They are picked up once their storage
  * watermark is this old instead.
  *
+ * Hourly, the unit their price is quoted in. It was 600 s: prod 2026-11-05 had
+ * 66,981 archived candidates against 229 running and 1,523 stopped, so ~112
+ * archived settlements a second, ~97% of the sampler's candidate read (billed
+ * PlanetScale egress, Frankfurt -> Paris) and of its watermark and segment
+ * writes. Hourly is a sixth of that for the same total: every second is still
+ * settled, in one complete settlement (catchUpCapSecs is billing.max_arrears_secs,
+ * 24 h by default), and a delete or unarchive settles the tail since the last
+ * settlement itself (finalizeInterval fromArchived), so nothing waits for the
+ * next one. What moves is when an archived second is debited: within the hour
+ * instead of within ten minutes. The cadence a cycle actually uses is
+ * archivedSettleSecs(), which holds it under the arrears line.
+ *
  * It no longer has to stay below MAX_SAMPLE_SECS. A settlement that reaches
  * MAX_SAMPLE_SECS used to be isolated into its own segment, so a cycle that ran
  * longer than 900 s (prod 2026-10-28: 400-760 s cycles plus the wait) closed and
@@ -98,7 +110,25 @@ export type SamplePrices = {
  * a TRUNCATED settlement (settlementTruncated) is isolated now, and a long but
  * complete one extends its open segment like any other.
  */
-export const ARCHIVED_SETTLE_SECS = 600;
+export const ARCHIVED_SETTLE_SECS = 3_600;
+
+/** The old cadence, kept where catch-up is capped at MAX_SAMPLE_SECS (see archivedSettleSecs). */
+export const ARCHIVED_SETTLE_SECS_UNBOUNDED = 600;
+
+/**
+ * The archived cadence one sampler cycle uses, given billing.max_arrears_secs.
+ *
+ * An archived interval must never reach either line a settlement is cut at:
+ *   - write-off: past max_arrears_secs the excess is forgiven, so the cadence
+ *     is held to half of it (cycles have run 12 minutes late under load);
+ *   - catch-up cap: with the bound disabled (<= 0) one settlement bills at most
+ *     MAX_SAMPLE_SECS, and an hourly cadence would retire 900 s an hour and fall
+ *     behind for good, so the old 600 s applies there.
+ */
+export function archivedSettleSecs(maxArrearsSecs: number): number {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return ARCHIVED_SETTLE_SECS_UNBOUNDED;
+  return Math.max(60, Math.min(ARCHIVED_SETTLE_SECS, Math.floor(maxArrearsSecs / 2)));
+}
 
 /** The per-GB-hour price this state's disk is billed at. */
 export function storagePriceFor(state: string | null | undefined, prices: SamplePrices): number {

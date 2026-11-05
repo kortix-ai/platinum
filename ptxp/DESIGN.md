@@ -437,7 +437,10 @@ the port (the owning crate in brackets).
     the PTY's bytes untouched, keeps 4 MiB with their offsets so a reconnect
     resumes at the byte it lost, and slows a burst (backpressure) instead of
     dropping it. A resize is `stty` on the client's tty (SIGWINCH), never
-    bytes in the stream. [term]
+    bytes in the stream. A client whose parent is gone (the terminal
+    service killed its `su` and kept the PTY open: no EOF ever comes)
+    leaves its session; the machine's restore ends any an older client left
+    (main2 2026-11-05: 31 dead connections, up to 6 on one tab). [term]
 16. Boxes sleep (auto-stop 60 min = a final commit of the root volume) and
     are never archived or deleted for it. [api]
 17. `localhost:N` in an opened URL is this computer's forwarded port for N;

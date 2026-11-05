@@ -214,6 +214,9 @@ type genReq struct {
 	Toward bool       `json:"toward,omitempty"`
 	// Holder names whose hold HoldMs sets or releases ("" is the unnamed one).
 	Holder string `json:"holder,omitempty"`
+	// RpoTargetS (POST mounts/<id>/rpo): the mount's bounded RPO from now on
+	// (Mount.SetRpoTarget): seconds, -1 off, 0 the host's default.
+	RpoTargetS *int64 `json:"rpoTargetS,omitempty"`
 	// ReleaseAll (POST mounts/<id>/hold) ends every holder's hold.
 	ReleaseAll bool `json:"releaseAll,omitempty"`
 }
@@ -515,6 +518,16 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		}
 		m.FromHead(shas)
 		writeJSON(w, 200, map[string]any{})
+	case "rpo":
+		if req.RpoTargetS == nil {
+			writeErr(w, fmt.Errorf("vold: rpo needs rpoTargetS"))
+			return
+		}
+		if err := m.SetRpoTarget(*req.RpoTargetS); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"rpoTargetS": m.RpoTarget()})
 	case "hold":
 		if req.ReleaseAll {
 			m.ReleaseHolds()
@@ -782,6 +795,15 @@ func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, e
 		return false, err
 	}
 	return out.Frozen == nil || *out.Frozen, nil
+}
+
+// SetRpoTarget changes the mount's bounded RPO live (Mount.SetRpoTarget).
+func (c *Client) SetRpoTarget(ctx context.Context, id string, gen int, targetS int64) (int64, error) {
+	var out struct {
+		RpoTargetS int64 `json:"rpoTargetS"`
+	}
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/rpo", genReq{Gen: gen, RpoTargetS: &targetS}, &out)
+	return out.RpoTargetS, err
 }
 
 // Hold keeps the mount's commits from starting for d (0 releases).

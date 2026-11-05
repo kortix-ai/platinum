@@ -1410,21 +1410,32 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ code: z.string().trim().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return err(c, 400, 'bad_request', 'a code is required');
 
-    const { redeemPromotion, PromotionUnavailableError, BillingNotReadyError } = await import('../promotions');
+    const { redeemPromotion, PromotionUnavailableError, PromotionRefusedError, BillingNotReadyError } = await import('../promotions');
+    // A PERSON redeems: the one-per-person guards key on the user and their
+    // verified mailbox. A credential with no user behind it (an old org API key)
+    // would redeem with actor NULL, which those uniques do not bind, so one
+    // person could farm a code across every org they create. Platform admins
+    // keep the system path.
+    if (auth.role !== 'admin' && !auth.userId) {
+      return err(c, 403, 'sign_in_required', new PromotionRefusedError('sign_in_required').message);
+    }
     try {
       const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
       void audit(c, 'promotion.redeemed', {
         resourceType: 'promotion', resourceId: res.promotionCode,
-        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000 },
+        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000,
+                    expires_at: res.expiresAt?.toISOString() ?? null },
       });
       return c.json({
         ok: true,
         credit_usd: res.creditMicros / 1_000_000,
         balance_usd: res.balanceMicros / 1_000_000,
         campaign_name: res.campaignName,
+        expires_at: res.expiresAt?.toISOString() ?? null,
       });
     } catch (e: any) {
       if (e instanceof BillingNotReadyError) return err(c, 503, 'billing_not_ready', e.message);
+      if (e instanceof PromotionRefusedError) return err(c, e.code === 'email_unverified' || e.code === 'sign_in_required' ? 403 : 409, e.code, e.message);
       if (e instanceof PromotionUnavailableError) return err(c, 400, 'promotion_unavailable', e.message);
       throw e;
     }

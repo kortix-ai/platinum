@@ -4200,6 +4200,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
           if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
           if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
+          // The archive's age for the memory drop (archiveMemoryDrop.ts), which
+          // reads GREATEST(archived_at, stopped_at). Same UPDATE as the state.
+          upd.archivedAt = new Date();
           if (r.tarballSkipped) {
             // The host verified this sandbox's snap_refs and wrote no tarball.
             // CLEAR the pointers rather than merely omitting them: a sandbox

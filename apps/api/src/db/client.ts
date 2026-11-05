@@ -6,6 +6,7 @@ import * as schema from './schema';
 import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { withBackgroundWatch } from './backgroundStatements';
+import { egressOption, poolLabel } from './egressMeter';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -308,9 +309,15 @@ publishRequestPoolMax(poolMax);
 // withBackgroundWatch times what a timer, sweeper or leader loop sends on this
 // pool from outside any request and logs the slow ones ([db.background.slow]):
 // they hold up the user statements queued behind them (db/backgroundStatements.ts).
+//
+// egressOption counts the bytes every statement receives, per pool, in the
+// driver: the database bills them as egress (db/egressMeter.ts). Counting
+// only: this module prints nothing about it. The [db.egress] lines and the
+// budget alert belong to a process that calls startEgressReporter().
 export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
+  ...egressOption('req'),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
@@ -363,6 +370,7 @@ const controlMax = controlMaxRequested;
 // cp_sampler_stale page, with no indication a write had been refused.
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
+  ...egressOption('ctl'),
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
@@ -380,6 +388,7 @@ export const dbControl = drizzle(sqlControl, { schema });
 export function makeClient(dbUrl: string, max: number, applicationName: string): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
   const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
     ...baseOpts,
+    ...egressOption(poolLabel(applicationName)),
     max,
     connection: { application_name: applicationName } as any,
   }), dbPrepareFor(dbUrl)));

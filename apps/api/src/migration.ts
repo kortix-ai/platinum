@@ -65,6 +65,8 @@ export type ImmutableResumeRefs = {
   snapRefsDescriptorKey?: string | null;
   snapRefsDescriptorEtag?: string | null;
   snapRefsGeneration?: string | null;
+  /** The generation whose memory image archiveMemoryDrop.ts dropped (hasDiskOnlyImmutableResumeRefs). */
+  snapRefsMemDroppedGen?: string | null;
 };
 
 /**
@@ -117,6 +119,47 @@ export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boole
 }
 
 /**
+ * A DISK-ONLY generation: complete immutable refs whose memory image was
+ * dropped ON PURPOSE (archiveMemoryDrop.ts, flags.archive_drop_memory), so a
+ * restore rebuilds the rootfs and the stop metadata and cold-boots the disk.
+ *
+ * Explicit, not "complete minus memory": the drop records the generation it
+ * dropped from (snap_refs_mem_dropped_gen), and the shape holds only while that
+ * equals snap_refs_generation with the memory pointer absent. Refs that merely
+ * lack a memory key stay INCOMPLETE and restore from nothing but a tarball. A
+ * later stop's refs name a new generation and void the shape with no write.
+ * Everything a cold boot reads — descriptor with etag, rootfs, sidecar, bucket,
+ * all under one generation, bounded sizes — is checked exactly as
+ * hasCompleteImmutableResumeRefs checks it; host-agent's
+ * validateDiskOnlyResumeRefsEnvelope is the same rule at the host boundary.
+ *
+ * Not a memory resume: every caller that needs RAM (migrate, relocation, the
+ * start's snapRefs, the wedged-VMM exit) keeps asking hasCompleteImmutableResumeRefs,
+ * which this shape fails.
+ */
+export function hasDiskOnlyImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  const generation = refs.snapRefsGeneration ?? '';
+  if (!/^\d{10,16}-[0-9a-f]{32}$/.test(generation)) return false;
+  if (refs.snapRefsMemDroppedGen !== generation) return false;
+  if ((refs.snapRefsMemKey ?? '') !== '') return false;
+  if (Number(refs.snapRefsMemSize ?? 0) !== 0) return false;
+  const generationPath = `/generations/${generation}/`;
+  const keys = [refs.snapRefsRootfsKey, refs.snapRefsSidecarKey, refs.snapRefsDescriptorKey];
+  if (keys.some((key) => typeof key !== 'string' || !key.includes(generationPath))) return false;
+  if (!refs.snapRefsDescriptorKey!.endsWith('/resume-v2.json')) return false;
+  if (!refs.snapRefsBucket || !refs.snapRefsDescriptorEtag) return false;
+  const boundedPositiveInt = (value: number | null | undefined, max: number) =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max;
+  return boundedPositiveInt(refs.snapRefsRootfsSize, 256 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsSidecarSize, 16 * 1024 ** 2);
+}
+
+/** Either shape a refs restore can rebuild an archived box from: a memory resume, or a disk-only cold boot. */
+export function hasRestorableImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  return hasCompleteImmutableResumeRefs(refs) || hasDiskOnlyImmutableResumeRefs(refs);
+}
+
+/**
  * The agent-facing snapRefs payload for a row, or null when the refs must not
  * be handed to a host.
  *
@@ -146,6 +189,61 @@ export function snapRefsPayloadFor(row: ImmutableResumeRefs & {
     s3Bucket: row.snapRefsBucket ?? '', descriptorKey: row.snapRefsDescriptorKey ?? '',
     descriptorETag: row.snapRefsDescriptorEtag ?? '', generation: row.snapRefsGeneration ?? '',
     captureToken: row.snapCaptureToken ?? '',
+  };
+}
+
+/**
+ * The snapRefs a sandbox.unarchive carries: the memory resume when the refs are
+ * complete (snapRefsPayloadFor), else the DISK-ONLY generation when the memory
+ * image was dropped (hasDiskOnlyImmutableResumeRefs), else null and the host
+ * restores the tarball.
+ *
+ * The disk-only payload has no memory pointer at all and says so with
+ * diskOnly: true. The host (unarchive_disk_only.go) then materializes the rootfs
+ * and the stop metadata as a disk-only stop, and the start cold-boots it. The
+ * same freshness gate applies: a disk-only set from a previous stop would be a
+ * silent rollback of the disk.
+ *
+ * Only an unarchive may carry it. A sandbox.start, a migrate or a relocation
+ * needs a memory image and keeps asking snapRefsPayloadFor.
+ */
+export function unarchiveSnapRefsPayloadFor(row: ImmutableResumeRefs & {
+  snapRefsUploadedAt: Date | null;
+  stoppedAt: Date | null;
+  snapRefsCaptureToken?: string | null;
+  snapCaptureToken?: string | null;
+}): Record<string, unknown> | null {
+  const full = snapRefsPayloadFor(row);
+  if (full) return full;
+  if (!hasDiskOnlyImmutableResumeRefs(row)) return null;
+  if (!snapRefsFreshForCurrentStop(row)) return null;
+  return {
+    rootfsManifestKey: row.snapRefsRootfsKey, rootfsSizeBytes: row.snapRefsRootfsSize ?? 0,
+    sidecarS3Key: row.snapRefsSidecarKey ?? '', sidecarSizeBytes: row.snapRefsSidecarSize ?? 0,
+    s3Bucket: row.snapRefsBucket ?? '', descriptorKey: row.snapRefsDescriptorKey ?? '',
+    descriptorETag: row.snapRefsDescriptorEtag ?? '', generation: row.snapRefsGeneration ?? '',
+    captureToken: row.snapCaptureToken ?? '',
+    diskOnly: true,
+  };
+}
+
+/**
+ * The whole sandbox.unarchive payload for a row: the tarball key, the refs
+ * (unarchiveSnapRefsPayloadFor), and for a disk-only restore the box's shape,
+ * which the host uses only where the archived stop-meta predates it.
+ */
+export function unarchivePayloadFor(id: string, row: Parameters<typeof unarchiveSnapRefsPayloadFor>[0] & {
+  archiveS3Key?: string | null; cpu?: number | null; ramMb?: number | null; vsockCid?: number | null;
+}): Record<string, unknown> {
+  const snapRefs = unarchiveSnapRefsPayloadFor(row);
+  return {
+    sandboxId: id, s3Key: row.archiveS3Key ?? undefined,
+    ...(snapRefs ? { snapRefs } : {}),
+    ...(snapRefs?.diskOnly ? {
+      ...(row.cpu ? { cpu: row.cpu } : {}),
+      ...(row.ramMb ? { ramMb: row.ramMb } : {}),
+      ...(row.vsockCid ? { vsockCid: row.vsockCid } : {}),
+    } : {}),
   };
 }
 

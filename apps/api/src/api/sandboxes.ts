@@ -47,7 +47,7 @@ import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
+import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
 import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -7720,12 +7720,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // vivo (h1 ≠ h2 microarch → unarchive→start = failed-start). Fall back
     // to the scheduler if the original host is unavailable or its guest IP
     // has been reused, and there's an S3 key to restore elsewhere.
+    //
+    // A DISK-ONLY archive (archiveMemoryDrop.ts: its memory image was dropped)
+    // takes this branch too, tarball or not. Only sandbox.unarchive can rebuild
+    // a disk-only generation (the host's unarchive_disk_only.go); without a
+    // tarball the box would otherwise fall through to a sandbox.start that has
+    // no memory refs to send and no local jail to start. Its refs live in S3
+    // like a tarball does, so it may restore elsewhere when its host cannot.
+    // Freshness-gated like every refs restore (unarchiveSnapRefsPayloadFor), so
+    // a failed-start that already ran past the archive never rolls back here.
+    const diskOnlyArchive = (sbx.state === 'archived' || sbx.state === 'failed-start')
+      && unarchiveSnapRefsPayloadFor(sbx as any)?.diskOnly === true;
     const needsUnarchive = !!sbx.archiveS3Key
-      && (sbx.state === 'archived' || sbx.state === 'failed-start');
+      && (sbx.state === 'archived' || sbx.state === 'failed-start')
+      || diskOnlyArchive;
     if (needsUnarchive) {
       rowMoved = true;
       let targetHostId = sbx.hostId!;
-      if (sbx.archiveS3Key && sbx.hostId) {
+      if ((sbx.archiveS3Key || diskOnlyArchive) && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
         const origAlive = origHost && origHost.state === 'ready'
           // A cordon means no NEW work: an unarchive materializes a whole rootfs
@@ -7803,17 +7815,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       claim = { ...claim, state: 'unarchiving' };
       holdStartClaim(c, id, claim);
       invalidateSbx(id);
-      // Computed once: the mapper returns null unless the refs are complete AND
-      // current, so a row that fails either gate falls through to the tarball.
-      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        // snapRefs when they are complete and current: the agent rebuilds the
-        // jail from the CAS and never reads the tarball. s3Key stays as the
-        // fallback for rows whose refs are missing, pre-v2 or stale — and for
-        // every host that has not yet rolled the reader.
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
-          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
+        // snapRefs when they are complete (or a disk-only generation) and
+        // current: the agent rebuilds the jail from the CAS and never reads the
+        // tarball (unarchivePayloadFor, migration.ts). A row that fails either
+        // gate carries none and falls through to the tarball. s3Key stays as
+        // the fallback for rows whose refs are missing, pre-v2 or stale — and
+        // for every host that has not yet rolled the reader.
+        payload: unarchivePayloadFor(id, sbx as any),
       });
       handOffStartClaim(c); // queued: the unarchive and its finisher own the claim
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
@@ -9536,9 +9546,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original
-      // when it's local-only.
+      // when it's local-only. A disk-only generation (archiveMemoryDrop.ts)
+      // lives in S3 too, tarball or not.
       let targetHostId = sbx.hostId!;
-      if (sbx.archiveS3Key) {
+      if (sbx.archiveS3Key || unarchiveSnapRefsPayloadFor(sbx as any)?.diskOnly === true) {
         try {
           // Same family pin as the /resume auto-migrate below — an archived
           // sandbox's snap was taken on the source CPU and only restores on
@@ -9588,17 +9599,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
         });
       }
-      // Computed once: the mapper returns null unless the refs are complete AND
-      // current, so a row that fails either gate falls through to the tarball.
-      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
+      // The refs as of the claim, not as of the load at the top: the archive
+      // memory drop (archiveMemoryDrop.ts) rewrites them only while the row is
+      // 'archived', and the claim above moved it to 'unarchiving'. A payload
+      // built from the earlier read could name a memory image dropped in
+      // between. One primary-key read, on the rare path (16 unarchives against
+      // 4,913 archives on prod in the week to 2026-11-05).
+      const [atClaim] = await db.select({
+        archiveS3Key: sandboxes.archiveS3Key, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb, vsockCid: sandboxes.vsockCid,
+        snapRefsRootfsKey: sandboxes.snapRefsRootfsKey, snapRefsRootfsSize: sandboxes.snapRefsRootfsSize,
+        snapRefsMemKey: sandboxes.snapRefsMemKey, snapRefsMemSize: sandboxes.snapRefsMemSize,
+        snapRefsSidecarKey: sandboxes.snapRefsSidecarKey, snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
+        snapRefsBucket: sandboxes.snapRefsBucket, snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey,
+        snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag, snapRefsGeneration: sandboxes.snapRefsGeneration,
+        snapRefsMemDroppedGen: sandboxes.snapRefsMemDroppedGen, snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
+        stoppedAt: sandboxes.stoppedAt, snapRefsCaptureToken: sandboxes.snapRefsCaptureToken,
+        snapCaptureToken: sandboxes.snapCaptureToken,
+      }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        // snapRefs when they are complete and current: the agent rebuilds the
-        // jail from the CAS and never reads the tarball. s3Key stays as the
-        // fallback for rows whose refs are missing, pre-v2 or stale — and for
-        // every host that has not yet rolled the reader.
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
-          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
+        // snapRefs when they are complete (or a disk-only generation) and
+        // current: the agent rebuilds the jail from the CAS and never reads the
+        // tarball (unarchivePayloadFor, migration.ts). A row that fails either
+        // gate carries none and falls through to the tarball. s3Key stays as
+        // the fallback for rows whose refs are missing, pre-v2 or stale — and
+        // for every host that has not yet rolled the reader.
+        payload: unarchivePayloadFor(id, (atClaim ?? sbx) as any),
       });
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);

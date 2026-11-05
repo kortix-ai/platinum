@@ -172,6 +172,37 @@ func (m *Mount) noteDrain(n int64, d time.Duration) {
 	ewma(&hostDrainBps)
 }
 
+// SetRpoTarget replaces the mount's bounded RPO target live, without a
+// reopen: targetS seconds, -1 off (no target, no throttle; the breach alert
+// stays at RpoAlertS when the policy set one), 0 the host's default. It is
+// persisted in state.json, so a daemon restart keeps it; the next open of
+// the mount (a start) takes the control plane's policy, which carries the
+// same override (volume_mounts.rpo_target_override_s). The next rpoCheck
+// (within rpoCheckEvery) applies it: a lifted target lifts the throttle.
+// prod 2026-11-05: deciding to relax main2's /work needed its box restarted.
+func (m *Mount) SetRpoTarget(targetS int64) error {
+	if targetS < -1 {
+		return fmt.Errorf("vold: rpo target %d: want seconds, -1 (off) or 0 (the host default)", targetS)
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	was := m.st.Policy.RpoTargetS
+	m.st.Policy.RpoTargetS = targetS
+	if err := m.saveStateLocked(); err != nil {
+		m.st.Policy.RpoTargetS = was
+		return err
+	}
+	log.Printf("[vold] %s RPO target %d s -> %d s (live)", m.key(), was, targetS)
+	return nil
+}
+
+// RpoTarget is the mount's effective bounded RPO (seconds; 0: none).
+func (m *Mount) RpoTarget() int64 {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.st.Policy.rpoTarget()
+}
+
 // drain is the drain rate the mount is judged by: its own, else the host's
 // (0: neither measured yet; rpoRate assumes drainDefault).
 func (m *Mount) drain() int64 {

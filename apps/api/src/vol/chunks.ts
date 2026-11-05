@@ -272,8 +272,22 @@ export const chunkFilter = new ChunkFilters({
 /** Catalog calls counted since the last catalog line. */
 const tally = {
   claims: 0, chunks: 0, probed: 0, stored: 0, pending: 0, unfiltered: 0, unanswered: 0,
-  reports: 0, refs: 0, recorded: 0, already: 0, unrecorded: 0, since: Date.now(),
+  reports: 0, refs: 0, recorded: 0, already: 0, unrecorded: 0,
+  hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0, since: Date.now(),
 };
+
+/**
+ * The age bucket of a catalog hit: how long ago the stored row it found was
+ * recorded. The catalog is ~30 M rows (prod 2026-11-05), almost all of them
+ * under ten days old, and a row costs ~440 bytes on each of the database's
+ * three nodes for as long as it lives. Whether rows of old packs can be
+ * dropped (a hint lost: a re-upload, never data) depends on how many hits old
+ * rows still earn, which this measures from the rows claims already read.
+ */
+export function hitAgeBucket(ageMs: number): 'hit1d' | 'hit3d' | 'hit7d' | 'hit14d' | 'hitOld' {
+  const d = ageMs / 86_400_000;
+  return d < 1 ? 'hit1d' : d < 3 ? 'hit3d' : d < 7 ? 'hit7d' : d < 14 ? 'hit14d' : 'hitOld';
+}
 const TALLY_EVERY_MS = 60_000;
 
 /**
@@ -290,7 +304,8 @@ function count(add: Partial<Omit<typeof tally, 'since'>>): void {
   const t = tally;
   console.log(`[vol] catalog: ${t.claims} claims of ${t.chunks} chunks in ${Math.round((now - t.since) / 1000)}s: ` +
     `${t.probed} looked up, ${t.stored} stored, ${t.pending} pending; ${t.unfiltered} claims before the filter was read, ${t.unanswered} out of budget or time; ` +
-    `${t.reports} reports of ${t.refs} chunks: ${t.recorded} recorded, ${t.already} already stored, ${t.unrecorded} out of budget or time`);
+    `${t.reports} reports of ${t.refs} chunks: ${t.recorded} recorded, ${t.already} already stored, ${t.unrecorded} out of budget or time; ` +
+    `stored hits by row age <1d/1-3d/3-7d/7-14d/14d+: ${t.hit1d}/${t.hit3d}/${t.hit7d}/${t.hit14d}/${t.hitOld}`);
   for (const k of Object.keys(t) as Array<keyof typeof t>) t[k] = 0;
   t.since = now;
 }
@@ -341,6 +356,7 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   const out: ChunkAnswer[] = [];
   let stored = 0, pending = 0;
   const now = Date.now();
+  const ages = { hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0 };
   const mine = (s: string) => {
     if (claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
     else out.push({ sha: s, state: 'mine' });
@@ -352,7 +368,12 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
     else if (ref) {
       // A stored row of another length is not this chunk: the writer stores
       // its own copy (left out = mine) and its report does not replace the row.
-      if (ref.raw === byS.get(s)) { out.push({ sha: s, state: 'stored', ref }); stored++; }
+      if (ref.raw === byS.get(s)) {
+        out.push({ sha: s, state: 'stored', ref });
+        stored++;
+        const at = r.createdAt instanceof Date ? r.createdAt.getTime() : Number.NaN;
+        if (Number.isFinite(at)) ages[hitAgeBucket(now - at)]++;
+      }
     } else if (r.state === 'pending' && r.owner !== upload && r.updatedAt.getTime() >= stale) {
       // Another upload claimed it under an earlier control plane and is
       // storing it now: the writer waits for its report.
@@ -364,7 +385,7 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
       mine(s);
     }
   }
-  count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1 });
+  count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1, ...ages });
   return out;
 }
 

@@ -1044,7 +1044,8 @@ export async function purgeSoftDeletedSandboxes(
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket`;
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket,
+               snap_refs_mem_dropped_key`;
   for (;;) {
     let picked: number;
     try {
@@ -1117,6 +1118,10 @@ export async function purgeSoftDeletedSandboxes(
     if (r.snap_refs_mem_key)     s3Objects.push({ key: r.snap_refs_mem_key     as string, bucket: snapBucket });
     if (r.snap_refs_sidecar_key) s3Objects.push({ key: r.snap_refs_sidecar_key as string, bucket: snapBucket });
     if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
+    // The memory manifest an archive memory drop moved out of snap_refs_mem_key
+    // (archiveMemoryDrop.ts): this sandbox's own object, an orphan once the row
+    // is gone, exactly like the manifests above.
+    if (r.snap_refs_mem_dropped_key) s3Objects.push({ key: r.snap_refs_mem_dropped_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
   return { purged: reapedSbxs.length, held: heldN, more, restricted };
@@ -5108,17 +5113,30 @@ export async function reconcileStuckArchive(): Promise<void> {
              ELSE 'stopped'
            END,
            -- DESTROY(reconciler-archive-source-gone): guarded by RESTORABLE_S. Tombstone
-           -- only when nothing can restore the box: no CAS stop-snapshot and no
-           -- completed S3 backup. "Unrecoverable" is a claim about the LOCAL files.
+           -- only when nothing can restore the box: no CAS stop-snapshot, no
+           -- completed S3 backup, and no archive tarball from an earlier archive
+           -- (a failed-start row with archive_s3_key is unarchived by /start;
+           -- storageLeakReap.ts reaps the backup of an archived box that holds
+           -- one, so the tarball must count here on its own).
+           -- "Unrecoverable" is a claim about the LOCAL files.
            deleted_at = CASE
-             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S} THEN NOW()
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S}
+                  AND s.archive_s3_key IS NULL THEN NOW()
              ELSE s.deleted_at END,
            stopped_at = COALESCE(s.stopped_at, NOW()),
+           -- The archive's age for the memory drop (archiveMemoryDrop.ts), on
+           -- both arms that land 'archived' above, as the completion stamps it.
+           archived_at = CASE
+             WHEN l.status = 'done' THEN NOW()
+             WHEN l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')} THEN NOW()
+             ELSE s.archived_at END,
            error_message = CASE
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')}
                THEN 'archive source gone on host; kept as archived — restorable from its CAS stop-snapshot'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${RESTORABLE_S}
                THEN 'archive source gone on host; kept (not deleted) — restorable from its completed S3 backup'
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND s.archive_s3_key IS NOT NULL
+               THEN 'archive source gone on host; kept (not deleted) — restorable from its earlier archive tarball'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%'
                THEN 'archive failed: sandbox files no longer exist on host (data lost) — terminalized to stop the retry loop'
              ELSE s.error_message END

@@ -25,6 +25,7 @@ import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
+import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -126,6 +127,12 @@ export function validateOrgIdList(v: unknown): string | null {
 /** billing.tier_upgrade_mode — exactly "observe" or "enforce" (nothing else). */
 export function validateTierMode(v: unknown): string | null {
   if (v !== 'observe' && v !== 'enforce') return `must be exactly "observe" or "enforce", got ${j(v)}`;
+  return null;
+}
+
+/** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
+export function validateReapMode(v: unknown): string | null {
+  if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
   return null;
 }
 
@@ -719,6 +726,26 @@ export const REGISTRY: Record<string, CfgDef> = {
   'storage.cas_sweep_shard_workers': { type: 'number', default: 1, min: 1, max: 32, category: 'storage', description: 'CAS chunk sweep (casGC.ts chunk pass): how many of the 256 two-hex key shards are listed and quarantined at once. Default 1 = the throughput the single sequential pass had; raise it deliberately, one step at a time. One sequential listing quarantined ~35 objects/s on prod 2026-11-05 against ~170/s of new orphans (308 M orphans, ~86 TB, had piled up). Each worker runs its own copy-then-batch-delete quarantine at storage.cas_quarantine_copy_concurrency, so the sweep issues up to workers x concurrency S3 requests at once against the bucket every host also uses: raise it in steps and watch for SlowDown in journalctl -u platinum-cas-gc and host upload latency. Read when the chunk pass starts.' },
   'storage.cas_quarantine_copy_concurrency': { type: 'number', default: 24, min: 1, max: 128, category: 'storage', description: 'CAS chunk sweep: concurrent copy-to-trash + mtime re-check requests per shard worker (was the constant QUARANTINE_COPY_CONCURRENCY = 24). Read at every flush, so a running sweep picks up a change within one config refresh. Lower it at once if S3 answers SlowDown.' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
+  'storage.archive_drop_memory_after_days': { type: 'number', default: 7, min: 1, max: 3650, category: 'storage', description: 'Age at which flags.archive_drop_memory drops an archived sandbox\'s guest-RAM image: days since its archive completed, GREATEST(archived_at, stopped_at) (an archive older than the archived_at column reads as its stop). An unarchive of a younger archive still resumes its RAM. Read per pass.' },
+  'storage.archive_drop_memory_per_pass': { type: 'number', default: 50, min: 1, max: 1000, category: 'storage', description: 'Most archived rows one archive memory drop pass (every 10 minutes, region leader) may change or, in dry run, report. Each row costs a descriptor GET and two HEADs in S3 and one conditional UPDATE. 50 drains ~7,200 rows a day. Read per pass.' },
+  'storage.archive_drop_memory_dry_run': { type: 'boolean', default: true, category: 'storage', description: 'While true, a flags.archive_drop_memory pass verifies its candidates in S3 and LOGS each row it would change ([archive-mem-drop] DRY-RUN …), writing nothing. Set false only after reading that list. Read per pass.' },
+  // The storage-leak reapers (storageLeakReap.ts), run by the hourly
+  // storage-reclaim loop on the leader. Each has its own mode so one can be
+  // started or stopped without the others: off (the shipped default) = do not
+  // even list, dry_run = log exactly what it would delete (counts, bytes,
+  // sample keys) and delete nothing, apply = delete, at most
+  // storage.leak_reap_max_objects_per_pass objects per reaper per pass.
+  // Deletion is IRREVERSIBLE (the prod bucket has no versioning).
+  'storage.unrestorable_backup_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/backups/<id>.tar.zst and prod/archives/<id>.tar.zst of a soft-deleted sandbox whose tombstone is NOT recoverable (no error_message on the row or in its deletion ledger, isRecoverableTombstone false), storage.unrestorable_backup_grace_h after the delete, then null its key columns. POST /restore-from-backup refuses such a row, so the objects were unreachable until the 30-day purge. A recoverable (system-destroyed) tombstone keeps its objects for the full purge window. Measured 2026-11-05: 6,727 objects, 12.4 TB.' },
+  'storage.unrestorable_backup_grace_h': { type: 'number', default: 24, min: 1, max: 720, category: 'storage', description: 'Hours after deleted_at before storage.unrestorable_backup_reap deletes the backup and archive of an unrecoverable tombstone (and before storage.snapshot_generation_reap deletes its snapshot generations).' },
+  'storage.archived_backup_behind_tarball_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete the backup of an ARCHIVED sandbox that also holds an archive tarball, once a HEAD proves the tarball is there, non-empty, matches archive_s3_etag, and was written after the last backup. sandbox.unarchive restores from the refs or the tarball, never the backup, and the tarball is newer and carries RAM. The tarball is never touched. Measured 2026-11-05: 1,224 legacy-ref archived boxes, 2.69 TB of backups.' },
+  'storage.snapshot_generation_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Sweep prod/vms/<sbx>/generations/ once a day and delete (a) a generation OLDER than the row\'s current snap_refs generation, (b) every generation of a soft-deleted, unrecoverable sandbox past storage.unrestorable_backup_grace_h, (c) every generation of a sandbox hard-deleted from this database (proved by its deletion ledger). Never the current generation of a live row, never one named by an unfinished host command, never one younger than storage.snapshot_generation_min_age_h. Anything it cannot parse is kept. Measured 2026-11-05: 1.25 M objects, 0.69 TB.' },
+  'storage.snapshot_generation_min_age_h': { type: 'number', default: 48, min: 24, max: 720, category: 'storage', description: 'Hours a snapshot generation (by its own timestamp AND every object\'s LastModified) must be old before storage.snapshot_generation_reap may delete it.' },
+  'storage.build_context_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete build-contexts/<ulid>.tar.gz (bucket root, written by POST /v1/templates/from-build/presign) older than storage.build_context_max_age_days that no unfinished host command and no live app or its deployments reference. Nothing else ever deletes them. Measured 2026-11-05: 13,396 objects, 1.0 TB. In a bucket shared by two control planes the age floor is the only protection for the other one\'s references.' },
+  'storage.build_context_max_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days a build context (by its ULID AND its LastModified) is kept before storage.build_context_reap may delete it.' },
+  'storage.orphan_template_dir_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/templates/<tpl>/ objects whose template row no longer exists, once every object is older than storage.orphan_template_dir_min_age_days. Home region only (the catalogue is global). Measured 2026-11-05: 8,132 dirs, 7.4 GB.' },
+  'storage.leak_reap_max_objects_per_pass': { type: 'number', default: 200, min: 1, max: 100000, category: 'storage', description: 'The most S3 objects ONE storage-leak reaper may delete in one hourly pass when its mode is apply. Small on purpose, so turning a reaper on can never delete in bulk by surprise: read a dry_run plan, apply with this cap, check, then raise it.' },
+  'storage.orphan_template_dir_min_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days every object of a row-less template directory must be old before storage.orphan_template_dir_reap may delete it.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -798,6 +825,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
   'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
   'flags.archive_tarball_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive-tarball reaper DELETE prod/archives/<id>.tar.zst for archived sandboxes that carry complete, current snap_refs. OFF is a hard stop, not a dry run — the reaper returns without listing. Deletion is IRREVERSIBLE: the bucket has no lifecycle rule and versioning was never enabled, so the tarball is the only copy unless the refs restore. Every host must advertise unarchiveRefsV >= the CP constant first; the reaper refuses the whole fleet otherwise. Turn on only after reading a dryRun plan. Coupled to chunks-trash retention — see archiveTarballReap.ts.' },
+  'flags.archive_drop_memory': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive memory drop (archiveMemoryDrop.ts) stop referencing the guest-RAM image (memory.manifest) of archived sandboxes older than storage.archive_drop_memory_after_days, so the CAS chunk sweep reclaims it. Such a box then unarchives DISK-ONLY: its rootfs is restored from the CAS and cold-booted, and its processes and in-memory state are gone. Measured 2026-11-05: ~35 TB of the 46 TB live chunk set is RAM of archived boxes; 16 unarchives against 4,913 archives in 7 days. OFF is a hard stop: the pass returns before any query. On, it still writes nothing while storage.archive_drop_memory_dry_run is true (the default) — it only logs which rows it would change. Needs every host at unarchiveRefsV >= 2; at most storage.archive_drop_memory_per_pass rows per 10-minute pass; each row only after its descriptor, rootfs manifest and sidecar answer in S3. The dropped key is kept on the row (snap_refs_mem_dropped_key): POST /internal/admin/archive-memory/restore puts it back while its chunks still exist (turn this flag off first). Tarballs and backups of a disk-only row are kept.' },
   'flags.archived_backup_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the storage-reclaim loop DELETE prod/backups/<id>.tar.zst for ARCHIVED sandboxes that carry complete, current snap_refs which resolve in S3. The backup is the third copy of an archived box (tarball and CAS refs are the other two) and no automatic path reads it; only an explicit restore-from-backup would, and that is a cold boot from an older rootfs. Measured 2026-09-29: 52.2 TiB. Deletion is IRREVERSIBLE (no lifecycle, no versioning). Same fleet gate as flags.archive_tarball_reap_enabled. A row without refs keeps its backup.' },
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
@@ -840,6 +868,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
   'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
   'limits.db_warm_on_open': { type: 'number', default: 32, min: 0, max: 512, category: 'limits', description: 'Warm on open (db/warmOnOpen.ts): how many of the request pool\'s prepared statements a NEW database connection prepares before its first query: those used between 1/min and 30/min (busier ones prepare themselves within seconds), statements run inside a transaction first, then the most used, so a create or start does not pay a describe round trip per statement on a fresh connection. Applies to this control plane\'s request pool only; the control and global pools and out-of-process scripts never warm. 0 stops it within one config refresh, no deploy. Capped by PT_DB_WARM_ON_OPEN (default 128; 0 removes it). Each prepared statement holds ~13-66 KB of server memory for the connection\'s life (24 request connections x 32 x ~30 KB ~ 23 MB); raise it from the [db.warm] eligible= counts.' },
+  // Database egress budget (db/egressMeter.ts). The prod database bills every
+  // byte a query returns ($0.06/GB, Oct 2026: 7.03 TB, $425.64); 2026-11-05 the
+  // control plane pulled ~1.3 MB/s and the nightly cas-gc ~1.45 MB/s, after the
+  // fixes then in flight well under 1 MB/s. Read at every [db.egress] window
+  // close, so a change applies within one window, no deploy.
+  'limits.db_egress_budget_mbps': { type: 'number', default: EGRESS_BUDGET_MBPS_DEFAULT, min: 0, max: 1000, category: 'limits', description: 'Database egress budget, in MB/s (1 MB = 1e6 bytes) received from Postgres by ONE process (db/egressMeter.ts counts every statement\'s reply bytes in the driver). When the rolling rate over PT_DB_EGRESS_BUDGET_SPAN_MIN (default 15 min) exceeds it, the process raises capabilityLost db.egress.over_budget (Sentry / Better Stack) with its top statements, again every 6 h while it stays over. The control plane and the nightly cas-gc each hold their own rate to it. 0 turns the alert off; the [db.egress] log lines continue. Default PT_DB_EGRESS_BUDGET_MBPS, else 2 (2026-11-05: control plane ~1.3 MB/s, cas-gc ~1.45 MB/s while it runs). 1 MB/s is ~$5.18/day at $0.06/GB.' },
   // How often each writer process re-reads the backlog. The ceiling is what
   // protects the settlement transaction, so EVERY process that settles samples
   // for itself -- a leader-only sample leaves followers blind to a ceiling that
@@ -1264,6 +1298,20 @@ export const K = {
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
   ARCHIVED_BACKUP_REAP: 'flags.archived_backup_reap_enabled',
+  ARCHIVE_DROP_MEMORY: 'flags.archive_drop_memory',
+  ARCHIVE_DROP_MEMORY_AFTER_DAYS: 'storage.archive_drop_memory_after_days',
+  ARCHIVE_DROP_MEMORY_PER_PASS: 'storage.archive_drop_memory_per_pass',
+  ARCHIVE_DROP_MEMORY_DRY_RUN: 'storage.archive_drop_memory_dry_run',
+  UNRESTORABLE_BACKUP_REAP:       'storage.unrestorable_backup_reap',
+  UNRESTORABLE_BACKUP_GRACE_H:     'storage.unrestorable_backup_grace_h',
+  BACKUP_BEHIND_TARBALL_REAP:      'storage.archived_backup_behind_tarball_reap',
+  SNAPSHOT_GENERATION_REAP:        'storage.snapshot_generation_reap',
+  SNAPSHOT_GENERATION_MIN_AGE_H:   'storage.snapshot_generation_min_age_h',
+  BUILD_CONTEXT_REAP:              'storage.build_context_reap',
+  BUILD_CONTEXT_MAX_AGE_DAYS:      'storage.build_context_max_age_days',
+  ORPHAN_TEMPLATE_DIR_REAP:        'storage.orphan_template_dir_reap',
+  ORPHAN_TEMPLATE_DIR_MIN_AGE_DAYS: 'storage.orphan_template_dir_min_age_days',
+  LEAK_REAP_MAX_OBJECTS_PER_PASS:  'storage.leak_reap_max_objects_per_pass',
   BILL_VOLUMES:     'flags.bill_volumes',
   VOLUME_PRICE:     'billing.volume_gib_hour_micros',
   VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
@@ -1292,6 +1340,7 @@ export const K = {
   USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
   USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
   DB_WARM_ON_OPEN:               'limits.db_warm_on_open',
+  DB_EGRESS_BUDGET_MBPS:         'limits.db_egress_budget_mbps',
   USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
   USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
   USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',

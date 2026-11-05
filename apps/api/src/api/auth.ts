@@ -33,6 +33,7 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invite
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
+import { rateAllow, clientIpFromHeaders } from '../rateLimit';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -1011,6 +1012,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // are returned: their own email + the org name they're being invited to.
   // Absent/expired/consumed invites return valid=false with no side data so a
   // stale/leaked link doesn't leak org existence.
+  // The claim page's read of a PRINTED promo code (platinum.dev/<code>), before
+  // the visitor signs in. Only is_public campaigns answer; any other code is the
+  // same 404 as one that does not exist, so a private code stays unfindable.
+  // Never the campaign's name, cap or count. Throttled per IP.
+  .get('/promotions/:code/preview', async (c) => {
+    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
+    if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    const { publicPromotionPreview } = await import('../promotions');
+    const p = await publicPromotionPreview(c.req.param('code'));
+    if (!p) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    c.header('cache-control', 'public, max-age=30');
+    return c.json(p);
+  })
+
   .get('/orgs/invites/:id/preview', async (c) => {
     const id = c.req.param('id');
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);

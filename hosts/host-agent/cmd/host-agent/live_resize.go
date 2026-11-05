@@ -358,9 +358,13 @@ type liveGuestCompute struct {
 	Onlined     []int `json:"onlined,omitempty"`
 	MemTotalKB  int64 `json:"mem_total_kb"`
 	// 0 from a guest agent older than the field: no in-use guard then.
-	MemAvailableKB int64  `json:"mem_available_kb"`
-	VirtioMem      bool   `json:"virtio_mem"`
-	Errors         string `json:"errors,omitempty"`
+	MemAvailableKB int64 `json:"mem_available_kb"`
+	// Swap (zram on a guest the host gave one, guest_guard.go): what is
+	// swapped out comes back whole when touched. 0 from an older agent.
+	SwapTotalKB int64  `json:"swap_total_kb"`
+	SwapFreeKB  int64  `json:"swap_free_kb"`
+	VirtioMem   bool   `json:"virtio_mem"`
+	Errors      string `json:"errors,omitempty"`
 }
 
 // Seams for the tests: the guest call, the CH pid, /proc, systemctl, timing.
@@ -422,7 +426,7 @@ for f in /sys/devices/system/cpu/cpu[0-9]*/online; do [ "$(cat $f 2>/dev/null)" 
 echo "present=$(ls -d /sys/devices/system/cpu/cpu[0-9]* | wc -l)"
 echo "online=$(cat /sys/devices/system/cpu/online)"
 echo "onlined=$on"
-awk '/^MemTotal:/{print "memtotal="$2} /^MemAvailable:/{print "memavail="$2}' /proc/meminfo
+awk '/^MemTotal:/{print "memtotal="$2} /^MemAvailable:/{print "memavail="$2} /^SwapTotal:/{print "swaptotal="$2} /^SwapFree:/{print "swapfree="$2}' /proc/meminfo
 case "$s" in *bound*) echo virtio_mem=1 ;; *) echo virtio_mem=0 ;; esac
 `
 
@@ -462,6 +466,10 @@ func parseGuestComputeExec(out string) *liveGuestCompute {
 			g.MemTotalKB, _ = strconv.ParseInt(v, 10, 64)
 		case "memavail":
 			g.MemAvailableKB, _ = strconv.ParseInt(v, 10, 64)
+		case "swaptotal":
+			g.SwapTotalKB, _ = strconv.ParseInt(v, 10, 64)
+		case "swapfree":
+			g.SwapFreeKB, _ = strconv.ParseInt(v, 10, 64)
 		case "virtio_mem":
 			g.VirtioMem = v == "1"
 		}
@@ -875,7 +883,8 @@ func waitBootPlug(sandboxID string, budget time.Duration) {
 }
 
 // liveShrinkTarget is how far a memory shrink to ramMb may go: never below what
-// the guest is using (less the memmap of what is removed) plus a margin (1 GiB
+// the guest is using (less the memmap of what is removed, plus what it has
+// swapped out) plus a margin (1 GiB
 // or an eighth of it, the larger),
 // counted on the VM's own size (the guest's MemTotal is that minus what its
 // kernel reserved), in whole 128 MiB blocks above the boot memory, and never
@@ -891,6 +900,14 @@ func liveShrinkTarget(c chCompute, g *liveGuestCompute, ramMb int) (target, inUs
 	// 4 GiB shrink otherwise stopped at 4.1 GiB on the dev host.
 	if gone := c.ActualMb - ramMb; gone > 0 {
 		inUseMb = max(0, inUseMb-gone/64)
+	}
+	// What is swapped out (zram) counts as in use, whole: MemAvailable already
+	// counts its compressed copy as used, but touched again each page comes
+	// back at full size, and a guest shrunk to its resident use would then
+	// have nowhere to put it (and OOM-kill its work). Counting the compressed
+	// copy twice errs on the side of RAM.
+	if sw := g.SwapTotalKB - g.SwapFreeKB; g.SwapTotalKB > 0 && sw > 0 {
+		inUseMb += int(sw >> 10)
 	}
 	reserved := max(0, c.ActualMb-int(g.MemTotalKB>>10))
 	need := inUseMb + reserved + max(liveShrinkMarginMb, inUseMb/8)

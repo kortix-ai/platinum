@@ -477,6 +477,9 @@ pub struct HoldArgs {
     /// Start every recorded session that is not running (the machine started).
     #[arg(long)]
     pub restore: bool,
+    /// Save and end every session no window came to for a week (`ptxp agent` runs it).
+    #[arg(long)]
+    pub park: bool,
 }
 
 impl HoldArgs {
@@ -493,6 +496,9 @@ impl HoldArgs {
         }
         if self.restore {
             return Action::Restore;
+        }
+        if self.park {
+            return Action::Park;
         }
         let o = HoldOpts { session: self.session.clone().unwrap_or_default(), cols: self.cols, rows: self.rows, dir: self.dir.clone(), from: self.from, records: None };
         match (self.list, self.spawn) {

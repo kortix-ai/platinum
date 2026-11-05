@@ -36,6 +36,7 @@ import { debitEnabledFor } from '../billingFinalize';
 import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
 import { creditGateBlockReason, liveFlags, type GateFlags } from '../billingGate';
+import { inferencePaidFor } from '../inferencePaid';
 import { namedInferenceAllowed, orgMayUseInferenceModel } from '../config';
 import { noteUpstreamUse } from '../inferenceWarm';
 import { breakerAllows, breakerRecord, breakerRelease, breakerState } from '../inferenceBreaker';
@@ -187,12 +188,23 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 // debited, like sandboxes.
 async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
-  if (!priced) return null;
   // No database round trip when billing cannot refuse this org (enforcement
   // off, or the org outside the enforcement allowlist): a deleted or suspended
   // org was already refused by the /v1 write gate in server.ts.
   const flags: GateFlags = liveFlags();
   if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
+  // Free orgs (never paid cash) are compute-only: their trial and promotion
+  // credit does not buy tokens, priced or not (inferencePaid.ts).
+  let paid: boolean;
+  try { paid = await inferencePaidFor(auth.orgId); }
+  catch { return c.json({ error: 'billing is temporarily unavailable — try again shortly', code: 'billing_unavailable' }, 503); }
+  if (!paid) {
+    return c.json({
+      error: 'inference needs a paid account: trial and promotion credit cover sandboxes only. Add credits by card to use inference.',
+      code: 'payment_required',
+    }, 402);
+  }
+  if (!priced) return null;
   const reason = await creditGateBlockReason(auth.orgId, undefined, flags);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
