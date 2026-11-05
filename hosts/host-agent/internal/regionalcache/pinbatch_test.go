@@ -274,11 +274,16 @@ func TestClientExtendPins(t *testing.T) {
 		n.old.oneHits.Store(0)
 		n.old.batchHits.Store(0)
 	}
-	if _, err := c.PutPinned(ctx, shas[0], []byte("block 0"), hour); err != nil { // the node says its caps again
-		t.Fatal(err)
-	}
-	if _, err := c.PutPinned(ctx, shas[1], []byte("block 1"), hour); err != nil {
-		t.Fatal(err)
+	// Each node says its caps again: a block that hashes to it teaches them.
+	for _, n := range nodes {
+		for i, sha := range shas {
+			if c.order(sha)[0].base.String() == n.ts.URL {
+				if _, err := c.PutPinned(ctx, sha, []byte(fmt.Sprintf("block %d", i)), hour); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
 	}
 	for _, sha := range shas {
 		for _, n := range nodes {
