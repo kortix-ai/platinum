@@ -716,6 +716,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // S3 remains authoritative. The registry hard-fences this at zero until the
   // missing byte ledger, reservations and automatic reclamation are shipped.
   'stopsnap.local_ttl_min': { type: 'number', default: 60, min: 5, max: 1440, category: 'storage', description: 'Minutes a stopped sandbox keeps its pushed memory image on its host before the steady-state sweep drops it (POST /internal/hosts/:id/evictable-stop-snaps with steady: true). The host only lets this apply while its data disk is below 75%; above that it falls back to 15 min by itself, and at 85% the pressure path drops anything pushed and older than 5 min. 15 (the old constant) sent ~96% of starts through the S3 fetch; 60 keeps 91% of next-starts local at +195-245 GiB average per host (24 h replay, 2026-10-16). Lower it to shed disk in seconds, no host roll. Read per call.' },
+  'storage.cas_sweep_shard_workers': { type: 'number', default: 4, min: 1, max: 32, category: 'storage', description: 'CAS chunk sweep (casGC.ts chunk pass): how many of the 256 two-hex key shards are listed and quarantined at once. One sequential listing quarantined ~35 objects/s on prod 2026-11-05 against ~170/s of new orphans (308 M orphans, ~86 TB, had piled up). Each worker runs its own copy-then-batch-delete quarantine at storage.cas_quarantine_copy_concurrency, so the sweep issues up to workers x concurrency S3 requests at once against the bucket every host also uses: raise it in steps and watch for SlowDown in journalctl -u platinum-cas-gc and host upload latency. Read when the chunk pass starts.' },
+  'storage.cas_quarantine_copy_concurrency': { type: 'number', default: 24, min: 1, max: 128, category: 'storage', description: 'CAS chunk sweep: concurrent copy-to-trash + mtime re-check requests per shard worker (was the constant QUARANTINE_COPY_CONCURRENCY = 24). Read at every flush, so a running sweep picks up a change within one config refresh. Lower it at once if S3 answers SlowDown.' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
@@ -1208,6 +1210,8 @@ export const K = {
   RAM_ALLOC_RATIO_BY_POOL: 'overcommit.ram_alloc_ratio_by_pool',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
+  CAS_SWEEP_SHARD_WORKERS: 'storage.cas_sweep_shard_workers',
+  CAS_QUARANTINE_COPY_CONCURRENCY: 'storage.cas_quarantine_copy_concurrency',
   STOP_SNAP_LOCAL_TTL_MIN: 'stopsnap.local_ttl_min',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
