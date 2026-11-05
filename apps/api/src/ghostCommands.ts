@@ -14,7 +14,12 @@
 // process and once a day: a ledger row committed out of id order (a long
 // transaction) can fall behind the cursor, and that sweep is what catches it.
 import { sql } from 'drizzle-orm';
-import { db } from './db/client';
+// The control pool, as when this pass lived inline in the reconciler (whose
+// `db` is dbControl). Moved here by #2768 it imported the REQUEST pool: the
+// full sweep a new process runs on its first pass (prod 2026-11-05 02:27,
+// right after a deploy) sat 6.4 s in IO on a request connection, and user
+// reads queued behind it hedged at 5 s.
+import { dbControl as db } from './db/client';
 
 /** The full 7-day scan runs at most this often (and on a process's first pass). */
 export const GHOST_FULL_SWEEP_MS = 24 * 3600_000;

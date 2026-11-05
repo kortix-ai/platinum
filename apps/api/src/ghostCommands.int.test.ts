@@ -98,3 +98,26 @@ dbTest('the incremental pass reaches host_commands through host_commands_sbx_idx
   expect(plan).toContain('host_commands_sbx_idx');
   expect(plan).not.toMatch(/Seq Scan on host_commands/);
 }, 60_000);
+
+// The full sweep is a multi-second scan on prod; it must wait on the control
+// pool, never on a request connection (prod 2026-11-05 02:27: 6.4 s in IO on
+// the request pool, user reads hedged behind it). Lock the table so the pass
+// cannot finish, and ask Postgres which client the waiting DELETE came from.
+dbTest('the ghost pass waits on the control pool, not on a request connection', async () => {
+  resetGhostCommandsForTests();
+  let run: Promise<unknown> | null = null;
+  await pg!.begin(async (tx) => {
+    await tx.unsafe('LOCK TABLE host_commands IN ACCESS EXCLUSIVE MODE');
+    run = reapGhostCommands().catch(() => null);
+    let hit: { application_name: string } | undefined;
+    for (const until = Date.now() + 10_000; !hit && Date.now() < until; await Bun.sleep(25)) {
+      [hit] = await pg!`SELECT application_name FROM pg_stat_activity
+                         WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                           AND query LIKE '%DELETE FROM host_commands c%'
+                           AND application_name LIKE ${`%-${process.pid}`}` as any[];
+    }
+    expect(hit, 'the ghost pass never reached the lock').toBeDefined();
+    expect(hit!.application_name).toBe(`platinum-cp-ctl-${process.pid}`);
+  });
+  await run;
+}, 30_000);
