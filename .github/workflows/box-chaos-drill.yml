@@ -1,0 +1,121 @@
+name: Box chaos drill (Development, Staging)
+
+# Every way a box can wedge, live, on ONE throwaway box (docs/internal/box-failure-matrix.md):
+# verify/experience/chaos/run.py creates `e2e-chaos-<id>` with its own home
+# volume, runs each case and measures detection, remediation, the time it took,
+# whether a marker synced before the fault is kept, and what `ptxp status` said;
+# then deletes the box and its home volume (also on failure).
+#
+# Guest-side cases run through the box's own exec. Host-side cases run
+# verify/experience/chaos/host-inject.sh on the box's host over SSH (the host is
+# found among this environment's HOSTS by the box's jail): each fault is bounded
+# and leaves the host as it found it.
+#
+# Never Production: host-side cases break a host's daemons on purpose. (A
+# production run of the guest-side cases is run.py --allow-prod from an
+# operator's machine, on a throwaway e2e box the founder approved.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Fleet environment
+        type: choice
+        options: [Development, Staging]
+        default: Development
+        required: true
+      cases:
+        description: Guest-side cases (comma-separated; blank for none)
+        required: false
+        default: guest_hang,agent_dead,fs_frozen,write_storm,guest_disk_full,guest_oom,kernel_panic
+      host_cases:
+        description: Host-side cases (comma-separated; blank for none)
+        required: false
+        default: host_agent_restart,vold_restart,vold_stall,ch_kill,cp_partition,guest_hang_host
+      seconds:
+        description: How long a stall or partition lasts
+        required: false
+        default: '60'
+
+concurrency:
+  group: box-chaos-drill-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 300
+    env:
+      TOOLCHAIN: 1.95.0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate and configure host access
+        env:
+          CASES_INPUT: ${{ inputs.cases }}
+          HOST_CASES_INPUT: ${{ inputs.host_cases }}
+          SECONDS_INPUT: ${{ inputs.seconds }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          [[ "$CASES_INPUT" =~ ^[a-z_,]*$ ]] && [[ "$HOST_CASES_INPUT" =~ ^[a-z_,]*$ ]] || { echo "::error::cases are names separated by commas"; exit 1; }
+          [[ "$SECONDS_INPUT" =~ ^[0-9]{1,3}$ ]] && [ "$SECONDS_INPUT" -le 600 ] || { echo "::error::seconds must be 0..600"; exit 1; }
+          [ -n "$(printf %s "$ENVIRONMENT_HOSTS" | tr -d ' ')" ] || { echo "::error::HOSTS is empty in this environment"; exit 1; }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 10\n  ServerAliveInterval 10\n' > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          for h in $ENVIRONMENT_HOSTS; do ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true; done
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Build ptxp
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --proto '=https' https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          cd ptxp && cargo build -p ptxp --locked
+
+      - name: Run the drill
+        env:
+          ENVIRONMENT_INPUT: ${{ inputs.environment }}
+          CASES_INPUT: ${{ inputs.cases }}
+          HOST_CASES_INPUT: ${{ inputs.host_cases }}
+          SECONDS_INPUT: ${{ inputs.seconds }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          # A key of an org with PTXP in this environment (Staging: its smoke key
+          # unless PTXP_SMOKE_STAGING_TOKEN is set); read by run.py from the
+          # environment only, never printed or put in argv.
+          PTXP_DRILL_KEY: ${{ inputs.environment == 'Staging' && (secrets.PTXP_SMOKE_STAGING_TOKEN || secrets.PT_SMOKE_TOKEN) || secrets.PTXP_SMOKE_DEV_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$PTXP_DRILL_KEY" ] || { echo "::error::no PTXP key for $ENVIRONMENT_INPUT (PTXP_SMOKE_DEV_TOKEN / PTXP_SMOKE_STAGING_TOKEN)"; exit 1; }
+          case "$ENVIRONMENT_INPUT" in
+            Development) api=https://api-dev.platinum.dev ;;
+            Staging) api=https://api-staging.platinum.dev ;;
+          esac
+          python3 -I verify/experience/chaos/run.py --bin ptxp/target/debug/ptxp --api "$api" --key-env PTXP_DRILL_KEY \
+            --cases "$CASES_INPUT" --host-cases "$HOST_CASES_INPUT" --seconds "$SECONDS_INPUT" \
+            --ssh-hosts "$ENVIRONMENT_HOSTS" --out "$RUNNER_TEMP/chaos-evidence.json"
+
+      - name: Evidence
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/chaos-evidence.json" ] && cat "$RUNNER_TEMP/chaos-evidence.json" || echo "no evidence file"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chaos-evidence-${{ inputs.environment }}
+          path: ${{ runner.temp }}/chaos-evidence.json
+          if-no-files-found: ignore
+          retention-days: 30

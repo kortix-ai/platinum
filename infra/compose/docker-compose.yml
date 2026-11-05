@@ -1,0 +1,174 @@
+# Platinum control plane: Postgres + migrations + API server + Caddy (TLS).
+#
+# This runs the CONTROL PLANE only. Sandboxes run on bare-metal KVM hosts that
+# you enroll separately with the one-line installer the server serves at
+# /install.sh (mint a bootstrap token with the admin API first).
+#
+#   cd infra/compose
+#   ./setup.sh --domain api.example.com --email you@example.com --version 1.2.3
+#   docker compose up -d
+#
+# The images are pulled from GHCR (ghcr.io/kortix-ai/platinum-api and
+# platinum-web), both at PLATINUM_VERSION. To build them from this checkout
+# instead, run setup.sh with --build (it adds docker-compose.build.yml).
+#
+# .env stays short: the API URLs default to https://$PT_DOMAIN, and the addresses
+# sandbox hosts use (Postgres, the bundled S3 store, the control-channel allowlist)
+# default to $PT_PRIVATE_IP. Setting any of them in .env still wins.
+# COMPOSE_PROFILES in .env picks the optional services (s3, console).
+#
+# Start order is enforced: postgres (healthy) -> migrate (exits 0) -> server -> caddy.
+# A failed migration stops the rollout: the server never starts against a schema
+# it does not understand.
+
+name: platinum
+
+x-server-image: &server-image
+  # The image carries its own PT_SOURCE_VERSION (git:<12 hex>), the stamp its
+  # bundled host agent was built with, so the two can never disagree.
+  image: ${PT_API_IMAGE:-ghcr.io/kortix-ai/platinum-api}:${PLATINUM_VERSION:?run setup.sh (it sets PLATINUM_VERSION)}
+
+services:
+  postgres:
+    image: postgres:16.6-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-platinum}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-platinum}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Each sandbox host runs an edge proxy that reads sandbox routes straight from
+    # this database, so hosts must reach it: it is published on PT_PRIVATE_IP
+    # (loopback when unset). Firewall the port to your sandbox hosts and never
+    # expose it to the internet. PT_POSTGRES_BIND overrides the address;
+    # PT_POSTGRES_PORT moves the published port if 5432 is taken on this machine.
+    ports:
+      - "${PT_POSTGRES_BIND:-${PT_PRIVATE_IP:-127.0.0.1}}:${PT_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  migrate:
+    <<: *server-image
+    restart: "no"
+    command: ["bash", "/app/infra/scripts/migrate-all.sh"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-platinum}
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  server:
+    <<: *server-image
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-platinum}
+      PORT: "3000"
+      # Derived unless set in .env (see env.example).
+      PT_PUBLIC_API_URL: ${PT_PUBLIC_API_URL:-https://${PT_DOMAIN}}
+      PT_AUTH_BASE_URL: ${PT_AUTH_BASE_URL:-${PT_PUBLIC_API_URL:-https://${PT_DOMAIN}}}
+      PT_API_HOST: ${PT_API_HOST:-${PT_DOMAIN}}
+      PT_PUBLIC_APP_ORIGIN: ${PT_PUBLIC_APP_ORIGIN:-${PT_CONSOLE_DOMAIN:+https://${PT_CONSOLE_DOMAIN}}}
+      # A create with no template, or with `pt-base`, boots this image unless a
+      # template named pt-base is registered. It is built on the first such create.
+      PT_DEFAULT_IMAGE: ${PT_DEFAULT_IMAGE:-alpine:3.20}
+      # Sandbox hosts allow the control channel (:18048) from this address.
+      PT_CP_ADVERTISE_IP: ${PT_CP_ADVERTISE_IP:-${PT_PRIVATE_IP:-}}
+      # The database URL the installer gives each host's edge proxy.
+      PT_EDGE_DATABASE_URL: ${PT_EDGE_DATABASE_URL:-postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@${PT_PRIVATE_IP:-postgres}:${PT_POSTGRES_PORT:-5432}/${POSTGRES_DB:-platinum}}
+      # With a bucket and no endpoint: the bundled s3 service, where hosts reach it.
+      PT_S3_ENDPOINT: ${PT_S3_ENDPOINT:-${PT_S3_BUCKET:+http://${PT_PRIVATE_IP:-s3}:${PT_S3_PORT:-9000}}}
+      # No systemd timer here (platinum-cas-gc.timer), so the nightly storage-chunk
+      # garbage collection runs inside the server. Only does work with PT_S3_* set.
+      PT_CAS_GC_IN_PROCESS: ${PT_CAS_GC_IN_PROCESS:-1}
+    volumes:
+      # Pinned sandbox-host TLS certificates (PT_VSOCK_PROXY_CA). Losing this
+      # volume makes every enrolled host unschedulable until it re-registers.
+      - cpstate:/var/lib/platinum
+    # Not published: Caddy is the only ingress. Uncomment to reach the API on
+    # the box directly (for example from sandbox hosts over a private network).
+    # ports:
+    #   - "127.0.0.1:3000:3000"
+    stop_grace_period: 40s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  caddy:
+    image: caddy:2.8.4
+    restart: unless-stopped
+    ports:
+      - "${PT_HTTP_PORT:-80}:80"
+      - "${PT_HTTPS_PORT:-443}:443"
+      - "${PT_HTTPS_PORT:-443}:443/udp"
+    environment:
+      PT_DOMAIN: ${PT_DOMAIN:?set PT_DOMAIN in .env}
+      # Unset, the preview and console sites get names no request can carry
+      # (.invalid never resolves; console.localhost is plain HTTP on loopback names),
+      # so the Caddyfile needs no editing to turn them on or off.
+      PT_SBX_DOMAIN: ${PT_SBX_DOMAIN:-sbx.invalid}
+      PT_CONSOLE_SITE: ${PT_CONSOLE_DOMAIN:-http://console.localhost}
+      # Optional Let's Encrypt contact address: the Caddyfile's global `email` line.
+      PT_CADDY_ACME_EMAIL: ${PT_ACME_EMAIL:+email ${PT_ACME_EMAIL}}
+      # DNS-provider token for the wildcard preview certificate (see the Caddyfile).
+      DNS_API_TOKEN: ${DNS_API_TOKEN:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      server:
+        condition: service_healthy
+
+  # Optional S3-compatible object storage (SeaweedFS), with the `s3` profile
+  # (COMPOSE_PROFILES=s3 in .env). Any S3-compatible store works; this one runs
+  # here with no account. Sandbox hosts read and write it too, so it is
+  # published on PT_PRIVATE_IP (PT_S3_BIND overrides it), and PT_S3_ENDPOINT
+  # defaults to that address. Create the bucket once after the first start
+  # (see README.md).
+  s3:
+    image: chrislusf/seaweedfs:3.80
+    profiles: ["s3"]
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        printf '{"identities":[{"name":"platinum","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' "$$PT_S3_ACCESS_KEY" "$$PT_S3_SECRET_KEY" > /tmp/s3.json
+        exec weed server -dir=/data -s3 -s3.port=9000 -s3.config=/tmp/s3.json
+    environment:
+      PT_S3_ACCESS_KEY: ${PT_S3_ACCESS_KEY:-}
+      PT_S3_SECRET_KEY: ${PT_S3_SECRET_KEY:-}
+    volumes:
+      - s3data:/data
+    ports:
+      - "${PT_S3_BIND:-${PT_PRIVATE_IP:-127.0.0.1}}:${PT_S3_PORT:-9000}:9000"
+
+  # Optional web console, with the `console` profile. Caddy serves it on
+  # PT_CONSOLE_DOMAIN. The image reads the API URL from NEXT_PUBLIC_API_ORIGIN
+  # when it starts.
+  console:
+    profiles: ["console"]
+    image: ${PT_WEB_IMAGE:-ghcr.io/kortix-ai/platinum-web}:${PLATINUM_VERSION:?run setup.sh (it sets PLATINUM_VERSION)}
+    environment:
+      NEXT_PUBLIC_API_ORIGIN: ${PT_PUBLIC_API_URL:-https://${PT_DOMAIN}}
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  cpstate:
+  caddy_data:
+  caddy_config:
+  s3data:

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Fast ack (policy.fastAck): a commit is acknowledged once each new block
@@ -91,6 +93,10 @@ type faCommit struct {
 type fastAckMarker struct {
 	Org  string   `json:"org"`
 	Shas []string `json:"shas"`
+	// Behind: a format 2 commit whose chunk write follows its ack; a job
+	// file beside it (chunkbehind.go) says what to write. A daemon that
+	// predates the field ignores it and stores the blocks whole.
+	Behind bool `json:"behind,omitempty"`
 }
 
 func (d *Daemon) pendingPath(org, sha string) string {
@@ -104,6 +110,11 @@ func (d *Daemon) markerPath(commitID string) string {
 // fastAckBlock stores one block durably on L1 and on the L2 at the same
 // time. ok=false leaves nothing pinned: the caller PUTs to S3 instead.
 func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) (string, bool) {
+	return d.fastAckBlockUntil(ctx, org, sha, raw, time.Now().Add(fastAckPinFor))
+}
+
+// fastAckBlockUntil is fastAckBlock with the L2 pin held until until.
+func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, bool) {
 	d.l1.Pin(org, sha)
 	var l1err error
 	var wg sync.WaitGroup
@@ -113,13 +124,13 @@ func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) 
 		l1err = d.l1.InsertDurable(org, sha, raw)
 	}()
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	node, l2err := d.l2.putPinned(lctx, org, sha, raw, time.Now().Add(fastAckPinFor))
+	node, l2err := d.l2.putPinnedHold(lctx, org, sha, raw, until)
 	cancel()
 	wg.Wait()
 	if l1err != nil || l2err != nil {
 		d.l1.Unpin(org, sha)
 		if l2err == nil {
-			go d.l2.unpin(org, sha)
+			go d.releaseL2(org, sha, false, until)
 		}
 		return "", false
 	}
@@ -172,11 +183,11 @@ func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
 // putPendingNow stores fast-acked blocks in S3 before the commit goes on,
 // when their marker could not be written. The pins go either way: a retry of
 // the commit pins them again.
-func (d *Daemon) putPendingNow(ctx context.Context, org string, shas []string) error {
+func (d *Daemon) putPendingNow(ctx context.Context, org string, shas []string) (err error) {
 	defer func() {
 		for _, s := range shas {
 			d.l1.Unpin(org, s)
-			go d.l2.unpin(org, s)
+			go d.releaseL2(org, s, err == nil, time.Now().Add(fastAckPinFor))
 		}
 	}()
 	var wg sync.WaitGroup
@@ -267,7 +278,7 @@ func (d *Daemon) fastAckLoop() {
 // fastDone records one fast-acked block's S3 copy.
 func (d *Daemon) fastDone(p fastAckPut) {
 	d.l1.Unpin(p.org, p.sha)
-	go d.l2.unpin(p.org, p.sha)
+	go d.releaseL2(p.org, p.sha, true, time.Time{})
 	d.noteFlushed(p.commit, p.sha)
 	if p.commit == "" {
 		_ = os.Remove(d.pendingPath(p.org, p.sha))
@@ -323,6 +334,7 @@ func pendingPins(dataDir string) [][2]string {
 
 // requeueFastAck resumes the S3 PUTs a previous daemon left pending.
 func (d *Daemon) requeueFastAck() {
+	defer d.pruneBehindFiles()
 	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "s3pending"))
 	for _, e := range ents {
 		name := e.Name()
@@ -349,6 +361,18 @@ func (d *Daemon) requeueFastAck() {
 				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
 				continue
 			}
+			// The earlier process's L2 pins: held here until stored, as
+			// many times as they will be let go.
+			for _, s := range shas {
+				d.l2.hold(mk.Org, s)
+			}
+			if mk.Behind {
+				if d.recoverBehind(id, mk, shas) {
+					continue
+				}
+				// No usable job: the blocks go whole, and the files with them.
+				d.dropBehindFiles(id)
+			}
 			d.trackFastAck(id, mk.Org, shas)
 			continue
 		}
@@ -356,12 +380,36 @@ func (d *Daemon) requeueFastAck() {
 		if !ok || validSha(sha) != nil {
 			continue
 		}
+		d.l2.hold(org, sha)
 		select {
 		case d.s3Queue <- fastAckPut{org: org, sha: sha, at: time.Now()}:
 		case <-d.ctx.Done():
 			return
 		}
 	}
+}
+
+// hasRecipe reports whether the store holds a recipe for block sha (format
+// 2 stores a block that way, never whole). A store that keeps no recipes
+// answers false.
+func (d *Daemon) hasRecipe(ctx context.Context, org, sha string) (bool, error) {
+	var err error
+	switch st := d.cfg.Store.(type) {
+	case interface {
+		GetRecipeFresh(context.Context, string, string) (*volimg.Recipe, error)
+	}:
+		_, err = st.GetRecipeFresh(ctx, org, sha)
+	case interface {
+		GetRecipe(context.Context, string, string) (*volimg.Recipe, error)
+	}:
+		_, err = st.GetRecipe(ctx, org, sha)
+	default:
+		return false, nil
+	}
+	if errors.Is(err, volimg.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // ---- blocks-flushed reports ----
@@ -497,6 +545,11 @@ func (d *Daemon) FlushL2(ctx context.Context, org, node string, shas []string) (
 				// The writer may have stored it and died before it said so:
 				// a block already in S3 is flushed, never missing.
 				ok, herr := d.cfg.Store.Has(ctx, org, s)
+				if herr == nil && !ok {
+					// A format 2 block is stored as a recipe, not whole: the
+					// writer's behind job may have stored it and died.
+					ok, herr = d.hasRecipe(ctx, org, s)
+				}
 				switch {
 				case herr == nil && ok:
 					mu.Lock()
@@ -531,7 +584,7 @@ func (d *Daemon) FlushL2(ctx context.Context, org, node string, shas []string) (
 	// The control plane takes the result as the report: these rows belong
 	// to the host that wrote them, not to this one.
 	for _, s := range res.Flushed {
-		go d.l2.unpin(org, s)
+		go d.l2.unpinForeign(org, s)
 	}
 	if firstErr != nil {
 		log.Printf("[vold] flush_l2 for %s: %d flushed, %d missing, %d failed (first: %v)", org, len(res.Flushed), len(res.Missing), len(res.Failed), firstErr)

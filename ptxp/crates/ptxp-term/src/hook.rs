@@ -69,11 +69,36 @@ pub enum HookState {
 /// earlier run in this shell, no `ptxp`. Runs `ptxp attach --from-hook` and
 /// returns to this computer's shell when the box session ends (never closes
 /// the window). `exe`: the absolute ptxp to try first.
+/// What the block prints (printf escapes) after ptxp died by a signal: the
+/// box program's modes off, the main screen back, the cursor shown.
+const RESET_AFTER_KILL: &str = "\\033[?1049l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1004l\\033[?2004l\\033[=0;1u\\033[?2026l\\033[?7h\\033[?25h\\033[0m";
+
 pub fn block(shell: Shell, exe: Option<&Path>) -> String {
     let interactive = match shell {
         Shell::Zsh => "-o interactive",
         Shell::Bash => "$- == *i*",
     };
+    // zsh: also the window's real folder, no fork. bash has no fork-free
+    // realpath: its $PWD only (the entries carry their real forms either way).
+    let (real, glob) = match shell {
+        Shell::Zsh => ("${PWD:A}", "$~__ptxp_v"),
+        Shell::Bash => ("$PWD", "$__ptxp_v"),
+    };
+    let scope = [
+        "  __ptxp_in=".to_string(),
+        "  __ptxp_f=\"${XDG_CONFIG_HOME:-$HOME/.config}/platinum/hook-paths\"".to_string(),
+        "  if [[ -r \"$__ptxp_f\" ]]; then".to_string(),
+        format!("    __ptxp_r={real}"),
+        "    while IFS=' ' read -r __ptxp_k __ptxp_v; do".to_string(),
+        "      [[ -n \"$__ptxp_v\" ]] || continue".to_string(),
+        "      case \"$__ptxp_k\" in".to_string(),
+        "        p) [[ \"$PWD\" == \"$__ptxp_v\" || \"$PWD\" == \"${__ptxp_v%/}\"/* || \"$__ptxp_r\" == \"$__ptxp_v\" || \"$__ptxp_r\" == \"${__ptxp_v%/}\"/* ]] && { __ptxp_in=1; break; } ;;".to_string(),
+        format!("        g) [[ \"$PWD\" == {glob} || \"$PWD\" == {glob}/* || \"$__ptxp_r\" == {glob} || \"$__ptxp_r\" == {glob}/* ]] && {{ __ptxp_in=1; break; }} ;;"),
+        "      esac".to_string(),
+        "    done < \"$__ptxp_f\"".to_string(),
+        "  fi".to_string(),
+    ]
+    .join("\n");
     let exe = exe.map(|p| p.to_string_lossy().into_owned()).filter(|p| p.starts_with('/') && !p.contains(['\'', '\n']));
     let find = match &exe {
         Some(p) => format!("  __ptxp='{p}'\n  if [[ ! -x \"$__ptxp\" ]]; then\n    __ptxp=\"$HOME/.local/bin/ptxp\"\n    command -v ptxp >/dev/null 2>&1 && __ptxp=ptxp\n  fi"),
@@ -81,21 +106,40 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
     };
     [
         BEGIN,
-        "# New terminal windows open on your Platinum box. Local shell: PT_LOCAL=1, or `ptxp hook off`.",
+        "# New terminal windows in the folders of `ptxp hook list` open on your computer on Platinum;",
+        "# every other shell stays local. One local window: PT_LOCAL=1. None: `ptxp hook off`.",
         &format!("if [[ {interactive} && -t 0 && -t 1 && -z \"$__PTXP_HOOK\" && -z \"$PT_LOCAL\" && -z \"$PT_INSIDE\" \\"),
         "      && -z \"$SSH_CONNECTION$SSH_CLIENT$SSH_TTY\" && -z \"$TMUX$STY\" && -z \"$CLAUDECODE$CODEX_SANDBOX\" \\",
         "      && -z \"$INSIDE_EMACS$TERMINAL_EMULATOR$NVIM$VIM_TERMINAL$ZED_TERM\" && \"$TERM_PROGRAM\" != \"vscode\" \\",
         "      && \"$TERM\" != \"dumb\" && \"${SHLVL:-1}\" -le 1 && ! -e \"${XDG_CONFIG_HOME:-$HOME/.config}/platinum/hook-off\" ]]; then",
         "  __PTXP_HOOK=1",
+        &scope,
+        "  if [[ -n \"$__ptxp_in\" ]]; then",
         &find,
         "  if [[ \"$__ptxp\" == ptxp || -x \"$__ptxp\" ]]; then",
+        // Ctrl-C while it connects ends ptxp only: without the trap the shell
+        // took the SIGINT too and stopped reading this rc, so the window was
+        // local but without the user's own init (PATH, plugins). A handler,
+        // not an ignore: ptxp gets SIGINT's default back at exec.
+        "    trap : INT",
+        // The terminal as it was before ptxp, put back after it whatever
+        // ended it (even SIGKILL): this rc and the prompt never run on a
+        // raw terminal. Killed by a signal: also every mode a box program
+        // may have left on (mouse, kitty keys, the alternate screen).
+        "    __ptxp_tty=$(stty -g 2>/dev/null)",
         "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then",
         "      printf '\\033[2mback on this computer · ptxp attach returns to your box\\033[0m\\n'",
         "    else",
+        "      __ptxp_rc=$?",
+        "      [[ -n \"$__ptxp_tty\" ]] && stty \"$__ptxp_tty\" 2>/dev/null",
+        &format!("      (( __ptxp_rc > 128 )) && printf '{RESET_AFTER_KILL}'"),
         "      printf '\\033[2mptxp: staying local\\033[0m\\n'",
         "    fi",
+        "    [[ -n \"$__ptxp_tty\" ]] && stty \"$__ptxp_tty\" 2>/dev/null",
+        "    trap - INT",
         "  fi",
-        "  unset __ptxp",
+        "  fi",
+        "  unset __ptxp __ptxp_in __ptxp_f __ptxp_r __ptxp_k __ptxp_v __ptxp_tty __ptxp_rc",
         "fi",
         END,
     ]
@@ -264,11 +308,18 @@ pub fn hook_exe(home: &Path) -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok())
 }
 
-/// [`install_in`] on `$HOME` and `$SHELL`.
+/// [`install_in`] on `$HOME` and `$SHELL`. An install from before scoping
+/// is migrated first ([`migrate`]; call it yourself for its line); a fresh
+/// one gets `[hook] paths = []`: configured, firing nowhere.
 pub fn install() -> io::Result<Vec<PathBuf>> {
     let home = ptxp_api::paths::home();
+    let _ = migrate();
     let exe = hook_exe(&home);
-    install_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref(), env_zdotdir(&home).as_deref())
+    let files = install_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref(), env_zdotdir(&home).as_deref())?;
+    if !scope().configured {
+        scope::write_at(&scope_toml(), &scope_file(), &home, &[])?;
+    }
+    Ok(files)
 }
 
 /// An installed block that is not this build's (an older one: at the end
@@ -287,18 +338,65 @@ pub fn needs_update_at(home: &Path, shell_env: &str, exe: Option<&Path>, zdotdir
     stale_here || stale_elsewhere
 }
 
-/// [`install`] again when [`needs_update`], keeping `hook off` as it was.
-/// The files rewritten (empty: nothing to do).
+/// [`install`] again when [`needs_update`] (the switch kept), and
+/// `hook-paths` brought to ptxp.toml. The files rewritten (empty: nothing
+/// to do).
 pub fn refresh() -> io::Result<Vec<PathBuf>> {
+    let home = ptxp_api::paths::home();
+    let _ = scope::sync_at(&scope_toml(), &scope_file(), &home);
     if !needs_update() {
         return Ok(Vec::new());
     }
-    let off = ptxp_api::paths::hook_off().exists();
-    let files = install()?;
-    if off {
-        set_enabled(false)?;
+    install()
+}
+
+/// `~/.config/platinum/ptxp.toml`, where `[hook] paths` lives.
+pub fn scope_toml() -> PathBuf {
+    ptxp_api::paths::config_dir().join("ptxp.toml")
+}
+/// `~/.config/platinum/hook-paths`, what the block reads.
+pub fn scope_file() -> PathBuf {
+    ptxp_api::paths::config_dir().join(scope::FILE)
+}
+/// `[hook] paths` of this computer.
+pub fn scope() -> scope::Scope {
+    scope::read_at(&scope_toml())
+}
+
+/// What [`migrate`] did to an install from before scoping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migrated {
+    /// It opened every window on the box; now it opens none until a folder is added.
+    WasGlobal,
+    /// It was off; it stays off, now with an (empty) folder list.
+    WasOff,
+}
+
+/// An install from before scoping (a block, no `[hook]` in ptxp.toml) made
+/// path-scoped: `[hook] paths = []`, so no window opens on the box until a
+/// folder is added (onboarding and `ptxp move` add theirs). There is no
+/// local record of which folders moved before this build (the home's
+/// manifest names only box paths), so nothing is guessed. Once only: the
+/// table then exists. None: nothing to do.
+pub fn migrate() -> io::Result<Option<Migrated>> {
+    let home = ptxp_api::paths::home();
+    migrate_at(&scope_toml(), &scope_file(), &home, state())
+}
+
+pub fn migrate_at(toml_path: &Path, compiled: &Path, home: &Path, state: HookState) -> io::Result<Option<Migrated>> {
+    if state == HookState::Absent || scope::read_at(toml_path).configured {
+        return Ok(None);
     }
-    Ok(files)
+    scope::write_at(toml_path, compiled, home, &[])?;
+    Ok(Some(if state == HookState::On { Migrated::WasGlobal } else { Migrated::WasOff }))
+}
+
+/// The one line a migration says.
+pub fn migrated_line(m: Migrated) -> &'static str {
+    match m {
+        Migrated::WasGlobal => "the shell hook now opens your computer on Platinum only in folders you choose, no longer in every new window: ptxp hook add <folder>",
+        Migrated::WasOff => "the shell hook (off) now works per folder: ptxp hook add <folder>, then ptxp hook on",
+    }
 }
 pub fn uninstall() -> io::Result<Vec<PathBuf>> {
     let home = ptxp_api::paths::home();
@@ -365,7 +463,9 @@ fn install_at(home: &Path, shell_env: &str, off: &Path, exe: Option<&Path>, zdot
             }
         }
     }
-    set_enabled_at(off, true)?;
+    // The switch stays as it was: `ptxp hook on|off` own it, and with no
+    // paths the block fires nowhere anyway.
+    let _ = off;
     Ok(done)
 }
 
@@ -382,7 +482,11 @@ fn state_at(home: &Path, shell_env: &str, off: &Path, zdotdir: Option<&Path>) ->
 
 fn read_opt(p: &Path) -> io::Result<Option<String>> {
     match fs::read(p) {
-        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+        // Bytes that are not UTF-8 (a Latin-1 comment, a binary blob) would
+        // come back as U+FFFD: such a file is the user's, never rewritten.
+        Ok(b) => String::from_utf8(b).map(Some).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{} is not UTF-8 text, so ptxp does not edit it (save it as UTF-8, then: ptxp hook on)", p.display()))
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -403,14 +507,24 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let dir = target.parent().unwrap_or(Path::new("."));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.ptxp-{}", std::process::id()));
-    fs::write(&tmp, text)?;
-    if let Ok(m) = fs::metadata(&target) {
-        let _ = fs::set_permissions(&tmp, m.permissions());
-    }
-    fs::rename(&tmp, &target).inspect_err(|_| {
+    let r = (|| {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        if let Ok(m) = fs::metadata(&target) {
+            let _ = f.set_permissions(m.permissions());
+        }
+        f.sync_all()?;
+        fs::rename(&tmp, &target)
+    })();
+    // A full disk or a read-only folder: no `.zshrc.ptxp-<pid>` left in ~.
+    if r.is_err() {
         let _ = fs::remove_file(&tmp);
-    })
+    }
+    r
 }
+
+pub mod scope;
 
 #[cfg(test)]
 mod tests;

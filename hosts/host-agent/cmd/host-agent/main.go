@@ -896,6 +896,7 @@ func main() {
 			// L2 does anything from here is entirely the control plane's
 			// per-heartbeat call, not this host's boot-time wiring.
 			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
+				SeedTemplateRoot:  filepath.Join(dataRoot, "templates"),
 				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
@@ -1181,6 +1182,14 @@ func main() {
 	// Every CH this agent owns runs with a high open-file limit, adopted ones
 	// included, and one close to its limit anyway is reported (ch_nofile.go).
 	go func() { defer guard("chFDGuard"); chFDGuardLoop() }()
+	// A CH from before this start that never finished exiting is reported, never
+	// touched (ch_stuck_exit.go). After recoverRunningVMs, so owned VMs are known.
+	go func() {
+		defer guard("chStuckExitScan")
+		if n := scanStuckCHAtStart(agentOwnsSandbox, 60*time.Second); n > 0 {
+			log.Printf("[ch-stuck] %d cloud-hypervisor process(es) from before this start are stuck exiting; reported, not touched", n)
+		}
+	}()
 	go func() {
 		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
@@ -1789,6 +1798,11 @@ func heartbeatLoop(ctx context.Context) {
 		// soon as its VMM is gone; /start relocates or refuses a listed box
 		// instead of sending it a start this host can never complete.
 		body["wedgedSandboxes"] = wedgedSandboxIDs()
+		// Every CH that has not finished exiting a minute after it was killed
+		// (ch_stuck_exit.go), with what it waits on. Only when there is one.
+		if stuck := chStuckExitsReport(); len(stuck) > 0 && !chStuckExitsRefused.Load() {
+			body["chStuckExits"] = stuck
+		}
 		// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 		// scheduler handed out; this is what the filesystem actually reports
 		// after templates, CAS chunks and guest writes. Omitted entirely when
@@ -1818,6 +1832,14 @@ func heartbeatLoop(ctx context.Context) {
 		// field existed populates hosts.metadata.cpuModel on its next tick.
 		if hostCpuModel != "" {
 			body["cpuModel"] = hostCpuModel
+		}
+		// What a memory snapshot taken here needs from its restore host, and
+		// the kernel that decides it (cpu_features.go). Omitted when unknown.
+		if f := hostCPUFeatures(); len(f) > 0 {
+			body["cpuFeatures"] = f
+		}
+		if rel := hostKernelRelease(); rel != "" {
+			body["kernelRelease"] = rel
 		}
 		// Whether this host's CH skips snapshot holes on prefault (see
 		// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
@@ -2057,6 +2079,8 @@ func heartbeatLoop(ctx context.Context) {
 					// Liveness via ping (universal across agent versions); disk via
 					// disk_stats (best-effort — older baked agents lack the op).
 					alive, d, runtimeReady, runtimeReason := guestProbe(id)
+					// What a stop of this box reads to tell a hung guest (guest_liveness.go).
+					noteGuestProbe(id, alive)
 					if alive {
 						markBootReady(id) // a live box is permanently watchdog-exempt
 					}
@@ -2202,7 +2226,7 @@ func heartbeatLoop(ctx context.Context) {
 		if buildMs > 10_000 {
 			log.Printf("[host-agent] WARN heartbeat took %dms to build (tick %d): a probe is stalling the beat", buildMs, tick)
 		}
-		if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+		if err := postHeartbeat(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 			// A silently dropped heartbeat is indistinguishable from a
 			// healthy agent: the loop keeps ticking, the process keeps
 			// logging everything else, and the only symptom is the host
@@ -2871,6 +2895,19 @@ func handle(ctx context.Context, c hostCommand) {
 			Scratch *scratchSpec `json:"scratch,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// A redelivered create (agent restart, or past inflightCmds' grace)
+		// for a sandbox already running here reports it, and builds nothing
+		// over it: see create_admit.go.
+		admission := admitCreate(p.SandboxID)
+		defer admission.release()
+		if admission.verdict == createTracked {
+			result, stateUpdate, errMsg = trackedCreateOutcome(p.SandboxID, admission)
+			break
+		}
+		if admission.verdict == createRefused {
+			errMsg = "sandbox.create refused: " + admission.reason
+			break
+		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
@@ -3611,10 +3648,37 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string    `json:"sandboxId"`
 			S3Key     string    `json:"s3Key,omitempty"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+			// The box's shape, for a DISK-ONLY restore (unarchive_disk_only.go)
+			// whose archived stop-meta predates cpu/ram_mb/cid: its cold boot
+			// needs them. Absent on an older CP, which never sends disk-only refs.
+			Cpu      int    `json:"cpu,omitempty"`
+			RamMb    int    `json:"ramMb,omitempty"`
+			VsockCid uint32 `json:"vsockCid,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// A DISK-ONLY generation: the control plane dropped this archive's
+			// guest-RAM image (flags.archive_drop_memory). Materialize the rootfs
+			// and the stop metadata over the CAS, as a disk-only stop; the start
+			// that follows cold-boots it. Same shared CAS path, same staged
+			// publication, same tarball fallback on any refusal.
+			if unarchiveRefsMode(p.SnapRefs) == unarchiveFromDiskOnly {
+				refs := *p.SnapRefs
+				refs.coldBoot = diskOnlyShape{Cpu: p.Cpu, RamMb: p.RamMb, Cid: p.VsockCid}
+				if verr := validateDiskOnlyResumeRefsEnvelope(p.SandboxID, refs); verr != nil {
+					log.Printf("[host-agent] sandbox %s unarchive: disk-only refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
+				} else {
+					fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseUnarchive}), 30*time.Minute)
+					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, refs, true, true, false)
+					fcancel()
+					if derr == nil {
+						log.Printf("[host-agent] sandbox %s unarchived DISK-ONLY from snap_refs generation %s (memory image dropped; the start cold-boots the disk)", p.SandboxID, refs.Generation)
+						return nil
+					}
+					log.Printf("[host-agent] sandbox %s disk-only unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
+				}
+			}
 			// PREFER THE CAS. The refs point at the same stop-snap the tarball
 			// carries — rootfs, guest RAM, and the sidecar that holds
 			// stop-meta.json — except deduplicated against every other sandbox
@@ -3642,7 +3706,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// asking for another deadlocks the host as soon as two unarchives
 			// overlap (gate capacity 2), and every create, resume fetch and
 			// unarchive queued behind them waits forever (prod 2026-09-26).
-			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+			if unarchiveRefsMode(p.SnapRefs) == unarchiveFromFullRefs {
 				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
 					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
 				} else {
@@ -4595,9 +4659,14 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string `json:"sandboxId"`
 			Runtime   string `json:"runtime,omitempty"`
+			// GuestHung: the control plane says the guest is not answering (a heal
+			// or a restart of such a box). The stop then never waits on the guest
+			// (guest_liveness.go).
+			GuestHung bool `json:"guestHung,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
+		noteStopGuestHung(p.SandboxID, p.GuestHung)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
@@ -4609,7 +4678,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if rootVol {
 			stop = func() error { return stopRootVolume(p.SandboxID) }
 		}
-		if err := stop(); err != nil {
+		stopErr := stop()
+		// The hint was for this stop only, whichever path it took.
+		noteStopGuestHung(p.SandboxID, false)
+		if err := stopErr; err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
 				// success. Report 'stopped' (the desired end state) and DON'T fail the
@@ -4652,7 +4724,9 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			// Whether this stop saved memory or downgraded to disk-only, so the
 			// stop's own answer says it rather than the next start (stop_memory.go).
-			if r := stopCompletionResult(p.SandboxID, rootVol); r != nil {
+			// And how it stopped: stopPath, and saved (crash_consistent when the
+			// guest did not answer and CH was killed before the commit).
+			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID)); r != nil {
 				result = r
 			}
 		}
@@ -5372,9 +5446,6 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg = "unknown op: " + c.Op
 	}
 
-	if errMsg == "" {
-		result = volBootResult(c.Op, result, stateUpdate)
-	}
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
@@ -5477,6 +5548,11 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		time.Sleep(backoff)
+	}
+	// The guest's caps go out after the completion, never in front of it
+	// (volBootCapsAfterComplete).
+	if status == "done" {
+		go volBootCapsAfterComplete(c.Op, c.ID, stateUpdate)
 	}
 	if cerr == nil {
 		delivered()
@@ -7296,7 +7372,9 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	markAdoptedUnhydrated(sandboxID)
 	trackVM(sandboxID, v)
+	rehydrateAdoptedVM(sandboxID)
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
 		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
@@ -7320,6 +7398,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
 	forgetPlatformAgentState(sandboxID)
+	forgetGuestLiveness(sandboxID)
 	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]

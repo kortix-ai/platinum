@@ -17,6 +17,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
+import { newCommitId, newMountId, newVolumeId } from './vol/paths';
 import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced, trackGuestDiskFull } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -716,6 +717,66 @@ dbTest('sandboxes the platform never backs up are not counted as unprotected', a
     await staleSbx(f, { ageMin: old, set: 'deleted_at = now()' });
     expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
   } finally {
+    await dropFixture(f);
+  }
+});
+
+/** A volume mounted on `sandboxId` at `path`, as the vold attach writes it. */
+async function volumeMount(f: { orgId: string; hostId: string }, sandboxId: string, path: string): Promise<{ volumeId: string; mountId: string }> {
+  const volumeId = newVolumeId();
+  const head = newCommitId();
+  const mountId = newMountId();
+  const sha = (c: string) => c.repeat(64);
+  await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+              gateway_host_id, vol_format, commit_seq, mount_path, attached_to)
+            VALUES (${volumeId}, ${f.orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * 1024 ** 3}, ${'f'.repeat(64)},
+                    ${f.hostId}, 1, 1, ${path}, ${sandboxId})`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+            VALUES (${head}, ${volumeId}, ${f.orgId}, 1, true, 'init', 'system', ${sha('a')}, ${sha('b')}, ${10 * 1024 ** 3}, true)`;
+  await pg!`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volumeId}`;
+  await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state, base_commit_id, mounted_commit_id)
+            VALUES (${mountId}, ${volumeId}, ${f.orgId}, ${sandboxId}, ${f.hostId}, ${path}, 'mounted', ${head}, ${head})`;
+  return { volumeId, mountId };
+}
+
+async function dropVolumes(orgId: string): Promise<void> {
+  await pg!`DELETE FROM volume_mounts WHERE org_id = ${orgId}`;
+  await pg!`UPDATE volumes SET head_commit_id = NULL WHERE org_id = ${orgId}`;
+  await pg!`DELETE FROM volume_commits WHERE org_id = ${orgId}`;
+  await pg!`DELETE FROM volumes WHERE org_id = ${orgId}`;
+}
+
+dbTest('a sandbox whose root disk is a live volume is not counted as unprotected', async () => {
+  // claimDueBackups never backs one up: its root volume commits continuously
+  // and is the off-host copy. Prod 2026-11-05: the only "stale" sandbox was
+  // one, paging hourly, and its detail query read all 27,569 of its commands
+  // every 2 minutes. The guard is the scheduler's own clause: a LIVE mount at
+  // '/'. A data volume elsewhere does not protect the rootfs, and a root mount
+  // that has been unmounted no longer does either.
+  const f = await backupFixture();
+  const old = Math.round(4.81 * 24 * 60);
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+
+    const rootBox = await staleSbx(f, { ageMin: old, never: true });
+    const root = await volumeMount(f, rootBox, '/');
+    let g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before);
+    expect(g.staleBackupDetail).not.toContain(rootBox);
+
+    const dataBox = await staleSbx(f, { ageMin: old, never: true });
+    await volumeMount(f, dataBox, '/work');
+    g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(before + 1);
+    expect(g.staleBackupDetail).toContain(dataBox);
+
+    await pg!`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${root.mountId}`;
+    g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(before + 2);
+    expect(g.staleBackupDetail).toContain(rootBox);
+  } finally {
+    await dropVolumes(f.orgId);
     await dropFixture(f);
   }
 });

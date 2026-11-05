@@ -52,8 +52,14 @@ export const DEFAULT_TAG = 'mcp_default';
 export const EPHEMERAL_ARCHIVE_DAYS = 7;
 export const EPHEMERAL_DELETE_DAYS = 30;
 
-/** States a default box can be reused from (running now, or resumable). */
-const REUSABLE = new Set(['running', 'starting', 'resuming', 'restoring', 'unarchiving', 'stopped', 'archived']);
+/** States a default box can be reused from: running now, resumable, or in
+ *  flight toward one of those. A box mid-transition (provisioning, stopping,
+ *  archiving, migrating...) is still THE default box; skipping it would
+ *  create a second, billed one beside it. Only failed/lost/deleted are out. */
+const REUSABLE = new Set([
+  'running', 'pending', 'provisioning', 'starting', 'resuming', 'restoring', 'migrating', 'unarchiving',
+  'stopping', 'stopped', 'archiving', 'archived',
+]);
 
 /** Will this discovered box ever go away on its own?
  *

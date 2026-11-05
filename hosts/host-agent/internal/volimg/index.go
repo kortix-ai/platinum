@@ -68,6 +68,8 @@ func LoadIndex(ctx context.Context, st BlockStore, org, volumeID string, ref Com
 type countLRU[V any] struct {
 	mu    sync.Mutex
 	max   int
+	used  int
+	weigh func(V) int // an item's share of max (nil: 1)
 	ll    *list.List
 	items map[string]*list.Element
 }
@@ -75,10 +77,19 @@ type countLRU[V any] struct {
 type countItem[V any] struct {
 	k string
 	v V
+	w int
 }
 
 func newCountLRU[V any](n int) *countLRU[V] {
 	return &countLRU[V]{max: n, ll: list.New(), items: map[string]*list.Element{}}
+}
+
+// newWeightedLRU is a countLRU whose items count weigh(v) (at least 1)
+// against n, for items whose sizes differ by orders of magnitude.
+func newWeightedLRU[V any](n int, weigh func(V) int) *countLRU[V] {
+	c := newCountLRU[V](n)
+	c.weigh = weigh
+	return c
 }
 
 func (c *countLRU[V]) get(k string) (V, bool) {
@@ -96,6 +107,7 @@ func (c *countLRU[V]) del(k string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.items[k]; ok {
+		c.used -= e.Value.(countItem[V]).w
 		c.ll.Remove(e)
 		delete(c.items, k)
 	}
@@ -108,11 +120,19 @@ func (c *countLRU[V]) put(k string, v V) {
 		c.ll.MoveToFront(e)
 		return
 	}
-	c.items[k] = c.ll.PushFront(countItem[V]{k, v})
-	for c.ll.Len() > c.max {
+	w := 1
+	if c.weigh != nil {
+		w = max(c.weigh(v), 1)
+	}
+	c.items[k] = c.ll.PushFront(countItem[V]{k, v, w})
+	c.used += w
+	// The newest item stays, however heavy.
+	for c.used > c.max && c.ll.Len() > 1 {
 		e := c.ll.Back()
+		it := e.Value.(countItem[V])
+		c.used -= it.w
 		c.ll.Remove(e)
-		delete(c.items, e.Value.(countItem[V]).k)
+		delete(c.items, it.k)
 	}
 }
 
@@ -324,6 +344,49 @@ func (x *Index) children(ctx context.Context, dir, after string, limit int, befo
 			return out, nil
 		}
 	}
+}
+
+// childPages lists the pages a listing of dir's children (children) is
+// likely to read, ascending. A listing seeks past each child's subtree, so it
+// reads the page the dir starts in, the pages direct children are in, and the
+// two pages around each subtree's end; a page that starts and ends inside one
+// child's subtree, with the pages on both sides in it too, is never read.
+// Page first keys are all it takes, so the plan costs no read. It is a hint
+// for a read-ahead: a page it misses the listing reads itself.
+func (x *Index) childPages(dir string) []int {
+	first := x.pageOf(childPrefix(dir))
+	if first < 0 {
+		return nil
+	}
+	prefix := childPrefix(dir)
+	pages := x.Root.Pages
+	// below names the child whose subtree key is in, "" for the dir's direct
+	// children and for keys outside the dir.
+	below := func(key string) string {
+		if !strings.HasPrefix(key, prefix) {
+			return ""
+		}
+		rest := key[len(prefix):]
+		if k := strings.IndexByte(rest, '/'); k >= 0 {
+			return rest[:k]
+		}
+		return ""
+	}
+	var out []int
+	for p := first; p < len(pages); p++ {
+		key := pages[p].FirstKey
+		if p > first && key > prefix && !strings.HasPrefix(key, prefix) {
+			// The page after the dir's last: the listing reads it to see
+			// where the dir ends.
+			out = append(out, p)
+			break
+		}
+		if c := below(key); c != "" && p > first && p+1 < len(pages) && below(pages[p-1].FirstKey) == c && below(pages[p+1].FirstKey) == c {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // Walk visits dir itself (when present) and every descendant in path order.

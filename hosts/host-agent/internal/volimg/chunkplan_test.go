@@ -229,6 +229,10 @@ type synthCommit struct {
 	reported func(wait func() int)
 	// ctx is the write's context (nil: Background).
 	ctx context.Context
+	// pendingWait: ChunkedWrite.PendingWait (0: 2 s).
+	pendingWait time.Duration
+	// splitSpans: ChunkPlanIn.SplitSpans.
+	splitSpans int64
 }
 
 func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*synthFile) {
@@ -261,11 +265,15 @@ func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*syn
 		files = append(files, s.extents(f))
 	}
 	base := c.shas
+	pendingWait := c.pendingWait
+	if pendingWait == 0 {
+		pendingWait = 2 * time.Second
+	}
 	res, err := WriteChunked(ctx, ChunkedWrite{
 		Org: c.org, VolumeID: "vol", Upload: fmt.Sprintf("vc_%d_%p", c.n, c), Store: c.st, Catalog: c.cat, Shas: newShas,
-		PendingWait: 2 * time.Second, Logf: testLogf(c.t), Reported: c.reported,
+		PendingWait: pendingWait, Logf: testLogf(c.t), Reported: c.reported,
 		Plan: ChunkPlanIn{
-			Blocks: plan, CDC: c.cdc,
+			Blocks: plan, CDC: c.cdc, SplitSpans: c.splitSpans,
 			Read:  func(off int64, p []byte) error { copy(p, s.img[off:]); return nil },
 			Dirty: func(u int64) bool { return dirty[u] },
 			Base: func(blk int64) (*Recipe, error) {
@@ -425,7 +433,12 @@ func TestChunkedConcurrentWritersShareChunks(t *testing.T) {
 			for _, i := range order {
 				changed = append(changed, s.newFile(data[i], dirty))
 			}
-			c := &synthCommit{t: t, st: st, cat: cat, org: "org", shas: map[int64]SHA{},
+			// The wait for another writer's chunks ends when its report
+			// lands (polled every pendingPollEvery), so a generous bound
+			// costs nothing here. The owner stores its pack before it waits
+			// on anything itself, so it always reports; on a loaded runner
+			// with -race its plan alone can outlast a few seconds.
+			c := &synthCommit{t: t, st: st, cat: cat, org: "org", shas: map[int64]SHA{}, pendingWait: 5 * time.Minute,
 				fail: func(f string, a ...any) { t.Errorf(f, a...); runtime.Goexit() }}
 			c.commit(s, dirty, changed)
 			results[w] = c.lastRes

@@ -24,7 +24,7 @@ pub use reqwest::Method;
 pub use serde_json::Value;
 
 pub use client::{pinnable_origin, renew_pools, Call, Client, Ctx};
-pub use error::{ApiError, CliError, Reported};
+pub use error::{ApiError, CliError, Problem, Reported};
 
 pub mod auth;
 pub mod billing;
@@ -40,6 +40,7 @@ pub mod primary;
 pub mod renamed;
 pub mod root_disk;
 pub mod sandbox;
+pub mod state;
 pub mod util;
 pub mod volumes;
 pub mod wake;

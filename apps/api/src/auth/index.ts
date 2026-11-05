@@ -9,6 +9,7 @@
 // No external SaaS dependency — the Better-Auth.com dashboard is OPTIONAL
 // (it's an analytics overlay; the library runs fully standalone).
 
+import { configuredTrustedOrigins } from '../publicUrl';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer, jwt } from 'better-auth/plugins';
@@ -28,6 +29,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
 import { authCacheKey } from '../authCache';
+import { cookieCacheGuard } from './cookieCacheGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
@@ -103,6 +105,8 @@ export const TRUSTED_ORIGINS = [
   'http://localhost:5173',
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
 ];
+// A self-hosted control plane's own app and API origins, when not already listed.
+TRUSTED_ORIGINS.push(...configuredTrustedOrigins(TRUSTED_ORIGINS));
 
 // Verification-link lifetime. Better Auth defaults to 1h, which is short for a
 // link a person clicks out of their inbox the next morning. The token is a
@@ -1178,6 +1182,11 @@ export const auth = betterAuth({
     // CLIs can authenticate without browser cookies. Falls through to our
     // legacy pt_live_* API-key path for programmatic clients.
     bearer(),
+    // Every endpoint but /get-session acts on the DATABASE session, not on the
+    // PT_BAUTH_SECRET-signed cookie cache (cookieCacheGuard.ts). LAST on
+    // purpose: plugin before-hooks run in this order, and it must not run
+    // ahead of bearer's Cookie rewrite.
+    cookieCacheGuard(),
   ],
 });
 

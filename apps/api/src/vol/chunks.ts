@@ -56,8 +56,10 @@
 import { and, eq, inArray, lt, sql as dsql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { pipelinedTransaction } from '../db/pipeline';
 import { volumeChunks } from '../db/schema';
 import { ChunkFilters } from './chunkFilter';
+import { fileSnapshotStore } from './chunkFilterStore';
 
 const HEX = /^[0-9a-f]{64}$/;
 /** volimg.MaxChunkRaw, and the frame bounds of volimg.ChunkRef.validate. */
@@ -122,7 +124,7 @@ const isTimeout = (e: unknown) => {
  * so the upload's next calls answer at once (`spendAll: false`: only the
  * time it took).
  */
-async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean } = {}): Promise<T> {
+async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send: (queries: any[]) => Promise<any[]>) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean } = {}): Promise<T> {
   const t0 = Date.now();
   const left = catalogBudgetLeft(upload, t0);
   if (left <= 0) return fallback;
@@ -130,13 +132,14 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Pr
   const s = spendOf(upload, t0);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<'late'>((res) => { timer = setTimeout(() => res('late'), callMs + (opts.slackMs ?? 1_000)); });
-  const work = db.transaction(async (tx) => {
-    // The SET is started first (.then) and the call's statements are
-    // pipelined behind it: the server runs it before them, so they run under
-    // the timeout, without a round trip of its own.
-    const set = tx.execute(dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`).then(() => undefined);
-    return (await Promise.all([set, run(tx)]))[1];
-  });
+  const set = dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`;
+  // BEGIN, the SET and the call's statements, and COMMIT, go in one round
+  // trip: the server runs the SET before the statements, so they run under the
+  // timeout. A statement that times out fails the transaction: the COMMIT
+  // behind it never commits anything, and pipelinedTransaction rolls the
+  // transaction back and frees the connection (db/pipeline.ts).
+  const work = pipelinedTransaction(db, (tx) =>
+    run(tx, async (queries) => (await tx.send([set, ...queries], { commit: true })).slice(1)));
   // The work may still settle after the race is lost; it is bounded by its
   // statement_timeout and rolls back on it.
   work.catch(() => {});
@@ -155,6 +158,47 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Pr
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * The host a catalog call comes from, and the volume it names: with `serves`,
+ * the call checks inside its own statements that the host may ask (it mounts
+ * the volume, holds a node replica of it or is its gateway, and the volume is
+ * format 2) instead of in a round trip ahead of them. The volume's org is the
+ * caller's `orgId`, which the statements also hold to: a volume of another org
+ * is not served.
+ */
+export type ChunkServes = { hostId: string; volumeId: string };
+/** Why a host may not ask: the volume is gone, it neither mounts nor gateways it, it is format 1, or its org is not the one the caller expected. */
+export class ChunkRefused extends Error {
+  constructor(readonly why: 'missing' | 'denied' | 'format' | 'stale') { super(`chunk catalog refused: ${why}`); }
+}
+
+const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (
+  SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId} AND COALESCE(v.vol_format, 1) >= 2
+     AND (v.gateway_host_id = ${s.hostId}
+          OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId} AND m.unmounted_at IS NULL)
+          OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL)))`;
+
+/** What judgeServed decides from: the volume row, if any, and how this host stands to it. */
+const standingSql = (s: ChunkServes) => dsql`SELECT v.org_id AS org, COALESCE(v.vol_format, 1)::int AS format,
+  (v.gateway_host_id = ${s.hostId}
+   OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId} AND m.unmounted_at IS NULL)
+   OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL)) AS served
+  FROM volumes v WHERE v.id = ${s.volumeId}`;
+
+/** Throws ChunkRefused unless the standing row says this host may ask of this org's volume. */
+function judgeServed(orgId: string, rows: Array<{ org: string; format: number; served: boolean }>): void {
+  const r = rows[0];
+  if (!r) throw new ChunkRefused('missing');
+  if (!r.served) throw new ChunkRefused('denied');
+  if (r.format < 2) throw new ChunkRefused('format');
+  if (r.org !== orgId) throw new ChunkRefused('stale');
+}
+
+/** The check on its own, for a call that has no statement of its own to carry it. */
+async function assertServed(orgId: string, s: ChunkServes): Promise<void> {
+  judgeServed(orgId, await db.execute(standingSql(s)) as unknown as Array<{ org: string; format: number; served: boolean }>);
 }
 
 export const ChunkClaimBody = z.object({
@@ -204,6 +248,11 @@ function refOf(r: Row): ChunkRef | null {
 /** A text[] literal whose elements are quoted, so an org id with a comma or brace is one element. */
 const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
 const ctl = async () => (await import('../db/client')).sqlControl;
+// The snapshot a restart starts from (vol/chunkFilter.ts): the unit's
+// StateDirectory (systemd sets STATE_DIRECTORY, shared by blue and green), or
+// PT_CHUNK_FILTER_DIR. Neither (tests, a laptop): no snapshot, every start
+// reads the table as before.
+const snapshotDir = process.env.PT_CHUNK_FILTER_DIR || process.env.STATE_DIRECTORY?.split(':')[0] || '';
 export const chunkFilter = new ChunkFilters({
   async pages() {
     const sqlControl = await ctl();
@@ -218,13 +267,27 @@ export const chunkFilter = new ChunkFilters({
        WHERE ctid >= ${`(${from},0)`}::tid AND ctid < ${`(${to},0)`}::tid
          AND org_id = ANY(${textArray(orgIds)}::text[])`;
   },
-});
+}, { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '') : null });
 
 /** Catalog calls counted since the last catalog line. */
 const tally = {
   claims: 0, chunks: 0, probed: 0, stored: 0, pending: 0, unfiltered: 0, unanswered: 0,
-  reports: 0, refs: 0, recorded: 0, already: 0, unrecorded: 0, since: Date.now(),
+  reports: 0, refs: 0, recorded: 0, already: 0, unrecorded: 0,
+  hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0, since: Date.now(),
 };
+
+/**
+ * The age bucket of a catalog hit: how long ago the stored row it found was
+ * recorded. The catalog is ~30 M rows (prod 2026-11-05), almost all of them
+ * under ten days old, and a row costs ~440 bytes on each of the database's
+ * three nodes for as long as it lives. Whether rows of old packs can be
+ * dropped (a hint lost: a re-upload, never data) depends on how many hits old
+ * rows still earn, which this measures from the rows claims already read.
+ */
+export function hitAgeBucket(ageMs: number): 'hit1d' | 'hit3d' | 'hit7d' | 'hit14d' | 'hitOld' {
+  const d = ageMs / 86_400_000;
+  return d < 1 ? 'hit1d' : d < 3 ? 'hit3d' : d < 7 ? 'hit7d' : d < 14 ? 'hit14d' : 'hitOld';
+}
 const TALLY_EVERY_MS = 60_000;
 
 /**
@@ -241,7 +304,8 @@ function count(add: Partial<Omit<typeof tally, 'since'>>): void {
   const t = tally;
   console.log(`[vol] catalog: ${t.claims} claims of ${t.chunks} chunks in ${Math.round((now - t.since) / 1000)}s: ` +
     `${t.probed} looked up, ${t.stored} stored, ${t.pending} pending; ${t.unfiltered} claims before the filter was read, ${t.unanswered} out of budget or time; ` +
-    `${t.reports} reports of ${t.refs} chunks: ${t.recorded} recorded, ${t.already} already stored, ${t.unrecorded} out of budget or time`);
+    `${t.reports} reports of ${t.refs} chunks: ${t.recorded} recorded, ${t.already} already stored, ${t.unrecorded} out of budget or time; ` +
+    `stored hits by row age <1d/1-3d/3-7d/7-14d/14d+: ${t.hit1d}/${t.hit3d}/${t.hit7d}/${t.hit14d}/${t.hitOld}`);
   for (const k of Object.keys(t) as Array<keyof typeof t>) t[k] = 0;
   t.since = now;
 }
@@ -252,7 +316,8 @@ function count(add: Partial<Omit<typeof tally, 'since'>>): void {
  * (all of them until it is read); the rest are new, so mine. Nothing is
  * written but the gone rows' delete.
  */
-export async function claimChunks(orgId: string, upload: string, chunks: Array<{ sha: string; raw: number }>, gone: string[], opts: { callMs?: number } = {}): Promise<ChunkAnswer[]> {
+export async function claimChunks(orgId: string, upload: string, chunks: Array<{ sha: string; raw: number }>, gone: string[], opts: { callMs?: number; serves?: ChunkServes } = {}): Promise<ChunkAnswer[]> {
+  const serves = opts.serves;
   const goneSet = [...new Set(gone)];
   if (!chunks.length && !goneSet.length) return [];
   const byS = new Map<string, number>();
@@ -263,18 +328,26 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   const stale = Date.now() - PENDING_TAKEOVER_MS;
   // Out of budget (or out of time): nothing is answered, so every chunk is
   // the writer's to store. A hint lost, never data.
-  const got = !goneSet.length && !probe.length ? { rows: [], dropped: [] } : await withinBudget<{ rows: Row[]; dropped: string[] } | null>(upload, null, async (tx) => {
-    let dropped: string[] = [];
+  if (serves && !goneSet.length && !probe.length) await assertServed(orgId, serves); // no statement to carry the check
+  const got = !goneSet.length && !probe.length ? { rows: [], dropped: [] } : await withinBudget<{ rows: Row[]; dropped: string[] } | null>(upload, null, async (tx, send) => {
+    // The delete, then the lookup behind it, in one batch.
+    // The standing of the host first, then the statements it guards.
+    const served = serves ? [servedSql(orgId, serves)] : [];
+    const queries: any[] = serves ? [standingSql(serves)] : [];
     if (goneSet.length) {
-      dropped = (await tx.delete(volumeChunks)
-        .where(and(eq(volumeChunks.orgId, orgId), eq(volumeChunks.state, 'stored'), inArray(volumeChunks.packSha, goneSet)))
-        .returning({ sha: volumeChunks.sha })).map((r: { sha: string }) => r.sha);
+      queries.push(tx.delete(volumeChunks)
+        .where(and(eq(volumeChunks.orgId, orgId), eq(volumeChunks.state, 'stored'), inArray(volumeChunks.packSha, goneSet), ...served))
+        .returning({ sha: volumeChunks.sha }));
     }
-    if (!probe.length) return { rows: [], dropped };
-    return { rows: await tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, probe))), dropped };
+    if (probe.length) queries.push(tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, probe), ...served)));
+    const answers = await send(queries);
+    if (serves) judgeServed(orgId, answers.shift());
+    const dropped: string[] = goneSet.length ? answers.shift().map((r: { sha: string }) => r.sha) : [];
+    return { rows: probe.length ? answers[0] as Row[] : [], dropped };
   }, opts);
   const filtered = hits != null;
   if (!got) {
+    if (serves) await assertServed(orgId, serves); // out of time: no statement of it answered
     count({ claims: 1, chunks: shas.length, unfiltered: filtered ? 0 : 1, unanswered: 1 });
     return [];
   }
@@ -283,6 +356,7 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   const out: ChunkAnswer[] = [];
   let stored = 0, pending = 0;
   const now = Date.now();
+  const ages = { hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0 };
   const mine = (s: string) => {
     if (claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
     else out.push({ sha: s, state: 'mine' });
@@ -294,7 +368,12 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
     else if (ref) {
       // A stored row of another length is not this chunk: the writer stores
       // its own copy (left out = mine) and its report does not replace the row.
-      if (ref.raw === byS.get(s)) { out.push({ sha: s, state: 'stored', ref }); stored++; }
+      if (ref.raw === byS.get(s)) {
+        out.push({ sha: s, state: 'stored', ref });
+        stored++;
+        const at = r.createdAt instanceof Date ? r.createdAt.getTime() : Number.NaN;
+        if (Number.isFinite(at)) ages[hitAgeBucket(now - at)]++;
+      }
     } else if (r.state === 'pending' && r.owner !== upload && r.updatedAt.getTime() >= stale) {
       // Another upload claimed it under an earlier control plane and is
       // storing it now: the writer waits for its report.
@@ -306,7 +385,7 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
       mine(s);
     }
   }
-  count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1 });
+  count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1, ...ages });
   return out;
 }
 
@@ -359,8 +438,10 @@ const STORED_SLACK_MS = 250;
  * time charges the upload what it spent, not its whole budget: the next
  * report tries again. Reports spend their own budget, not the claims'.
  */
-export async function chunksStored(orgId: string, upload: string, refs: ChunkRef[], opts: { callMs?: number } = {}): Promise<number> {
+export async function chunksStored(orgId: string, upload: string, refs: ChunkRef[], opts: { callMs?: number; serves?: ChunkServes } = {}): Promise<number> {
+  const serves = opts.serves;
   if (!refs.length) return 0;
+  let judged = !serves;
   const byS = new Map<string, ChunkRef>();
   for (const r of refs) byS.set(r.sha, r);
   const list = [...byS.values()].sort((a, b) => (a.sha < b.sha ? -1 : 1));
@@ -371,19 +452,22 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
     const left = deadline - Date.now();
     if (left < 100) break;
     const arr = <K extends keyof ChunkRef>(k: K) => `{${part.map((r) => r[k]).join(',')}}`;
-    const n = await withinBudget<number | null>(`stored:${upload}`, null, async (tx) => {
-      const rows = await tx.execute(dsql`
+    const n = await withinBudget<number | null>(`stored:${upload}`, null, async (tx, send) => {
+      const answers = await send([...(serves ? [standingSql(serves)] : []), dsql`
         INSERT INTO volume_chunks AS c (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
         SELECT ${orgId}, s, 'stored', ${upload}, raw, pack, off, stored, fr, at, now()
           FROM unnest(${arr('sha')}::text[], ${arr('pack')}::text[], ${arr('off')}::bigint[], ${arr('stored')}::int[],
                       ${arr('frameRaw')}::int[], ${arr('at')}::int[], ${arr('raw')}::int[]) AS v(s, pack, off, stored, fr, at, raw)
+         ${serves ? dsql`WHERE ${servedSql(orgId, serves)}` : dsql``}
          ORDER BY s
         ON CONFLICT (org_id, sha) DO UPDATE
            SET state = 'stored', owner = EXCLUDED.owner, raw_len = EXCLUDED.raw_len, pack_sha = EXCLUDED.pack_sha,
                frame_off = EXCLUDED.frame_off, frame_stored = EXCLUDED.frame_stored, frame_raw = EXCLUDED.frame_raw,
                frame_at = EXCLUDED.frame_at, updated_at = now()
          WHERE c.state = 'pending'
-        RETURNING 1`);
+        RETURNING 1`]);
+      const rows = answers.pop();
+      if (serves) { judgeServed(orgId, answers[0]); judged = true; }
       return (rows as unknown as unknown[]).length;
     }, { callMs: left, slackMs: STORED_SLACK_MS, spendAll: false });
     if (n == null) break;
@@ -393,6 +477,7 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
     already += part.length - n;
     done += part.length;
   }
+  if (serves && !judged) await assertServed(orgId, serves); // out of time before a statement answered
   count({ reports: 1, refs: list.length, recorded, already, unrecorded: list.length - done });
   return recorded;
 }

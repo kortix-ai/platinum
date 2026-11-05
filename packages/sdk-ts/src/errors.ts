@@ -210,6 +210,17 @@ export class CommitFailedError extends ServerError {
   }
 }
 
+/** 503 `volume_locked`. A volume the create mounts was locked by another
+ *  operation past the lock timeout; nothing was created. Retry shortly. */
+export class VolumeLockedError extends ServerError {
+  readonly retryable = true;
+  constructor(status: number, body: unknown, message: string, code = 'volume_locked',
+              public readonly retryAfterSeconds?: number) {
+    super(status, body, message, code);
+    this.name = 'VolumeLockedError';
+  }
+}
+
 /** Build the right error subclass for an HTTP status. Folds the API's `code`
  *  and human `error` message into the Error message so logs are actionable
  *  without unpacking `.body`. */
@@ -232,6 +243,7 @@ export function errorFromResponse(
     case 'volume_busy':      return new VolumeBusyError(status, body, message, code);
     case 'quota_exceeded':   return new QuotaExceededError(status, body, message, code);
     case 'read_only_mount':  return new ReadOnlyMountError(status, body, message, code);
+    case 'volume_locked':    return new VolumeLockedError(status, body, message, code, retryAfterSeconds);
     case 'commit_failed':    return new CommitFailedError(status, body, message, code, retryAfterSeconds);
   }
   if (status === 400 || status === 422) return new ValidationError(status, body, message, code);

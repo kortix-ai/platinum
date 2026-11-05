@@ -52,6 +52,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
+  'hosts.ts:POST:/:id/sandboxes/:sbxId/guest-caps': 'machine channel — a create\'s guest caps, template evidence',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
@@ -64,7 +65,9 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/log': 'machine channel: drive change log appends',
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
+  'hosts.ts:POST:/:id/vol/merges/:commandId/extend': 'machine channel — a running merge renewing its deadline every few minutes; recorded as host_commands.visibility_timeout_s',
   'hosts.ts:POST:/:id/vol/commits/:commitId/index': 'machine channel — a host reports the late file index of a commit accepted without one (ptxp-v2 P1); recorded as volume_commits.index_sha',
+  'hosts.ts:POST:/:id/vol/commits/:commitId/lookup': 'machine channel — a read: what was recorded for a commit id, asked before a retry writes the commit\'s files',
   'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
   'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
   'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',
@@ -109,6 +112,12 @@ const EXEMPT: Record<string, string> = {
   // rows from anonymous spam are worse than no rows (audit.ts agrees).
   'contact.ts:POST:/': 'unauthenticated public form — nothing to attribute',
   'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
+  // Audio inference, like chat completions on the same router (whose catch-all
+  // the scan does not see): one request per spoken sentence or heard turn,
+  // each metered as a billing_events row with its org, user and model. An audit
+  // row each would bury every human action in the log.
+  'inference.ts:POST:/audio/transcriptions': 'inference traffic — one per heard turn, metered in billing_events; changes no state',
+  'inference.ts:POST:/audio/speech': 'inference traffic — one per spoken sentence, metered in billing_events; changes no state',
 };
 
 /** apps.ts start/stop/restart are ONE-LINE DELEGATING handlers:

@@ -113,6 +113,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentLegacyOpenIndexGone: boolean;
       segmentInvariantChecks: number;
       segmentFillfactor: boolean;
+      sandboxesAutovacuum: boolean;
       watermarkSegWriterStamp: boolean;
       writerFenceTable: boolean;
       writerFenceIndexes: number;
@@ -349,6 +350,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
         -- remove, silently. This is the only thing that would catch its loss.
         (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
            from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- 0170: the admission scan (sandbox_spawn_admit_pool) walks a partial
+        -- index that every state change leaves a dead entry in; these keep
+        -- vacuum ahead of it. Storage parameters, so db:gen cannot see them.
+        (select coalesce(reloptions, '{}') @> '{autovacuum_vacuum_scale_factor=0.02,autovacuum_vacuum_threshold=1000,vacuum_index_cleanup=on}'
+           from pg_class where oid = 'sandboxes'::regclass) as "sandboxesAutovacuum",
         -- The fleet-readiness stamp. Without it the cutover cannot tell that
         -- every process settling writes segments -- only that some writer does --
         -- and an older control plane would keep writing raw rows that nobody
@@ -468,6 +474,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentLegacyOpenIndexGone: true,
       segmentInvariantChecks: 2,
       segmentFillfactor: true,
+      sandboxesAutovacuum: true,
       watermarkSegWriterStamp: true,
       writerFenceTable: true,
       writerFenceIndexes: 2,

@@ -1,0 +1,54 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "template-snapshot-deletes-builder",
+ "pr": 2808,
+ "commit": "137d6e0d65660a5a60efb2302b38728f46c719d2",
+ "claim": "A template.snapshot completion tombstones its seed-baker builder again: builder rows live about 1 s after a bake, not about 93 s, and stop pinning their template.",
+ "metrics": [
+  {
+   "name": "lane: snapshot-builder row lifetime after a bake",
+   "unit": "s",
+   "before": 93,
+   "after": 1,
+   "n": 8,
+   "where": "lane",
+   "window": "2026-11-03T00:59Z/2026-11-05T09:23Z",
+   "source": "lane DB, sandboxes with metadata.snapshotBuilder: 1 s in every bake 11-03 00:59..11-05 06:54 (07ae7eca2 and before), 93-94 s in every bake since 4b93f5d05 (09:02, 09:17, 09:19, 09:21); 'after' = the pre-#2740 behavior this restores"
+  },
+  {
+   "name": "lane: template.deep.derive_child_lifecycle at 4b93f5d05",
+   "unit": "runs failed",
+   "before": 2,
+   "n": 4,
+   "where": "lane",
+   "window": "2026-11-05T08:58Z/2026-11-05T09:23Z",
+   "source": "gate run 20261105T085830 FAIL + reruns 20261105T091735 pass, 091935 pass, 092130 FAIL: DELETE derived -> 409 template_in_use (2 builder rows)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts.stop-causal.int.test.ts::a template.snapshot completion tombstones its own builder, and only its own",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/hosts.stop-causal.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the builder's own template.snapshot completion is refused: Expected \"deleted\", Received \"running\""
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "137d6e0d65660a5a60efb2302b38728f46c719d2",
+   "result": "pass",
+   "detail": "hosts.stop-causal.int 6/6; the new test fails without the change; tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: verify/giga/checks_deep_template.py::template.deep.derive_child_lifecycle with this fix",
+   "why": "not yet run on a SHA carrying the fix; the pre-prod gate of the next staging SHA runs it. At 4b93f5d05 it failed 2 of 4 lane runs (gate + 3 reruns) on exactly this 409."
+  }
+ ],
+ "rollback": "Revert the PR: template.snapshot's 'deleted' is refused again and builders wait for the orphan reaper."
+}

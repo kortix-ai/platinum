@@ -87,6 +87,11 @@ type mountState struct {
 	// base: the device no longer holds the bytes a paused guest's memory
 	// expects, so the mount can never back a memory resume again.
 	Replayed bool `json:"replayed,omitempty"`
+	// SealedChains are the generations of this mount whose flush chains this
+	// generation's replay sealed. Once a commit of this generation is head
+	// they are pruned (pruneSealedChains): an empty one entirely, the one it
+	// took over down to its seal, which keeps the lost host refused.
+	SealedChains []sealedChain `json:"sealedChains,omitempty"`
 	// Synced is set when a closed mount's overlays were made durable: they
 	// survive a host reboot and keep retrying their commit after it.
 	Synced bool `json:"synced,omitempty"`
@@ -147,12 +152,25 @@ type MountStats struct {
 	UnsavedSince time.Time `json:"unsavedSince,omitempty"`
 	// ReportSave: the policy puts this mount in the heartbeat's volSave.
 	ReportSave bool `json:"reportSave,omitempty"`
-	// Backpressure: writes are being slowed (Policy.BackpressureS/Bytes).
+	// Backpressure: writes are being slowed (Policy.RpoTargetS, or the
+	// older BackpressureS/Bytes).
 	Backpressure bool `json:"backpressure,omitempty"`
+	// ThrottleBps: the write rate backpressure allows now, bytes/s (0: not
+	// slowed). RpoTargetS: the mount's bounded RPO (0: none). DrainBps: how
+	// fast its commits drain dirty bytes. RpoCuts: cadence commits taken
+	// crash-consistently on the RPO's deadline.
+	ThrottleBps int64 `json:"throttleBps,omitempty"`
+	RpoTargetS  int64 `json:"rpoTargetS,omitempty"`
+	DrainBps    int64 `json:"drainBps,omitempty"`
+	RpoCuts     int64 `json:"rpoCuts,omitempty"`
 	// VolumeDeleted: the control plane deleted the volume under this open
 	// mount. Its writes can no longer be saved; it is neither unflushed nor
 	// waiting on a commit.
 	VolumeDeleted bool `json:"volumeDeleted,omitempty"`
+	// Faulted: a memory fault hit one of the mount's live epoch files. It
+	// fails every request and commits nothing; a new daemon reopens it from
+	// its files (the host agent hands the daemon off).
+	Faulted bool `json:"faulted,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -174,9 +192,8 @@ type Mount struct {
 	dev    *ublk.Device
 	device Device
 
-	ls      atomic.Pointer[layerSet]
-	lsMu    sync.Mutex
-	retired []*layerSet
+	ls   atomic.Pointer[layerSet]
+	lsMu sync.Mutex
 
 	wmu      sync.RWMutex // writes vs the epoch switch
 	stripes  [512]sync.Mutex
@@ -268,6 +285,8 @@ type Mount struct {
 	// never retired (the reopen loads its directory), and no commit starts
 	// on it. Set and cleared under d.mu.
 	reopened atomic.Bool
+	// pruning is set while pruneSealedChains runs.
+	pruning atomic.Bool
 	// superseded: past its last commit, this Mount's directory belongs to
 	// the reopen loading it. Nothing of this Mount writes there any more
 	// (saveStateLocked, persistBase, mergeDown).
@@ -283,6 +302,10 @@ type Mount struct {
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
+	// faulted: a memory fault hit one of this mount's live epoch files
+	// (notePanic). It serves no request and commits nothing until the
+	// daemon is replaced and reopens it from its files.
+	faulted atomic.Bool
 	// volGone: the control plane answered a commit of this still-open mount
 	// with volume_not_found (the volume was deleted). Like fenced, nothing
 	// it holds can ever land: it commits nothing more and is retired once
@@ -291,6 +314,10 @@ type Mount struct {
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
+	// putOff: why the last cadence commit was put off without failing (a
+	// guest writing hard), until a commit goes ahead; nil: none was. The
+	// RPO alerts name it when there is no commit error.
+	putOff atomic.Pointer[string]
 	// noFreezeSince / noFreezeLast / noFreezeTries: the run of commits
 	// whose guest did not freeze, from its first failure to its last (crash
 	// fallback); noFreezeStall: the run was told the host is stalled. Under
@@ -310,6 +337,8 @@ type Mount struct {
 	// epoch it takes; it must not schedule the next commit.
 	freezing atomic.Bool
 	lastThaw atomic.Int64 // unix nanos
+	// superRef is the committed superblock onlyThawNoise compares with.
+	superRef atomic.Pointer[superRef]
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
 	// lastAlert throttles this mount's unflushed alert (unix nanos).
@@ -318,6 +347,9 @@ type Mount struct {
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
 	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
+	// otherImage: a try refused to write over a commit recorded with
+	// another image; alerted once per mount, not on every retry.
+	otherImage atomic.Bool
 	// stranded: closed while tooLarge, its writes kept and retried; the
 	// alert for it went out.
 	stranded atomic.Bool
@@ -328,9 +360,26 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
-	bpMu  sync.Mutex  // one write at a time under backpressure
-	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
-	rpoAlert atomic.Int64
+	bpMu  sync.Mutex  // guards bpNext
+	// bpRate is the write rate backpressure allows, bytes/s (0: none);
+	// bpNext is when the next throttled byte may go (unix nanos, the token
+	// bucket's clock).
+	bpRate atomic.Int64
+	bpNext int64
+	// bpZeroAt: when the rate first went to 0 while bp was still set (unix
+	// nanos; 0: not lifting). setRate keeps bp until bpLiftAfter later.
+	bpZeroAt atomic.Int64
+	// drainBps is an EWMA of how fast this mount's commits drain their
+	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
+	drainBps atomic.Int64
+	// rpoAlert throttles the vold.rpo_breach alert, rpoRiskAlert the
+	// vold.rpo_at_risk one and bpAlert vold.rpo_backpressure (unix nanos).
+	rpoAlert     atomic.Int64
+	rpoRiskAlert atomic.Int64
+	bpAlert      atomic.Int64
+	// rpoCuts counts the cadence commits taken crash-consistently because
+	// the RPO's cut deadline passed (or the guest's sync timed out).
+	rpoCuts atomic.Int64
 	// dropped is the warning of a close that dropped unsaveable changes: a
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.
@@ -341,6 +390,8 @@ type Mount struct {
 	// trace: the boot trace this mount records (boottrace.go).
 	trace bootTrace
 	wb    mountWB
+	// behind: this mount's acknowledged, unsaved format 2 bytes (chunkbehind.go).
+	behind behindGate
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -533,13 +584,15 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	}
 	s := MountStats{
 		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
+		ThrottleBps: m.bpRate.Load(), RpoTargetS: v.Policy.rpoTarget(), DrainBps: m.drain(), RpoCuts: m.rpoCuts.Load(),
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
 		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
 		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
-		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(),
+		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(), Faulted: m.faulted.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
-		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
+		// A faulted mount's epoch files are not read again (notePanic).
+		Clean: !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise()),
 	}
 	if e := m.lastErr.Load(); e != nil {
 		s.LastError = *e
@@ -591,14 +644,21 @@ func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 // ---- block I/O ----
 
 // handle serves one ublk request. A request that trips a bug fails with EIO
-// and leaves the daemon, and every other mount on the host, serving.
+// and leaves the daemon, and every other mount on the host, serving. That
+// includes a memory fault: a read of an epoch file already unmapped is a
+// panic here, not a SIGSEGV that ends the daemon (faultsAsPanics).
 func (m *Mount) handle(r *ublk.Request) (res int32) {
+	defer faultsAsPanics()()
 	defer func() {
 		if p := recover(); p != nil {
 			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))
+			m.notePanic("request", p)
 			res = -int32(syscall.EIO)
 		}
 	}()
+	if m.faulted.Load() {
+		return -int32(syscall.EIO)
+	}
 	ctx := r.Ctx
 	switch r.Op {
 	case ublk.OpRead:
@@ -611,7 +671,7 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 	case ublk.OpWrite:
 		m.writes.Add(1)
 		// Outside the write lock, so an epoch switch never waits on it.
-		m.throttle(ctx)
+		m.throttle(ctx, int64(r.Len))
 		if err := m.writeAt(ctx, r.Buf, r.Off); err != nil {
 			m.ioErr("write", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
@@ -644,7 +704,9 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		m.signalGuestFlush()
 		return 0
 	case ublk.OpDiscard, ublk.OpWriteZeroes:
-		m.throttle(ctx)
+		// A discard dirties units but stores holes: it costs a commit
+		// little, so it is charged as one unit.
+		m.throttle(ctx, UnitSize)
 		if err := m.zeroRange(ctx, r.Off, int64(r.Len)); err != nil {
 			m.ioErr("discard", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
@@ -679,7 +741,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 // readBaseOf is readBase; traced says the read is the guest's, which the
 // boot trace records (a commit's own reads of its image are not).
 func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
-	miss, err := m.d.readBlockAt(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
+	miss, err := m.d.readBlockAt(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
@@ -951,6 +1013,8 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 			fz = append(fz, f)
 		}
 	}
+	// Not in the stack: a retire already released it with the rest.
+	held := len(fz) < len(cur.frozen)
 	m.publish(&layerSet{active: cur.active, frozen: fz, base: newBase})
 	m.lsMu.Unlock()
 	m.stMu.Lock()
@@ -962,11 +1026,16 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	}
 	m.st.Epochs = recs
 	m.stMu.Unlock()
+	if !held {
+		return
+	}
 	dir := m.dir
-	m.drainRetired(func() {
-		if !m.superseded.Load() { // the files belong to the reopen's Mount now
-			e.remove(dir)
+	e.release(func() {
+		if m.superseded.Load() { // the paths belong to the reopen's Mount now
+			e.close()
+			return
 		}
+		e.remove(dir)
 	})
 }
 
@@ -974,42 +1043,151 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 
 // readahead detects sequential streams over base reads. A run of consecutive
 // blocks opens a window ahead that is fetched straight from S3 (bulk never
-// goes through the L2), bounded by the daemon's readahead budget.
+// goes through the L2), bounded by the daemon's readahead budget. The window
+// grows with the run: a reader that keeps going is given a deeper one, so a
+// long scan is read as far ahead as the S3 round trips it must hide need.
+//
+// Several streams are followed at once: a reader walking a directory tree
+// reads file data front to back but visits the filesystem's metadata blocks
+// between files, and that is one stream plus noise, not no stream.
 type readahead struct {
-	mu     sync.Mutex
+	mu      sync.Mutex
+	streams [raStreams]raStream // most recently used first
+	n       int
+}
+
+// raStream is one run: last is the block read last, streak the blocks it
+// advanced through, high the furthest block already scheduled, back the
+// reads that landed behind last since it last advanced.
+type raStream struct {
 	last   int64
 	streak int
 	high   int64
+	back   int
 }
 
-const raWindow = 64
+const (
+	// raStreams is how many runs are tracked at once.
+	raStreams = 8
+	// raGap is how far past a run's last block a read may land and continue it.
+	raGap = 1
+	// raBehind is how far behind a run's last block a read may land (readers
+	// at depth reach neighbouring blocks out of order) and not start a run.
+	raBehind = 8
+)
+
+// raBackPerStep is how many reads behind a run's last block cost it one
+// block of streak when it next advances. A reader at depth lands one block
+// behind now and then and loses nothing; reads that wander back and forth
+// while the run creeps forward lose as much as they gain, so a short drift
+// never ramps to the deepest window.
+const raBackPerStep = 2
+
+// raWindowCap bounds raMax, the readahead window in blocks, whatever the
+// environment asks for: a window is held in the daemon's readahead budget.
+const raWindowCap = 1024
+
+// raMin is the window of a run's second advance, raMax its largest. The
+// window doubles with each advance in between.
+var raMin, raMax = clampRAWindow(envInt("VOLD_RA_MIN_BLOCKS", 16), envInt("VOLD_RA_MAX_BLOCKS", 512))
+
+// clampRAWindow makes the readahead window bounds usable: both at least one
+// block, raMax at most raWindowCap, and raMin no larger than raMax.
+func clampRAWindow(lo, hi int64) (int64, int64) {
+	l, h := min(max(lo, 1), raWindowCap), min(max(hi, 1), raWindowCap)
+	l = min(l, h)
+	if l != lo || h != hi {
+		log.Printf("[vold] readahead window %d..%d blocks out of range, using %d..%d", lo, hi, l, h)
+	}
+	return l, h
+}
+
+// raWindow is the readahead window of a run that has advanced streak blocks
+// (streak >= 2).
+func raWindow(streak int) int64 {
+	w := raMin
+	for i := 2; i < streak && w < raMax; i++ {
+		w *= 2
+	}
+	return min(w, raMax)
+}
+
+// note records a read of block blk and returns the range of blocks to read
+// ahead (from > to when none) and the run it belongs to.
+func (r *readahead) note(blk, nb int64) (from, to int64, s *raStream) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := -1
+	for i := 0; i < r.n; i++ {
+		st := &r.streams[i]
+		if blk >= st.last-raBehind && blk <= st.last+raGap {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		// A new run replaces the least recently used.
+		if r.n < raStreams {
+			r.n++
+		}
+		at = r.n - 1
+		r.streams[at] = raStream{last: blk, high: blk}
+	}
+	st := r.streams[at]
+	copy(r.streams[1:at+1], r.streams[:at])
+	switch {
+	case blk > st.last:
+		st.streak = max(st.streak+1-st.back/raBackPerStep, 1)
+		st.back = 0
+		st.last = blk
+	case blk < st.last:
+		st.back++
+	}
+	r.streams[0] = st
+	if st.streak < 2 {
+		return 1, 0, nil
+	}
+	w := raWindow(st.streak)
+	if st.high >= blk+w/2 {
+		// Still half a window ahead: refilling now would schedule a block or
+		// two at a time, each its own recipe and ranged read. Wait for a
+		// batch's worth.
+		return 1, 0, nil
+	}
+	from = max(st.high+1, blk+1)
+	to = min(blk+w, nb-1)
+	if to > st.high {
+		r.streams[0].high = to
+	}
+	return from, to, &r.streams[0]
+}
+
+// unschedule pulls the run's scheduled blocks back to before block from: the
+// readahead of from onward found no free slot, so the next read of the run
+// asks for it again.
+func (r *readahead) unschedule(blk, from int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := 0; i < r.n; i++ {
+		if st := &r.streams[i]; st.last == blk && st.high >= from {
+			st.high = from - 1
+			return
+		}
+	}
+}
 
 func (m *Mount) noteBaseRead(blk int64) {
-	r := &m.ra
-	r.mu.Lock()
-	if blk == r.last {
-		r.mu.Unlock()
-		return
-	}
-	if blk == r.last+1 {
-		r.streak++
-	} else {
-		r.streak = 0
-		r.high = blk
-	}
-	r.last = blk
-	if r.streak < 2 {
-		r.mu.Unlock()
-		return
-	}
 	ls := m.ls.Load()
 	nb := int64(len(ls.base.Blocks))
-	from := max(r.high+1, blk+1)
-	to := min(blk+raWindow, nb-1)
-	if to > r.high {
-		r.high = to
+	from, to, _ := m.ra.note(blk, nb)
+	if from <= to {
+		if bb := m.d.batcher(m.st.Policy.Format, false); bb != nil {
+			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
+				m.ra.unschedule(blk, from+int64(done))
+			}
+			return
+		}
 	}
-	r.mu.Unlock()
 	for b := from; b <= to; b++ {
 		sha := ls.base.Blocks[b]
 		if sha.IsZero() {

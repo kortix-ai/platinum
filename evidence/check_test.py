@@ -101,6 +101,39 @@ class RulesTests(unittest.TestCase):
         self.assertTrue(any("must be named 2482-expose-noop-no-audit.json" in e for e in errs), errs)
 
 
+class DynamicTestRuleTests(unittest.TestCase):
+    """From DYNAMIC_FROM_PR on, a feature names its verify/giga check or says why there can be none."""
+    def new(self):
+        d = copy.deepcopy(BASE)
+        d["pr"] = check.DYNAMIC_FROM_PR
+        return d
+
+    def test_new_feature_without_a_dynamic_test_is_refused(self):
+        self.assertTrue(any("dynamic test" in e for e in errors(self.new())))
+
+    def test_a_giga_check_satisfies_it(self):
+        d = self.new()
+        d["tests"].append({"id": "verify/giga/checks_expose.py::expose.noop_writes_no_audit_row", "kind": "giga",
+                           "command": "python3 verify/giga/giga.py run --target lane --check expose.noop_writes_no_audit_row", "result": "pass",
+                           "fails_without_change": True, "without_change": "the lane wrote 6 extra audit rows"})
+        self.assertEqual([e for e in errors(d) if "dynamic test" in e], [])
+
+    def test_a_giga_test_without_its_file_does_not_count(self):
+        d = self.new()
+        d["tests"].append({"id": "lane check of the expose path", "kind": "giga", "command": "python3 giga.py run",
+                           "result": "pass", "fails_without_change": False, "without_change": "passes either way"})
+        self.assertTrue(any("dynamic test" in e for e in errors(d)))
+
+    def test_a_stated_reason_waives_it(self):
+        d = self.new()
+        d["not_measured"] = [{"what": "dynamic test of the billing cutover",
+                              "why": "the lane has no Stripe account, so the cutover cannot run there"}]
+        self.assertEqual([e for e in errors(d) if "dynamic test" in e], [])
+
+    def test_older_evidence_is_grandfathered(self):
+        self.assertEqual([e for e in errors(copy.deepcopy(BASE)) if "dynamic test" in e], [])
+
+
 class GateEvalTests(unittest.TestCase):
     def doc_with(self, m):
         d = copy.deepcopy(BASE)
@@ -164,6 +197,24 @@ class GitAndCliTests(unittest.TestCase):
         self.assertEqual(errors(self.doc(self.side), git=True), [])
         other = dict(self.doc(self.side), pr=2483)
         self.assertTrue(any("not in HEAD's history" in e for e in errors(other, git=True)))  # another PR's squash proves nothing
+
+    def test_a_dynamic_test_must_be_a_registered_check_in_head(self):
+        run = lambda *a: subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True, text=True).stdout.strip()
+        os.makedirs(os.path.join(self.repo, "verify", "giga"))
+        put(os.path.join(self.repo, "verify", "giga", "checks_expose.py"),
+            'from core import check\n\n@check("expose.noop_writes_no_audit_row", "flows", cost="light")\ndef f(t):\n    pass\n')
+        run("add", "verify"); run("commit", "-qm", "giga check")
+        head = run("rev-parse", "HEAD")
+        def with_giga(test_id):
+            d = self.doc(head)
+            d["tests"].append({"id": test_id, "kind": "giga", "command": "python3 verify/giga/giga.py run --target lane",
+                               "result": "pass", "fails_without_change": False, "without_change": "passes either way"})
+            return d
+        self.assertEqual(errors(with_giga("verify/giga/checks_expose.py::expose.noop_writes_no_audit_row"), git=True), [])
+        self.assertTrue(any("registers no @check" in e for e in
+                            errors(with_giga("verify/giga/checks_expose.py::expose.not_there"), git=True)))
+        self.assertTrue(any("is not in HEAD" in e for e in
+                            errors(with_giga("verify/giga/checks_missing.py::x.y"), git=True)))
 
     def test_cli_exit_codes_and_pr_lookup(self):
         good = os.path.join(self.repo, "2482-expose-noop-no-audit.json")

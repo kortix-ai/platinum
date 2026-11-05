@@ -178,3 +178,166 @@ mod tests {
         assert!(!h.is_empty() && !h.contains('.'));
     }
 }
+
+/// A child process with a deadline: `cmd` runs to completion, or is killed
+/// (its whole process group with `group`) once `limit` has passed. Stdout
+/// and stderr are read in threads, so a chatty child never wedges on a full
+/// pipe; stdin is /dev/null unless the caller set it. Every tool ptxp runs
+/// for an answer (git, gh, tar, a login shell, `--version` of a binary it is
+/// about to install) goes through here, so none can hold a command forever.
+/// A timeout is `io::ErrorKind::TimedOut`, naming the program and the limit.
+pub fn output_within(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+    group: bool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let prog = cmd
+        .get_program()
+        .to_string_lossy()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if group {
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let drain = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut v);
+            }
+            v
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let t0 = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if t0.elapsed() >= limit {
+            let pid = child.id() as i32;
+            // SAFETY: kill on our own child (its group when it has one).
+            unsafe {
+                if group {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{prog} did not finish in {} s", limit.as_secs().max(1)),
+            ));
+        }
+        std::thread::sleep(
+            std::time::Duration::from_millis(20).min(
+                limit
+                    .saturating_sub(t0.elapsed())
+                    .max(std::time::Duration::from_millis(1)),
+            ),
+        );
+    };
+    // A grandchild may still hold the pipes open: never wait on it.
+    let take = |h: std::thread::JoinHandle<Vec<u8>>| {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !h.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if h.is_finished() {
+            h.join().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: take(out),
+        stderr: take(err),
+    })
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_child_that_hangs_is_killed_at_its_deadline() {
+        let t = Instant::now();
+        let e = output_within(
+            std::process::Command::new("sh").args(["-c", "sleep 30"]),
+            Duration::from_millis(300),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(e.to_string().contains("sh did not finish"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_child_that_finishes_gives_its_output() {
+        let o = output_within(
+            std::process::Command::new("sh").args(["-c", "echo hi; echo err >&2; exit 3"]),
+            Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        assert_eq!(o.status.code(), Some(3));
+        assert_eq!(o.stdout, b"hi\n");
+        assert_eq!(o.stderr, b"err\n");
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipe_never_holds_the_caller() {
+        let t = Instant::now();
+        let o = output_within(
+            std::process::Command::new("sh").args(["-c", "sleep 30 & echo started"]),
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert!(o.status.success());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+}
+
+/// A folder under the system's temp dir, removed (with what is in it) when
+/// dropped. For downloads and archives: never left behind by an error.
+pub struct ScratchDir(pub PathBuf);
+
+impl ScratchDir {
+    pub fn new(prefix: &str) -> std::io::Result<ScratchDir> {
+        use std::os::unix::fs::DirBuilderExt;
+        let p = std::env::temp_dir().join(format!("{prefix}-{}", rand_hex(6)));
+        std::fs::DirBuilder::new().mode(0o700).create(&p)?;
+        Ok(ScratchDir(p))
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

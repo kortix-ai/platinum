@@ -467,6 +467,8 @@ pub async fn ensure_and_record(ctx: &Ctx, b: &DevBox) {
         Ok(BoxUpdate::Installed { from, to }) => {
             ptxp_link::daemon::log(&format!("{}: ptxp {from} → {to} (running sessions keep theirs; new windows get it)", b.name));
             let _ = std::fs::write(box_build_file(&b.name), format!("{to}\n"));
+            // Its link agent too (right after this daemon started; else when it is idle).
+            ptxp_link::daemon::box_build_installed();
             ev = ev.attr("from", from).attr("to", to);
         }
         Err(e) => {
@@ -723,7 +725,11 @@ pub fn releases() -> String {
 pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let base = release_base();
     let url = format!("{base}/ptxp-v{ver}/ptxp-{target}.tar.gz");
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION"))).build()?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION")))
+        .build()?;
     let bearer = auth.map(|s| format!("Bearer {}", s.expose()));
     let get = |u: String| {
         let http = http.clone();
@@ -747,21 +753,27 @@ pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secr
     Ok(bin)
 }
 
-fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("tar")
-        .args(["-xzOf", "-", "ptxp"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("running tar")?;
-    let mut stdin = child.stdin.take().context("tar stdin")?;
-    let data = tgz.to_vec();
-    let w = std::thread::spawn(move || stdin.write_all(&data));
-    let out = child.wait_with_output()?;
-    let _ = w.join();
-    anyhow::ensure!(out.status.success() && !out.stdout.is_empty(), "the ptxp archive has no ptxp in it");
+/// `ptxp` out of a release archive (tar, bounded: a broken archive never
+/// holds the command).
+pub fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let dir = ptxp_api::util::ScratchDir::new("ptxp-untar")
+        .context("a temporary folder for the archive")?;
+    let f = dir.path().join("ptxp.tar.gz");
+    std::fs::write(&f, tgz).with_context(|| format!("writing {}", f.display()))?;
+    let out = ptxp_api::util::output_within(
+        std::process::Command::new("tar")
+            .arg("-xzOf")
+            .arg(&f)
+            .arg("ptxp")
+            .stdin(std::process::Stdio::null()),
+        Duration::from_secs(60),
+        true,
+    )
+    .context("running tar")?;
+    anyhow::ensure!(
+        out.status.success() && !out.stdout.is_empty(),
+        "the ptxp archive has no ptxp in it"
+    );
     Ok(out.stdout)
 }
 

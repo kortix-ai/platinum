@@ -61,20 +61,19 @@ export type SettlementRow = {
 
 /** Insert the rows a writer owes, inside the writer's own regional transaction. Duplicate keys are ignored. */
 export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
-  const keys: string[] = [];
-  for (const r of rows) {
-    const micros = Math.round(r.micros);
-    if (!(micros > 0)) continue;
-    await tx.execute(sql`
+  // Sent together, not one after another: the inserts are independent (one key each, ON CONFLICT
+  // DO NOTHING) and share the writer's transaction, which pipelines them into one round trip. A
+  // failure still aborts that transaction as before. A delete's finalize writes three (org, user,
+  // debit): two round trips fewer on every stop and delete (cp-roundtrips delete).
+  const due = rows.map((r) => ({ r, micros: Math.round(r.micros) })).filter(({ micros }) => micros > 0);
+  await Promise.all(due.map(({ r, micros }) => tx.execute(sql`
       INSERT INTO billing_settlement_outbox
         (key, kind, target, org_id, user_id, sandbox_id, period_start, micros, settles, bump_debited, metadata)
       VALUES (${r.key}, ${r.kind}, ${r.target}, ${r.orgId}, ${r.userId ?? null}, ${r.sandboxId ?? null},
               ${r.periodStart}::timestamptz, ${micros}, ${r.settles ?? 1}, ${r.bumpDebited ?? false},
               ${r.metadata ? JSON.stringify(r.metadata) : null}::jsonb)
-      ON CONFLICT (key) DO NOTHING`);
-    keys.push(r.key);
-  }
-  return keys;
+      ON CONFLICT (key) DO NOTHING`)));
+  return due.map(({ r }) => r.key);
 }
 
 export type ShipOutcome =
@@ -309,30 +308,85 @@ export async function shipPendingSettlements(
 
 // RETENTION. A shipped row and its claim are only needed while the writer
 // that recorded the key could still record it again: the outbox row's key
-// makes a re-record a no-op, the claim makes a re-ship one. Every writer's
-// replay window (a receipt retried after a lost acknowledgement, a flush
-// replayed inside its own transaction) is minutes to hours, never weeks, so a
-// shipped row 35 days old is history. A debit's real dedup is the ledger's own
-// idempotency key, which is never pruned; for an accrual the claim is the only
-// one, so the claim goes with its outbox row and never before it ships.
+// makes a re-record a no-op, the claim makes a re-ship one. No writer can
+// record a key again once its own transaction has committed:
+//
+//   inference, volume   a fresh ulid per request / per metering batch;
+//   sampler             the sample's own timestamp and batch number;
+//   flush               the watermark the claim advanced in the same
+//                       transaction, and nothing moves a watermark back (every
+//                       reset is to now());
+//   requests            the receipt (billing_request_watermarks), advanced in
+//                       the same transaction and never pruned; a replay finds
+//                       it settled and records nothing;
+//   egress, build,      the billing_events row `bill_<key>`, inserted ON
+//   snapshot, ...       CONFLICT DO NOTHING first and never pruned.
+//
+// The only replays (a receipt retried after a lost acknowledgement, a flush
+// replayed inside its caller's transaction, shipPendingWithPrefix) ship rows
+// that are still UNSHIPPED, which this never touches, however old. A debit's
+// real dedup is the ledger's own idempotency key, which is never pruned; for
+// an accrual the claim is the only one, so the claim goes with its outbox row
+// and never before it ships. Nothing reads a shipped row: every reader of the
+// outbox (spend limits, reconcile, region health, volume usage) filters on
+// shipped_at IS NULL.
+//
+// So a week is a margin, not a window anything needs. It was 35 days, and at
+// ~300k rows a day (prod 2026-11-05, ~600 B a row plus its claim's ~360 B)
+// that kept ~10 M rows and ~9 GB of history nobody reads; at 7 days, ~2 GB.
+//
 // Claims are deleted by key, the primary key, so a region prunes exactly the
 // claims its own rows made and the global table needs no time index.
-export const SHIPPED_RETENTION_DAYS = 35;
-const PRUNE_EVERY_MS = 3_600_000;
+export const SHIPPED_RETENTION_DAYS = 7;
+/**
+ * How often a pass runs. Every 10 minutes, at most PRUNE_MAX_BATCHES of
+ * PRUNE_BATCH each: 120k rows an hour, so the pass keeps up with a writer rate
+ * several times today's and drains the 28 days the old horizon left in about a
+ * day. Hourly passes of 20k were close to the inflow (12.5k an hour).
+ */
+export const PRUNE_EVERY_MS = 600_000;
 const PRUNE_BATCH = 1_000;
 const PRUNE_MAX_BATCHES = 20;
+/**
+ * Between batches: the database is small and I/O-bound, and a drain must not
+ * take it from the requests. A pass is also cut off at PRUNE_BUDGET_MS of its
+ * own time; what it leaves, the next pass takes.
+ */
+export const PRUNE_PAUSE_MS = 250;
+export const PRUNE_BUDGET_MS = 30_000;
 
 /** Delete shipped outbox rows older than the retention horizon, with their claims. Batched and bounded per call. */
 export async function pruneShippedSettlements(
-  opts: { retentionDays?: number; batch?: number; maxBatches?: number } = {},
+  opts: {
+    retentionDays?: number; batch?: number; maxBatches?: number;
+    pauseMs?: number; budgetMs?: number; sleep?: (ms: number) => Promise<unknown>; now?: () => number;
+  } = {},
 ): Promise<{ outbox: number; claims: number }> {
   const days = Math.max(1, Math.trunc(opts.retentionDays ?? SHIPPED_RETENTION_DAYS));
   const batch = Math.max(1, Math.trunc(opts.batch ?? PRUNE_BATCH));
+  const pauseMs = Math.max(0, opts.pauseMs ?? PRUNE_PAUSE_MS);
+  const budgetMs = opts.budgetMs ?? PRUNE_BUDGET_MS;
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const now = opts.now ?? Date.now;
+  const started = now();
   let outbox = 0, claims = 0;
   for (let i = 0; i < (opts.maxBatches ?? PRUNE_MAX_BATCHES); i++) {
+    if (i > 0) {
+      if (now() - started >= budgetMs) break;
+      if (pauseMs > 0) await sleep(pauseMs);
+    }
+    // Found by created_at, oldest first (billing_settlement_outbox_created_idx).
+    // A row ships after it is recorded, both stamped by the database clock, so
+    // shipped before the horizon implies created before it: the same rows.
+    // The old read filtered on shipped_at alone, which no index holds, and
+    // was a sequential scan of the whole table per batch. PROD 2026-11-03
+    // 07:02: 3.84M rows, 1.17 GB; two batches of 11-20 s each on the request
+    // pool, each re-sent by the hedge at 5 s, so four scans at once.
     const rows = await db.execute(sql`
       SELECT key FROM billing_settlement_outbox
-       WHERE shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       WHERE created_at < now() - make_interval(days => ${days})
+         AND shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       ORDER BY created_at
        LIMIT ${batch}`) as unknown as Array<{ key: string }>;
     if (!rows.length) break;
     const keys = sql.join(rows.map((r) => sql`${r.key}`), sql`, `);
@@ -354,6 +408,32 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let passing = false;
 let nudged: ReturnType<typeof setTimeout> | null = null;
 let prunedAt = 0;
+let pruning: Promise<void> | null = null;
+
+/**
+ * Start a retention pass when one is due and none is running; returns it, or
+ * null when nothing started. The shipper does not wait for it: a pass that
+ * pauses between batches may take tens of seconds, and settlements must not
+ * sit behind it (it used to run inside the shipping pass, holding it).
+ */
+export function maybePruneSettlements(
+  at = Date.now(), run: () => Promise<{ outbox: number; claims: number }> = () => pruneShippedSettlements(),
+): Promise<void> | null {
+  if (pruning || at - prunedAt < PRUNE_EVERY_MS) return null;
+  prunedAt = at;
+  const p: Promise<void> = run()
+    .then((r) => { if (r.outbox || r.claims) console.log(`[billing] settlement retention: pruned ${r.outbox} shipped row(s), ${r.claims} claim(s)`); })
+    .catch((e: any) => { console.warn(`[billing] settlement retention prune failed: ${e?.message ?? e}`); })
+    .finally(() => { if (pruning === p) pruning = null; });
+  pruning = p;
+  return p;
+}
+
+/** Tests: forget when the last retention pass ran. */
+export function resetSettlementPruneForTests(): void {
+  prunedAt = 0;
+  pruning = null;
+}
 
 async function pass(): Promise<void> {
   if (passing) return;
@@ -363,16 +443,8 @@ async function pass(): Promise<void> {
     if (r.failed) console.warn(`[billing] settlement shipper: ${r.shipped} shipped, ${r.failed} failed (kept for retry)`);
   } catch (e: any) {
     console.error(`[billing] settlement shipper pass failed: ${e?.message ?? e}`);
-  }
-  try {
-    if (Date.now() - prunedAt >= PRUNE_EVERY_MS) {
-      prunedAt = Date.now();
-      const p = await pruneShippedSettlements();
-      if (p.outbox || p.claims) console.log(`[billing] settlement retention: pruned ${p.outbox} shipped row(s), ${p.claims} claim(s)`);
-    }
-  } catch (e: any) {
-    console.warn(`[billing] settlement retention prune failed: ${e?.message ?? e}`);
   } finally { passing = false; }
+  void maybePruneSettlements();
 }
 
 /** Region-leader loop: moves the rows the writers could not ship themselves. */

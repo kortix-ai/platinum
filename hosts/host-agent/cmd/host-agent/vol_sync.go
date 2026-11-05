@@ -133,7 +133,23 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	}()
 	var res map[string]any
 	for pass := 1; ; pass++ {
+		start, read := time.Now(), volLogReadMark(p.MountID)
 		res, err = volSync(ctx, p.SandboxID, p.MountID)
+		if applied, _ := res["appliedCommitId"].(string); err == nil && applied != "" {
+			// Head's changes are in, but for paths the log or the guest holds
+			// newer (behind): what the log read before the sync started is
+			// head's already, or comes with the next head move
+			// (vol_logsettle.go).
+			volSyncNoteApplied(p.MountID, applied)
+			if n := volLogDropSuperseded(p.MountID, read); n > 0 {
+				log.Printf("[host-agent] %s: volume.sync %s: dropped %d change-log entries put off from before the sync", p.SandboxID, p.MountID, n)
+			}
+			if res["behind"] == nil {
+				// At head, with everything the log did before start in the
+				// commit it diffed.
+				volSyncAtHead(p.MountID, start)
+			}
+		}
 		volSyncMu.Lock()
 		again := run.again && !run.ended && !run.cut && pass < volSyncMaxPasses
 		run.again = false
@@ -161,6 +177,7 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		// close committed what the mount held, and whatever serves the
 		// volume next mounts at head. Nothing is behind and nothing failed.
 		log.Printf("[host-agent] %s: volume.sync %s: mount ended under the sync (%v); nothing to sync", p.SandboxID, p.MountID, err)
+		volLogSettle(p.SandboxID, p.MountID, false)
 		return map[string]any{"skipped": "mount_ended"}, nil
 	}
 	behind = err == nil && res["behind"] != nil
@@ -203,6 +220,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// shows next. A mount that is still live afterwards (a refused
 		// detach) is behind, so this host tries again itself.
 		return "yielded", true
+	case errors.Is(err, errVolHeadDerivingQueued):
+		// Nothing newer than the mount to apply until the head's sub_path
+		// image is derived, and the CP sends a sync once it is (and the
+		// minute reconcile backs that up): no retry of this host's own.
+		return "deriving", false
 	case errors.Is(err, errVolHeadDeriving):
 		// The CP was still deriving the sub_path image of head past the head
 		// read's own wait. Head will not move for it, so the host tries again
@@ -393,6 +415,13 @@ func volSyncHoldCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 // ran out (a budget, or the sync's deadline), else nil.
 func volSyncStalled(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
+	}
+	// The guest writes faster than its device takes it, and its commit was
+	// not taken rather than freezing it (vold.ErrCodeGuestWritingHard): the
+	// same wait-and-retry as a commit that ran out of time.
+	var ce *vold.CodedError
+	if errors.As(err, &ce) && ce.Code == vold.ErrCodeGuestWritingHard {
 		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
 	}
 	return nil
@@ -622,11 +651,18 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if try == volSyncSettleTries {
 			wait = volSyncHeldWait
 		}
-		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, wait)
+		// From M: a sub_path mount's head read is never held while the
+		// head's image is derived. It is answered with the head's image, an
+		// earlier head's that contains M, or, when the folder has no image
+		// newer than M yet, after waiting a few seconds at most for the
+		// derivation in flight (a delta: it lands well within that). The
+		// commits stay held meanwhile; a writer's sync waits for that one
+		// derivation instead of ending empty and committing again.
+		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, wait)
 		if yielded() {
 			return nil, errVolSyncYielded
 		}
-		if err == nil && hr.Head.ImageSha == "" {
+		if err == nil && hr.Head.ImageSha == "" && !hr.Deriving {
 			err = errors.New("no head image")
 		}
 		if serr := volSyncStalled(err); serr != nil {
@@ -636,6 +672,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 		if !hr.Unsettled {
+			if hr.Deriving {
+				return nil, errVolHeadDerivingQueued
+			}
 			break
 		}
 		if try == volSyncSettleTries {
@@ -643,7 +682,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
-		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
+		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, 20*time.Second); err != nil {
 			if yielded() {
 				return nil, errVolSyncYielded
 			}
@@ -668,7 +707,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer sh.release()
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
+	if hr.Behind {
+		// The head's own image is still being derived: this sync catches the
+		// mount up to an earlier head's, and the control plane sends the next
+		// one once the head's is there.
+		out["headCommitId"] = hr.HeadCommitID
+		log.Printf("[host-agent] %s: volume.sync %s: head %s is still being derived; syncing to %s meanwhile", sandboxID, mountID, hr.HeadCommitID, h.CommitID)
+	}
 	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	steps.mark("head")
@@ -690,10 +737,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	steps.mark("diff")
 	// Paths the drive change log brought further than head has yet.
-	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
-	changes = volDropDirTimes(changes)
+	changes, logHeld := volLogHoldBack(mountID, changes, volLogHoldClock(time.Now(), hr.Behind))
+	remade := volLogRemadeFolders(changes, mi.LogApplied)
+	changes = volDropDirTimes(changes, remade)
 	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	var hImg *volimg.ImageMap
@@ -840,7 +889,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		for _, ch := range dels {
 			local := locals[ch.Path]
 			if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" && !touched(ch.Path) {
-				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
+				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.guard()})
 			} else if local.exists && volOwnCopy(done, ch.Path, local) {
 				behind++ // as for a write: an earlier sync's copy, not yet committed
 			}
@@ -866,8 +915,19 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if touched(ch.Path) {
 				return false, false
 			}
-			if !locals[ch.Path].matches(ch.B) {
+			l := locals[ch.Path]
+			if !l.matches(ch.B) {
 				return false, true // changed here since the commit: the user's newer work stays
+			}
+			if volSyncFolderMadeAgain(ch.B, l) {
+				// The guest's, not the one head removed. Under the same
+				// number, it may also be that folder changed since the commit
+				// (a log run emptied it while the sync waited): behind, so
+				// the next sync's commit says which.
+				if l.ino == ch.B.Ino {
+					behind++
+				}
+				return false, true
 			}
 			return true, false
 		}
@@ -895,6 +955,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	var copied []string
 	copiedAs := map[string]*volimg.Entry{}
 	gone := volGoneDirs(writes, locals)
+	for p := range remade {
+		delete(gone, p) // the log's removal of an older folder: head's is made
+	}
 	execs := 0 // guest calls since the last yield
 	for _, ch := range writes {
 		e := ch.M
@@ -936,7 +999,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			// Staged, recorded and swapped in by the chunks below.
 			expect := "MISSING"
 			if local.exists {
-				expect = local.raw
+				expect = local.guard()
 			} else if ch.B != nil {
 				// Removed here since the commit while head changed it: the
 				// newer change wins (as the merge would decide). Logged, as
@@ -1167,11 +1230,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// (volSyncFollowUp); the minute reconcile backs that up.
 		delete(out, "mountedCommitId")
 		out["behind"], out["applied"], out["conflicts"] = behind, applied, conflicts
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: h.CommitID,
 		BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
 	out["applied"], out["conflicts"] = applied, conflicts
+	volSyncApplied(out, h.CommitID, hr.Behind)
 	return out, nil
 }
 
@@ -1270,17 +1335,26 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	} else {
 		mi = cur
 	}
-	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
-	if err == nil && hr.Head.ImageSha == "" {
+	shown := mi.Mounted
+	if shown.ImageSha == "" {
+		shown = mi.BaseRef
+	}
+	// A view with no catch-up part way names what it shows (volSync's M):
+	// its head read is never held while the folder's image is derived.
+	from := ""
+	if len(mi.Toward) == 0 {
+		from = shown.CommitID
+	}
+	hr, err := (volCP{}).AwaitHeadFrom(ctx, mountID, from, 0)
+	if err == nil && hr.Deriving {
+		err = errVolHeadDerivingQueued
+	} else if err == nil && hr.Head.ImageSha == "" {
 		err = errors.New("no head image")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sync: head: %w", err)
 	}
-	h, shown := hr.Head, mi.Mounted
-	if shown.ImageSha == "" {
-		shown = mi.BaseRef
-	}
+	h := hr.Head
 	steps.mark("head")
 	report := func() {
 		volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: shown.CommitID,
@@ -1298,6 +1372,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if atHead && !volViewLogOwes(mountID) {
 		report() // clears an error an earlier attempt left
 		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 
@@ -1330,7 +1405,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// (volLogHoldBack); the paths it holds back, and every other one the log
 	// recorded, are brought to head once head has them (volViewOwed).
 	defer volFileGate(mountID)()
-	now := time.Now()
+	now := volLogHoldClock(time.Now(), hr.Behind)
 	owed, settled, waiting, err := volViewOwed(ctx, mountID, hIdx, changes, now)
 	if err != nil {
 		return nil, fmt.Errorf("sync: log records: %w", err)
@@ -1345,6 +1420,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		volViewLogSettle(mountID, mi.Generation, settled)
 		report()
 		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
+		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
 	// From the first write on the view is part way to head until the last
@@ -1495,9 +1571,15 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// gate goes in between (a 20k-file catch-up held it for most of a
 	// minute). A file a batch wrote or removed meanwhile is the batch's: its
 	// rename below is dropped, and its record brings it to head once head
-	// has it (volViewOwed).
-	logWrote, untrack := volLogTrackExact(mountID)
+	// has it (volViewOwed). A batch reports every path it looks at, also
+	// the ones it then leaves alone (an entry over a version it cannot
+	// place, which this catch-up's own volViewAtHead made unknown to it):
+	// only a record made since tracking began says the batch changed the
+	// path. A rename dropped without one left the old version under a
+	// commit that names head's, with nothing owed: stale for good.
+	logTouched, untrack := volLogTrackExact(mountID)
 	defer untrack()
+	logWrote := volViewLogWroteSince(mountID, logTouched, time.Now())
 	slices.SortStableFunc(files, func(a, b *volimg.Entry) int { return cmp.Compare(a.MtimeNs, b.MtimeNs) })
 	for i, e := range files {
 		if i > 0 && i%volViewYieldEvery == 0 {
@@ -1527,15 +1609,24 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	steps.mark("stage")
 	kept := second[:0]
 	var dropped []volApplyOp
+	logOwns := map[string]bool{}
+	lookedAt := 0
 	for _, op := range second {
 		if op.Op == "rename" && logWrote(op.Path) {
 			dropped = append(dropped, volApplyOp{Op: "rm", Path: op.From})
+			logOwns[op.Path] = true
 			*applied--
 			continue
+		}
+		if op.Op == "rename" && logTouched(op.Path) {
+			lookedAt++
 		}
 		kept = append(kept, op)
 	}
 	second = kept
+	if lookedAt > 0 {
+		log.Printf("[host-agent] %s: sync %s: %d files a change-log batch looked at but left alone get head's version", sandboxID, mountID, lookedAt)
+	}
 	if len(dropped) > 0 {
 		_ = apply(dropped) // only temp files; a leftover is swept
 	}
@@ -1560,7 +1651,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	volViewLogSettle(mountID, mi.Generation, settled)
 	written := files[:0:0]
 	for _, e := range files {
-		if !logWrote(e.Path) {
+		if !logOwns[e.Path] {
 			written = append(written, e)
 		}
 	}
@@ -1568,6 +1659,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	report()
 	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
+	volSyncApplied(out, h.CommitID, hr.Behind)
 	return out, nil
 }
 
@@ -1755,9 +1847,14 @@ type volLocal struct {
 	// known, the per-file stat only gives milliseconds).
 	ino     uint64
 	mtimeNs int64
-	// raw is the batched stat line, the exact state the guarded batch
-	// compares against ("" when only the per-file stat answered).
+	// raw is the batched stat line (size, inode, type, mtime): what a
+	// sync or the log records a copy it placed by ("" when only the
+	// per-file stat answered).
 	raw string
+	// ctimeNs and cline: the inode's ctime (0: not known) and the batched
+	// stat line with it (volLocal.guard), from the batched stat only.
+	ctimeNs int64
+	cline   string
 	// A symlink (batched stat only) and where it points.
 	isLink bool
 	target string
@@ -1787,9 +1884,23 @@ func (l volLocal) matches(e *volimg.Entry) bool {
 		return false
 	}
 	if l.mtimeNs != 0 {
-		return l.mtimeNs == e.MtimeNs && l.ino == e.Ino
+		// The ctime too, when both know it: a write in place that restores
+		// the mtime (rsync -t --inplace, tar, touch -r) keeps the size, the
+		// inode and the mtime, never the ctime, which nothing sets back.
+		return l.mtimeNs == e.MtimeNs && l.ino == e.Ino && (l.ctimeNs == 0 || e.CtimeNs == 0 || l.ctimeNs == e.CtimeNs)
 	}
 	return l.mtimeMs == e.MtimeNs/1_000_000
+}
+
+// guard is what a guarded step expects the path to still be: the batched
+// stat line with the ctime, so a change between the stat and the step that
+// keeps the size, inode and mtime (a write in place with the mtime set
+// back) is seen. The plain line when the ctime is not known.
+func (l volLocal) guard() string {
+	if l.cline != "" {
+		return l.cline
+	}
+	return l.raw
 }
 
 // statAll stats every path in one exec: size, inode, type and the full
@@ -1827,13 +1938,15 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 	return out, nil
 }
 
-// volStatAllScript stats each argument: "size|ino|type|mtime", with
+// volStatAllScript stats each argument: "size|ino|type|mtime|ctime", with
 // "|<target>" appended for a symlink, or MISSING. It only reads.
-const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
 
-// volParseLocal reads one line of statAll's batched stat.
+// volParseLocal reads one line of statAll's batched stat. A line without
+// the ctime ("size|ino|type|mtime", the format a copy is recorded by) reads
+// as before, with no ctime known.
 func volParseLocal(line string) volLocal {
-	f := strings.SplitN(line, "|", 5)
+	f := strings.SplitN(line, "|", 6)
 	if line == "MISSING" || len(f) < 4 {
 		return volLocal{}
 	}
@@ -1841,8 +1954,15 @@ func volParseLocal(line string) volLocal {
 	ino, _ := strconv.ParseUint(f[1], 10, 64)
 	mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
 	l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
-	if f[2] == "symbolic link" && len(f) == 5 {
-		l.isLink, l.target = true, f[4]
+	rest := f[4:]
+	if len(rest) > 0 {
+		if ct, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", rest[0]); err == nil {
+			l.ctimeNs, l.cline = ct.UnixNano(), strings.Join(f[:5], "|")
+			rest = rest[1:]
+		}
+	}
+	if f[2] == "symbolic link" && len(rest) > 0 {
+		l.isLink, l.target = true, strings.Join(rest, "|")
 	}
 	if perr == nil {
 		l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
@@ -1986,15 +2106,14 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 	return g.chown(ctx, p, e)
 }
 
-// chown gives p head's owner, and head's mode where the guest agent's
-// umask (022: it is the guest's init) narrowed it: a group- or
-// other-writable mode, or sticky (setuid and setgid never apply:
-// volGuestMode). The mode goes after the chown.
 // volSyncedFolder is the record of a folder the guest already had that the
 // sync brought to head's version e (its mode and owner): head's version
 // now, by its inode. Without it, a record of the version a sync or the log
 // first made it as stayed, and a removal logged against that older version
-// (by a writer that never saw head's newer one) took the folder.
+// (by a writer that never saw head's newer one) took the folder. It is the
+// drive log's rmdir guard's: a commit whose base holds the folder keeps it
+// as its own (volOwnSinceBase), so a commit of the files the sync wrote into
+// it still carries a version of its own.
 func volSyncedFolder(p string, e *volimg.Entry, local volLocal) (vold.AdoptEntry, bool) {
 	if local.ino == 0 || e.Type != volimg.TypeDir {
 		return vold.AdoptEntry{}, false
@@ -2031,6 +2150,10 @@ func volMetaScript(own bool, mode uint32) string {
 	return script
 }
 
+// chown gives p head's owner, and head's mode where the guest agent's
+// umask (022: it is the guest's init) narrowed it: a group- or
+// other-writable mode, or sticky (setuid and setgid never apply:
+// volGuestMode). The mode goes after the chown.
 func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
 	mode := volGuestMode(e.Mode)
 	own := e.UID != 0 || e.GID != 0
@@ -2105,8 +2228,8 @@ func (g volGuestFS) replaceFile(ctx context.Context, p string, e *volimg.Entry, 
 // ---- guarded file ops ----
 
 // volGuardScript runs a batch of file ops in the guest. Each op compares the
-// path's stat line with the one the sync decided on, and acts only if it is
-// unchanged, in one process a few microseconds before the rename or unlink:
+// path's stat line, ctime included (volLocal.guard), with the one the sync
+// decided on, and acts only if it is unchanged, in one process a few microseconds before the rename or unlink:
 //
 //	D path expect      remove path if it is still expect
 //	W path tmp expect  rename tmp over path if path is still expect
@@ -2119,17 +2242,18 @@ func (g volGuestFS) replaceFile(ctx context.Context, p string, e *volimg.Entry, 
 // a write the guest makes after it changes the mtime.
 const volGuardScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
+sg() { stat -c '%s|%i|%F|%y|%z' -- "$1" 2>/dev/null || echo MISSING; }
 while [ $# -gt 0 ]; do
   op=$1; t=$2; shift 2
   if [ "$op" = D ]; then
     exp=$1; shift
-    if [ "$(st "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
+    if [ "$(sg "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
     continue
   fi
   tmp=$1; exp=$2; shift 2
   id=$(st "$tmp")
   if [ "$id" = MISSING ]; then echo ERR; continue; fi
-  if [ "$(st "$t")" != "$exp" ]; then rm -f -- "$tmp"; echo KEPT; continue; fi
+  if [ "$(sg "$t")" != "$exp" ]; then rm -f -- "$tmp"; echo KEPT; continue; fi
   if mv -f -- "$tmp" "$t"; then echo "OK $id"; else rm -f -- "$tmp"; echo ERR; fi
 done`
 
@@ -2203,6 +2327,63 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 // each at its commit (B) and removed it since, and head changed only the
 // directory's own entry. One that something this sync writes lives under is
 // needed after all.
+// volLogRemadeFolders are the folders of changes (the mount's commit's
+// folder B, head's M) that the drive change log removed from the guest since
+// that commit (logApplied: its records, a removal as Gone with the version it
+// removed), where head holds a folder made after the removed one: its writer
+// removed the folder and made it again. The guest has none, so the sync makes
+// head's. Taken as a change of the folder's times alone (or as a removal the
+// guest made itself, volGoneDirs), it was left out, while the sync handed the
+// mount head's folder all the same: the mount's next commit lacked it, and the
+// merge, the mount having been given that folder, took it out of head for
+// every mount, its writer's too. The log's removal of the version head still
+// holds stays (the writer's removal is on its way to head).
+func volLogRemadeFolders(changes []volimg.Change, logApplied []vold.AdoptEntry) map[string]bool {
+	var removed map[string]string
+	for _, r := range logApplied {
+		if r.Gone && r.LogAt > 0 {
+			if removed == nil {
+				removed = map[string]string{}
+			}
+			removed[r.Path] = r.Vid
+		}
+	}
+	out := map[string]bool{}
+	if len(removed) == 0 {
+		return out
+	}
+	for _, ch := range changes {
+		if ch.Del || ch.B == nil || ch.M == nil || ch.B.Type != volimg.TypeDir || ch.M.Type != volimg.TypeDir {
+			continue
+		}
+		// The removal must cover the commit's folder: one newer than it (a
+		// sync made head's folder since, and the mount committed it) was not
+		// what the log removed, and its absence is the guest's own rmdir.
+		if v, ok := removed[ch.Path]; ok && volLogVidNewer(volimg.VidString(ch.M.Vid), v) && !volLogVidNewer(volimg.VidString(ch.B.Vid), v) {
+			out[ch.Path] = true
+		}
+	}
+	return out
+}
+
+// volSyncFolderMadeAgain reports a folder the guest holds at a path whose
+// folder head removed (b, as the mount's commit indexed it) that is not that
+// folder: another inode, or the same inode number with another ctime. ext4
+// hands a removed folder's inode to the next one made, so a writer that
+// removed its folder and made it again a moment later held the new one under
+// the old number; matched by the number alone, a sync whose head removed the
+// old one (a commit of the mount from before the mkdir) removed the new one,
+// and the writer's next commit took it out of head for every mount. A folder
+// the guest changed since the commit (a file or folder made or removed in it)
+// moves the ctime as well, and stays for the same reason the user's newer
+// file does: its next commit and the merge decide it.
+func volSyncFolderMadeAgain(b *volimg.Entry, l volLocal) bool {
+	if !l.isDir || b == nil || b.Type != volimg.TypeDir || l.ino == 0 || b.Ino == 0 {
+		return false
+	}
+	return l.ino != b.Ino || !volSameCommittedFolder(b, l)
+}
+
 // volDropDirTimes drops the directories head holds exactly as the mount's
 // commit does but for their times (and so their vid): a sync can change
 // nothing there. Such a pair never converges by itself: a directory whose
@@ -2211,11 +2392,13 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 // moved, so every later sync found it again (thousands of directories,
 // applied as no-ops, on every sync of a converged mount). A directory with
 // a change below it stays: the sync may have to make it again for that.
-func volDropDirTimes(changes []volimg.Change) []volimg.Change {
+//
+// Not those in remade (volLogRemadeFolders): the guest no longer has them.
+func volDropDirTimes(changes []volimg.Change, remade map[string]bool) []volimg.Change {
 	same := func(ch volimg.Change) bool {
 		b, m := ch.B, ch.M
 		return !ch.Del && b != nil && m != nil && b.Type == volimg.TypeDir && m.Type == volimg.TypeDir &&
-			b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID
+			b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID && !remade[ch.Path]
 	}
 	under := map[string]bool{} // folders of a change that stays
 	for _, ch := range changes {

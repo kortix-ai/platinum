@@ -173,8 +173,28 @@ func newFastMount(t *testing.T, size int64, inline bool) (*Mount, *fastCP, *memO
 	}
 	m.st.VolumeID = "vol_fast"
 	m.st.Policy.InlineMeta = inline
-	t.Cleanup(m.baseWG.Wait) // before the temp dir goes
+	m.st.Policy.ZstdBody = inline
+	t.Cleanup(func() { stopLoopForCleanup(t, m) }) // before the temp dir goes
 	return m, cp, objs
+}
+
+// stopLoopForCleanup ends a test's mount: its commit loop first, when the test
+// started one, then the base.bin writes the loop queued. A closed mount's loop
+// keeps retrying its commit after the test returns. Left running, it calls
+// persistBase while this cleanup waits on baseWG (`go test -race` reports Add
+// during Wait: the f119824f7 prod deploy, 2026-11-02) or after it returned, and
+// writes base.bin into a temp dir being removed ("directory not empty").
+func stopLoopForCleanup(t *testing.T, m *Mount) {
+	if m.stopOnce != nil {
+		m.closeStop()
+		select {
+		case <-m.loopDone:
+		case <-time.After(30 * time.Second):
+			t.Errorf("%s: the commit loop did not stop within 30 s of the test's end", m.key())
+			return
+		}
+	}
+	m.baseWG.Wait()
 }
 
 func takeEpoch(t *testing.T, m *Mount) *epoch {
@@ -213,6 +233,9 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	}
 	if kinds[MetaImage] != 1 || kinds[MetaIndex] != 1 || kinds[MetaMaps] != 1 || kinds[MetaIdx] != 1 {
 		t.Fatalf("inline metadata kinds: %v", kinds)
+	}
+	if !req.Zstd {
+		t.Fatal("the commit request does not carry the policy's zstdBody")
 	}
 	if req.IntentID != "" || cp.intents != 0 {
 		t.Fatalf("a small inline commit opened an intent (%q, %d)", req.IntentID, cp.intents)

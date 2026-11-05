@@ -47,6 +47,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, mkdtemp, open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CHUNK_REC } from './format';
 import type { ObjKind } from './s3';
 import { captureMessage } from '../observability';
 
@@ -74,6 +75,14 @@ export type SweepVolume = {
    * recipe it has not read.
    */
   chunked?: boolean;
+  /**
+   * Set for a live format 2 data volume whose head counts toward the dedup
+   * figure (HeadDedup): the head commit and its file bytes, read together
+   * from the volume's row.
+   */
+  head?: { commitId: string; logicalBytes: number; fork: boolean };
+  /** A live volume's file bytes (any format): the census's logical total. */
+  logicalBytes?: number;
 };
 export type SweepRoot = {
   imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string;
@@ -90,10 +99,20 @@ export interface SweepIO {
   roots(v: SweepVolume): Promise<SweepRoot[]>;
   /** null when the image or the index is missing. */
   readRoot(r: SweepRoot): Promise<ParsedRoot | null>;
-  /** A map segment's block shas (hex, or raw 32-byte records); null when missing everywhere. */
-  readMap(sha: string): Promise<string[] | Uint8Array | null>;
-  /** The packs block sha's recipe names (raw 32-byte records); null when the block has no recipe (it is stored whole). */
-  readRecipe?(sha: string): Promise<Uint8Array | null>;
+  /**
+   * A map segment's block shas (hex, or raw 32-byte records); null when
+   * missing everywhere. `v` is the volume whose walk names it: a sweep over
+   * several orgs (the _platform sweep) reads it from that volume's org. A
+   * segment is content addressed, so its parse is cached by sha alone.
+   */
+  readMap(sha: string, v?: SweepVolume): Promise<string[] | Uint8Array | null>;
+  /**
+   * The packs block sha's recipe names (raw 32-byte records); null when the
+   * block has no recipe (it is stored whole). With `chunks` the dedup figure
+   * can parse the recipe's chunk table (recipeRefsRaw), called only for a
+   * head's block and never on the packs' path.
+   */
+  readRecipe?(sha: string): Promise<Uint8Array | { packs: Uint8Array; chunks?: () => Uint8Array } | null>;
   /** Whether the org has (or had) format 2 volumes: only then are recipes and packs listed. */
   chunked?(): Promise<boolean>;
   /** Packs the sweep deleted for good (the chunk catalog drops their rows). */
@@ -121,6 +140,14 @@ export interface SweepIO {
   saveReach?(v: SweepVolume, src: string): Promise<void>;
   /** Forget a deleted volume's record. */
   dropReach?(v: SweepVolume): Promise<void>;
+  /**
+   * The dedup figure's record of a head's blocks (HeadDedup), as loadReach /
+   * saveReach / dropReach, apart from the reach record. Without these every
+   * measurement reads every head.
+   */
+  loadHead?(v: SweepVolume, dst: string): Promise<boolean>;
+  saveHead?(v: SweepVolume, src: string): Promise<void>;
+  dropHead?(v: SweepVolume): Promise<void>;
 }
 
 /** What survives a restart: the run's clock, which shards are done, and the bill so far. */
@@ -132,6 +159,12 @@ export type SweepProgress = {
   done: number[];
   bill: Record<string, number>;
   counters: SweepCounters;
+  /** The run's dedup figure, once a call measured it: later calls of the run neither measure again nor lose it. */
+  heads?: HeadDedup;
+  /** The storage census so far: what the shards done have listed, by object kind. */
+  census?: Census;
+  /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
+  headObjs?: { level: number; keys: string[] };
 };
 export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number };
 
@@ -167,9 +200,77 @@ export type SweepOpts = {
   sliceMs?: number;
   /** Where the pass spill files go (default: the OS temp dir). */
   tmpDir?: string;
+  /** Heads a sliced call measures before it samples instead (default HEAD_SLICED_MAX); the sample is this many. */
+  headSampleMax?: number;
+  /**
+   * The most candidates this call quarantines (a capped first apply of a
+   * new sweep); the rest stay where they are, counted in `capped`, for a
+   * later run. Unset: no cap. The trash pass is not capped: it only deletes
+   * what an earlier, capped, call quarantined.
+   */
+  quarantineMax?: number;
 };
 
+/**
+ * The status page's dedup figure for one org, measured by a call's walk:
+ * file bytes of live format 2 data volume heads ÷ the raw bytes those heads
+ * reference, each distinct chunk (or whole block) once. History, map
+ * segments and index pages are left out. `stored` is the same bytes as they
+ * are stored: each chunk's share of its compressed frame (a whole block, its
+ * raw size), so file bytes ÷ stored is the end-to-end reduction, compression
+ * included; records written before it lack it. `own` counts volumes made
+ * from scratch; `all` adds forks, which share their source's bytes by
+ * construction (a fork of a fork too).
+ */
+export type HeadDedup = {
+  own: { volumes: number; logical: number; raw: number; stored?: number };
+  all: { volumes: number; logical: number; raw: number; stored?: number };
+  /** The chunk sample's level: raw counts 1 in 2^level distinct chunks, scaled up (0: exact). */
+  sampleLevel: number;
+  /** The run clock it was measured at. */
+  at: number;
+  /**
+   * Set when only a deterministic sample of the org's heads was measured (a
+   * sliced call of an org with more than HEAD_SLICED_MAX heads): the figure is
+   * over `heads` of the `of` heads, volumes and logical bytes included, so
+   * its ratios are lower bounds (a sample shares less than the whole). A
+   * later call that is not sliced measures them all and drops it.
+   */
+  sample?: { heads: number; of: number };
+};
+
+/**
+ * What one org's bucket holds, by object kind, as the sweep's listings see
+ * it. Every listed object lands in exactly one of `billed` (owned by a volume:
+ * these sum to the org's bill), `held` (live only through held inline
+ * metadata, billed to nobody) or `unreferenced` (no retained root reaches it
+ * yet: garbage inside the trash window, or shadowed by another kind's object of
+ * the same sha). `atHead` is the part of `billed` the measured heads reach
+ * (packs, recipes, blocks only; the rest is history, maps and index pages are
+ * not split), estimated from a sha sample (HeadObjs); a count of objects is exact.
+ */
+export type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
+export type Census = {
+  kinds: Partial<Record<ObjKind, KindCensus>>;
+  /** Sum of the volumes' bill: equals the sum of `billed` over kinds. */
+  billed: number;
+  /** The part of `billed` owned by the measured format 2 data volumes (the heads' own bills). */
+  billedHeads: number;
+  /** Live volumes' file bytes, every format, forks at full size. */
+  logical: number;
+  /** The at-head sample's level (bytes are scaled by 2^level), when heads were measured. */
+  headSampleLevel?: number;
+  /** Heads measured, of those the walk found. */
+  heads?: { measured: number; of: number };
+  at: number;
+};
+const emptyCensus = (): Census => ({ kinds: {}, billed: 0, billedHeads: 0, logical: 0, at: 0 });
+
 export type SweepOutcome = SweepCounters & {
+  /** The dedup figure of this call's walk; present only when the run completed and the org has format 2 volumes. */
+  heads?: HeadDedup;
+  /** The org's storage census; present only when the run completed. */
+  census?: Census;
   /** Billed bytes per live volume that owns something; absent until every shard is done. */
   bill: Map<string, number> | null;
   complete: boolean;
@@ -194,7 +295,16 @@ export type SweepOutcome = SweepCounters & {
   /** Roots parsed this call, and live volumes whose recorded reach was used unchanged. */
   rootReads: number;
   reachHits: number;
+  /** Candidates left in place by `quarantineMax` this call. */
+  capped?: number;
+  /**
+   * A dry run only: what it would have quarantined, the objects that are
+   * unreferenced, past the trash window and older than the oldest intent,
+   * by kind (a real run quarantines them, less the ones a writer claims).
+   */
+  dryRunCandidates?: DryRunCandidates;
 };
+export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
@@ -801,6 +911,122 @@ class ListCursor {
   async close(): Promise<void> { await this.it.return?.().catch(() => {}); }
 }
 
+// ── format 2: the dedup figure ────────────────────────────────────────────
+
+/** A block a head reaches with no recipe is stored whole: its raw size. */
+const BLOCK_RAW = 1_048_576;
+/** The most a chunk's stored share can be in a HeadChunks entry: under 2^22, the most a chunk holds. */
+const STORED_SHARE_MAX = (1 << 22) - 1;
+/** Distinct chunks the dedup figure holds at once (about 30 MB). */
+const HEAD_CHUNKS_CAP = 1 << 18;
+/**
+ * Heads a sliced call measures: an org with more is measured by the call that
+ * runs to its end (gc.ts slices only an org's first call of a run), so a
+ * figure is read once a run, not once a slice.
+ */
+const HEAD_SLICED_MAX = 500;
+/** Heads a run measures at most; an org with more keeps its last figure. */
+const HEAD_RUN_MAX = 20_000;
+/** A head's record of its blocks: a reach record of its one root. */
+const REACH_VERSION_HEAD = 4;
+
+/**
+ * The distinct chunks the heads reference, and whether a volume made from
+ * scratch (not a fork) is among them. Exact up to HEAD_CHUNKS_CAP chunks;
+ * past it, a hash sample: a chunk is kept while its sha's top `level` bits
+ * are zero, and each level halves what is kept. Chunk shas are uniform, and a
+ * chunk is in or out by its sha alone (every copy of it alike), so the sample's
+ * raw bytes times 2^level estimate the whole, within a fraction of a percent
+ * at this size. Memory is bounded however much the org stores.
+ */
+export class HeadChunks {
+  level = 0;
+  /**
+   * latin1 sha -> ((raw length * 2^22 + stored share) * 2) + (1 when a
+   * non-fork head references it). A chunk is at most 4 MiB (2^22), and its
+   * stored share is clamped under 2^22, so the sum is exact in a double.
+   */
+  private kept = new Map<string, number>();
+  private top = (k: string) => ((k.charCodeAt(0) << 24) | (k.charCodeAt(1) << 16) | (k.charCodeAt(2) << 8) | k.charCodeAt(3)) >>> 0;
+  private keeps = (top: number) => this.level === 0 || top >>> (32 - this.level) === 0;
+  /** `recs`: CHUNK_REC-byte records: u32 raw length, u32 stored share, then the sha (recipeRefsRaw). */
+  add(recs: Buffer, own: boolean): void {
+    for (let at = 0; at + CHUNK_REC <= recs.length; at += CHUNK_REC) {
+      if (!this.keeps(recs.readUInt32BE(at + 8))) continue;
+      const k = recs.toString('latin1', at + 8, at + CHUNK_REC);
+      const v = this.kept.get(k);
+      const flag = own ? 1 : 0;
+      if (v === undefined) {
+        const stored = Math.min(recs.readUInt32LE(at + 4), STORED_SHARE_MAX);
+        this.kept.set(k, (recs.readUInt32LE(at) * (STORED_SHARE_MAX + 1) + stored) * 2 + flag);
+      } else if (flag && v % 2 === 0) this.kept.set(k, v + 1);
+    }
+    while (this.kept.size > HEAD_CHUNKS_CAP && this.level < 32) {
+      this.level++;
+      for (const k of this.kept.keys()) if (!this.keeps(this.top(k))) this.kept.delete(k);
+    }
+  }
+  /** Raw and stored bytes, estimated past the cap: [non-fork heads, all heads] of each. */
+  totals(): { raw: [number, number]; stored: [number, number] } {
+    const raw: [number, number] = [0, 0];
+    const stored: [number, number] = [0, 0];
+    for (const v of this.kept.values()) {
+      const own = v % 2;
+      const q = (v - own) / 2;
+      const r = Math.floor(q / (STORED_SHARE_MAX + 1));
+      const s = q - r * (STORED_SHARE_MAX + 1);
+      raw[1] += r;
+      stored[1] += s;
+      if (own) { raw[0] += r; stored[0] += s; }
+    }
+    const scale = 2 ** this.level;
+    return { raw: [raw[0] * scale, raw[1] * scale], stored: [stored[0] * scale, stored[1] * scale] };
+  }
+  /** Raw bytes, estimated past the cap: [non-fork heads, all heads]. */
+  raw(): [number, number] { return this.totals().raw; }
+}
+
+/**
+ * A sha sample of the objects (blocks, recipes, packs) the measured heads
+ * reach, for the census's at-head split. An object is kept while its sha's top
+ * `level` bits are zero, and the level rises to hold at most HEAD_OBJS_CAP
+ * keys (the first 8 bytes of the sha). Bounded however much the org stores, and
+ * small enough to ride in the sweep's progress record.
+ */
+const HEAD_OBJS_CAP = 2048;
+export class HeadObjs {
+  level = 0;
+  private keys = new Set<string>();
+  private keeps = (top: number) => this.level === 0 || top >>> (32 - this.level) === 0;
+  static from(j: { level: number; keys: string[] }): HeadObjs {
+    const o = new HeadObjs();
+    o.level = j.level;
+    o.keys = new Set(j.keys);
+    return o;
+  }
+  toJSON(): { level: number; keys: string[] } { return { level: this.level, keys: [...this.keys] }; }
+  /** `sha`: 64 hex digits. */
+  addHex(sha: string): void {
+    const key = sha.slice(0, 16);
+    if (this.keeps(parseInt(key.slice(0, 8), 16))) this.insert(key);
+  }
+  /** The raw 32-byte sha at `buf[at]`. */
+  addRaw(buf: Buffer, at: number): void {
+    if (this.keeps(buf.readUInt32BE(at))) this.insert(buf.toString('hex', at, at + 8));
+  }
+  private insert(key: string): void {
+    this.keys.add(key);
+    while (this.keys.size > HEAD_OBJS_CAP && this.level < 32) {
+      this.level++;
+      for (const k of this.keys) if (!this.keeps(parseInt(k.slice(0, 8), 16))) this.keys.delete(k);
+    }
+  }
+  has(sha: string): boolean { return this.keys.size > 0 && this.keys.has(sha.slice(0, 16)); }
+}
+
+/** What resolvePacks counts for the dedup figure: the heads' blocks (by partition) in, chunks and whole blocks out. */
+type HeadTally = { hblk: Spill; chunks: HeadChunks; objs: HeadObjs; whole: [number, number]; failed: boolean };
+
 /**
  * Resolves the chunked volumes' blocks to their packs: each block partition,
  * sorted, is joined against one listing of recipes/ and trash/recipes/ per
@@ -813,6 +1039,7 @@ class ListCursor {
 async function resolvePacks(
   io: SweepIO, cblk: Spill, ages: string[], toSpill: (owner: number) => Sink, alive: () => void, par: number,
   add: (c: { reads: number; listed: number; whole: number }) => void,
+  heads: HeadTally | null = null,
 ): Promise<void> {
   await eachLimit(shardPrefixes(16), RESOLVE_PARALLEL, async (h) => {
     const org = new ListCursor(io.listObjects('recipes', h), 'recipes');
@@ -834,21 +1061,58 @@ async function resolvePacks(
             if (cur === undefined || ages[owner]! < ages[cur]!) best.set(sha, owner);
           }
         }
-        const found: Array<{ sha: string; owner: number }> = [];
+        // The heads' blocks in the partition (dedup figure): 1 when a
+        // non-fork head reaches the block, 0 when only forks do. Every one is
+        // a retained root's block, so also in `best`.
+        // Never fatal: a read that fails drops the figure, not the sweep.
+        const head = new Map<string, number>();
+        if (heads && !heads.failed) {
+          try {
+            for await (const chunk of heads.hblk.read(p)) {
+              for (let o = 0; o < chunk.length; o += REC) {
+                const sha = chunk.toString('hex', o + 4, o + REC);
+                head.set(sha, Math.max(head.get(sha) ?? 0, chunk.readUInt32LE(o)));
+              }
+            }
+          } catch { heads.failed = true; head.clear(); }
+        }
+        const found: Array<{ sha: string; owner: number; head?: number }> = [];
         for (const sha of [...best.keys()].sort()) {
-          if (await org.has(sha) || await trash.has(sha)) found.push({ sha, owner: best.get(sha)! });
-          else whole++;
+          if (await org.has(sha) || await trash.has(sha)) found.push({ sha, owner: best.get(sha)!, head: head.get(sha) });
+          else {
+            whole++;
+            const h = head.get(sha);
+            if (h !== undefined && heads) {
+              heads.whole[1] += BLOCK_RAW;
+              if (h) heads.whole[0] += BLOCK_RAW;
+              heads.objs.addHex(sha);
+            }
+          }
         }
         best.clear();
-        await eachLimit(found, par, async ({ sha, owner }) => {
+        head.clear();
+        await eachLimit(found, par, async ({ sha, owner, head: h }) => {
           reads++;
           const got = await io.readRecipe!(sha);
           // A listed recipe was part of the live reach calculation. If it
           // disappears before GET, its packs are unknown, not unreachable.
           // Abort before collection; a later sweep can take a fresh listing.
           if (!got) throw new SweepAbort(`listed recipe ${sha} disappeared before its pack references could be read`);
-          const packs = Buffer.from(got.buffer, got.byteOffset, got.byteLength);
+          const refs = got instanceof Uint8Array ? { packs: got, chunks: undefined } : got;
+          if (h !== undefined && heads) {
+            // A chunk table that will not parse counts the block whole: the
+            // figure is an estimate, the packs below are what GC needs.
+            let chunks: Uint8Array | null = null;
+            try { chunks = refs.chunks?.() ?? null; } catch { chunks = null; }
+            if (chunks) heads.chunks.add(Buffer.from(chunks.buffer, chunks.byteOffset, chunks.byteLength), h === 1);
+            else { heads.whole[1] += BLOCK_RAW; if (h) heads.whole[0] += BLOCK_RAW; }
+          }
+          const packs = Buffer.from(refs.packs.buffer, refs.packs.byteOffset, refs.packs.byteLength);
           if (packs.length % SHA) throw new SweepAbort(`recipes/${sha} is torn`);
+          if (h !== undefined && heads) {
+            heads.objs.addHex(sha);
+            for (let at = 0; at < packs.length; at += SHA) heads.objs.addRaw(packs, at);
+          }
           const sink = toSpill(owner);
           for (let at = 0; at < packs.length; at += SHA) { const w = sink(packs, at); if (w) await w; }
         });
@@ -877,6 +1141,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let wholeBlocks = 0;
   let cblkRecords = 0;
   let resolveMs = 0;
+  const wouldQuarantine: DryRunCandidates = { objects: 0, bytes: 0, kinds: {} };
+  let quarantineLeft = opts.quarantineMax ?? Infinity;
+  let capped = 0;
   const chunkedOrg = !!(await io.chunked?.());
   const kinds = chunkedOrg ? [...KINDS, ...CHUNK_KINDS] : KINDS;
   // Recipes are resolved only where they are listed (and so swept).
@@ -892,6 +1159,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let counters = zero();
   const done = new Set<number>();
   const bill = new Map<string, number>();
+  let heads: HeadDedup | null = null;
+  let headObjs: HeadObjs | null = null;
+  let census: Census = emptyCensus();
+  let censusPartial = false;
   let resumed = false;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
@@ -905,6 +1176,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       counters = { ...zero(), ...p.counters };
       for (const i of p.done) done.add(i);
       for (const [k, v] of Object.entries(p.bill)) bill.set(k, v);
+      heads = p.heads ?? null;
+      headObjs = p.headObjs ? HeadObjs.from(p.headObjs) : null;
+      // Progress saved before the census was kept lacks the shards it did: no census this run.
+      if (p.census) census = JSON.parse(JSON.stringify(p.census)); else if (p.done.length) censusPartial = true;
       resumed = true;
     } else if (p && why) {
       // Work thrown away is days of a big org's run: say so.
@@ -921,11 +1196,31 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let unsaved: unknown = null;
   const save = () => {
     if (opts.dryRun) return saving;
-    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters } };
+    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters }, ...(heads ? { heads } : {}), ...(headObjs ? { headObjs: headObjs.toJSON() } : {}), ...(censusPartial ? {} : { census: JSON.parse(JSON.stringify(census)) }) };
     saving = saving.then(() => io.saveProgress(snap)).then(() => { unsaved = null; }, (e) => { unsaved = e; });
     return saving;
   };
   if (!resumed && !opts.dryRun) await save();
+
+  // This call's walk: the live volumes' file bytes and the measured heads' ids.
+  let logicalLive = 0;
+  const headVols: string[] = [];
+  /** The census once every shard is done: the per-kind sums from the shards, the totals from the bill and this walk. */
+  const finishCensus = (): Census => {
+    let billed = 0;
+    for (const b of bill.values()) billed += b;
+    let billedHeads = 0;
+    for (const id of headVols) billedHeads += bill.get(id) ?? 0;
+    const kindsOut: Census['kinds'] = {};
+    for (const [k, v] of Object.entries(census.kinds) as Array<[ObjKind, KindCensus]>) {
+      kindsOut[k] = { ...v, ...(v.atHead !== undefined ? { atHead: Math.min(Math.round(v.atHead), v.billed) } : {}) };
+    }
+    return { kinds: kindsOut, billed, billedHeads, logical: logicalLive, at: now, ...(headObjs ? { headSampleLevel: headObjs.level } : {}), ...(heads ? { heads: { measured: heads.all.volumes, of: headVols.length } } : {}) };
+  };
+  // Later non-locator kinds shadow earlier ones of the same sha in the bill (sizes below).
+  const nonLocs = kinds.filter((k) => k !== 'locs');
+  const laterOf = new Map<ObjKind, ObjKind[]>(nonLocs.map((k, i) => [k, nonLocs.slice(i + 1)]));
+  const HEAD_KINDS = new Set<ObjKind>(['blocks', 'recipes', 'packs']);
 
   const todo = prefixes.map((_, i) => i).filter((i) => !done.has(i));
   const passes: number[][] = [];
@@ -941,7 +1236,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let reachHits = 0;
   if (!passes.length) {
     await saving;
-    return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs };
+    return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
   }
 
   const volParallel = Math.max(1, opts.volumeParallel ?? 8);
@@ -962,6 +1257,20 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     // may name a pack in a shard still to do: resolved from the filtered
     // spill, that pack would lose its only reference and be reclaimed live.
     const cblk = resolving ? await Spill.within(spill.dir, 'cblk', CBLK_PARTS, pending, meter) : null;
+    // The dedup figure (HeadDedup): every block a measured head reaches, by
+    // the same partitions as cblk, read beside it when the packs are resolved.
+    // Not when an earlier call of this run measured it (progress holds it).
+    // A sliced call samples a big org's heads; a later call that is not
+    // sliced measures a sampled figure over again, whole.
+    const sliced = opts.sliceMs !== undefined || opts.deadline !== undefined;
+    let tally: HeadTally | null = null;
+    if (cblk && (!heads || (heads.sample && !sliced))) {
+      try { tally = { hblk: await Spill.within(spill.dir, 'hblk', CBLK_PARTS, pending, meter), chunks: new HeadChunks(), objs: new HeadObjs(), whole: [0, 0], failed: false }; } catch { tally = null; }
+    }
+    let sampled: { heads: number; of: number } | undefined;
+    const headSum = { own: { volumes: 0, logical: 0 }, all: { volumes: 0, logical: 0 } };
+    /** The measured volumes and their head roots, as the walk finds them; read after it. */
+    const headRoots: Array<{ v: SweepVolume; r: SweepRoot }> = [];
     // 1. Every sha every retained root reaches, once, into the spill of its
     //    pass. Owner: the index of the volume, a deleted one (still in the
     //    trash window, billed up to its delete) ranked after every live one,
@@ -987,11 +1296,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     let reached = 0;
     let seq = 0;
     const missing = { n: 0 };
-    const readMap = async (sha: string): Promise<Buffer | null> => {
+    const readMap = async (sha: string, v: SweepVolume): Promise<Buffer | null> => {
       const hit = cache.get(sha);
       if (hit) return hit;
       mapReads++;
-      const got = await io.readMap(sha);
+      const got = await io.readMap(sha, v);
       if (!got) return null;
       let shas: Buffer;
       if (Array.isArray(got)) {
@@ -1027,7 +1336,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         await eachLimit(segs, par, async (seg) => {
           await ioPool.take(MAP_READ_BYTES);
           try {
-            const blocks = await readMap(seg);
+            const blocks = await readMap(seg, v);
             if (!blocks) {
               if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
               missing.n++;
@@ -1045,10 +1354,81 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         await eachLimit(roots, par, v.deleted ? async (r) => { try { await walk(r); } catch { missing.n++; } } : walk);
       } finally { meter.add(-seenMaps.size * SEEN_ENTRY_BYTES); }
     };
+    /**
+     * The blocks of `v`'s head, to the dedup figure's block spill. From the
+     * head's record when it is of this head (one read), else walked (its
+     * image and map segments) and recorded. Only counts: it never fails the
+     * sweep (the caller catches), and the walk decides what is live.
+     */
+    const measureHead = async (v: SweepVolume, r: SweepRoot): Promise<void> => {
+      const h = v.head!;
+      const flag = h.fork ? 0 : 1;
+      const sink: Sink = (b, at) => tally!.hblk.add(b[at]!, flag, b, at);
+      const base = join(spill.dir, `h${seq++}`);
+      const rid = [rootId(r)];
+      await volumesPool.take(VOLUME_BYTES);
+      const ws = spare.pop() ?? workspace();
+      const into = new ShaRun(base, ws);
+      try {
+        let rec: Awaited<ReturnType<typeof checkReach>> = null;
+        if (io.loadHead) {
+          await ioPool.take(REACH_PART_BYTES);
+          let got = false;
+          try { got = await io.loadHead(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
+          if (got) rec = await checkReach(`${base}-old`, ws.stageB, REACH_VERSION_HEAD);
+        }
+        if (rec && rec.roots.size === 1 && rec.roots.has(rid[0]!)) {
+          const rd = await Reader.open(`${base}-old`, rec.start, rec.end, ws.stageB);
+          try {
+            while (await rd.fill()) {
+              for (let at = 0; at < rd.len; at += SHA) { const w = sink(rd.buf, at); if (w) await w; }
+            }
+          } finally { await rd.close(); }
+        } else {
+          rootReads++;
+          const root = await io.readRoot(r);
+          if (!root) return;
+          const segs = [...new Set(root.segments.filter((x): x is string => !!x))];
+          await eachLimit(segs, par, async (seg) => {
+            await ioPool.take(MAP_READ_BYTES);
+            try {
+              const blocks = await readMap(seg, v);
+              if (!blocks) throw new SweepAbort(`maps/${seg} is missing`);
+              await into.add(blocks, 0, blocks.length / SHA);
+            } finally { ioPool.give(MAP_READ_BYTES); }
+          });
+          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD) : null;
+          try {
+            await into.drain((b, at) => {
+              const a = save?.push(b, at);
+              const w = sink(b, at);
+              return a && w ? Promise.all([a, w]).then(() => {}) : (a ?? w);
+            });
+          } catch (e) { await save?.abandon(); throw e; }
+          if (save) {
+            await save.finish();
+            await io.saveHead!(v, `${base}-new`).catch(() => {});
+          }
+        }
+        for (const x of h.fork ? [headSum.all] : [headSum.all, headSum.own]) { x.volumes++; x.logical += h.logicalBytes; }
+      } finally {
+        await into.dispose();
+        spare.push(ws);
+        volumesPool.give(VOLUME_BYTES);
+        await rm(`${base}-old`, { force: true }).catch(() => {});
+        await rm(`${base}-new`, { force: true }).catch(() => {});
+      }
+    };
     const reach = async (v: SweepVolume, owner: number) => {
       alive();
       let roots = await io.roots(v);
       rootsSeen += roots.length;
+      if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
+      if (v.head && v.chunked && !v.deleted) headVols.push(v.id);
+      if (tally && v.head && v.chunked && !v.deleted) {
+        const r = roots.find((x) => x.commitId === v.head!.commitId && !x.indexPending);
+        if (r) headRoots.push({ v, r });
+      }
       const base = join(spill.dir, `v${seq++}`);
       // The volume's working memory, held until its reach is in the spill.
       await volumesPool.take(VOLUME_BYTES);
@@ -1059,6 +1439,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           await walkRoots(v, roots, into);
           reached += await into.drain(reachSink(v, owner));
           if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
+          if (!opts.dryRun) await io.dropHead?.(v).catch(() => {});
           return;
         }
         // An index.bin can appear while its DB hash is still pending. Its
@@ -1151,11 +1532,46 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     }
     if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
     if (!resumed) counters.deletedMissing = missing.n;
+    if (tally) {
+      // The dedup figure's heads: all of them, or a deterministic sample of
+      // headSampleMax when the call is sliced (a slice has a time budget the
+      // walk of thousands of heads would spend) or the org is past HEAD_RUN_MAX.
+      // Sampled by a hash of the volume id, so the same volumes are measured
+      // every call. Never fatal.
+      const sampleMax = opts.headSampleMax ?? HEAD_SLICED_MAX;
+      const sample = headRoots.length > HEAD_RUN_MAX || (sliced && headRoots.length > sampleMax);
+      let toMeasure = headRoots;
+      if (sample) {
+        const rank = (id: string) => createHash('sha256').update(id).digest('hex');
+        toMeasure = headRoots.map((h) => ({ h, k: rank(h.v.id) })).sort((a, b) => (a.k < b.k ? -1 : 1)).slice(0, sampleMax).map((x) => x.h);
+        say(`${headRoots.length} heads: dedup figure sampled over ${toMeasure.length}`);
+      }
+      sampled = sample ? { heads: toMeasure.length, of: headRoots.length } : undefined;
+      await eachLimit(toMeasure, volParallel, async ({ v, r }) => { alive(); await measureHead(v, r).catch(() => {}); });
+      try { await tally.hblk.seal(); } catch { tally.failed = true; }
+    }
     if (cblk) {
       await cblk.seal();
       const t0 = Date.now();
-      await resolvePacks(io, cblk, ages, toSpill, alive, par, (c) => { recipeReads += c.reads; recipeListed += c.listed; wholeBlocks += c.whole; });
+      await resolvePacks(io, cblk, ages, toSpill, alive, par, (c) => { recipeReads += c.reads; recipeListed += c.listed; wholeBlocks += c.whole; }, tally?.failed ? null : tally);
       resolveMs = Date.now() - t0;
+      if (tally && !tally.failed) {
+        const { raw: [own, all], stored: [ownStored, allStored] } = tally.chunks.totals();
+        // A block stored whole counts its raw size as stored: its object's size is not known here.
+        heads = {
+          own: { ...headSum.own, raw: own + tally.whole[0], stored: ownStored + tally.whole[0] },
+          all: { ...headSum.all, raw: all + tally.whole[1], stored: allStored + tally.whole[1] },
+          sampleLevel: tally.chunks.level,
+          at: now,
+          ...(sampled ? { sample: sampled } : {}),
+        };
+        if (done.size > 0) {
+          // Shards already done were split by another sample (or none): blending
+          // two would be wrong, so the rest of this run has no at-head split.
+          headObjs = null;
+          for (const k of Object.values(census.kinds)) if (k) delete k.atHead;
+        } else headObjs = tally.objs;
+      }
     }
     await spill.seal();
     say(`walk done, ${rootsSeen} roots, ${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; `
@@ -1227,7 +1643,17 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             if (++counters.listed % 1000 === 0) alive();
             // A locator shares its segment's sha: billed beside it, not over it.
             ks.set(sha, kind === 'locs' ? (ks.get(sha) ?? 0) + o.size : o.size);
-            if (!candidate(o, sha) || opts.dryRun) continue;
+            if (!candidate(o, sha)) continue;
+            if (opts.dryRun) {
+              const k = (wouldQuarantine.kinds[kind] ??= { objects: 0, bytes: 0 });
+              k.objects++;
+              k.bytes += o.size;
+              wouldQuarantine.objects++;
+              wouldQuarantine.bytes += o.size;
+              continue;
+            }
+            if (quarantineLeft <= 0) { capped++; continue; }
+            quarantineLeft--;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
             if (page.length >= 1000) { await drain(page, quarantine); page = []; }
           }
@@ -1271,6 +1697,24 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           const id = ids[owner]!;
           bill.set(id, (bill.get(id) ?? 0) + size);
         }
+        // The census of the same objects, in the same turn as the bill, so a
+        // saved snapshot never holds one without the other.
+        for (const kind of kinds) {
+          const ks = sizesOf.get(kind);
+          if (!ks?.size) continue;
+          const e = (census.kinds[kind] ??= { objects: 0, billed: 0, held: 0, unreferenced: 0 });
+          const later = laterOf.get(kind);
+          for (const [sha, size] of ks) {
+            e.objects++;
+            const owner = live.get(sha);
+            if (later?.some((k) => sizesOf.get(k)?.has(sha)) || owner === undefined) e.unreferenced += size;
+            else if (owner === NONE) e.held += size;
+            else {
+              e.billed += size;
+              if (headObjs && HEAD_KINDS.has(kind) && headObjs.has(sha)) e.atHead = (e.atHead ?? 0) + size * 2 ** headObjs.level;
+            }
+          }
+        }
         done.add(i);
         await save();
       });
@@ -1286,7 +1730,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs };
+  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
 }
 
 /**

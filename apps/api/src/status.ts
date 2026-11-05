@@ -6,7 +6,9 @@
 // every 60s into status_samples; 90-day uptime is check-based and accrues from
 // launch (we never backfill uptime we didn't measure).
 
+import * as dbClient from './db/client';
 import { db } from './db/client';
+import { STATUS_DB_MAX } from './db/poolSize';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatioSql } from './scheduler';
@@ -66,7 +68,13 @@ export async function computeComponents(): Promise<Component[]> {
   // about the same question, with only one of them authoritative. The cure is
   // to have one predicate, not two that must be kept in sync by hand — the
   // scheduler is the authority on what it will actually place on.
-  const f = ((await db.execute(sql`
+  // The SLI reads below run on the status page's own client (statusDb): the
+  // provisioning count reads 15 minutes of host_commands with each command's
+  // sandbox, and on prod 2026-11-04 12:57:19 one such read sat 5 s in
+  // IO/DataFileRead on a request connection, three request statements queued
+  // behind it. The liveness SELECT 1 above stays on the request pool: what it
+  // measures is that pool.
+  const f = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
@@ -87,7 +95,7 @@ export async function computeComponents(): Promise<Component[]> {
   // no-junk guarantee aborts them) and during template-generation rollovers.
   // Counting them painted a fake multi-day "major_outage" on the public page
   // (53% on 2026-06-11) while user-facing provisioning was 100% healthy.
-  const prov = ((await db.execute(sql`
+  const prov = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE hc.status IN ('done','failed','timeout','cancelled')) AS attempts,
            count(*) FILTER (WHERE hc.status = 'done')                                   AS ok
       FROM host_commands hc
@@ -142,7 +150,8 @@ export function overall(components: Component[]): Level {
 // downtime = major×1 + partial×0.3 (degraded is shown but not counted), matching
 // the Statuspage model. Days with no samples render gray (honest "no data").
 async function getUptime(component: string, days = 90): Promise<{ uptime_pct: number | null; days: any[] }> {
-  const rows = (await db.execute(sql`
+  // 90 days of samples: a status-page read, on the status page's own client.
+  const rows = (await statusDb().execute(sql`
     SELECT date_trunc('day', ts) AS day,
            count(*)                                          AS n,
            count(*) FILTER (WHERE status = 'major_outage')   AS major,
@@ -180,8 +189,27 @@ async function getUptime(component: string, days = 90): Promise<{ uptime_pct: nu
 // command must not move the number. No counts: volume is inventory.
 // "with volume": the same create or resume when a data volume (not a root
 // disk) was mounted while it ran, so the two lines side by side show what a
-// mount costs. One host_commands scan feeds both (the CTE); a second scan
+// mount costs.
+// The shared (general) fleet only: a dedicated pool is one tenant's own
+// hosts, and its boots are paced by that tenant's own bursts. Prod 2026-11-03:
+// one org's CI put 2,279 creates in 3 h on its one-host 16-core pool (13-25 at
+// once, ~1.8 s each) and moved the page's create median 0.54 -> 1.29 s, while
+// creates on the general fleet were 0.53 -> 0.56 s. The admin Metrics tab
+// leaves dedicated pools out for the same reason (#2038). One host_commands scan feeds both (the CTE); a second scan
 // would double the ~1.9 s this query takes on prod.
+// The warm pool is left out with NOT EXISTS (an anti-join), never
+// `sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = warm)`: once the
+// warm pool's sandbox ids outgrow work_mem Postgres can no longer hash that
+// subquery and rescans it for every command, and on prod 2026-11-04 the query
+// stopped finishing inside the 30 s statement_timeout, so /status.json served
+// `performance: null` and every prod deploy's smoke failed.
+// host_commands is read ONCE, in a CTE of its own, and only the rows it returns
+// meet the hosts and warm-pool filters (small CTEs, hash joins). With those
+// filters inside the scan, the planner took the general-pool hosts for one row
+// and read host_commands once PER HOST through cmd_host_status_idx (a bitmap
+// heap scan each, every page of the table again for every host). On prod
+// 2026-11-04 10:30 that ran into the 30 s timeout on every try. Read once, the
+// same rows took 6.2 s (68.6k pages, a cold read under load).
 const PERF_BUCKET_S = 3 * 3600;
 const PERF_BUCKETS = (7 * 86_400) / PERF_BUCKET_S; // 56 × 3 h, all inside the 7-day purge window
 const PERF_METRICS = [
@@ -199,7 +227,7 @@ const VOLUME_METRICS = [
 export type PerfPoint = { t: string; median_s: number };
 export type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
 export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
-export type Volumes = Performance & { dedup_ratio: number | null };
+export type Volumes = Performance & { dedup_ratio: number | null; storage_ratio: number | null; bill_ratio: number | null };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -218,28 +246,64 @@ export function buildPerformance(rows: any[], firstBucket: number, list: readonl
   return { from: new Date(firstBucket * PERF_BUCKET_S * 1000).toISOString(), bucket_hours: PERF_BUCKET_S / 3600, metrics };
 }
 
+/**
+ * The status page's own database client. Its 7-day reads run here, never on
+ * the request pool.
+ *
+ * postgres.js puts a new statement on a BUSY connection once every connection
+ * in the pool is in use, so a slow statement on the request pool holds up the
+ * requests queued behind it. Prod 2026-11-04 00:48: queryPerformance read all
+ * of host_commands (463 MB, mostly from disk) and ran into the 30 s statement
+ * timeout. In that window, 19 request statements queued behind it on the same
+ * connection, and GET /v1/sandboxes/:id answered in more than 5 s (each
+ * statement waited for the 5 s hedge to send it again). On a client of its own,
+ * only the status page waits for its reads, and it already serves the last
+ * good result in the meantime (staleWhileRevalidate below).
+ */
+let statusClient: typeof db | null = null;
+function statusDb(): typeof db {
+  if (!statusClient) {
+    // A test's partial stub of db/client has no makeClient: share its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    statusClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, STATUS_DB_MAX, `platinum-cp-status-${process.pid}`).db
+      : db;
+  }
+  return statusClient;
+}
+
 export async function queryPerformance(nowMs = Date.now()): Promise<Performance> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
-  const rows = (await db.execute(sql`
+  const rows = (await statusDb().execute(performanceSql(firstBucket))) as any[];
+  return buildPerformance(rows, firstBucket);
+}
+
+/** The performance query from `firstBucket` on (exported for its plan test). */
+export function performanceSql(firstBucket: number) {
+  return sql`
     WITH cmds AS MATERIALIZED (
       SELECT CASE hc.op WHEN 'sandbox.start' THEN 'resume' WHEN 'sandbox.stop' THEN 'stop' ELSE 'create' END AS metric,
-             hc.sandbox_id, hc.created_at, hc.finished_at
+             hc.host_id, hc.sandbox_id, hc.created_at, hc.finished_at
         FROM host_commands hc
        WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
-         AND hc.status = 'done' AND hc.finished_at IS NOT NULL
-         AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
-         AND hc.sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal'))
+         AND hc.status = 'done' AND hc.finished_at IS NOT NULL AND hc.sandbox_id IS NOT NULL
+         AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})),
+    general AS MATERIALIZED (SELECT id FROM hosts WHERE COALESCE(pool, 'general') = 'general'),
+    warm AS MATERIALIZED (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal'),
+    kept AS MATERIALIZED (
+      SELECT c.metric, c.sandbox_id, c.created_at, c.finished_at FROM cmds c
+       WHERE EXISTS (SELECT 1 FROM general g WHERE g.id = c.host_id)
+         AND NOT EXISTS (SELECT 1 FROM warm w WHERE w.id = c.sandbox_id))
     SELECT metric, floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - created_at)) AS median
-      FROM (SELECT metric, created_at, finished_at FROM cmds
+      FROM (SELECT metric, created_at, finished_at FROM kept
             UNION ALL
-            SELECT metric || '_volume', created_at, finished_at FROM cmds c
+            SELECT metric || '_volume', created_at, finished_at FROM kept c
              WHERE metric <> 'stop' AND EXISTS (SELECT 1 FROM volume_mounts m
                      WHERE m.sandbox_id = c.sandbox_id AND m.mount_path <> '/' AND m.created_at <= c.finished_at
                        AND (m.unmounted_at IS NULL OR m.unmounted_at > c.created_at))) x
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
-  `)) as any[];
-  return buildPerformance(rows, firstBucket);
+  `;
 }
 
 // ── Volumes: create, fork, dedup ──────────────────────────────────────────
@@ -247,14 +311,25 @@ export async function queryPerformance(nowMs = Date.now()): Promise<Performance>
 // (vol/service.ts): reading it from the commit chain cost 7 s of cold heap
 // reads on prod, this table is ~10 MB. Root disks are left out: a sandbox's
 // own disk is not a volume anyone made.
-// Dedup ratio: the files on live data volumes ÷ the bytes stored for them.
-// unique_bytes counts each stored object once (the oldest volume that reaches
-// it pays), compressed, history included, and is measured by the daily sweep,
-// so unswept volumes are left out. Shown whatever it is; no bytes, only the
-// ratio, for the same inventory reason as above.
+// Dedup ratio: the file bytes at the heads of live format 2 data volumes ÷
+// the raw bytes those heads reference, each distinct chunk once (every org's
+// last completed block sweep measures it, vol/sweep.ts HeadDedup). Retained
+// history and compression are left out of it, and so are forks: a fork
+// shares its source's bytes by construction, so counting it as a copy would
+// measure how often volumes are forked, not deduplication. Not unique_bytes:
+// that is the bill (compressed, history included) and stays as it is. A
+// figure older than two weeks (an org no longer swept) is left out. No bytes
+// shown, only the ratio, for the same inventory reason as above.
+// Storage ratio: the file bytes of every live head, forks at full size, ÷ the
+// bytes those heads are stored in, each chunk's share of its compressed frame,
+// so compression counts. Only orgs whose figure carries stored bytes (a sweep
+// since it was added) are in it.
+// Bill ratio: the file bytes of every live volume ÷ everything the org is
+// billed for (history, maps, index pages and whole blocks included), from the
+// sweep's census. Only orgs with a census are in it.
 export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
-  const rows = (await db.execute(sql`
+  const rows = (await statusDb().execute(sql`
     SELECT CASE WHEN forked_from_volume_id IS NULL THEN 'create' ELSE 'fork' END AS metric,
            floor(extract(epoch FROM created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY create_ms / 1000.0) AS median
@@ -263,34 +338,68 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
        AND created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
   `)) as any[];
-  const [d] = (await db.execute(sql`
-    SELECT sum(logical_bytes)::float8 / nullif(sum(unique_bytes), 0) AS ratio
-      FROM volumes
-     WHERE driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/' AND swept_at IS NOT NULL
+  const [d] = (await statusDb().execute(sql`
+    SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio,
+           sum((value->'all'->>'logical')::float8) FILTER (WHERE value->'all'->>'stored' IS NOT NULL)
+             / nullif(sum((value->'all'->>'stored')::float8), 0) AS storage_ratio,
+           sum((value->'census'->>'logical')::float8) FILTER (WHERE (value->'census'->>'billed')::float8 > 0)
+             / nullif(sum((value->'census'->>'billed')::float8), 0) AS bill_ratio
+      FROM region_state
+     WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'
   `)) as any[];
-  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)) };
+  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)), storage_ratio: d?.storage_ratio == null ? null : r2(Number(d.storage_ratio)), bill_ratio: d?.bill_ratio == null ? null : r2(Number(d.bill_ratio)) };
 }
 
 // Stale-while-revalidate, single-flight. A failing or slow query can never take
 // the status page down with it: the first-ever load waits at most 2 s, after
 // that the page always answers from the last good result.
+//
+// A load STARTS at most once per PERF_CACHE_MS, whether the last one succeeded
+// or not. Keyed on the last SUCCESS alone, a load that failed was started again
+// by the very next request: on prod 2026-11-04 the performance read timed out
+// at 30 s from 04:00 on (39 times by 10:30), and every timeout was followed at
+// once by another full read of host_commands. That kept the database's disk
+// busy and made every request's cold read slower.
 const PERF_CACHE_MS = 10 * 60_000;
-function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
-  let last: { at: number; data: T } | null = null;
+export function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
+  let last: { data: T } | null = null;
   let inflight: Promise<void> | null = null;
+  let startedAt = -Infinity;
   return async () => {
-    if (!last || Date.now() - last.at > PERF_CACHE_MS) {
-      inflight ??= load()
-        .then((data) => { last = { at: Date.now(), data }; })
+    if (!inflight && Date.now() - startedAt > PERF_CACHE_MS) {
+      startedAt = Date.now();
+      inflight = load()
+        .then((data) => { last = { data }; })
         .catch((e: any) => console.warn(`[status] ${name} err: ${e?.message ?? e}`))
         .finally(() => { inflight = null; });
-      if (!last) await Promise.race([inflight, Bun.sleep(2_000)]);
     }
+    if (!last && inflight) await Promise.race([inflight, Bun.sleep(2_000)]);
     return last?.data ?? null;
   };
 }
 const getPerformance = staleWhileRevalidate('performance', () => queryPerformance());
 const getVolumes = staleWhileRevalidate('volumes', () => queryVolumes());
+
+/** Loads the 10-minute caches now, so a colour that just started serves the
+ *  performance and volume sections from its first request on (a cold one
+ *  served `performance: null` until its first load landed, and the deploy's
+ *  smoke failed on it). Called at boot; cp-swap also waits for it. */
+let warm = false;
+let warming: Promise<void> | null = null;
+export function warmStatusCaches(): Promise<void> {
+  warming ??= (async () => {
+    for (let i = 0; i < 10 && !warm; i++) {
+      const [p, v] = await Promise.all([getPerformance(), getVolumes()]);
+      warm = p != null && v != null;
+      if (!warm) await Bun.sleep(3_000);
+    }
+  })().finally(() => { warming = null; });
+  return warming;
+}
+/** Whether this process has its status page's performance and volume sections (the health port reports it). */
+export function statusWarm(): boolean {
+  return warm;
+}
 
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.
@@ -370,8 +479,13 @@ function renderPerformance(p: Performance | null | undefined, title = 'Performan
       ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}${extra}</div>`;
 }
 
-const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v ? `<div class=c>
-      <div class=h><span class=n>Dedup ratio</span><span class=u><b>${fmtRatio(v.dedup_ratio)}</b><small> files ÷ stored, now</small></span></div></div>` : '');
+const STORAGE_TITLE = 'File bytes of every live volume head, forks at full size, ÷ the bytes those heads are stored in. Deduplication and compression counted; version history left out.';
+const BILL_TITLE = 'File bytes of every live volume ÷ everything the volumes are billed for: version history, metadata and whole blocks included.';
+const ratioCard = (name: string, title: string, r: number | null) => `<div class=c>
+      <div class=h><span class=n title="${title}">${name}</span><span class=u title="${title}"><b>${fmtRatio(r)}</b><small> files ÷ stored</small></span></div></div>`;
+const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v
+  ? ratioCard('Storage ratio', STORAGE_TITLE, v.storage_ratio) + ratioCard('Bill ratio', BILL_TITLE, v.bill_ratio).replace('files ÷ stored', 'files ÷ billed')
+  : '');
 
 export function renderStatusHtml(data: any): string {
   const ov: Level = data.overall;

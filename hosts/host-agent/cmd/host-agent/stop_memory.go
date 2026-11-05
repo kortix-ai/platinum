@@ -58,3 +58,16 @@ func stopCompletionResult(sandboxID string, rootVol bool) map[string]any {
 	}
 	return map[string]any{"memorySaved": saved}
 }
+
+// withStopOutcome adds to a stop's completion how it went: stopPath (normal,
+// hung, vmm_wedged) and saved ("saved": the guest synced and froze first;
+// "crash_consistent": what reached the block device when CH died is kept, what
+// was only in guest memory is gone). The control plane tells the user from it.
+func withStopOutcome(r map[string]any, o stopOutcome) map[string]any {
+	if r == nil {
+		r = map[string]any{}
+	}
+	r["stopPath"] = o.path
+	r["saved"] = o.saved
+	return r
+}

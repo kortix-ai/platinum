@@ -3,8 +3,10 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { publishRequestPoolMax, SWEEP_DB_MAX } from './poolSize';
+import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
+import { withBackgroundWatch } from './backgroundStatements';
+import { egressOption, poolLabel } from './egressMeter';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -141,10 +143,12 @@ function poolerHost(u: string): string {
  */
 const _limit = await probeServerConnLimit();
 const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
-// Account for the independently cancellable request-meter connection and the
-// block sweep's own client (vol/gc.ts) without changing the configured
-// capacity of other control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX;
+// Account for the independently cancellable request-meter connection, the
+// block sweep's own client (vol/gc.ts), the status page's (status.ts), the
+// billing sampler's read client (billing.ts) and the admin panel's analytics
+// client (adminReadDb.ts) without changing the configured capacity of other
+// control loops.
+const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX;
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -195,7 +199,7 @@ if (_limit) {
   });
   if (pooled) {
     console.log(
-      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep kept: connected via a TRANSACTION POOLER ` +
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin kept: connected via a TRANSACTION POOLER ` +
       `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
       `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
       `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
@@ -212,7 +216,7 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep of ${_limit.usable} usable ` +
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin of ${_limit.usable} usable ` +
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
@@ -301,14 +305,24 @@ publishRequestPoolMax(poolMax);
 // withPreparedStatements sits INSIDE the retry proxy: drizzle's postgres-js
 // driver calls client.unsafe() with no options, and postgres.js defaults that
 // to prepare:false whatever the client was built with (db/prepare.ts).
-export const sql = withReadOnlyRetry(withPreparedStatements(armWarm(postgres(url, {
+//
+// withBackgroundWatch times what a timer, sweeper or leader loop sends on this
+// pool from outside any request and logs the slow ones ([db.background.slow]):
+// they hold up the user statements queued behind them (db/backgroundStatements.ts).
+//
+// egressOption counts the bytes every statement receives, per pool, in the
+// driver: the database bills them as egress (db/egressMeter.ts). Counting
+// only: this module prints nothing about it. The [db.egress] lines and the
+// budget alert belong to a process that calls startEgressReporter().
+export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
+  ...egressOption('req'),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-})), dbPrepare));
+})), dbPrepare)));
 export const db = drizzle(sql, { schema });
 
 // POOL FLOOR. postgres.js opens connections lazily and closes them after
@@ -356,6 +370,7 @@ const controlMax = controlMaxRequested;
 // cp_sampler_stale page, with no indication a write had been refused.
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
+  ...egressOption('ctl'),
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
@@ -373,6 +388,7 @@ export const dbControl = drizzle(sqlControl, { schema });
 export function makeClient(dbUrl: string, max: number, applicationName: string): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
   const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
     ...baseOpts,
+    ...egressOption(poolLabel(applicationName)),
     max,
     connection: { application_name: applicationName } as any,
   }), dbPrepareFor(dbUrl)));
@@ -418,7 +434,7 @@ async function assertPoolFitsServer(): Promise<void> {
     const reserved = Number(row?.reserved ?? 0);
     if (!maxConn) return;
     const usable = maxConn - reserved;
-    const ours = poolMax + controlBudget; // includes the request-settlement slot and the sweep client
+    const ours = poolMax + controlBudget; // includes the request-settlement slot, the sweep client and the status client
     // Leave room for the OTHER consumers that share this database: each host's
     // edge proxy, replication, the provider's exporter/pooler/Patroni, and any
     // second CP during a blue-green swap (both colours are briefly live).
@@ -426,7 +442,7 @@ async function assertPoolFitsServer(): Promise<void> {
     if (ours > budget) {
       console.error(
         `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
-        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX}) but the server allows ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX}) but the server allows ` +
         `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
         `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
         `"cannot execute INSERT in a read-only transaction" on every write — not as ` +

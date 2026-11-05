@@ -19,6 +19,7 @@
 //     after 5 min, then 'gone' on operator action). Wiring terminate per
 //     provider is a follow-up — keep this PR small.
 
+import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
@@ -124,7 +125,7 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const region = body.region ?? p.defaultRegion ?? creds.region ?? '';
     if (!region) return c.json({ error: 'no region — supply body.region or set provider.default_region' }, 400);
 
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+    const apiUrl = publicApiUrlForHost(c.req.header('host'));
     const adminToken = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 
     // Mint a bootstrap token first so we can pass it to the script that

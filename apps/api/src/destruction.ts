@@ -31,11 +31,19 @@ import { sql } from 'drizzle-orm';
  * when it holds a complete stop-snapshot in the CAS (snap_refs) that unarchive
  * and resume can rebuild it from. Either is a copy a restore can reach.
  *
- * Both halves matter: backup_s3_key is written when a backup is ENQUEUED, but
- * only backup_state='completed' means the object finished uploading, and
- * restore-from-backup on a half-written key fails.
+ * backup_s3_key IS the completed-backup record. It is written in one place, the
+ * sandbox.backup completion in api/hosts.ts, and only on status 'done', after
+ * the host has uploaded the object and checked its size (it is never written at
+ * enqueue). A later attempt that fails or is still pending leaves it alone, and
+ * the host uploads to the same key, so the object there is always a whole one.
  *
- * This is the same pair POST /:id/restore-from-backup itself keys off, so "the
+ * backup_state is NOT part of this. It is the status of the LATEST attempt:
+ * 'pending' from the moment the next backup is claimed, 'error' after one fails.
+ * Gating on it made a box with a good older backup read as unrestorable for as
+ * long as a newer attempt was in flight or had failed, which handed it to the
+ * failed-start sweep and kept it from the failover restore.
+ *
+ * This is the same key POST /:id/restore-from-backup itself keys off, so "the
  * caller kept it" and "restore would work" cannot disagree. It is exported from
  * ONE place on purpose: the 08-01 fix was a copy that lived inside sweepFailed,
  * and a second copy is how the definition drifts apart from the restore path it
@@ -50,7 +58,7 @@ export function restorable(alias?: string) {
   }
   const p = sql.raw(alias ? `${alias}.` : '');
   return sql`(
-       (${p}backup_s3_key IS NOT NULL AND ${p}backup_state = 'completed')
+       ${p}backup_s3_key IS NOT NULL
     OR ${snapRefsRestorableFrag(p)})`;
 }
 
@@ -77,6 +85,16 @@ export function restorable(alias?: string) {
  * the exact predicate would reject is merely kept, not destroyed. Anything that
  * DESTROYS on the strength of refs — the tarball reaper — must use the exact
  * TypeScript predicate, and does.
+ *
+ * A DISK-ONLY generation counts. The archive memory drop (archiveMemoryDrop.ts)
+ * NULLs snap_refs_mem_key of an old archive and records the generation it
+ * dropped from; sandbox.unarchive then restores the rootfs and cold-boots it
+ * (hasDiskOnlyImmutableResumeRefs). Without this arm the drop would turn every
+ * such row without a backup or tarball into "not restorable" — exactly the
+ * input every destroying path filters on — while its disk is intact in the CAS.
+ * The arm tests snap_refs_mem_dropped_gen IS NOT NULL before comparing it: a bare
+ * NULL = … is NULL, and NOT RESTORABLE of a NULL is NULL too, which would quietly
+ * spare rows that are not restorable (archiveMemoryDrop.int.test.ts pins FALSE).
  */
 export function snapRefsRestorable(alias?: string) {
   if (alias !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
@@ -92,7 +110,9 @@ function snapRefsRestorableFrag(p: ReturnType<typeof sql.raw>) {
    AND ${p}snap_refs_generation IS NOT NULL
    AND ${p}snap_refs_bucket IS NOT NULL
    AND ${p}snap_refs_rootfs_key IS NOT NULL
-   AND ${p}snap_refs_mem_key IS NOT NULL
+   AND (${p}snap_refs_mem_key IS NOT NULL
+        OR (${p}snap_refs_mem_dropped_gen IS NOT NULL
+            AND ${p}snap_refs_mem_dropped_gen = ${p}snap_refs_generation))
    AND ${p}snap_refs_sidecar_key IS NOT NULL
    AND ${p}snap_refs_sidecar_size > 0)`;
 }
@@ -148,7 +168,8 @@ export const DESTROY_SITES = {
   // ── SAFE: the 08-01 predicate, applied ────────────────────────────────────
   'sweep-failed-start': {
     file: 'sweepFailed.ts', sites: 1, safety: 'restorable-checked',
-    why: 'the 08-01 fix itself: UPDATE … AND NOT RESTORABLE, and reports what it spared.',
+    why: 'the 08-01 fix itself: UPDATE … AND NOT RESTORABLE AND archive_s3_key IS NULL (a failed-start row with a '
+       + 'tarball is unarchived by /start), and reports what it spared.',
   },
 
   // ── SAFE: the user asked ──────────────────────────────────────────────────
@@ -218,10 +239,11 @@ export const DESTROY_SITES = {
   // job; this guard's job is to stop an unlisted EIGHTH from appearing.
   'host-reports-deleted': {
     file: 'api/hosts.ts', sites: 1, safety: 'UNSAFE',
-    why: "UNFIXED. POST /:id/commands/complete stamps deleted_at on ANY host-reported state='deleted'. "
-       + 'The host only reports it after a CP-issued sandbox.delete, so this amplifies an upstream '
+    why: "POST /:id/commands/complete stamps deleted_at on a host-reported state='deleted'. It is accepted "
+       + 'only from a sandbox.delete or sandbox.snapshot command issued for that same sandbox, from the host '
+       + 'the row is placed on, so this amplifies an upstream '
        + 'decision rather than making one — but it is the write that made the 08-12 row vanish, and it '
-       + 'checks nothing. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
+       + 'still does not check RESTORABLE itself. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
   },
   'reconciler-auto-delete-days': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
@@ -242,10 +264,11 @@ export const DESTROY_SITES = {
   'reconciler-archive-source-gone': {
     file: 'reconciler.ts', sites: 1, safety: 'restorable-checked',
     why: 'Archive failing "cannot stat" (local jaildir gone) tombstones the row ONLY when NOT RESTORABLE '
-       + '(no complete CAS stop-snapshot, no completed S3 backup). With a snapshot the row converges to '
-       + "'archived' (unarchive rebuilds from the refs); with only a completed backup it is kept as "
-       + "'failed-start' without deleted_at. Prod 2026-10-11..14: all 21 rows the old unguarded branch "
-       + 'tombstoned held a complete stop-snapshot. Original loop fix: #218.',
+       + 'and it holds no earlier archive tarball (no complete CAS stop-snapshot, no completed S3 backup, no '
+       + "archive_s3_key). With a snapshot the row converges to 'archived' (unarchive rebuilds from the refs); "
+       + "with only a completed backup or a tarball it is kept as 'failed-start' without deleted_at. Prod "
+       + '2026-10-11..14: all 21 rows the old unguarded branch tombstoned held a complete stop-snapshot. '
+       + 'Original loop fix: #218.',
   },
 
   'reconciler-drifted-tombstone': {

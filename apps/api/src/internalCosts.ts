@@ -9,9 +9,10 @@
 // billed and never read by a spend reader.
 //
 // Two producers:
-//   - rollupHostCommandCosts: every finished host command, rolled up from
+//   - catchUpHostCommandCosts: every finished host command, rolled up from
 //     host_commands (which keeps 7 days) on the billing loop's 10-minute
-//     cadence, behind a cursor in region_state. No hook in the command paths.
+//     cadence, behind a cursor in region_state, an hour of finish time per
+//     step (rollupHostCommandCosts). No hook in the command paths.
 //   - noteInternalCost: a direct counter, for work that is not a host command
 //     (the volume block sweep, vol/gc.ts).
 //
@@ -24,9 +25,27 @@ const CURSOR_KEY = 'internal_costs.host_commands';
 const LAG = "interval '2 minutes'";
 /** The first rollup covers what host_commands still holds. */
 const BACKFILL_MS = 7 * 86_400_000;
-/** At most this much finish time per call: the 7-day backfill runs in steps
- *  (prod 2026-10-28: 237k host_commands rows in all, ~34k a day). */
-const MAX_WINDOW = "interval '1 day'";
+/** At most this much finish time per step.
+ *
+ *  It was a day. PROD 2026-11-02 14:22 onward: every rollup was cancelled at the
+ *  30 s statement_timeout ("[billing] internal-costs err: canceling statement
+ *  due to statement timeout", 52 times by 2026-11-03 06:00) and the cursor
+ *  stayed at 2026-10-31 22:35. host_commands had grown to ~58k rows a day
+ *  (540k in all, 3.2 GB with its TOAST), and with no index on finished_at a
+ *  window was found by scanning created_at from two days before it to now,
+ *  each row then joined to sandboxes and volumes. Every cancelled run held a
+ *  request-pool connection for the full 30 s and stalled the billing loop
+ *  behind it.
+ *
+ *  An hour is ~2.4k commands: 4,166 cold buffer reads, 57 ms warm (prod,
+ *  read-only EXPLAIN, 2026-11-03). host_commands_finished_idx finds it
+ *  (migrations/2026-11-03-host-commands-finished-index.sql). */
+const MAX_WINDOW = "interval '1 hour'";
+/** A catch-up call stops after this many steps or this long, whichever is first:
+ *  a day behind is 24 steps, so a region that falls behind catches up in one
+ *  or two billing cycles without holding the loop. */
+const CATCH_UP_STEPS = 24;
+const CATCH_UP_BUDGET_MS = 15_000;
 /** The longest a command lives between its create and its finish, with retries. */
 const CREATED_SLACK = "interval '2 days'";
 
@@ -35,17 +54,21 @@ export type InternalCostRow = {
   events: number; retries: number; run_secs: number; units: number; days: number;
 };
 
-/** Roll the host commands finished since the cursor (at most MAX_WINDOW of them) into org_internal_costs. */
-export async function rollupHostCommandCosts(opts: { now?: Date } = {}): Promise<{ commands: number; through: string | null }> {
+export type RollupStep = { commands: number; through: string | null; behind: boolean };
+
+/** Roll the host commands finished since the cursor (at most MAX_WINDOW of them) into org_internal_costs.
+ *  `behind`: the window was cut at MAX_WINDOW, not at now, so there is more to roll. */
+export async function rollupHostCommandCosts(opts: { now?: Date } = {}): Promise<RollupStep> {
   return await db.transaction(async (tx) => {
     // One roller at a time per region: the cursor and the counters move together.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${CURSOR_KEY}))`);
     const [cur] = await tx.execute(sql`SELECT value #>> '{}' AS at FROM region_state WHERE key = ${CURSOR_KEY}`) as any[];
     const nowSql = opts.now ? sql`${opts.now.toISOString()}::timestamptz` : sql`now()`;
-    const [{ from, to }] = await tx.execute(sql`
+    const [{ from, to, behind }] = await tx.execute(sql`
       WITH f AS (SELECT COALESCE(${cur?.at ?? null}::timestamptz, ${nowSql} - ${`${BACKFILL_MS / 1000} seconds`}::interval) AS at)
-      SELECT f.at::text AS from, LEAST(${nowSql} - ${sql.raw(LAG)}, f.at + ${sql.raw(MAX_WINDOW)})::text AS to FROM f`) as any[];
-    if (!(Date.parse(to) > Date.parse(from))) return { commands: 0, through: null };
+      SELECT f.at::text AS from, LEAST(${nowSql} - ${sql.raw(LAG)}, f.at + ${sql.raw(MAX_WINDOW)})::text AS to,
+             f.at + ${sql.raw(MAX_WINDOW)} < ${nowSql} - ${sql.raw(LAG)} AS behind FROM f`) as any[];
+    if (!(Date.parse(to) > Date.parse(from))) return { commands: 0, through: null, behind: false };
     const [res] = await tx.execute(sql`
       WITH c AS (
         SELECT hc.op, hc.status, hc.attempts, hc.picked_at, hc.finished_at,
@@ -69,8 +92,24 @@ export async function rollupHostCommandCosts(opts: { now?: Date } = {}): Promise
     await tx.execute(sql`
       INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${CURSOR_KEY}, to_jsonb(${to}::text), 'internalCosts', now())
       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = now()`);
-    return { commands: Number(res?.n ?? 0), through: to };
+    return { commands: Number(res?.n ?? 0), through: to, behind: behind === true };
   });
+}
+
+/** Step the rollup until it reaches now, at most CATCH_UP_STEPS steps or CATCH_UP_BUDGET_MS.
+ *  Each step is its own short transaction: nothing holds a connection across steps. */
+export async function catchUpHostCommandCosts(opts: { now?: Date; maxSteps?: number; budgetMs?: number } = {}): Promise<{ commands: number; steps: number; through: string | null; behind: boolean }> {
+  const maxSteps = opts.maxSteps ?? CATCH_UP_STEPS;
+  const deadline = Date.now() + (opts.budgetMs ?? CATCH_UP_BUDGET_MS);
+  let commands = 0, steps = 0, through: string | null = null, behind = false;
+  do {
+    const r = await rollupHostCommandCosts({ now: opts.now });
+    steps++;
+    commands += r.commands;
+    through = r.through ?? through;
+    behind = r.behind;
+  } while (behind && steps < maxSteps && Date.now() < deadline);
+  return { commands, steps, through, behind };
 }
 
 /** Count one piece of absorbed work. Never throws: a counter must not fail the work it counts. */

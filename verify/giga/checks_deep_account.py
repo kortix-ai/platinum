@@ -16,6 +16,7 @@ Rules every check here keeps:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import http.server
@@ -1497,6 +1498,36 @@ def audit_trail(ctx):
         kid2, tok2, _, _ = mint(ctx, undo, "audit-ro", scopes=["sandboxes:read"])
         code, b, _ = call(ctx, "GET", "/v1/audit?limit=1", key=tok2)
         refusal(code, b, 403, "a sandboxes:read key on /v1/audit", "insufficient_scope")
+
+
+@check("audit.page_bounded", "account")
+def audit_page_bounded(ctx):
+    """A page of /v1/audit says whether its total is exact (total_exact), takes has_more
+    from the page itself, and a burst of pages from one org answers 200 or 429
+    rate_limited, never a 5xx (#2823: the count ran on the shared pool and held other
+    tenants' reads for 5 s)."""
+    code, b, _ = call(ctx, "GET", "/v1/audit?limit=1")
+    if code == 403 and (b or {}).get("code") == "forbidden" and "owner/admin" in str((b or {}).get("error", "")):
+        # The audit log is owner/admin only, and that refusal is the route's contract. A
+        # target whose key is a plain member (live staging) cannot read a page at all; the
+        # lane's admin key runs the rest.
+        raise Skip("the target's key is not an org owner/admin: /v1/audit is owner/admin only")
+    expect(code, b, 200, "GET /v1/audit?limit=1")
+    if not isinstance(b.get("total_exact"), bool):
+        raise Fail(f"no total_exact on an audit page: {show(b)}")
+    rows, total = b.get("rows", []), b.get("total", 0)
+    if b.get("total_exact") and b.get("has_more") != (len(rows) < total):
+        raise Fail(f"exact total {total} with {len(rows)} row(s) but has_more={b.get('has_more')}")
+    if total < len(rows):
+        raise Fail(f"total {total} is below the {len(rows)} row(s) on the page")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        got = list(pool.map(lambda _: call(ctx, "GET", "/v1/audit?limit=50&action=sandbox.", retry=False), range(4)))
+    for code, b, _ in got:
+        if code == 429:
+            if b.get("code") != "rate_limited":
+                raise Fail(f"a 429 from /v1/audit without code rate_limited: {show(b)}")
+        elif code != 200:
+            raise Fail(f"a burst of audit pages answered {code}: {show(b)}")
 
 
 # ============================================================ error contract ==

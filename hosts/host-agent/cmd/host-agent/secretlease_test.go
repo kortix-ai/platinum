@@ -1588,7 +1588,8 @@ func TestRegisterAndHeartbeatAdvertiseTheCapability(t *testing.T) {
 	if assign < 0 {
 		t.Fatal("the computed capability is not written to the heartbeat body")
 	}
-	post := strings.Index(hb[i:], `postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat"`)
+	// postHeartbeat is postJSON plus the one-time chStuckExits fallback (ch_stuck_exit.go).
+	post := strings.Index(hb[i:], `postHeartbeat(fmt.Sprintf("/internal/hosts/%s/heartbeat"`)
 	accepted := strings.Index(hb[i:], `noteAcceptedSecretsCapability(advertisedSecretsV)`)
 	if post < 0 || accepted < post {
 		t.Fatal("the accepted capability transition is logged before the control plane accepts the heartbeat")

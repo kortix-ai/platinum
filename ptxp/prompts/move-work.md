@@ -260,15 +260,25 @@ fix: report it.
 ## 6. Open a window there
 
 ```bash
-ptxp hook status -o json
+cd "$REPO" && ptxp hook status -o json    # {"hook": "on|off|absent", "paths": [...], "here": true|false}
 ```
 
-When the hook is `on` and the project is under the home, a new terminal
-window opened in the project opens on their computer on Platinum, in
-`$DEST`. On macOS open one (`open -a Terminal "$REPO"`, or the user's own
-terminal app). Never run `ptxp attach` yourself: it takes over the terminal it
-runs in. Otherwise, tell the user to run `cd "$REPO" && ptxp attach` (for a
-project outside the home, `cd "$DEST"` once the window is open).
+The shell hook opens a new terminal window on their computer on Platinum
+only in its folders (`paths`); every other window stays a local shell.
+`ptxp move` added `$REPO` to them, so `here` is `true`: a window opened in
+the project, or below it, opens in `$DEST`.
+
+- `here` is `false` (an older ptxp, or the user removed it): run
+  `ptxp hook add "$REPO"`. Add only moved projects: never the home, `/` or a
+  glob that covers them, which sends every window to the box.
+- `hook` is `off`: the user turned windows off. Say `ptxp hook on` turns them
+  back on; do not run it yourself. `absent`: `ptxp hook install` puts it in.
+
+When `hook` is `on` and `here` is `true`, open a window on macOS
+(`open -a Terminal "$REPO"`, or the user's own terminal app). Never run
+`ptxp attach` yourself: it takes over the terminal it runs in. Otherwise,
+tell the user to run `cd "$REPO" && ptxp attach` (for a project outside the
+home, `cd "$DEST"` once the window is open).
 
 ## 7. Report
 
@@ -281,7 +291,8 @@ Leave the local copy as it is. Tell the user, briefly:
   anything that could not move (and the one thing the user must do, if any);
 - **proof:** PARITY (or what differed and how you fixed it), what ran on the
   box, and the URL its dev server answers on;
-- **how to continue:** the window you opened, or `ptxp attach`; then the
+- **how to continue:** the window you opened (new windows in `$REPO` open
+  there; everywhere else stays local, `ptxp hook list`), or `ptxp attach`; then the
   `resume` command from the move (`claude --resume <id>`, `codex resume <id>`)
   in `$DEST`. The resumed conversation ends at the move.
 - the local copy is untouched; from now on the two copies are separate: keep

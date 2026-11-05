@@ -111,7 +111,14 @@ func TestCloneHygieneSkipsTheIdentityOfADiskAlreadyThisSandboxs(t *testing.T) {
 
 func TestCloneHygieneBringsAPregeneratedRSAKey(t *testing.T) {
 	prev := rsaHostKeys
+	// The key is made only once the first call is done. take() starts the
+	// pool's fill goroutine and looks at the pool right after; an instant
+	// generator could fill it in between and hand the first call a key
+	// (CI, PR 2517: "first identity call carried"; 129 of 3,000 runs under
+	// -race and load). A real RSA-3072 key takes far longer than that look.
+	made := make(chan struct{})
 	rsaHostKeys = &hostKeyPool{size: 1, gen: func() (providedKey, error) {
+		<-made
 		return providedKey{Private: "PRIV", Public: "ssh-rsa AAAA", Bits: rsaHostKeyBits}, nil
 	}}
 	t.Cleanup(func() { rsaHostKeys = prev })
@@ -125,6 +132,7 @@ func TestCloneHygieneBringsAPregeneratedRSAKey(t *testing.T) {
 	if k := (*calls)[1].req.SSHHostKeys; k != nil {
 		t.Fatalf("first identity call carried %v", k)
 	}
+	close(made)
 	for i := 0; i < 100 && len(rsaHostKeys.ch) == 0; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}

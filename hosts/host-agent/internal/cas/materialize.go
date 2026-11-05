@@ -323,6 +323,8 @@ type MaterializeOptions struct {
 // MaterializerOptions configures a Materializer. Zero values preserve the
 // pre-L2 local-cache -> S3/trash path exactly.
 type MaterializerOptions struct {
+	// SeedTemplateRoot limits optional restore seeds to the host template tree.
+	SeedTemplateRoot string
 	// Parallelism is the max number of in-flight chunk fetches. Zero keeps the
 	// existing defaultParallelism.
 	Parallelism int
@@ -373,12 +375,13 @@ type Materializer struct {
 	chunkMu       sync.Mutex
 	chunkInflight map[string]*chunkFetchJob
 
-	compactionMu   sync.Mutex
-	compacting     map[string]*compactionJob
-	compactionQ    chan *compactionJob
-	compactionOnce sync.Once
-	compactFile    compactFileFunc
-	fileExtents    func(string) (int, error)
+	compactionMu     sync.Mutex
+	compacting       map[string]*compactionJob
+	compactionQ      chan *compactionJob
+	compactionOnce   sync.Once
+	compactFile      compactFileFunc
+	fileExtents      func(string) (int, error)
+	seedTemplateRoot string
 
 	// statObject is the manifest HEAD, overridable so the freshness
 	// decision can be driven without an S3 endpoint. It has to be a seam:
@@ -443,6 +446,7 @@ func NewMaterializerWithOptions(mc *minio.Client, bucket, prefix string, opts Ma
 		chunkInflight:            make(map[string]*chunkFetchJob),
 		hedgeDelay:               hedgeDelayFromEnv(),
 		hedgeSlots:               make(chan struct{}, hedgeBudgetFromEnv()),
+		seedTemplateRoot:         opts.SeedTemplateRoot,
 		compacting:               make(map[string]*compactionJob),
 		compactionQ:              make(chan *compactionJob, compactionQueueSize),
 		compactFile:              compactTemplateFile,
@@ -1019,6 +1023,14 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		return fmt.Errorf("cas.materialize truncate tmp: %w", err)
 	}
 
+	var seed *Manifest
+	if labels.Class == chunkclass.SnapRootfs {
+		seed, err = seedTemplate(ctx, m.seedTemplateRoot, out, manifest)
+		if err != nil {
+			return err
+		}
+	}
+
 	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
 	// /var/platinum/data/cas-chunks; if the host predates that change, create
 	// it here defensively so we don't fail on first write.
@@ -1093,6 +1105,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	for i := 0; i < manifest.ChunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
 			break
+		}
+		if seed != nil && seed.Chunks[i] == manifest.Chunks[i] {
+			continue // exact bytes already supplied by the immutable seed
 		}
 		wg.Add(1)
 		sem <- struct{}{}
@@ -1267,6 +1282,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// 6. Close + atomic rename.
 	if err := out.Sync(); err != nil {
 		return fmt.Errorf("cas.materialize fsync: %w", err)
+	}
+	if labels.Class == chunkclass.Template && m.seedTemplateRoot != "" &&
+		filepath.Dir(filepath.Dir(rootfsPath)) == filepath.Clean(m.seedTemplateRoot) {
+		if info, err := out.Stat(); err == nil {
+			rememberTemplateSeed(out, info, rootfsPath, manifest)
+		}
 	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("cas.materialize close: %w", err)

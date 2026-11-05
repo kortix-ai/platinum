@@ -18,7 +18,9 @@ FAILED=0
 pass() { echo "  ok   $1"; }
 fail() { echo "  FAIL $1"; echo "     $2"; FAILED=1; }
 
-img=$(sed -n 's/^[[:space:]]*golang:\([0-9][0-9.]*\)[[:space:]].*/\1/p' "$REPO/infra/build-host-binaries.sh")
+# The image may come through a registry mirror (public.ecr.aws/docker/library/,
+# #2602): the tag is what is pinned, wherever it is pulled from.
+img=$(sed -n 's#^[[:space:]]*\([^[:space:]]*/\)\{0,1\}golang:\([0-9][0-9.]*\)[[:space:]].*#\2#p' "$REPO/infra/build-host-binaries.sh")
 case "$img" in
   *.*.*) pass "build-host-binaries.sh pins a patch release (golang:$img)" ;;
   *) fail "build-host-binaries.sh pins a patch release" "got golang:'$img' (a floating minor tag rebuilds with whatever Docker Hub holds that day)" ;;

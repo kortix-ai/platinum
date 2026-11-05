@@ -44,6 +44,13 @@ export interface VolumeData {
   forked_from: { volume_id: string; commit_id: string } | null;
   /** `drive`: syncs on its own and keeps both versions on a conflict. `git`: commit and pull. */
   sync_mode: SyncMode;
+  /**
+   * What an acknowledged fsync survives: 'async' (a host loss loses at most
+   * the RPO) or 'fsync' (it survives losing the host, on a sandbox's root
+   * disk or an exclusive mount). Set with PATCH; applies from each mount's
+   * next start. Absent from older control planes.
+   */
+  durability?: 'async' | 'fsync';
   created_at: string;
   updated_at: string;
   last_commit_at: string | null;
@@ -121,6 +128,12 @@ export interface VolumeFileEntry {
   size: number;
   /** Unix milliseconds. */
   mtime: number;
+  /** Permission bits and owner. In listings only from hosts that send them. */
+  mode?: number;
+  uid?: number;
+  gid?: number;
+  /** A symlink's target. In listings only from hosts that send it. */
+  symlink_target?: string | null;
 }
 
 export interface VolumeStat extends VolumeFileEntry {

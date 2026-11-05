@@ -239,7 +239,7 @@ dbTest('enforce, cash-only: email + card + $25 cumulative cash (past cutoff) -> 
 
 // ── 3. anti-gaming: promo/grant credit never counts as cash ─────────────────
 
-dbTest('anti-gaming: $9,999 of promo/grant credit (NULL cash_delta_cents) does not move an email-only org past t1', async () => {
+dbTest('anti-gaming: promo/grant credit (NULL cash_delta_cents) leaves a verified org that never deposited on free', async () => {
   await setCfg(K.TIER_AUTO_UPGRADE, true);
   await setCfg(K.TIER_UPGRADE_MODE, 'enforce');
   await setCfg(K.TIER_ELIGIBILITY_STARTED_AT, PAST_CUTOFF);
@@ -249,10 +249,23 @@ dbTest('anti-gaming: $9,999 of promo/grant credit (NULL cash_delta_cents) does n
   await addLedgerRow(orgId, { type: 'promotion', cashDeltaCents: null });
   await addLedgerRow(orgId, { type: 'grant', cashDeltaCents: null });
 
-  expect(await evaluateOrg(orgId)).toBe(true); // free -> t1 on email verification alone
+  expect(await evaluateOrg(orgId)).toBe(false); // a verified email alone is not a tier
 
-  const tier = await autoTier(orgId);
-  expect(tier?.tier).toBe('t1'); // NOT t2/t3/t4 — the promo/grant credit never counted as cash
+  expect(await autoTier(orgId)).toBeFalsy(); // free — promo/grant credit never counted as cash
+});
+
+dbTest('a verified org on t1 that never deposited drops to free when it is next evaluated', async () => {
+  await setCfg(K.TIER_AUTO_UPGRADE, true);
+  await setCfg(K.TIER_UPGRADE_MODE, 'enforce');
+  await setCfg(K.TIER_RECLAIM, true);
+  await setCfg(K.TIER_ELIGIBILITY_STARTED_AT, PAST_CUTOFF);
+
+  const orgId = await org();
+  await makeOwner(orgId, { emailVerified: true });
+  // The row an org got when a verified email alone was t1.
+  await pg!`INSERT INTO org_auto_tier (org_id, tier, rank, updated_at) VALUES (${orgId}, 't1', 1, now())`;
+  expect(await evaluateOrg(orgId)).toBe(true);
+  expect(await autoTier(orgId)).toBeFalsy();
 });
 
 // ── 4. CUTOFF: pre-rollout cash never counts (the headline new behavior) ────
@@ -283,7 +296,7 @@ dbTest('CUTOFF: cash created BEFORE billing.tier_eligibility_started_at is ignor
 
 // ── 5. reclaim ───────────────────────────────────────────────────────────────
 
-dbTest('reclaim ON (default): a refund that zeroes net cash lowers t2 back to t1', async () => {
+dbTest('reclaim ON (default): a refund down to $5 net lowers t2 back to t1', async () => {
   await setCfg(K.TIER_AUTO_UPGRADE, true);
   await setCfg(K.TIER_UPGRADE_MODE, 'enforce');
   await setCfg(K.TIER_RECLAIM, true);
@@ -296,11 +309,11 @@ dbTest('reclaim ON (default): a refund that zeroes net cash lowers t2 back to t1
   expect(await evaluateOrg(orgId)).toBe(true);
   expect((await autoTier(orgId))?.tier).toBe('t2');
 
-  await addLedgerRow(orgId, { type: 'refund', cashDeltaCents: -2500 }); // net real cash -> 0
+  await addLedgerRow(orgId, { type: 'refund', cashDeltaCents: -2000 }); // net real cash -> $5
   expect(await evaluateOrg(orgId)).toBe(true);
 
   const tier = await autoTier(orgId);
-  expect(tier?.tier).toBe('t1'); // email+card still hold; cash < $25 -> back down to t1
+  expect(tier?.tier).toBe('t1'); // $5 still deposited; cash < $25 -> back down to t1
   expect(tier?.rank).toBe(1);
 
   const grants = await grantRows(orgId);

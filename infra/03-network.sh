@@ -80,7 +80,13 @@ log "5/5 always-on metadata/link-local guard chain"
 # per-sandbox jumps were inserted in, and every rule matches on DESTINATION
 # only, which a guest cannot spoof.
 GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
-if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
+# drop discards; reject answers at once (ICMP port unreachable) so a guest SDK
+# probing metadata fails fast; anything else only counts.
+case "$GUARD_MODE" in
+  drop)   GUARD_V4=drop; GUARD_V6=drop ;;
+  reject) GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
+  *)      GUARD_V4=; GUARD_V6= ;;
+esac
 nft add table inet platinum_filter 2>/dev/null || true
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
   nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
@@ -90,6 +96,7 @@ printf '%s\n' \
   "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
 while read -r fam cidr; do
   # shellcheck disable=SC2086  # GUARD_VERDICT is empty in counter mode, on purpose
+  if [ "$fam" = ip6 ]; then GUARD_VERDICT=$GUARD_V6; else GUARD_VERDICT=$GUARD_V4; fi
   nft add rule inet platinum_filter guard "$fam" daddr "$cidr" counter $GUARD_VERDICT
 done
 nft add rule inet platinum_filter guard ct state established,related accept
@@ -136,7 +143,11 @@ nft add rule  inet platinum_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_I
 # Always-on metadata/link-local guard. The host-agent is AUTHORITATIVE for this
 # chain at runtime; this only covers the post-reboot window before it starts.
 GUARD_MODE=\${PT_EGRESS_GUARD_MODE:-counter}
-if [ "\$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
+case "\$GUARD_MODE" in
+  drop)   GUARD_V4=drop; GUARD_V6=drop ;;
+  reject) GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
+  *)      GUARD_V4=; GUARD_V6= ;;
+esac
 nft add table inet platinum_filter 2>/dev/null || true
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \\
   nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
@@ -145,6 +156,7 @@ printf '%s\\n' \\
   "ip 169.254.0.0/16" "ip6 fe80::/10" "ip6 64:ff9b::/96" "ip6 2002:a9fe::/32" \\
   "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
 while read -r fam cidr; do
+  if [ "\$fam" = ip6 ]; then GUARD_VERDICT=\$GUARD_V6; else GUARD_VERDICT=\$GUARD_V4; fi
   nft add rule inet platinum_filter guard "\$fam" daddr "\$cidr" counter \$GUARD_VERDICT
 done
 nft add rule inet platinum_filter guard ct state established,related accept

@@ -617,10 +617,11 @@ class AsyncSandbox:
         """Async twin of ``Sandbox.wait_state``. Each poll is bounded by the
         time left (and cancelled at the deadline), so the whole wait is bounded
         by ``timeout``; cancelling the awaiting task stops it at once."""
-        return await self._wait_until(target, time.time() + timeout, interval)
+        return await self._wait_until(target, time.time() + timeout, interval, fail_fast_settled=True)
 
     async def _wait_until(self, target: str, deadline: float, interval: float, *,
                           poll_past_deadline: bool = True,
+                          fail_fast_settled: bool = False,
                           last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """See ``Sandbox._wait_until``."""
         if target == "paused":
@@ -649,6 +650,10 @@ class AsyncSandbox:
                 return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
                 raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
+            # A stopped or archived sandbox never becomes running by itself,
+            # so polling on would only spin to the deadline.
+            if fail_fast_settled and target == "running" and st in ("stopped", "archived"):
+                raise PlatinumError(0, s, f"sandbox {self.id} is {st}, not starting: call start() before waiting for running", "not_running")
             if time.time() + interval >= deadline:
                 break
             await asyncio.sleep(interval)

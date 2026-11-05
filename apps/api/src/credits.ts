@@ -375,13 +375,18 @@ export async function getLedger(
 // holds the address itself. Without the folding, one inbox is endless trials:
 // a+1@, a+2@, a.b@ all verify into the same mailbox.
 export function trialEmailKey(email: string): string {
+  return 'trial-email:' + mailboxHash(email);
+}
+
+/** sha256 hex of the folded mailbox (see trialEmailKey). Promotions key one-per-person on it too. */
+export function mailboxHash(email: string): string {
   const e = email.trim().toLowerCase();
   const at = e.lastIndexOf('@');
   let local = e.slice(0, at).split('+')[0];
   let domain = e.slice(at + 1);
   if (domain === 'googlemail.com') domain = 'gmail.com';
   if (domain === 'gmail.com') local = local.replace(/\./g, '');
-  return 'trial-email:' + createHash('sha256').update(`${local}@${domain}`).digest('hex');
+  return createHash('sha256').update(`${local}@${domain}`).digest('hex');
 }
 
 // One-time trial credit for a freshly created org. Idempotent per org via the

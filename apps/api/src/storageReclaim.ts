@@ -12,6 +12,7 @@ import {
   fleetCanReapArchives, reapArchiveTarballs, refsResolve,
   type ReapCandidate, type ReapGate,
 } from './archiveTarballReap';
+import { anyLeakReaperOn, storageLeakReapPass } from './storageLeakReap';
 
 // ── BACKUPS OF ARCHIVED SANDBOXES: THE THIRD COPY ────────────────────────────
 //
@@ -228,16 +229,28 @@ export function startStorageReclaimLoop(isLeader: () => boolean): void {
   reclaimStarted = true;
   const tick = async () => {
     if (reclaimRunning || !isLeader()) return;
-    if (!cfgBool(K.ARCHIVE_REAP) && !cfgBool(K.ARCHIVED_BACKUP_REAP)) return;
+    const redundant = cfgBool(K.ARCHIVE_REAP) || cfgBool(K.ARCHIVED_BACKUP_REAP);
+    const leaks = anyLeakReaperOn();
+    if (!redundant && !leaks) return;
     reclaimRunning = true;
     try {
-      const r = await storageReclaimPass();
-      if (r.tarballs || r.backups) {
-        console.log(`[storage-reclaim] pass: ${r.tarballs} tarball(s), ${r.backups} backup(s), `
-          + `${(r.bytes / 1024 ** 4).toFixed(2)} TiB`);
+      if (redundant) {
+        try {
+          const r = await storageReclaimPass();
+          if (r.tarballs || r.backups) {
+            console.log(`[storage-reclaim] pass: ${r.tarballs} tarball(s), ${r.backups} backup(s), `
+              + `${(r.bytes / 1024 ** 4).toFixed(2)} TiB`);
+          }
+        } catch (e: any) {
+          console.warn(`[storage-reclaim] pass failed: ${e?.message ?? e}`);
+        }
       }
-    } catch (e: any) {
-      console.warn(`[storage-reclaim] pass failed: ${e?.message ?? e}`);
+      // The storage-leak reapers (storageLeakReap.ts): each one's own mode
+      // knob gates it, all OFF as shipped. Its own budget, after the above.
+      if (leaks) {
+        try { await storageLeakReapPass(); }
+        catch (e: any) { console.warn(`[storage-reclaim] leak pass failed: ${e?.message ?? e}`); }
+      }
     } finally {
       reclaimRunning = false;
     }

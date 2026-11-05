@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -59,7 +60,9 @@ func TestVolLogApplyInlineOnlyFromTheCursor(t *testing.T) {
 		{after: 9, ok: false, wantLast: 9}, // had them already: read for anything newer
 		{after: 12, ok: false, wantLast: 12},
 	} {
-		got, last, ok := p.inline(c.after)
+		r := &volLogRun{}
+		r.keep(p, 0)
+		got, last, ok := r.take(c.after)
 		var seqs []int64
 		for _, e := range got {
 			seqs = append(seqs, e.Seq)
@@ -68,11 +71,73 @@ func TestVolLogApplyInlineOnlyFromTheCursor(t *testing.T) {
 			t.Errorf("after %d: ok %v last %d seqs %v, want ok %v last %d seqs %v", c.after, ok, last, seqs, c.ok, c.wantLast, c.seqs)
 		}
 	}
-	if _, _, ok := (volApplyTarget{Prev: 7, Last: 9, Entries: []volLogEntry{}}).inline(7); ok {
-		t.Error("an empty entries list must read the log")
+	for _, q := range []volApplyTarget{{Prev: 7, Last: 9, Entries: []volLogEntry{}}, {From: 8}} {
+		r := &volLogRun{}
+		if r.keep(q, 0) {
+			t.Errorf("%+v: a command without rows is not kept", q)
+		}
+		if _, _, ok := r.take(7); ok {
+			t.Errorf("%+v: a command without rows must read the log", q)
+		}
 	}
-	if _, _, ok := (volApplyTarget{From: 8}).inline(7); ok {
-		t.Error("a command without rows must read the log")
+}
+
+// Commands that arrive while a run goes on carry their rows to it: each one
+// that follows on from where the one before ends is applied from what it
+// carried, in one round, and only a gap sends the round to the log. Rows the
+// cursor is past are dropped unused; rows past a gap wait for the read that
+// fills it.
+func TestVolLogRunTakesCoalescedRowsThatFollowOn(t *testing.T) {
+	cmd := func(prev, last int64) volApplyTarget {
+		var es []volLogEntry
+		for s := prev + 1; s <= last; s++ {
+			es = append(es, volLogEntry{Seq: s, Path: fmt.Sprintf("f%d", s), Data: []byte("x")})
+		}
+		return volApplyTarget{Prev: prev, Last: last, Entries: es}
+	}
+	seqs := func(es []volLogEntry) (out []int64) {
+		for _, e := range es {
+			out = append(out, e.Seq)
+		}
+		return out
+	}
+	r := &volLogRun{}
+	// Arrival order is not seq order; 9..10 is past a gap (seq 8 is in no command).
+	for _, c := range []volApplyTarget{cmd(2, 4), cmd(0, 2), cmd(8, 10), cmd(4, 7)} {
+		if !r.keep(c, 0) {
+			t.Fatalf("command %d..%d not kept", c.Prev+1, c.Last)
+		}
+	}
+	if r.keep(cmd(1, 3), 3) {
+		t.Fatal("a command the cursor is past was kept")
+	}
+	got, last, ok := r.take(1) // the run's cursor: seq 1 applied already
+	if !ok || last != 7 || !reflect.DeepEqual(seqs(got), []int64{2, 3, 4, 5, 6, 7}) {
+		t.Fatalf("take(1) = %v %d %v, want 2..7 to 7", seqs(got), last, ok)
+	}
+	if len(r.carried) != 1 || r.carriedN != 2 || r.carriedB != 2 {
+		t.Fatalf("left %+v (n %d, b %d), want only 9..10", r.carried, r.carriedN, r.carriedB)
+	}
+	if _, last, ok := r.take(7); ok || last != 7 {
+		t.Fatalf("take(7) across the gap = %d %v, want a log read", last, ok)
+	}
+	// The read filled the gap (the cursor is at 8): the rest follows on.
+	if got, last, ok := r.take(8); !ok || last != 10 || !reflect.DeepEqual(seqs(got), []int64{9, 10}) {
+		t.Fatalf("take(8) = %v %d %v, want 9..10", seqs(got), last, ok)
+	}
+	if len(r.carried) != 0 || r.carriedN != 0 || r.carriedB != 0 {
+		t.Fatalf("left %+v", r.carried)
+	}
+	// A read that went past kept rows drops them unused.
+	r.keep(cmd(10, 12), 0)
+	if _, _, ok := r.take(15); ok || len(r.carried) != 0 {
+		t.Fatalf("rows behind the cursor taken or kept: %+v", r.carried)
+	}
+	// Bounded: past volLogCarriedMaxEntries a command's rows are dropped.
+	r = &volLogRun{}
+	big := volApplyTarget{Prev: 0, Last: volLogCarriedMaxEntries, Entries: make([]volLogEntry, volLogCarriedMaxEntries)}
+	if !r.keep(big, 0) || r.keep(cmd(volLogCarriedMaxEntries, volLogCarriedMaxEntries+1), 0) {
+		t.Fatal("the bound on kept rows did not hold")
 	}
 }
 
@@ -143,7 +208,7 @@ func TestVolLogApplyReadsAfterCarriedRows(t *testing.T) {
 		delete(volLogCursors, mount)
 		delete(volLogPending, mount)
 		volLogMu.Unlock()
-		volLogFollowUp(mount, nil)
+		volLogFollowUp(mount, nil, nil)
 	})
 	payload, _ := json.Marshal(map[string]any{"sandboxId": sbx, "mountId": mount, "from": 2, "prev": 1, "last": 2,
 		"entries": []volLogEntry{{Seq: 2, Path: "b", Op: "del", BaseVid: "V2", MountID: "vm_writer"}}})

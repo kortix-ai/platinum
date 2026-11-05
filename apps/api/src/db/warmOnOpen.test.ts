@@ -38,3 +38,117 @@ test('an armed pool starts cold; the live cap opens it up to its env ceiling and
   applyWarmCap(NaN); // an unreadable config value closes it rather than opening it
   expect(a.options.warm.max).toBe(0);
 });
+
+// ── THE REGISTRY ACROSS A RESTART ────────────────────────────────────────────
+
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { seedWarm, seedWarmFromSnapshot, warmEntries, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_MAX_AGE_MS } from './warmOnOpen';
+
+const HALF = 300_000;
+/** A client shaped like postgres() with warm options (index.js), min_score at 1/min. */
+function fakeClient(max = 64, track = 8 * 64) {
+  return { options: { warm: { max, track, half_life_ms: HALF, min_score: 5 / Math.LN2, max_score: 30 * 5 / Math.LN2, seen: new Map<string, any>() } } };
+}
+const entry = (text: string, score: number, types = [25], tx = false) =>
+  ({ signature: types.join(',') + text, string: text, types, score, tx });
+
+test('the registry lives in PT_DB_WARM_SNAPSHOT, else the unit\'s StateDirectory, else nowhere', () => {
+  expect(warmSnapshotPath({ PT_DB_WARM_SNAPSHOT: '/tmp/w.json', STATE_DIRECTORY: '/var/lib/platinum' })).toBe('/tmp/w.json');
+  expect(warmSnapshotPath({ PT_DB_WARM_SNAPSHOT: '', STATE_DIRECTORY: '/var/lib/platinum' })).toBeNull();
+  expect(warmSnapshotPath({ STATE_DIRECTORY: '/var/lib/platinum' })).toBe('/var/lib/platinum/db-warm.json');
+  expect(warmSnapshotPath({ STATE_DIRECTORY: '/var/lib/platinum/:/var/lib/other' })).toBe('/var/lib/platinum/db-warm.json');
+  expect(warmSnapshotPath({})).toBeNull(); // a dev box or a test never writes one
+});
+
+test('a seeded entry must be one the driver could have built: its signature is exactly its types and text', () => {
+  const c = fakeClient();
+  const good = entry('select v from t where id = $1', 20);
+  const added = seedWarm(c, [
+    good,
+    { ...entry('select 1 where $1', 20), signature: '25select 2 where $1' }, // signature does not match the text
+    entry('select x from t where id = $1', 20, [25.5 as any]),
+    entry('select x from t where id = $1', 20, []),
+    entry('select y from t where id = $1', Number.NaN),
+    entry('select z from t where id = $1', -1),
+    entry('a'.repeat(16385), 20),
+    null, 'junk', 42,
+  ]);
+  expect(added).toBe(1);
+  expect([...c.options.warm.seen.keys()]).toEqual([good.signature]);
+});
+
+test('scores decay by the snapshot\'s age; one decayed below the warm threshold is not seeded', () => {
+  const c = fakeClient();
+  const min = c.options.warm.min_score;
+  seedWarm(c, [entry('select a from t where id = $1', min * 8), entry('select b from t where id = $1', min * 3)], 2 * HALF);
+  // Two half-lives: 8x -> 2x stays (above 1/min), 3x -> 0.75x does not.
+  expect([...c.options.warm.seen.values()].map((e) => [e.string, Math.round(e.n / min * 100) / 100]))
+    .toEqual([['select a from t where id = $1', 2]]);
+});
+
+test('a statement the new process already ran keeps its own count', () => {
+  const c = fakeClient();
+  const mine = entry('select v from t where id = $1', 40);
+  c.options.warm.seen.set(mine.signature, { ...mine, n: 3, at: performance.now() });
+  expect(seedWarm(c, [mine, entry('select w from t where id = $1', 40)])).toBe(1);
+  expect(c.options.warm.seen.get(mine.signature).n).toBe(3);
+});
+
+test('when the registry is full the least used seeded entries are the ones evicted', () => {
+  const c = fakeClient(64, 3);
+  seedWarm(c, [10, 50, 20, 40, 30].map((n) => entry(`select ${n} from t where id = $1`, n)));
+  expect([...c.options.warm.seen.values()].map((e) => e.n).sort((a, b) => a - b)).toEqual([30, 40, 50]);
+});
+
+test('a written registry seeds an armed pool in a new process; old, foreign or broken files seed nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-warm-'));
+  try {
+    const path = join(dir, 'db-warm.json');
+    const old = armWarm(fakeClient(), 'cp-test-old');
+    applyWarmCap(64);
+    const now = performance.now();
+    old.options.warm.seen.set('25select a from t where id = $1', { signature: '25select a from t where id = $1', string: 'select a from t where id = $1', types: [25], n: 30, at: now, tx: true });
+    old.options.warm.seen.set('25select b from t where id = $1', { signature: '25select b from t where id = $1', string: 'select b from t where id = $1', types: [25], n: 0.5, at: now, tx: false });
+    expect(warmEntries(old).map((e) => e.string)).toEqual(['select a from t where id = $1']); // 0.5 is below 1/min
+
+    const t0 = Date.now();
+    expect(await writeWarmSnapshot(path, t0)).toBeGreaterThanOrEqual(1);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const doc = JSON.parse(readFileSync(path, 'utf8'));
+    expect(doc.v).toBe(1);
+    expect(JSON.stringify(doc)).not.toMatch(/"n":/); // scores only, never a parameter value: there are none to write
+
+    // The new process: same pool name, empty registry. A different pool name is not seeded from it.
+    const fresh = armWarm(fakeClient(), 'cp-test-old');
+    const other = armWarm(fakeClient(), 'cp-test-other');
+    const r = await seedWarmFromSnapshot(path, t0 + 30_000);
+    expect(r?.ageMs).toBe(30_000);
+    expect([...fresh.options.warm.seen.keys()]).toEqual(['25select a from t where id = $1']);
+    expect(fresh.options.warm.seen.get('25select a from t where id = $1').tx).toBe(true);
+    expect(other.options.warm.seen.size).toBe(0);
+
+    expect(await seedWarmFromSnapshot(path, t0 + WARM_SNAPSHOT_MAX_AGE_MS + 1)).toBeNull();
+    expect(await seedWarmFromSnapshot(join(dir, 'missing.json'))).toBeNull();
+    writeFileSync(path, '{not json');
+    expect(await seedWarmFromSnapshot(path)).toBeNull();
+    writeFileSync(path, JSON.stringify({ v: 2, at: Date.now(), pools: {} }));
+    expect(await seedWarmFromSnapshot(path)).toBeNull();
+  } finally {
+    applyWarmCap(0);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a pool whose live cap is 0 writes nothing: the kill switch stops the registry too', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-warm-'));
+  try {
+    const c = armWarm(fakeClient(), 'cp-test-off');
+    c.options.warm.seen.set('25select a from t where id = $1', { signature: '25select a from t where id = $1', string: 'select a from t where id = $1', types: [25], n: 30, at: performance.now(), tx: false });
+    applyWarmCap(0);
+    expect(await writeWarmSnapshot(join(dir, 'w.json'))).toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -172,10 +172,11 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   // colliding, so it belongs in its own expand-only migration.
   let rows: any;
   try {
+    // No s.metadata: an app route's exposure is fixed below, so nothing reads it.
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
-             s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             s.exposed_ports AS exposed_ports,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
              a.port AS app_port, a.org_id AS app_org_id
@@ -332,13 +333,19 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
   // add noise. Pull everything the host edge needs so we can hint-forward
   // and skip the host-side Postgres roundtrip.
+  //
+  // Of metadata, only `exposures` is read (below): the rest of the object (the
+  // heartbeat's samples, agent readiness, the box's records; ~0.9 KB on prod
+  // 2026-11-05 against ~0.1 KB of exposures) stays in the database. Still
+  // shaped `{ exposures }`, so `r.metadata?.exposures ?? {}` reads it as it
+  // read the whole object: an absent key or metadata is null here and {} below.
   const full = 'sbx_' + shortId;
   let rows: any;
   try {
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
-             s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             s.exposed_ports AS exposed_ports, jsonb_build_object('exposures', s.metadata->'exposures') AS metadata,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at, s.auto_resume AS auto_resume
         FROM sandboxes s

@@ -64,6 +64,12 @@ type S3Config struct {
 	Parallelism int    // in-flight requests across the host; default 64
 	CacheBytes  int64  // decoded meta cache (maps, idx, files); default 256 MiB
 	BlockCache  int64  // decoded block cache; default 256 MiB, 0 keeps the default, <0 disables
+	// MetaDiskDir / MetaDiskBytes: file index pages also on this disk,
+	// across restarts (metadisk.go). Empty dir or 0 bytes: memory only.
+	// MetaDiskAdmit, when set, may refuse a write (the host's disk reserve).
+	MetaDiskDir   string
+	MetaDiskBytes int64
+	MetaDiskAdmit func() bool
 }
 
 // S3Store implements BlockStore on S3 with the section 3 uploader rules.
@@ -77,6 +83,7 @@ type S3Store struct {
 	known   map[knownKey]time.Time
 
 	meta   *lru
+	disk   *metaDisk // index pages on disk, or nil
 	blocks *lru
 	frames *lru // decoded format 2 frames (chunkstore.go)
 
@@ -88,6 +95,18 @@ type S3Store struct {
 
 	// chunkedOrgs: org -> when a read without a format last found a recipe.
 	chunkedOrgs sync.Map
+
+	// recipeDisk: the on-disk recipe cache (SetRecipeCache), nil when off.
+	recipeDisk   atomic.Pointer[recipeDisk]
+	recipeMu     sync.Mutex
+	recipeFlight map[string]*recipeFlight
+	recipeStripe [recipeStripes]sync.Mutex
+	// absent: recipes WarmRecipes found missing, and when.
+	absentMu sync.Mutex
+	absent   map[string]time.Time
+
+	// bundles: recipe bundles, a read accelerator over recipes/ (bundle.go).
+	bundles bundleState
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit
@@ -132,6 +151,11 @@ func (s *S3Store) waitBlock(ctx context.Context, org string, sha SHA) ([]byte, e
 		raw, err := s.getObject(ctx, KindBlocks, org, sha)
 		if err == nil || !errors.Is(err, ErrNotFound) {
 			return raw, err
+		}
+		// A format 2 commit acknowledged before its chunk write: the block
+		// lands as a recipe, not as a whole block.
+		if raw, err = assembleBlock(ctx, s, org, sha.String()); err == nil {
+			return raw, nil
 		}
 	}
 }
@@ -315,6 +339,7 @@ func NewS3Store(cfg S3Config) *S3Store {
 		// A frame is shared by the blocks around it: a cold read of a run of
 		// blocks fetches each once.
 		frames: newLRU(64 << 20),
+		disk:   newMetaDisk(cfg.MetaDiskDir, cfg.MetaDiskBytes, cfg.MetaDiskAdmit),
 	}
 	if bc > 0 {
 		s.blocks = newLRU(bc)
@@ -330,7 +355,7 @@ func (s *S3Store) key(rel string) string {
 }
 
 func (s *S3Store) acquire(ctx context.Context) error { return s.sem.acquire(ctx) }
-func (s *S3Store) release()                          { s.sem.release() }
+func (s *S3Store) release(ctx context.Context)       { s.sem.release(ctx) }
 
 // startHedge admits one hedge request, or says no. A hedge is optional: it
 // never waits for a slot, never runs while the store's share is lowered or
@@ -350,7 +375,7 @@ func (s *S3Store) startHedge() bool {
 }
 
 func (s *S3Store) endHedge() {
-	s.sem.release()
+	s.sem.releaseHedge()
 	s.hedges.Add(-1)
 }
 
@@ -424,7 +449,7 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 				if hedge {
 					s.endHedge()
 				} else {
-					s.release()
+					s.release(cctx)
 				}
 				held = false
 			}
@@ -646,7 +671,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		if hedge {
 			s.endHedge()
 		} else {
-			s.release()
+			s.release(cctx)
 		}
 		ch <- err
 	}
@@ -720,7 +745,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 				ch <- res{err: err}
 				return
 			}
-			defer s.release()
+			defer s.release(cctx)
 		}
 		oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
 		switch {
@@ -764,7 +789,7 @@ func (s *S3Store) refresh(ctx context.Context, key string) error {
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx,
@@ -781,7 +806,7 @@ func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
@@ -901,11 +926,19 @@ func (s *S3Store) PutMeta(ctx context.Context, kind Kind, org string, raw []byte
 		return "", false, err
 	}
 	s.meta.put(knownKey{org + "/" + string(kind), sha}, raw)
+	if kind == KindIdx && s.disk != nil {
+		// A commit's own pages are the next commit's base.
+		s.disk.put(kind, org, sha, raw)
+	}
 	return sha.String(), up, nil
 }
 
 // getObject reads org, then trash (resurrecting the object into org), then
-// _platform.
+// _platform. A read for _platform itself (the gateway's seeds and empty
+// images) then tries _platform's trash; an org's read does that only once
+// every other place missed (Get, GetMeta), so its usual miss paths (a
+// fast-acked block not landed yet, metadata the control plane still holds)
+// cost nothing more.
 func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA) ([]byte, error) {
 	hexSha := sha.String()
 	raw, err := s.getVerified(ctx, s.key(ObjectKey(org, kind, hexSha)), sha)
@@ -926,7 +959,25 @@ func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA)
 		}
 		return s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), sha)
 	}
-	return nil, ErrNotFound
+	return s.getPlatformTrash(ctx, kind, sha)
+}
+
+// getPlatformTrash reads a seed's or an empty image's object the control
+// plane's _platform sweep quarantined (apps/api/src/vol/platformSweep.ts),
+// and copies it back so the next sweep sees a live, fresh object. The sweep
+// quarantines only what no retained commit names; this is the same safety
+// net the org trash has, for a read of anything else.
+func (s *S3Store) getPlatformTrash(ctx context.Context, kind Kind, sha SHA) ([]byte, error) {
+	hexSha := sha.String()
+	tk := s.key(TrashKey(PlatformOrg, kind, hexSha))
+	raw, err := s.getVerified(ctx, tk, sha)
+	if err != nil {
+		return nil, err
+	}
+	if cerr := s.copyObj(ctx, tk, s.key(ObjectKey(PlatformOrg, kind, hexSha))); cerr != nil {
+		_ = s.put(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), Encode(raw))
+	}
+	return raw, nil
 }
 
 func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
@@ -945,8 +996,22 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 	var raw []byte
 	err = ErrNotFound
 	first := s.recipeFirst(ctx, org)
+	// A chunked root disk (WithSeed): a block with no recipe in the org is
+	// almost always its template seed's, stored whole under _platform. It is
+	// looked up there next, before the trash and the org's whole blocks,
+	// which then come in the usual order.
+	seed := first && seedFirst(ctx)
 	if first {
-		raw, err = assembleBlock(ctx, s, org, shaHex)
+		rctx := ctx
+		if seed {
+			rctx = context.WithValue(ctx, orgRecipeOnlyKey{}, true)
+		}
+		raw, err = assembleBlock(rctx, s, org, shaHex)
+	}
+	if seed && errors.Is(err, ErrNotFound) {
+		if raw, err = s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, KindBlocks, shaHex)), sha); errors.Is(err, ErrNotFound) {
+			raw, err = assembleBlock(ctx, s, org, shaHex)
+		}
 	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.getObject(ctx, KindBlocks, org, sha)
@@ -955,6 +1020,11 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 				s.noteChunked(ctx, org)
 			}
 		}
+	}
+	if errors.Is(err, ErrNotFound) && org != PlatformOrg {
+		// One read before the fast-ack wait: a seed's block the _platform
+		// sweep quarantined is in _platform's trash, not pending anywhere.
+		raw, err = s.getPlatformTrash(ctx, KindBlocks, sha)
 	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.waitBlock(ctx, org, sha)
@@ -977,6 +1047,13 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 	if b, ok := s.meta.get(ck); ok {
 		return b, nil
 	}
+	onDisk := kind == KindIdx && s.disk != nil
+	if onDisk {
+		if b, ok := s.disk.get(kind, org, sha); ok {
+			s.meta.put(ck, b)
+			return b, nil
+		}
+	}
 	raw, err := s.getObject(ctx, kind, org, sha)
 	if errors.Is(err, ErrNotFound) && s.fallback.Load() != nil {
 		if fb, ferr := s.metaFallback(ctx, string(kind), org, shaHex); ferr == nil {
@@ -987,10 +1064,18 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 			raw, err = s.getObject(ctx, kind, org, sha)
 		}
 	}
+	if errors.Is(err, ErrNotFound) && org != PlatformOrg {
+		// Last: a seed's or an empty image's segment or page the _platform
+		// sweep quarantined.
+		raw, err = s.getPlatformTrash(ctx, kind, sha)
+	}
 	if err != nil {
 		return nil, err
 	}
 	s.meta.put(ck, raw)
+	if onDisk {
+		s.disk.put(kind, org, sha, raw)
+	}
 	return raw, nil
 }
 
@@ -1072,7 +1157,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	if err := s.acquire(ctx); err != nil {
 		return nil, 0, time.Time{}, false, err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, statTimeout)
 	defer cancel()
 	opts := minio.GetObjectOptions{}

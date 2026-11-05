@@ -87,6 +87,13 @@ for a in "$@"; do
     -e|-e=*)
       # Bare -e consumes the next arg as a remote shell.
       refuse "remote-shell option refused" ;;
+    --keep-dirlinks|--del|--delete|--delete-*|--delete=*|--remove-source-files)
+      # --keep-dirlinks makes the receiver follow a symlink it already holds as
+      # if it were a directory: push 1 plants `vms/x -> /etc`, push 2 sends a
+      # real `x/cron.d/job`, and rsync writes /etc/cron.d/job as root. --delete*
+      # lets a push from an empty tree wipe every sandbox in the data root. The
+      # real sender (`rsync -a`) emits neither. Both proven on rsync 3.2.7.
+      refuse "option refused (follows a planted symlink or deletes peer data): $a" ;;
     --*)
       # Any long option that smuggles a path (--log-file=/x, --partial-dir=/x,
       # --files-from=/x, --copy/compare/link-dest=/x, …) is refused by the
@@ -101,8 +108,13 @@ for a in "$@"; do
       case "$a" in
         *[/]*) refuse "short option with an embedded path refused: $a" ;;
       esac
-      # Reject a bundle whose `e` is NOT the fused compat form `e[0-9]*.<caps>$`.
+      # The flags are the letters before a fused `e` (after it come protocol
+      # capability letters, not flags). -K is --keep-dirlinks: refused above.
       rest=${a#-}
+      case "${rest%%e*}" in
+        *K*) refuse "-K (--keep-dirlinks) refused: $a" ;;
+      esac
+      # Reject a bundle whose `e` is NOT the fused compat form `e[0-9]*.<caps>$`.
       case "$rest" in
         *e*)
           after=${rest#*e}                      # text after the first 'e'

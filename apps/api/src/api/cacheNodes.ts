@@ -9,6 +9,7 @@
 //   - no S3 credential, installer command containing a secret, or query-string
 //     secret is produced by these routes.
 
+import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
 import { cacheNodeRollRoutes } from './cacheNodeRoll';
 import { z } from 'zod';
@@ -891,7 +892,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(discovery ? {} : { endpoint, capacity_bytes: body.capacity_bytes, weight: body.weight }),
       },
     });
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+    const apiUrl = publicApiUrlForHost(c.req.header('host'));
     // Temp file, not process substitution: /dev/fd/N from `bash <(curl …)`
     // does not reliably survive `sudo`. The token travels only on stdin —
     // never argv, never an env file, never shell history.

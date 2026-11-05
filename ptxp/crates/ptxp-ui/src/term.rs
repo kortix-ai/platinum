@@ -35,7 +35,7 @@ pub(crate) fn size(fd: i32) -> Option<(u16, u16)> {
 
 pub(crate) fn restore() {
     if RAW.swap(false, Ordering::SeqCst) {
-        let _ = crossterm::terminal::disable_raw_mode();
+        crate::guard::leave_raw();
     }
     if LIVE.swap(false, Ordering::SeqCst) {
         let _ = crate::write_err(RESTORE);
@@ -48,7 +48,7 @@ pub(crate) struct Raw;
 impl Raw {
     pub(crate) fn on() -> std::io::Result<Raw> {
         install_panic_hook();
-        crossterm::terminal::enable_raw_mode()?;
+        crate::guard::enter_raw()?;
         RAW.store(true, Ordering::SeqCst);
         Ok(Raw)
     }
@@ -57,7 +57,7 @@ impl Raw {
 impl Drop for Raw {
     fn drop(&mut self) {
         if RAW.swap(false, Ordering::SeqCst) {
-            let _ = crossterm::terminal::disable_raw_mode();
+            crate::guard::leave_raw();
         }
     }
 }

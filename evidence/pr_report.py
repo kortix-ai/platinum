@@ -17,6 +17,7 @@ import argparse, base64, json, os, re, subprocess, sys, time, urllib.error, urll
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import check  # noqa: E402
+from gate_eval import gate_eval  # noqa: E402
 
 MARKER = "<!-- platinum-pr-report -->"
 API = "https://api.github.com"
@@ -127,6 +128,25 @@ def parse_log(text):
 
 
 # ── GitHub ────────────────────────────────────────────────────────────────────
+def _blob(url, tries=3, wait=2.0):
+    """A job log from GitHub's signed blob storage. That storage refuses at
+    times (2026-11-04: "HTTP 503: Egress is over the account limit" while a gate
+    posted reports on 18 PRs): try again, then fail as RuntimeError, which
+    build() turns into "log unavailable" for that one job instead of a report
+    that never posts."""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                return r.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+            last = e
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429:
+                break
+            if i + 1 < tries:
+                time.sleep(wait * (i + 1))
+    raise RuntimeError(f"job log blob: {getattr(last, 'code', '')} {str(last)[:80]}")
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
@@ -162,8 +182,7 @@ class GitHub:
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
                 # Job logs redirect to signed blob storage: fetch it without our token.
-                with urllib.request.urlopen(e.headers["Location"], timeout=120) as r:
-                    payload = r.read()
+                payload = _blob(e.headers["Location"])
             else:
                 raise RuntimeError(f"GitHub {method} {path}: HTTP {e.code} {e.read()[:200]!r}") from None
         return payload.decode("utf-8", "replace") if raw else json.loads(payload or b"null")
@@ -208,6 +227,11 @@ class GitHub:
                 except ValueError as e:
                     out.append((f["path"], {"$invalid": str(e)}))
         return out
+
+    def contains(self, head, base):
+        """Whether commit `head` contains `base` (base is head or an ancestor of it)."""
+        c = self._req("GET", f"/repos/{self.repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}")
+        return c.get("status") in ("ahead", "identical")
 
     def upsert_comment(self, pr_number, body):
         page = 1
@@ -254,6 +278,90 @@ def chart(title, labels, bars, line=None, y="", colors="#f4a261, #af8de8"):
     return "\n".join(out)
 
 
+# Units that name a state, not an amount: 503 -> 200 is a table row, not a bar.
+NOT_AMOUNTS = {"http status", "status", "state", "bool", "boolean", "verdict"}
+
+
+def effect_chart(doc):
+    """The feature's own effect: its metrics measured before AND after, in their most common
+    unit (bars after, line before, as the gate panel draws candidate against reference)."""
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    by = {}
+    for m in doc.get("metrics") or []:
+        if isinstance(m, dict) and num(m.get("before")) and num(m.get("after")) and str(m.get("unit", "")).lower() not in NOT_AMOUNTS:
+            by.setdefault(str(m.get("unit") or ""), []).append(m)
+    if not by:
+        return ""
+    unit, group = max(by.items(), key=lambda kv: len(kv[1]))   # a tie keeps the first unit seen
+    feature = doc.get("feature") or "this change"
+    # One metric per unit: one bar says little. Every pair then draws as after relative to its
+    # own before (the line is 100 %), so different units share one axis.
+    rel = [m for g in by.values() for m in g if m["before"] != 0]
+    # Or when one unit's metrics are too far apart for one axis: #2797 drew 18,573 -> 0 pages
+    # beside 1 -> 0 sandboxes, and the second pair was invisible. Relative, every pair shows.
+    peaks = [max(abs(m["before"]), abs(m["after"])) for m in group]
+    flat = len(group) >= 2 and max(peaks) > SCALE_SPREAD_MAX * max(min(peaks), 1e-9)
+    if (len(group) < 2 or flat) and len(rel) >= 2:
+        rel = rel[:6]
+        pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
+        top = max(pct)
+        capped = top > RELATIVE_CAP
+        return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
+                     _axis_labels([m.get("name") for m in rel], 24), [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
+    group = group[:6]
+    return chart(f"Effect: {feature} in {unit} (bars after, line before)",
+                 _axis_labels([m.get("name") for m in group], 24), [m["after"] for m in group], [m["before"] for m in group], y=unit)
+
+
+# A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
+RELATIVE_CAP = 400
+# Two metrics of one unit further apart than this share no axis: the smaller draws as nothing.
+SCALE_SPREAD_MAX = 20
+
+
+def tiers_chart(gate):
+    """The gate's dynamic tests per tier: bars pass, a line the checks the tier has. A gap is a failure or a skip."""
+    tiers = {k: v for k, v in ((gate.get("tests") or {}).get("tiers") or {}).items() if isinstance(v, dict) and v.get("checks")}
+    if not tiers:
+        return ""
+    t = gate.get("tests") or {}
+    lost = sum(int(v.get("fail") or 0) for v in tiers.values())
+    skipped = sum(int(v.get("skip") or 0) for v in tiers.values())
+    note = ", ".join(x for x in [f"{lost} fail" if lost else "", f"{skipped} skip" if skipped else ""] if x)
+    title = f"Pre-prod gate dynamic tests per tier ({_n(t.get('pass'))}/{_n(t.get('total'))} pass{'; ' + note if note else ''}; bars pass, line checks)"
+    return chart(title, list(tiers), [int(v.get("pass") or 0) for v in tiers.values()], [int(v.get("checks") or 0) for v in tiers.values()], y="tests")
+
+
+def _axis_labels(names, limit):
+    """Axis labels for one chart's metrics: whole words up to `limit`, never two alike. Only when
+    two would read the same are the words every name starts with dropped (a shared
+    "cp-roundtrips", cut to `limit`, was all two of #2578's bars showed); a repeat left after
+    that gets #2, #3."""
+    plain = [_words(n or "", limit) for n in names]
+    if len(set(plain)) == len(plain):
+        return plain
+    toks = [" ".join(str(n or "").split()).split(" ") for n in names]
+    k = 0
+    if len(toks) > 1:
+        while all(len(t) > k + 1 for t in toks) and len({t[k] for t in toks}) == 1:
+            k += 1
+    out, seen = [], {}
+    for t in toks:
+        lab = _words(" ".join(t[k:]), limit)
+        seen[lab] = seen.get(lab, 0) + 1
+        out.append(lab if seen[lab] == 1 else f"{lab} #{seen[lab]}")
+    return out
+
+
+def _words(s, limit):
+    """An axis label: whole words up to `limit` characters."""
+    s = " ".join(str(s).split())
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rsplit(" ", 1)[0] if " " in s[:limit] else s[: limit - 1]
+    return cut.rstrip(",;:") + "…"
+
+
 def _short(job_name):
     return re.sub(r"^go \(hosts/(.*)\)$", r"go \1", job_name)
 
@@ -294,6 +402,9 @@ def summarize_jobs(jobs):
         "total": len(jobs), "ran": len(ran),
         "ok": sum(1 for j in ran if j.get("conclusion") == "success"),
         "failed": [j["name"] for j in ran if j.get("conclusion") in ("failure", "timed_out")],
+        # A cancelled job (a newer push superseded its run, or someone stopped it) proved
+        # nothing: counted neither ok nor failed, 15 of them read "✅ 0/15 CI jobs" (#2583).
+        "cancelled": [j["name"] for j in ran if j.get("status") == "completed" and j.get("conclusion") == "cancelled"],
         "pending": [j["name"] for j in jobs if j.get("status") != "completed"],
         "tests": t,
     }
@@ -303,24 +414,60 @@ def _pl(n, word, plural=None):
     return f"{_n(n)} {word if n == 1 else (plural or word + 's')}"
 
 
-def render(pr, run, jobs, evidence, generated=None):
+def live_summary(rows, base_rows=(), sha=None, target="staging"):
+    """A giga run against a live environment (its jsonl rows): pass/fail/skip, and which failures are NEW
+    against a baseline run of the same target. A known failure (it failed in the baseline too) is an
+    environment gap there, e.g. no hosts on staging; a new one is what this release broke."""
+    def last(rs):
+        out = {}
+        for r in rs:
+            if isinstance(r, dict) and r.get("check") and r.get("status"):
+                out[r["check"]] = r
+        return out
+    cur, base = last(rows), last(base_rows)
+    bad = lambda r: r.get("status") in ("fail", "error")
+    n = {k: sum(1 for r in cur.values() if r["status"] == k) for k in ("pass", "skip")}
+    fails = sorted(c for c, r in cur.items() if bad(r))
+    new = [c for c in fails if not (c in base and bad(base[c]))] if base else fails
+    fixed = sorted(c for c, r in base.items() if bad(r) and c in cur and cur[c]["status"] == "pass")
+    return {"target": target, "sha": sha, "pass": n["pass"], "skip": n["skip"], "fail": len(fails),
+            "new": new, "known": len(fails) - len(new), "fixed": fixed, "baseline": bool(base),
+            "detail": {c: str(cur[c].get("detail") or "")[:120] for c in new}}
+
+
+def measured_latency(gate):
+    """The gate's latency rows the candidate was actually measured on. A gate that stopped
+    before the lane (its roll proof failed: 9d65f2c63, 2026-11-05) has a reference and no
+    candidate; drawn as 0 ms bars and counted as "0/6 steady" it read as a collapse."""
+    return {k: r for k, r in (gate.get("latency_p50_ms") or {}).items() if isinstance(r, dict) and r.get("candidate")}
+
+
+def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
     s = summarize_jobs(jobs)
     tt = s["tests"]
     docs = list(evidence)
     gates = [e for _, d, _ in docs for e in (d.get("eval") or []) if isinstance(e, dict) and e.get("kind") == "preprod-gate"]
+    # A release gate that carried this PR (--gate): the dynamic tests and latency of the build the
+    # PR shipped in, when its own head was not gated.
+    gates += [dict(g, release=True) for g in release_gates]
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
     ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
     gate_ok = all(g.get("verdict") == "PASS" for g in gates)
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
     ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
-    gt = (f"gate {gates[0].get('verdict')}" if gates else "no gate run")
+    gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
+    if live:
+        gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
+    elif s["cancelled"] and not s["failed"]:
+        icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
+                            f" (superseded or stopped: no result) · {ev} · {gt}")
     else:
-        icon = "✅" if not s["failed"] and ev_ok and gate_ok else "❌"
+        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) else "❌"
         head = f"{ci} · {ev} · {gt}"
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
     run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
@@ -330,7 +477,7 @@ def render(pr, run, jobs, evidence, generated=None):
         if d.get("claim"):
             L += [f"> {_cell(d['claim'], 240)}", ""]
     # One table: the three verdicts.
-    ci_cell = (f"{'✅' if not s['failed'] and not s['pending'] else ('⏳' if s['pending'] else '❌')} "
+    ci_cell = (f"{'⏳' if s['pending'] else ('❌' if s['failed'] else ('⚠️' if s['cancelled'] else '✅'))} "
                f"{_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip")
     if docs:
         p, d, probs = docs[0]
@@ -340,20 +487,38 @@ def render(pr, run, jobs, evidence, generated=None):
     else:
         ev_cell = "❌ missing (`feature` label)" if feature else "—"
     if gates:
-        g = gates[0]; t = g.get("tests") or {}; lat = g.get("latency_p50_ms") or {}
-        steady = sum(1 for r in lat.values() if isinstance(r, dict) and r.get("state") in ("steady", "improved"))
-        gate_cell = f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · latency {steady}/{len(lat)} steady"
+        g = gates[0]; t = g.get("tests") or {}; lat = measured_latency(g)
+        steady = sum(1 for r in lat.values() if r.get("state") in ("steady", "improved"))
+        gate_cell = (f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · "
+                     + (f"latency {steady}/{len(lat)} steady" if lat else "latency not measured")
+                     + (f" · release `{str(g.get('commit'))[:9]}` carrying this PR" if g.get('release') else ""))
     else:
         gate_cell = "— not run"
-    L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
+    if live:
+        lv = live
+        live_cell = (f"{'✅' if not lv['new'] else '❌'} {_n(lv['pass'])} pass · "
+                     + (f"{len(lv['new'])} new fail: {', '.join('`' + c + '`' for c in lv['new'][:3])}" if lv["new"] else "0 new fail")
+                     + (f" · {lv['known']} known" if lv["known"] else "") + f" · {_n(lv['skip'])} skip"
+                     + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
+        L += [f"| CI | Evidence | Pre-prod gate | Live {lv['target']} |", "|---|---|---|---|",
+              f"| {ci_cell} | {ev_cell} | {gate_cell} | {live_cell} |", ""]
+    else:
+        L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
     # The panel.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
                     [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
+    charts += [effect_chart(d) for _, d, _ in docs]
     for g in gates:
-        lat = g.get("latency_p50_ms") or {}
-        charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
-                            [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+        charts.append(tiers_chart(g))
+        lat = measured_latency(g)
+        if lat:
+            charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
+                                [r["candidate"] for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+    if live:
+        charts.append(chart(f"Live {live['target']} dynamic tests ({_n(live['pass'])} pass, {len(live['new'])} new fail)",
+                            ["pass", "known fail", "new fail", "skip"],
+                            [live["pass"], live["known"], len(live["new"]), live["skip"]], y="checks"))
     L += [x for c in charts if c for x in (c, "")]
     # Problems stay visible; everything else folds.
     for p, d, probs in docs:
@@ -394,11 +559,32 @@ def render(pr, run, jobs, evidence, generated=None):
     return "\n".join(L) + "\n"
 
 
+def pick_run(gh, sha, run_id=None, look=4):
+    """The Tests run to report: the given one, else of this head's newest completed runs (up to
+    `look`) the one that ran the most jobs. A label event starts a second run on the same head in
+    the same second that runs one job and skips the rest (#2601: 1 job vs 15); newest-first alone
+    reported that one as "1/1 CI jobs · 0 tests"."""
+    if run_id:
+        run = gh.tests_run(sha, run_id)
+        return run, gh.jobs(run["id"]) if run else []
+    runs = gh._req("GET", f"/repos/{gh.repo}/actions/workflows/{TESTS_WORKFLOW}/runs?head_sha={sha}&per_page=20")["workflow_runs"]
+    done = [r for r in runs if r["status"] == "completed" and r["conclusion"] not in ("skipped", "cancelled")][:look]
+    if not done:
+        run = runs[0] if runs else None
+        return run, gh.jobs(run["id"]) if run else []
+    best = None
+    for r in done:
+        jobs = gh.jobs(r["id"])
+        ran = sum(1 for j in jobs if j.get("conclusion") not in ("skipped", None))
+        if best is None or ran > best[2]:
+            best = (r, jobs, ran)
+    return best[0], best[1]
+
+
 def build(gh, pr_number, run_id=None, fetch_logs=True):
     pr = gh.pr(pr_number)
     sha = pr["head"]["sha"]
-    run = gh.tests_run(sha, run_id)
-    jobs = gh.jobs(run["id"]) if run else []
+    run, jobs = pick_run(gh, sha, run_id)
     for j in jobs:
         if fetch_logs and j.get("status") == "completed" and j.get("conclusion") not in ("skipped", "cancelled"):
             try:
@@ -416,10 +602,29 @@ def main(argv=None):
     ap.add_argument("--run", type=int, help="a Tests run id (default: the newest completed one for the PR head)")
     ap.add_argument("--post", action="store_true", help="create or update the PR's report comment")
     ap.add_argument("--out", help="also write the Markdown here (e.g. $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--gate", action="append", default=[], metavar="METRICS_JSON",
+                    help="a pre-prod gate run (its metrics.json) of a build that carries this PR: shown as the PR's "
+                         "dynamic tests when its own head was not gated; refused unless the build contains the PR")
+    ap.add_argument("--live", metavar="GIGA_JSONL", help="a giga run against a live environment (e.g. staging) of the build carrying this PR")
+    ap.add_argument("--live-base", metavar="GIGA_JSONL", help="a baseline run of the same target: only failures new against it count")
+    ap.add_argument("--live-sha", help="the build the live run tested")
+    ap.add_argument("--live-target", default="staging")
     a = ap.parse_args(argv)
     gh = GitHub(a.repo)
     pr, run, jobs, evidence = build(gh, a.pr, a.run)
-    body = render(pr, run, jobs, evidence)
+    release_gates = []
+    for path in a.gate:
+        with open(path) as f:
+            g = gate_eval(json.load(f))
+        mine = pr.get("merge_commit_sha") if pr.get("merged_at") else pr["head"]["sha"]
+        if not g.get("commit") or not gh.contains(g["commit"], mine):
+            sys.exit(f"pr-report: gate {path} ({str(g.get('commit'))[:9]}) does not contain PR #{a.pr} ({mine[:9]})")
+        release_gates.append(g)
+    live = None
+    if a.live:
+        rows = lambda p: [json.loads(l) for l in open(p) if l.strip()] if p else []
+        live = live_summary(rows(a.live), rows(a.live_base), a.live_sha, a.live_target)
+    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live)
     if a.out:
         with open(a.out, "a") as f:
             f.write(body)

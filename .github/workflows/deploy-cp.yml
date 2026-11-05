@@ -3,7 +3,7 @@ name: Deploy Control Plane
 # Auto-deploy the Platinum control plane on push:
 #   main    → DEVELOPMENT
 #   staging → STAGING
-#   prod    → PRODUCTION
+#   prod    → PRODUCTION, dispatched by promote-prod.yml (not on push)
 #
 # Reuses the proven infra/deploy-bundle.sh. It migrates EVERY region's database
 # before ANY region swaps (a region whose migration fails leaves the whole lane
@@ -46,7 +46,9 @@ name: Deploy Control Plane
 
 on:
   push:
-    branches: [main, staging, prod]
+    # Not prod: promote-prod.yml moves prod with a deploy key, whose push would
+    # fire this a second time; it dispatches the one Production deploy itself.
+    branches: [main, staging]
     paths:
       - 'apps/api/**'
       - 'packages/**'
@@ -78,6 +80,11 @@ concurrency:
   group: deploy-cp-${{ github.ref_name }} # staging and prod never block each other
   cancel-in-progress: false # never interrupt an in-flight blue-green swap
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
@@ -97,7 +104,7 @@ jobs:
     # INVALID copy and rebuilds) but should not be the normal case.
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # deploy-bundle.sh stamps PT_SOURCE_VERSION from `git rev-parse`
 
@@ -197,7 +204,7 @@ jobs:
 
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for
       # dotenvx. Only exercised when a DOTENV_PRIVATE_KEY_* secret is set.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
 
       - name: Deploy (per-node blue-green, health-gated, auto-rollback)

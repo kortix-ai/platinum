@@ -583,7 +583,18 @@ fn decode<T: serde::de::DeserializeOwned>(what: &str, body: &[u8]) -> Result<T> 
     if body.iter().all(u8::is_ascii_whitespace) {
         return serde_json::from_value(Value::Null).map_err(|e| ApiError::Decode(what.to_string(), e.to_string()));
     }
-    serde_json::from_slice(body).map_err(|e| ApiError::Decode(what.to_string(), e.to_string()))
+    serde_json::from_slice(body).map_err(|e| {
+        // A Wi-Fi login page or a proxy answers plain HTTP with its own HTML.
+        let head = body
+            .iter()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .take(1)
+            .next();
+        if head == Some(&b'<') {
+            return ApiError::Decode(what.to_string(), super::error::NOT_PLATINUM.to_string());
+        }
+        ApiError::Decode(what.to_string(), e.to_string())
+    })
 }
 
 /// A transport failure as a typed error, without the URL (its query can name

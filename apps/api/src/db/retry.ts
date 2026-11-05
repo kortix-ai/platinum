@@ -17,6 +17,8 @@
 // Usage:
 //   await withRetry(() => db.transaction(async (tx) => { ... }));
 
+import { connectionAgeFields, isTransientDbConnectionError } from '../dbErrors';
+
 const RETRYABLE = new Set(['40001', '40P01']);
 const DEFAULT_MAX = 3;
 
@@ -44,4 +46,37 @@ export async function withRetry<T>(
     }
   }
   throw lastErr;
+}
+
+const IDEMPOTENT_BACKOFF_MS = [50, 200];
+
+/**
+ * Run a write that is safe to repeat, again if the connection dropped under it.
+ *
+ * A dropped connection under a sent statement may have committed it, which is
+ * why the client re-runs only pure reads. A write with a fixed id inserted
+ * `ON CONFLICT (id) DO NOTHING` (or an UPDATE that sets the same value
+ * whenever it runs) is not hurt by that: the repeat either lands the row or
+ * finds it there. The caller owns that guarantee; never wrap a write that is
+ * not idempotent.
+ *
+ * Prod, 2026-11: the proxy ends ~150 connections an hour, and fire-and-forget
+ * writes (sync audit rows, the sandbox.create billing event, activity bumps)
+ * that caught one were logged and lost.
+ */
+export async function retryIdempotentWrite<T>(
+  fn: () => Promise<T>,
+  opts: { attempts?: number; backoffMs?: number[] } = {},
+): Promise<T> {
+  const attempts = opts.attempts ?? 3;
+  const backoff = opts.backoffMs ?? IDEMPOTENT_BACKOFF_MS;
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i + 1 >= attempts || !isTransientDbConnectionError(e)) throw e;
+      console.warn(`[db.write-retry] attempt ${i + 1}/${attempts} lost to a dropped connection${connectionAgeFields(e)}: ${(e as Error)?.message}`);
+      await new Promise((r) => setTimeout(r, backoff[Math.min(i, backoff.length - 1)] ?? 0));
+    }
+  }
 }

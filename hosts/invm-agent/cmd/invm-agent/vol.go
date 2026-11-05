@@ -1102,18 +1102,74 @@ type volFreezeState struct {
 	id string // the host's freeze_id, if it sent one (see doVolFreeze)
 }
 
+// volFreezeMu guards volFrozen, volFreezing and volSerialMu, and is never
+// held across a syscall that can wait on a disk. The freeze, thaw and
+// watchdog of one volume run under that volume's own lock (volLockSerial): a
+// syncfs or FIFREEZE stuck behind a disk that stopped answering holds up
+// that volume only, never the thaw (or the watchdog thaw) of another one.
 var (
 	volFreezeMu sync.Mutex
 	volFrozen   = map[string]*volFreezeState{}
+	// volFreezing counts the vol_freeze calls under way: one may be in its
+	// syncfs or FIFREEZE, about to leave a filesystem frozen that volFrozen
+	// does not list yet.
+	volFreezing int
+	volSerialMu = map[string]*volSerialLock{}
 )
+
+// volSerialLock is one volume's lock. refs counts its holders and waiters;
+// the entry goes once there are none, so the table holds only volumes with
+// a freeze, thaw or watchdog thaw under way, and everyone contending for a
+// volume always shares one lock.
+type volSerialLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// volLockSerial takes serial's own lock and returns its unlock.
+func volLockSerial(serial string) func() {
+	volFreezeMu.Lock()
+	l := volSerialMu[serial]
+	if l == nil {
+		l = &volSerialLock{}
+		volSerialMu[serial] = l
+	}
+	l.refs++
+	volFreezeMu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		volFreezeMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(volSerialMu, serial)
+		}
+		volFreezeMu.Unlock()
+	}
+}
+
+// volFrozenState is serial's freeze record, nil when it has none.
+func volFrozenState(serial string) *volFreezeState {
+	volFreezeMu.Lock()
+	defer volFreezeMu.Unlock()
+	return volFrozen[serial]
+}
+
+// volSetFrozen records st as serial's freeze.
+func volSetFrozen(serial string, st *volFreezeState) {
+	volFreezeMu.Lock()
+	volFrozen[serial] = st
+	volFreezeMu.Unlock()
+}
 
 // volAnyFrozen is checked before an agent_upgrade: the re-exec would drop the
 // watchdogs, and a freeze without a watchdog is the one state that must not
-// exist.
+// exist. A freeze still under way counts: it may freeze its filesystem after
+// the check, with no record in the new image, and an exec while its syncfs
+// sits in uninterruptible sleep waits for that thread for good.
 func volAnyFrozen() bool {
 	volFreezeMu.Lock()
 	defer volFreezeMu.Unlock()
-	return len(volFrozen) > 0
+	return len(volFrozen) > 0 || volFreezing > 0
 }
 
 func volMountPointForSerial(serial string) (string, resp, bool) {
@@ -1164,6 +1220,10 @@ var (
 		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiFreeze), uintptr(unsafe.Pointer(new(int))))
 		return errno
 	}
+	volFIThaw = func(f *os.File) syscall.Errno {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiThaw), uintptr(unsafe.Pointer(new(int))))
+		return errno
+	}
 )
 
 // doVolFreeze freezes one volume. A volume this agent holds frozen already
@@ -1176,9 +1236,9 @@ var (
 // left from a pause, or from another host process), is refused as before:
 // a thaw the host sent to end it may still be queued here, and keeping it
 // would let that thaw end it in the middle of the host's switch. Freezes
-// of a volume run one at a time (volFreezeMu), so a refreeze sent while
+// of a volume run one at a time (volLockSerial), so a refreeze sent while
 // that freeze still writes back waits for it here and answers once the
-// volume is frozen.
+// volume is frozen. Freezes of different volumes do not wait on each other.
 func doVolFreeze(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
@@ -1193,8 +1253,15 @@ func doVolFreeze(r req) resp {
 	}
 
 	volFreezeMu.Lock()
-	defer volFreezeMu.Unlock()
-	if held := volFrozen[r.Serial]; held != nil {
+	volFreezing++
+	volFreezeMu.Unlock()
+	defer func() {
+		volFreezeMu.Lock()
+		volFreezing--
+		volFreezeMu.Unlock()
+	}()
+	defer volLockSerial(r.Serial)()
+	if held := volFrozenState(r.Serial); held != nil {
 		if !r.Refreeze || r.FreezeID == "" || held.id != r.FreezeID {
 			return volFail(volErrFreezeFailed, "already frozen")
 		}
@@ -1206,7 +1273,7 @@ func doVolFreeze(r req) resp {
 		}
 		// A new state: the old freeze's watchdog no longer matches it.
 		st := &volFreezeState{f: held.f, id: held.id}
-		volFrozen[r.Serial] = st
+		volSetFrozen(r.Serial, st)
 		volFreezeWatchdog(r.Serial, mp, st, hold)
 		return resp{OK: true}
 	}
@@ -1226,7 +1293,7 @@ func doVolFreeze(r req) resp {
 		return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
 	}
 	st := &volFreezeState{f: f, id: r.FreezeID}
-	volFrozen[r.Serial] = st
+	volSetFrozen(r.Serial, st)
 	volFreezeWatchdog(r.Serial, mp, st, hold)
 	return resp{OK: true}
 }
@@ -1236,9 +1303,8 @@ func doVolFreeze(r req) resp {
 func volFreezeWatchdog(serial, mp string, st *volFreezeState, hold time.Duration) {
 	go func() {
 		time.Sleep(hold)
-		volFreezeMu.Lock()
-		defer volFreezeMu.Unlock()
-		if volFrozen[serial] != st {
+		defer volLockSerial(serial)()
+		if volFrozenState(serial) != st {
 			return // thawed already, or a later freeze owns the slot
 		}
 		if err := volThawLocked(serial); err != nil {
@@ -1255,16 +1321,16 @@ func doVolThaw(r req) resp {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
 	volLegacyDisarm(r.Serial)
-	volFreezeMu.Lock()
-	if volFrozen[r.Serial] != nil {
+	unlock := volLockSerial(r.Serial)
+	if volFrozenState(r.Serial) != nil {
 		err := volThawLocked(r.Serial)
-		volFreezeMu.Unlock()
+		unlock()
 		if err != nil {
 			return volFail(volErrFreezeFailed, err.Error())
 		}
 		return resp{OK: true}
 	}
-	volFreezeMu.Unlock()
+	unlock()
 	// No record of a freeze. It may still be frozen by an agent image that
 	// was replaced since, so thaw the mount anyway; EINVAL means it was not.
 	d, ok := findVolDisk(r.Serial)
@@ -1287,20 +1353,25 @@ func doVolThaw(r req) resp {
 // best-effort FITHAW on mp. Used before an unmount.
 func volThawSerial(serial, mp string) {
 	volLegacyDisarm(serial)
-	volFreezeMu.Lock()
-	defer volFreezeMu.Unlock()
-	if volFrozen[serial] != nil {
+	defer volLockSerial(serial)()
+	if volFrozenState(serial) != nil {
 		_ = volThawLocked(serial)
 		return
 	}
 	_ = thawPath(mp)
 }
 
-// volThawLocked issues FITHAW for serial and drops its state. Caller holds volFreezeMu.
+// volThawLocked issues FITHAW for serial and drops its state. Caller holds
+// serial's lock (volLockSerial).
 func volThawLocked(serial string) error {
+	volFreezeMu.Lock()
 	st := volFrozen[serial]
 	delete(volFrozen, serial)
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, st.f.Fd(), uintptr(fiThaw), uintptr(unsafe.Pointer(new(int))))
+	volFreezeMu.Unlock()
+	if st == nil {
+		return nil
+	}
+	errno := volFIThaw(st.f)
 	st.f.Close()
 	if errno != 0 && errno != syscall.EINVAL {
 		return fmt.Errorf("FITHAW %s: %v", serial, errno)

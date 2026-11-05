@@ -264,6 +264,10 @@ type endpointState struct {
 	// means "use the Client-wide cfg.HTTPClient", the legacy CA-pinned path.
 	httpClient *http.Client
 
+	// pinCaps is what the node's pins support (pinCapHolder, pinCapExtend),
+	// from its last answer to a pin request.
+	pinCaps atomic.Uint32
+
 	mu        sync.Mutex
 	failures  int
 	openUntil time.Time
@@ -1120,41 +1124,253 @@ func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, unti
 	return order[0].base.String(), nil
 }
 
-// Unpin releases a PutPinned object on the node that holds it.
+// Unpin releases this host's pin of a PutPinned object on the node that
+// holds it (on a node without holder pins, the object's one pin).
 func (c *Client) Unpin(ctx context.Context, sha string) error {
+	code, err := c.pinRequest(ctx, http.MethodDelete, sha, time.Time{})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusNoContent && code != http.StatusOK {
+		return fmt.Errorf("cache unpin returned status %d", code)
+	}
+	return nil
+}
+
+// ExtendPin moves this host's pin of an object the node holds to until,
+// without writing it again. ErrMiss: the node does not have it (write it
+// again); ErrUnsupported: the node cannot extend (PinCapsFor).
+func (c *Client) ExtendPin(ctx context.Context, sha string, until time.Time) error {
+	if _, ext := c.PinCapsFor(sha); !ext {
+		return ErrUnsupported
+	}
+	code, err := c.pinRequest(ctx, http.MethodPost, sha, until)
+	switch {
+	case err != nil:
+		return err
+	case code == http.StatusNotFound:
+		return ErrMiss
+	case code == http.StatusMethodNotAllowed:
+		return ErrUnsupported
+	case code != http.StatusNoContent && code != http.StatusOK:
+		return fmt.Errorf("cache pin extend returned status %d", code)
+	}
+	return nil
+}
+
+// extendFallbackParallel is how many single extends run at once against a
+// node that extends but not in batches.
+const extendFallbackParallel = 8
+
+// ExtendPins is ExtendPin for many objects: the result holds the objects
+// that were not extended, each with why (ErrMiss: the node does not have it;
+// ErrUnsupported: it cannot extend; else the request failed). Objects the
+// node holds are sent to it in batches when it takes them, else one request
+// each. Nil when all were extended.
+func (c *Client) ExtendPins(ctx context.Context, shas []string, until time.Time) map[string]error {
+	var failed map[string]error
+	fail := func(sha string, err error) {
+		if failed == nil {
+			failed = map[string]error{}
+		}
+		failed[sha] = err
+	}
+	// Each object goes to the node that holds it.
+	byNode := map[*endpointState][]string{}
+	for _, sha := range shas {
+		order := c.order(sha)
+		switch {
+		case !validSHA(sha):
+			fail(sha, fmt.Errorf("invalid chunk sha"))
+		case len(order) == 0:
+			fail(sha, ErrUnavailable)
+		default:
+			byNode[order[0]] = append(byNode[order[0]], sha)
+		}
+	}
+	for ep, group := range byNode {
+		v := ep.pinCaps.Load()
+		if c.hostID == "" || v&pinCapExtend == 0 {
+			for _, sha := range group {
+				fail(sha, ErrUnsupported)
+			}
+			continue
+		}
+		if v&pinCapBatch == 0 {
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, extendFallbackParallel)
+			for _, sha := range group {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(sha string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if err := c.ExtendPin(ctx, sha, until); err != nil {
+						mu.Lock()
+						fail(sha, err)
+						mu.Unlock()
+					}
+				}(sha)
+			}
+			wg.Wait()
+			continue
+		}
+		for len(group) > 0 {
+			n := min(len(group), MaxPinBatch)
+			res, err := c.extendBatch(ctx, ep, group[:n], until)
+			for _, sha := range group[:n] {
+				if err != nil {
+					fail(sha, err)
+				}
+			}
+			for _, sha := range res.Missing {
+				fail(sha, ErrMiss)
+			}
+			for _, sha := range res.Refused {
+				fail(sha, fmt.Errorf("cache refused to pin %s: table full", sha))
+			}
+			group = group[n:]
+		}
+	}
+	return failed
+}
+
+// extendBatch sends one batch extend to ep.
+func (c *Client) extendBatch(ctx context.Context, ep *endpointState, shas []string, until time.Time) (PinExtendResult, error) {
+	var res PinExtendResult
+	body, err := json.Marshal(struct {
+		SHAs []string `json:"shas"`
+	}{shas})
+	if err != nil {
+		return res, err
+	}
+	u := *ep.base
+	u.Path = strings.TrimRight(u.Path, "/") + PinBatchPath
+	ctx, cancel := context.WithTimeout(ctx, c.fillTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return res, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	req.Header.Set(PinHolderHeader, c.hostID)
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	req.Header.Set(PinUntilHeader, strconv.FormatInt(until.Unix(), 10))
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return res, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
+		ep.notePinCaps(resp.Header)
+	}
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusBadRequest && resp.Header.Get(PinCapsHeader) == "":
+		return res, ErrUnsupported // a node of an earlier build
+	case resp.StatusCode != http.StatusOK:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return res, fmt.Errorf("cache pin batch extend returned status %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, int64(MaxPinBatch)*72*2+1024)).Decode(&res); err != nil {
+		return PinExtendResult{}, fmt.Errorf("cache pin batch extend: %w", err)
+	}
+	return res, nil
+}
+
+// ErrUnsupported: the node does not support the request.
+var ErrUnsupported = errors.New("regional cache: not supported by the node")
+
+// PinCapsFor reports what the pins of the node that holds sha support, as
+// it last answered a pin request: holder (each host's pin is its own) and
+// extend. Both false until it answered one, and for a client that names no
+// host (its pins would all be the legacy holder's).
+func (c *Client) PinCapsFor(sha string) (holder, extend bool) {
+	order := c.order(sha)
+	if len(order) == 0 || c.hostID == "" {
+		return false, false
+	}
+	v := order[0].pinCaps.Load()
+	return v&pinCapHolder != 0, v&pinCapExtend != 0
+}
+
+// pinBatchFor reports whether the node that holds sha extends pins in
+// batches (PinBatchPath), as it last answered a pin request.
+func (c *Client) pinBatchFor(sha string) bool {
+	order := c.order(sha)
+	if len(order) == 0 || c.hostID == "" {
+		return false
+	}
+	return order[0].pinCaps.Load()&pinCapBatch != 0
+}
+
+const (
+	pinCapHolder = 1 << iota
+	pinCapExtend
+	pinCapBatch
+)
+
+// notePinCaps records a node's pin capabilities from its answer to a pin
+// request (none: an older node).
+func (ep *endpointState) notePinCaps(h http.Header) {
+	var v uint32
+	for _, f := range strings.Split(h.Get(PinCapsHeader), ",") {
+		switch strings.TrimSpace(f) {
+		case "holder":
+			v |= pinCapHolder
+		case "extend":
+			v |= pinCapExtend
+		case "batch":
+			v |= pinCapBatch
+		}
+	}
+	ep.pinCaps.Store(v)
+}
+
+// pinRequest sends a pin request for sha to the node that holds it, and
+// returns its status.
+func (c *Client) pinRequest(ctx context.Context, method, sha string, until time.Time) (int, error) {
 	if !validSHA(sha) {
-		return fmt.Errorf("invalid chunk sha")
+		return 0, fmt.Errorf("invalid chunk sha")
 	}
 	order := c.order(sha)
 	if len(order) == 0 {
-		return ErrUnavailable
+		return 0, ErrUnavailable
 	}
 	ep := order[0]
 	u := *ep.base
 	u.Path = strings.TrimRight(u.Path, "/") + "/v1/pins/" + sha
 	ctx, cancel := context.WithTimeout(ctx, c.fillTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+		req.Header.Set(PinHolderHeader, c.hostID)
 	}
 	if c.class != "" {
 		req.Header.Set(cacheClassHeader, c.class)
 	}
+	if !until.IsZero() {
+		req.Header.Set(PinUntilHeader, strconv.FormatInt(until.Unix(), 10))
+	}
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("cache unpin returned status %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
+		ep.notePinCaps(resp.Header)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // recordFillOutcome is the single place both fill paths account for a write, so
@@ -1284,6 +1500,9 @@ func (c *Client) putTo(parent context.Context, ep *endpointState, fill fillReque
 	}
 	if fill.pinUntil > 0 {
 		req.Header.Set(PinUntilHeader, strconv.FormatInt(fill.pinUntil, 10))
+		if c.hostID != "" {
+			req.Header.Set(PinHolderHeader, c.hostID)
+		}
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))
@@ -1296,6 +1515,9 @@ func (c *Client) putTo(parent context.Context, ep *endpointState, fill fillReque
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if fill.pinUntil > 0 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
+		ep.notePinCaps(resp.Header)
+	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
 		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter, c.window)
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)

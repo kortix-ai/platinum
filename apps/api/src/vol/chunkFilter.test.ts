@@ -3,7 +3,7 @@
 // over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, FILTER_EARLY_PASSES, FILTER_REBUILD_MS, PrefixSet, type FilterOptions, type FilterSource } from './chunkFilter';
+import { ChunkFilters, FILTER_EARLY_PASSES, FILTER_REBUILD_MS, PrefixSet, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -398,4 +398,177 @@ describe('ChunkFilters', () => {
     // whole 2M rows would take seconds.
     expect(worst).toBeLessThan(500);
   }, 60_000); // sorts 2M rows: CPU-bound, slow on a shared CI runner
+});
+
+describe('ChunkFilters snapshots', () => {
+  /** A store in memory: what the last save left is what the next process loads. */
+  function memStore() {
+    const m = { snap: null as FilterSnapshot | null, saves: 0, failLoad: false, failSave: false };
+    const store: SnapshotStore = {
+      async load() { if (m.failLoad) throw new Error('disk gone'); return m.snap; },
+      async save(s) { if (m.failSave) throw new Error('disk full'); m.snap = s; m.saves++; },
+    };
+    return { m, store };
+  }
+  const MIN = 60_000;
+
+  test('a restart starts from the last snapshot: no pass, only the pages the table grew by, every saved org filtered at once', async () => {
+    const t = table(1);
+    for (let i = 0; i < 10; i++) { t.insert('org_a', sha(`a${i}`)); t.insert('org_b', sha(`b${i}`)); }
+    let now = 0;
+    const { m, store } = memStore();
+    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, now: () => now, store, log: () => {} };
+    const f1 = new ChunkFilters(t.src, opts);
+    f1.probable('org_a', []);
+    f1.probable('org_b', []);
+    await f1.settled();
+    expect(f1.passes).toBe(1);
+    expect(m.saves).toBe(1);
+    // The table grows while the next process starts (the other colour).
+    for (let i = 0; i < 3; i++) t.insert('org_a', sha(`new${i}`));
+    now += 30 * MIN;
+    const scansBefore = t.scans.length;
+    const f2 = new ChunkFilters(t.src, opts);
+    expect(f2.probable('org_a', [sha('a1')])).toBeNull(); // the first claim loads the snapshot
+    await f2.settled();
+    expect(f2.passes).toBe(0);
+    expect(f2.state('org_a')).toBe('ready');
+    expect([...f2.probable('org_a', [sha('a1'), sha('new2'), sha('nope')])!].sort()).toEqual([sha('a1'), sha('new2')].sort());
+    // org_b was not claimed by this process yet, and is filtered from its first claim.
+    expect([...f2.probable('org_b', [sha('b3'), sha('a3')])!]).toEqual([sha('b3')]);
+    // Only the catch-up read the table: from 8 pages before where the pass ended.
+    const reads = t.scans.slice(scansBefore);
+    expect(reads.length).toBe(1);
+    expect(reads[0]!.from).toBe(20 - 8);
+  });
+
+  test('the rebuild stays due rebuildMs after the snapshot\'s pass, not after the restart', async () => {
+    const t = table(1);
+    for (let i = 0; i < 4; i++) t.insert('org_a', sha(`r${i}`));
+    let now = 0;
+    const { store } = memStore();
+    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, now: () => now, store, log: () => {} };
+    const f1 = new ChunkFilters(t.src, opts);
+    f1.probable('org_a', []);
+    await f1.settled();
+    now = 5 * 60 * MIN;
+    const f2 = new ChunkFilters(t.src, opts);
+    f2.probable('org_a', []);
+    await f2.settled();
+    expect(f2.passes).toBe(0);
+    now = FILTER_REBUILD_MS - MIN;
+    f2.probable('org_a', []);
+    await f2.settled();
+    expect(f2.passes).toBe(0);
+    now = FILTER_REBUILD_MS;
+    f2.probable('org_a', []);
+    await f2.settled();
+    expect(f2.passes).toBe(1);
+  });
+
+  test('a snapshot past the rebuild interval, from a larger table, or malformed is not used: the first claim\'s pass reads the table', async () => {
+    const t = table(1);
+    for (let i = 0; i < 4; i++) t.insert('org_a', sha(`u${i}`));
+    let now = 0;
+    const { m, store } = memStore();
+    const warn: string[] = [];
+    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, now: () => now, store, log: (x) => warn.push(x) };
+    const f1 = new ChunkFilters(t.src, opts);
+    f1.probable('org_a', []);
+    await f1.settled();
+    const good = m.snap!;
+    const restart = async (snap: FilterSnapshot) => {
+      m.snap = snap;
+      const f = new ChunkFilters(t.src, opts);
+      f.probable('org_a', []);
+      await f.settled();
+      return f;
+    };
+    now = FILTER_REBUILD_MS;
+    expect((await restart(good)).passes).toBe(1);
+    expect(warn.pop()).toContain('past the rebuild interval');
+    now = MIN;
+    expect((await restart({ ...good, pages: 999 })).passes).toBe(1);
+    expect(warn.pop()).toContain('the table has 4');
+    const unsorted = good.orgs[0]!.buckets.map((b) => b.slice());
+    const b = unsorted.findIndex((x) => x.length >= 1);
+    unsorted[b] = Uint32Array.of(unsorted[b]![0]!, unsorted[b]![0]!);
+    expect((await restart({ ...good, orgs: [{ id: 'org_a', buckets: unsorted }] })).passes).toBe(1);
+    expect(warn.pop()).toContain('not sorted and unique');
+    expect((await restart({ ...good, orgs: [{ id: 'org_a', buckets: unsorted.slice(1) }] })).passes).toBe(1);
+    expect(warn.pop()).toContain('no full bucket list');
+    // And the good one still is.
+    expect((await restart(good)).passes).toBe(0);
+  });
+
+  test('an org too large for a filter stays unfiltered after a restart, without a pass of its own', async () => {
+    const t = table(1);
+    for (let i = 0; i < 10; i++) t.insert('org_big', sha(`g${i}`));
+    t.insert('org_a', sha('small'));
+    let now = 0;
+    const { m, store } = memStore();
+    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, maxEntries: 5, now: () => now, store, log: () => {} };
+    const f1 = new ChunkFilters(t.src, opts);
+    // org_big first: the pass's trim drops the least recently claimed first.
+    f1.probable('org_big', []);
+    f1.probable('org_a', []);
+    await f1.settled();
+    expect(f1.state('org_big')).toBe('off');
+    expect(f1.state('org_a')).toBe('ready');
+    expect(m.snap!.large).toEqual(['org_big']);
+    now += 20 * MIN;
+    const f2 = new ChunkFilters(t.src, opts);
+    expect(f2.probable('org_big', [sha('g1')])).toBeNull();
+    await f2.settled();
+    expect(f2.state('org_big')).toBe('off');
+    expect(f2.probable('org_a', [sha('small')])!.size).toBe(1);
+    expect(f2.passes).toBe(0);
+  });
+
+  test('a store that fails costs only the snapshot', async () => {
+    const t = table(1);
+    for (let i = 0; i < 4; i++) t.insert('org_a', sha(`f${i}`));
+    let now = 0;
+    const { m, store } = memStore();
+    const warn: string[] = [];
+    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, now: () => now, store, log: (x) => warn.push(x) };
+    m.failSave = true;
+    const f1 = new ChunkFilters(t.src, opts);
+    f1.probable('org_a', []);
+    await f1.settled();
+    expect(f1.state('org_a')).toBe('ready');
+    expect(warn.some((x) => x.includes('not saved (disk full)'))).toBe(true);
+    m.failLoad = true;
+    const f2 = new ChunkFilters(t.src, opts);
+    f2.probable('org_a', []);
+    await f2.settled();
+    expect(warn.some((x) => x.includes('not read (disk gone)'))).toBe(true);
+    expect(f2.passes).toBe(1);
+    expect(f2.probable('org_a', [sha('f2')])!.size).toBe(1);
+  });
+
+  test('catch-ups save at most once per saveEveryMs; every pass saves', async () => {
+    const t = table(1);
+    t.insert('org_a', sha('c0'));
+    let now = 0;
+    const { m, store } = memStore();
+    const f = new ChunkFilters(t.src, { scanPages: 100, pauseMs: 0, catchupMs: 10 * MIN, saveEveryMs: 60 * MIN, now: () => now, store, log: () => {} });
+    f.probable('org_a', []);
+    await f.settled();
+    expect(m.saves).toBe(1);
+    for (let k = 1; k <= 12; k++) {
+      now = k * 10 * MIN;
+      t.insert('org_a', sha(`c${k}`));
+      await f.catchUpNow();
+    }
+    // 120 minutes of catch-ups: the saves at 60 and 120.
+    expect(m.saves).toBe(3);
+    expect(f.probable('org_a', [sha('c12')])!.size).toBe(1);
+    // What was saved holds what the catch-ups read.
+    const g = new ChunkFilters(t.src, { scanPages: 100, pauseMs: 0, now: () => now, store, log: () => {} });
+    g.probable('org_a', []);
+    await g.settled();
+    expect(g.passes).toBe(0);
+    expect(g.probable('org_a', [sha('c11')])!.size).toBe(1);
+  });
 });

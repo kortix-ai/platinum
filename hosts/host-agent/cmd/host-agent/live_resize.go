@@ -358,9 +358,13 @@ type liveGuestCompute struct {
 	Onlined     []int `json:"onlined,omitempty"`
 	MemTotalKB  int64 `json:"mem_total_kb"`
 	// 0 from a guest agent older than the field: no in-use guard then.
-	MemAvailableKB int64  `json:"mem_available_kb"`
-	VirtioMem      bool   `json:"virtio_mem"`
-	Errors         string `json:"errors,omitempty"`
+	MemAvailableKB int64 `json:"mem_available_kb"`
+	// Swap (zram on a guest the host gave one, guest_guard.go): what is
+	// swapped out comes back whole when touched. 0 from an older agent.
+	SwapTotalKB int64  `json:"swap_total_kb"`
+	SwapFreeKB  int64  `json:"swap_free_kb"`
+	VirtioMem   bool   `json:"virtio_mem"`
+	Errors      string `json:"errors,omitempty"`
 }
 
 // Seams for the tests: the guest call, the CH pid, /proc, systemctl, timing.
@@ -373,12 +377,11 @@ var (
 	liveResizeSettle     = 15 * time.Second
 	liveResizeCHDeadline = 30 * time.Second
 	// Under the control plane's 5-minute stale-claim window.
-	liveResizeSettleMax    = 3 * time.Minute
-	liveResizeStall        = 8 * time.Second
-	liveResizeNudge        = 2 * time.Second
-	liveResizeBootPlugMax  = 60 * time.Second
-	liveResizeBootPlugKick = 2 * time.Second
-	liveResizeInfo         = chComputeOf
+	liveResizeSettleMax   = 3 * time.Minute
+	liveResizeStall       = 8 * time.Second
+	liveResizeNudge       = 2 * time.Second
+	liveResizeBootPlugMax = 60 * time.Second
+	liveResizeInfo        = chComputeOf
 )
 
 // guestCallCompute runs cpu_online in the guest, or, for an agent that
@@ -423,7 +426,7 @@ for f in /sys/devices/system/cpu/cpu[0-9]*/online; do [ "$(cat $f 2>/dev/null)" 
 echo "present=$(ls -d /sys/devices/system/cpu/cpu[0-9]* | wc -l)"
 echo "online=$(cat /sys/devices/system/cpu/online)"
 echo "onlined=$on"
-awk '/^MemTotal:/{print "memtotal="$2} /^MemAvailable:/{print "memavail="$2}' /proc/meminfo
+awk '/^MemTotal:/{print "memtotal="$2} /^MemAvailable:/{print "memavail="$2} /^SwapTotal:/{print "swaptotal="$2} /^SwapFree:/{print "swapfree="$2}' /proc/meminfo
 case "$s" in *bound*) echo virtio_mem=1 ;; *) echo virtio_mem=0 ;; esac
 `
 
@@ -463,6 +466,10 @@ func parseGuestComputeExec(out string) *liveGuestCompute {
 			g.MemTotalKB, _ = strconv.ParseInt(v, 10, 64)
 		case "memavail":
 			g.MemAvailableKB, _ = strconv.ParseInt(v, 10, 64)
+		case "swaptotal":
+			g.SwapTotalKB, _ = strconv.ParseInt(v, 10, 64)
+		case "swapfree":
+			g.SwapFreeKB, _ = strconv.ParseInt(v, 10, 64)
 		case "virtio_mem":
 			g.VirtioMem = v == "1"
 		}
@@ -849,8 +856,13 @@ func waitBootPlug(sandboxID string, budget time.Duration) {
 			}
 		}
 		// An agent from before live resize does not load virtio_mem: have it
-		// loaded (guestComputeViaExec). A current one has by now, or is about to.
-		if !kicked && time.Since(t0) > liveResizeBootPlugKick {
+		// loaded (guestComputeViaExec) on the first poll that finds the memory
+		// short. The kick is idempotent on any agent (a current one loads the
+		// driver itself and cpu_online only onlines vCPUs already online), so
+		// there is nothing to wait for. Prod 2026-11-04: waiting 2 s first made
+		// every such boot's bootPlug 2,261-2,314 ms (n=8 in an hour, all old
+		// template agents), the plug itself ~260 ms once kicked.
+		if !kicked {
 			kicked = true
 			if g, err := liveResizeGuest(sandboxID); err != nil || !g.VirtioMem {
 				log.Printf("[host-agent] %s boot plug: virtio_mem not bound yet (err=%v)", sandboxID, err)
@@ -871,7 +883,8 @@ func waitBootPlug(sandboxID string, budget time.Duration) {
 }
 
 // liveShrinkTarget is how far a memory shrink to ramMb may go: never below what
-// the guest is using (less the memmap of what is removed) plus a margin (1 GiB
+// the guest is using (less the memmap of what is removed, plus what it has
+// swapped out) plus a margin (1 GiB
 // or an eighth of it, the larger),
 // counted on the VM's own size (the guest's MemTotal is that minus what its
 // kernel reserved), in whole 128 MiB blocks above the boot memory, and never
@@ -887,6 +900,14 @@ func liveShrinkTarget(c chCompute, g *liveGuestCompute, ramMb int) (target, inUs
 	// 4 GiB shrink otherwise stopped at 4.1 GiB on the dev host.
 	if gone := c.ActualMb - ramMb; gone > 0 {
 		inUseMb = max(0, inUseMb-gone/64)
+	}
+	// What is swapped out (zram) counts as in use, whole: MemAvailable already
+	// counts its compressed copy as used, but touched again each page comes
+	// back at full size, and a guest shrunk to its resident use would then
+	// have nowhere to put it (and OOM-kill its work). Counting the compressed
+	// copy twice errs on the side of RAM.
+	if sw := g.SwapTotalKB - g.SwapFreeKB; g.SwapTotalKB > 0 && sw > 0 {
+		inUseMb += int(sw >> 10)
 	}
 	reserved := max(0, c.ActualMb-int(g.MemTotalKB>>10))
 	need := inUseMb + reserved + max(liveShrinkMarginMb, inUseMb/8)
@@ -927,21 +948,48 @@ func liveResizeShrinkSettle(fromMb, toMb int) time.Duration {
 // PUNCH_HOLE, then MADV_DONTNEED). Memory a guest used once and freed goes
 // back to the host instead of staying resident until the VM stops.
 //
-// Only root-volume boots, which never become a memory snapshot (their stop is
-// a disk commit): a balloon device in a stop snapshot would be restored
-// through the UFFD on-demand path, which no one has tried with one. Not for
-// warm-pool builders, template boot tests or GPU boxes, as for live resize.
+// Root-volume boots (their stop is a disk commit) get it with the flag alone.
+// A boot that becomes a memory snapshot also needs
+// PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS: without the balloon its stop image is
+// every page the guest EVER touched, not what it holds now. Prod 2026-11-03,
+// one tenant's 12 GiB boxes on .126: a box that touches ~10 GB in one 30-min
+// session (1-2 GB images before) writes 11-12 GB on every stop after, forever:
+// stop p50 3.0 s -> 6.2 s, snapshot write 0.9 -> 4.4 s, and 12 GB to S3 and back
+// per cycle. 96% of those pages are not zero, so only the guest can say which
+// are free.
+//
+// On a UFFD (on-demand) restore the balloon is safe: a page CH punches after the
+// handler served it faults again and is installed again from the snapshot
+// (UFFDIO_COPY, the page is absent), and the guest does not read a free page's
+// contents; once prefault is done the ranges are unregistered (CH patch 0005)
+// and a punched page reads back as zero. Lane, PR #1673 (8 GiB box, 5 GiB anon
+// freed): image 5,602 -> 608 MiB, stop 3.9 -> 0.66 s, remote resume 1.9 -> 0.84
+// s, 16/16 resumes with the same RAM hash. Live page cache is NOT freed, so it
+// still rides in the image.
+//
+// Not for warm-pool builders, template boot tests or GPU boxes, as for live
+// resize.
 func freePageReportingArgs(sandboxID string, gpus int, rootVol bool) []string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("PT_GUEST_FREE_PAGE_REPORTING"))) {
-	case "1", "on", "true":
-	default:
+	if !envFlagOn("PT_GUEST_FREE_PAGE_REPORTING") {
 		return nil
 	}
-	if !rootVol || gpus > 0 || strings.HasPrefix(sandboxID, "boottest-") {
+	if !rootVol && !envFlagOn("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS") {
+		return nil
+	}
+	if gpus > 0 || strings.HasPrefix(sandboxID, "boottest-") {
 		return nil
 	}
 	if _, out := liveResizeOptOut.Load(sandboxID); out {
 		return nil
 	}
 	return []string{"--balloon", "size=0,deflate_on_oom=on,free_page_reporting=on"}
+}
+
+// envFlagOn reads a boolean host.env flag: 1, on or true.
+func envFlagOn(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "on", "true":
+		return true
+	}
+	return false
 }

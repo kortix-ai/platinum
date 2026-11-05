@@ -1,0 +1,58 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "promote-release-proof",
+ "pr": 2874,
+ "commit": "5a3412137864d147808a4a1ad66481dd3d71046d",
+ "claim": "promote-prod refuses a commit unless the pre-prod gate PASSed it and its staging deploy (blocking test suite) is green, so dynamic tests are mandatory before prod.",
+ "metrics": [
+  {
+   "name": "prod promotions dispatched while that commit's gate was still running (before only)",
+   "unit": "count",
+   "before": 2,
+   "n": 2,
+   "where": "prod",
+   "window": "2026-11-05T17:00Z/2026-11-05T19:15Z",
+   "source": "promote-prod runs vs staging-gate-watch.log: 493b57f6f and 017ae8175 (dispatched 18:48, gate PASS 19:14)"
+  },
+  {
+   "name": "live: commits the check lets through / refuses on real GitHub data",
+   "unit": "commits",
+   "before": 3,
+   "after": 1,
+   "n": 3,
+   "where": "prod",
+   "window": "2026-11-05T21:40Z/2026-11-05T21:45Z",
+   "source": "require-release-proof.sh against the GitHub API: f1c0883b2 exit 0; 9d65f2c63 (gate FAIL) exit 1; 3e4fc21d4 (never gated) exit 1. Before this change all three were promotable"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/test/require-release-proof.test.sh",
+   "kind": "shell",
+   "command": "bash infra/test/require-release-proof.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main has neither the script nor the workflow step: the proof-before-fast-forward contract fails"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "5a3412137864d147808a4a1ad66481dd3d71046d",
+   "result": "pass",
+   "detail": "require-release-proof 20/20 (verdicts, newest wins, staging deploy, break glass, workflow contract); deploy-bundle-sweep-override contract clean; grep-q-pipefail-guard ok; workflow YAML parses; live run on 3 real commits",
+   "source": "local bash + GitHub API"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "The check runs in a GitHub Actions workflow, not behind the platform API, so giga cannot drive it. It is proven by the stub-gh test and a live run on 3 real commits; the first real promotion after this reaches prod exercises it."
+  },
+  {
+   "what": "prod after-number",
+   "why": "The workflow runs from the prod ref, so the check first runs on the promotion after this commit reaches prod."
+  }
+ ],
+ "rollback": "Revert the PR and promote it: promote-prod stops checking. The gate watcher keeps posting statuses, which nothing then reads."
+}

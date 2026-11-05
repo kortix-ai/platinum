@@ -25,6 +25,7 @@ import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
+import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -129,6 +130,12 @@ export function validateTierMode(v: unknown): string | null {
   return null;
 }
 
+/** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
+export function validateReapMode(v: unknown): string | null {
+  if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
+  return null;
+}
+
 /** billing.tier_eligibility_started_at — "" (no cutoff) or an ISO-8601 timestamp. */
 export function validateEligibilityStartedAt(v: unknown): string | null {
   if (typeof v !== 'string') return `must be a string ("" for no cutoff, else an ISO-8601 timestamp), got ${j(v)}`;
@@ -181,6 +188,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'apps',
   // Named-model inference for one org while flags.inference_enabled is off.
   'inference',
+  // The private inference models one org may list and call (orgMayUseInferenceModel).
+  'inferenceModels',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
@@ -280,6 +289,9 @@ export function validateVolTransferOrgInflight(v: unknown): string | null {
   return null;
 }
 
+// A model id as /v1/inference names it ("qwen3.8-27b", "whisper-large-v3").
+const INFERENCE_MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+
 export function validateOrgOverrides(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT keyed by org id, got ${j(v)}`;
@@ -301,6 +313,12 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'inferenceModels') {
+        if (!Array.isArray(raw) || !raw.every((m) => typeof m === 'string' && INFERENCE_MODEL_ID.test(m))) {
+          return `${at}.inferenceModels must be an array of model ids, got ${j(raw)}`;
+        }
         continue;
       }
       const bad = checkLimitField(at, field, raw);
@@ -435,6 +453,23 @@ function validateBillingMode(v: unknown): string | null {
     : `must be one of ${BILLING_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
 }
 
+/** vol.gc.platform_sweep: what the _platform block sweep (vol/platformSweep.ts) does. */
+export const PLATFORM_SWEEP_MODES = ['off', 'dry_run', 'on'] as const;
+export type PlatformSweepMode = typeof PLATFORM_SWEEP_MODES[number];
+function validatePlatformSweepMode(v: unknown): string | null {
+  return (PLATFORM_SWEEP_MODES as readonly string[]).includes(String(v))
+    ? null
+    : `must be one of ${PLATFORM_SWEEP_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
+}
+/** vol.root_seed_policy: when root-volume seeds are built and retired (vol/rootVolume.ts). */
+export const ROOT_SEED_POLICIES = ['eager', 'lazy'] as const;
+export type RootSeedPolicy = typeof ROOT_SEED_POLICIES[number];
+function validateRootSeedPolicy(v: unknown): string | null {
+  return (ROOT_SEED_POLICIES as readonly string[]).includes(String(v))
+    ? null
+    : `must be one of ${ROOT_SEED_POLICIES.join(' | ')}, got ${JSON.stringify(v)}`;
+}
+
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
@@ -533,7 +568,10 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   'billing.tier_reclaim': true,
   'billing.tier_ladder': [
     { tier: 'free', rank: 0, requires: {} },
-    { tier: 't1',   rank: 1, requires: { emailVerified: true } },
+    // A free org is one that never deposited: a verified email alone is not a
+    // tier, or every promo claimer (verified by rule) sits on 10 vCPU instead of
+    // 4. $5 is the smallest deposit there is (billing.custom_amount.min_usd).
+    { tier: 't1',   rank: 1, requires: { emailVerified: true, cashPaidCents: 500, window: 'cumulative' } },
     { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
     { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
     { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
@@ -573,6 +611,12 @@ export function projectedPolicyValue(key: string): PolicyValue | undefined {
  * blue-green overlap can never put its stale prices back.
  */
 export const BILLING_POLICY_VERSION = 1;
+
+/** A positive integer from the environment, else `d`. An org pool default of 0 would read as no cap. */
+function positiveIntEnv(name: string, d: number): number {
+  const n = parseInt(process.env[name] ?? '', 10);
+  return Number.isSafeInteger(n) && n > 0 ? n : d;
+}
 
 export const REGISTRY: Record<string, CfgDef> = {
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
@@ -699,7 +743,30 @@ export const REGISTRY: Record<string, CfgDef> = {
   // S3 remains authoritative. The registry hard-fences this at zero until the
   // missing byte ledger, reservations and automatic reclamation are shipped.
   'stopsnap.local_ttl_min': { type: 'number', default: 60, min: 5, max: 1440, category: 'storage', description: 'Minutes a stopped sandbox keeps its pushed memory image on its host before the steady-state sweep drops it (POST /internal/hosts/:id/evictable-stop-snaps with steady: true). The host only lets this apply while its data disk is below 75%; above that it falls back to 15 min by itself, and at 85% the pressure path drops anything pushed and older than 5 min. 15 (the old constant) sent ~96% of starts through the S3 fetch; 60 keeps 91% of next-starts local at +195-245 GiB average per host (24 h replay, 2026-10-16). Lower it to shed disk in seconds, no host roll. Read per call.' },
+  'storage.cas_sweep_shard_workers': { type: 'number', default: 1, min: 1, max: 32, category: 'storage', description: 'CAS chunk sweep (casGC.ts chunk pass): how many of the 256 two-hex key shards are listed and quarantined at once. Default 1 = the throughput the single sequential pass had; raise it deliberately, one step at a time. One sequential listing quarantined ~35 objects/s on prod 2026-11-05 against ~170/s of new orphans (308 M orphans, ~86 TB, had piled up). Each worker runs its own copy-then-batch-delete quarantine at storage.cas_quarantine_copy_concurrency, so the sweep issues up to workers x concurrency S3 requests at once against the bucket every host also uses: raise it in steps and watch for SlowDown in journalctl -u platinum-cas-gc and host upload latency. Read when the chunk pass starts.' },
+  'storage.cas_trash_purge_min_age_days': { type: 'number', default: 7, min: 2, max: 30, category: 'storage', description: 'Days a chunk must sit in chunks-trash/ before the CAS sweep may purge it. The age floor is a margin, not the protection: a chunk any live manifest references is never purged at any age, and a writer never dedups against trash, so this only needs to outlast any upload or restore in flight. It is also what trash costs in steady state, one day of it per day of floor (prod 2026-11-05: ~6 TB of new garbage a day). Also caps the archive memory drop undo: its chunks are only sure to exist within this many days of the drop. Read at the start of each trash purge. Floor 2. IRREVERSIBLE once purged.' },
+  'storage.cas_quarantine_copy_concurrency': { type: 'number', default: 24, min: 1, max: 128, category: 'storage', description: 'CAS chunk sweep: concurrent copy-to-trash + mtime re-check requests per shard worker (was the constant QUARANTINE_COPY_CONCURRENCY = 24). Read at every flush, so a running sweep picks up a change within one config refresh. Lower it at once if S3 answers SlowDown.' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
+  'storage.archive_drop_memory_after_days': { type: 'number', default: 7, min: 1, max: 3650, category: 'storage', description: 'Age at which flags.archive_drop_memory drops an archived sandbox\'s guest-RAM image: days since its archive completed, GREATEST(archived_at, stopped_at) (an archive older than the archived_at column reads as its stop). An unarchive of a younger archive still resumes its RAM. Read per pass.' },
+  'storage.archive_drop_memory_per_pass': { type: 'number', default: 50, min: 1, max: 1000, category: 'storage', description: 'Most archived rows one archive memory drop pass (every 10 minutes, region leader) may change or, in dry run, report. Each row costs a descriptor GET and two HEADs in S3 and one conditional UPDATE. 50 drains ~7,200 rows a day. Read per pass.' },
+  'storage.archive_drop_memory_dry_run': { type: 'boolean', default: true, category: 'storage', description: 'While true, a flags.archive_drop_memory pass verifies its candidates in S3 and LOGS each row it would change ([archive-mem-drop] DRY-RUN …), writing nothing. Set false only after reading that list. Read per pass.' },
+  // The storage-leak reapers (storageLeakReap.ts), run by the hourly
+  // storage-reclaim loop on the leader. Each has its own mode so one can be
+  // started or stopped without the others: off (the shipped default) = do not
+  // even list, dry_run = log exactly what it would delete (counts, bytes,
+  // sample keys) and delete nothing, apply = delete, at most
+  // storage.leak_reap_max_objects_per_pass objects per reaper per pass.
+  // Deletion is IRREVERSIBLE (the prod bucket has no versioning).
+  'storage.unrestorable_backup_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/backups/<id>.tar.zst and prod/archives/<id>.tar.zst of a soft-deleted sandbox whose tombstone is NOT recoverable (no error_message on the row or in its deletion ledger, isRecoverableTombstone false), storage.unrestorable_backup_grace_h after the delete, then null its key columns. POST /restore-from-backup refuses such a row, so the objects were unreachable until the 30-day purge. A recoverable (system-destroyed) tombstone keeps its objects for the full purge window. Measured 2026-11-05: 6,727 objects, 12.4 TB.' },
+  'storage.unrestorable_backup_grace_h': { type: 'number', default: 24, min: 1, max: 720, category: 'storage', description: 'Hours after deleted_at before storage.unrestorable_backup_reap deletes the backup and archive of an unrecoverable tombstone (and before storage.snapshot_generation_reap deletes its snapshot generations).' },
+  'storage.archived_backup_behind_tarball_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete the backup of an ARCHIVED sandbox that also holds an archive tarball, once a HEAD proves the tarball is there, non-empty, matches archive_s3_etag, and was written after the last backup. sandbox.unarchive restores from the refs or the tarball, never the backup, and the tarball is newer and carries RAM. The tarball is never touched. Measured 2026-11-05: 1,224 legacy-ref archived boxes, 2.69 TB of backups.' },
+  'storage.snapshot_generation_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Sweep prod/vms/<sbx>/generations/ once a day and delete (a) a generation OLDER than the row\'s current snap_refs generation, (b) every generation of a soft-deleted, unrecoverable sandbox past storage.unrestorable_backup_grace_h, (c) every generation of a sandbox hard-deleted from this database (proved by its deletion ledger). Never the current generation of a live row, never one named by an unfinished host command, never one younger than storage.snapshot_generation_min_age_h. Anything it cannot parse is kept. Measured 2026-11-05: 1.25 M objects, 0.69 TB.' },
+  'storage.snapshot_generation_min_age_h': { type: 'number', default: 48, min: 24, max: 720, category: 'storage', description: 'Hours a snapshot generation (by its own timestamp AND every object\'s LastModified) must be old before storage.snapshot_generation_reap may delete it.' },
+  'storage.build_context_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete build-contexts/<ulid>.tar.gz (bucket root, written by POST /v1/templates/from-build/presign) older than storage.build_context_max_age_days that no unfinished host command and no live app or its deployments reference. Nothing else ever deletes them. Measured 2026-11-05: 13,396 objects, 1.0 TB. In a bucket shared by two control planes the age floor is the only protection for the other one\'s references.' },
+  'storage.build_context_max_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days a build context (by its ULID AND its LastModified) is kept before storage.build_context_reap may delete it.' },
+  'storage.orphan_template_dir_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/templates/<tpl>/ objects whose template row no longer exists, once every object is older than storage.orphan_template_dir_min_age_days. Home region only (the catalogue is global). Measured 2026-11-05: 8,132 dirs, 7.4 GB.' },
+  'storage.leak_reap_max_objects_per_pass': { type: 'number', default: 200, min: 1, max: 100000, category: 'storage', description: 'The most S3 objects ONE storage-leak reaper may delete in one hourly pass when its mode is apply. Small on purpose, so turning a reaper on can never delete in bulk by surprise: read a dry_run plan, apply with this cap, check, then raise it.' },
+  'storage.orphan_template_dir_min_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days every object of a row-less template directory must be old before storage.orphan_template_dir_reap may delete it.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -761,7 +828,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // dark-launches this implementation under it (per-org override .volV1 wins).
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
   'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed.' },
+  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
   'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
   'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
@@ -770,7 +837,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'Volume format 2 (P5, docs/internal/volume-node-share-plan.md): a NEW volume stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog, so sessions that write the same files store them once. Existing volumes keep their format; forks keep their source\'s. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Off stops new format 2 volumes; it never converts one. Per-org: limits.org_overrides[orgId].volChunked = true / false, or 3 for format 3 (packed blocks: whole blocks in packs with a locator per map segment, read a pack range at a time; it mounts only on hosts at volChunkV >= 3, which read and write it; other readers, the gateway and merges among them, read it through its recipes).' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
-  'flags.vol_rpo_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component D): the enforced RPO of a single-writer mount (a root disk; an exclusive data volume). Its host reports the age of the oldest unsaved write in every heartbeat (volSave); root_disk/work_disk carry unsaved_age_s and warn past vol.rpo_warn_s; the host alerts vold.rpo_breach past vol.rpo_alert_s and slows (never fails) the device\'s writes past vol.rpo_backpressure_s or vol.rpo_backpressure_bytes until a commit lands. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volRpo = true/false.' },
+  'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The bounded RPO (M0, docs/internal/vol-rpo.md), on for everyone: every saved mount (a root disk, an exclusive work volume, a writable home/drive mount) loses at most vol.rpo_target_s of acknowledged writes to a host loss while object storage and the control plane accept commits. Its host commits crash-consistently from the host side once the oldest unsaved write is a quarter of the target old (never waiting on the guest), slows writes smoothly (never fails them) as the projected unsaved age nears the target, alerts vold.rpo_at_risk at three quarters and vold.rpo_breach past it, and reports the unsaved age in every heartbeat (volSave): root_disk/work_disk/home_disk.unsaved_age_s and rpo_target_s, ptxp status, the aec_vol_rpo_* metrics, alert-cron vol_rpo_breach. Older hosts (vol_v 12-14) keep the older alert/backpressure limits below. Per-org: limits.org_overrides[orgId].volRpo = true/false (false is an incident switch, not a product setting).' },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured provider (RESIDENTIAL_PROXY_PROVIDER, default iproyal, credential IPROYAL_PROXY_USERNAME/IPROYAL_PROXY_PASSWORD), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
@@ -779,6 +846,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
   'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
   'flags.archive_tarball_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive-tarball reaper DELETE prod/archives/<id>.tar.zst for archived sandboxes that carry complete, current snap_refs. OFF is a hard stop, not a dry run — the reaper returns without listing. Deletion is IRREVERSIBLE: the bucket has no lifecycle rule and versioning was never enabled, so the tarball is the only copy unless the refs restore. Every host must advertise unarchiveRefsV >= the CP constant first; the reaper refuses the whole fleet otherwise. Turn on only after reading a dryRun plan. Coupled to chunks-trash retention — see archiveTarballReap.ts.' },
+  'flags.archive_drop_memory': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive memory drop (archiveMemoryDrop.ts) stop referencing the guest-RAM image (memory.manifest) of archived sandboxes older than storage.archive_drop_memory_after_days, so the CAS chunk sweep reclaims it. Such a box then unarchives DISK-ONLY: its rootfs is restored from the CAS and cold-booted, and its processes and in-memory state are gone. Measured 2026-11-05: ~35 TB of the 46 TB live chunk set is RAM of archived boxes; 16 unarchives against 4,913 archives in 7 days. OFF is a hard stop: the pass returns before any query. On, it still writes nothing while storage.archive_drop_memory_dry_run is true (the default) — it only logs which rows it would change. Needs every host at unarchiveRefsV >= 2; at most storage.archive_drop_memory_per_pass rows per 10-minute pass; each row only after its descriptor, rootfs manifest and sidecar answer in S3. The dropped key is kept on the row (snap_refs_mem_dropped_key): POST /internal/admin/archive-memory/restore puts it back while its chunks still exist (turn this flag off first). Tarballs and backups of a disk-only row are kept.' },
   'flags.archived_backup_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the storage-reclaim loop DELETE prod/backups/<id>.tar.zst for ARCHIVED sandboxes that carry complete, current snap_refs which resolve in S3. The backup is the third copy of an archived box (tarball and CAS refs are the other two) and no automatic path reads it; only an explicit restore-from-backup would, and that is a cold boot from an older rootfs. Measured 2026-09-29: 52.2 TiB. Deletion is IRREVERSIBLE (no lifecycle, no versioning). Same fleet gate as flags.archive_tarball_reap_enabled. A row without refs keeps its backup.' },
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
@@ -821,6 +889,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
   'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
   'limits.db_warm_on_open': { type: 'number', default: 32, min: 0, max: 512, category: 'limits', description: 'Warm on open (db/warmOnOpen.ts): how many of the request pool\'s prepared statements a NEW database connection prepares before its first query: those used between 1/min and 30/min (busier ones prepare themselves within seconds), statements run inside a transaction first, then the most used, so a create or start does not pay a describe round trip per statement on a fresh connection. Applies to this control plane\'s request pool only; the control and global pools and out-of-process scripts never warm. 0 stops it within one config refresh, no deploy. Capped by PT_DB_WARM_ON_OPEN (default 128; 0 removes it). Each prepared statement holds ~13-66 KB of server memory for the connection\'s life (24 request connections x 32 x ~30 KB ~ 23 MB); raise it from the [db.warm] eligible= counts.' },
+  // Database egress budget (db/egressMeter.ts). The prod database bills every
+  // byte a query returns ($0.06/GB, Oct 2026: 7.03 TB, $425.64); 2026-11-05 the
+  // control plane pulled ~1.3 MB/s and the nightly cas-gc ~1.45 MB/s, after the
+  // fixes then in flight well under 1 MB/s. Read at every [db.egress] window
+  // close, so a change applies within one window, no deploy.
+  'limits.db_egress_budget_mbps': { type: 'number', default: EGRESS_BUDGET_MBPS_DEFAULT, min: 0, max: 1000, category: 'limits', description: 'Database egress budget, in MB/s (1 MB = 1e6 bytes) received from Postgres by ONE process (db/egressMeter.ts counts every statement\'s reply bytes in the driver). When the rolling rate over PT_DB_EGRESS_BUDGET_SPAN_MIN (default 15 min) exceeds it, the process raises capabilityLost db.egress.over_budget (Sentry / Better Stack) with its top statements, again every 6 h while it stays over. The control plane and the nightly cas-gc each hold their own rate to it. 0 turns the alert off; the [db.egress] log lines continue. Default PT_DB_EGRESS_BUDGET_MBPS, else 2 (2026-11-05: control plane ~1.3 MB/s, cas-gc ~1.45 MB/s while it runs). 1 MB/s is ~$5.18/day at $0.06/GB.' },
   // How often each writer process re-reads the backlog. The ceiling is what
   // protects the settlement transaction, so EVERY process that settles samples
   // for itself -- a leader-only sample leaves followers blind to a ceiling that
@@ -947,14 +1021,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   // the default free-tier allowance. Kept at 5 to match the intent already
   // written there; raise per deployment rather than per user.
   'limits.max_orgs_per_user': { type: 'number', default: parseInt(process.env.PT_MAX_ORGS_PER_USER ?? '5'), min: 1, max: 1000, category: 'limits', description: 'Max LIVE organizations a single user may OWN (deleted orgs do not count, so deleting one frees a slot). Enforced on POST /v1/auth/orgs; platform admins are exempt. Orgs a user merely belongs to are never counted.' },
-  // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM summed across all of an
-  // org's currently-allocated (running/starting/provisioning) sandboxes, the Daytona
-  // model. 0 = UNLIMITED (the default, so this is a no-op until a tier/override sets a
-  // ceiling). Enforced in the spawn advisory lock + resize + start. Stopped/archived
-  // sandboxes free the pool (they free host CPU/RAM), matching per-host cpu_allocated.
-  'limits.org_max_total_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '32'),     min: 0, max: 1_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes for an unassigned org. 0 = unlimited (enterprise). Per-tier via limits.tiers[tier].maxTotalCpu.' },
-  'limits.org_max_total_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '65536'), min: 0, max: 1_000_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
-  'limits.org_max_total_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_DISK_GB ?? '320'), min: 0, max: 10_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE disk pool (GB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
+  // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM / disk summed across all
+  // of an org's allocated (running/starting/provisioning) sandboxes, the Daytona
+  // model. ALWAYS FINITE: there is no unlimited org (orgPoolLimits). These are the
+  // last fallback when neither the org nor its tier names a positive value.
+  // Enforced at create admission (sandbox_spawn_admit_pool), resize and start.
+  // Stopped/archived sandboxes free the pool, matching per-host cpu_allocated.
+  //
+  // Prod 2026-11-02: three orgs sat on tiers whose pool was 0 = "unlimited". One
+  // of them spilled 1.3 TB of CI runners onto the shared fleet and every 12 GB
+  // create of another org was refused for four hours.
+  'limits.org_max_total_cpu':     { type: 'number', default: positiveIntEnv('PT_ORG_MAX_TOTAL_CPU', 32),        min: 1, max: 1_000_000, category: 'limits', description: 'Default per-org AGGREGATE vCPU pool: max total vCPU across all allocated sandboxes, for an org whose tier names none. Always finite. Per-tier via limits.tiers[tier].maxTotalCpu.' },
+  'limits.org_max_total_ram_mb':  { type: 'number', default: positiveIntEnv('PT_ORG_MAX_TOTAL_RAM_MB', 65536),  min: 1, max: 1_000_000_000, category: 'limits', description: 'Default per-org AGGREGATE RAM pool (MB) across all allocated sandboxes, for an org whose tier names none. Always finite. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
+  'limits.org_max_total_disk_gb': { type: 'number', default: positiveIntEnv('PT_ORG_MAX_TOTAL_DISK_GB', 320),   min: 1, max: 10_000_000, category: 'limits', description: 'Default per-org AGGREGATE disk pool (GB) across all allocated sandboxes, for an org whose tier names none. Always finite. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
   // Per-org cap on BACKGROUND heavy ops in flight fleet-wide (archive, backup,
   // unarchive, fetch_snap, migrate, transfer). One org auto-archiving/rebalancing
   // its whole fleet used to enqueue these UNBOUNDED per org — they do not count
@@ -982,13 +1061,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.vol_file_org_rate': { type: 'json', default: {}, validate: validateVolFileOrgRate, category: 'limits', description: 'Live throttle on the /v1 volume file API per org, in requests per second: {"<orgId>": 2, "*": 0}. "*" applies to orgs not listed; absent or 0 means no limit. Over the rate a request gets 429 with Retry-After. Burst is 2 s of rate. In-memory per CP process. The lever for one tenant flooding volume files (prod 2026-10-30).' },
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
+  // NO ORG MAY TAKE THE REGION DOWN, whatever its tier says (prod 2026-11-02:
+  // one org's pool, sized in isolation, filled the shared fleet and starved
+  // every other org for four hours). An org's EFFECTIVE pool is the smaller of
+  // its configured pool and this share of the region's placeable supply (ready
+  // hosts x allocation ratios), and never less than one host. Applies to every
+  // org, internal ones included, on every path that allocates compute.
+  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM and disk that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
   // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
   // on sbx-spawn:<org>:<region> (api/sandboxes.ts), which SERIALIZES same-org
   // same-region creates — the measured source of create-pickup p90 for one
-  // high-volume unlimited-pool org. For such an org the lock guards nothing
-  // (see shouldSkipSpawnLock / the create-tx comment), which is exactly why
-  // the admin path already skips it.
-  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot, the per-org in-flight cap by sandbox_spawn_admit() (spawnInflightGate.ts: one short admission statement before the create tx, not the lock). That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  // high-volume org. The key keeps its historical name: it once applied only to
+  // orgs with an unlimited pool, and there are none now (orgPoolLimits).
+  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create, for every org. OFF (default) = every non-admin create takes the lock — FAIL-SAFE. With the lock skipped, the two counts it protected are admitted before the create transaction instead, atomically, by one short statement (sandbox_spawn_admit_pool, spawnInflightGate.ts): the in-flight cap and the org\'s aggregate CPU/RAM/disk pool. Name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts. After enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  'create.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.create / restore_clone whose env JSON is at least this many bytes carries a reference instead of the env; the host command poll reads it from the sandbox row the spawn transaction inserted (hostCommandEnv.ts). One tenant\'s creates wrote 117-204 KB of env into the command (writes 168-223 ms p50, prod 2026-11-03). 0 = always copy the env (the old path).' },
+  'start.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.start whose env JSON is at least this many bytes carries a reference instead of the env, and the host command poll reads the env from the sandbox row at delivery (hostCommandEnv.ts). Writing ~166 KB of env into every start command cost 121 ms p50 of the start (prod 2026-11-03); reading it back costs one round trip. 0 = always copy the env into the command (the old path).' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
@@ -1019,10 +1106,13 @@ export const REGISTRY: Record<string, CfgDef> = {
     t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 },
     t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
     pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
-    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
-    // Manual top tier (never on the auto-ladder). Compute as enterprise; its
-    // volume bundle (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
-    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
+    // Every tier has a FINITE aggregate pool. An org that needs more gets a
+    // larger custom tier or explicit numbers, sized against the fleet on the
+    // admin Capacity page — never "unlimited".
+    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000 },
+    // Manual top tier (never on the auto-ladder). Its volume bundle
+    // (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
+    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 1024, maxTotalRamMb: 2097152, maxTotalDiskGb: 32000 },
   }, validate: validateTiers, category: 'limits', description: 'Named resource tiers: per-sandbox and aggregate compute caps plus inflight/template/sandbox counts.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
@@ -1051,6 +1141,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // UNIQUE idempotency key. 0 disables the grant.
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
+  'promotions.max_claims_per_hour': { type: 'number', default: 30, min: 0, max: 100000, category: 'billing', description: 'Velocity breaker for promotion codes: at most this many redemptions per claim group (or per promotion without a group) in any rolling hour. Past it, redemptions answer 429 busy and promo.velocity_breaker alerts, so a scripted farm cannot drain a printed code in minutes. 0 = off.' },
   'billing.trial_credit_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
   // Prices for the egress, template build and snapshot meters. Unlike the
   // BILLING_POLICY prices these are operator settings: each settlement reads
@@ -1101,8 +1192,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.drive_log_flush_gap_min_ms': { type: 'number', default: 0, min: 0, max: 5000, category: 'volumes', description: 'A sub_path drive-log mount spaces its flush commits by this much per side commit still waiting for its merge (policy.driveLogFlushGapMinMs; 0 = the host default, 500). Whole-volume mounts keep the host default.' },
   'vol.drive_log_flush_gap_max_ms': { type: 'number', default: 0, min: 0, max: 10000, category: 'volumes', description: 'The most a sub_path drive-log mount spaces its flush commits (policy.driveLogFlushGapMaxMs; 0 = the host default, 2000).' },
   'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
-  'vol.rpo_warn_s':           { type: 'number', default: 60, min: 10, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO (flags.vol_rpo_enabled): a single-writer mount whose oldest unsaved write is older than this shows a warning (code unsaved_age) in root_disk/work_disk, ptxp status and the box context.' },
-  'vol.rpo_alert_s':          { type: 'number', default: 300, min: 30, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host alerts vold.rpo_breach (policy.rpoAlertS), once an hour per mount.' },
+  'vol.rpo_target_s':         { type: 'number', default: 60, min: 20, max: 3600, category: 'volumes', description: 'The bounded RPO (flags.vol_rpo_enabled): the most seconds of acknowledged writes a host loss may cost a saved mount (policy.rpoTargetS). The host cuts a crash-consistent commit at a quarter of it, slows writes from half of it, alerts at three quarters and past it. One value for every saved class (machine root, work, home); scratch and /tmp are never saved.' },
+  'vol.rpo_warn_s':           { type: 'number', default: 45, min: 10, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO (flags.vol_rpo_enabled): a single-writer mount whose oldest unsaved write is older than this shows a warning (code unsaved_age) in root_disk/work_disk, ptxp status and the box context.' },
+  'vol.rpo_alert_s':          { type: 'number', default: 60, min: 30, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host alerts vold.rpo_breach (policy.rpoAlertS), once an hour per mount.' },
   'vol.rpo_backpressure_s':   { type: 'number', default: 900, min: 60, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host slows the mount\'s writes (policy.backpressureS) until a commit lands. Writes never fail. 0 is not allowed; turn the flag off instead.' },
   'vol.rpo_backpressure_bytes': { type: 'number', default: 4294967296, min: 268435456, max: 1099511627776, category: 'volumes', description: 'ptxp-v2 work RPO: past this many dirty bytes the host slows the mount\'s writes (policy.backpressureBytes) until a commit lands.' },
   'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
@@ -1111,6 +1203,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
   'vol.gc.block_sweep_paused': { type: 'boolean', default: false, category: 'volumes', description: 'Pause the volume block sweep (vol/gc.ts), read live. A running sweep stops at its next progress check with its finished shards saved and its lease released; no new run starts until this is false. The sweep only deletes unreferenced objects, so a pause only delays reclamation and the unique bytes on volume bills. Prod 2026-10-30: the sweep held ~1.9 GB of S3 listing buffers in the control plane while it degraded.' },
   'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
+  'vol.gc.platform_sweep':    { type: 'string', default: 'off', category: 'volumes', validate: validatePlatformSweepMode, description: 'The _platform block sweep (vol/platformSweep.ts): the shared blocks, map segments and index pages of the root-volume seeds and the empty images, which no org sweep lists. off (default) = never runs. dry_run = walks every retained commit of every volume of every org, every seed and every empty image, and logs and records (region_state vol.gc.platform_sweep) what it would quarantine, deleting nothing. on = quarantines what nothing names to _platform/trash/ as an org sweep does (older than the trash window and the oldest active intent, copied, then the original deleted only if its LastModified did not move), at most vol.gc.platform_sweep_max_quarantine objects a run, restores trash a live commit names again, and deletes trash a window old. Runs every vol.gc.platform_sweep_days under the block sweep lease; a change of mode or cap makes it due at once. Turn on only after the hosts carry the _platform/trash read fallback (host-agent volimg getObject).' },
+  'vol.gc.platform_sweep_days': { type: 'number', default: 7, min: 1, max: 90, category: 'volumes', description: 'Days between runs of the _platform block sweep (vol.gc.platform_sweep). Each run walks every volume of every org (most from the reach records the org sweeps keep), so it runs less often than they do.' },
+  'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'The most _platform objects one run of the _platform block sweep quarantines while vol.gc.platform_sweep is on (0 = no cap). The rest wait for the next run. For a capped first apply; set 0 once a capped run has been checked.' },
+  'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'When root-volume seeds (vol/rootVolume.ts) are built and retired. eager (default) = as before: while flags.vol_root_volume_enabled is on, every template build prebuilds seeds at its default disk size and PT_ROOT_SEED_SIZES_GB, and a seed is retired only when its template is gone, failed or rebuilt. lazy = a template build prebuilds only the sizes root volumes were made at from that template within vol.root_seed_idle_days (none for a template nobody boots a root volume from: its first create builds the seed and waits up to a minute for it), and a seed no create used within vol.root_seed_idle_days is retired too. A retired seed serves no new create at once, and keeps its image.json and index.bin for a trash window before they go (also while vol.gc.platform_sweep is not off). Volumes made from a seed never depend on the seed\'s files: their commits hold copies, and the _platform sweep keeps every block they name.' },
+  'vol.root_seed_idle_days':  { type: 'number', default: 7, min: 1, max: 365, category: 'volumes', description: 'vol.root_seed_policy = lazy: a seed no root_volume create used (or built) for this many days is retired, and a template rebuild prebuilds only the sizes used within this many days. The next create of a retired seed\'s template builds it again.' },
   'flags.vol_node_share_rebalance': { type: 'boolean', default: false, category: 'flags', description: 'Node share rebalancer (docs/internal/volume-node-share-plan.md, P7; vol/nodeShareMove.ts). On: the region leader consolidates a volume\'s node attachments onto fewer replica hosts. A replica host serving at most vol.node_share_rebalance_small attachments of a volume whose busiest replica host has room moves its sandboxes there (pause, then resume next to that replica), so its own replica closes. Never a sandbox with a private volume mount, a running managed process, API activity within vol.node_share_rebalance_idle_s, a command in flight, or a move within vol.node_share_rebalance_cooldown_s; at most vol.node_share_rebalance_moves_per_cycle moves a minute. Needs node share across nodes for the org and every host involved at vol_v >= 11. Off: nothing moves on its own; POST /v1/sandboxes/:id/move still works.' },
   'vol.node_share_rebalance_small': { type: 'number', default: 4, min: 1, max: 1000, category: 'volumes', description: 'Node share rebalancer (P7): a replica host serving at most this many live node attachments of a volume is a consolidation source, when the volume has a busier replica host with room.' },
   'vol.node_share_rebalance_moves_per_cycle': { type: 'number', default: 2, min: 1, max: 100, category: 'volumes', description: 'Node share rebalancer (P7): moves started per pass (one pass a minute). Each move is a pause plus a cross-host resume through the S3 stop-snap.' },
@@ -1174,6 +1271,9 @@ export const K = {
   RAM_ALLOC_RATIO_BY_POOL: 'overcommit.ram_alloc_ratio_by_pool',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
+  CAS_SWEEP_SHARD_WORKERS: 'storage.cas_sweep_shard_workers',
+  CAS_QUARANTINE_COPY_CONCURRENCY: 'storage.cas_quarantine_copy_concurrency',
+  CAS_TRASH_PURGE_MIN_AGE_DAYS: 'storage.cas_trash_purge_min_age_days',
   STOP_SNAP_LOCAL_TTL_MIN: 'stopsnap.local_ttl_min',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
@@ -1203,6 +1303,7 @@ export const K = {
   VOL_ASYNC_INDEX:  'flags.vol_async_index_enabled',
   VOL_RPO:          'flags.vol_rpo_enabled',
   VOL_RPO_WARN_S:   'vol.rpo_warn_s',
+  VOL_RPO_TARGET_S: 'vol.rpo_target_s',
   VOL_RPO_ALERT_S:  'vol.rpo_alert_s',
   VOL_RPO_BP_S:     'vol.rpo_backpressure_s',
   VOL_RPO_BP_BYTES: 'vol.rpo_backpressure_bytes',
@@ -1225,6 +1326,20 @@ export const K = {
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
   ARCHIVED_BACKUP_REAP: 'flags.archived_backup_reap_enabled',
+  ARCHIVE_DROP_MEMORY: 'flags.archive_drop_memory',
+  ARCHIVE_DROP_MEMORY_AFTER_DAYS: 'storage.archive_drop_memory_after_days',
+  ARCHIVE_DROP_MEMORY_PER_PASS: 'storage.archive_drop_memory_per_pass',
+  ARCHIVE_DROP_MEMORY_DRY_RUN: 'storage.archive_drop_memory_dry_run',
+  UNRESTORABLE_BACKUP_REAP:       'storage.unrestorable_backup_reap',
+  UNRESTORABLE_BACKUP_GRACE_H:     'storage.unrestorable_backup_grace_h',
+  BACKUP_BEHIND_TARBALL_REAP:      'storage.archived_backup_behind_tarball_reap',
+  SNAPSHOT_GENERATION_REAP:        'storage.snapshot_generation_reap',
+  SNAPSHOT_GENERATION_MIN_AGE_H:   'storage.snapshot_generation_min_age_h',
+  BUILD_CONTEXT_REAP:              'storage.build_context_reap',
+  BUILD_CONTEXT_MAX_AGE_DAYS:      'storage.build_context_max_age_days',
+  ORPHAN_TEMPLATE_DIR_REAP:        'storage.orphan_template_dir_reap',
+  ORPHAN_TEMPLATE_DIR_MIN_AGE_DAYS: 'storage.orphan_template_dir_min_age_days',
+  LEAK_REAP_MAX_OBJECTS_PER_PASS:  'storage.leak_reap_max_objects_per_pass',
   BILL_VOLUMES:     'flags.bill_volumes',
   VOLUME_PRICE:     'billing.volume_gib_hour_micros',
   VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
@@ -1238,6 +1353,11 @@ export const K = {
   VOL_INTENT_LEASE_S: 'vol.intent_lease_s',
   VOL_GC_TRASH_HOURS: 'vol.gc_trash_hours',
   VOL_BLOCK_SWEEP_PAUSED: 'vol.gc.block_sweep_paused',
+  VOL_PLATFORM_SWEEP: 'vol.gc.platform_sweep',
+  VOL_PLATFORM_SWEEP_DAYS: 'vol.gc.platform_sweep_days',
+  VOL_PLATFORM_SWEEP_MAX_QUARANTINE: 'vol.gc.platform_sweep_max_quarantine',
+  VOL_ROOT_SEED_POLICY: 'vol.root_seed_policy',
+  VOL_ROOT_SEED_IDLE_DAYS: 'vol.root_seed_idle_days',
   VOL_SUBDIR_MAX_BYTES: 'vol.subdir_max_bytes',
   VOL_SUBIMAGE_SETTLE_MS: 'vol.subimage_settle_ms',
   VOL_SUBIMAGE_FALLBACK_MAX_AGE_S: 'vol.subimage_fallback_max_age_s',
@@ -1253,6 +1373,7 @@ export const K = {
   USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
   USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
   DB_WARM_ON_OPEN:               'limits.db_warm_on_open',
+  DB_EGRESS_BUDGET_MBPS:         'limits.db_egress_budget_mbps',
   USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
   USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
   USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',
@@ -1300,6 +1421,7 @@ export const K = {
   VOL_TRANSFER_ORG_INFLIGHT: 'limits.vol_transfer_org_inflight_bytes',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
+  ORG_MAX_FLEET_SHARE_PCT: 'limits.org_max_fleet_share_pct',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
@@ -1311,6 +1433,7 @@ export const K = {
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',
+  PROMO_MAX_CLAIMS_PER_HOUR: 'promotions.max_claims_per_hour',
   LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
   GRANT_EMAIL_VERIFIED_USD: 'billing.grant_email_verified_usd',
   GRANT_CARD_LINKED_USD:    'billing.grant_card_linked_usd',
@@ -1356,6 +1479,8 @@ export const K = {
   // instead of three). Default off; the collapsed path is byte-equivalent in
   // effect to the sequential one — see the spawn handler in api/sandboxes.ts.
   COLLAPSE_SPAWN_TX: 'create.collapse_spawn_tx',
+  START_ENV_BY_REF_MIN_BYTES: 'start.env_by_ref_min_bytes',
+  CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -1686,6 +1811,14 @@ function resolveOrgEntry(orgId: string): any {
   return manual;                                               // orthogonal-only manual, or nothing
 }
 
+/** The tier name an org resolves to (manual or auto), or null for the defaults. Never throws. */
+export function orgTierName(orgId: string): string | null {
+  try {
+    const t = resolveOrgEntry(orgId)?.tier;
+    return typeof t === 'string' && t ? t : null;
+  } catch { return null; }
+}
+
 // Is an org auto-MANAGED by the tier engine? Yes unless a manual override
 // expresses a tier/limit. Fail-safe: any error → treat as manual (engine skips).
 export function orgIsAutoManaged(orgId: string): boolean {
@@ -1728,17 +1861,16 @@ export function orgLimits(orgId: string): { inflight: number; templates: number;
 // The number of sandboxes an org can run is already bounded by the aggregate resource
 // POOL ÷ the per-sandbox MIN floor: with a 1 vCPU / 256 MB / 1 GB minimum and a free
 // pool of 32 vCPU / 64 GiB / 320 GB, that's min(32, 256, 320) = 32 smallest sandboxes.
-// The BINDING dimension wins. Returns null = UNLIMITED (pool unlimited on every
-// dimension, e.g. enterprise) — the box is then bounded only by physical host capacity.
+// The BINDING dimension wins. Always finite: every org pool is (orgPoolLimits).
 // Display-only: creation is gated by the pool + per-sandbox size, never by this number.
-export function orgMaxSandboxes(orgId: string): number | null {
+export function orgMaxSandboxes(orgId: string): number {
   const pool = orgPoolLimits(orgId);
   const min = sandboxSpecMin();
-  const cands: number[] = [];
-  if (pool.maxTotalCpu    > 0) cands.push(Math.floor(pool.maxTotalCpu    / Math.max(1, min.cpu)));
-  if (pool.maxTotalRamMb  > 0) cands.push(Math.floor(pool.maxTotalRamMb  / Math.max(1, min.ramMb)));
-  if (pool.maxTotalDiskGb > 0) cands.push(Math.floor(pool.maxTotalDiskGb / Math.max(1, min.diskGb)));
-  if (cands.length === 0) return null;          // pool unlimited on all dimensions
+  const cands = [
+    Math.floor(pool.maxTotalCpu    / Math.max(1, min.cpu)),
+    Math.floor(pool.maxTotalRamMb  / Math.max(1, min.ramMb)),
+    Math.floor(pool.maxTotalDiskGb / Math.max(1, min.diskGb)),
+  ];
   return Math.max(1, Math.min(...cands));
 }
 
@@ -1817,61 +1949,84 @@ export function orgTemplateSizeCapMb(orgId: string): number {
   } catch { return def; }
 }
 
-// Per-ORG AGGREGATE resource pool (Daytona model): the max TOTAL vCPU / RAM an org may
-// have RUNNING at once, summed across all its allocated sandboxes. Same resolution as
-// orgLimits/orgSpecLimits (explicit override > tier > default). A returned 0 means
-// UNLIMITED (no pool cap) — the default, and what enterprise resolves to, so Kortix is
-// never gated. Unlike the spec/count caps a per-field 0 is a MEANINGFUL value here
-// (unlimited), so the pick() treats a finite >= 0 override/tier value as authoritative
-// (0 = "explicitly unlimited") and only falls through when the field is absent/NaN.
-// Never throws: a malformed map/tier yields the defaults.
-export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number } {
-  const def = {
-    maxTotalCpu:    cfgNumber(K.ORG_MAX_TOTAL_CPU),
-    maxTotalRamMb:  cfgNumber(K.ORG_MAX_TOTAL_RAM_MB),
-    maxTotalDiskGb: cfgNumber(K.ORG_MAX_TOTAL_DISK_GB),
-  };
-  try {
-    type OvEntry = { tier?: string; maxTotalCpu?: number; maxTotalRamMb?: number; maxTotalDiskGb?: number };
-    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
-    if (!o) return def;
-    const base = tierBundle(o.tier) as OvEntry;
-    // 0 is a valid value (unlimited), so accept any finite >= 0; absent → fall through.
-    const pick = (k: 'maxTotalCpu' | 'maxTotalRamMb' | 'maxTotalDiskGb'): number => {
-      const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit >= 0) return explicit;
-      const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
-      return def[k];
-    };
-    return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
-  } catch { return def; }
+// Per-ORG AGGREGATE resource pool (Daytona model): the max TOTAL vCPU / RAM / disk
+// an org may hold allocated at once, summed across its sandboxes.
+//
+// ALWAYS FINITE. There is no unlimited org, by construction: for each field the
+// first POSITIVE value wins, in this order —
+//   1. the org's explicit override (limits.org_overrides[org].maxTotal*),
+//   2. its tier as stored (limits.tiers[tier]),
+//   3. that tier's bundle in the code registry (so a stored legacy 0 on
+//      `enterprise` resolves to the registry's finite enterprise pool, not to
+//      the small global default),
+//   4. the global default (limits.org_max_total_*, min 1).
+// A 0, a negative, an absent or a non-numeric value at any layer is skipped.
+// Writes refuse a 0 (unlimitedPoolWriteError); migration 0169 rewrote the 0s
+// stored before this rule. Prod 2026-11-02: three orgs resolved to 0 =
+// "unlimited", and one of them took 1.3 TB of the shared fleet.
+export const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
+export type PoolField = typeof POOL_FIELDS[number];
+export type PoolLimits = { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
+
+const POOL_DEFAULT_KEY: Record<PoolField, string> = {
+  maxTotalCpu: K.ORG_MAX_TOTAL_CPU, maxTotalRamMb: K.ORG_MAX_TOTAL_RAM_MB, maxTotalDiskGb: K.ORG_MAX_TOTAL_DISK_GB,
+};
+
+const positive = (v: unknown): number | null => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+};
+
+/** The pool a TIER NAME grants for one field: stored tier, registry tier, global default. Always >= 1. */
+export function tierPoolCap(tier: unknown, field: PoolField): number {
+  const name = typeof tier === 'string' && tier ? tier : null;
+  if (name) {
+    let stored: unknown;
+    try { stored = (cfgJson<Record<string, any>>(K.TIERS) || {})[name]?.[field]; } catch { stored = undefined; }
+    const fromStored = positive(stored);
+    if (fromStored) return fromStored;
+    const fromRegistry = positive((REGISTRY[K.TIERS]?.default as Record<string, any> | undefined)?.[name]?.[field]);
+    if (fromRegistry) return fromRegistry;
+  }
+  return positive(cfgNumber(POOL_DEFAULT_KEY[field]))
+    ?? positive(REGISTRY[POOL_DEFAULT_KEY[field]]?.default) ?? 1;
 }
 
-// A pool is UNLIMITED when every aggregate dimension is <= 0 (0 = "explicitly
-// unlimited"). This is the EXACT short-circuit poolViolation() keys its no-op on
-// (api/sandboxes.ts), factored out so the spawn-lock skip decision below reuses
-// the SAME predicate rather than re-deriving it. Pure; never throws.
-export function poolIsUnlimited(cap: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number }): boolean {
-  return cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0 && cap.maxTotalDiskGb <= 0;
+export function orgPoolLimits(orgId: string): PoolLimits {
+  let o: { tier?: string } & Partial<Record<PoolField, unknown>> = {};
+  try { o = (resolveOrgEntry(orgId) as typeof o | undefined) ?? {}; } catch { o = {}; }
+  const pick = (k: PoolField): number => positive(o[k]) ?? tierPoolCap(o.tier, k);
+  return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
 }
 
-// True when THIS org's aggregate resource pool is unlimited on every dimension
-// (enterprise/default → never gated, e.g. Kortix). Same resolution as everything
-// pool-related: explicit override > named tier > global default (orgPoolLimits).
-export function orgPoolUnlimited(orgId: string): boolean {
-  return poolIsUnlimited(orgPoolLimits(orgId));
+/**
+ * Why a write would make an org pool unlimited, or null. The load-time
+ * validators accept a stored 0 on purpose (a failing validator drops the whole
+ * key, every org's limits with it); the WRITE paths refuse one, so no operator
+ * and no API can set "unlimited" again.
+ */
+export function unlimitedPoolWriteError(at: string, entry: unknown): string | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  for (const f of POOL_FIELDS) {
+    if (!Object.hasOwn(entry, f)) continue;
+    const v = (entry as Record<string, unknown>)[f];
+    if (positive(v) === null) {
+      return `${at}.${f} must be a positive integer: Platinum has no unlimited pool. Size it on the admin Capacity page, got ${JSON.stringify(v)}`;
+    }
+  }
+  return null;
 }
 
 // Create-path spawn-lock skip decision. The per-org/region advisory lock on the
-// create tx only SERIALIZES same-org same-region creates; for an unlimited-pool
-// org it guards nothing — poolViolation is a no-op (orgPoolUnlimited), name and
+// create tx SERIALIZES same-org same-region creates. With the flag on, no org
+// takes it: the two counts it protected — the in-flight cap and the aggregate
+// pool — are admitted before the transaction by sandbox_spawn_admit_pool
+// (spawnInflightGate.ts), one short atomic statement per create. Name and
 // vsock-cid uniqueness are backstopped by unique indexes with a post-tx 409/503,
-// and host capacity by schedule()'s SELECT..FOR UPDATE — which is exactly why the
-// admin path already skips it. Behind a FAIL-SAFE flag (default OFF = always lock):
-// ON lets an unlimited-pool org's same-region creates stop serializing, the fix
-// for that org's create-pickup tail. Finite-pool orgs are NEVER affected. The
-// caller still gates admins separately and still runs poolViolation regardless.
-export function shouldSkipSpawnLock(orgId: string): boolean {
-  return cfgBool(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS) && orgPoolUnlimited(orgId);
+// host capacity by schedule()'s SELECT..FOR UPDATE. The caller still gates
+// admins separately. FAIL-SAFE flag (default OFF = always lock).
+export function shouldSkipSpawnLock(_orgId: string): boolean {
+  return cfgBool(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS);
 }
 
 // Per-sandbox FLOOR (global, boot-safety) — the smallest cpu/ram/disk a sandbox may be.
@@ -1970,6 +2125,20 @@ export function rootVolumeEnabled(orgId: string): boolean {
   return cfgBool(K.VOL_ROOT_VOLUME);
 }
 
+/** vol.gc.platform_sweep, read live; anything unreadable is off. */
+export function platformSweepMode(): PlatformSweepMode {
+  let v = 'off';
+  try { v = String(cfgString(K.VOL_PLATFORM_SWEEP)); } catch { v = 'off'; }
+  return (PLATFORM_SWEEP_MODES as readonly string[]).includes(v) ? v as PlatformSweepMode : 'off';
+}
+
+/** vol.root_seed_policy, read live; anything unreadable is eager (the behaviour before it existed). */
+export function rootSeedPolicy(): RootSeedPolicy {
+  let v = 'eager';
+  try { v = String(cfgString(K.VOL_ROOT_SEED_POLICY)); } catch { v = 'eager'; }
+  return v === 'lazy' ? 'lazy' : 'eager';
+}
+
 /**
  * Exclusive mounts (a create's volumes entry with exclusive: true, the PTXP v2
  * work volume): volumes v1 for the org AND (the org's exclusiveMounts
@@ -2065,9 +2234,13 @@ export function volRpoEnabled(orgId: string): boolean {
   return volOrgFlag(orgId, 'volRpo', K.VOL_RPO);
 }
 
-/** The work RPO limits (seconds, bytes). */
-export function volRpoLimits(): { warnS: number; alertS: number; backpressureS: number; backpressureBytes: number } {
+/**
+ * The RPO limits (seconds, bytes). targetS is the bound; backpressureS is
+ * the older hosts' cliff (vol_v 12-14), which hosts that take targetS ignore.
+ */
+export function volRpoLimits(): { targetS: number; warnS: number; alertS: number; backpressureS: number; backpressureBytes: number } {
   return {
+    targetS: cfgNumber(K.VOL_RPO_TARGET_S),
     warnS: cfgNumber(K.VOL_RPO_WARN_S), alertS: cfgNumber(K.VOL_RPO_ALERT_S),
     backpressureS: cfgNumber(K.VOL_RPO_BP_S), backpressureBytes: cfgNumber(K.VOL_RPO_BP_BYTES),
   };
@@ -2318,6 +2491,28 @@ export function orgGrantedPools(orgId: string | null | undefined): string[] {
   catch { return []; }
 }
 
+/** The private inference models (inferenceModels.ts, `private: true`) this org
+ *  may list and call: limits.org_overrides[orgId].inferenceModels, e.g.
+ *  {"inferenceModels":["qwen3.8-27b","whisper-large-v3"]}.
+ *
+ *  Same opt-in posture as pools: a private model is served for the orgs it was
+ *  set up for, and a grant nobody wrote is no grant. Absent or malformed = none. */
+export function grantedInferenceModelsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.inferenceModels;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
+}
+
+export function orgGrantedInferenceModels(orgId: string | null | undefined): string[] {
+  try { return grantedInferenceModelsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** A public model is every org's (namedInferenceAllowed still applies); a private one needs the grant. */
+export function orgMayUseInferenceModel(orgId: string | null | undefined, model: { id: string; private?: boolean }): boolean {
+  return !model.private || orgGrantedInferenceModels(orgId).includes(model.id);
+}
+
 /** True when this org may ask for `pool`. No pool and 'general' need no grant. */
 export function orgMayUsePool(orgId: string | null | undefined, pool: string | null | undefined): boolean {
   if (!pool || pool === 'general') return true;
@@ -2405,6 +2600,8 @@ export async function patchOrgOverride(
   for (const [field, value] of Object.entries(set)) {
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
   }
+  const unlimited = unlimitedPoolWriteError('set', set);
+  if (unlimited) throw new Error(unlimited);
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the
   // regional client, and the only one a test caught rather than a reader: from a
@@ -2781,6 +2978,12 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
+  if (key === K.TIERS && value && typeof value === 'object') {
+    for (const [name, bundle] of Object.entries(value as Record<string, unknown>)) {
+      const unlimited = unlimitedPoolWriteError(`tiers[${JSON.stringify(name)}]`, bundle);
+      if (unlimited) throw new Error(`invalid value for ${key}: ${unlimited}`);
+    }
+  }
   if (key === K.BILLING_MODE) {
     const r = await setBillingMode(value as BillingMode, updatedBy);
     return { old: r.old, value: r.value };
@@ -3132,6 +3335,42 @@ export async function setBillingMode(target: BillingMode, updatedBy: string): Pr
 }
 
 /**
+ * The billing mode a control plane starts in when nobody has chosen one.
+ *
+ * Billing defaults to shadow: everything is metered, nothing debited. That is
+ * the right start for a control plane that will charge, and pure cost and noise
+ * for one that never can. A control plane with no STRIPE_SECRET_KEY on a fresh
+ * database starts in 'off' instead, exactly as if the operator had set
+ * billing.mode=off; billing.mode=shadow or live later moves it on through the
+ * usual resume re-anchor.
+ *
+ * Returns 'off' only when ALL of these hold, else null (the shadow default):
+ *   - no Stripe key, so this control plane cannot charge anyone;
+ *   - no billing.write_mode and no flags.billing_enforced row, so no mode was
+ *     ever chosen (an explicit choice always wins);
+ *   - no sandbox exists (rows are never deleted), so the database is fresh.
+ *     An install that has been running is never switched under its feet.
+ */
+export function freshInstallBillingDefault(s: {
+  stripeConfigured: boolean; modeChosen: boolean; hasHistory: boolean;
+}): 'off' | null {
+  return !s.stripeConfigured && !s.modeChosen && !s.hasHistory ? 'off' : null;
+}
+
+/** Applies freshInstallBillingDefault under the billing-config lock the caller holds. True when it wrote the row. */
+async function defaultFreshInstallBillingOff(tx: Ex): Promise<boolean> {
+  const stripeConfigured = !!process.env.STRIPE_SECRET_KEY;
+  if (stripeConfigured) return false;
+  const [r] = await tx.execute(sql`
+    SELECT EXISTS (SELECT 1 FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})) AS chosen,
+           EXISTS (SELECT 1 FROM sandboxes) AS history
+  `) as Array<{ chosen: boolean; history: boolean }>;
+  if (freshInstallBillingDefault({ stripeConfigured, modeChosen: !!r?.chosen, hasHistory: !!r?.history }) !== 'off') return false;
+  await upsertRow(tx, K.BILLING_WRITE_MODE, 'disabled', 'billing.default:no-stripe');
+  return true;
+}
+
+/**
  * Boot: bring the projected rows to this build's policy (e.g. a new volume
  * price ships with a deploy). Home region only — app_config is global and the
  * lock is the billing-config lock. Never throws: a failure leaves the rows as
@@ -3145,6 +3384,7 @@ export async function syncBillingPolicyRows(): Promise<void> {
       await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
       await lockBillingConfig(tx);
       written = await projectPolicyRows(tx, `billing.policy:v${BILLING_POLICY_VERSION}`);
+      if (await defaultFreshInstallBillingOff(tx)) written.push(`${K.BILLING_WRITE_MODE}=disabled (no Stripe key, fresh install)`);
     });
     if (written.length) {
       console.log(`[billing] policy v${BILLING_POLICY_VERSION}: projected ${written.join(', ')}`);

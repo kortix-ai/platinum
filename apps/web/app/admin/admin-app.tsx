@@ -41,6 +41,7 @@ import {
 import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
 import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
 import { patchOrgOverride } from './org-override-client';
+import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 
 // Heavy tools are fetched only when their view or dialog is opened.
@@ -96,7 +97,7 @@ async function apiFetch(path, _token, opts = {}) {
     credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
   }).then((r) => {
-    if (r.status === 429 || r.status === 403 || r.status === 503) _apiBackoffUntil = Date.now() + 20_000;
+    if (tripsPanelBackoff(r.status, r.headers.get('content-type'))) _apiBackoffUntil = Date.now() + PANEL_BACKOFF_MS;
     return r;
   });
   // Only dedup idempotent GETs (mutations must always run).
@@ -1257,7 +1258,12 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
-          <div class="text-[10px] text-zinc-500 mt-0.5">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</div>
+          <div class="text-[10px] text-zinc-500 mt-0.5 flex min-w-0 gap-1">
+            <span class="truncate min-w-0">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</span>
+            ${h.publicIp && html`<span class="shrink-0">· <button type="button" onClick=${() => copyToClipboard(h.publicIp)}
+              class="font-mono text-zinc-400 hover:text-zinc-200"
+              title=${`${h.publicIp}${h.internalIp ? ` · internal ${h.internalIp}` : ''} — click to copy`}>${h.publicIp}</button></span>`}
+          </div>
           ${h.pool && h.pool !== 'general'
             ? html`<div class="text-[10px] text-violet-300 mt-0.5" title="dedicated host pool — only sandboxes created with this pool are placed here">pool ${h.pool}</div>`
             : null}
@@ -3549,6 +3555,142 @@ const HostBars = ({ hosts, memRefusePct }) => {
     </div>`;
 };
 
+// ── CAPACITY PLAN ───────────────────────────────────────────────────────
+// The demand side next to the supply above: what every org is allowed (its
+// finite tier pool), what it used over 7 days, the sum of the limits sold
+// against the hosts that exist, and how many hosts of which shape to buy.
+// /internal/admin/capacity-plan.json (capacityPlan.ts). Prod 2026-11-02: one
+// org's unlimited pool took 1.3 TB of the shared fleet and nothing said so.
+const gib = (mb) => (mb == null ? '—' : `${Math.round(mb / 1024).toLocaleString()} GB`);
+const resText = (r) => (r ? `${r.cpu.toLocaleString()} vCPU · ${gib(r.ramMb)}` : '—');
+const PLAN_TONE = {
+  ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2, tag: 'capacity covers the limits in force' },
+  buy:      { cls: 'border-amber-700/40 bg-amber-950/30 text-amber-300', Icon: AlertTriangle, tag: 'buy hosts' },
+  critical: { cls: 'border-red-700/40 bg-red-950/30 text-red-300', Icon: AlertCircle, tag: 'over capacity' },
+  no_data:  { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: 'no samples yet' },
+};
+
+// On every admin tab: a one-line bar when the capacity plan of any region says
+// buy or critical, so "we need more hosts" is never a page someone has to open.
+const CapacityAlertBar = ({ token, onOpen }) => {
+  const { data } = useFetch('/internal/admin/capacity-plan.json?regions=all', token, 120000);
+  const bad = (data?.plans || []).filter((p) => p.status === 'buy' || p.status === 'critical');
+  if (!bad.length) return null;
+  const critical = bad.some((p) => p.status === 'critical');
+  const hosts = bad.reduce((a, p) => a + (p.buy?.hosts || 0), 0);
+  return html`<div role="status" class=${'px-3 py-1.5 text-[11px] border-b '
+      + (critical ? 'border-red-800/50 bg-red-950/40 text-red-300' : 'border-amber-800/50 bg-amber-950/30 text-amber-300')}>
+    <button onClick=${onOpen} class="w-full text-left flex items-center gap-2">
+      <${critical ? AlertCircle : AlertTriangle} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
+      <span class="font-medium uppercase tracking-wider">${critical ? 'over capacity' : 'buy hosts'}</span>
+      <span class="truncate opacity-90">${hosts ? `${hosts} host(s) to buy · ` : ''}${bad.map((p) => p.region).join(', ')} · open the capacity plan</span>
+    </button>
+  </div>`;
+};
+
+const FINDING_TONE = { critical: 'text-red-300', warning: 'text-amber-300', info: 'text-zinc-400' };
+
+const CapacityPlanView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/capacity-plan.json?regions=all', token, 60000);
+  const [busy, setBusy] = useState(null);
+  const [msg, setMsg] = useState(null);
+  if (loading && !data) return html`<${SkelChart} height=${120} />`;
+  if (err) return html`<div class="p-3 text-red-400 text-xs border border-red-900/50">capacity plan: ${err}</div>`;
+  if (!data) return null;
+  const applySuggested = async (o) => {
+    const ok = await uiConfirm({
+      title: `Set ${o.name || o.org_id}'s pool`,
+      body: `Total ${o.suggested_cap.cpu} vCPU · ${gib(o.suggested_cap.ramMb)} RAM · ${o.suggested_cap.diskGb} GB disk (7-day peak × 1.35). `
+        + `Today: ${resText(o.cap)}. Creates past the new pool get 429 pool_exceeded.`,
+    });
+    if (!ok) return;
+    setBusy(o.org_id); setMsg(null);
+    try {
+      await patchOrgOverride(apiFetch, token, o.org_id, { set: {
+        maxTotalCpu: o.suggested_cap.cpu, maxTotalRamMb: o.suggested_cap.ramMb, maxTotalDiskGb: o.suggested_cap.diskGb,
+      } });
+      setMsg({ ok: true, text: `${o.name || o.org_id}: pool set · applies within ~20 s, the plan refreshes in 5 min` });
+      await reload();
+    } catch (e) { setMsg({ ok: false, text: `${o.name || o.org_id}: ${e.message}` }); }
+    finally { setBusy(null); }
+  };
+  return html`<div class="space-y-2" aria-label="Capacity plan">
+    ${msg && html`<div class=${'text-xs px-3 py-1.5 ' + (msg.ok ? 'bg-emerald-900/30 text-emerald-300' : 'bg-red-900/30 text-red-300')}>${msg.text}</div>`}
+    ${(data.unavailableRegions || []).length > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
+      Capacity plan incomplete: ${data.unavailableRegions.map((r) => `${r.region} (${r.error})`).join(', ')}.
+    </div>`}
+    ${(data.plans || []).map((plan) => {
+      const tone = PLAN_TONE[plan.status] || PLAN_TONE.no_data;
+      return html`<${Card} key=${plan.region} title=${`capacity plan · ${plan.region} · ${plan.window_days}-day window`}>
+        <div class=${`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-2 ${tone.cls}`}>
+          <${tone.Icon} className="w-4 h-4 shrink-0" strokeWidth=${1.5} />
+          <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
+          <div class="text-xs opacity-80">${plan.buy.summary}</div>
+        </div>
+        ${(plan.findings || []).length > 0 && html`<ul class="px-3 py-2 space-y-1 border-b border-zinc-800" aria-label="Capacity findings">
+          ${plan.findings.map((f) => html`<li key=${f.key} class=${'text-[11px] ' + (FINDING_TONE[f.severity] || 'text-zinc-400')}>
+            <span class="uppercase tracking-wider mr-2 opacity-70">${f.severity}</span>${f.message}
+          </li>`)}
+        </ul>`}
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-2 p-3">
+          <${Stat} label="hosts to buy" value=${plan.buy.hosts} sub=${`required = capped peak × ${1 + plan.params.growth_margin} + 1 host`} />
+          <${Stat} label="limits sold" value=${resText(plan.committed)} sub="Σ pools of orgs active in the window" />
+          <${Stat} label="supply" value=${resText(plan.supply)} sub="ready hosts × allocation ratios" />
+          <${Stat} label="overbooking" value=${`${plan.overbooking.ram}× RAM`} sub=${`${plan.overbooking.cpu}× vCPU · limits ÷ supply`} />
+        </div>
+        <div class="px-3 pb-2 text-[11px] text-zinc-500">
+          no org may hold more than its share of this region (limits.org_max_fleet_share_pct) · a new org gets ${resText(plan.signup_pool)} until it climbs a tier
+        </div>
+        <div class="table-scroll">
+        <table class="w-full text-[11px] data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>pool</th><th>hosts</th><th>supply</th><th>allocated now</th><th>peak (capped)</th><th>peak (as used)</th><th>required</th><th>buy</th><th>full in</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${plan.pools.map((p) => html`<tr key=${p.pool}>
+              <td class="font-mono text-zinc-300">${p.pool}</td>
+              <td class="tabular-nums">${p.hosts}${p.host_shape && html`<div class="text-[10px] text-zinc-600">${p.host_shape.cpu} vCPU · ${gib(p.host_shape.ramMb)}</div>`}</td>
+              <td class="tabular-nums">${resText(p.supply)}</td>
+              <td class="tabular-nums"><span class=${pctColor(p.utilization_now_pct)}>${p.utilization_now_pct}%</span><div class="text-[10px] text-zinc-600">${resText(p.allocated_now)}</div></td>
+              <td class="tabular-nums">${resText(p.demand.peak)}<div class="text-[10px] text-zinc-600">p95 ${resText(p.demand.p95)}</div></td>
+              <td class="tabular-nums text-zinc-500">${resText(p.demand.peak_uncapped)}</td>
+              <td class="tabular-nums">${resText(p.required)}</td>
+              <td class=${'tabular-nums ' + (p.hosts_to_buy ? 'text-amber-300' : 'text-zinc-500')}>${p.hosts_to_buy}</td>
+              <td class="tabular-nums text-zinc-400">${p.days_to_full == null ? '—' : `${p.days_to_full} d`}</td>
+              <td title=${p.reason}><span class=${(PLAN_TONE[p.status] || PLAN_TONE.no_data).cls.split(' ').filter((c) => c.startsWith('text-')).join(' ')}>${p.status}</span></td>
+            </tr>`)}
+          </tbody>
+        </table>
+        </div>
+        <div class="px-3 pt-3 pb-1 text-[11px] uppercase tracking-wider text-zinc-400">orgs · limit vs use</div>
+        <div class="table-scroll">
+        <table class="w-full text-[11px] data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>org</th><th>tier</th><th>pool (enforced)</th><th>now</th><th>p95</th><th>peak</th><th>peak / limit</th><th>refused 1 h</th><th>suggested pool</th><th></th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${plan.orgs.map((o) => html`<tr key=${o.org_id}>
+              <td><div class="text-zinc-200">${o.name || '—'}</div><div class="font-mono text-[10px] text-zinc-600">${o.org_id}</div></td>
+              <td class="font-mono text-zinc-400">${o.tier || 'default'}</td>
+              <td class="tabular-nums">${resText(o.cap)}<div class="text-[10px] text-zinc-600">${o.cap.diskGb.toLocaleString()} GB disk${o.clamped ? html` · <span class="text-amber-300" title=${`tier/override: ${resText(o.configured_cap)}; region share ceiling: ${resText(o.share_ceiling)}`}>held to region share</span>` : ''}</div></td>
+              <td class="tabular-nums">${resText(o.now)}</td>
+              <td class="tabular-nums">${resText(o.p95)}</td>
+              <td class="tabular-nums">${resText(o.peak)}</td>
+              <td class=${'tabular-nums ' + pctColor(o.peak_cap_pct)}>${o.peak_cap_pct}%</td>
+              <td class=${'tabular-nums ' + (o.denials_1h ? 'text-amber-300' : 'text-zinc-600')}>${o.denials_1h}</td>
+              <td class="tabular-nums text-zinc-400">${resText(o.suggested_cap)}</td>
+              <td class="text-right"><button class="btn-secondary" style=${{ height: '24px', padding: '0 .6rem', fontSize: '11px' }}
+                disabled=${busy === o.org_id} onClick=${() => applySuggested(o)}>${busy === o.org_id ? '…' : 'set pool'}</button></td>
+            </tr>`)}
+            ${!plan.orgs.length && html`<tr><td colspan="10" class="text-center text-zinc-600 py-3">no org held compute in the window</td></tr>`}
+          </tbody>
+        </table>
+        </div>
+      <//>`;
+    })}
+  </div>`;
+};
+
 const CapacityView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json?regions=all', token, 5000);
   if (loading && !data) return html`<div class="fade-in space-y-3">
@@ -3592,6 +3734,7 @@ const CapacityView = ({ token }) => {
       ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
         ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} placement rejection(s) in the last 5 minutes. Inspect the recorded reasons below; current headroom does not explain past failures.
       </div>`}
+      <${CapacityPlanView} token=${token} />
       ${optedOut > 0 && html`<div role="status" class="border border-zinc-800 p-3 text-xs text-zinc-400">
         ${optedOut}${rejectionSummary.last_5_min_exact ? '' : '+'} refusal(s) in the last 5 minutes asked for a dedicated pool with pool_fallback none. That pool was full and the caller declined the general fleet, so these are not a fleet shortage.
       </div>`}
@@ -3989,9 +4132,14 @@ const OrgsView = ({ token }) => {
 // maxRamMb MB / maxDiskGb GB). A blank cell falls back to the global default. There is
 // NO sandbox-count field: the max sandbox count is derived from the aggregate pool ÷
 // the per-sandbox min (set via the pool + limits.min_* config keys).
+// The aggregate pool (total vCPU / RAM / disk an org may hold allocated at
+// once) is always finite: the server refuses 0 and resolves every org to a
+// positive cap (config.ts orgPoolLimits). The Capacity page sets these against
+// the hosts that exist.
 const CAP_FIELDS = [
   ['inflight', 'in-flight'], ['templates', 'templates'],
   ['maxCpu', 'max vCPU'], ['maxRamMb', 'max RAM·MB'], ['maxDiskGb', 'max disk·GB'],
+  ['maxTotalCpu', 'total vCPU'], ['maxTotalRamMb', 'total RAM·MB'], ['maxTotalDiskGb', 'total disk·GB'],
 ];
 
 // ── one org's volume limits: tier value vs override, editable per field ──
@@ -4081,6 +4229,9 @@ const OrgTiersView = ({ token }) => {
     maxCpu:    Number(getCfg('limits.org_max_cpu')?.value ?? 2),
     maxRamMb:  Number(getCfg('limits.org_max_ram_mb')?.value ?? 2048),
     maxDiskGb: Number(getCfg('limits.org_max_disk_gb')?.value ?? 10),
+    maxTotalCpu:    Number(getCfg('limits.org_max_total_cpu')?.value ?? 32),
+    maxTotalRamMb:  Number(getCfg('limits.org_max_total_ram_mb')?.value ?? 65536),
+    maxTotalDiskGb: Number(getCfg('limits.org_max_total_disk_gb')?.value ?? 320),
   };
   const orgsById = {};
   (orgsData || []).forEach((o) => { orgsById[o.id] = o; });
@@ -4097,7 +4248,16 @@ const OrgTiersView = ({ token }) => {
     if (!cfgData) return;
     // Built-in tiers always exist (the server falls back to their code default),
     // so a stored map saved before one was added still lists it.
-    if (tiers === null) setTiers({ ...(getCfg('limits.tiers')?.default || {}), ...(getCfg('limits.tiers')?.value || {}) });
+    // Per tier, the stored fields over the built-in bundle: the server resolves
+    // a field the stored tier leaves out from the built-in tier, so the editor
+    // must show (and save) that value, not the small global default.
+    if (tiers === null) {
+      const def = getCfg('limits.tiers')?.default || {};
+      const val = getCfg('limits.tiers')?.value || {};
+      const merged = {};
+      for (const name of new Set([...Object.keys(def), ...Object.keys(val)])) merged[name] = { ...(def[name] || {}), ...(val[name] || {}) };
+      setTiers(merged);
+    }
     if (ovr === null)   setOvr(getCfg('limits.org_overrides')?.value || {});
   }, [cfgData]);
 
@@ -4260,7 +4420,7 @@ const OrgTiersView = ({ token }) => {
                   <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeOvr(orgId)}>reset assignment</button></td>
                 </tr>`;
             })}
-            ${!Object.keys(ovr).length && html`<tr><td colspan="7" class="text-center text-zinc-600 py-3">no per-org overrides — every org uses the default tier</td></tr>`}
+            ${!Object.keys(ovr).length && html`<tr><td colspan=${CAP_FIELDS.length + 4} class="text-center text-zinc-600 py-3">no per-org overrides — every org uses the default tier</td></tr>`}
           </tbody>
         </table>
         </div>
@@ -5732,13 +5892,16 @@ const PromoRedemptions = ({ token, promo }) => {
     <div class="px-3 pb-3 table-scroll">
       <table class="w-full text-[11px] data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-          <th>org</th><th>amount</th><th>redeemed</th>
+          <th>org</th><th>amount</th><th>redeemed</th><th>credit</th>
         </tr></thead>
         <tbody class="divide-y divide-zinc-900">${rows.map((r, i) => html`
           <tr key=${r.id ?? i}>
             <td class="text-zinc-300">${r.org_name || r.org_id || '—'}</td>
             <td class="tabular-nums text-emerald-300">${usdCommas(r.amount_usd)}</td>
             <td class="text-zinc-500 whitespace-nowrap">${r.redeemed_at ? ageStr(r.redeemed_at) + ' ago' : '—'}</td>
+            <td class="text-zinc-500 whitespace-nowrap tabular-nums">${r.expired_at
+              ? `expired · ${usdCommas(r.expired_usd ?? 0)} unspent taken back`
+              : r.expires_at ? `expires ${new Date(r.expires_at).toLocaleString()}` : 'never expires'}</td>
           </tr>`)}
         </tbody>
       </table>
@@ -5759,6 +5922,12 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
   const [maxRedemptions, setMaxRedemptions] = useState('');
   const [notes, setNotes] = useState('');
   const [enabled, setEnabled] = useState(true);
+  // The credit's life after each claim (blank = never expires), the offer it
+  // belongs to (one per person across every code in the group), and whether it
+  // is a printed code with a claim page at platinum.dev/<code>.
+  const [ttlDays, setTtlDays] = useState('7');
+  const [claimGroup, setClaimGroup] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
@@ -5780,6 +5949,9 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
     if (!Number.isFinite(new Date(startIso).getTime()) || !Number.isFinite(new Date(endIso).getTime())) return setErr('start/expiry must be valid dates');
     if (new Date(endIso).getTime() <= new Date(startIso).getTime()) return setErr('expiry must be after the start');
     if (!Number.isFinite(capNum) || capNum < 1 || !Number.isInteger(capNum)) return setErr('max redemptions must be a whole number of at least 1');
+    const ttlNum = ttlDays.trim() === '' ? null : Number(ttlDays);
+    if (ttlNum !== null && (!Number.isFinite(ttlNum) || ttlNum <= 0)) return setErr('credit lifetime must be a number of days above 0, or blank for never');
+    if (isPublic && codeMode !== 'custom') return setErr('a public code is printed: give it a custom code');
 
     const body = {
       name: nm,
@@ -5790,6 +5962,9 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
       enabled,
       ...(notes.trim() ? { notes: notes.trim() } : {}),
       ...(codeMode === 'custom' ? { code: code.trim().toUpperCase() } : {}),
+      ...(ttlNum !== null ? { credit_ttl_days: ttlNum } : {}),
+      ...(claimGroup.trim() ? { claim_group: claimGroup.trim().toLowerCase() } : {}),
+      public: isPublic,
     };
     setBusy(true);
     try {
@@ -5842,6 +6017,24 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
               placeholder="pick an expiry" aria-label="promotion expiry" align="end" />
           <//>
         </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <${Field} label="credit lifetime (days)" hint="after each claim; blank = never expires">
+            <${Input} type="number" min="0" step="1" value=${ttlDays}
+              onChange=${(e) => setTtlDays(e.target.value)} placeholder="7"
+              className="tabular-nums" style=${{ width: '140px' }} />
+          <//>
+          <${Field} label="claim group" hint="codes in one group = one offer per person">
+            <${Input} value=${claimGroup} onChange=${(e) => setClaimGroup(e.target.value.toLowerCase())}
+              placeholder="field-kit-01" className="font-mono" />
+          <//>
+        </div>
+        <label class="flex items-center gap-2.5 cursor-pointer select-none">
+          <button type="button" onClick=${() => setIsPublic((v) => !v)}
+            class=${'badge ' + (isPublic ? 'b-run' : 'b-mut')}>${isPublic ? 'public' : 'private'}</button>
+          <span class="text-zinc-500">${isPublic
+            ? html`printed code: claim page at <span class="font-mono text-zinc-300">platinum.dev/${(code || 'CODE').toLowerCase()}</span>, 4+ chars`
+            : 'typed into Billing → promo code; refusals stay uniform'}</span>
+        </label>
         <${Field} label="max total redemptions">
           <${Input} type="number" min="1" step="1" value=${maxRedemptions}
             onChange=${(e) => setMaxRedemptions(e.target.value)} placeholder="500"
@@ -5919,7 +6112,12 @@ const PromotionsView = ({ token }) => {
                     <${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${expandedId === p.id ? 'rotate-90' : ''}`} strokeWidth=${1.5}/>
                   </button>
                 </td>
-                <td class="font-mono text-zinc-200">${p.code || '—'}</td>
+                <td class="font-mono text-zinc-200">${p.code || '—'}
+                  <div class="text-[10px] text-zinc-500 font-sans">${[
+                    p.public ? 'public' : null,
+                    p.credit_ttl_seconds ? `credit ${Math.round(p.credit_ttl_seconds / 86400 * 10) / 10} d` : 'credit never expires',
+                    p.claim_group ? `group ${p.claim_group}` : null,
+                  ].filter(Boolean).join(' · ')}</div></td>
                 <td class="tabular-nums text-zinc-300">${usdCommas(p.credit_usd)}</td>
                 <td class="text-zinc-400 whitespace-nowrap">${fmtPromoDate(p.starts_at)} to ${fmtPromoDate(p.ends_at)}</td>
                 <td class="tabular-nums text-zinc-400">${numStr(p.redemption_count)}/${numStr(p.max_redemptions)}</td>
@@ -7393,6 +7591,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
             </button>
           </div>
         </div>
+
+        <${CapacityAlertBar} token=${token} onOpen=${() => navigate('overview')} />
 
         <!-- Sub-tabs below md. They live in the drawer too, but a drawer
              round-trip per sub-tab is not a workable way to move between

@@ -224,6 +224,7 @@ and no minted credential.
 | `PT_DB_POOL_MAX` | 64 | postgres-js pool max conns (request handlers) |
 | `PT_DB_POOL_CONTROL_MAX` | 8 | **separate** pool reserved for the timer-driven control loops (reconciler, leader lease, host reachability probe). Request load can never queue ahead of them, so a flood can no longer delay heartbeat processing until hosts flip to `lost`. Shows in `pg_stat_activity` as `platinum-cp-ctl-<pid>`. |
 | `PT_DB_POOL_MONITOR` | 1 | enables saturation alarm logs (`[pool:req]` and `[pool:ctl]`) |
+| `PT_DB_EGRESS` | 1 | database egress per statement (`db/egressMeter.ts`): the bytes each statement's reply carried, counted in the driver, logged on **stderr** as `[db.egress]` every `PT_DB_EGRESS_WINDOW_MIN` (5) min with the top `PT_DB_EGRESS_TOP` (10) statements, by the control plane (`src/server.ts`) and the cas-gc only: a process reports only when it calls `startEgressReporter()`, so importing `db/client.ts` prints nothing. Alert `db.egress.over_budget` (Sentry) when the rate over `PT_DB_EGRESS_BUDGET_SPAN_MIN` (15) min exceeds app_config `limits.db_egress_budget_mbps` (default `PT_DB_EGRESS_BUDGET_MBPS`, else 2 MB/s; 0 = no alert). `PT_DB_EGRESS_MAX_KEYS` (512) caps distinct statements. Totals on `/metrics` as `platinum_cp_db_egress_*`. 0 = no counting at all. |
 | `PT_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
 | `PT_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
 | `PT_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
