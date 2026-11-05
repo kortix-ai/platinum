@@ -83,6 +83,37 @@ PTSCRATCH
 fi
 `
 
+// guestZram gives a guest with no swap a compressed swap in RAM, a quarter of
+// its memory. With no swap at all the kernel can answer anonymous memory
+// pressure only by evicting page cache: the binaries and libraries of every
+// running process, read back from the disk at once, which is the stall
+// (main2 2026-11-05 16:45: ~30 GB of anonymous memory for minutes, page cache
+// down to 1-2 GB, load 190, nothing answered). With zram the coldest
+// anonymous pages are compressed instead (typically 3:1 for a dev box's
+// heaps), so the page cache that keeps the box running stays.
+//
+// The costs: CPU to compress (zstd, else lz4), only under pressure; and RAM
+// the compressed pages take, which is bounded by the size and counts as
+// used for a live resize down. pt-control's swap stays off (pt-guard.sh), so
+// the control path is never swapped. A guest that has a swap of its own is
+// left alone, as is one whose zram0 is already in use. Sized at boot: a
+// later live resize keeps it (a swap in use cannot be resized), and the next
+// boot sizes it again.
+const guestZram = `if [ -z "$R" ] && [ -r /proc/swaps ] && [ "$(wc -l < /proc/swaps)" -le 1 ]; then
+  [ -e /sys/block/zram0 ] || modprobe zram num_devices=1 2>/dev/null
+  zd=$(cat /sys/block/zram0/disksize 2>/dev/null)
+  if [ "$zd" = 0 ]; then
+    mt=$(awk '/^MemTotal:/{print $2 * 1024}' /proc/meminfo)
+    for a in zstd lz4 lzo-rle; do echo "$a" > /sys/block/zram0/comp_algorithm 2>/dev/null && break; done
+    if [ -n "$mt" ] && echo $((mt / 4)) > /sys/block/zram0/disksize 2>/dev/null &&
+      mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null; then
+      echo 0 > /proc/sys/vm/page-cluster 2>/dev/null
+      echo "zram swap on: $((mt / 4 / 1048576)) MiB"
+    fi
+  fi
+fi
+`
+
 // guestGuardInstall is the install, appended to the baseline script. Only in
 // a real guest ($R empty): the baseline's tests run on a fake root.
 func guestGuardInstall(lim vmRateLimits) string {
@@ -93,7 +124,7 @@ func guestGuardInstall(lim vmRateLimits) string {
 	if strings.Contains(ptGuardScript, "\nPTGUARD\n") {
 		panic("pt-guard.sh contains its own heredoc delimiter")
 	}
-	return guestScratchCaches + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+	return guestScratchCaches + guestZram + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
 %s  if grep -qs ' /run/pt tmpfs ' /proc/mounts; then
     v=%s gp=
     read -r have 2>/dev/null < /run/pt/guard.version || have=

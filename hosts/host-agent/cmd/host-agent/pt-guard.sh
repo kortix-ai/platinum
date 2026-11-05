@@ -22,11 +22,38 @@
 #              while throttled, the top writer is sent SIGTERM (SIGKILL 10 s
 #              later), with a line saying so. KILL_SECS=0 turns it off.
 #
+# Memory (main2 2026-11-05 16:45-16:52: something took ~30 GB of anonymous
+# memory for minutes; with no swap the kernel could only evict page cache,
+# the binaries of every process were read back from disk over and over, load
+# 190, memory PSI full 43-50 %, and nothing answered):
+#   ceiling    pt-work's memory.high is RAM minus pt-control's ceiling minus a
+#              page-cache floor (a tenth of RAM, 1-8 GiB). Past it the kernel
+#              reclaims and throttles the work's own allocations, so the box's
+#              page cache never collapses under it. Followed every 10 s (a
+#              live resize changes RAM).
+#   throttle   when memory "full" pressure stays at or over MEM_ON % (20) for
+#              MEM_ON_SECS (10), the work process growing fastest (else the
+#              biggest) moves to pt-hog, whose memory.high is tiny: each of its
+#              new allocations waits on its own reclaim. Never PID 1, the
+#              control path or an interactive shell.
+#   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
+#              frozen (cgroup.freeze), so it takes nothing more.
+#   last line  still under pressure MEM_KILL_SECS (40) after that: the biggest
+#              process in pt-hog alone is killed (SIGKILL), the rest thawed.
+#   release    once pressure stays under MEM_OFF % (5) for MEM_OFF_SECS (30),
+#              pt-hog is thawed and its processes go back to pt-work.
+#   Each step is one line (events, kernel log, tmux) and, on a PTXP box, a
+#   notification on the user's computer (`ptxp local notify`).
+#
 # Tunables (environment, or /run/pt/guard.conf as KEY=value lines):
 # PT_GUARD_FULL_ON PT_GUARD_ON_SECS PT_GUARD_FULL_OFF PT_GUARD_OFF_SECS
 # PT_GUARD_THROTTLE_PCT PT_GUARD_DISK_BPS PT_GUARD_KILL_PCT PT_GUARD_KILL_SECS
 # PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
 # PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
+# PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB)
+# PT_GUARD_MEM_ON PT_GUARD_MEM_ON_SECS PT_GUARD_MEM_OFF PT_GUARD_MEM_OFF_SECS
+# PT_GUARD_MEM_FREEZE_SECS PT_GUARD_MEM_KILL_SECS (0 turns the kill off)
+# PT_GUARD_HOG_HIGH (pt-hog's memory.high, bytes; default 64 MiB)
 # PT_GUARD_ROOT prefixes every path (tests run it on a fake root).
 
 R=${PT_GUARD_ROOT:-}
@@ -48,7 +75,16 @@ KILL_PCT=${PT_GUARD_KILL_PCT:-80}
 KILL_SECS=${PT_GUARD_KILL_SECS:-180}
 CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-268435456}
 CONTROL_MAX=${PT_GUARD_CONTROL_MAX:-}
+CACHE_FLOOR=${PT_GUARD_CACHE_FLOOR:-}
+MEM_ON=${PT_GUARD_MEM_ON:-20}
+MEM_ON_SECS=${PT_GUARD_MEM_ON_SECS:-10}
+MEM_OFF=${PT_GUARD_MEM_OFF:-5}
+MEM_OFF_SECS=${PT_GUARD_MEM_OFF_SECS:-30}
+MEM_FREEZE_SECS=${PT_GUARD_MEM_FREEZE_SECS:-20}
+MEM_KILL_SECS=${PT_GUARD_MEM_KILL_SECS:-40}
+HOG_HIGH=${PT_GUARD_HOG_HIGH:-67108864}
 ONCE=${PT_GUARD_ONCE:-}
+TICKS=${PT_GUARD_TICKS:-}
 
 now() { read -r up _ < "$R/proc/uptime"; echo "${up%.*}"; }
 
@@ -66,6 +102,20 @@ say() {
 	fi
 }
 
+# tell: say, and on a PTXP box a notification on the user's computer too.
+# ptxp is a binary on the disk: started in the background, bounded, never
+# waited for.
+tell() {
+	say "$@"
+	if [ -z "$R" ] && [ -e /etc/pt-experience ] && command -v ptxp >/dev/null 2>&1; then
+		if command -v timeout >/dev/null 2>&1; then
+			( timeout 20 ptxp local notify --title "Your computer on Platinum" "$*" >/dev/null 2>&1 & ) 2>/dev/null
+		else
+			( ptxp local notify --title "Your computer on Platinum" "$*" >/dev/null 2>&1 & ) 2>/dev/null
+		fi
+	fi
+}
+
 control_comm() {
 	case "$1" in
 	invm-agent|pt-ka|pt-guard|ptxp|ptxp-link|sshd|dropbear) return 0 ;;
@@ -77,7 +127,7 @@ setup() {
 	[ -w "$CG/cgroup.subtree_control" ] || return 1
 	echo "+cpu +io +memory" > "$CG/cgroup.subtree_control" 2>/dev/null ||
 		echo "+io +memory" > "$CG/cgroup.subtree_control" 2>/dev/null || true
-	for g in pt-control pt-work; do
+	for g in pt-control pt-work pt-hog; do
 		[ -d "$CG/$g" ] || mkdir "$CG/$g" 2>/dev/null || return 1
 	done
 	echo 1000 > "$CG/pt-control/cpu.weight" 2>/dev/null
@@ -116,6 +166,118 @@ follow_min() {
 	[ "$d" -gt 16777216 ] && echo "$want" > "$CG/pt-control/memory.min" 2>/dev/null
 	return 0
 }
+
+# mem_total: MemTotal in bytes (0 when unknown).
+mem_total() {
+	t=0
+	[ -r "$R/proc/meminfo" ] && while read -r k v _; do
+		[ "$k" = MemTotal: ] && { t=$((v * 1024)); break; }
+	done < "$R/proc/meminfo"
+	echo "$t"
+}
+
+# work_high: pt-work's memory.high, RAM minus pt-control's ceiling minus the
+# page-cache floor (never under half of RAM), rewritten only when it moved by
+# more than 64 MiB.
+work_high() {
+	t=$(mem_total)
+	[ "$t" -gt 0 ] || return 0
+	fl=$CACHE_FLOOR
+	if [ -z "$fl" ]; then
+		fl=$((t / 10))
+		[ "$fl" -lt 1073741824 ] && fl=1073741824
+		[ "$fl" -gt 8589934592 ] && fl=8589934592
+	fi
+	want=$((t - CONTROL_MAX - fl))
+	[ "$want" -lt $((t / 2)) ] && want=$((t / 2))
+	have=
+	read -r have 2>/dev/null < "$CG/pt-work/memory.high"
+	case "$have" in ''|max) have=0 ;; esac
+	d=$((want - have))
+	[ "$d" -lt 0 ] && d=$((-d))
+	[ "$d" -gt 67108864 ] && echo "$want" > "$CG/pt-work/memory.high" 2>/dev/null
+	return 0
+}
+
+# mem_full: the integer part of the memory "full" avg10.
+mem_full() {
+	v=0
+	[ -r "$R/proc/pressure/memory" ] && while read -r kind a _; do
+		[ "$kind" = full ] && { v=${a#avg10=}; v=${v%.*}; }
+	done < "$R/proc/pressure/memory"
+	echo "${v:-0}"
+}
+
+# spared <comm>: never moved, frozen or killed for memory: the control path,
+# init and an interactive shell (the one the user would fix things from).
+spared() {
+	control_comm "$1" && return 0
+	case "$1" in
+	bash|zsh|fish|sh|dash|ksh|tcsh|login|su|sudo|tmux|tmux:*|screen|mosh-server|sshd-session|systemd*|init|dbus-daemon) return 0 ;;
+	esac
+	return 1
+}
+
+# rss <pid>: its resident bytes (statm's second field, 4 KiB pages).
+rss() {
+	r=0
+	read -r _ r _ 2>/dev/null < "$R/proc/$1/statm" || r=0
+	echo $((${r:-0} * 4096))
+}
+
+# pick_hog: "<pid> <comm> <rss> <growth/s>" of the work process growing
+# fastest over 1 s, or the biggest when none grew. "0" when none qualifies.
+pick_hog() {
+	best=0 bp= bc= big=0 gp= gc=
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		eval "r0_$p=$(rss "$p")"
+	done < "$CG/pt-work/cgroup.procs"
+	nap
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+		spared "$c" && continue
+		r=$(rss "$p")
+		eval "a=\${r0_$p:-$r}"
+		d=$((r - a))
+		[ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
+		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
+	done < "$CG/pt-work/cgroup.procs"
+	if [ -n "$bp" ]; then echo "$bp $bc $br $best"
+	elif [ -n "$gp" ]; then echo "$gp $gc $big 0"
+	else echo 0; fi
+}
+
+# hog_biggest: "<pid> <comm> <rss>" of the biggest process in pt-hog.
+hog_biggest() {
+	big=0 gp= gc=
+	while read -r p; do
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+		spared "$c" && continue
+		r=$(rss "$p")
+		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
+	done < "$CG/pt-hog/cgroup.procs"
+	echo "${gp:-0} ${gc:-?} $big"
+}
+
+# hog_release: pt-hog thawed, its ceiling lifted, its processes back in pt-work.
+hog_release() {
+	echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+	echo max > "$CG/pt-hog/memory.high" 2>/dev/null
+	while read -r p; do
+		echo "$p" > "$CG/pt-work/cgroup.procs" 2>/dev/null
+	done < "$CG/pt-hog/cgroup.procs"
+}
+
+# killp <signal> <pid>: on a fake root (tests) only noted, never sent.
+killp() {
+	if [ -n "$R" ]; then echo "$1 $2" >> "$G/killed"; else kill "-$1" "$2" 2>/dev/null; fi
+}
+
+gb() { echo "$(($1 / 1000000000)).$((($1 / 100000000) % 10)) GB"; }
 
 # move_from <group dir>: every process in it that is not control goes to
 # pt-work, a control one to pt-control. PID 1 and kernel threads stay.
@@ -180,15 +342,68 @@ mb() { echo "$(($1 / 1000000)) MB/s"; }
 
 setup || { echo "pt-guard: no cgroup v2 here; nothing to do" >&2; exit 0; }
 echo $$ > "$G/guard.pid"
+# A guard replaced while it held a hog (a new version) leaves none behind.
+hog_release
 on=0 off=0 hot=0 capped= tick=0
+mon=0 moff=0 mt=0 mstate= hog= lasthog=
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
 	move_from "$CG/pt-control"
-	[ $((tick % 10)) = 0 ] && follow_min
+	[ $((tick % 10)) = 0 ] && { follow_min; work_high; }
 	tick=$((tick + 1))
+	# Memory first: a box short of memory also looks stalled on its disk (the
+	# evicted binaries are read back), and the cure is memory, not slower
+	# writes.
+	m=$(mem_full)
+	if [ "$m" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
+	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
+		set -- $(pick_hog)
+		if [ "${1:-0}" -gt 1 ]; then
+			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
+			echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
+			hog="$2 (pid $1)"
+			mstate=throttled mt=0
+			if [ "$1" = "$lasthog" ]; then
+				# Released once already and at it again: paused at once.
+				echo 1 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+				mstate=frozen
+				tell "the box is short of memory again (stalled ${m}%); paused $hog, which holds $(gb "$3"), as before. It resumes once memory frees up."
+			else
+				tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which holds $(gb "$3") and grew $(gb "$4") in the last second, so the shell and agent stay responsive."
+			fi
+			lasthog=$1
+		fi
+	elif [ -n "$mstate" ] && [ "$moff" -ge "$MEM_OFF_SECS" ]; then
+		hog_release
+		say "memory is back (stalled under ${MEM_OFF}% for ${MEM_OFF_SECS}s); $hog runs at full speed again."
+		mstate= mt=0 hog=
+	elif [ -n "$mstate" ] && [ "$m" -ge "$MEM_ON" ]; then
+		mt=$((mt + 1))
+		if [ "$mstate" = throttled ] && [ "$mt" -ge "$MEM_FREEZE_SECS" ]; then
+			# Still growing elsewhere in the work: that one is a hog too.
+			set -- $(pick_hog)
+			if [ "${1:-0}" -gt 1 ] && [ "${4:-0}" -gt 0 ]; then
+				echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
+				hog="$hog and $2 (pid $1)"
+			fi
+			echo 1 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+			mstate=frozen mt=0
+			tell "the box is still short of memory (${m}%); paused $hog so the rest keeps running. It resumes once memory frees up."
+		elif [ "$mstate" = frozen ] && [ "$MEM_KILL_SECS" -gt 0 ] && [ "$mt" -ge "$MEM_KILL_SECS" ]; then
+			set -- $(hog_biggest)
+			if [ "${1:-0}" -gt 1 ]; then
+				killp KILL "$1"
+				tell "the box stayed out of memory (${m}%) with $hog paused; stopped $2 (pid $1, $(gb "$3")) so the box stays usable. Nothing else was stopped."
+			fi
+			echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+			mstate=throttled mt=0
+		fi
+	fi
 	f=$(io_full)
-	if [ "$f" -ge "$FULL_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
+	# Under memory pressure the disk is busy reading evicted pages back: not
+	# the writers' doing, so the writes are not slowed for it.
+	if [ "$f" -ge "$FULL_ON" ] && [ "$m" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
 	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ]; then
 		set -- $(top_writer)
 		cap "$TH"
@@ -200,7 +415,7 @@ while :; do
 		say "the disk caught up (I/O stalled under ${FULL_OFF}% for ${OFF_SECS}s); writes run at full speed again."
 	fi
 	if [ -n "$capped" ] && [ "$KILL_SECS" -gt 0 ]; then
-		if [ "$f" -ge "$KILL_PCT" ]; then hot=$((hot + 1)); else hot=0; fi
+		if [ "$f" -ge "$KILL_PCT" ] && [ "$m" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi
 		if [ "$hot" -ge "$KILL_SECS" ]; then
 			set -- $(top_writer)
 			if [ "${1:-0}" -gt 1 ]; then
@@ -212,5 +427,6 @@ while :; do
 		fi
 	fi
 	[ -n "$ONCE" ] && exit 0
+	[ -n "$TICKS" ] && [ "$tick" -ge "$TICKS" ] && exit 0
 	nap
 done
