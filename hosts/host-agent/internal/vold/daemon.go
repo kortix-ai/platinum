@@ -198,6 +198,9 @@ type Daemon struct {
 	// behindS: format 2 commits acknowledged before their chunk write, and
 	// their unsaved bytes (chunkbehind.go).
 	behindS behindState
+	// stagedBytes: format 2 blocks the write-behind staged for an ack and
+	// no commit took yet (stagebehind.go).
+	stagedBytes atomic.Int64
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string
@@ -512,6 +515,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		// nothing of the old one writes to it.
 		old.baseWG.Wait()
 		old.superseded.Store(true)
+		old.releaseStaged(0, true)
 	}
 	dir := d.mountDir(spec.MountID, spec.Generation)
 	var m *Mount

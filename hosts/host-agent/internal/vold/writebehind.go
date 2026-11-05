@@ -27,7 +27,9 @@ import (
 // voids the record.
 //
 // It runs for mounts whose policy allows it (the control plane allows it for
-// every host with the capability). PT_VOL_WRITE_BEHIND=0 turns it off on a
+// every host with the capability). A format 2 mount whose saves go behind
+// the ack stages its idle blocks on L1 and the L2 instead of storing them
+// (stagebehind.go). PT_VOL_WRITE_BEHIND=0 turns it off on a
 // host, and PT_VOL_WB_VERIFY (a percent, default 1) recomposes that share of
 // reused blocks at commit and refuses a record that no longer matches.
 // TestWriteBehindFuzz is what keeps it on.
@@ -45,6 +47,8 @@ type wbRec struct {
 	base  Sha
 	epoch int
 	at    time.Time
+	// staged: the block was staged (pinned on L1 and the L2), not stored.
+	staged bool
 }
 
 type wbSeen struct {
@@ -59,6 +63,10 @@ type mountWB struct {
 	seen  map[int64]wbSeen
 	epoch int
 	busy  map[int64]bool
+	// pins are the staged shas (format 2), by sha; reserved the stagings
+	// under way.
+	pins     map[string]*stagePin
+	reserved int
 }
 
 type writeBehind struct {
@@ -69,6 +77,12 @@ type writeBehind struct {
 	idle      time.Duration
 
 	uploaded, reused, refused, torn atomic.Int64
+	// staged, overBound: format 2 blocks staged, and not staged for the
+	// unsaved bounds; seeds run, seedBusy while one runs, noSeed (tests)
+	// stages without seeding.
+	staged, overBound, seeds atomic.Int64
+	seedBusy                 atomic.Bool
+	noSeed                   bool
 }
 
 // writeBehindOn: PT_VOL_WRITE_BEHIND=0 turns the write-behind off.
@@ -104,7 +118,10 @@ func (w *writeBehind) loop() {
 			continue // a commit's own uploads come first
 		}
 		for _, m := range w.d.All() {
-			if m.st.ReadOnly || m.closed.Load() || !m.st.Policy.WriteBehind || m.st.Policy.Format >= FormatChunked {
+			if m.st.ReadOnly || m.closed.Load() {
+				continue
+			}
+			if !m.stageOK(m.st) && (!m.st.Policy.WriteBehind || m.st.Policy.Format >= FormatChunked) {
 				continue
 			}
 			w.scanGuarded(m)
@@ -139,8 +156,11 @@ func (w *writeBehind) scan(m *Mount) {
 	if len(dirty) < wbMinDirty {
 		return
 	}
+	if m.stageOK(m.st) && !m.stageRoom() {
+		return // nothing more is staged until a commit frees the bound
+	}
 	s := &m.wb
-	todo := w.idleBlocks(s, a, dirty, time.Now())
+	todo := w.idleBlocks(m, a, dirty, time.Now())
 	if len(todo) == 0 {
 		return
 	}
@@ -164,17 +184,28 @@ func (w *writeBehind) scan(m *Mount) {
 			}(blk)
 		}
 		wg.Wait()
+		if m.stageOK(m.st) {
+			w.seedStaged(m)
+		}
 	}()
 }
 
 // idleBlocks marks busy, and returns, the dirty blocks of a that no write
 // touched for w.idle. The lock is released by a defer, so a fault reading
 // the epoch cannot leave it held.
-func (w *writeBehind) idleBlocks(s *mountWB, a *epoch, dirty []int64, now time.Time) []int64 {
+func (w *writeBehind) idleBlocks(m *Mount, a *epoch, dirty []int64, now time.Time) []int64 {
+	s := &m.wb
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.epoch != a.id || s.recs == nil {
 		s.recs, s.seen, s.busy, s.epoch = map[int64]wbRec{}, map[int64]wbSeen{}, map[int64]bool{}, a.id
+		// What an earlier epoch staged and its commit did not take.
+		for key, p := range s.pins {
+			if p.epoch < a.id {
+				p.n = 1
+				m.unstageLocked(key)
+			}
+		}
 	}
 	var todo []int64
 	for _, blk := range dirty {
@@ -224,7 +255,17 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 		w.torn.Add(1)
 		return // written while composed: the next scan tries again
 	}
-	if !sha.IsZero() {
+	staged := false
+	if m.stageOK(m.st) {
+		if !sha.IsZero() && sha != base {
+			var over bool
+			if staged, over = w.stage(ctx, m, a.id, blk, base.IsZero(), sha, buf); over {
+				return // a later scan, once there is room
+			}
+			// Refused by L1 or the L2: recorded unstaged, so the commit
+			// still takes the sha (and pins the block at its ack).
+		}
+	} else if !sha.IsZero() {
 		var up bool
 		if fs, ok := m.d.cfg.Store.(freshPutter); ok {
 			_, up, err = fs.PutFresh(ctx, m.org(), buf)
@@ -239,10 +280,15 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 		}
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.epoch == a.id && s.recs != nil {
-		s.recs[blk] = wbRec{sha: sha, wseq: q, base: base, epoch: a.id, at: time.Now()}
+		if old, ok := s.recs[blk]; ok && old.staged {
+			m.unstageLocked(old.sha.String())
+		}
+		s.recs[blk] = wbRec{sha: sha, wseq: q, base: base, epoch: a.id, at: time.Now(), staged: staged}
+	} else if staged {
+		m.unstageLocked(sha.String()) // the epoch moved on meanwhile
 	}
-	s.mu.Unlock()
 }
 
 // wbReuse returns the stored sha of block blk of the frozen epoch e when the
@@ -271,7 +317,8 @@ func (m *Mount) wbReuse(ctx context.Context, e *epoch, base *ImageMap, blk int64
 	return r.sha, true
 }
 
-// wbForget drops the records of epochs up to id once they are committed.
+// wbForget drops the records of epochs up to id once they are committed,
+// and the pins of what they staged that the commit did not take.
 func (m *Mount) wbForget(id int) {
 	s := &m.wb
 	s.mu.Lock()
@@ -279,6 +326,7 @@ func (m *Mount) wbForget(id int) {
 		s.recs, s.seen, s.busy = nil, nil, nil
 	}
 	s.mu.Unlock()
+	m.releaseStaged(id, false)
 }
 
 var errWBMismatch = &CodedError{Code: "write_behind_mismatch", Msg: "a block stored behind the guest no longer matches its epoch"}

@@ -42,11 +42,35 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 	c.mu.Lock()
 	c.reqs = append(c.reqs, r)
 	c.mu.Unlock()
+	st := c.store
+	if st == nil {
+		st = c.st
+	}
+	// As cmd/host-agent's volChunker: seed recipes first, after their claims.
+	var prepared map[volimg.SHA]bool
+	if len(r.Prepared) > 0 {
+		raw := map[volimg.SHA][]byte{}
+		for _, s := range r.Blocks {
+			if b, ok := r.Prepared[s]; ok {
+				raw[volimg.SHA(s)] = b
+			}
+		}
+		var err error
+		if prepared, err = volimg.StorePreparedEncoded(ctx, st, r.Org, raw, 4); err != nil {
+			return ChunkedResult{}, err
+		}
+	}
 	shas := map[int64]volimg.SHA{}
 	var blocks []int64
 	for b, s := range r.Blocks {
+		if prepared[volimg.SHA(s)] {
+			continue
+		}
 		shas[b] = volimg.SHA(s)
 		blocks = append(blocks, b)
+	}
+	if len(blocks) == 0 {
+		return ChunkedResult{Recipes: len(prepared), Prepared: len(prepared)}, nil
 	}
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	var files []volimg.FileExtents
@@ -78,12 +102,8 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 	for _, p := range r.Prefetch {
 		prefetch = append(prefetch, volimg.SHA(p))
 	}
-	st := c.store
-	if st == nil {
-		st = c.st
-	}
 	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: st, Shas: shas, Known: known,
-		OnStored: onStored, Prefetch: prefetch,
+		OnStored: onStored, Prefetch: prefetch, Keep: r.Seed,
 		Plan: volimg.ChunkPlanIn{Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
@@ -103,8 +123,14 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 				}
 				return rec, err
 			}}})
-	out := ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
+	out := ChunkedResult{Recipes: res.Recipes + len(prepared), Prepared: len(prepared), RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
 		DedupChunks: res.DedupChunks, NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes}
+	if res.Kept != nil {
+		out.Seeded = map[int64][]byte{}
+		for blk, rec := range res.Kept {
+			out.Seeded[blk] = volimg.EncodeRecipe(rec)
+		}
+	}
 	return out, err
 }
 

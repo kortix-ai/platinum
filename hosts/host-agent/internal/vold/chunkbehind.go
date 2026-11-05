@@ -61,22 +61,34 @@ import (
 //   - Progress. A try that keeps failing, or runs out of its share of the L2
 //     pin (fastAckPinFor), stores the blocks whole from L1 (the format 1
 //     flush) instead, so a pending block always ends up in S3.
-//   - Bound. A mount holds at most behindMountMax unsaved bytes, the host
-//     behindHostMax. Past either, the commit takes the synchronous path: its
-//     ack waits for S3 as it did, and the jobs already behind go on.
+//   - Bound. The host's unsaved bytes are bounded by a share of its L1
+//     (behindBounds: what the pins may hold without starving the cache), a
+//     mount's by half of that. A commit takes what is left of both: the
+//     blocks within it go behind the ack, the rest (and any block L1 or the
+//     L2 refuses) are chunk-written before the ack, beside the index, as a
+//     synchronous commit's are. Past the bound the ack slows in proportion
+//     to what is over it, never all at once.
 //
-// Not stored behind: idle blocks of the active epoch. Format 1's
-// write-behind stores whole blocks early; for format 2 each would sit in S3
-// beside the recipe the commit writes for it (the sweep keeps a whole block
-// live while a map names it), so the mount's backlog above is the bound on
-// unsaved data and a commit's work overlaps the guest, not its idle blocks.
+// Idle blocks of the active epoch are never stored whole ahead of the
+// commit (format 1's write-behind does; for format 2 each would sit in S3
+// beside the recipe the commit writes for it). They are staged on L1 and
+// the L2 instead, and new data is chunked ahead by a seed whose recipes
+// only the commit stores (stagebehind.go).
 
 var (
-	// behindMountMax and behindHostMax bound the unsaved (acknowledged, not
-	// yet in S3 as recipes) bytes of a mount and of the host. Vars for tests
-	// and for PT_VOL_BEHIND_MOUNT_MB / PT_VOL_BEHIND_HOST_MB.
-	behindMountMax = envMB("PT_VOL_BEHIND_MOUNT_MB", 1<<30)
-	behindHostMax  = envMB("PT_VOL_BEHIND_HOST_MB", 4<<30)
+	// behindMountMax and behindHostMax, when set, fix the bound on the
+	// unsaved (acknowledged, not yet in S3 as recipes) bytes of a mount and
+	// of the host; 0 derives it from L1 (behindBounds). Vars for tests and
+	// for PT_VOL_BEHIND_MOUNT_MB / PT_VOL_BEHIND_HOST_MB.
+	behindMountMax = envMB("PT_VOL_BEHIND_MOUNT_MB", 0)
+	behindHostMax  = envMB("PT_VOL_BEHIND_HOST_MB", 0)
+	// behindL1Share is the part of L1's size limit the host's unsaved bytes
+	// may pin; behindHostFloor and behindHostCeil bound what it derives (the
+	// L2 pins the same bytes, for fastAckPinFor at most). An L1 without a
+	// limit gets the floor.
+	behindL1Share   int64 = 2
+	behindHostFloor int64 = 4 << 30
+	behindHostCeil  int64 = 32 << 30
 	// behindMaxBlocks: a commit changing more blocks than this takes the
 	// synchronous path (the control plane takes at most 65536 pending).
 	behindMaxBlocks = 16384
@@ -130,6 +142,9 @@ type behindJob struct {
 	// gate is the mount whose unsaved bytes the job counts in (nil after a
 	// restart).
 	gate *behindGate `json:"-"`
+	// Prepared are recipes seeds made of its blocks (stagebehind.go), kept
+	// in memory only: a restart plans those blocks again.
+	Prepared map[Sha][]byte `json:"-"`
 }
 
 func (j *behindJob) bytes() int64 { return int64(len(j.Blocks)) * BlockSize }
@@ -174,31 +189,99 @@ func (m *Mount) behindEligible(st mountState, chunked, packed bool) bool {
 	return chunked && !packed && st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
 }
 
-// behindAdmit reports whether a commit of n blocks may go behind: the mount
-// and the host stay under their bounds, and the commit is not too large.
-func (m *Mount) behindAdmit(n int) bool {
-	if n == 0 || n > behindMaxBlocks {
-		return false
+// behindBounds are the bounds on a mount's and the host's unsaved bytes:
+// fixed (behindMountMax, behindHostMax), else derived from L1's size limit,
+// which follows the data disk (deriveL1Max): half of it for the host, half
+// of the host's for a mount.
+func (d *Daemon) behindBounds() (mount, host int64) {
+	host = behindHostMax
+	if host <= 0 {
+		host = behindHostFloor
+		if mx := d.l1.Max(); mx > 0 {
+			host = min(max(mx/behindL1Share, behindHostFloor), behindHostCeil)
+		}
 	}
-	need := int64(n) * BlockSize
-	if g := m.behind.bytes.Load(); g > 0 && g+need > behindMountMax {
-		return false
+	mount = behindMountMax
+	if mount <= 0 {
+		mount = max(host/2, min(host, 1<<30))
 	}
+	return mount, host
+}
+
+// behindRoom is how many blocks a commit of this mount may still put
+// behind the ack: what is left under the mount's and the host's bounds, and
+// under behindMaxBlocks.
+func (m *Mount) behindRoom() int {
+	mountMax, hostMax := m.d.behindBounds()
 	s := &m.d.behindS
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bytes == 0 || s.bytes+need <= behindHostMax
+	host := s.bytes
+	s.mu.Unlock()
+	room := min(mountMax-m.behind.bytes.Load(), hostMax-host)
+	return int(max(min(room/BlockSize, int64(behindMaxBlocks)), 0))
 }
 
 // behindPlan is a commit's changed blocks, pinned on L1 and L2.
 type behindPlan struct {
-	blocks  []behindBlock
-	fa      *fastAckSet
-	done    chan struct{} // closed when the pin wave ended
-	err     error
-	handed  bool // the pins now belong to a job (or were released by a flush)
-	cancel  context.CancelFunc
-	started time.Time
+	blocks []behindBlock
+	fa     *fastAckSet
+	done   chan struct{} // closed when the pin wave ended
+	err    error
+	// refused are the blocks L1 or the L2 would not take (refusedErr the
+	// first reason): they are chunk-written before the ack instead.
+	mu         sync.Mutex
+	refused    map[string]bool
+	refusedErr error
+	handed     bool // the pins now belong to a job (or were released by a flush)
+	// prepared: recipes seeds made of staged blocks, for the job.
+	prepared map[Sha][]byte
+	cancel   context.CancelFunc
+	started  time.Time
+}
+
+// behindRefuseMax: once this many blocks were refused, and more refused
+// than pinned, the rest of the wave is not tried (an L2 that is down costs
+// each block its timeout).
+const behindRefuseMax = 8
+
+func (p *behindPlan) refuse(sha string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.refused == nil {
+		p.refused = map[string]bool{}
+	}
+	p.refused[sha] = true
+	if p.refusedErr == nil {
+		p.refusedErr = err
+	}
+}
+
+// giveUp reports whether the wave should stop asking L1 and the L2.
+func (p *behindPlan) giveUp() bool {
+	p.mu.Lock()
+	n := len(p.refused)
+	p.mu.Unlock()
+	if n < behindRefuseMax {
+		return false
+	}
+	shas, _, _ := p.fa.list()
+	return n > len(shas)
+}
+
+// pinned are the blocks the wave pinned, after it ended.
+func (p *behindPlan) pinned() []behindBlock {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.refused) == 0 {
+		return p.blocks
+	}
+	out := make([]behindBlock, 0, len(p.blocks)-len(p.refused))
+	for _, b := range p.blocks {
+		if !p.refused[b.Sha] {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // changedBlocks are the distinct non-zero blocks the commit stores, in block
@@ -223,16 +306,31 @@ func changedBlocks(base, next *ImageMap, dirty []int64) []behindBlock {
 }
 
 // startBehindPins makes the commit's changed blocks durable on L1 and the
-// L2, in parallel with the index build. The result is read at plan.done.
-func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, blocks []behindBlock) *behindPlan {
+// L2, in parallel with the index build. The result is read at plan.done:
+// err fails the wave (a block that cannot be composed), a block L1 or the
+// L2 refuses only leaves the wave (refused). Staged blocks (their node, by
+// sha) are pinned already: the wave takes their pins as they are.
+func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, blocks []behindBlock, staged map[string]string) *behindPlan {
 	ctx, cancel := context.WithCancel(ctx)
 	p := &behindPlan{blocks: blocks, fa: &fastAckSet{}, done: make(chan struct{}), cancel: cancel, started: time.Now()}
 	go func() {
 		defer close(p.done)
 		defer cancel()
 		org := m.org()
+		for _, b := range blocks {
+			if node, ok := staged[b.Sha]; ok {
+				p.fa.add(b.Sha, node)
+			}
+		}
 		p.err = m.parallel(ctx, len(blocks), func(i int, buf []byte) error {
 			b := blocks[i]
+			if _, ok := staged[b.Sha]; ok {
+				return nil
+			}
+			if p.giveUp() {
+				p.refuse(b.Sha, errBehindPin)
+				return nil
+			}
 			sha, err := ParseSha(b.Sha)
 			if err != nil {
 				return err
@@ -248,7 +346,8 @@ func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, b
 			}
 			node, ok := m.d.fastAckBlock(ctx, org, b.Sha, buf)
 			if !ok {
-				return errBehindPin
+				p.refuse(b.Sha, errBehindPin)
+				return nil
 			}
 			p.fa.add(b.Sha, node)
 			return nil
@@ -257,7 +356,7 @@ func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, b
 	return p
 }
 
-var errBehindPin = errors.New("vold: a block could not be made durable on L1 and the L2")
+var errBehindPin = errors.New("vold: L1 or the L2 refused the block")
 
 // release gives back every pin the wave took, after it ended.
 func (p *behindPlan) release(d *Daemon, org string) {
@@ -273,8 +372,8 @@ func (p *behindPlan) release(d *Daemon, org string) {
 // behindJobFor builds the job of a commit whose blocks are pinned. It runs
 // before the epoch merges down: the changed units come from its bitmap.
 func (m *Mount) behindJobFor(st mountState, e *epoch, ref CommitRef, p *behindPlan, files []FileExtents) *behindJob {
-	j := &behindJob{Org: m.org(), VolumeID: st.VolumeID, MountID: st.MountID, Ref: ref, Blocks: p.blocks,
-		L2: st.Policy.L2, Format: st.Policy.Format, QueuedAt: time.Now(), gate: &m.behind}
+	j := &behindJob{Org: m.org(), VolumeID: st.VolumeID, MountID: st.MountID, Ref: ref, Blocks: p.pinned(),
+		L2: st.Policy.L2, Format: st.Policy.Format, QueuedAt: time.Now(), gate: &m.behind, Prepared: p.prepared}
 	if ex := e.dirtyExtents(); len(ex) <= behindMaxExtents {
 		j.Dirty = ex
 	} else {
@@ -422,8 +521,8 @@ func (d *Daemon) runBehind(r *behindRun) {
 }
 
 func (d *Daemon) logBehind(j *behindJob, res ChunkedResult, t0 time.Time, note string) {
-	log.Printf("[vold] %s commit %s behind: blocks=%d recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B plan=%dms wait=%dms stored in %s, %s after the ack%s",
-		j.MountID, j.Ref.CommitID, len(j.Blocks), res.Recipes, res.RawBlocks, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.WaitedChunks,
+	log.Printf("[vold] %s commit %s behind: blocks=%d recipes=%d (seeded %d) whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B plan=%dms wait=%dms stored in %s, %s after the ack%s",
+		j.MountID, j.Ref.CommitID, len(j.Blocks), res.Recipes, res.Prepared, res.RawBlocks, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.WaitedChunks,
 		res.UploadedBytes, res.PlanMs, res.WaitMs, time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond), note)
 }
 
@@ -481,7 +580,7 @@ func (d *Daemon) behindWrite(j *behindJob) (ChunkedResult, error) {
 		var werr error
 		res, werr = d.cfg.Chunks.WriteChunked(d.format(hctx, FormatChunked), ChunkedReq{
 			Org: j.Org, VolumeID: j.VolumeID, CommitID: j.Ref.CommitID,
-			Image: v, Dirty: dirty, Blocks: blocks, Base: bases, Files: j.Files, ClaimBase: true,
+			Image: v, Dirty: dirty, Blocks: blocks, Base: bases, Files: j.Files, ClaimBase: true, Prepared: j.Prepared,
 		})
 		return werr
 	})

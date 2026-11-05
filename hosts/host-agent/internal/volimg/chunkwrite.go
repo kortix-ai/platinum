@@ -108,6 +108,12 @@ type ChunkedWrite struct {
 	// a hint: dropping one costs dedup, never data). Unset, the write waits
 	// for them itself before it returns.
 	Reported func(wait func() (catalogErrors int))
+	// Keep: the recipes are checked and returned (ChunkedResult.Kept), not
+	// stored. A write ahead of its commit (a seed) stores its chunks and
+	// reports them, and no block names them until a commit stores these
+	// recipes after claiming their packs (StorePrepared). A block whose
+	// recipe fails its check is left out.
+	Keep bool
 }
 
 // ChunkedResult describes one format 2 write.
@@ -131,6 +137,8 @@ type ChunkedResult struct {
 	// Placed (a whole-block plan): where each block whose recipe is one
 	// whole-block chunk is, by block (the locators' entries).
 	Placed map[int64]ChunkRef
+	// Kept (ChunkedWrite.Keep): the checked recipes, by block.
+	Kept map[int64]*Recipe
 }
 
 const (
@@ -1895,6 +1903,7 @@ func (cw *chunkWriter) writeRecipes() error {
 	var bytesUp int64
 	var raws, recs int
 	placed := map[int64]ChunkRef{}
+	kept := map[int64]*Recipe{}
 	g, gctx := newGroup(cw.ctx, int(cw.putWidth()))
 	for _, b := range blocks {
 		g.Go(func() error {
@@ -1914,6 +1923,16 @@ func (cw *chunkWriter) writeRecipes() error {
 			}
 			if err == nil {
 				err = cw.check(b, rec)
+			}
+			if err != nil && cw.w.Keep {
+				cw.w.Logf("block %d: %v; not kept", b.Blk, err)
+				return nil
+			}
+			if cw.w.Keep {
+				mu.Lock()
+				kept[b.Blk] = rec
+				mu.Unlock()
+				return nil
 			}
 			if err != nil {
 				// Never a wrong recipe: the block goes up whole instead.
@@ -1950,6 +1969,9 @@ func (cw *chunkWriter) writeRecipes() error {
 	err := g.Wait()
 	if cw.w.Plan.Whole {
 		cw.res.Placed = placed
+	}
+	if cw.w.Keep {
+		cw.res.Kept = kept
 	}
 	cw.res.Recipes, cw.res.RawBlocks = recs, raws
 	cw.res.UploadedBytes += bytesUp
@@ -2059,4 +2081,73 @@ func (cw *chunkWriter) spanSource(c PlanChunk, s PlanSpan, base int64) (got []by
 		got = append(got, b...)
 	}
 	return got, false, nil
+}
+
+// StorePrepared stores recipes a seed write kept (ChunkedWrite.Keep), by
+// block sha, for a commit that names those blocks. Each recipe's packs are
+// claimed first, as a writer claims any pack it reuses: the claim is the
+// sweep's fence, and a pack stored ahead of the commit is referenced by
+// nothing until this recipe lands. A recipe with a pack that cannot be
+// claimed (gone: the seed was older than the sweep's window) is not stored,
+// and is not in the result: the caller writes that block itself.
+func StorePrepared(ctx context.Context, st ChunkStore, org string, recs map[SHA]*Recipe, width int) (map[SHA]bool, error) {
+	packs := map[SHA]bool{}
+	for _, r := range recs {
+		for _, p := range r.Packs() {
+			packs[p] = true
+		}
+	}
+	var mu sync.Mutex
+	claimed := make(map[SHA]bool, len(packs))
+	g, gctx := newGroup(ctx, width)
+	for p := range packs {
+		g.Go(func() error {
+			if err := st.ClaimPack(gctx, org, p); err != nil {
+				if errors.Is(err, ErrNotFound) {
+					return nil
+				}
+				return fmt.Errorf("claim pack %s: %w", p, err)
+			}
+			mu.Lock()
+			claimed[p] = true
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	stored := make(map[SHA]bool, len(recs))
+	g, gctx = newGroup(ctx, width)
+	for sha, r := range recs {
+		ok := true
+		for _, p := range r.Packs() {
+			ok = ok && claimed[p]
+		}
+		if !ok {
+			continue
+		}
+		g.Go(func() error {
+			if err := st.PutRecipe(gctx, org, sha.String(), r); err != nil {
+				return fmt.Errorf("put recipe %s: %w", sha, err)
+			}
+			mu.Lock()
+			stored[sha] = true
+			mu.Unlock()
+			return nil
+		})
+	}
+	return stored, g.Wait()
+}
+
+// StorePreparedEncoded is StorePrepared over encoded recipes (EncodeRecipe);
+// one that does not decode is left to the caller.
+func StorePreparedEncoded(ctx context.Context, st ChunkStore, org string, raw map[SHA][]byte, width int) (map[SHA]bool, error) {
+	recs := make(map[SHA]*Recipe, len(raw))
+	for sha, b := range raw {
+		if r, err := DecodeRecipe(b); err == nil {
+			recs[sha] = r
+		}
+	}
+	return StorePrepared(ctx, st, org, recs, width)
 }

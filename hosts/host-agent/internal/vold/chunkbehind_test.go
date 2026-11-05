@@ -17,12 +17,12 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// behindHoldChunker is a chunk writer whose write of one commit waits for the
-// test (hold names the commit), and which can be made to fail.
+// behindHoldChunker is a chunk writer whose behind writes of the commits hold names
+// wait for the test, and which can be made to fail.
 type behindHoldChunker struct {
 	testChunker
 	mu      sync.Mutex
-	holdID  string
+	holdIDs map[string]bool
 	release chan struct{}
 	failAll atomic.Bool
 	calls   atomic.Int32
@@ -31,7 +31,7 @@ type behindHoldChunker struct {
 func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
 	c.calls.Add(1)
 	c.mu.Lock()
-	hold, rel := c.holdID == r.CommitID, c.release
+	hold, rel := c.holdIDs[r.CommitID] && r.ClaimBase, c.release // the behind write only
 	c.mu.Unlock()
 	if hold {
 		select {
@@ -48,7 +48,10 @@ func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (Chu
 
 func (c *behindHoldChunker) hold(id string) {
 	c.mu.Lock()
-	c.holdID, c.release = id, make(chan struct{})
+	if c.release == nil {
+		c.release, c.holdIDs = make(chan struct{}), map[string]bool{}
+	}
+	c.holdIDs[id] = true
 	c.mu.Unlock()
 }
 
@@ -57,8 +60,7 @@ func (c *behindHoldChunker) letGo() {
 	defer c.mu.Unlock()
 	if c.release != nil {
 		close(c.release)
-		c.release = nil
-		c.holdID = ""
+		c.release, c.holdIDs = nil, nil
 	}
 }
 
@@ -427,8 +429,10 @@ func TestBehindFailingChunkWriteStoresWhole(t *testing.T) {
 	}
 }
 
-// A mount over its bound of unsaved bytes commits the old way: the ack waits
-// for the recipes. The jobs already behind go on, and the bound frees up.
+// A commit that would take a mount over its bound of unsaved bytes puts
+// what fits behind the ack and stores the rest before it. Past the bound
+// it commits the old way: the ack waits for the recipes. The jobs already
+// behind go on, and the bound frees up.
 func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	const size = 16 * BlockSize
 	ctx := context.Background()
@@ -449,21 +453,33 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if len(r.cp.reqs[0].PendingBlocks) != 3 || m.behind.bytes.Load() != 3*BlockSize {
 		t.Fatalf("first commit: %d pending, mount %d", len(r.cp.reqs[0].PendingBlocks), m.behind.bytes.Load())
 	}
-	// Three more blocks would make 6 > 4: this commit stores before it acks.
+	// Three more blocks would make 6 > 4: one goes behind, two are stored
+	// before the ack.
 	if err := m.writeAt(ctx, behindTextBytes(rng, 3*BlockSize), 8*BlockSize); err != nil {
 		t.Fatal(err)
 	}
 	e2 := takeEpoch(t, m)
+	r.ch.hold(e2.commitID)
 	if _, err := m.commitEpoch(ctx, e2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.cp.reqs[1].PendingBlocks) != 0 {
-		t.Fatalf("second commit went behind with %d pending", len(r.cp.reqs[1].PendingBlocks))
+	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.Blocks[8].String() || m.behind.bytes.Load() != 4*BlockSize {
+		t.Fatalf("second commit: pending %v, mount %d", p, m.behind.bytes.Load())
 	}
-	for blk := int64(8); blk < 11; blk++ {
+	for blk := int64(9); blk < 11; blk++ {
 		if !r.hasRecipe(m.ls.Load().base.Blocks[blk].String()) {
 			t.Fatalf("block %d has no recipe at the ack of a commit over the bound", blk)
 		}
+	}
+	// At the bound: the next commit stores everything before its ack.
+	if err := m.writeAt(ctx, behindTextBytes(rng, BlockSize), 12*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.Blocks[12].String()) {
+		t.Fatalf("a commit at the bound went behind with %d pending", len(r.cp.reqs[2].PendingBlocks))
 	}
 	r.ch.letGo()
 	r.waitIdle(t)
@@ -477,8 +493,8 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.cp.reqs[2].PendingBlocks) != 1 {
-		t.Fatalf("third commit pending %d", len(r.cp.reqs[2].PendingBlocks))
+	if len(r.cp.reqs[3].PendingBlocks) != 1 {
+		t.Fatalf("fourth commit pending %d", len(r.cp.reqs[3].PendingBlocks))
 	}
 	r.waitIdle(t)
 }

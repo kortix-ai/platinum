@@ -2000,7 +2000,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}()
 	}
 	cerr := m.parallel(ctx, len(dirty), func(i int, buf []byte) error {
-		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && !chunked {
+		// A format 2 commit going behind the ack takes what the write-behind
+		// staged (stagebehind.go): the block is on L1, and its pins are the
+		// ack's below.
+		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && (!chunked || behindOK) {
 			newMap.Blocks[dirty[i]] = sha
 			reused[i] = true
 			nReused.Add(1)
@@ -2028,14 +2031,28 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	var behind *behindPlan
 	if behindOK {
-		if blocks := changedBlocks(base, newMap, dirty); m.behindAdmit(len(blocks)) {
-			behind = m.startBehindPins(upCtx, e, base, blocks)
-			// Pins not handed to a job (a failed try, a refused block) go back.
-			defer func() {
-				if !behind.handed {
-					behind.release(m.d, org)
-				}
-			}()
+		// What fits under the unsaved bounds goes behind the ack; the rest
+		// is chunk-written before it (below).
+		if blocks := changedBlocks(base, newMap, dirty); len(blocks) > 0 {
+			m.stagedFirst(blocks)
+			if room := m.behindRoom(); room < len(blocks) {
+				mountMax, hostMax := m.d.behindBounds()
+				_, hostBytes := m.d.BehindBacklog()
+				log.Printf("[vold] %s commit %s: %d of %d changed blocks go behind the ack (unsaved: mount %d of %d MiB, host %d of %d MiB); the rest are stored before it",
+					m.key(), e.commitID, room, len(blocks), m.behind.bytes.Load()>>20, mountMax>>20, hostBytes>>20, hostMax>>20)
+				blocks = blocks[:room]
+			}
+			if len(blocks) > 0 {
+				nodes, recipes := m.takeStaged(blocks)
+				behind = m.startBehindPins(upCtx, e, base, blocks, nodes)
+				behind.prepared = recipes
+				// Pins not handed to a job (a failed try) go back.
+				defer func() {
+					if !behind.handed {
+						behind.release(m.d, org)
+					}
+				}()
+			}
 		}
 	}
 	dirtySegs := map[int]bool{}
@@ -2182,21 +2199,42 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	defer awaitReports()
 	enterStage(ctx, "upload")
-	// The pins the index build overlapped with: with every changed block
-	// durable on L1 and the L2 the chunk write goes behind the ack; a block
-	// that could not be pinned keeps the commit synchronous.
+	// The pins the index build overlapped with: the blocks durable on L1
+	// and the L2 are chunk-written behind the ack; the others (over the
+	// unsaved bounds, or refused by L1 or the L2) before it, here.
 	useBehind := false
+	wdirty := dirty
 	if behind != nil && idxErr == nil {
 		<-behind.done
-		if behind.err == nil {
+		pinned := behind.pinned()
+		if behind.err == nil && len(pinned) > 0 {
 			useBehind = true
+			if n := len(behind.blocks) - len(pinned); n > 0 {
+				log.Printf("[vold] %s commit %s: L1 or the L2 refused %d of %d blocks (%v); they are stored before the ack", m.key(), e.commitID, n, len(behind.blocks), behind.refusedErr)
+			}
+			in := make(map[Sha]bool, len(pinned))
+			for _, b := range pinned {
+				if sha, err := ParseSha(b.Sha); err == nil {
+					in[sha] = true
+				}
+			}
+			wdirty = nil
+			for _, blk := range dirty {
+				if !in[newMap.Blocks[blk]] {
+					wdirty = append(wdirty, blk)
+				}
+			}
 		} else {
-			log.Printf("[vold] %s commit %s: %d blocks not acknowledged on L1 and the L2 (%v); storing them before the ack", m.key(), e.commitID, len(behind.blocks), behind.err)
+			why := behind.err
+			if why == nil {
+				why = behind.refusedErr
+			}
+			log.Printf("[vold] %s commit %s: %d blocks could not be pinned on L1 and the L2 (%v); storing them before the ack", m.key(), e.commitID, len(behind.blocks), why)
 			behind.release(m.d, org)
 			behind.handed = true
 		}
 	}
-	if chunked && idxErr == nil && !useBehind {
+	if chunked && idxErr == nil && len(wdirty) > 0 {
 		enterStage(ctx, "chunks")
 		// Beside the map and index uploads: the commit is invisible until
 		// the head CAS, so their order is free. The writer takes the files
@@ -2216,7 +2254,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 					errs <- fmt.Errorf("chunked blocks: panic: %v", p)
 				}
 			}()
-			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files, packed, func(wait func() int) { reportsWait = wait })
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, wdirty, files, packed, func(wait func() int) { reportsWait = wait })
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
 			} else if packed {
@@ -2229,7 +2267,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 			errs <- err
 		}(idx.Files)
-		idx.Files = nil
+		if !useBehind {
+			idx.Files = nil // the behind job keeps them otherwise
+		}
 	}
 	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
@@ -2426,8 +2466,8 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if useBehind {
 		// Stored behind the ack: counted whole, as a format 1 fast ack counts
 		// its blocks (an upper bound; the chunk write stores less).
-		stats.UploadedBlocks = len(behind.blocks)
-		stats.UploadedBytes = int64(len(behind.blocks)) * BlockSize
+		stats.UploadedBlocks += len(bjob.Blocks)
+		stats.UploadedBytes += int64(len(bjob.Blocks)) * BlockSize
 	}
 	stats.DurationMs = time.Since(t0).Milliseconds()
 	stats.RemovedCopies = idx.Removed
@@ -4683,6 +4723,7 @@ func (d *Daemon) retire(m *Mount) bool {
 }
 
 func (d *Daemon) retireOnce(m *Mount) {
+	m.releaseStaged(0, true)
 	m.lsMu.Lock()
 	cur := m.ls.Load()
 	m.publish(&layerSet{base: cur.base})

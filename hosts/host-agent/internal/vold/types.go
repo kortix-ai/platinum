@@ -976,6 +976,14 @@ type ChunkedReq struct {
 	// catalog errors. Bounded once the write's context is done. Unset, the
 	// write waits itself.
 	Reported func(wait func() (catalogErrors int))
+	// Seed: a write ahead of any commit (stagebehind.go). Its chunks are
+	// stored and reported; its recipes are checked and handed back
+	// (ChunkedResult.Seeded), never stored, so no block names a chunk of it.
+	Seed bool
+	// Prepared are recipes a seed handed back, by block sha: the writer
+	// stores each after claiming its packs, and plans only the blocks it
+	// could not store that way.
+	Prepared map[Sha][]byte
 }
 
 // ChunkedResult describes a format 2 write.
@@ -986,6 +994,10 @@ type ChunkedResult struct {
 	PlanMs, WaitMs                                      int64
 	// Placed (Whole): each block stored as one whole-block chunk, by block.
 	Placed map[int64]ChunkRef
+	// Seeded (Seed): each checked recipe, encoded, by block.
+	Seeded map[int64][]byte
+	// Prepared: the blocks stored from ChunkedReq.Prepared.
+	Prepared int
 }
 
 // ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).
