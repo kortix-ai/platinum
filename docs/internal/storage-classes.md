@@ -246,7 +246,7 @@ scan would do.
 - **After `git worktree add` and `git clone`:** the git wrapper calls `ptxp
   git-placed`, so the new checkout's folders are mounted before its first
   install writes anything.
-- **Every 60 s (scan):** finds new candidates, moves existing ones (at most 2
+- **Every 60 s while there is work, else every 10 min (scan):** finds new candidates, moves existing ones (at most 2
   per scan), frees the placements of worktrees that are gone, and reinstalls
   one dependency tree when it is due.
 

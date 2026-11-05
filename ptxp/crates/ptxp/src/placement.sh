@@ -102,6 +102,15 @@ busy_now() {
 deps_fs() {
   mounted "$DEPS" && return 0
   mkdir -p "$SCR/.pt" "$DEPS"
+  # A box from an image before xfsprogs: installed once per boot, in the
+  # background of nothing (a minute at most); without it the plain folder.
+  if ! command -v mkfs.xfs >/dev/null 2>&1 && [ "${PTXP_PLACE_NO_XFS:-0}" != 1 ] && [ "$MODE" != ensure ] &&
+     command -v apt-get >/dev/null 2>&1 && [ ! -e /run/pt/xfsprogs-tried ]; then
+    mkdir -p /run/pt; : > /run/pt/xfsprogs-tried
+    DEBIAN_FRONTEND=noninteractive timeout 300 apt-get install -y -q xfsprogs >/dev/null 2>&1 ||
+      { DEBIAN_FRONTEND=noninteractive timeout 300 apt-get update -q >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive timeout 300 apt-get install -y -q xfsprogs >/dev/null 2>&1; }
+    command -v mkfs.xfs >/dev/null 2>&1 && emit installed xfsprogs "for the deps filesystem"
+  fi
   if [ "${PTXP_PLACE_NO_XFS:-0}" != 1 ] && command -v mkfs.xfs >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1 &&
      { grep -qw xfs /proc/filesystems 2>/dev/null || modprobe xfs 2>/dev/null; }; then
     size=$(df -B1 --output=size "$SCR" 2>/dev/null | tail -n 1 | tr -d ' ')
@@ -252,11 +261,18 @@ place() {
   [ "$MIGRATE" = 1 ] || { emit keep "$p" "moving existing folders is off on this box"; return; }
   [ "$(moved_n)" -lt "$MAX_MIGRATE" ] || { emit pending "$p" "moved by a later scan"; return; }
   busy && { emit pending "$p" "a package manager or build is running"; return; }
+  # A move abandoned (written during its copy, or it failed) waits 30 min:
+  # a folder something keeps writing is never copied over and over.
+  bo=$SCR/.pt/backoff/$(printf '%s' "$p" | sha1sum | cut -c1-12)
+  if [ -n "$(find "$bo" -mmin -30 2>/dev/null)" ]; then emit pending "$p" "tried less than 30 min ago"; return; fi
   if [ -n "$(find "$p" -newermt '-120 seconds' -print -quit 2>/dev/null)" ]; then emit pending "$p" "written in the last 2 minutes"; return; fi
+  need=$(du -sk "$p" 2>/dev/null | cut -f1); free=$(df -k --output=avail "$DEPS" 2>/dev/null | tail -n 1 | tr -d ' ')
+  if [ "${free:-0}" -lt $(( ${need:-0} * 12 / 10 + 1048576 )) ]; then emit pending "$p" "the scratch disk has no room for it ($(( ${need:-0} / 1024 )) MB)"; mkdir -p "${bo%/*}"; : > "$bo"; return; fi
   stamp=$SCR/.pt/stamp.$$; : > "$stamp"
   rm -rf "$tgt"; mkdir_user "$tgt"
-  if ! cp -a --reflink=auto "$p/." "$tgt/" 2>/dev/null; then rm -rf "$tgt"; rm -f "$stamp"; emit failed "$p" "copy to the deps filesystem failed"; return; fi
-  if [ -n "$(find "$p" -newer "$stamp" -print -quit 2>/dev/null)" ]; then rm -rf "$tgt"; rm -f "$stamp"; emit pending "$p" "written during the copy"; return; fi
+  mkdir -p "${bo%/*}"
+  if ! cp -a --reflink=auto "$p/." "$tgt/" 2>/dev/null; then rm -rf "$tgt"; rm -f "$stamp"; : > "$bo"; emit failed "$p" "copy to the deps filesystem failed"; return; fi
+  if [ -n "$(find "$p" -newer "$stamp" -print -quit 2>/dev/null)" ]; then rm -rf "$tgt"; rm -f "$stamp"; : > "$bo"; emit pending "$p" "written during the copy"; return; fi
   rm -f "$stamp"
   mkdir -p "$TRASH"; t=$TRASH/$(date +%s)-$(printf '%s' "$p" | sha1sum | cut -c1-8)
   mv "$p" "$t" || { rm -rf "$tgt"; emit failed "$p" "could not move it aside"; return; }

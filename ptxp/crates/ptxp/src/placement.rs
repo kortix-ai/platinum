@@ -42,8 +42,11 @@ pub const MARKER: &str = "/etc/pt-experience/placement";
 pub const EXISTING_BOXES: bool = false;
 /// The last scan's lines, for `ptxp work placement` and the box context.
 pub const LAST: &str = "/run/pt/placement.txt";
-/// How often the agent scans.
+/// How often the agent scans while there is work (folders moving or waiting).
 pub const SCAN_EVERY: Duration = Duration::from_secs(60);
+/// How often otherwise: a scan walks every worktree's source tree (main2: 57
+/// of them), and new checkouts are placed by the git wrapper at once.
+pub const SCAN_IDLE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -178,18 +181,27 @@ pub fn summary(lines: &[Line]) -> Option<String> {
     Some(parts.join(", "))
 }
 
-/// The agent's loop: a scan at start and every [`SCAN_EVERY`].
+/// Whether the next scan comes soon: something moved, waits or came back.
+pub fn busy_scan(lines: &[Line]) -> bool {
+    lines.iter().any(|l| matches!(l.action.as_str(), "moved" | "pending" | "placed" | "rehydrated" | "failed" | "remade" | "made"))
+}
+
+/// The agent's loop: a scan at start, then every [`SCAN_EVERY`] while there
+/// is work and every [`SCAN_IDLE`] when there is none.
 pub async fn keep_placed() {
-    let mut tick = tokio::time::interval(SCAN_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wait = Duration::ZERO;
     loop {
-        tick.tick().await;
+        tokio::time::sleep(wait).await;
+        wait = SCAN_EVERY;
         if !Path::new(spec::SCRATCH).is_dir() || !enabled() {
             continue;
         }
         let r = tokio::time::timeout(Duration::from_secs(3700), tokio::task::spawn_blocking(|| run(Mode::Scan, None))).await;
         match r {
             Ok(Ok(Ok(lines))) => {
+                if !busy_scan(&lines) {
+                    wait = SCAN_IDLE;
+                }
                 let text: String = lines.iter().map(|l| format!("{}\t{}\t{}\n", l.action, l.path, l.detail)).collect();
                 let _ = std::fs::create_dir_all("/run/pt");
                 let _ = std::fs::write(LAST, &text);
@@ -409,6 +421,12 @@ mod tests {
         assert_eq!(l[0], Line { action: "moved".into(), path: "/work/a/node_modules".into(), detail: "node_modules, 10 KB".into() });
         assert_eq!(summary(&l).unwrap(), "moved 1 rebuildable folder off the saved disk, 1 on the scratch disk, 1 waiting (a build or install is running)");
         assert_eq!(summary(&parse("place\tkeep\t/work/x\tnot ignored\n")), None);
+    }
+
+    #[test]
+    fn scans_come_soon_only_while_there_is_work() {
+        assert!(busy_scan(&parse("place\tpending\t/work/a/node_modules\ta build\n")));
+        assert!(!busy_scan(&parse("place\tkeep\t/work/a/dist\tnot ignored\nplace\tmounted\t/work/a/node_modules\tnode_modules\n")));
     }
 
     #[test]
