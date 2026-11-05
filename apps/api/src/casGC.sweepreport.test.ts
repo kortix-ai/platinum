@@ -205,6 +205,27 @@ describe('the report a run leaves', () => {
     expect(reportWrites).toBe(1);
   });
 
+  // A row some other version wrote. Built on, it could throw on every run and
+  // never be replaced: a stuck report and no alarm.
+  test('a row this code did not write is replaced, not built on', async () => {
+    reportRow = { behindAlertAt: 7, passCompletedAt: new Date(Date.now() - 30 * DAY).toISOString() };
+    stopAfterLists = 80; // an open pass, or the behind check never reads the row
+    const r = await casGC.runCasChunkGc({ dryRun: false });
+    expect(r.ran).toBe(true);
+    expect(reportRow.v).toBe(1);
+    expect(reportRow.behindAlertAt).toBeNull();
+  });
+
+  // The report is a side effect: a sweep that finished must not become a failed
+  // unit and a page because of it, whatever is wrong with the row.
+  test('a report that cannot be built costs the run nothing', async () => {
+    reportRow = { v: 1, behindAlertAt: 7, passStartedAt: new Date(Date.now() - 30 * DAY).toISOString(), finishedAt: new Date(Date.now() - DAY).toISOString() };
+    stopAfterLists = 80;
+    const r = await casGC.runCasChunkGc({ dryRun: false });
+    expect(r.ran).toBe(true);
+    expect(r.freed).toBeGreaterThan(0);
+  });
+
   test('a dry run is not a run: no report, and no read of one', async () => {
     await casGC.runCasChunkGc({ dryRun: true });
     expect(reportWrites).toBe(0);

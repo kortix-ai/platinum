@@ -7,10 +7,10 @@ Description=Fire the Platinum CAS chunk GC tick hourly; the 04:00 UTC firing is 
 # 4), with the jitter it applied. Every other firing exits at once unless
 # storage.cas_sweep_catchup is on and a pass is part way.
 #
-# Unit=, not the sweep itself. A oneshot that outlives the calendar interval is
-# re-fired the moment it ends on systemd < 257 (no DeferReactivation=), and the
-# tick's short run is what keeps the hour boundaries meaningful around a 12 h
-# sweep. The tick's start of the sweep is a no-op while one runs.
+# Unit=, not the sweep itself. By default systemd re-fires a timer the moment a
+# unit that outlived its interval ends, and DeferReactivation= needs systemd 258
+# where the control planes run 249 and 255. Firing the short tick instead keeps
+# this on the hour through a 12 h sweep.
 #
 # Persistent=false: a missed night is simply the next night — the sweep resumes
 # from its cursor.

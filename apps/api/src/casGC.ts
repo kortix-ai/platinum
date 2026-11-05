@@ -1766,19 +1766,23 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   // Set only for a real sweep. A dry run classifies without moving anything and
   // holds no lease, so cp-swap would not refuse a swap during one either.
   if (!opts.dryRun) sweepActive = true;
+  // A side effect of the run, never a part of it: a sweep that finished must not
+  // become a failed unit and a page because its report could not be built.
+  const report = (r: Partial<CasGcResult> & { ran: boolean }) => reportSweepRun(t0, r)
+    .catch((e: any) => console.warn(`[cas-gc-s3] could not report this run: ${e?.message ?? e}`));
   try {
     let res: CasGcResult;
     try {
       res = await runCasChunkGcInner(opts, t0, leaseGuard);
     } catch (e: any) {
-      if (!opts.dryRun) await reportSweepRun(t0, { ran: false, reason: `run threw: ${e?.message ?? e}` });
+      if (!opts.dryRun) await report({ ran: false, reason: `run threw: ${e?.message ?? e}` });
       throw e;
     }
     // Dry runs classify without moving anything and are operator-triggered, so
     // they are not evidence about the nightly sweep's health either way.
     if (!opts.dryRun) {
       memAbort = memAbortPolicy(memAbort.streak, res);
-      await reportSweepRun(t0, res);
+      await report(res);
     }
     return res;
   } finally {
@@ -1819,6 +1823,9 @@ async function reportSweepRun(startedAtMs: number, res: Partial<CasGcResult> & {
   let prev: SweepReport | null = null;
   try {
     prev = await readSweepReport();
+    // A row this code did not write starts a fresh report. Building on it could
+    // throw on every run, and the row would then never be replaced.
+    if (prev?.v !== 1) prev = null;
   } catch (e: any) {
     console.warn(`[cas-gc-s3] could not read the last sweep report (this one starts fresh): ${e?.message ?? e}`);
   }
