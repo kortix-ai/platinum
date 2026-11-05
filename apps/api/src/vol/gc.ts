@@ -30,6 +30,7 @@ import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw, recipeRefsRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
+import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, subimageDerives, syncSubimageServed } from './mounts';
@@ -1171,6 +1172,14 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.paused = true;
       res.ran = true;
       return res;
+    }
+    if (!opts.dryRun && !opts.detached) {
+      // Recipe bundles are a read accelerator derived from the recipes, never
+      // listed or reached by the sweep above: dropped by age here. Best effort,
+      // after the sweep, and never part of its result.
+      await reapRecipeBundles(volBundleReapIO(s3), `${orgPrefix(s3.cfg, org)}rbundles/`, now)
+        .then((r) => { if (r.deleted) console.log(`[vol-gc] sweep ${org}: ${r.deleted} of ${r.listed} recipe bundles dropped by age`); })
+        .catch((e: any) => console.warn(`[vol-gc] sweep ${org}: recipe bundles not reaped: ${e?.message ?? e}`));
     }
     if (!opts.dryRun && !opts.detached && (out.heads || out.census)) {
       // A figure for the status page only: written before the bill (a bill

@@ -104,6 +104,11 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 		return nil, err
 	}
 	f, _ := cs.(recipeForgetter)
+	if p, ok := cs.(recipePrimer); ok {
+		// A recipe out of a bundle is a hint like one out of a cache: it
+		// reads without restoring packs, and is dropped if it fails.
+		p.PrimeRecipe(ctx, org, sha)
+	}
 	_, cached := recipeCache.get(recipeKey(org, sha))
 	cached = cached || (f != nil && f.HasRecipe(org, sha))
 	if !cached {
@@ -116,6 +121,10 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 		recipeCache.del(recipeKey(org, sha))
 		if f != nil {
 			f.ForgetRecipe(org, sha)
+		}
+		if d, ok := cs.(recipeDistruster); ok {
+			// ...or one a bundle gave: the next read is of recipes/<sha>.
+			d.DistrustRecipe(org, sha)
 		}
 		buf, err = assembleOnce(ctx, cs, org, sha, want)
 	}
@@ -184,6 +193,15 @@ func (s *S3Store) GetRecipe(ctx context.Context, org, sha string) (*Recipe, erro
 			}
 			rd.del(k)
 		}
+	}
+	if rec, _ := s.recipeFromBundle(ctx, org, sha, want); rec != nil {
+		mu := s.stripe(k)
+		mu.Lock()
+		if _, held := recipeCache.get(k); !held {
+			recipeCache.put(k, rec)
+		}
+		mu.Unlock()
+		return rec, nil
 	}
 	rec, err := s.loadRecipe(ctx, org, sha, want, true)
 	if err != nil {
@@ -271,6 +289,12 @@ func (s *S3Store) PutRecipe(ctx context.Context, org, sha string, rec *Recipe) e
 	}
 	if err := s.put(ctx, s.key(ObjectKey(org, KindRecipes, sha)), blob); err != nil {
 		return err
+	}
+	if want, err := ParseSHA(sha); err == nil {
+		// The bundles that hold an older recipe of this block are outdated
+		// until a bundle with this one is written (PutRecipeBundles).
+		s.bundles.distrustRecipe(org, want)
+		s.bundles.noteRecent(org, want, blob)
 	}
 	mu := s.stripe(k)
 	mu.Lock()

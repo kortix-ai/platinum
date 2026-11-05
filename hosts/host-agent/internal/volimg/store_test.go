@@ -28,8 +28,9 @@ type fakeS3 struct {
 	objs   map[string][]byte
 	mod    map[string]time.Time
 	copies atomic.Int64
-	// recipeGets counts GETs of recipe objects.
+	// recipeGets counts GETs of recipe objects, bundleGets of recipe bundles.
 	recipeGets atomic.Int64
+	bundleGets atomic.Int64
 	// stallGets holds this many GETs open without a byte, like a bucket
 	// stall, until the client gives up.
 	stallGets atomic.Int64
@@ -48,6 +49,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := parts[1]
 	if r.Method == http.MethodGet && strings.Contains(key, "/recipes/") {
 		f.recipeGets.Add(1)
+	}
+	if r.Method == http.MethodGet && strings.Contains(key, "/rbundles/") {
+		f.bundleGets.Add(1)
 	}
 	if r.Method == http.MethodGet && f.stallGets.Add(-1) >= 0 {
 		<-r.Context().Done()
