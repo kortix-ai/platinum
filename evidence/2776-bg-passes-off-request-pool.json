@@ -11,7 +11,7 @@
    "before": 72,
    "n": 72,
    "where": "prod",
-   "window": "2026-11-04T01:40Z/2026-11-05T01:40Z",
+   "window": "2026-11-04T01:25Z/2026-11-05T01:25Z",
    "source": "[db.background.slow] lines for 'SELECT t.id, t.manifest_s3_key, t.manifest_s3_bucket, t.region FROM templates t': p50 1,848 ms, max 7,909 ms"
   },
   {
@@ -20,7 +20,7 @@
    "before": 36,
    "n": 36,
    "where": "prod",
-   "window": "2026-11-04T01:40Z/2026-11-05T01:40Z",
+   "window": "2026-11-04T01:25Z/2026-11-05T01:25Z",
    "source": "[db.background.slow] lines for 'DELETE FROM templates t WHERE t.state = 'deprecated'': p50 1,607 ms, max 6,440 ms; 2,009 deprecated templates, all referenced, 0 deleted; [db.silent] 00:26 caught the backend itself 6,090 ms into a pass in IO/DataFileRead with 7-8 user reads hedged behind it"
   },
   {
@@ -29,7 +29,7 @@
    "before": 8722,
    "n": 1,
    "where": "prod",
-   "window": "2026-11-05T01:50Z",
+   "window": "2026-11-05T01:30Z/2026-11-05T01:40Z",
    "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the statement caught in pg_stat_activity, custom and generic plan: 11-20 ms, shared hit=8,719-8,722, 5 rows (us-east templates EU cannot copy)"
   },
   {
@@ -38,7 +38,7 @@
    "before": 162,
    "n": 1,
    "where": "prod",
-   "window": "2026-11-05T01:45Z",
+   "window": "2026-11-05T01:20Z/2026-11-05T01:30Z",
    "source": "read-only EXPLAIN (ANALYZE, BUFFERS): nested loop anti join, 2,009 index-only probes of sbx_template_id_idx, shared hit=6,340 read=254, 0 rows"
   }
  ],
