@@ -167,3 +167,28 @@ dbTest('a failed-start onto a tombstone releases no capacity', async () => {
   const [sbx] = await pg!`SELECT state FROM sandboxes WHERE id = ${sandboxId}`;
   expect(sbx.state).toBe('deleted');
 });
+
+dbTest("a template.snapshot completion tombstones its own builder, and only its own", async () => {
+  // The seed-baker's builder is consumed by its snapshot: host-agent main.go
+  // `case "template.snapshot"` reports it deleted. Refused, the builder row stayed
+  // live until the orphan reaper (~90 s) and pinned its template (pre-prod gate
+  // 4b93f5d05: DELETE /v1/templates/:id -> 409 template_in_use).
+  const builder = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const other = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(builder, other);
+  await pg!`UPDATE sandboxes SET metadata = '{"pool": true, "snapshotBuilder": true}'::jsonb WHERE id = ${builder}`;
+
+  const foreign = await makeHostCommand(pg!, { hostId, sandboxId: builder }, { op: 'template.snapshot', status: 'in_progress' });
+  expect((await complete(foreign, other, 'deleted', 'done')).status).toBe(200);
+  const [o] = await pg!`SELECT state, deleted_at FROM sandboxes WHERE id = ${other}`;
+  expect(o).toMatchObject({ state: 'running', deleted_at: null });   // still bound to its own sandbox
+
+  const snap = await makeHostCommand(pg!, { hostId, sandboxId: builder }, { op: 'template.snapshot', status: 'in_progress' });
+  expect((await complete(snap, builder, 'deleted', 'done')).status).toBe(200);
+  const [b] = await pg!`SELECT state, deleted_at FROM sandboxes WHERE id = ${builder}`;
+  expect(b.state).toBe('deleted');
+  expect(b.deleted_at).not.toBeNull();
+  const refused = await pg!`SELECT 1 FROM host_events WHERE kind = 'state_update_refused' AND sandbox_id = ${builder}
+                             AND context->>'commandId' = ${snap}`;
+  expect(refused.length).toBe(0);
+});
