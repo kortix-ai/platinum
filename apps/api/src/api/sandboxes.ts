@@ -2726,6 +2726,16 @@ export async function sandboxEnvCached(
 // built the same-named template.
 const tplCache = new Map<string, { row: any; expires: number }>();
 const TPL_CACHE_TTL_MS = 5000;
+/**
+ * Every template column but build_logs, for the template a create resolves.
+ * The logs are a build's whole output: ~137 KB of text for a busy template,
+ * read on every lookup a create missed the cache with and used by nothing on
+ * this path (~34 KB/s of billed PlanetScale egress, prod 2026-11-05, [db.egress]).
+ * getTableColumns for the same reason as SANDBOX_LIST_COLUMNS: a new column is
+ * included without anyone remembering to add it here.
+ */
+const { buildLogs: _omitBuildLogs, ...TEMPLATE_LOOKUP_COLUMNS } = getTableColumns(templates);
+
 async function lookupTemplate(key: string, auth: AuthCtx) {
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
@@ -2768,7 +2778,7 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   //     pin an id once in a config and don't want to chase rebuilds)
   // Without this redirect, a deprecated-id lookup 409s with "template not
   // ready" — surprising and forces every consumer to track template lineage.
-  const [direct] = await db.select().from(templates)
+  const [direct] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
     .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building') AND ${orgFilter}`)
     .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
@@ -2776,10 +2786,10 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   if (!row) {
     // Fallback: maybe the caller pinned an id that's now deprecated. Pull
     // that row (respecting org scope), find a ready sibling under the same name.
-    const [deprecated] = await db.select().from(templates)
+    const [deprecated] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
       .where(sqlExpr`id = ${k} AND ${orgFilter}`).limit(1);
     if (deprecated) {
-      const [sibling] = await db.select().from(templates)
+      const [sibling] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
         .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building') AND ${orgFilter}`)
         .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
         .limit(1);
