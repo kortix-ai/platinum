@@ -1738,7 +1738,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     // packs with locators, and keeps neither.
     policy.writeBehind = false;
     if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
-    else if (denseRecipesAllowed()) policy.denseRecipes = true;
+    else if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).
