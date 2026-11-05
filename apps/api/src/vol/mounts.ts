@@ -1838,6 +1838,17 @@ export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'g
   return vm;
 }
 
+/**
+ * A mount's operator RPO override, when this host takes one: seconds, -1 off
+ * (the column rpo_target_override_s). undefined: none, a read-only mount, or a
+ * host from before M0.
+ */
+export function rpoOverrideOf(row: Pick<MountRow, 'readOnly' | 'rpoTargetOverrideS'>, hostVolV: number): number | undefined {
+  const v = row.rpoTargetOverrideS;
+  if (row.readOnly || v === null || v === undefined || hostVolV < VOL_V_ASYNC_INDEX) return undefined;
+  return v;
+}
+
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1, durability?: string | null, fork = false): VolMount {
   // An exclusive mount is the volume's one writer: no drive sync, no drive
   // log, no read-only view; its commits fast-forward the head (git mode).
@@ -1863,6 +1874,11 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
       policy.rpoTargetS = -1;
     }
   }
+  // An operator's override for this one mount (admin PUT
+  // /internal/admin/vol/mounts/:id/rpo), over the org's and the configured
+  // target: the same value the host already applied live (volume.rpo).
+  const override = rpoOverrideOf(row, hostVolV);
+  if (override !== undefined) policy.rpoTargetS = override;
   // Only a sub_path writer: its commits merge into a subtree no other child's
   // mount is synced for (driveSync markSubCurrent), so committing sooner costs
   // a merge and nothing else. A whole-volume writer's every merge syncs every

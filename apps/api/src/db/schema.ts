@@ -1769,6 +1769,10 @@ export const volumeMounts = pgTable('volume_mounts', {
   unsavedSince: timestamp('unsaved_since', { withTimezone: true }),
   // The host is slowing this mount's writes (its RPO backpressure).
   backpressure: boolean('backpressure').notNull().default(false),
+  // An operator's override of this mount's bounded RPO (seconds, -1 off; NULL:
+  // the configured target): sent live (volume.rpo) and on every open
+  // (vol/mounts.ts volMountPayload). Migration 0172.
+  rpoTargetOverrideS: integer('rpo_target_override_s'),
   // The two marks above as they stood for prev_generation: a re-point of a
   // confirmed row moves them here and starts the new generation's empty.
   prevSyncedHeadSeq: bigint('prev_synced_head_seq', { mode: 'number' }),

@@ -2687,6 +2687,29 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       done.status === 'done' ? 200 : 502);
   })
 
+  // PUT /internal/admin/vol/mounts/:id/rpo {target_s: seconds | -1 | null}
+  // (vol/rpoOverride.ts): override one live mount's bounded RPO now, without a
+  // restart. -1 turns it off for that mount (no throttle; unsaved data is then
+  // unbounded), null goes back to the configured target. Kept for the mount's
+  // next open. Answers the target sent to the host and its command id.
+  .put('/vol/mounts/:id/rpo', async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const target = (raw as { target_s?: unknown })?.target_s;
+    const { validRpoOverride, setMountRpoOverride, RPO_OVERRIDE_MIN_S, RPO_OVERRIDE_MAX_S } = await import('../vol/rpoOverride');
+    if (target === undefined || !validRpoOverride(target)) {
+      return c.json({ error: `target_s: seconds (${RPO_OVERRIDE_MIN_S}..${RPO_OVERRIDE_MAX_S}), -1 (off) or null (the configured target)`, code: 'bad_request' }, 400);
+    }
+    const res = await setMountRpoOverride(c.req.param('id'), target);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.code === 'not_found' ? 404 : 409);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: auth?.orgId ?? null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.rpo_override', resourceType: 'volume_mount', resourceId: res.mountId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { target_s: target, effective_s: res.target, host_id: res.hostId, command_id: res.commandId, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
+  })
+
   // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
   // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
   // volume to format 2. A host writes recipes and packs for the head image and
