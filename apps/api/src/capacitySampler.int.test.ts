@@ -76,20 +76,24 @@ dbTest('the sampler records allocated use per org and pool; stopped boxes do not
 // client the waiting INSERT came from.
 dbTest('the planner tick waits on the control pool, not on a request connection', async () => {
   let run: Promise<unknown> | null = null;
-  await pg!.begin(async (tx) => {
-    await tx.unsafe('LOCK TABLE capacity_samples IN ACCESS EXCLUSIVE MODE');
-    run = capacityPlannerTick().catch(() => null);
-    let hit: { application_name: string } | undefined;
-    for (const until = Date.now() + 10_000; !hit && Date.now() < until; await Bun.sleep(25)) {
-      [hit] = await pg!`SELECT application_name FROM pg_stat_activity
-                         WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
-                           AND query ILIKE '%capacity_samples%'
-                           AND application_name LIKE ${`%-${process.pid}`}` as any[];
-    }
-    expect(hit, 'the planner tick never reached the lock').toBeDefined();
-    expect(hit!.application_name).toBe(`platinum-cp-ctl-${process.pid}`);
-  });
-  await run;
+  try {
+    await pg!.begin(async (tx) => {
+      await tx.unsafe('LOCK TABLE capacity_samples IN ACCESS EXCLUSIVE MODE');
+      run = capacityPlannerTick().catch(() => null);
+      let hit: { application_name: string } | undefined;
+      for (const until = Date.now() + 10_000; !hit && Date.now() < until; await Bun.sleep(25)) {
+        [hit] = await pg!`SELECT application_name FROM pg_stat_activity
+                           WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                             AND query ILIKE '%capacity_samples%'
+                             AND application_name LIKE ${`%-${process.pid}`}` as any[];
+      }
+      expect(hit, 'the planner tick never reached the lock').toBeDefined();
+      expect(hit!.application_name).toBe(`platinum-cp-ctl-${process.pid}`);
+    });
+  } finally {
+    // The tick finishes once the lock is gone; never let it run on into the next test.
+    await run;
+  }
 }, 30_000);
 
 dbTest('a backfill that fails is recorded and not tried again on the next tick', async () => {
