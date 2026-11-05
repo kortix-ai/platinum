@@ -100,3 +100,70 @@ func TestItableBlocksInUse(t *testing.T) {
 		t.Fatal("no geometry must read no blocks")
 	}
 }
+
+func indexOfPaths(t *testing.T, paths []string, per int) *Index {
+	t.Helper()
+	sort.Strings(paths)
+	st := NewMemStore()
+	root := &Root{EntryCount: uint64(len(paths))}
+	for i := 0; i < len(paths); i += per {
+		var page []Entry
+		for _, p := range paths[i:min(i+per, len(paths))] {
+			page = append(page, Entry{Path: p, Type: TypeFile})
+		}
+		sha, _, err := st.PutMeta(context.Background(), KindIdx, "org", EncodePage(page))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, _ := ParseSHA(sha)
+		root.Pages = append(root.Pages, PageRef{FirstKey: page[0].Path, Sha: h, Entries: uint32(len(page))})
+	}
+	return &Index{st: st, org: "org", Root: root}
+}
+
+// The root's listing and a directory with prefix-sharing siblings (d, d-x,
+// d.y) read only pages their plans name, and a plan that is wrong changes
+// no listing: a read-ahead of other pages leaves it as it was.
+func TestChildPagesRootPrefixSiblingsAndAWrongPlan(t *testing.T) {
+	var paths []string
+	for _, top := range []string{"a", "d", "d-x", "d.y", "e", "z"} {
+		paths = append(paths, top)
+		for i := 0; i < 12; i++ {
+			paths = append(paths, fmt.Sprintf("%s/c%02d", top, i), fmt.Sprintf("%s/c%02d/f", top, i))
+		}
+	}
+	x := indexOfPaths(t, paths, 5)
+	for _, dir := range []string{"", "d", "d-x", "d.y", "a", "z"} {
+		var read []int
+		kids, err := x.children(context.Background(), dir, "", 0, func(pi int) { read = append(read, pi) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := map[int]bool{}
+		for _, pi := range x.childPages(dir) {
+			plan[pi] = true
+		}
+		for _, pi := range read {
+			if !plan[pi] {
+				t.Fatalf("dir %q: the listing read page %d, outside the plan %v", dir, pi, x.childPages(dir))
+			}
+		}
+		d := &deltaRun{ctx: context.Background(), base: x}
+		var wrong []int
+		for pi := range x.Root.Pages {
+			if !plan[pi] {
+				wrong = append(wrong, pi)
+			}
+		}
+		pageCache = newCountLRU[[]Entry](384)
+		before, stop := d.warmPages(wrong)
+		got, err := x.children(context.Background(), dir, "", 0, before)
+		stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(kids) {
+			t.Fatalf("dir %q: a wrong read-ahead changed the listing", dir)
+		}
+	}
+}
