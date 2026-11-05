@@ -12,8 +12,13 @@
 //   claimed      → the credit and when it expires
 // Refusals carry their reason (promotions.ts PromotionRefusedError): a public
 // code may say it was already claimed or has ended.
+//
+// A visitor never sees a code. The two printed links (roll-up, flyer) are ONE
+// offer in one claim group; the path only records where the claimer came from,
+// through the redemption's promotion.
 
 import { useCallback, useEffect, useState } from 'react';
+import ClaimBar from './claim-bar';
 
 export type PromoPreview = {
   code: string;
@@ -122,74 +127,73 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
   const next = encodeURIComponent(here);
   const ended = promo.status === 'ended';
   const scheduled = promo.status === 'scheduled';
+  const struck = step.kind === 'claimed';
+  // What the credit buys, only where the sum is true: the free pools (4 vCPU, 8 GB,
+  // 40 GB) running flat out for 7 days cost ~$37 at list price.
+  const week = promo.credit_ttl_seconds === 604_800 && promo.credit_usd >= 37;
 
   return (
-    <div style={{ width: '100%', maxWidth: 520, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-      <div className="pt-label" style={{ marginTop: 22 }}>Code {promo.code}</div>
+    <>
+      <ClaimBar usd={usd(promo.credit_usd)} life={life} struck={struck} />
 
-      <h1 className="pt-metal tabular-nums" style={{ fontSize: 'clamp(34px, 5vw, 52px)', lineHeight: 1.05, letterSpacing: '-0.03em', margin: '14px 0 0' }}>
-        {usd(promo.credit_usd)} of compute,<br />on us.
-      </h1>
+      <div className="pt-claim-copy">
+        <h1 className="tabular-nums">{usd(promo.credit_usd)} of compute,<br />on us.</h1>
+        <p className="pt-claim-sub">
+          {week ? 'Small, powerful computers for AI agents. Run four sandboxes around the clock for a week.'
+            : `Small, powerful computers for AI agents.${life ? ` The credit is yours for ${life} once you claim it.` : ''}`}
+        </p>
 
-      <p style={{ color: 'var(--pt-300)', fontSize: 15, lineHeight: 1.6, margin: '14px 0 0', maxWidth: 440 }}>
-        Small, powerful computers for AI agents.
-        {life ? <> The credit is yours for {life} from the moment you claim it.</> : null}
-      </p>
+        <Steps step={step} />
 
-      <Steps step={step} />
-
-      <div style={{ marginTop: 26, minHeight: 92, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }} aria-live="polite">
-        {ended ? (
-          <Message title="This offer has ended." body="You can still create sandboxes with credit you add yourself." dashboard />
-        ) : scheduled ? (
-          <Message title={`Opens ${when(promo.starts_at)}.`} body="Come back then to claim it." />
-        ) : step.kind === 'loading' ? (
-          <span className="pt-label" style={{ opacity: 0.6 }}>Checking your account…</span>
-        ) : step.kind === 'signed-out' ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10 }}>
-            <a className="pt-btn-primary" href={`/dashboard?next=${next}#signup`}>Create an account</a>
-            <a className="pt-btn-secondary" href={`/dashboard?next=${next}#login`}>Sign in</a>
-          </div>
-        ) : step.kind === 'unverified' ? (
-          <>
-            <p style={{ color: 'var(--pt-300)', fontSize: 14, margin: 0 }}>
-              {sent ? <>Sent. Open the link in <b style={{ color: 'var(--pt-200)' }}>{step.email}</b> to come back here.</>
-                : <>Verify <b style={{ color: 'var(--pt-200)' }}>{step.email}</b> to claim. Check your inbox for the link.</>}
-            </p>
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10 }}>
-              <button className="pt-btn-secondary" onClick={() => resend(step.email)} disabled={busy}>
-                {busy ? 'Sending…' : sent ? 'Send it again' : 'Send the link again'}
-              </button>
-              <button className="pt-btn-secondary" onClick={() => void probe()} disabled={busy}>I verified it</button>
+        <div className="pt-claim-act" aria-live="polite">
+          {ended ? (
+            <Message title="This offer has ended." body="You can still run sandboxes with credit you add yourself." dashboard />
+          ) : scheduled ? (
+            <Message title={`Opens ${when(promo.starts_at)}.`} body="Come back then to claim it." />
+          ) : step.kind === 'loading' ? null : step.kind === 'signed-out' ? (
+            <div className="pt-claim-row">
+              <a className="pt-btn-primary" href={`/dashboard?next=${next}#signup`}>Create an account</a>
+              <a className="pt-btn-secondary" href={`/dashboard?next=${next}#login`}>Sign in</a>
             </div>
-          </>
-        ) : step.kind === 'ready' ? (
-          <>
-            <button className="pt-btn-primary" onClick={claim} disabled={busy} style={{ minWidth: 200 }}>
-              {busy ? 'Claiming…' : `Claim ${usd(promo.credit_usd)}`}
-            </button>
-            <span style={{ color: 'var(--pt-500)', fontSize: 12 }}>Signed in as {step.email}</span>
-          </>
-        ) : step.kind === 'claimed' ? (
-          <>
-            <div className="pt-metal tabular-nums" style={{ fontSize: 20, letterSpacing: '-0.01em' }}>
-              {usd(step.creditUsd)} added to your account.
-            </div>
-            {step.expiresAt ? (
-              <span style={{ color: 'var(--pt-400)', fontSize: 13 }}>Use it by {when(step.expiresAt)}.</span>
-            ) : null}
-            <a className="pt-btn-primary" href="/dashboard#sandboxes" style={{ marginTop: 4 }}>Create a sandbox</a>
-          </>
-        ) : (
-          <Message title={step.title} body={step.body} dashboard={step.dashboard} />
-        )}
-        {note ? <span style={{ color: 'var(--pt-400)', fontSize: 13 }}>{note}</span> : null}
+          ) : step.kind === 'unverified' ? (
+            <>
+              <p className="pt-claim-note">
+                {sent ? <>Sent. The link in <b>{step.email}</b> brings you back here.</>
+                  : <>Verify <b>{step.email}</b> to claim. The link is in your inbox.</>}
+              </p>
+              <div className="pt-claim-row">
+                <button className="pt-btn-secondary" onClick={() => resend(step.email)} disabled={busy}>
+                  {busy ? 'Sending…' : sent ? 'Send it again' : 'Send the link again'}
+                </button>
+                <button className="pt-btn-secondary" onClick={() => void probe()} disabled={busy}>I verified it</button>
+              </div>
+            </>
+          ) : step.kind === 'ready' ? (
+            <>
+              <div className="pt-claim-row">
+                <button className="pt-btn-primary" onClick={claim} disabled={busy} style={{ minWidth: 220 }}>
+                  {busy ? 'Claiming…' : `Claim ${usd(promo.credit_usd)}`}
+                </button>
+              </div>
+              <span className="pt-claim-whisper">Signed in as {step.email}</span>
+            </>
+          ) : step.kind === 'claimed' ? (
+            <>
+              <div className="pt-claim-title tabular-nums">{usd(step.creditUsd)} is on your account.</div>
+              {step.expiresAt ? <span className="pt-claim-whisper">Use it by {when(step.expiresAt)}.</span> : null}
+              <div className="pt-claim-row"><a className="pt-btn-primary" href="/dashboard#sandboxes">Create a sandbox</a></div>
+            </>
+          ) : (
+            <Message title={step.title} body={step.body} dashboard={step.dashboard} />
+          )}
+          {note ? <span className="pt-claim-note">{note}</span> : null}
+        </div>
+
+        <p className="pt-claim-fine">
+          One per person{life ? `, for ${life} from your claim` : ''}. Compute only, on free-plan limits.
+        </p>
       </div>
-
-      <p style={{ color: 'var(--pt-500)', fontSize: 12, lineHeight: 1.6, margin: '34px 0 0', maxWidth: 440 }}>
-        One per person. Covers sandboxes, volumes and snapshots, on the free plan&apos;s limits. Not inference.
-      </p>
-    </div>
+    </>
   );
 }
 
@@ -197,21 +201,11 @@ function Steps({ step }: { step: Step }) {
   const at = step.kind === 'signed-out' || step.kind === 'loading' ? 0
     : step.kind === 'unverified' ? 1
     : step.kind === 'ready' ? 2 : 3;
-  const names = ['Account', 'Verify email', 'Claim'];
+  const names = ['Account', 'Verify', 'Claim'];
   return (
-    <ol aria-label="Steps" style={{ display: 'flex', gap: 18, listStyle: 'none', padding: 0, margin: '26px 0 0' }}>
+    <ol aria-label="Steps" className="pt-claim-steps">
       {names.map((n, i) => (
-        <li key={n} className="pt-label" style={{ display: 'flex', alignItems: 'center', gap: 7, opacity: i <= at ? 1 : 0.42 }}>
-          <span
-            aria-hidden="true"
-            style={{
-              width: 7, height: 7, display: 'inline-block',
-              background: i < at ? 'var(--pt-300)' : i === at ? 'var(--pt-purple, #a78bfa)' : 'transparent',
-              border: '1px solid var(--pt-500)',
-            }}
-          />
-          {n}
-        </li>
+        <li key={n} className={i < at ? 'is-done' : i === at ? 'is-now' : ''}><i aria-hidden="true" />{n}</li>
       ))}
     </ol>
   );
@@ -220,9 +214,9 @@ function Steps({ step }: { step: Step }) {
 function Message({ title, body, dashboard }: { title: string; body: string; dashboard?: boolean }) {
   return (
     <>
-      <div style={{ color: 'var(--pt-200)', fontSize: 17 }}>{title}</div>
-      <p style={{ color: 'var(--pt-400)', fontSize: 14, lineHeight: 1.55, margin: 0, maxWidth: 420 }}>{body}</p>
-      {dashboard ? <a className="pt-btn-secondary" href="/dashboard">Open the dashboard</a> : null}
+      <div className="pt-claim-title">{title}</div>
+      <p className="pt-claim-note">{body}</p>
+      {dashboard ? <div className="pt-claim-row"><a className="pt-btn-secondary" href="/dashboard">Open the dashboard</a></div> : null}
     </>
   );
 }
