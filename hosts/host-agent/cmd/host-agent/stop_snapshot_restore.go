@@ -127,35 +127,66 @@ func snapshotIncarnationPath(snapDir string) string {
 }
 
 func writeJSONDurable(path string, value any) error {
-	b, err := json.Marshal(value)
+	staged, err := prepareJSONDurable(path, value)
 	if err != nil {
 		return err
+	}
+	defer staged.discard()
+	return staged.publish()
+}
+
+// preparedJSON is a synced private file, not yet visible at the destination.
+// Splitting preparation from publication lets a caller overlap writeback with
+// independent work without exposing a state change before that work succeeds.
+type preparedJSON struct {
+	path string
+	tmp  string
+}
+
+func prepareJSONDurable(path string, value any) (_ *preparedJSON, err error) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".new.")
 	if err != nil {
+		return nil, err
+	}
+	staged := &preparedJSON{path: path, tmp: tmp.Name()}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			staged.discard()
+		}
+	}()
+	if err = tmp.Chmod(0o600); err != nil {
+		return nil, err
+	}
+	if _, err = tmp.Write(b); err != nil {
+		return nil, err
+	}
+	if err = tmp.Sync(); err != nil {
+		return nil, err
+	}
+	if err = tmp.Close(); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+func (s *preparedJSON) discard() {
+	if s != nil {
+		_ = os.Remove(s.tmp)
+	}
+}
+
+func (s *preparedJSON) publish() error {
+	if err := os.Rename(s.tmp, s.path); err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	return syncDirectory(filepath.Dir(path))
+	// A failed directory sync may already have published the replacement.
+	// Report it; callers must not proceed on an unconfirmed durable state.
+	return syncDirectory(filepath.Dir(s.path))
 }
 
 func syncDirectory(path string) error {
@@ -276,6 +307,23 @@ func writeStopSnapIncarnation(snapDir string, refs SnapRefs) error {
 // restores the original stop-meta.json and is only for a spawn that provably
 // never happened (exec failed).
 func consumeStopSnapMemoryImage(snapDir string) (undo func() error, err error) {
+	staged, err := prepareConsumedStopSnap(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	defer staged.discard()
+	return staged.publish()
+}
+
+// preparedStopSnap syncs the downgrade privately. The lifecycle fence must be
+// held from preparation through publication/cleanup. A network failure before
+// publication leaves the original image resumable; no early disk-only marker.
+type preparedStopSnap struct {
+	*preparedJSON
+	original []byte
+}
+
+func prepareConsumedStopSnap(snapDir string) (*preparedStopSnap, error) {
 	path := filepath.Join(snapDir, "stop-meta.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -285,11 +333,65 @@ func consumeStopSnapMemoryImage(snapDir string) (undo func() error, err error) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, err
 	}
+	if meta == nil {
+		return nil, errors.New("stop-meta is null")
+	}
 	meta["disk_only"] = json.RawMessage("true")
-	if err := writeJSONDurable(path, meta); err != nil {
+	staged, err := prepareJSONDurable(path, meta)
+	if err != nil {
 		return nil, err
 	}
-	return func() error { return writeJSONDurable(path, json.RawMessage(raw)) }, nil
+	return &preparedStopSnap{preparedJSON: staged, original: raw}, nil
+}
+
+func (s *preparedStopSnap) discard() {
+	if s != nil {
+		s.preparedJSON.discard()
+	}
+}
+
+func (s *preparedStopSnap) publish() (func() error, error) {
+	if err := s.preparedJSON.publish(); err != nil {
+		return nil, err
+	}
+	return func() error { return writeJSONDurable(s.path, json.RawMessage(s.original)) }, nil
+}
+
+// pendingStopSnap always joins on cleanup: no writer can outlive the caller's
+// lifecycle fence. No state is read until ready closes. Only the caller can
+// publish, after network success and before CH's launch gate is released.
+type pendingStopSnap struct {
+	ready  chan struct{}
+	staged *preparedStopSnap
+	err    error
+}
+
+func prepareConsumedStopSnapAsync(snapDir string) *pendingStopSnap {
+	return startStopSnapPreparation(func() (*preparedStopSnap, error) {
+		return prepareConsumedStopSnap(snapDir)
+	})
+}
+
+func startStopSnapPreparation(prepare func() (*preparedStopSnap, error)) *pendingStopSnap {
+	p := &pendingStopSnap{ready: make(chan struct{})}
+	go func() {
+		defer close(p.ready)
+		p.staged, p.err = prepare()
+	}()
+	return p
+}
+
+func (p *pendingStopSnap) discard() {
+	<-p.ready
+	p.staged.discard()
+}
+
+func (p *pendingStopSnap) publish() (func() error, error) {
+	<-p.ready
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.staged.publish()
 }
 
 // stopSnapshotMatchesRefs reports whether the local pair is byte-for-byte the

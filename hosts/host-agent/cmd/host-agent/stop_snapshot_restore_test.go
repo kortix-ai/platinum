@@ -1291,7 +1291,7 @@ func TestResumedMemoryImageIsNeverRestoredAgain(t *testing.T) {
 func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
 	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
 	diskOnly := strings.Index(body, "if meta.DiskOnly {")
-	consume := strings.Index(body, "consumeStopSnapMemoryImage(snapDir)")
+	consume := strings.Index(body, "pendingConsume.publish()")
 	launch := strings.Index(body, "startCH(")
 	undo := strings.Index(body, "undoConsume()")
 	if diskOnly < 0 || consume < 0 || launch < 0 || undo < 0 {
