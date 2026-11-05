@@ -117,8 +117,11 @@ func TestThawBeforeMountCheckSkips(t *testing.T) {
 	})
 
 	volThawBeforeMountCheck("sbx_A", snap)
-	want := []string{"thaw rw", "thaw view", "thaw inner", "thaw sibling"}
-	if !slices.Equal(g.events, want) {
-		t.Fatalf("thawed %v, want %v", g.events, want)
+	// The volumes thaw together, so the order they were asked in is not fixed.
+	got := slices.Clone(g.events)
+	slices.Sort(got)
+	want := []string{"thaw inner", "thaw rw", "thaw sibling", "thaw view"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("thawed %v, want %v", got, want)
 	}
 }

@@ -3077,7 +3077,10 @@ func handle(ctx context.Context, c hostCommand) {
 			if _, rootVol := volRootDisk(p.SandboxID); rootVol {
 				hygMode = hygieneAdoptDisk
 			}
-			_, _ = guestCloneHygiene(p.SandboxID, hygMode)
+			// The identity half (up to ~450 ms of RSA key search on a 1-vCPU
+			// guest) runs in the guest while the volumes mount; the box is
+			// still not reported running until it has finished.
+			hygDone := startHygieneBesideVolumes(p.SandboxID, hygMode)
 			// The RX-stall keepalive from the moment the guest answers, not from
 			// the next 30 s ensureNetKeepalives sweep. Kortix's first download
 			// after a cold boot (a ~40 MB project snapshot from S3) gets its
@@ -3102,6 +3105,7 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 				break
 			}
+			hygDone()
 			// Finish a create-time transform policy: the nft half was in force
 			// before the guest booted, but importing the MITM authority into
 			// its trust store needs an agent to talk to. Synchronous on purpose

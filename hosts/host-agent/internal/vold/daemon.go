@@ -1014,7 +1014,9 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 	m.adoptSegments(desc)
 	var wg sync.WaitGroup
 	errs := make(chan error, len(desc.Segments))
-	sem := make(chan struct{}, 16)
+	// One wave for a 100 GiB-class image (22 segments); 16 lanes took two,
+	// a second S3 round trip on a cold open.
+	sem := make(chan struct{}, 64)
 	for i, s := range desc.Segments {
 		if s == nil {
 			continue
