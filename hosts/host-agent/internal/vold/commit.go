@@ -1895,13 +1895,18 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	stats := CommitStats{DirtyBlocks: len(dirty), PauseMs: e.pause.Milliseconds(), CrashConsistent: e.crash}
 	// Format 2: the changed blocks go up as recipes of chunks, once the
-	// index has named the changed files (below). No fast ack and no
-	// write-behind reuse: both deal in whole blocks.
+	// index has named the changed files (below). No write-behind reuse
+	// (it stores whole blocks). With fast ack the write goes behind the ack
+	// instead (behindOK, chunkbehind.go); the whole-block fast ack of format
+	// 1 stays off for it.
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
 	// Format 3: the chunk writer stores each changed block whole, in packs,
 	// and the changed segments get locators (packed.go).
 	packed := chunked && st.Policy.Format == FormatPacked
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
+	// Format 2 with fast ack: acknowledged once the changed blocks are on L1
+	// and the L2, the chunk write behind the ack (chunkbehind.go).
+	behindOK := m.behindEligible(st, chunked, packed) && !e.carrier
 	org := st.OrgID
 	// One hold of the host's commit memory for the try: what the index
 	// build keeps past its walk and what the chunk write plans stay charged
@@ -2020,6 +2025,18 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		upCancel()
 		wg.Wait()
 		return failIntent(cerr)
+	}
+	var behind *behindPlan
+	if behindOK {
+		if blocks := changedBlocks(base, newMap, dirty); m.behindAdmit(len(blocks)) {
+			behind = m.startBehindPins(upCtx, e, base, blocks)
+			// Pins not handed to a job (a failed try, a refused block) go back.
+			defer func() {
+				if !behind.handed {
+					behind.release(m.d, org)
+				}
+			}()
+		}
 	}
 	dirtySegs := map[int]bool{}
 	for _, blk := range dirty {
@@ -2165,7 +2182,21 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	defer awaitReports()
 	enterStage(ctx, "upload")
-	if chunked && idxErr == nil {
+	// The pins the index build overlapped with: with every changed block
+	// durable on L1 and the L2 the chunk write goes behind the ack; a block
+	// that could not be pinned keeps the commit synchronous.
+	useBehind := false
+	if behind != nil && idxErr == nil {
+		<-behind.done
+		if behind.err == nil {
+			useBehind = true
+		} else {
+			log.Printf("[vold] %s commit %s: %d blocks not acknowledged on L1 and the L2 (%v); storing them before the ack", m.key(), e.commitID, len(behind.blocks), behind.err)
+			behind.release(m.d, org)
+			behind.handed = true
+		}
+	}
+	if chunked && idxErr == nil && !useBehind {
 		enterStage(ctx, "chunks")
 		// Beside the map and index uploads: the commit is invisible until
 		// the head CAS, so their order is free. The writer takes the files
@@ -2319,17 +2350,40 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
-	if shas, nodes, node := fa.list(); len(shas) > 0 {
-		if err := m.d.recordFastAck(e.commitID, org, shas); err != nil {
+	faSet := fa
+	var bjob *behindJob
+	if useBehind {
+		faSet = behind.fa
+		// Whatever happens next, the pins are the job's or the flush's.
+		behind.handed = true
+		bjob = m.behindJobFor(st, e, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, behind, idx.Files)
+		idx.Files = nil
+	}
+	if shas, nodes, node := faSet.list(); len(shas) > 0 {
+		var err error
+		if bjob != nil {
+			err = m.d.recordBehind(bjob, shas)
+		} else {
+			err = m.d.recordFastAck(e.commitID, org, shas)
+		}
+		if err != nil {
 			log.Printf("[vold] %s commit %s: fast-ack marker: %v; storing its %d blocks in S3 first", m.key(), e.commitID, err, len(shas))
+			if bjob != nil {
+				m.d.dropBehindFiles(e.commitID)
+			}
 			if err := m.d.putPendingNow(ctx, org, shas); err != nil {
 				return failIntent(err)
 			}
 		} else {
 			req.PendingBlocks, req.PendingNodes, req.L2Node = shas, nodes, node
-			// The PUTs start once SubmitCommit has answered (or this commit
-			// gave up), never before the control plane recorded the rows.
-			defer m.d.trackFastAck(e.commitID, org, shas)
+			// The PUTs (or the chunk write) start once SubmitCommit has
+			// answered (or this commit gave up), never before the control
+			// plane recorded the rows.
+			if bjob != nil {
+				defer m.d.trackBehind(bjob, shas)
+			} else {
+				defer m.d.trackFastAck(e.commitID, org, shas)
+			}
 		}
 	}
 	if len(meta) > 0 {
@@ -2368,6 +2422,12 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if chunked {
 		stats.UploadedBlocks = chunkRes.Recipes + chunkRes.RawBlocks
 		stats.UploadedBytes = chunkRes.UploadedBytes
+	}
+	if useBehind {
+		// Stored behind the ack: counted whole, as a format 1 fast ack counts
+		// its blocks (an upper bound; the chunk write stores less).
+		stats.UploadedBlocks = len(behind.blocks)
+		stats.UploadedBytes = int64(len(behind.blocks)) * BlockSize
 	}
 	stats.DurationMs = time.Since(t0).Milliseconds()
 	stats.RemovedCopies = idx.Removed
@@ -2501,7 +2561,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		res.Outcome, res.HeadCommitID, res.MergeJobID, res.DurationMs = planned.Outcome, planned.HeadCommitID, "", planned.DurationMs
 		res.Finished = done
 	}
-	if chunked {
+	if chunked && !useBehind {
 		log.Printf("[vold] %s commit %s chunked: recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B catalogErrors=%d plan=%dms wait=%dms chunks=%s",
 			m.key(), e.commitID, chunkRes.Recipes, chunkRes.RawBlocks, chunkRes.Packs, chunkRes.NewChunks, chunkRes.NewBytes, chunkRes.DedupChunks,
 			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))

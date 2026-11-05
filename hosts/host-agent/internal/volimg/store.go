@@ -142,6 +142,11 @@ func (s *S3Store) waitBlock(ctx context.Context, org string, sha SHA) ([]byte, e
 		if err == nil || !errors.Is(err, ErrNotFound) {
 			return raw, err
 		}
+		// A format 2 commit acknowledged before its chunk write: the block
+		// lands as a recipe, not as a whole block.
+		if raw, err = assembleBlock(ctx, s, org, sha.String()); err == nil {
+			return raw, nil
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
 // Format 2 placement and mount policy (vol/mounts.ts): a format 2 volume
 // mounts only on a host that reads chunked blocks, and its mounts are told
-// the format and get no write-behind or fast ack.
+// the format and get no write-behind.
 import { describe, expect, test } from 'bun:test';
 import { hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, VOL_CHUNK_PACKED_V, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
@@ -40,10 +40,11 @@ describe('format 2 placement', () => {
 });
 
 describe('format 2 mount policy', () => {
-  test('a format 2 mount is told its format, without write-behind or fast ack', () => {
+  test('a format 2 mount is told its format, without write-behind; fast ack is the operator flag as for format 1', () => {
     const p = mountPolicy('org_x', 9, false, 2);
     expect(p.format).toBe(2);
     expect(p.writeBehind).toBe(false);
+    // The flag (and the L2) is off here: nothing is acknowledged early.
     expect(p.fastAck).toBe(false);
     const p1 = mountPolicy('org_x', 9, false, 1);
     expect(p1.format).toBeUndefined();

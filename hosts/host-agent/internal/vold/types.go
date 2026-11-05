@@ -955,6 +955,12 @@ type ChunkedReq struct {
 	// Whole (format 3): each block is stored whole, one chunk, packed in
 	// block order; Files is not needed.
 	Whole bool
+	// ClaimBase: the write runs after the commit was acknowledged (a behind
+	// job), so the base commit no longer holds the packs the new recipes
+	// inherit from it. The writer claims each pack of a base recipe it
+	// inherits from before it uses it, as it claims any pack it reuses, and
+	// stores the chunks again when one is gone.
+	ClaimBase bool
 	// OnStored is handed each pack's chunks once the pack is stored, from
 	// the upload that stored it (concurrently): what the next try passes as
 	// Known. A memory refusal fails this attempt before publication; records

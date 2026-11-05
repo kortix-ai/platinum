@@ -335,19 +335,26 @@ export const FAST_ACK_HEAL_AFTER_MS = 120_000;
  * commit recorded the row). Checked by HEAD, a bounded batch per tick; the
  * rows go the way a report would take them.
  */
-export async function healStalePending(): Promise<number> {
+export async function healStalePending(stat?: (key: string) => Promise<unknown | null>): Promise<number> {
+  // A block of a chunked volume (format 2) lands as a recipe when its chunk
+  // write ends, not as a whole block: the HEAD looks for either.
   const rows = await db.execute(sql`
-    SELECT DISTINCT org_id, sha, host_id FROM volume_pending_blocks
-     WHERE lost_at IS NULL AND created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
-     ORDER BY org_id, sha LIMIT 200
-  `) as Array<{ org_id: string; sha: string; host_id: string }>;
+    SELECT p.org_id, p.sha, p.host_id, bool_or(COALESCE(v.vol_format, 1) >= 2) AS chunked
+      FROM volume_pending_blocks p LEFT JOIN volumes v ON v.id = p.volume_id
+     WHERE p.lost_at IS NULL AND p.created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
+     GROUP BY p.org_id, p.sha, p.host_id
+     ORDER BY p.org_id, p.sha LIMIT 200
+  `) as Array<{ org_id: string; sha: string; host_id: string; chunked: boolean }>;
   if (!rows.length) return 0;
   const { volS3, statObject, objKey } = await import('./s3');
   const s3 = volS3();
   if (!s3) return 0;
   const byHost = new Map<string, string[]>();
+  const look = stat ?? ((key: string) => statObject(s3, key));
   for (const r of rows) {
-    if (!(await statObject(s3, objKey(s3.cfg, r.org_id, 'blocks', r.sha)).catch(() => null))) continue;
+    const inS3 = await look(objKey(s3.cfg, r.org_id, 'blocks', r.sha)).catch(() => null)
+      ?? (r.chunked ? await look(objKey(s3.cfg, r.org_id, 'recipes', r.sha)).catch(() => null) : null);
+    if (!inS3) continue;
     byHost.set(r.host_id, [...(byHost.get(r.host_id) ?? []), r.sha]);
   }
   let n = 0;

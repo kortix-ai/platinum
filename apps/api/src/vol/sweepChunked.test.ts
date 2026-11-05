@@ -154,6 +154,41 @@ describe('the sweep and format 2', () => {
     expect(has(w, 'packs', sha('p2'))).toBe(true);
   });
 
+  // A commit acknowledged before its chunk write: the head's map names block
+  // b5, whose recipe is not stored yet (the control plane holds b5 pending).
+  // A run in that window reclaims nothing b5 needs, and the claim the write
+  // makes of a pack the sweep already quarantined (the base commit that held
+  // p1 had expired) restores it, so the next run, which lists the recipe,
+  // keeps it.
+  test('a sweep between the ack and the recipe never costs the late recipe a pack', async () => {
+    const w = world();
+    const b5 = sha('b5'), p10 = sha('p10');
+    w.maps.set(sha('segA'), [sha('b1'), sha('b2'), sha('b3'), b5]);
+    // The base commit's recipes are gone from reach: p1 is named by nothing.
+    w.recipes.delete(sha('b1'));
+    w.store.delete(okey('recipes', sha('b1')));
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    io.held = async () => new Set([b5]);
+    await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4 });
+    // Pending b5 has no recipe and no block object to lose; p1 is quarantined.
+    expect(has(w, 'packs', sha('p1'))).toBe(false);
+    expect(w.store.has(tkey('packs', sha('p1')))).toBe(true);
+    // The write: its claim restores p1 from trash (fresh mtime), it stores
+    // p10, and only then its recipe for b5.
+    const trashed = w.store.get(tkey('packs', sha('p1')))!;
+    w.store.set(okey('packs', sha('p1')), { ...trashed, mtimeMs: NOW + 1 * H });
+    w.store.set(okey('packs', p10), { size: 8000, mtimeMs: NOW + 1 * H });
+    w.recipes.set(b5, [sha('p1'), p10]);
+    w.store.set(okey('recipes', b5), { size: 300, mtimeMs: NOW + 1 * H });
+    await io.saveProgress(null as unknown as SweepProgress);
+    io.held = async () => new Set();
+    await sweepSharded(io, { now: NOW + 26 * H, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4 });
+    expect(has(w, 'packs', sha('p1'))).toBe(true);
+    expect(has(w, 'packs', p10)).toBe(true);
+    expect(has(w, 'recipes', b5)).toBe(true);
+  });
+
   test('an org that never had a format 2 volume lists no recipes or packs', async () => {
     const w = world(false);
     w.vols[0]!.chunked = false;
