@@ -16,6 +16,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
 } });
 const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const query = strings.join('?');
+  if (query.includes('SELECT now()::text AS t')) return [{ t: new Date().toISOString() }];   // readLiveSet's clock
   if (query.includes('SET LOCAL')) return [];   // readLiveSet's own transaction (casGC.ts)
   if (query.includes('INSERT INTO leader_lease')) return [{ holder: values[1] }];
   if (query.includes('DELETE FROM leader_lease')) { releases++; return []; }

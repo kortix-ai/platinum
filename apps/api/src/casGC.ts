@@ -855,9 +855,11 @@ type LiveSetRows = {
   tpls: Array<{ key: string; hot: boolean | null }>;
   snaps: LiveSnapRow[];
   diskPressureHosts: Set<string>;
+  /** The database's now() in the transaction that read `snaps` (see liveManifestKeysSince). */
+  readAt: string;
 };
 
-async function readLiveSet(): Promise<LiveSetRows> {
+async function readLiveSet(since: string | null = null): Promise<LiveSetRows> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
   // the chunks it references. Without this filter the sweep tries to fetch a
@@ -880,6 +882,10 @@ async function readLiveSet(): Promise<LiveSetRows> {
   // the same discipline the rest of the module already applies (the non-empty
   // guard, the 48h safety window, the abort on any unreadable manifest).
   const dcs = myDatacenters();
+  // The read's clock, on the database, taken BEFORE it: the sweep's next delta
+  // read starts from here (liveSnapsSince), and an earlier start only reads more.
+  const [clock] = (await sql`SELECT now()::text AS t`) as any[];
+  const readAt = String(clock?.t ?? '');
   // null is intentionally the compatibility/fail-closed mode. S3 callers omit
   // the argument and therefore keep the global live set exactly as before;
   // hosts whose authenticated identity is unavailable also over-pin rather
@@ -905,6 +911,14 @@ async function readLiveSet(): Promise<LiveSetRows> {
   // in a day, each re-sent by the read hedge at 5 s. The same read in heap
   // order (sequential or bitmap scan) took 3.4 s (read-only EXPLAIN ANALYZE).
   // SET LOCAL holds for this one transaction only.
+  const pressuredHosts = async () => new Set(((await sql`
+    SELECT id FROM hosts
+     WHERE (metadata->>'cordoned') = 'true'
+       AND (metadata->>'cordonReason') = 'disk_pressure'`) as any[]).map((h) => h.id as string));
+  if (since !== null) {
+    const delta = (await liveSnapsSince(sql, since, dcs)) as any[];
+    return { tpls, snaps: delta, diskPressureHosts: await pressuredHosts(), readAt };
+  }
   const snaps = (await sql.begin(async (tx: any) => {
     await tx`SET LOCAL enable_indexscan = off`;
     return tx`
@@ -921,11 +935,77 @@ async function readLiveSet(): Promise<LiveSetRows> {
        AND (${dcs === null} OR s.region IS NULL OR s.region = ''
             OR s.region = ANY(${dcs ?? []}::text[]))`;
   })) as any[];
-  const pressured = (await sql`
-    SELECT id FROM hosts
-     WHERE (metadata->>'cordoned') = 'true'
-       AND (metadata->>'cordonReason') = 'disk_pressure'`) as any[];
-  return { tpls, snaps, diskPressureHosts: new Set(pressured.map((h) => h.id)) };
+  return { tpls, snaps, diskPressureHosts: await pressuredHosts(), readAt };
+}
+
+/**
+ * The sweep's revalidation, between its full reads: only the snapshots
+ * published since its previous read. Its select list and every filter are the
+ * full read's (readLiveSet); the one addition is the stamp, served by
+ * sandboxes_snap_refs_uploaded_idx, whose predicate this WHERE repeats
+ * literally so the planner can use it.
+ *
+ * Why it is safe to skip a row stamped earlier. The only writer of the snap-ref
+ * keys (POST /internal/hosts/:id/sandboxes/:sbx/snap-refs, api/hosts.ts) sets
+ * snap_refs_uploaded_at = NOW() in the same UPDATE, on the database's clock,
+ * and nothing un-deletes a sandbox or moves its region. So a row stamped before
+ * `since` was visible, with those keys, to the read that set `since` - unless
+ * its transaction began before that read and committed after it, which the
+ * REVALIDATE_DELTA_SLACK_MIN look-back covers. A row with keys and NO stamp is
+ * always read (prod has none; isNewReference treats them as new anyway).
+ * The sweep still reads in full every REVALIDATE_FULL_EVERY_MS, so a writer
+ * added later that breaks this rule is caught within that bound.
+ */
+export function liveSnapsSince(q: any, since: string, dcs: string[] | null) {
+  return q`
+    SELECT s.id, s.host_id, s.state, s.snap_version::text AS snap_version,
+           snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
+           (s.state = 'stopped'
+            AND s.stopped_at IS NOT NULL AND s.snap_refs_uploaded_at >= s.stopped_at
+            AND COALESCE(s.last_activity_at, s.stopped_at) < now() - make_interval(hours => ${DISK_PRESSURE_UNPIN_IDLE_HOURS})
+           ) IS TRUE AS idle_in_s3,
+           snap_refs_uploaded_at AS published_at
+      FROM sandboxes s
+     WHERE s.deleted_at IS NULL
+       AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
+       AND (s.snap_refs_uploaded_at >= ${since}::timestamptz - make_interval(mins => ${REVALIDATE_DELTA_SLACK_MIN})
+            OR s.snap_refs_uploaded_at IS NULL)
+       AND (${dcs === null} OR s.region IS NULL OR s.region = ''
+            OR s.region = ANY(${dcs ?? []}::text[]))`;
+}
+
+/**
+ * How often the S3 sweep's revalidation reads the whole live set; between
+ * those it reads only what was published since its previous read
+ * (liveSnapsSince).
+ *
+ * Prod 2026-11-05: the sweep revalidates before every 500-key batch (~21 s)
+ * and every revalidation was a full read - a sequential scan of the 381 MB
+ * sandboxes heap, 1.5-8 s each, 28 in ten minutes. That was 209k of the
+ * database's ~280k disk block reads a minute (pg_statio, 60 s delta), for the
+ * sweep's whole 04:09-17:09 UTC window. The per-batch cadence stays: it is what
+ * keeps a manifest published mid-sweep from losing its chunks to the
+ * quarantine (casGC.revalidate.test.ts, 2026-08-08). Only its cost changes.
+ */
+export const REVALIDATE_FULL_EVERY_MS = 10 * 60_000;
+/** How far before the previous read a delta read starts: covers a publish whose transaction straddled it. */
+export const REVALIDATE_DELTA_SLACK_MIN = 10;
+
+/** Full or delta, for the sweep's next revalidation. Pure, for the tests. */
+export function revalidationMode(lastFullMs: number, nowMs: number): 'full' | 'delta' {
+  return nowMs - lastFullMs >= REVALIDATE_FULL_EVERY_MS ? 'full' : 'delta';
+}
+
+/** liveManifestKeys() for the S3 sweep, with the database time of the read. */
+export async function liveManifestKeysClocked(): Promise<{ manifests: LiveManifest[]; readAt: string }> {
+  const rows = await readLiveSet();
+  return { manifests: buildLiveSet(rows, null, new Map()), readAt: rows.readAt };
+}
+
+/** The snapshots published since `since` (a previous read's readAt) plus every template. */
+export async function liveManifestKeysSince(since: string): Promise<{ manifests: LiveManifest[]; readAt: string }> {
+  const rows = await readLiveSet(since);
+  return { manifests: buildLiveSet(rows, null, new Map()), readAt: rows.readAt };
 }
 
 /** sandbox id → snap_version of every replica the host holds. Empty for an unidentified host. */
@@ -1840,8 +1920,9 @@ async function runCasChunkGcInner(
 
   // 1) Live manifest keys.
   let manifests: LiveManifest[];
+  let liveSetReadAt: string;
   try {
-    manifests = await liveManifestKeys();
+    ({ manifests, readAt: liveSetReadAt } = await liveManifestKeysClocked());
   } catch (e: any) {
     return { ...base, reason: `live-manifest query failed (abort): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
@@ -1993,8 +2074,16 @@ async function runCasChunkGcInner(
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
   const relive = new ShaPrefixSet();
   relive.seal();
+  // The freeze above was a full read. Between full reads a revalidation reads
+  // only what was published since the previous one (REVALIDATE_FULL_EVERY_MS).
+  let lastFullReadMs = Date.now();
+  let lastReadAt = liveSetReadAt;
   const revalidate = async () => {
-    const now = await liveManifestKeys();
+    const startedMs = Date.now();
+    const mode = revalidationMode(lastFullReadMs, startedMs);
+    const { manifests: now, readAt } = mode === 'full'
+      ? await liveManifestKeysClocked()
+      : await liveManifestKeysSince(lastReadAt);
     // READ everything first, APPLY it in one synchronous block. relive is read
     // concurrently — the trash purge's shard workers look SHAs up while one of
     // them revalidates — and ShaPrefixSet refuses has() between add() and
@@ -2018,7 +2107,11 @@ async function runCasChunkGcInner(
     for (const f of fresh) { for (const sha of f.shas) relive.add(sha); added += f.shas.length; }
     if (added) relive.seal();
     for (const f of fresh) ingestedAt.set(f.key, f.publishedAt);
-    if (added) console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
+    // Only a revalidation that got this far moves the clock: one that failed
+    // part way leaves the next to read from the older point again.
+    lastReadAt = readAt;
+    if (mode === 'full') lastFullReadMs = startedMs;
+    if (added) console.log(`[cas-gc-s3] revalidate (${mode}, ${now.length} manifests read): +${added} chunk refs published since the live set was frozen`);
     return relive;
   };
   // 2b) TRASH PURGE, BEFORE the chunk pass. Same live set, same revalidation,

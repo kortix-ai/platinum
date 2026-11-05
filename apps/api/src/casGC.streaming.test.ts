@@ -23,13 +23,16 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
     'content-length': String(body.length), 'content-range': `bytes 0-${body.length - 1}/${body.length}`,
   } });
 } });
+// Every live-set read of sandboxes, full or delta (casGC.ts liveSnapsSince).
+let sandboxReads: Array<'full' | 'delta'> = [];
 const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const q = strings.join('?');
+  if (q.includes('SELECT now()::text AS t')) return [{ t: new Date().toISOString() }];   // readLiveSet's clock
   if (q.includes('SET LOCAL')) return [];   // readLiveSet's own transaction (casGC.ts)
   if (q.includes('INSERT INTO leader_lease')) return [{ holder: values[1] }];
   if (q.includes('DELETE FROM leader_lease')) return [];
   if (q.includes('FROM templates')) return [{ key: 'm/live.json' }];
-  if (q.includes('FROM sandboxes')) return [];
+  if (q.includes('FROM sandboxes')) { sandboxReads.push(q.includes('OR s.snap_refs_uploaded_at IS NULL') ? 'delta' : 'full'); return []; }
   if (q.includes('FROM hosts')) return [{ id: 'h', cas_trash_v: 1 }];
   throw new Error(`unexpected fixture query: ${q}`);
 };
@@ -73,7 +76,7 @@ casGC.__setBatchDeleteImpl(async (_b, keys) => {
   return { deleted: keys.length, errors: [] };
 });
 
-beforeEach(() => { events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
+beforeEach(() => { sandboxReads = []; events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
 afterAll(() => { server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
 
 test('orphans are moved WHILE the listing continues, not after it', async () => {
@@ -84,6 +87,17 @@ test('orphans are moved WHILE the listing continues, not after it', async () => 
   const secondList = events.findIndex((e, i) => i > 0 && e.startsWith('list:'));
   expect(firstMove).toBeGreaterThan(-1);
   expect(firstMove).toBeLessThan(secondList);
+});
+
+// Prod 2026-11-05: each revalidation was a full read of sandboxes, 75% of the
+// database's disk reads while the sweep ran. It still runs before every batch;
+// between full reads it reads only what was published since the previous one.
+test('the freeze reads in full; the revalidation before each batch reads only the delta', async () => {
+  const r = await casGC.runCasChunkGc({ dryRun: false });
+  expect(r.freed).toBe(7);
+  expect(sandboxReads[0]).toBe('full');
+  expect(sandboxReads.length).toBeGreaterThan(2);
+  expect(sandboxReads.slice(1).every((m) => m === 'delta')).toBe(true);
 });
 
 test('the cursor advances after each completed flush and clears at the end', async () => {
