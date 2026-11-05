@@ -206,5 +206,19 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM billing_tier_grants      WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_milestone_claims WHERE org_id = ${orgId}`;
   await pg`DELETE FROM org_auto_tier            WHERE org_id = ${orgId}`;
-  await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
+  // The audit writer can still land a row for this org after the delete
+  // above (prod deploy 41975520900, 2026-11-05: volumes.nodeShareXnode.int's
+  // afterAll raised 23503 on audit_events_org_id with all its tests passed).
+  // Clear the audit rows and the org together, a few times, on that one key.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await pg`DELETE FROM audit_events       WHERE org_id = ${orgId}`;
+      await pg`DELETE FROM bauth_organization WHERE id     = ${orgId}`;
+      return;
+    } catch (e: any) {
+      const lateAudit = e?.code === '23503' && String(e?.constraint_name ?? '').startsWith('audit_events');
+      if (!lateAudit || attempt >= 5) throw e;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
