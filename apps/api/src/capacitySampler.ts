@@ -135,7 +135,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       SELECT ts, region, pool, org_id, cpu, ram_mb, disk_gb FROM capacity_samples
        WHERE ts > now() - make_interval(days => ${days})`),
     ex.execute(sql`
-      SELECT org_id, count(*)::int AS n FROM audit_events
+      SELECT org_id, sum(1 + COALESCE((metadata->>'suppressed')::int, 0))::int AS n FROM audit_events
        WHERE action = 'sandbox.create.pool_exceeded' AND created_at > now() - interval '1 hour' AND org_id IS NOT NULL
        GROUP BY org_id`),
   ]);
