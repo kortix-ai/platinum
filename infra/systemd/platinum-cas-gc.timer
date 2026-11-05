@@ -1,17 +1,11 @@
 [Unit]
-Description=Run the Platinum CAS chunk GC twice a day (04:00 and 16:30 UTC)
+Description=Run the Platinum CAS chunk GC nightly at 04:00 UTC
 
 [Timer]
 # The hour the in-process scheduler used (PT_CAS_GC_HOUR_UTC default 4), with
 # the jitter it applied. Persistent=false: a missed night is simply the next
 # night — the sweep resumes from its cursor.
 OnCalendar=*-*-* 04:00:00 UTC
-# A second window. A run is capped at 12 h (MAX_SWEEP_DURATION_MS), so one a day
-# left half of every day unswept while stop-snapshots kept adding ~170 orphans/s
-# (prod 2026-11-05: 308 M orphans, ~86 TB, behind a once-a-day sweep). Each run
-# resumes from the shard cursor; one still running when this fires simply keeps
-# going (systemd starts no second instance, and the sweep lease is single-holder).
-OnCalendar=*-*-* 16:30:00 UTC
 RandomizedDelaySec=15min
 Persistent=false
 

@@ -78,8 +78,8 @@ casGC.__setBatchDeleteImpl(async (_b, keys) => {
   return { deleted: keys.length, errors: [] };
 });
 
-beforeEach(() => { casGC.__setRevalidateReuseMs(0); listed = []; sandboxReads = []; events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
-afterAll(() => { casGC.__setRevalidateReuseMs(null); server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
+beforeEach(() => { casGC.__setRevalidateReuseMs(0); casGC.__setSweepShardWorkers(4); listed = []; sandboxReads = []; events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
+afterAll(() => { casGC.__setRevalidateReuseMs(null); casGC.__setSweepShardWorkers(null); server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
 
 test('orphans are moved WHILE the listing continues, not after it', async () => {
   const r = await casGC.runCasChunkGc({ dryRun: false });

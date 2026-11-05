@@ -1061,6 +1061,9 @@ export const REVALIDATE_REUSE_MS = 5_000;
 let revalidateReuseMs = REVALIDATE_REUSE_MS;
 /** Test seam: how long shard workers share a finished revalidation (null = the default). */
 export function __setRevalidateReuseMs(n: number | null): void { revalidateReuseMs = n ?? REVALIDATE_REUSE_MS; }
+let shardWorkersOverride: number | null = null;
+/** Test seam: shard workers regardless of storage.cas_sweep_shard_workers (null = read the knob). */
+export function __setSweepShardWorkers(n: number | null): void { shardWorkersOverride = n; }
 
 /** Full or delta, for the sweep's next revalidation. Pure, for the tests. */
 export function revalidationMode(lastFullMs: number, nowMs: number): 'full' | 'delta' {
@@ -2373,11 +2376,15 @@ async function runCasChunkGcInner(
   // ago, which is fresher than the single-worker sweep ever was (a batch moved
   // for ~25 s after its own read). N workers do not mean N reads: the full read
   // stays once per REVALIDATE_FULL_EVERY_MS and the rest are deltas.
+  // One worker (the default) revalidates before every batch exactly as the
+  // sequential pass did: sharing only exists between workers.
+  const shardWorkers = shardWorkersOverride ?? await sweepKnob('CAS_SWEEP_SHARD_WORKERS', 1, 32);
+  const reuseMs = shardWorkers > 1 ? revalidateReuseMs : 0;
   let revalidating: Promise<{ has(sha: string): boolean }> | null = null;
   let revalidatedAt = 0;
   const batchRevalidate = (): Promise<{ has(sha: string): boolean }> => {
     if (revalidating) return revalidating;
-    if (Date.now() - revalidatedAt < revalidateReuseMs) return Promise.resolve(relive);
+    if (Date.now() - revalidatedAt < reuseMs) return Promise.resolve(relive);
     revalidating = revalidate()
       .then((r) => { revalidatedAt = Date.now(); return r; })
       .finally(() => { revalidating = null; });
@@ -2543,7 +2550,7 @@ async function runCasChunkGcInner(
         + `(${(bytesFreed / (1 << 30)).toFixed(1)} GiB, ${s > 0 ? Math.round(freed / s) : 0}/s)`);
     }
   };
-  const workers = Math.max(1, Math.min(queue.length, await sweepKnob('CAS_SWEEP_SHARD_WORKERS', 1, 32)));
+  const workers = Math.max(1, Math.min(queue.length, shardWorkers));
   if (queue.length) console.log(`[cas-gc-s3] chunk pass: ${queue.length} shard(s) to sweep, ${workers} at a time`);
   await Promise.all(Array.from({ length: workers }, shardWorker));
   await cursorWrite;

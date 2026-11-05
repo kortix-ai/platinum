@@ -93,11 +93,12 @@ beforeEach(() => {
   inflight = 0; maxInflight = 0;
   casGC.__setOrphanFlushAt(1);
   casGC.__setRevalidateReuseMs(0);
+  casGC.__setSweepShardWorkers(4);
   process.env.PT_CAS_TRASH_PURGE = '0';
 });
 afterAll(() => {
   server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null);
-  casGC.__setOrphanFlushAt(null); casGC.__setRevalidateReuseMs(null); delete process.env.PT_CAS_TRASH_PURGE;
+  casGC.__setOrphanFlushAt(null); casGC.__setRevalidateReuseMs(null); casGC.__setSweepShardWorkers(null); delete process.env.PT_CAS_TRASH_PURGE;
 });
 
 const keyOf = (shard: string, i: number) => `${PFX}${shard}/${shaIn(shard, i)}`;
@@ -118,6 +119,14 @@ describe('the sharded chunk pass', () => {
   test('shards are listed CONCURRENTLY, not one after another', async () => {
     await casGC.runCasChunkGc({ dryRun: false });
     expect(maxInflight).toBeGreaterThan(1);
+  });
+
+  test('ONE worker (the shipped default) lists one shard at a time and still sweeps them all', async () => {
+    casGC.__setSweepShardWorkers(1);
+    const r = await casGC.runCasChunkGc({ dryRun: false });
+    expect(maxInflight).toBe(1);
+    expect(r.freed).toBe(8);
+    expect(present.has(keyOf('5a', 2))).toBe(true);
   });
 
   test('a v2 cursor: finished shards are not listed again, a partial shard resumes after its key', async () => {
