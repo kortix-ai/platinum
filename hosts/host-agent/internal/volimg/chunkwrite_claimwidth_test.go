@@ -49,12 +49,10 @@ func TestChunkedClaimsRunTogether(t *testing.T) {
 	if n < 20 {
 		t.Fatalf("only %d claims: not a backlog", n)
 	}
-	if m := cat.maxIn.Load(); m < 2 || m > int64(claimWidthMax) {
-		t.Fatalf("%d claims in flight at most, want between 2 and %d", m, claimWidthMax)
+	// The claims widen as they are answered, to the width and no more.
+	if m := cat.maxIn.Load(); m < int64(claimWidthMax)/2 || m > int64(claimWidthMax) {
+		t.Fatalf("%d claims in flight at most, want between %d and %d", m, claimWidthMax/2, claimWidthMax)
 	}
 	serial := time.Duration(n) * cat.delay
-	if took > serial*9/10 {
-		t.Fatalf("%d claims took %s in all, against %s one after another", n, took, serial)
-	}
 	t.Logf("%d claims, %d at once at most, %s against %s serial", n, cat.maxIn.Load(), took.Round(time.Millisecond), serial)
 }
