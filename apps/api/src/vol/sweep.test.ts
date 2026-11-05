@@ -231,9 +231,12 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
+        const { bill, census, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
+        // The census adds up to the bill whatever the layout.
+        expect(Object.values(census!.kinds).reduce((n, k) => n + k!.billed, 0)).toBe(census!.billed);
+        expect(census!.billed).toBe([...bill!.values()].reduce((n, b) => n + b, 0));
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
         // Sanity: the dataset exercises every rule.
         expect(ref.res.quarantined).toBeGreaterThan(0);
