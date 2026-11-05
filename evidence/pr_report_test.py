@@ -154,8 +154,8 @@ class RenderTests(unittest.TestCase):
         d = copy.deepcopy(DOC)
         d["metrics"] = [
             {"name": "clients still waiting at the end of the silent phase", "unit": "clients", "before": 16, "after": 0, "n": 16, "where": "lane", "source": "s"},
-            {"name": "answers in the silent phase", "unit": "requests", "before": 1585, "after": 30000, "n": 1, "where": "lane", "source": "s"},
-            {"name": "answers over 10 s", "unit": "requests", "before": 16, "after": 0, "n": 1, "where": "lane", "source": "s"},
+            {"name": "answers in the silent phase", "unit": "requests", "before": 1585, "after": 3000, "n": 1, "where": "lane", "source": "s"},
+            {"name": "answers over 10 s", "unit": "requests", "before": 160, "after": 0, "n": 1, "where": "lane", "source": "s"},
             {"name": "start of a full-source box", "unit": "HTTP status", "before": 503, "after": 200, "n": 1, "where": "local", "source": "s"},
             {"name": "prod 500s", "unit": "requests", "before": 2, "after": None, "n": 2, "where": "prod", "source": "s"},
         ]
@@ -163,7 +163,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(md.count("```mermaid"), 4)                        # jobs, effect, gate tiers, gate latency
         self.assertIn('title "Effect: db-econnreset-transient in requests (bars after, line before)"', md)
         self.assertIn('x-axis ["answers in the silent…", "answers over 10 s"]', md)   # 2 in requests beat 1 in clients; no after: left out
-        self.assertIn("  bar [30000, 0]\n  line [1585, 16]", md)
+        self.assertIn("  bar [3000, 0]\n  line [1585, 160]", md)
         self.assertNotIn("HTTP status (bars", md)                          # a status is not an amount
 
     def test_one_metric_per_unit_draws_after_as_a_percentage_of_before(self):
@@ -178,6 +178,22 @@ class RenderTests(unittest.TestCase):
         self.assertIn('title "Effect: db-hedge-silent-connection, after as % of before (line 100 %)"', c)
         self.assertIn('x-axis ["reads answered in the…", "clients hung", "p50 with no fault"]', c)
         self.assertIn("  bar [363.1, 0.0, 100.0]\n  line [100, 100, 100]", c)
+
+    def test_one_unit_too_far_apart_for_one_axis_draws_relative(self):
+        # #2797: 18,573 -> 0 pages beside 1 -> 0 sandboxes on one count axis; the second pair
+        # drew as nothing, and the ms metric (the headline) was not drawn at all.
+        d = {"feature": "alert-stale-backup-root-volume", "metrics": [
+            {"name": "staleBackupDetail execution time", "unit": "ms", "before": 3869, "after": 2.95},
+            {"name": "staleBackupDetail pages read", "unit": "count", "before": 18573, "after": 0},
+            {"name": "sandboxes counted stale", "unit": "count", "before": 1, "after": 0},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: alert-stale-backup-root-volume, after as % of before (line 100 %)"', c)
+        self.assertIn("  bar [0.1, 0.0, 0.0]\n  line [100, 100, 100]", c)
+        # Within 20x of each other they still share an absolute axis.
+        near = {"feature": "f", "metrics": [
+            {"name": "a", "unit": "ms", "before": 400, "after": 300}, {"name": "b", "unit": "ms", "before": 40, "after": 30}]}
+        self.assertIn('title "Effect: f in ms (bars after, line before)"', pr_report.effect_chart(near))
 
     def test_axis_labels_drop_the_shared_lead_and_never_repeat(self):
         # #2578: three metrics named "cp-roundtrips ..." drew as "cp-roundtrips…" twice.

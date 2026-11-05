@@ -113,6 +113,19 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 					}
 					return nil, nil
 				}
+				if r.ClaimBase {
+					// After the ack nothing but this claim keeps the base's
+					// packs: the sweep fence for every pack the new recipe
+					// takes from the base. A pack that cannot be claimed (gone,
+					// or the store failed) is not inherited: the unchanged
+					// units are stored again as pieces.
+					for _, p := range rec.Packs() {
+						if cerr := c.st.ClaimPack(ctx, r.Org, p); cerr != nil {
+							logf("base recipe of block %d: pack %s: %v", blk, p, cerr)
+							return nil, nil
+						}
+					}
+				}
 				return rec, nil
 			},
 		},

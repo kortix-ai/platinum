@@ -227,7 +227,7 @@ const VOLUME_METRICS = [
 export type PerfPoint = { t: string; median_s: number };
 export type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
 export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
-export type Volumes = Performance & { dedup_ratio: number | null };
+export type Volumes = Performance & { dedup_ratio: number | null; storage_ratio: number | null };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -320,6 +320,9 @@ export function performanceSql(firstBucket: number) {
 // that is the bill (compressed, history included) and stays as it is. A
 // figure older than two weeks (an org no longer swept) is left out. No bytes
 // shown, only the ratio, for the same inventory reason as above.
+// Storage ratio: the same file bytes ÷ the bytes they are stored in, each
+// chunk's share of its compressed frame, so compression counts. Only orgs
+// whose figure carries stored bytes (a sweep since it was added) are in it.
 export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
   const rows = (await statusDb().execute(sql`
@@ -332,11 +335,13 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
   `)) as any[];
   const [d] = (await statusDb().execute(sql`
-    SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio
+    SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio,
+           sum((value->'own'->>'logical')::float8) FILTER (WHERE value->'own'->>'stored' IS NOT NULL)
+             / nullif(sum((value->'own'->>'stored')::float8), 0) AS storage_ratio
       FROM region_state
      WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'
   `)) as any[];
-  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)) };
+  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)), storage_ratio: d?.storage_ratio == null ? null : r2(Number(d.storage_ratio)) };
 }
 
 // Stale-while-revalidate, single-flight. A failing or slow query can never take

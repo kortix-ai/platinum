@@ -1076,3 +1076,49 @@ func TestStageBindsInOneTransactionAndRetriesEachOnFailure(t *testing.T) {
 		t.Fatalf("the IPv4 and IPv6 bindings must still be tried around the failing MAC: %q", r2.cmds)
 	}
 }
+
+// A VM held for recovery adoption is alive on the bridge but not in vms[]. Read
+// as an unaccounted port it disarmed anti-spoof for the whole host, and the
+// secrets health gate then zeroized every armed credential on it. Its TAP and
+// address are known from its own hypervisor, so it is bound like any other.
+func TestEnsureAntispoofArmsWithAVMHeldForRecovery(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	armedJSON := strings.Replace(bridgeTableJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		strings.Repeat(`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},`, 5)+
+			`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	r.tables["bridge pt_l2_v1"] = armedJSON
+	setBrif(t, "pt-tap-1", "pt-clo-262")
+	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
+
+	// A restored hypervisor's argv carries no NIC; its restore config does.
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "config.json"),
+		[]byte(`{"net":[{"tap":"pt-clo-262","mac":"02:42:00:00:01:06"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tap, ip := restoreConfigTapIP([]string{"/usr/local/bin/cloud-hypervisor", "--api-socket", "/x/api.sock",
+		"--restore", "source_url=file://" + src + ",resume=true"})
+	if tap != "pt-clo-262" || ip != "10.42.1.6" {
+		t.Fatalf("restore config NIC: tap=%q ip=%q", tap, ip)
+	}
+	id := "sbx-held-for-recovery"
+	pendingMu.Lock()
+	pendingVMs[id] = &pendingVM{tap: tap, ip: ip, mac: guestMAC(262), ipOct: 262}
+	pendingMu.Unlock()
+	t.Cleanup(func() { dropPending(id) })
+
+	ensureAntispoof()
+	l2Mu.Lock()
+	armed := antispoofInstalled
+	l2Mu.Unlock()
+	if !armed {
+		t.Fatalf("a held VM's TAP disarmed anti-spoof host-wide: %q", r.allScripts())
+	}
+	joined := strings.Join(r.cmds, "|")
+	if !strings.Contains(joined, `add element bridge pt_l2_v1 tap_ip { "pt-clo-262" . 10.42.1.6 }`) ||
+		!strings.Contains(joined, `add element bridge pt_l2_v1 tap_mac { "pt-clo-262" . 02:42:00:00:01:06 }`) {
+		t.Fatalf("held VM not bound: %v", r.cmds)
+	}
+}

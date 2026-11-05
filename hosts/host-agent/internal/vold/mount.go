@@ -390,6 +390,8 @@ type Mount struct {
 	// trace: the boot trace this mount records (boottrace.go).
 	trace bootTrace
 	wb    mountWB
+	// behind: this mount's acknowledged, unsaved format 2 bytes (chunkbehind.go).
+	behind behindGate
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.

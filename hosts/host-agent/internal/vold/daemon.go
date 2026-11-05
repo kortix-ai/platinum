@@ -195,6 +195,9 @@ type Daemon struct {
 	fa        map[string]*faCommit
 	flushedMu sync.Mutex
 	flushed   []flushedBlock
+	// behindS: format 2 commits acknowledged before their chunk write, and
+	// their unsaved bytes (chunkbehind.go).
+	behindS behindState
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string

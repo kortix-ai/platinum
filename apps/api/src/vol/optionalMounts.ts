@@ -95,15 +95,21 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
   // A detach in flight owns the row (hostApi volume.mount): its completion ends it.
   if (!row || row.m.required !== false || row.deleted || row.m.state === 'unmounting') return false;
   const code = f.code && /^[a-z0-9_]{1,64}$/.test(f.code) ? f.code : 'attach_failed';
-  const d: HoldDecision = { state: 'pending', code, error: String(f.error ?? 'the host could not attach the mount').slice(0, 1000), detail: {} };
+  // A guest built before volumes cannot mount anything, and no retry changes
+  // the guest: held failed once and never retried (retry_at null), with the fix
+  // in the message. prod saw ~2,100 retries a week from ~18 such sandboxes.
+  const noSupport = code === 'template_lacks_volume_support';
+  const d: HoldDecision = noSupport
+    ? { state: 'failed', code, error: "this sandbox's template was built before volumes were available; build a new template from any image and create the sandbox from it", detail: {} }
+    : { state: 'pending', code, error: String(f.error ?? 'the host could not attach the mount').slice(0, 1000), detail: {} };
   const attempts = Number(row.m.attempts ?? 0) + 1;
   const [got] = await db.update(volumeMounts).set({
-    ...holdSet(d, attempts, requestOf(row.m), null), deviceId: null, serial: null, commandId: null,
+    ...holdSet(d, attempts, requestOf(row.m), null), ...(noSupport ? { retryAt: null } : {}), deviceId: null, serial: null, commandId: null,
     shareEffective: null, shareFallbackReason: null, replicaId: null,
   }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting'))).returning({ replicaId: volumeMounts.replicaId });
   if (!got) return false;
   optionalMountStats.hostFailed++;
-  console.warn(`[vol] optional mount ${mountId} (${row.m.mountPath} on ${row.m.sandboxId}) held pending after its host failed it: ${code}: ${d.error}`);
+  console.warn(`[vol] optional mount ${mountId} (${row.m.mountPath} on ${row.m.sandboxId}) held ${d.state} after its host failed it: ${code}: ${d.error}`);
   if (row.m.replicaId) {
     const { releaseReplica } = await import('./nodeReplicas');
     await releaseReplica(row.m.replicaId);

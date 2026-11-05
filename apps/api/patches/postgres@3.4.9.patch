@@ -1,3 +1,4 @@
+Platinum patch revision 2. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..5f6c68896c654d8150f09f289032acb2535cb01b 100644
 --- a/src/connection.js
@@ -621,19 +622,23 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..5f6c68896c654d8150f09f289032acb2
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd2cfdf366 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..f5a0da54c5a0849bd25611e4decd8c36d8fcbab2 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -237,13 +237,54 @@ function Postgres(a, b) {
+@@ -237,13 +237,56 @@
      let savepoints = 0
        , connection
        , prepare = null
 +      , behindBegin = false
 +      , failed = null
++      , committedByBody = false
++      , ownReserved = null
  
      try {
 -      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
 -      return await Promise.race([
+-        scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
 +      // Platinum: BEGIN is pipelined with the transaction's first statements
 +      // instead of costing a round trip of its own (14-17 ms per transaction
 +      // from the control plane to its database). The body starts as soon as
@@ -665,8 +670,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd
 +      await Promise.race([onConnection, began])
 +      behindBegin = true
 +      const result = Promise.race([
-         scope(connection, fn),
--        new Promise((_, reject) => connection.onclose = reject)
++        scope(connection, fn),
 +        // The connection went away: nothing more of this body may run, not
 +        // in autocommit on the reconnected connection.
 +        new Promise((_, reject) => connection.onclose = e => {
@@ -682,10 +686,42 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd
      } catch (error) {
        throw error
      }
-@@ -290,6 +331,27 @@ function Postgres(a, b) {
+@@ -265,17 +308,28 @@
+         if (uncaughtError)
+           throw uncaughtError
+       } catch (e) {
++        // Platinum: nor is there one to roll back after a COMMIT the body sent,
++        // once that COMMIT ran: the server answered ReadyForQuery 'I' and the
++        // pool took the connection back (it may already carry another
++        // transaction, which a ROLLBACK here would end). A COMMIT that never
++        // ran (the server skipped it behind a failed statement of the
++        // pipelined BEGIN's group, up to that group's Sync) ended nothing: the
++        // transaction is open and aborted, the connection still this one's,
++        // and only a ReadyForQuery 'I' gives it back to the pool.
+         await (name
+           ? sql`rollback to ${ sql(name) }`
+-          : sql`rollback`
++          : committedByBody && connection.reserved !== ownReserved ? null : sql`rollback`
+         )
+         throw e instanceof PostgresError && e.code === '25P02' && uncaughtError || e
+       }
+ 
+       if (!name) {
++        // Platinum: a body that sent COMMIT behind its last statements (and
++        // threw if any of them, COMMIT included, did not run) has ended the
++        // transaction in the round trip of that batch.
+         prepare
+           ? await sql`prepare transaction '${ sql.unsafe(prepare) }'`
+-          : await sql`commit`
++          : committedByBody ? null : await sql`commit`
+       }
+ 
+       return result
+@@ -290,6 +344,28 @@
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
++        if (!name && q.strings.length === 1 && /^\s*commit\s*;?\s*$/i.test(q.strings[0])) committedByBody = true
 +        q.inTx = true // Platinum: warm on open ranks a transaction's statements first
 +        if (failed)
 +          return q.reject(failed) // BEGIN was refused: nothing runs outside the transaction
@@ -710,7 +746,16 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..a5910fadc88ab2ba68623ac517e85cbd
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -496,6 +558,23 @@ function parseOptions(a, b) {
+@@ -299,7 +375,7 @@
+     function onexecute(c) {
+       connection = c
+       move(c, reserved)
+-      c.reserved = () => queries.length
++      c.reserved = ownReserved = () => queries.length
+         ? c.execute(queries.shift())
+         : move(c, reserved)
+     }
+@@ -496,6 +572,23 @@
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },

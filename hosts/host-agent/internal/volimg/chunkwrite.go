@@ -1621,6 +1621,10 @@ func (cw *chunkWriter) finishPack() {
 		cw.upFail(cw.ctx.Err())
 		return
 	}
+	// The level is chosen as the pack is sealed: the write's new bytes so
+	// far include this pack's, and only a full pack compresses at the bulk
+	// level (the write's tail is what a small commit waits for).
+	level := packLevel(pb.Len() >= cw.packTarget(), cw.w.Plan.Whole, cw.res.NewBytes)
 	// The raw frames and, while compressing, as much again for the body.
 	mem := 2 * int64(pb.Len())
 	if err := cw.memWait(mem); err != nil {
@@ -1641,7 +1645,7 @@ func (cw *chunkWriter) finishPack() {
 			cw.upFail(cw.ctx.Err())
 			return
 		}
-		body, sha, refs := pb.Finish()
+		body, sha, refs := pb.FinishAt(level)
 		<-packCompress
 		pb = nil
 		// Only the body is held from here on.

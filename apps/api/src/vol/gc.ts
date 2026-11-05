@@ -1762,7 +1762,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
            error_message = 'gateway host lost before the command finished; requeued on another gateway'
       FROM hosts h
      WHERE h.id = c.host_id
-       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.flush_l2')
+       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.gateway.convert', 'volume.flush_l2')
        AND c.status IN ('pending', 'in_progress')
        AND c.created_at < now() - interval '30 seconds'
        AND (h.state = 'lost' OR h.vol_v < 1 OR h.last_heartbeat IS NULL OR h.last_heartbeat < now() - interval '60 seconds')
@@ -1772,7 +1772,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
     console.warn(`[vol] ${c.op} ${c.id} was on a dead gateway host; failed and requeued`);
     if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, 'gateway host lost before the merge finished');
     // A flush_l2 needs nothing: the fast-ack reconciler sends another.
-    else if (c.op !== 'volume.flush_l2' && c.volume_id) notifyVol(subimageKey(c.volume_id));
+    else if (c.op !== 'volume.flush_l2' && c.op !== 'volume.gateway.convert' && c.volume_id) notifyVol(subimageKey(c.volume_id));
   }
 }
 

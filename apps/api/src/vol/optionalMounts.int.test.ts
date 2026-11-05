@@ -339,6 +339,25 @@ dbTest('a host that could not attach an optional mount holds it pending; a requi
   expect([q.state, q.unmounted_at !== null]).toEqual(['failed', true]);
 });
 
+dbTest('template_lacks_volume_support on an optional mount fails once with the fix in it and is never retried', async () => {
+  const { reportMount } = await import('./mounts');
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const data = await volume();
+  const res = await create({ '/opt': { volume: data.name, required: false } });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  const opt = await row(sbx, '/opt');
+  await quiet(() => reportMount(HOST, opt.id, { state: 'failed', code: 'template_lacks_volume_support', error: 'guest agent lacks vol1' }));
+  const o = await row(sbx, '/opt');
+  expect([o.state, o.unmounted_at, o.error_code, o.retry_at]).toEqual(['failed', null, 'template_lacks_volume_support', null]);
+  expect(o.error).toContain('built before volumes');
+  // Not even a new head makes it due.
+  await pg`UPDATE volumes SET head_commit_id = ${data.c1} WHERE id = ${data.volId}`;
+  expect((await quiet(() => retryHeldMounts())).claimed).toBe(0);
+  expect((await row(sbx, '/opt')).attempts).toBe(1);
+});
+
 dbTest('a stop parks a held mount; the next boot leaves it out and makes it due', async () => {
   const { onSandboxState, volMountsForCommand } = await import('./mounts');
   const { db } = await import('../db/client');

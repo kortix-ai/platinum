@@ -5,6 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { recipePacksRaw } from './format';
+import { CHUNK_REC } from './format';
 import { HeadChunks, sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
 
@@ -154,6 +155,41 @@ describe('the sweep and format 2', () => {
     expect(has(w, 'packs', sha('p2'))).toBe(true);
   });
 
+  // A commit acknowledged before its chunk write: the head's map names block
+  // b5, whose recipe is not stored yet (the control plane holds b5 pending).
+  // A run in that window reclaims nothing b5 needs, and the claim the write
+  // makes of a pack the sweep already quarantined (the base commit that held
+  // p1 had expired) restores it, so the next run, which lists the recipe,
+  // keeps it.
+  test('a sweep between the ack and the recipe never costs the late recipe a pack', async () => {
+    const w = world();
+    const b5 = sha('b5'), p10 = sha('p10');
+    w.maps.set(sha('segA'), [sha('b1'), sha('b2'), sha('b3'), b5]);
+    // The base commit's recipes are gone from reach: p1 is named by nothing.
+    w.recipes.delete(sha('b1'));
+    w.store.delete(okey('recipes', sha('b1')));
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    io.held = async () => new Set([b5]);
+    await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4 });
+    // Pending b5 has no recipe and no block object to lose; p1 is quarantined.
+    expect(has(w, 'packs', sha('p1'))).toBe(false);
+    expect(w.store.has(tkey('packs', sha('p1')))).toBe(true);
+    // The write: its claim restores p1 from trash (fresh mtime), it stores
+    // p10, and only then its recipe for b5.
+    const trashed = w.store.get(tkey('packs', sha('p1')))!;
+    w.store.set(okey('packs', sha('p1')), { ...trashed, mtimeMs: NOW + 1 * H });
+    w.store.set(okey('packs', p10), { size: 8000, mtimeMs: NOW + 1 * H });
+    w.recipes.set(b5, [sha('p1'), p10]);
+    w.store.set(okey('recipes', b5), { size: 300, mtimeMs: NOW + 1 * H });
+    await io.saveProgress(null as unknown as SweepProgress);
+    io.held = async () => new Set();
+    await sweepSharded(io, { now: NOW + 26 * H, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4 });
+    expect(has(w, 'packs', sha('p1'))).toBe(true);
+    expect(has(w, 'packs', p10)).toBe(true);
+    expect(has(w, 'recipes', b5)).toBe(true);
+  });
+
   test('an org that never had a format 2 volume lists no recipes or packs', async () => {
     const w = world(false);
     w.vols[0]!.chunked = false;
@@ -232,21 +268,23 @@ describe('the dedup figure never changes or stops the sweep', () => {
       expect(got.out.bill).toEqual(base.out.bill);
       expect(got.out.quarantined).toBe(base.out.quarantined);
       if (faults.segment) expect(got.out.heads!.own.volumes).toBe(0); // left out, not failed
-      else expect(got.out.heads!.own).toEqual({ volumes: 1, logical: 3 << 20, raw: 3 << 20 }); // b1, b2 counted whole, b3 whole
+      else expect(got.out.heads!.own).toEqual({ volumes: 1, logical: 3 << 20, raw: 3 << 20, stored: 3 << 20 }); // b1, b2 counted whole, b3 whole
     }
   });
 });
 
 describe('the dedup figure\'s chunk count', () => {
   const recs = (from: number, n: number, own: boolean) => {
-    const b = Buffer.alloc(n * 36);
+    const b = Buffer.alloc(n * CHUNK_REC);
     for (let i = 0; i < n; i++) {
-      b.writeUInt32LE(8192 + ((from + i) % 31) * 8192, i * 36);
-      Buffer.from(sha(`c${from + i}`), 'hex').copy(b, i * 36 + 4);
+      b.writeUInt32LE(8192 + ((from + i) % 31) * 8192, i * CHUNK_REC);
+      b.writeUInt32LE(Math.floor((8192 + ((from + i) % 31) * 8192) / 3), i * CHUNK_REC + 4);
+      Buffer.from(sha(`c${from + i}`), 'hex').copy(b, i * CHUNK_REC + 8);
     }
     return { b, own };
   };
   const exact = (from: number, n: number) => { let t = 0; for (let i = 0; i < n; i++) t += 8192 + ((from + i) % 31) * 8192; return t; };
+  const exactStored = (from: number, n: number) => { let t = 0; for (let i = 0; i < n; i++) t += Math.floor((8192 + ((from + i) % 31) * 8192) / 3); return t; };
 
   test('exact below the cap: each chunk once, owned when any non-fork head references it', () => {
     const h = new HeadChunks();
@@ -255,6 +293,19 @@ describe('the dedup figure\'s chunk count', () => {
     h.add(recs(0, 1000, true).b, true); // again: no change
     expect(h.level).toBe(0);
     expect(h.raw()).toEqual([exact(0, 1000), exact(0, 1500)]);
+    // The stored share of each distinct chunk is counted once, like its raw bytes.
+    expect(h.totals().stored).toEqual([exactStored(0, 1000), exactStored(0, 1500)]);
+  });
+
+  test('a chunk at the format maximum keeps its raw and stored bytes apart', () => {
+    const h = new HeadChunks();
+    const b = Buffer.alloc(CHUNK_REC);
+    b.writeUInt32LE(4 << 20, 0);
+    b.writeUInt32LE(4 << 20, 4); // stored share clamps under 2^22
+    Buffer.from(sha('big'), 'hex').copy(b, 8);
+    h.add(b, true);
+    expect(h.totals().raw).toEqual([4 << 20, 4 << 20]);
+    expect(h.totals().stored).toEqual([(1 << 22) - 1, (1 << 22) - 1]);
   });
 
   // 1.2 M records, each a sha256 built here: real CPU work (~2-5 s on a

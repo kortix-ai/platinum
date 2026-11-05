@@ -67,6 +67,9 @@ func volGatewayInit() {
 		Parallelism: par,
 		CP:          volGWCP{},
 		Logf:        log.Printf,
+		// A conversion's chunks are deduplicated through the control
+		// plane's chunk catalog, as a mount's format 2 commits are.
+		Catalog: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} },
 		// One drive merge in this many checks its indexes against full
 		// walks (0: 32, below 0: never), on heads up to the entry cap. The
 		// check reports and never fails a merge unless ENFORCE is 1.
@@ -326,6 +329,16 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		res, err = gw.SubImage(ctx, req)
+	case "volume.gateway.convert":
+		// Format 1 to 2 (volgw/convert.go): recipes and packs for the head
+		// image's blocks, verified. Writes no commit; the control plane flips
+		// the volume's format on the verified result.
+		var req volgw.ConvertReq
+		if err = json.Unmarshal(c.Payload, &req); err != nil {
+			err = fmt.Errorf("volume.gateway.convert: invalid payload: %w", err)
+			break
+		}
+		res, err = gw.Convert(ctx, req)
 	case "volume.gateway.mkempty":
 		var req struct {
 			SizeGiB int `json:"sizeGiB"`
