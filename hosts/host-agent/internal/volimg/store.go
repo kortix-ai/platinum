@@ -339,7 +339,7 @@ func (s *S3Store) key(rel string) string {
 }
 
 func (s *S3Store) acquire(ctx context.Context) error { return s.sem.acquire(ctx) }
-func (s *S3Store) release()                          { s.sem.release() }
+func (s *S3Store) release(ctx context.Context)       { s.sem.release(ctx) }
 
 // startHedge admits one hedge request, or says no. A hedge is optional: it
 // never waits for a slot, never runs while the store's share is lowered or
@@ -359,7 +359,7 @@ func (s *S3Store) startHedge() bool {
 }
 
 func (s *S3Store) endHedge() {
-	s.sem.release()
+	s.sem.releaseHedge()
 	s.hedges.Add(-1)
 }
 
@@ -433,7 +433,7 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 				if hedge {
 					s.endHedge()
 				} else {
-					s.release()
+					s.release(cctx)
 				}
 				held = false
 			}
@@ -655,7 +655,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		if hedge {
 			s.endHedge()
 		} else {
-			s.release()
+			s.release(cctx)
 		}
 		ch <- err
 	}
@@ -729,7 +729,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 				ch <- res{err: err}
 				return
 			}
-			defer s.release()
+			defer s.release(cctx)
 		}
 		oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
 		switch {
@@ -773,7 +773,7 @@ func (s *S3Store) refresh(ctx context.Context, key string) error {
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx,
@@ -790,7 +790,7 @@ func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
@@ -1081,7 +1081,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	if err := s.acquire(ctx); err != nil {
 		return nil, 0, time.Time{}, false, err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, statTimeout)
 	defer cancel()
 	opts := minio.GetObjectOptions{}

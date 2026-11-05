@@ -169,7 +169,7 @@ func (s *S3Store) putIfAbsent(ctx context.Context, key string, body []byte) (cre
 	if err := s.acquire(ctx); err != nil {
 		return false, err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	pctx, cancel := context.WithTimeout(ctx, flushLinkPutTimeout)
 	defer cancel()
 	u, err := s.mc.PresignedPutObject(pctx, s.bucket, key, time.Minute)
