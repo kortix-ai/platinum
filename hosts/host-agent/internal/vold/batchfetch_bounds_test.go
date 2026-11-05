@@ -244,3 +244,157 @@ func TestWarmRecipesEndsWithMount(t *testing.T) {
 		t.Fatal("a stopped mount's prefetch ran")
 	}
 }
+
+// Guest reads of a block a slow batch holds do not each fetch it: one
+// fetches, the rest join it.
+func TestDemandReadersShareOneSelfFetch(t *testing.T) {
+	d, _, _ := prewarmFixture(t)
+	raw := make([]byte, BlockSize)
+	raw[0] = 5
+	h := sum(raw).String()
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var batch sync.WaitGroup
+	batch.Add(1)
+	go func() {
+		defer batch.Done()
+		d.l1.EnsureMany(context.Background(), "org", []string{h}, func(ctx context.Context, idx []int, done func(int, []byte, error)) {
+			close(started)
+			<-release
+			done(idx[0], raw, nil)
+		})
+	}()
+	<-started
+	var own atomic.Int64
+	fetch := func(context.Context) ([]byte, error) {
+		own.Add(1)
+		time.Sleep(150 * time.Millisecond)
+		return raw, nil
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p := make([]byte, 8)
+			if _, err := d.l1.ReadAt(context.Background(), "org", h, p, 0, fetch); err != nil || p[0] != 5 {
+				t.Errorf("read: %v %v", err, p[0])
+			}
+		}()
+	}
+	wg.Wait()
+	close(release)
+	batch.Wait()
+	if n := own.Load(); n != 1 {
+		t.Fatalf("%d self-fetches of one block, want 1", n)
+	}
+}
+
+// A demand read whose own fetch fails still takes the block when the batch
+// lands it.
+func TestDemandFetchFailureJoinsBatch(t *testing.T) {
+	d, _, _ := prewarmFixture(t)
+	raw := make([]byte, BlockSize)
+	raw[0] = 6
+	h := sum(raw).String()
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var batch sync.WaitGroup
+	batch.Add(1)
+	go func() {
+		defer batch.Done()
+		d.l1.EnsureMany(context.Background(), "org", []string{h}, func(ctx context.Context, idx []int, done func(int, []byte, error)) {
+			close(started)
+			<-release
+			done(idx[0], raw, nil)
+		})
+	}()
+	<-started
+	go func() { time.Sleep(200 * time.Millisecond); close(release) }()
+	p := make([]byte, 8)
+	_, err := d.l1.ReadAt(context.Background(), "org", h, p, 0, func(context.Context) ([]byte, error) {
+		return nil, errors.New("s3 hiccup")
+	})
+	batch.Wait()
+	if err != nil || p[0] != 6 {
+		t.Fatalf("read after a failed self-fetch: %v %v", err, p[0])
+	}
+}
+
+// budgetBatcher blocks AcquireBatch until opened, and counts what it reads.
+type budgetBatcher struct {
+	open  chan struct{}
+	reads atomic.Int64
+	held  atomic.Bool
+}
+
+func (b *budgetBatcher) AcquireBatch(ctx context.Context, n int) (func(), error) {
+	select {
+	case <-b.open:
+		return func() {}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (b *budgetBatcher) BatchHeld(ctx context.Context) context.Context {
+	b.held.Store(true)
+	return ctx
+}
+func (b *budgetBatcher) GetBlocks(ctx context.Context, org string, shas []string, done func(int, []byte, error)) {
+	b.reads.Add(1)
+	for i := range shas {
+		raw := make([]byte, BlockSize)
+		done(i, raw, nil)
+	}
+}
+
+// A batch waiting for memory has claimed nothing, so a guest read of its
+// blocks fetches them like any other read instead of waiting out a grace.
+func TestBatchClaimsOnlyAfterMemory(t *testing.T) {
+	d, _, _ := prewarmFixture(t)
+	bb := &budgetBatcher{open: make(chan struct{})}
+	var a Sha
+	a[0] = 3
+	done := make(chan struct{})
+	go func() {
+		d.ensureBatch(context.Background(), bb, "org", []Sha{a}, nil)
+		close(done)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	d.l1.mu.Lock()
+	n := len(d.l1.flight)
+	d.l1.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d blocks claimed while the batch waits for memory", n)
+	}
+	close(bb.open)
+	<-done
+	if bb.reads.Load() != 1 || !bb.held.Load() {
+		t.Fatalf("reads %d held %v", bb.reads.Load(), bb.held.Load())
+	}
+}
+
+// The mount-open recipe prefetch leaves out blocks the L1 already holds.
+func TestWarmRecipesSkipsCachedBlocks(t *testing.T) {
+	d, _, _ := prewarmFixture(t)
+	w := &warmRecorder{memStore: memStore{m: map[string][]byte{}}}
+	d.cfg.Store = w
+	l1, err := NewL1(t.TempDir(), 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.l1 = l1
+	raw := make([]byte, BlockSize)
+	raw[0] = 1
+	have := sum(raw)
+	if err := d.l1.Insert("org", have.String(), raw); err != nil {
+		t.Fatal(err)
+	}
+	var other Sha
+	other[0] = 9
+	base := &ImageMap{SizeBytes: 2 * BlockSize, Blocks: []Sha{have, other}}
+	d.warmRecipes("org", "k", base, make(chan struct{}))
+	if len(w.shas) != 1 || w.shas[0] != other.String() {
+		t.Fatalf("prefetched %v", w.shas)
+	}
+}

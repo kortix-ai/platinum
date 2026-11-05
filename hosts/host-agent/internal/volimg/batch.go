@@ -86,9 +86,10 @@ func assembleBatch(ctx context.Context, cs ChunkStore, org string, shas []string
 	// quarantined pack is restored here: a block this cannot read is read on
 	// its own, which reads its recipe afresh before it may restore.
 	rctx := withoutRestore(ctx)
-	if len(refs) > 0 {
+	if _, held := ctx.Value(batchHeldKey{}).(bool); len(refs) > 0 && !held {
 		// Hold the batch's transient memory (the chunks it reads and the
-		// blocks it assembles) against the host-wide budget.
+		// blocks it assembles) against the host-wide budget, unless the
+		// caller took it before it claimed the blocks (AcquireBatch).
 		release, err := batchMem.acquire(ctx, int64(len(shas))*2*BlockSize)
 		if err != nil {
 			for i := range shas {
@@ -162,6 +163,35 @@ func assembleFrom(ctx context.Context, rec *Recipe, want SHA, sha string, read f
 	}
 	return buf, err
 }
+
+type batchHeldKey struct{}
+
+// BatchBudget is a store whose batch reads can have their memory acquired
+// ahead of the read: a caller that claims blocks for the batch (so readers
+// join it) acquires first, so a claim is never held while the batch waits
+// for memory, and marks the context it then reads under (BatchHeld).
+type BatchBudget interface {
+	AcquireBatch(ctx context.Context, blocks int) (release func(), err error)
+	BatchHeld(ctx context.Context) context.Context
+}
+
+func acquireBatch(ctx context.Context, blocks int) (func(), error) {
+	return batchMem.acquire(ctx, int64(blocks)*2*BlockSize)
+}
+
+func batchHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, batchHeldKey{}, true)
+}
+
+func (s *S3Store) AcquireBatch(ctx context.Context, blocks int) (func(), error) {
+	return acquireBatch(ctx, blocks)
+}
+func (s *S3Store) BatchHeld(ctx context.Context) context.Context { return batchHeld(ctx) }
+
+func (m *MemStore) AcquireBatch(ctx context.Context, blocks int) (func(), error) {
+	return acquireBatch(ctx, blocks)
+}
+func (m *MemStore) BatchHeld(ctx context.Context) context.Context { return batchHeld(ctx) }
 
 // batchMem bounds the memory the batched reads of the whole host hold at
 // once; SetBatchMemory sizes it from the L1 budget.

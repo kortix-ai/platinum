@@ -26,6 +26,13 @@ type BlockBatcher interface {
 	GetBlocks(ctx context.Context, org string, shas []string, done func(i int, raw []byte, err error))
 }
 
+// BatchBudget is what a store offers to take a batch's memory before the
+// batch claims its blocks (volimg.BatchBudget).
+type BatchBudget interface {
+	AcquireBatch(ctx context.Context, blocks int) (release func(), err error)
+	BatchHeld(ctx context.Context) context.Context
+}
+
 // RecipeWarmer is what a store with an on-disk recipe cache offers
 // (volimg.RecipeWarmer).
 type RecipeWarmer interface {
@@ -75,7 +82,27 @@ func (d *Daemon) ensureBatch(ctx context.Context, bb BlockBatcher, org string, s
 	for i, s := range shas {
 		hs[i] = s.String()
 	}
+	// The batch's memory is acquired before its blocks are claimed: a claim
+	// is a promise that the block is being fetched, so it is not made while
+	// the batch waits for memory.
+	release := func() {}
+	if bud, ok := bb.(BatchBudget); ok {
+		actx, cancel := context.WithTimeout(ctx, batchFetchTimeout)
+		rel, err := bud.AcquireBatch(actx, len(hs))
+		cancel()
+		if err != nil {
+			res = make([]manyResult, len(shas))
+			for i := range res {
+				res[i].Err = err
+			}
+			return res
+		}
+		release = rel
+		ctx = bud.BatchHeld(ctx)
+	}
+	defer release()
 	return d.l1.EnsureMany(ctx, org, hs, func(c context.Context, idx []int, done func(i int, raw []byte, err error)) {
+		defer release()
 		sub := make([]string, len(idx))
 		for j, i := range idx {
 			sub[j] = hs[i]
@@ -168,6 +195,9 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct
 		}
 		if !s.IsZero() && !seen[s] {
 			seen[s] = true
+			if d.l1.Has(org, s.String()) {
+				continue // in the cache: its recipe is not wanted
+			}
 			shas = append(shas, s.String())
 		}
 	}

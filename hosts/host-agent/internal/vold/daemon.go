@@ -609,7 +609,9 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	if d.packed(spec.Policy.Format) {
 		go d.warmLocators(m.org(), m.ls.Load().base)
 	}
-	if spec.Policy.Format == FormatChunked && !spec.Root {
+	// Only a new mount's start is warmed: a reopened or recovered mount's
+	// reads are already warm, in its L1 and the recipe cache.
+	if serr != nil && spec.Policy.Format == FormatChunked && !spec.Root {
 		go d.warmRecipes(m.org(), m.key(), m.ls.Load().base, m.stopCh)
 	}
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {

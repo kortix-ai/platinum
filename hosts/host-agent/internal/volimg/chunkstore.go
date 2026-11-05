@@ -150,7 +150,14 @@ func (s *S3Store) GetRecipe(ctx context.Context, org, sha string) (*Recipe, erro
 	if rd := s.recipeDisk.Load(); rd != nil {
 		if blob, ok := rd.get(k); ok {
 			if rec, err := decodeRecipeBlob(sha, blob); err == nil {
-				recipeCache.put(k, rec)
+				// Kept in memory unless a write or another read has
+				// replaced it since the blob was read.
+				mu := s.stripe(k)
+				mu.Lock()
+				if _, held := recipeCache.get(k); !held && rd.has(k) {
+					recipeCache.put(k, rec)
+				}
+				mu.Unlock()
 				return rec, nil
 			}
 			rd.del(k)
@@ -161,6 +168,25 @@ func (s *S3Store) GetRecipe(ctx context.Context, org, sha string) (*Recipe, erro
 		return nil, err
 	}
 	return rec, nil
+}
+
+// GetRecipeFresh reads the recipe of block sha from the object store itself,
+// through neither the memory nor the disk recipe cache, and keeps nothing.
+// A commit that inherits chunk references from a base recipe takes them from
+// here: a cached recipe is a hint that another host's rewrite of the block
+// may have outdated, and a reference to a pack the sweep has since taken
+// would be written into the new recipe unclaimed.
+func (s *S3Store) GetRecipeFresh(ctx context.Context, org, sha string) (*Recipe, error) {
+	want, err := ParseSHA(sha)
+	if err != nil {
+		return nil, err
+	}
+	return s.fetchRecipe(ctx, org, sha, want, nil, false)
+}
+
+// FreshRecipeStore is a store that can read a recipe past its caches.
+type FreshRecipeStore interface {
+	GetRecipeFresh(ctx context.Context, org, sha string) (*Recipe, error)
 }
 
 // getRecipeBlob reads recipes/<sha> from the org, else from trash (and puts

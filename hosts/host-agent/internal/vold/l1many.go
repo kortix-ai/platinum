@@ -44,7 +44,7 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 		if o := l.flight[key]; o != nil {
 			others[i] = o
 		} else {
-			c := &l1Call{done: make(chan struct{}), batch: true}
+			c := &l1Call{done: make(chan struct{}), batch: true, since: time.Now()}
 			l.flight[key] = c
 			calls[i] = c
 			mine = append(mine, i)
@@ -73,6 +73,7 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 		}
 		if err == nil {
 			l.Fetches.Add(1)
+			l.noteBatchBlock(time.Since(c.since))
 			if !stored {
 				c.raw = raw
 			}

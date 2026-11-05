@@ -418,3 +418,43 @@ func TestMemBudget(t *testing.T) {
 		t.Fatalf("used = %d", b.used)
 	}
 }
+
+// A commit's base recipe is read from the store, never from a cache: a
+// stale disk recipe (another host rewrote the block's layout) would put
+// references to a pack nothing claims into the new recipe.
+func TestGetRecipeFreshBypassesCaches(t *testing.T) {
+	ctx := context.Background()
+	st, fake := newFakeStore(t)
+	org := uniqueOrg(t)
+	r := rand.New(rand.NewPCG(91, 92))
+	sha, _, truth := putRandomBlock(t, ctx, st, org, r)
+	_, _, other := putRandomBlock(t, ctx, st, org, r)
+
+	st2 := NewS3Store(S3Config{Client: st.mc, Bucket: "bkt", Root: "vol", Parallelism: 4, BlockCache: -1})
+	if err := st2.SetRecipeCache(t.TempDir(), 64<<20); err != nil {
+		t.Fatal(err)
+	}
+	recipeCache = newCountLRU[*Recipe](8192)
+	// The disk holds a recipe the store no longer has under sha.
+	st2.recipeDisk.Load().put(recipeKey(org, sha), Encode(EncodeRecipe(other)))
+	stale, err := st2.GetRecipe(ctx, org, sha)
+	if err != nil || len(stale.Chunks) != len(other.Chunks) || stale.Chunks[0] != other.Chunks[0] {
+		t.Fatalf("setup: the cached read did not return the planted recipe (%v)", err)
+	}
+	recipeCache = newCountLRU[*Recipe](8192)
+	before := fake.recipeGets.Load()
+	var fs FreshRecipeStore = st2
+	got, err := fs.GetRecipeFresh(ctx, org, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fake.recipeGets.Load() != before+1 {
+		t.Fatal("a fresh read did not go to the store")
+	}
+	if len(got.Chunks) != len(truth.Chunks) || got.Chunks[0] != truth.Chunks[0] {
+		t.Fatal("a fresh read returned a cached recipe")
+	}
+	if _, ok := recipeCache.get(recipeKey(org, sha)); ok {
+		t.Fatal("a fresh read was kept in the memory cache")
+	}
+}

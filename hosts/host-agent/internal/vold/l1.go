@@ -52,6 +52,9 @@ type L1 struct {
 	// Waiting: reads (ReadAt) waiting on a fetch now. A boot-trace
 	// prefetch's optional blocks wait for it to be zero.
 	Waiting atomic.Int64
+	// batchNs is a running average of how long a batch block takes from its
+	// claim to landing (joinGrace).
+	batchNs atomic.Int64
 }
 
 type l1Entry struct {
@@ -72,12 +75,41 @@ type l1Call struct {
 	// batch: claimed by EnsureMany for a batch of blocks, whose fetch lands
 	// all at once; a guest read does not wait out a whole batch (demandJoinGrace).
 	batch bool
+	// since is when a batch claimed the block; demand, guarded by L1.mu, is
+	// the one fetch a guest read of it has taken over to (every other guest
+	// read of the block joins that, not fetches again).
+	since  time.Time
+	demand *l1Call
 }
 
 // demandJoinGrace is how long a guest read that finds its block claimed by a
 // batch waits for it before reading the block itself: the batch is background
 // work (its lane has no demand reserve) and is as slow as its slowest range.
+//
+// The wait is at least this, and grows with how long batch blocks have been
+// taking (L1.batchNs, an average of claim to landing): a read that waits for
+// a batch that is about to land must not fetch the block again.
 const demandJoinGrace = 25 * time.Millisecond
+
+// demandJoinMax caps the adaptive wait.
+const demandJoinMax = 500 * time.Millisecond
+
+// joinGrace is how long after its claim a guest read waits for batch call c
+// before it fetches the block itself.
+func (l *L1) joinGrace(c *l1Call) time.Duration {
+	g := max(demandJoinGrace, min(2*time.Duration(l.batchNs.Load()), demandJoinMax))
+	return max(g-time.Since(c.since), 0)
+}
+
+// noteBatchBlock folds how long a batch block took into the average.
+func (l *L1) noteBatchBlock(d time.Duration) {
+	old := l.batchNs.Load()
+	if old == 0 {
+		l.batchNs.Store(int64(d))
+		return
+	}
+	l.batchNs.Store(old + (int64(d)-old)/8)
+}
 
 // NewL1 opens the cache at dir. The existing contents are indexed in the
 // background; until that finishes a lookup miss falls back to a stat.
@@ -373,30 +405,13 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 			l.mu.Unlock()
 			var grace <-chan time.Time
 			if demand && other.batch {
-				t := time.NewTimer(demandJoinGrace)
+				t := time.NewTimer(l.joinGrace(other))
 				defer t.Stop()
 				grace = t.C
 			}
 			select {
 			case <-grace:
-				// Read it here, in this read's own lane. The batch still
-				// owns the claim and stores the block when it lands.
-				raw, err := fetch(context.WithoutCancel(ctx))
-				if err != nil {
-					return nil, err
-				}
-				if len(raw) != BlockSize {
-					return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
-				}
-				stored, err := l.insert(org, sha, raw)
-				if err != nil {
-					return nil, err
-				}
-				l.Fetches.Add(1)
-				if stored {
-					return nil, nil
-				}
-				return raw, nil
+				return l.demandFetch(ctx, org, sha, other, fetch)
 			case <-other.done:
 				if other.err == nil && other.raw != nil {
 					return other.raw, nil
@@ -438,6 +453,87 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 	close(c.done)
 	if err != nil {
 		return nil, err
+	}
+	return raw, nil
+}
+
+// demandFetch is a guest read's fetch of a block a batch has claimed and has
+// not landed within the grace. One guest read fetches (in its own lane); the
+// others join it, and all of them take the batch's block if that lands first.
+// If the fetch fails, the batch may still deliver. The batch keeps the claim
+// and stores the block when it lands.
+func (l *L1) demandFetch(ctx context.Context, org, sha string, batch *l1Call, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	l.mu.Lock()
+	d := batch.demand
+	lead := d == nil
+	if lead {
+		d = &l1Call{done: make(chan struct{})}
+		batch.demand = d
+	}
+	l.mu.Unlock()
+	if !lead {
+		select {
+		case <-batch.done:
+			if batch.err != nil {
+				select {
+				case <-d.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return d.raw, d.err
+			}
+			return batch.raw, nil
+		case <-d.done:
+			if d.err != nil {
+				select {
+				case <-batch.done:
+					return batch.raw, batch.err
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return d.raw, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchFetchTimeout)
+	defer cancel()
+	raw, err := l.fetchInsert(fctx, org, sha, fetch)
+	d.raw, d.err = raw, err
+	close(d.done)
+	if err != nil {
+		// The batch may still land it.
+		select {
+		case <-batch.done:
+			if batch.err == nil {
+				return batch.raw, nil
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+// fetchInsert fetches a block and stores it; the raw bytes come back only
+// when the block was not stored (admit refused), so a caller can still serve it.
+func (l *L1) fetchInsert(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	raw, err := fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
+	}
+	stored, err := l.insert(org, sha, raw)
+	if err != nil {
+		return nil, err
+	}
+	l.Fetches.Add(1)
+	if stored {
+		return nil, nil
 	}
 	return raw, nil
 }
