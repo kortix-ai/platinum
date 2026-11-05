@@ -4,21 +4,28 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// slowMaps answers GetMap after a fixed delay and records how many calls were
-// in flight at once.
-type slowMaps struct {
+// waveMaps holds every GetMap until want of them are in flight at once (or
+// a generous bound passes), and records the most it saw at once. An open
+// that fetches all segments in one wave releases itself as the last one
+// arrives; one that fetches in two waves never fills the first and shows
+// fewer than want in flight. No wall-clock bound, so a loaded runner only
+// makes it slower, never wrong.
+type waveMaps struct {
 	ObjectStore
 	maps         map[string][]byte
-	delay        time.Duration
+	want         int32
+	full         chan struct{}
+	once         sync.Once
 	now, maxSeen atomic.Int32
 }
 
-func (s *slowMaps) GetMap(_ context.Context, _, sha string) ([]byte, error) {
+func (s *waveMaps) GetMap(ctx context.Context, _, sha string) ([]byte, error) {
 	n := s.now.Add(1)
 	defer s.now.Add(-1)
 	for {
@@ -27,7 +34,14 @@ func (s *slowMaps) GetMap(_ context.Context, _, sha string) ([]byte, error) {
 			break
 		}
 	}
-	time.Sleep(s.delay)
+	if n >= s.want {
+		s.once.Do(func() { close(s.full) })
+	}
+	select {
+	case <-s.full:
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+	}
 	return s.maps[sha], nil
 }
 
@@ -48,7 +62,7 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	if len(bodies) != 25 {
 		t.Fatalf("%d segments, want 25", len(bodies))
 	}
-	store := &slowMaps{maps: map[string][]byte{}, delay: 40 * time.Millisecond}
+	store := &waveMaps{maps: map[string][]byte{}, want: 25, full: make(chan struct{})}
 	for s, body := range bodies {
 		store.maps[*desc.Segments[s]] = body
 	}
@@ -60,13 +74,10 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	d := &Daemon{cfg: Config{Objects: store, DataDir: dir}, mounts: map[string]*Mount{}}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	t.Cleanup(d.cancel)
-	t0 := time.Now()
 	if _, _, err := d.loadImage(context.Background(), "org", "vol_1", ref); err != nil {
 		t.Fatal(err)
 	}
-	took := time.Since(t0)
-	t.Logf("25 segments, 40 ms per GET: %v, %d in flight at most", took, store.maxSeen.Load())
-	if store.maxSeen.Load() < 25 || took > 75*time.Millisecond {
-		t.Fatalf("took %v with %d in flight at most; one wave is ~40 ms with all 25 at once", took, store.maxSeen.Load())
+	if got := store.maxSeen.Load(); got < 25 {
+		t.Fatalf("%d map GETs in flight at most; one wave has all 25 at once", got)
 	}
 }
