@@ -202,6 +202,8 @@ const POLICIES: Record<string, OpPolicy> = {
   // P4 prewarm (vol/prewarm.ts): advisory; the host bounds a run at 5 minutes.
   'volume.prewarm':               { visibilityTimeoutS: 420,  maxAttempts: 1 },
   'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  // A live mount's bounded RPO changed (vol/rpoOverride.ts): one state write.
+  'volume.rpo':                   { visibilityTimeoutS: 60,   maxAttempts: 2 },
   // Read-only: does the host still hold a mount (vol/rootVolume.ts
   // settleStrandedRootMount). The caller waits seconds, then decides alone.
   'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
@@ -821,6 +823,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.share.detach':          'no-tap',
   'volume.prewarm':               'no-tap',
   'volume.index':                 'no-tap',
+  'volume.rpo':                   'no-tap',
   'volume.status':                'no-tap',
 };
 

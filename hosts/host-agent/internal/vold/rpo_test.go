@@ -5,6 +5,8 @@ package vold
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -529,4 +531,44 @@ func simulateRpo(want, drain, estimate float64, bpOn bool, secs float64) (maxAge
 		}
 	}
 	return maxAge, written
+}
+
+// A live override (volume.rpo): the throttle follows the new target at the
+// next check, no reopen; it is in state.json, so a daemon restart keeps it;
+// a value under -1 is refused. prod 2026-11-05: relaxing main2's /work RPO
+// needed its box restarted.
+func TestRpoTargetChangesLive(t *testing.T) {
+	g := &fakeGuest{caps: []string{GuestCap}}
+	m, _ := rpoMount(t, g, GuestCap)
+	rpoWrite(t, m, 2*unitsPerBlock, "x")
+	now := time.Now()
+	age(m, 70*time.Second)
+	m.rpoCheck(now)
+	if m.bpRate.Load() == 0 {
+		t.Fatal("70 s unsaved against 60 s: not throttled")
+	}
+	if err := m.SetRpoTarget(-1); err != nil {
+		t.Fatal(err)
+	}
+	m.rpoCheck(now.Add(time.Second))
+	if r := m.bpRate.Load(); r != 0 {
+		t.Fatalf("target off: rate %d, want no throttle", r)
+	}
+	if got := m.RpoTarget(); got != 0 {
+		t.Fatalf("effective target %d, want none", got)
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, "state.json"))
+	if err != nil || !strings.Contains(string(b), `"rpoTargetS": -1`) {
+		t.Fatalf("state.json does not keep the override: %v\n%s", err, b)
+	}
+	if err := m.SetRpoTarget(600); err != nil {
+		t.Fatal(err)
+	}
+	m.rpoCheck(now.Add(2 * time.Second))
+	if r := m.bpRate.Load(); r != 0 {
+		t.Fatalf("70 s unsaved against 600 s: rate %d, want none (under half the target)", r)
+	}
+	if err := m.SetRpoTarget(-2); err == nil {
+		t.Fatal("a target of -2 was accepted")
+	}
 }

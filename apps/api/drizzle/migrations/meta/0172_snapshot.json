@@ -1,5 +1,5 @@
 {
-  "id": "f60f3fc4-1ecf-4b7b-9274-8aba7f217a07",
+  "id": "c644c9f5-27a1-42c0-a6b3-c165336af070",
   "prevId": "e2b31075-f947-4929-a1ae-f240c31d2582",
   "version": "7",
   "dialect": "postgresql",
@@ -13543,12 +13543,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "archived_at": {
-          "name": "archived_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "backup_state": {
           "name": "backup_state",
           "type": "text",
@@ -13698,30 +13692,6 @@
         },
         "snap_refs_uploaded_at": {
           "name": "snap_refs_uploaded_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "snap_refs_mem_dropped_key": {
-          "name": "snap_refs_mem_dropped_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "snap_refs_mem_dropped_size": {
-          "name": "snap_refs_mem_dropped_size",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "snap_refs_mem_dropped_gen": {
-          "name": "snap_refs_mem_dropped_gen",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "snap_refs_mem_dropped_at": {
-          "name": "snap_refs_mem_dropped_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -19423,6 +19393,12 @@
         "unmounted_at": {
           "name": "unmounted_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "rpo_target_override_s": {
+          "name": "rpo_target_override_s",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false
         }

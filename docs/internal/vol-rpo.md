@@ -142,6 +142,24 @@ with a commit every 10 s, over 10 minutes.
 | 200 MB/s | cold (128 MiB/s assumed) | 44.9 s | 204 MB/s |
 | 1 GB/s | cold | 29.9 s | 998 MB/s |
 
+### Changing one mount's target live
+
+An operator can override one live mount's bounded RPO without a restart:
+
+```text
+PUT /internal/admin/vol/mounts/:id/rpo   {"target_s": 300 | -1 | null}
+```
+
+- `seconds` (5 to 86400) sets the target, `-1` turns the bound off for that
+  mount (no throttle; its unsaved data is then unbounded, and only the alert
+  remains), and `null` goes back to the configured target.
+- The control plane writes `volume_mounts.rpo_target_override_s` first, then
+  sends `volume.rpo` to the mount's host. vold applies it at the next check
+  (`Mount.SetRpoTarget`, persisted in the mount's state, so a daemon restart
+  keeps it), and every later open of the mount carries it in its policy.
+- A host that does not know `volume.rpo` fails the command; the override then
+  applies at the mount's next open.
+
 ### 3. On for every mount, including the ones already running
 
 - The control plane sends `rpoTargetS` (`vol.rpo_target_s`, 60 s) in the

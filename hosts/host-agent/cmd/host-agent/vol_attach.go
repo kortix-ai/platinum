@@ -1029,6 +1029,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.share.detach":  volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
+	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
+	"volume.rpo": volCmdRpo,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
 }
@@ -1585,6 +1587,36 @@ func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	res.Ref, res.HeadRef, res.Finished = nil, nil, nil
 	return res, nil
+}
+
+// volCmdRpo sets a running mount's bounded RPO target (seconds, -1 off, 0
+// the host default) without a reopen. The control plane persists the same
+// override for the mount's next open.
+func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID  string `json:"sandboxId"`
+		MountID    string `json:"mountId"`
+		RpoTargetS *int64 `json:"rpoTargetS"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.MountID == "" || p.RpoTargetS == nil {
+		return nil, fmt.Errorf("volume.rpo: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, p.MountID, 0)
+	if errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed) {
+		return nil, errVolMountGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	eff, err := c.SetRpoTarget(ctx, p.MountID, mi.Generation, *p.RpoTargetS)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
 }
 
 func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {
