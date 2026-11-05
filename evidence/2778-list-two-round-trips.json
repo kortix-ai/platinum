@@ -51,6 +51,14 @@
    "result": "pass",
    "fails_without_change": false,
    "without_change": "passes on old and new code; a mutation that counts in its own statement outside a snapshot fails both tests"
+  },
+  {
+   "id": "verify/giga/checks_lifecycle.py::lifecycle.get_and_list",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check lifecycle.get_and_list",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way (Dev ran the old list, run 20261105T023507-e5e378): it now checks the paginated page's total/has_more agree with its rows and every row carries root_disk, scratch_disk, live_resize and templateName with no internal field leaked"
   }
  ],
  "eval": [
