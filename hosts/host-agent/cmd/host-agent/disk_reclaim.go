@@ -27,6 +27,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
 	"os"
 	"path/filepath"
@@ -58,15 +59,10 @@ func dataDiskUsedPct() (int, bool) { return dataDiskUsage() }
 var dataDiskUsage = statDataDiskUsedPct
 
 func statDataDiskUsedPct() (int, bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		return 0, false
 	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	if total <= 0 {
-		return 0, false
-	}
-	avail := int64(st.Bavail) * int64(st.Bsize)
 	used := total - avail
 	if used < 0 {
 		used = 0
@@ -121,18 +117,13 @@ var dataDiskHeadroomStatfsLogOnce sync.Once
 // the write: an unknown disk is not evidence of pressure, and refusing every
 // backup on a statfs hiccup would be a worse outage than the one this prevents.
 func dataDiskHeadroomErr(needBytes int64, what string) error {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		dataDiskHeadroomStatfsLogOnce.Do(func() {
-			log.Printf("[disk-headroom] statfs %s: %v — headroom floor not enforced while unreadable", dataRoot, err)
+			log.Printf("[disk-headroom] statfs %s failed — headroom floor not enforced while unreadable", dataRoot)
 		})
 		return nil
 	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	if total <= 0 {
-		return nil
-	}
-	avail := int64(st.Bavail) * int64(st.Bsize)
 	if dataDiskHeadroomShortfall(avail, total, needBytes) == 0 {
 		return nil
 	}
@@ -291,6 +282,7 @@ func evictDeprecatedTemplateRootfs() int {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		cas.RemoveTemplateSeed(rootfsPath)
 		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s DEPRECATED (absent from CP live-set) → rootfs.ext4 removed immediately (chunks kept for re-materialize)", name)

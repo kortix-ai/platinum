@@ -285,11 +285,15 @@ dbTest('a mount whose own commit waits for its merge is sent its sync once that 
   const f = await fleet([]);
   const a = await wholeMount(f.vol, f.head);
   const b = await wholeMount(f.vol, f.head);
-  // a committed: its side commit's job waits in the FIFO.
+  // a committed: its side commit's job is in flight, under a command the
+  // test holds. A pending job would be claimed by the dispatch every
+  // completeMerge fires (void dispatchMerge) at a moment the test does not
+  // control, and the job would no longer be the test's to run below.
   const side = newCommitId();
   await commit(f.vol, { id: side, baseId: f.head, mountId: a });
   const job = newMergeJobId();
-  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${job}, ${f.vol}, ${side}, '', 'pending')`;
+  const cmd = await makeHostCommand(pg, { hostId }, { op: 'volume.gateway.merge', status: 'in_progress' });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, command_id) VALUES (${job}, ${f.vol}, ${side}, '', 'running', ${cmd})`;
   await pg`UPDATE volume_mounts SET last_commit_id = ${side}, base_commit_id = ${side} WHERE id = ${a}`;
   // b's change lands first: everyone else is behind, but a's sync would only
   // commit and wait for its own merge, so it is not sent yet.
@@ -299,8 +303,6 @@ dbTest('a mount whose own commit waits for its merge is sent its sync once that 
   expect(s.has(a)).toBe(false);
   // a's job runs and changes nothing at head (its commit held only copies):
   // head stays, and a is sent the sync it was held back from.
-  const cmd = await makeHostCommand(pg, { hostId }, { op: 'volume.gateway.merge', status: 'in_progress' });
-  await pg`UPDATE volume_merge_jobs SET state = 'running', command_id = ${cmd} WHERE id = ${job}`;
   const [h] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${m.head}`;
   await completeMerge(hostId, { commandId: cmd, headCommitId: m.head, commitId: newCommitId(), imageSha: h!.image_sha, indexSha: h!.index_sha,
     sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: [{ jobId: job }], unchanged: true });

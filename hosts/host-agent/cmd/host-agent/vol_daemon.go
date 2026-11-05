@@ -342,15 +342,18 @@ func runVoldChild() {
 	// sent rpoTargetS get it the moment this host rolls. 0 turns it off.
 	vold.SetDefaultRpoTargetS(int64(parseEnvInt("PT_VOL_RPO_TARGET_S", int(vold.DefaultRpoTargetS()))))
 	log.Printf("[vold] default RPO target %ds", vold.DefaultRpoTargetS())
+	l1Fixed, l1Derive := volL1Limits()
 	cfg := vold.Config{
-		DataDir:     volDataDir(),
-		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),
-		L1MaxBytes:  volL1Max(),
-		CP:          volCP{},
-		Guest:       volGuest{},
-		Backend:     envOr("PT_VOL_BACKEND", "ublk"),
-		Parallelism: parseEnvInt("PT_VOL_PARALLELISM", 64),
-		Helper:      volHelperPath,
+		DataDir:          volDataDir(),
+		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
+		L1MaxBytes:       l1Fixed,
+		L1MaxFn:          l1Derive,
+		L1EvictPassBytes: l1PassBytes(),
+		CP:               volCP{},
+		Guest:            volGuest{},
+		Backend:          envOr("PT_VOL_BACKEND", "ublk"),
+		Parallelism:      parseEnvInt("PT_VOL_PARALLELISM", 64),
+		Helper:           volHelperPath,
 		Alert: func(err error, tags map[string]string) {
 			where := tags["where"]
 			if where == "" {
@@ -394,6 +397,21 @@ func runVoldChild() {
 			// small metadata cache.
 			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1})
 			st.SetMetaFallback(volStoreMetaFallback)
+			// Recipes of format 2 blocks, kept on disk across restarts.
+			if err := st.SetRecipeCache(filepath.Join(volDataDir(), "recipes"), int64(envInt("VOLD_RECIPE_CACHE_BYTES", 1<<30))); err != nil {
+				log.Printf("[vold] recipe cache: %v", err)
+			}
+			// Batched block reads hold their chunks and blocks in memory
+			// until handed on: no more than a sixteenth of the L1 budget,
+			// within 64-512 MiB, across the host.
+			batchMem := cfg.L1MaxBytes / 16
+			if batchMem < 64<<20 {
+				batchMem = 64 << 20
+			}
+			if batchMem > 512<<20 {
+				batchMem = 512 << 20
+			}
+			volimg.SetBatchMemory(batchMem)
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.
@@ -535,20 +553,6 @@ func voldMemoryLimit(env string, memTotal int64) int64 {
 		return 0
 	}
 	return memTotal / voldMemoryShare
-}
-
-// volL1Max is PT_VOL_L1_MAX_BYTES, default 20% of the data filesystem.
-func volL1Max() int64 {
-	if v := os.Getenv("PT_VOL_L1_MAX_BYTES"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
-		return 20 << 30
-	}
-	return int64(st.Blocks) * int64(st.Bsize) / 5
 }
 
 // ---- supervisor (in host-agent) ----

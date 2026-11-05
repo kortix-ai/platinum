@@ -14,6 +14,20 @@ import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
 import { guestKernelGate } from './guestKernel';
 
+/**
+ * A list as ONE text[] parameter. The placement statement used to expand each
+ * list (datacenters, excluded, preferred and long-polling hosts) into one
+ * parameter per element, so its text changed with every list length: the
+ * polling-host list alone changes from second to second (0-7 hosts on prod).
+ * Every distinct text is its own prepared statement on each pooled
+ * connection, so placement was planned afresh and paid a Parse+Describe round
+ * trip far more often than one statement would, and warm-on-open could not
+ * keep any one variant warm. With one parameter the text depends only on
+ * which filters are present (scheduler.placementText.test).
+ */
+export const pgTextArray = (xs: readonly string[]): string => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+const textArrayParam = (xs: readonly string[]) => sql`${pgTextArray(xs)}::text[]`;
+
 // `pool` is the host pool the placement landed in (src/hostPools.ts). Set by
 // schedule(); the named-host paths (scheduleOnHost) leave it out, because they
 // do not choose by pool.
@@ -676,8 +690,8 @@ async function tryAllocateOnAnyHost(
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
         AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
-        AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
-        AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
+        AND ${datacenters ? sql`region = ANY(${textArrayParam(datacenters)})` : sql`true`}
+        AND ${exclude ? sql`id <> ALL(${textArrayParam(exclude)})` : sql`true`}
         -- Some placements have no source-host fallback: a stopped sandbox on a
         -- dead/conflicting host can only restore its memory image by pulling CAS
         -- refs from S3. Filter that capability BEFORE the atomic allocation so a
@@ -794,7 +808,7 @@ async function tryAllocateOnAnyHost(
         -- allocatable while peers sat at 30-57%, and its restarts answered 118
         -- 503s in two minutes. Past the line the lottery places the create, and
         -- the band up to the ratio stays with the host's own residents.
-        ${prefer ? sql`(id = ANY(ARRAY[${sql.join(prefer.map((h) => sql`${h}`), sql`, `)}]::text[])${preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${preferRamLine}::float8`}) DESC,` : sql``}
+        ${prefer ? sql`(id = ANY(${textArrayParam(prefer)})${preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${preferRamLine}::float8`}) DESC,` : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
         --
         -- This used to square the CPU-idle term and multiply it by free-RAM%:
@@ -888,7 +902,7 @@ async function tryAllocateOnAnyHost(
         -- self-correcting because a host that falls behind stops completing polls
         -- and drops out of the set on its own.
         ${polling
-          ? sql`(id = ANY(ARRAY[${sql.join(polling.map((h) => sql`${h}`), sql`, `)}]::text[])) DESC,`
+          ? sql`(id = ANY(${textArrayParam(polling)})) DESC,`
           : sql``}
         ${hostInFlightDepth()} ASC,
         (

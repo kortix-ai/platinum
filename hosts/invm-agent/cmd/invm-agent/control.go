@@ -23,6 +23,19 @@ import (
 
 const ptWorkProcs = "/sys/fs/cgroup/pt-work/cgroup.procs"
 
+// startAgentMemoryLock overlaps startup page faults with guest preparation.
+// The returned barrier must run before readiness or accepting any request; it
+// keeps the control-page residency guarantee without serializing the two jobs.
+// MCL_CURRENT is still used, never MCL_FUTURE: later heap remains reclaimable.
+func startAgentMemoryLock(lock func()) func() {
+	done := make(chan struct{})
+	go func() {
+		lock()
+		close(done)
+	}()
+	return func() { <-done }
+}
+
 // lockAgentMemory locks the agent's current mappings. Best-effort.
 func lockAgentMemory() {
 	if err := unix.Mlockall(unix.MCL_CURRENT); err != nil {

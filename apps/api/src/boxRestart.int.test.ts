@@ -88,6 +88,15 @@ async function stops(id: string): Promise<number> {
   return (r as any).n;
 }
 
+/**
+ * requestRestart kicks its driver without waiting for it (`void advanceRestart`).
+ * A test that rewrites the box's row to stage what the host did next must not
+ * do it while that kick is still reading the row, or the kick decides on a
+ * half-staged box. A step of one box never overlaps another, so one more call
+ * returns only after the kick has finished (the box is stopping: it waits).
+ */
+const afterKick = (id: string) => advanceRestart(id);
+
 dbTest('a restart of a hung box records itself and starts its stop; asked again it is the same restart', async () => {
   const id = await box({ silentS: 400 });
   const rec = await requestRestart(await row(id), { reason: 'user' });
@@ -114,6 +123,7 @@ dbTest('a machine that is not on a root volume is refused, never half-restarted'
 dbTest('a stop the host refused (it left the box running) is asked once more', async () => {
   const id = await box({ silentS: 400 });
   await requestRestart(await row(id), { reason: 'user' });
+  await afterKick(id);
   // The host answered the stop with an error: back to running.
   await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
   await pg`UPDATE host_commands SET status = 'failed' WHERE sandbox_id = ${id}`;
@@ -125,6 +135,7 @@ dbTest('a stop the host refused (it left the box running) is asked once more', a
 dbTest('a restart that reaches running is done, with what happened to the data', async () => {
   const id = await box({ silentS: 400 });
   await requestRestart(await row(id), { reason: 'user' });
+  await afterKick(id);
   // Stopped, started (the start route's part), running again.
   await pg`UPDATE sandboxes SET state = 'running', metadata = jsonb_set(metadata, '{restart,phase}', '"starting"') WHERE id = ${id}`;
   const r = await advanceRestart(id);
@@ -175,6 +186,7 @@ import { settleStrandedRootMount } from './vol/rootVolume';
 dbTest('a hung box whose stop has not finished after STOP_FENCE_S is fenced off its host: stopped, its stop abandoned, the start goes elsewhere', async () => {
   const id = await box({ silentS: 400 });
   await requestRestart(await row(id), { reason: 'heal' });
+  await afterKick(id);
   const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
   // The host is told the guest is hung: no sync, no freeze, kill first.
   expect((cmd as any).payload.guestHung).toBe(true);

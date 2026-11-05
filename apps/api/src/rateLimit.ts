@@ -106,6 +106,16 @@ export function rateCheck(
 }
 
 /**
+ * Give one token back to `key` (capped at `burst`): for a request the bucket
+ * charged that turned out to change nothing. A bucket that no longer exists
+ * (evicted) is left alone: a fresh one starts full anyway.
+ */
+export function rateRefund(key: string, burst: number): void {
+  const b = buckets.get(key);
+  if (b) b.tokens = Math.min(burst, b.tokens + 1);
+}
+
+/**
  * Spawn admission for endpoints that mint a brand-new billed VM.
  *
  * The ORG bucket is checked FIRST and deliberately so: rateCheck always allows

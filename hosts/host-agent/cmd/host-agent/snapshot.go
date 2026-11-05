@@ -1040,6 +1040,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
 	cloneSnapDir := filepath.Join(jailDir, "snap")
 	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 	// The clone's jail/snap holds symlinks to this shared template snapshot; CH
@@ -1054,12 +1055,14 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
 	if err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
 	if err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 	tapName := fmt.Sprintf("pt-clo-%d", ipOct)
@@ -1068,6 +1071,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// the baked-IP L2 collision that used to force per-template serialization.
 	if err := setupTAPDetached(tapName, newMac); err != nil {
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
@@ -1075,11 +1079,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", err
 	}
 	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones.
@@ -1088,6 +1094,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
+			cleanupJailIfOurs()
 			return "", fmt.Errorf("symlink %s: %w", f, err)
 		}
 	}
@@ -1126,17 +1133,24 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
 	// entry to publish failed-start if CH dies during setup.
+	//
+	// ip is the address allocIP reserved for THIS clone, not the snapshot's
+	// baked one, from the moment the entry exists. Every failure below tears
+	// down through stopVM, which releases v.ip: an entry naming the baked
+	// address freed the slot of whatever holds it on this host (the snapshot's
+	// source, or a neighbour since handed it) and leaked ipOct.
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
-		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
+		vsockCid: 0, tapName: tapName, ip: newIP, mac: newMac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
@@ -1268,12 +1282,6 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
-
-	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
-	// IP momentarily until its `ip addr flush` completes (microseconds).
-	vmsMu.Lock()
-	vms[sandboxID].ip = newIP
-	vmsMu.Unlock()
 
 	// HARD gate: confirm the guest actually owns newIP on the bridge before this
 	// spare can be claimed. reconfigure_net is fire-and-forget (replies before

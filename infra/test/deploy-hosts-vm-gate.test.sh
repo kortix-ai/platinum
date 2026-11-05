@@ -57,4 +57,36 @@ vm_lost "$pre" "$(printf '%s\n' $A $B $C)" "host-agent: cmd cmd_9 op=sandbox.del
 vm_lost "$pre" "$pre" ""
 [ "$lost" -eq 0 ] && [ "$excused" -eq 0 ] || { echo "none gone: lost=$lost excused=$excused" >&2; exit 1; }
 
+# A VMM on its way out is not a session VM (pt-host-ams-5 2026-11-04: an
+# archived box's VMM, exiting since 17:37, counted as live and its reaping as a
+# kill). live_vms skips what exiting_pid names: zombies and PF_EXITING tasks.
+grep -E '^ *exiting_pid\(\) \{' "$remote" > "$fixture/exiting_pid.sh"
+[ "$(grep -c . "$fixture/exiting_pid.sh")" -eq 1 ] || { echo 'expected exactly one exiting_pid definition' >&2; exit 1; }
+grep -qE '^ *live_vms\(\) \{ for p in \$\(ch_pids\); do exiting_pid \$p && continue;' "$remote" || { echo 'live_vms does not skip exiting VMMs' >&2; exit 1; }
+if [ -r /proc/self/stat ]; then
+  # shellcheck disable=SC1090
+  . "$fixture/exiting_pid.sh"
+  if exiting_pid $$; then echo 'a live process counted as exiting' >&2; exit 1; fi
+  # A real zombie: the child exits, the parent does not reap it for a while.
+  python3 -c 'import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+open(sys.argv[1], "w").write(str(pid)); time.sleep(5)' "$fixture/zpid" &
+  zparent=$!
+  for _ in $(seq 50); do [ -s "$fixture/zpid" ] && break; sleep 0.1; done
+  zpid=$(cat "$fixture/zpid")
+  for _ in $(seq 50); do [ "$(awk '{print $3}' /proc/$zpid/stat 2>/dev/null)" = Z ] && break; sleep 0.1; done
+  exiting_pid "$zpid" || { echo "zombie $zpid not counted as exiting ($(cat /proc/$zpid/stat 2>/dev/null | cut -c1-60))" >&2; exit 1; }
+  # A process that is gone is not exiting either (live_vms then finds no cgroup).
+  if exiting_pid 999999999; then echo 'a missing pid counted as exiting' >&2; exit 1; fi
+  kill "$zparent" 2>/dev/null || true
+fi
+
+# Both journal windows reach two minutes back: a 12 GiB stop sent 17 s before
+# the restart finished 6 s after it (pt-host-ams-5 2026-11-04).
+grep -qF 'restart_epoch - 120' "$remote" || { echo 'restart window is not 120 s' >&2; exit 1; }
+grep -qF 'carrier_restart_epoch - 120' "$remote" || { echo 'carrier restart window is not 120 s' >&2; exit 1; }
+if grep -qE '(restart_epoch|carrier_restart_epoch) - 10\)' "$remote"; then echo 'a 10 s window is back' >&2; exit 1; fi
+
 printf 'deploy-hosts-vm-gate: pass\n'

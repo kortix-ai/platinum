@@ -221,6 +221,7 @@ func TestVolAfterBootReportsEveryMountAtOnce(t *testing.T) {
 // the reports overlapping, and the resume returning only once every one has
 // landed. Read-only mounts, so no guest thaw is needed.
 func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
+	nativeGuest(t)
 	snap := t.TempDir()
 	metas := []volMeta{
 		{Mount: vold.VolMount{MountID: "vm_ra", Generation: 3}, ReadOnly: true, Serial: "s_a"},
@@ -250,7 +251,7 @@ func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
 	}
 	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
 	t0 := time.Now()
-	volAfterRestore("sbx_restore_par", snap)
+	volAfterRestore("sbx_restore_par", snap, true)
 	took := time.Since(t0)
 	for range metas {
 		select {
