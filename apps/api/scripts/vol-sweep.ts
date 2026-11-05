@@ -14,7 +14,7 @@
 // progress check, saves it and lets the lease go, as a control plane's
 // shutdown does.
 import { loadConfig, startConfigRefresh } from '../src/config';
-import { blockSweepPaused, blockSweepPauseDetail, runBlockSweepIfDue, stopBlockSweep } from '../src/vol/gc';
+import { blockSweepPaused, blockSweepPauseDetail, runBlockSweepIfDue, runPlatformSweepIfDue, stopBlockSweep } from '../src/vol/gc';
 // Imported lazily on the sweep's path: loaded now, before a deploy can
 // replace the tree under a run that lasts days.
 import '../src/vol/nodeReplicas';
@@ -42,13 +42,16 @@ try {
   // Stalled (no progress for an hour): the run's lease is released and it is
   // recorded interrupted before this runs, so the next tick resumes it at
   // once from its saved shards. Exit 1: OnFailure pages.
-  const out = await runBlockSweepIfDue({
-    onStall: async () => {
-      console.error('[vol-gc] out-of-process run stalled; exiting so the next tick resumes it');
-      await flushSentry(5000);
-      process.exit(1);
-    },
-  });
+  const onStall = async () => {
+    console.error('[vol-gc] out-of-process run stalled; exiting so the next tick resumes it');
+    await flushSentry(5000);
+    process.exit(1);
+  };
+  const out = await runBlockSweepIfDue({ onStall });
+  // The _platform sweep (vol/platformSweep.ts), under the same lease, when
+  // vol.gc.platform_sweep is not off and a run is due; null otherwise.
+  const platform = await runPlatformSweepIfDue({ onStall });
+  if (platform) console.log(`[vol-gc] out-of-process _platform sweep ${platform.reason ? 'stopped' : 'ended'} (${platform.dryRun ? 'dry run' : 'on'})`);
   if (out === null) {
     // Not due: silent (every few minutes). Paused: said on every tick, so
     // the unit's journal names the switch that holds the sweep.

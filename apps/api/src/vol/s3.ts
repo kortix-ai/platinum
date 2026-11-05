@@ -58,6 +58,13 @@ export const objKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}${kind}/${sha.slice(0, 2)}/${sha}`;
 export const platformObjKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>
   `${volRoot(cfg)}_platform/${kind}/${sha.slice(0, 2)}/${sha}`;
+/** The pseudo-org that holds the empty images and the root-volume seeds (host-agent volimg.PlatformOrg). */
+export const PLATFORM_ORG = '_platform';
+/** Where the _platform sweep quarantines one of its objects (host-agent volimg.TrashKey(PlatformOrg, ...)). */
+export const platformTrashKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>
+  `${volRoot(cfg)}_platform/trash/${kind}/${sha}`;
+/** A root-volume seed's image.json and index.bin (host-agent volgw.RootfsDir). */
+export const platformRootfsDir = (cfg: S3Cfg, key: string) => `${volRoot(cfg)}_platform/rootfs/${key}/`;
 export const trashKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}trash/${kind}/${sha}`;
 

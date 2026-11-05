@@ -931,7 +931,11 @@ func (s *S3Store) PutMeta(ctx context.Context, kind Kind, org string, raw []byte
 }
 
 // getObject reads org, then trash (resurrecting the object into org), then
-// _platform.
+// _platform. A read for _platform itself (the gateway's seeds and empty
+// images) then tries _platform's trash; an org's read does that only once
+// every other place missed (Get, GetMeta), so its usual miss paths (a
+// fast-acked block not landed yet, metadata the control plane still holds)
+// cost nothing more.
 func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA) ([]byte, error) {
 	hexSha := sha.String()
 	raw, err := s.getVerified(ctx, s.key(ObjectKey(org, kind, hexSha)), sha)
@@ -952,7 +956,25 @@ func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA)
 		}
 		return s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), sha)
 	}
-	return nil, ErrNotFound
+	return s.getPlatformTrash(ctx, kind, sha)
+}
+
+// getPlatformTrash reads a seed's or an empty image's object the control
+// plane's _platform sweep quarantined (apps/api/src/vol/platformSweep.ts),
+// and copies it back so the next sweep sees a live, fresh object. The sweep
+// quarantines only what no retained commit names; this is the same safety
+// net the org trash has, for a read of anything else.
+func (s *S3Store) getPlatformTrash(ctx context.Context, kind Kind, sha SHA) ([]byte, error) {
+	hexSha := sha.String()
+	tk := s.key(TrashKey(PlatformOrg, kind, hexSha))
+	raw, err := s.getVerified(ctx, tk, sha)
+	if err != nil {
+		return nil, err
+	}
+	if cerr := s.copyObj(ctx, tk, s.key(ObjectKey(PlatformOrg, kind, hexSha))); cerr != nil {
+		_ = s.put(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), Encode(raw))
+	}
+	return raw, nil
 }
 
 func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
@@ -996,6 +1018,11 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 			}
 		}
 	}
+	if errors.Is(err, ErrNotFound) && org != PlatformOrg {
+		// One read before the fast-ack wait: a seed's block the _platform
+		// sweep quarantined is in _platform's trash, not pending anywhere.
+		raw, err = s.getPlatformTrash(ctx, KindBlocks, sha)
+	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.waitBlock(ctx, org, sha)
 	}
@@ -1033,6 +1060,11 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 			// which was after the first read: S3 has it now.
 			raw, err = s.getObject(ctx, kind, org, sha)
 		}
+	}
+	if errors.Is(err, ErrNotFound) && org != PlatformOrg {
+		// Last: a seed's or an empty image's segment or page the _platform
+		// sweep quarantined.
+		raw, err = s.getPlatformTrash(ctx, kind, sha)
 	}
 	if err != nil {
 		return nil, err

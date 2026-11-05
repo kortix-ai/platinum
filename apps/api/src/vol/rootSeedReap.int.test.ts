@@ -74,7 +74,7 @@ dbTest('reapRootSeeds keeps live, fresh and legacy seeds and reaps the rest', as
 
   const reaped = await reapRootSeeds();
 
-  expect(reaped).toBe(3);
+  expect(reaped).toEqual({ retired: 3, deleted: 3 });
   const left = (await pg`SELECT key FROM region_state WHERE key = ANY(${keys})`).map((r: any) => r.key).sort();
   expect(left).toEqual([stateKey(liveKey), stateKey(freshKey), stateKey(legacyKey)].sort());
 

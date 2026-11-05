@@ -446,6 +446,23 @@ function validateBillingMode(v: unknown): string | null {
     : `must be one of ${BILLING_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
 }
 
+/** vol.gc.platform_sweep: what the _platform block sweep (vol/platformSweep.ts) does. */
+export const PLATFORM_SWEEP_MODES = ['off', 'dry_run', 'on'] as const;
+export type PlatformSweepMode = typeof PLATFORM_SWEEP_MODES[number];
+function validatePlatformSweepMode(v: unknown): string | null {
+  return (PLATFORM_SWEEP_MODES as readonly string[]).includes(String(v))
+    ? null
+    : `must be one of ${PLATFORM_SWEEP_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
+}
+/** vol.root_seed_policy: when root-volume seeds are built and retired (vol/rootVolume.ts). */
+export const ROOT_SEED_POLICIES = ['eager', 'lazy'] as const;
+export type RootSeedPolicy = typeof ROOT_SEED_POLICIES[number];
+function validateRootSeedPolicy(v: unknown): string | null {
+  return (ROOT_SEED_POLICIES as readonly string[]).includes(String(v))
+    ? null
+    : `must be one of ${ROOT_SEED_POLICIES.join(' | ')}, got ${JSON.stringify(v)}`;
+}
+
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
@@ -778,7 +795,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // dark-launches this implementation under it (per-org override .volV1 wins).
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
   'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed.' },
+  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
   'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
   'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
@@ -1145,6 +1162,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
   'vol.gc.block_sweep_paused': { type: 'boolean', default: false, category: 'volumes', description: 'Pause the volume block sweep (vol/gc.ts), read live. A running sweep stops at its next progress check with its finished shards saved and its lease released; no new run starts until this is false. The sweep only deletes unreferenced objects, so a pause only delays reclamation and the unique bytes on volume bills. Prod 2026-10-30: the sweep held ~1.9 GB of S3 listing buffers in the control plane while it degraded.' },
   'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
+  'vol.gc.platform_sweep':    { type: 'string', default: 'off', category: 'volumes', validate: validatePlatformSweepMode, description: 'The _platform block sweep (vol/platformSweep.ts): the shared blocks, map segments and index pages of the root-volume seeds and the empty images, which no org sweep lists. off (default) = never runs. dry_run = walks every retained commit of every volume of every org, every seed and every empty image, and logs and records (region_state vol.gc.platform_sweep) what it would quarantine, deleting nothing. on = quarantines what nothing names to _platform/trash/ as an org sweep does (older than the trash window and the oldest active intent, copied, then the original deleted only if its LastModified did not move), at most vol.gc.platform_sweep_max_quarantine objects a run, restores trash a live commit names again, and deletes trash a window old. Runs every vol.gc.platform_sweep_days under the block sweep lease; a change of mode or cap makes it due at once. Turn on only after the hosts carry the _platform/trash read fallback (host-agent volimg getObject).' },
+  'vol.gc.platform_sweep_days': { type: 'number', default: 7, min: 1, max: 90, category: 'volumes', description: 'Days between runs of the _platform block sweep (vol.gc.platform_sweep). Each run walks every volume of every org (most from the reach records the org sweeps keep), so it runs less often than they do.' },
+  'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'The most _platform objects one run of the _platform block sweep quarantines while vol.gc.platform_sweep is on (0 = no cap). The rest wait for the next run. For a capped first apply; set 0 once a capped run has been checked.' },
+  'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'When root-volume seeds (vol/rootVolume.ts) are built and retired. eager (default) = as before: while flags.vol_root_volume_enabled is on, every template build prebuilds seeds at its default disk size and PT_ROOT_SEED_SIZES_GB, and a seed is retired only when its template is gone, failed or rebuilt. lazy = a template build prebuilds only the sizes root volumes were made at from that template within vol.root_seed_idle_days (none for a template nobody boots a root volume from: its first create builds the seed and waits up to a minute for it), and a seed no create used within vol.root_seed_idle_days is retired too. A retired seed serves no new create at once, and keeps its image.json and index.bin for a trash window before they go (also while vol.gc.platform_sweep is not off). Volumes made from a seed never depend on the seed\'s files: their commits hold copies, and the _platform sweep keeps every block they name.' },
+  'vol.root_seed_idle_days':  { type: 'number', default: 7, min: 1, max: 365, category: 'volumes', description: 'vol.root_seed_policy = lazy: a seed no root_volume create used (or built) for this many days is retired, and a template rebuild prebuilds only the sizes used within this many days. The next create of a retired seed\'s template builds it again.' },
   'flags.vol_node_share_rebalance': { type: 'boolean', default: false, category: 'flags', description: 'Node share rebalancer (docs/internal/volume-node-share-plan.md, P7; vol/nodeShareMove.ts). On: the region leader consolidates a volume\'s node attachments onto fewer replica hosts. A replica host serving at most vol.node_share_rebalance_small attachments of a volume whose busiest replica host has room moves its sandboxes there (pause, then resume next to that replica), so its own replica closes. Never a sandbox with a private volume mount, a running managed process, API activity within vol.node_share_rebalance_idle_s, a command in flight, or a move within vol.node_share_rebalance_cooldown_s; at most vol.node_share_rebalance_moves_per_cycle moves a minute. Needs node share across nodes for the org and every host involved at vol_v >= 11. Off: nothing moves on its own; POST /v1/sandboxes/:id/move still works.' },
   'vol.node_share_rebalance_small': { type: 'number', default: 4, min: 1, max: 1000, category: 'volumes', description: 'Node share rebalancer (P7): a replica host serving at most this many live node attachments of a volume is a consolidation source, when the volume has a busier replica host with room.' },
   'vol.node_share_rebalance_moves_per_cycle': { type: 'number', default: 2, min: 1, max: 100, category: 'volumes', description: 'Node share rebalancer (P7): moves started per pass (one pass a minute). Each move is a pause plus a cross-host resume through the S3 stop-snap.' },
@@ -1273,6 +1295,11 @@ export const K = {
   VOL_INTENT_LEASE_S: 'vol.intent_lease_s',
   VOL_GC_TRASH_HOURS: 'vol.gc_trash_hours',
   VOL_BLOCK_SWEEP_PAUSED: 'vol.gc.block_sweep_paused',
+  VOL_PLATFORM_SWEEP: 'vol.gc.platform_sweep',
+  VOL_PLATFORM_SWEEP_DAYS: 'vol.gc.platform_sweep_days',
+  VOL_PLATFORM_SWEEP_MAX_QUARANTINE: 'vol.gc.platform_sweep_max_quarantine',
+  VOL_ROOT_SEED_POLICY: 'vol.root_seed_policy',
+  VOL_ROOT_SEED_IDLE_DAYS: 'vol.root_seed_idle_days',
   VOL_SUBDIR_MAX_BYTES: 'vol.subdir_max_bytes',
   VOL_SUBIMAGE_SETTLE_MS: 'vol.subimage_settle_ms',
   VOL_SUBIMAGE_FALLBACK_MAX_AGE_S: 'vol.subimage_fallback_max_age_s',
@@ -2036,6 +2063,20 @@ export function rootVolumeEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.VOL_ROOT_VOLUME);
+}
+
+/** vol.gc.platform_sweep, read live; anything unreadable is off. */
+export function platformSweepMode(): PlatformSweepMode {
+  let v = 'off';
+  try { v = String(cfgString(K.VOL_PLATFORM_SWEEP)); } catch { v = 'off'; }
+  return (PLATFORM_SWEEP_MODES as readonly string[]).includes(v) ? v as PlatformSweepMode : 'off';
+}
+
+/** vol.root_seed_policy, read live; anything unreadable is eager (the behaviour before it existed). */
+export function rootSeedPolicy(): RootSeedPolicy {
+  let v = 'eager';
+  try { v = String(cfgString(K.VOL_ROOT_SEED_POLICY)); } catch { v = 'eager'; }
+  return v === 'lazy' ? 'lazy' : 'eager';
 }
 
 /**

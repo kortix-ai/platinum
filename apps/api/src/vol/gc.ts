@@ -23,8 +23,8 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
-import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
+import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
+import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
@@ -35,7 +35,8 @@ import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
-import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { reconcileVolumeDirectory } from './directory';
@@ -955,15 +956,23 @@ async function dbRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The sweep engine's IO for one org: Postgres for roots and held state, the bucket for objects. */
-function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
+/**
+ * The sweep engine's IO for one org: Postgres for roots and held state, the
+ * bucket for objects. Exported for the _platform sweep (platformSweep.ts),
+ * which walks every org's volumes through it.
+ */
+export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
   const sdb = sweepDb();
   const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> =>
     await getObject(s3, objKey(s3.cfg, org, kind, sha))
       ?? await getObject(s3, platformObjKey(s3.cfg, kind, sha))
       ?? await getObject(s3, trashKey(s3.cfg, org, kind, sha))
       // Inline metadata not flushed yet (meta.ts): held in Postgres.
-      ?? (kind === 'maps' ? await loadMetaBody(org, 'maps', sha, null, sdb) : null);
+      ?? (kind === 'maps' ? await loadMetaBody(org, 'maps', sha, null, sdb) : null)
+      // Quarantined by the _platform sweep (platformSweep.ts): a segment a
+      // live commit names is restored by that sweep's next trash pass, and
+      // read here meanwhile, so this org's walk still sees its blocks.
+      ?? await getObject(s3, platformTrashKey(s3.cfg, kind, sha));
   const list = async function* (prefix: string): AsyncGenerator<SweepListed> { yield* listObjects(s3, prefix); };
   const progressKey = sweepProgressKey(org);
   return {
@@ -1574,7 +1583,9 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 export const SWEEP_STATE = 'vol.gc.block_sweep';
 export const RETENTION_STATE = 'vol.gc.retention';
 const PARKED_STALE_STATE = 'vol.gc.merge_parked_stale';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[] };
+export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[];
+  /** The _platform sweep: the mode and cap its last success ran under, what it found, and the mode:cap its last attempt ran under. */
+  mode?: string; cap?: number; result?: PlatformSweepSummary; tried?: string };
 
 export async function readLoop(key: string): Promise<LoopState> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, key)).limit(1);
@@ -1896,8 +1907,13 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     return;
   }
   // Checked every two minutes: a run a deploy stopped is resumed on the next
-  // control plane's first ticks, not ten minutes or an hour later.
-  every(2 * 60_000, 'block-sweep', runBlockSweepIfDue);
+  // control plane's first ticks, not ten minutes or an hour later. The
+  // _platform sweep after it, under the same lease (off unless
+  // vol.gc.platform_sweep says otherwise).
+  every(2 * 60_000, 'block-sweep', async () => {
+    await runBlockSweepIfDue();
+    await runPlatformSweepIfDue();
+  });
 }
 
 /**
@@ -2025,6 +2041,166 @@ export async function runBlockSweepIfDue(opts: Pick<BlockSweepOpts, 'onStall'> =
   return runBlockSweep(opts);
 }
 
+// ── the _platform sweep (seeds and empty images) ──────────────────────────
+// What no org sweep lists: the blocks, map segments and index pages under
+// <P>/vol/_platform/. The reference rule and its IO are in platformSweep.ts;
+// this runs it, under the block sweep's lease, as vol.gc.platform_sweep says
+// (off by default; dry_run reports, on reclaims at most
+// vol.gc.platform_sweep_max_quarantine objects a run).
+
+export const PLATFORM_SWEEP_STATE = 'vol.gc.platform_sweep';
+export const PLATFORM_SWEEP_PROGRESS = 'vol.gc.platform_sweep.progress';
+
+export type PlatformSweepResult = OrgSweepResult & { dryRun: boolean; roots?: number; orgs?: number; capped?: number; wouldQuarantine?: DryRunCandidates; census?: Census };
+/** What the loop state keeps of a run, for whoever reads region_state. */
+export type PlatformSweepSummary = Pick<PlatformSweepResult, 'dryRun' | 'live' | 'listed' | 'quarantined' | 'skippedRelive' | 'trashDeleted' | 'trashRestored' | 'roots' | 'orgs' | 'capped' | 'wouldQuarantine'> & { at: number; unreferencedBytes?: number };
+
+/**
+ * One run of the _platform sweep (platformSweep.ts): every retained commit of
+ * every volume of every org, every seed and every empty image, against what
+ * is stored under _platform. A dry run quarantines nothing and reports what
+ * it would (wouldQuarantine); a real one resumes its own saved progress and
+ * quarantines at most `quarantineMax`. Fails closed as an org's sweep does:
+ * an abort deletes nothing in the shards it had not finished.
+ */
+export async function sweepPlatform(opts: { dryRun?: boolean; now?: number; alive?: () => void; shards?: number; quarantineMax?: number } = {}): Promise<PlatformSweepResult> {
+  const now = opts.now ?? Date.now();
+  const dryRun = !!opts.dryRun;
+  const res: PlatformSweepResult = { org: PLATFORM_ORG, ran: false, dryRun, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
+  const s3 = volS3();
+  if (!s3) return { ...res, reason: 'object storage not configured' };
+  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const sdb = sweepDb();
+  const io = platformSweepIO(s3, {
+    async orgs() {
+      // Every org with volumes, deleted ones included (orgSweepIO keeps a
+      // volume deleted within the trash window): its reach is live too.
+      const rows = await dbRetry('platform orgs', () => rawSql<{ org: string }[]>`
+        SELECT org_id AS org FROM volumes WHERE driver = 'vold' GROUP BY org_id ORDER BY org_id`);
+      res.orgs = rows.length;
+      return rows.map((r) => r.org);
+    },
+    orgIO: (org) => orgSweepIO(s3, org, trashMs, now),
+    async oldestIntentMs() {
+      // Any org's: along volume_commit_intents_org_active_idx (partial on active).
+      const [oi] = await dbRetry('platform oldest intent', () => sdb.select({ t: sql<Date | null>`min(${volumeCommitIntents.createdAt})` }).from(volumeCommitIntents)
+        .where(eq(volumeCommitIntents.state, 'active')));
+      return oi?.t ? new Date(oi.t).getTime() : null;
+    },
+    async loadProgress() {
+      const [row] = await dbRetry('platform progress', () => sdb.select().from(regionState).where(eq(regionState.key, PLATFORM_SWEEP_PROGRESS)).limit(1));
+      return (row?.value as SweepProgress | undefined) ?? null;
+    },
+    async saveProgress(p) {
+      await dbRetry('platform save progress', () => sdb.insert(regionState).values({ key: PLATFORM_SWEEP_PROGRESS, value: p, updatedBy: hostname() })
+        .onConflictDoUpdate({ target: regionState.key, set: { value: p, updatedBy: hostname(), updatedAt: new Date() } }));
+    },
+    onRoots: (n) => { res.roots = n; },
+  });
+  try {
+    // As an org's sweep: inline metadata that should have reached S3 long
+    // ago makes what those commits reach uncertain. Any org's, along
+    // volume_commits_meta_pending_idx (partial on meta_flushed = false).
+    const [stuck] = await dbRetry('platform unflushed metadata', () => db.execute(sql`
+      SELECT count(*)::int AS n FROM volume_commits WHERE meta_flushed = false
+         AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
+    if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
+    const out = await sweepSharded(io, { now, trashMs, label: PLATFORM_ORG, dryRun, parallel: GC_PARALLEL, shards: opts.shards, alive: opts.alive, ...(dryRun ? {} : { quarantineMax: opts.quarantineMax }) });
+    Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
+    if (out.deletedMissing) res.deletedMissing = out.deletedMissing;
+    if (out.resumed) res.resumed = true;
+    if (out.capped !== undefined) res.capped = out.capped;
+    if (out.dryRunCandidates) res.wouldQuarantine = out.dryRunCandidates;
+    if (out.census) res.census = out.census;
+    res.walk = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
+    if (!out.complete) { res.paused = true; res.ran = true; return res; }
+    if (!dryRun) await dbRetry('platform clear progress', () => db.delete(regionState).where(eq(regionState.key, PLATFORM_SWEEP_PROGRESS)));
+    res.ran = true;
+    return res;
+  } catch (e: any) {
+    const out: PlatformSweepResult = { ...res, reason: `aborted, nothing deleted in this pass: ${e?.message ?? e}` };
+    if (isInfrastructureDbError(e) || connectionReset(e)) out.infra = true;
+    return out;
+  }
+}
+
+/** The loop state's record of a run. */
+export function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): PlatformSweepSummary {
+  const unreferencedBytes = r.census ? Object.values(r.census.kinds).reduce((n, k) => n + (k?.unreferenced ?? 0), 0) : undefined;
+  return {
+    at, dryRun: r.dryRun, live: r.live, listed: r.listed, quarantined: r.quarantined, skippedRelive: r.skippedRelive, trashDeleted: r.trashDeleted, trashRestored: r.trashRestored,
+    ...(r.roots !== undefined ? { roots: r.roots } : {}), ...(r.orgs !== undefined ? { orgs: r.orgs } : {}), ...(r.capped !== undefined ? { capped: r.capped } : {}),
+    ...(r.wouldQuarantine ? { wouldQuarantine: r.wouldQuarantine } : {}), ...(unreferencedBytes !== undefined ? { unreferencedBytes } : {}),
+  };
+}
+
+/** vol.gc.platform_sweep_max_quarantine; 0 is no cap. */
+const platformQuarantineMax = (): number | undefined => {
+  const n = Math.max(0, Math.floor(cfgNumber(K.VOL_PLATFORM_SWEEP_MAX_QUARANTINE) || 0));
+  return n > 0 ? n : undefined;
+};
+
+/**
+ * One run of the _platform sweep if vol.gc.platform_sweep is not off and one
+ * is due: every vol.gc.platform_sweep_days, or at once after the mode or the
+ * cap changed. Under the block sweep's lease, so never beside an org sweep
+ * run; null when off, not due, or the lease is held.
+ */
+export async function runPlatformSweepIfDue(opts: { onStall?: () => void | Promise<void> } = {}): Promise<PlatformSweepResult | null> {
+  if (halted()) return null;
+  const mode = platformSweepMode();
+  if (mode === 'off') return null;
+  const cap = mode === 'on' ? platformQuarantineMax() : undefined;
+  const st = await readLoop(PLATFORM_SWEEP_STATE);
+  const every = Math.max(1, cfgNumber(K.VOL_PLATFORM_SWEEP_DAYS) || 7) * DAY;
+  const sig = `${mode}:${cap ?? 0}`;
+  // A mode or cap never tried yet runs at once (an operator's step of the
+  // rollout); one tried and failed waits out the retry, as any run does.
+  const due = st.tried !== sig
+    || loopDue(st.mode !== undefined && `${st.mode}:${st.cap ?? 0}` === sig ? st : { ...st, lastSuccessAt: undefined }, Date.now(), every, sweepRetryMs(st));
+  if (!due) return null;
+  const holder = `vol-sweep-platform-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  if (!(await leaseRequest(holder).catch(() => false))) return null;
+  const onStall = opts.onStall;
+  const lease = leaseKeeper(holder, onStall ? () => {
+    void (async () => {
+      lease.release();
+      await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
+      await markLoop(PLATFORM_SWEEP_STATE, { interruptedAt: Date.now() }).catch(() => {});
+      await onStall();
+    })();
+  } : undefined);
+  const startedAt = Date.now();
+  try {
+    await markLoop(PLATFORM_SWEEP_STATE, { lastRunAt: startedAt, tried: sig });
+    const r = await sweepPlatform({ dryRun: mode !== 'on', alive: lease.alive, quarantineMax: cap });
+    const sum = platformSweepSummary(r);
+    const would = r.wouldQuarantine
+      ? `, would quarantine ${r.wouldQuarantine.objects} object(s), ${r.wouldQuarantine.bytes} bytes (${Object.entries(r.wouldQuarantine.kinds).map(([k, v]) => `${k} ${v!.objects}/${v!.bytes} B`).join(', ')})`
+      : '';
+    console.log(`[vol-gc] platform sweep (${mode}${cap ? `, cap ${cap}` : ''}): ${r.reason ? 'stopped' : r.paused ? 'paused' : 'finished'}: roots ${r.roots ?? '?'}, orgs ${r.orgs ?? '?'}, `
+      + `live ${r.live}, listed ${r.listed}, quarantined ${r.quarantined}${r.capped ? ` (${r.capped} left by the cap)` : ''}, skipped (claimed) ${r.skippedRelive}, trash deleted ${r.trashDeleted}, restored ${r.trashRestored}`
+      + `${sum.unreferencedBytes !== undefined ? `, unreferenced ${sum.unreferencedBytes} bytes` : ''}${would}${r.reason ? `: ${r.reason}` : ''}`);
+    if (halted() && !r.ran) {
+      await markLoopEnd(PLATFORM_SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() }, 'interrupted');
+      return r;
+    }
+    if (r.reason) {
+      // Nothing reclaimed, and it repeats every retry until someone looks.
+      if (!/sweep lease/.test(r.reason)) {
+        console.error(`[vol-gc] ALERT platform sweep: ${r.reason}`);
+        captureMessage('volume _platform sweep aborted', 'error', { alertKey: 'vol_platform_sweep_aborted', reason: r.reason, mode });
+      }
+      return r;
+    }
+    await markLoopEnd(PLATFORM_SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), mode, cap: cap ?? 0, result: sum }, 'completed');
+    return r;
+  } finally {
+    lease.stop();
+    await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
+  }
+}
+
 // ── claiming an expired commit (restore, fork, tag) ───────────────────────
 
 const CLAIM_REFRESH_MS = 24 * HOUR;
@@ -2070,10 +2246,27 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
     return true;
   };
   const held = async (kind: ObjKind, sha: string): Promise<boolean> => (await live(kind, sha)) || resurrect(kind, sha);
+  // A seed's or an empty image's object, under _platform. The _platform
+  // sweep (platformSweep.ts) reclaims what no retained commit of any volume
+  // and no seed names, and an expired commit is none of those: claimed as an
+  // org object is (refreshed when old, copied back from _platform's trash).
+  const platformHeld = async (kind: ObjKind, sha: string): Promise<boolean> => {
+    const key = platformObjKey(s3.cfg, kind, sha);
+    const st = await statObject(s3, key);
+    if (st) {
+      if (!Number.isFinite(st.mtimeMs) || st.mtimeMs < now - CLAIM_REFRESH_MS) { await copyObject(s3, key, key, { refresh: true }); out.refreshed++; }
+      return true;
+    }
+    const tk = platformTrashKey(s3.cfg, kind, sha);
+    if (!(await statObject(s3, tk))) return false;
+    await copyObject(s3, tk, key);
+    out.resurrected++;
+    return true;
+  };
   const claim = async (kind: ObjKind, sha: string): Promise<void> => {
     out.checked++;
     if (await held(kind, sha)) return;
-    if (await statObject(s3, platformObjKey(s3.cfg, kind, sha))) return;
+    if (await platformHeld(kind, sha)) return;
     throw reclaimed();
   };
   const packs = new Set<string>();
@@ -2091,7 +2284,7 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
     if (await live('recipes', b)) return claimRecipePacks(b);
     if (await resurrect('blocks', b)) return;
     if (await resurrect('recipes', b)) return claimRecipePacks(b);
-    if (await statObject(s3, platformObjKey(s3.cfg, 'blocks', b))) return;
+    if (await platformHeld('blocks', b)) return;
     throw reclaimed();
   };
   try {

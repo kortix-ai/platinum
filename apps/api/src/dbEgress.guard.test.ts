@@ -38,7 +38,6 @@ const BUDGET: Record<Kind, Record<string, number>> = {
     'api/templates.ts': 14,
     'reconciler.ts': 6,
     'seedBaker.ts': 4,
-    'vol/rootVolume.ts': 1,
   },
   sandboxesFullRow: {
     'api/cluster.ts': 1,

@@ -99,8 +99,13 @@ export interface SweepIO {
   roots(v: SweepVolume): Promise<SweepRoot[]>;
   /** null when the image or the index is missing. */
   readRoot(r: SweepRoot): Promise<ParsedRoot | null>;
-  /** A map segment's block shas (hex, or raw 32-byte records); null when missing everywhere. */
-  readMap(sha: string): Promise<string[] | Uint8Array | null>;
+  /**
+   * A map segment's block shas (hex, or raw 32-byte records); null when
+   * missing everywhere. `v` is the volume whose walk names it: a sweep over
+   * several orgs (the _platform sweep) reads it from that volume's org. A
+   * segment is content addressed, so its parse is cached by sha alone.
+   */
+  readMap(sha: string, v?: SweepVolume): Promise<string[] | Uint8Array | null>;
   /**
    * The packs block sha's recipe names (raw 32-byte records); null when the
    * block has no recipe (it is stored whole). With `chunks` the dedup figure
@@ -197,6 +202,13 @@ export type SweepOpts = {
   tmpDir?: string;
   /** Heads a sliced call measures before it samples instead (default HEAD_SLICED_MAX); the sample is this many. */
   headSampleMax?: number;
+  /**
+   * The most candidates this call quarantines (a capped first apply of a
+   * new sweep); the rest stay where they are, counted in `capped`, for a
+   * later run. Unset: no cap. The trash pass is not capped: it only deletes
+   * what an earlier, capped, call quarantined.
+   */
+  quarantineMax?: number;
 };
 
 /**
@@ -283,7 +295,16 @@ export type SweepOutcome = SweepCounters & {
   /** Roots parsed this call, and live volumes whose recorded reach was used unchanged. */
   rootReads: number;
   reachHits: number;
+  /** Candidates left in place by `quarantineMax` this call. */
+  capped?: number;
+  /**
+   * A dry run only: what it would have quarantined, the objects that are
+   * unreferenced, past the trash window and older than the oldest intent,
+   * by kind (a real run quarantines them, less the ones a writer claims).
+   */
+  dryRunCandidates?: DryRunCandidates;
 };
+export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
@@ -1120,6 +1141,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let wholeBlocks = 0;
   let cblkRecords = 0;
   let resolveMs = 0;
+  const wouldQuarantine: DryRunCandidates = { objects: 0, bytes: 0, kinds: {} };
+  let quarantineLeft = opts.quarantineMax ?? Infinity;
+  let capped = 0;
   const chunkedOrg = !!(await io.chunked?.());
   const kinds = chunkedOrg ? [...KINDS, ...CHUNK_KINDS] : KINDS;
   // Recipes are resolved only where they are listed (and so swept).
@@ -1212,7 +1236,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let reachHits = 0;
   if (!passes.length) {
     await saving;
-    return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs };
+    return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
   }
 
   const volParallel = Math.max(1, opts.volumeParallel ?? 8);
@@ -1272,11 +1296,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     let reached = 0;
     let seq = 0;
     const missing = { n: 0 };
-    const readMap = async (sha: string): Promise<Buffer | null> => {
+    const readMap = async (sha: string, v: SweepVolume): Promise<Buffer | null> => {
       const hit = cache.get(sha);
       if (hit) return hit;
       mapReads++;
-      const got = await io.readMap(sha);
+      const got = await io.readMap(sha, v);
       if (!got) return null;
       let shas: Buffer;
       if (Array.isArray(got)) {
@@ -1312,7 +1336,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         await eachLimit(segs, par, async (seg) => {
           await ioPool.take(MAP_READ_BYTES);
           try {
-            const blocks = await readMap(seg);
+            const blocks = await readMap(seg, v);
             if (!blocks) {
               if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
               missing.n++;
@@ -1368,7 +1392,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           await eachLimit(segs, par, async (seg) => {
             await ioPool.take(MAP_READ_BYTES);
             try {
-              const blocks = await readMap(seg);
+              const blocks = await readMap(seg, v);
               if (!blocks) throw new SweepAbort(`maps/${seg} is missing`);
               await into.add(blocks, 0, blocks.length / SHA);
             } finally { ioPool.give(MAP_READ_BYTES); }
@@ -1619,7 +1643,17 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             if (++counters.listed % 1000 === 0) alive();
             // A locator shares its segment's sha: billed beside it, not over it.
             ks.set(sha, kind === 'locs' ? (ks.get(sha) ?? 0) + o.size : o.size);
-            if (!candidate(o, sha) || opts.dryRun) continue;
+            if (!candidate(o, sha)) continue;
+            if (opts.dryRun) {
+              const k = (wouldQuarantine.kinds[kind] ??= { objects: 0, bytes: 0 });
+              k.objects++;
+              k.bytes += o.size;
+              wouldQuarantine.objects++;
+              wouldQuarantine.bytes += o.size;
+              continue;
+            }
+            if (quarantineLeft <= 0) { capped++; continue; }
+            quarantineLeft--;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
             if (page.length >= 1000) { await drain(page, quarantine); page = []; }
           }
@@ -1696,7 +1730,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs };
+  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
 }
 
 /**
