@@ -1057,11 +1057,13 @@ type readahead struct {
 }
 
 // raStream is one run: last is the block read last, streak the blocks it
-// advanced through, high the furthest block already scheduled.
+// advanced through, high the furthest block already scheduled, back the
+// reads that landed behind last since it last advanced.
 type raStream struct {
 	last   int64
 	streak int
 	high   int64
+	back   int
 }
 
 const (
@@ -1074,12 +1076,31 @@ const (
 	raBehind = 8
 )
 
+// raBackPerStep is how many reads behind a run's last block cost it one
+// block of streak when it next advances. A reader at depth lands one block
+// behind now and then and loses nothing; reads that wander back and forth
+// while the run creeps forward lose as much as they gain, so a short drift
+// never ramps to the deepest window.
+const raBackPerStep = 2
+
+// raWindowCap bounds raMax, the readahead window in blocks, whatever the
+// environment asks for: a window is held in the daemon's readahead budget.
+const raWindowCap = 1024
+
 // raMin is the window of a run's second advance, raMax its largest. The
 // window doubles with each advance in between.
-var (
-	raMin = int64(envInt("VOLD_RA_MIN_BLOCKS", 16))
-	raMax = int64(envInt("VOLD_RA_MAX_BLOCKS", 512))
-)
+var raMin, raMax = clampRAWindow(envInt("VOLD_RA_MIN_BLOCKS", 16), envInt("VOLD_RA_MAX_BLOCKS", 512))
+
+// clampRAWindow makes the readahead window bounds usable: both at least one
+// block, raMax at most raWindowCap, and raMin no larger than raMax.
+func clampRAWindow(lo, hi int64) (int64, int64) {
+	l, h := min(max(lo, 1), raWindowCap), min(max(hi, 1), raWindowCap)
+	l = min(l, h)
+	if l != lo || h != hi {
+		log.Printf("[vold] readahead window %d..%d blocks out of range, using %d..%d", lo, hi, l, h)
+	}
+	return l, h
+}
 
 // raWindow is the readahead window of a run that has advanced streak blocks
 // (streak >= 2).
@@ -1114,9 +1135,13 @@ func (r *readahead) note(blk, nb int64) (from, to int64, s *raStream) {
 	}
 	st := r.streams[at]
 	copy(r.streams[1:at+1], r.streams[:at])
-	if blk > st.last {
-		st.streak++
+	switch {
+	case blk > st.last:
+		st.streak = max(st.streak+1-st.back/raBackPerStep, 1)
+		st.back = 0
 		st.last = blk
+	case blk < st.last:
+		st.back++
 	}
 	r.streams[0] = st
 	if st.streak < 2 {

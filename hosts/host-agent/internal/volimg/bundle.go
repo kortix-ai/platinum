@@ -571,6 +571,7 @@ func (s *S3Store) recipeFromBundle(ctx context.Context, org, sha string, want SH
 		b.distrustRecipe(org, want)
 		return nil, nil
 	}
+	rec.fromBundle = true
 	b.recipes.Add(1)
 	return rec, blob
 }

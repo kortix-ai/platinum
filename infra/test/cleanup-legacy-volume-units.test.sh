@@ -85,7 +85,7 @@ call_line="$(grep -n 'cleanup-legacy-volume-units.sh' "$DEPLOY" | head -1 | cut 
 [ -n "$gate_line" ] && [ -n "$call_line" ] && [ "$call_line" -gt "$gate_line" ] && [ "$((call_line - gate_line))" -le 4 ] || {
   echo 'deploy-hosts runs the legacy cleanup outside its PT_LEGACY_VOLUME_CLEANUP=1 gate' >&2; exit 1; }
 out="$(PT_LEGACY_VOLUME_CLEANUP=yes bash "$DEPLOY" nohost 2>&1 || true)"
-printf '%s\n' "$out" | grep -Fq 'PT_LEGACY_VOLUME_CLEANUP must be 0 or 1' || {
+grep -Fq 'PT_LEGACY_VOLUME_CLEANUP must be 0 or 1' <<<"$out" || {
   echo 'deploy-hosts accepted a non-boolean PT_LEGACY_VOLUME_CLEANUP' >&2; exit 1; }
 
 echo "ok   legacy volume unit cleanup is opt-in, idempotent and non-fatal"

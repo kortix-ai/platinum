@@ -22,6 +22,7 @@ import { volumeUserPeriodSpend, volumeUserPeriodSql } from './volumeMeteringUsag
 import { usagePeriod, usageMicros } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
+import { CLAIM_CHECK_UNJOINED } from './settlementClaimCheck';
 import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate, verdictWithoutRead, type GateVerdict } from './spendGatePolicy';
 import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
 import { sendEmail, appBaseUrl } from './email/client';
@@ -194,7 +195,7 @@ function pendingUserAccrualSql(orgId: string, periodStartMs: number, userId?: st
      WHERE o.shipped_at IS NULL AND o.target = 'user' AND o.org_id = ${orgId} AND o.user_id IS NOT NULL
        ${userId === undefined ? sql`` : sql`AND o.user_id = ${userId}`}
        AND o.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
-       AND NOT EXISTS (SELECT 1 FROM billing_settlement_claims c WHERE c.key = o.key)
+       AND ${CLAIM_CHECK_UNJOINED}
      GROUP BY o.user_id`;
 }
 

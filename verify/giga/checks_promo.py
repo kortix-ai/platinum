@@ -71,7 +71,9 @@ def _epoch(iso):
 @check("billing.promo_preview_contract", "billing")
 def promo_preview_contract(ctx):
     """The claim page's signed-out read: an unknown code and a malformed one are the same 404."""
-    for code in (f"giganone{secrets.token_hex(4)}", "a", "x" * 70):
+    # All within the route's 1-64 character path segment: a longer one is not a code path at all and
+    # goes through the normal auth gate (401), which says nothing about promotions.
+    for code in (f"giganone{secrets.token_hex(4)}", "a", "x" * 60):
         status, b = _req(ctx, "GET", f"/v1/auth/promotions/{code}/preview")
         if status == 429:
             raise Skip("preview throttled (20/burst per IP) by an earlier run")
@@ -95,6 +97,11 @@ def promo_claim_once(ctx):
         raise Fail(f"admin create of a public code -> {status} {b!r}")
     pid = b["promotion"]["id"]
     try:
+        # Promotions follow billing (flags.promotions = billing live). A target without live billing
+        # answers the preview and the redeem 404 by design: nothing here to judge.
+        status, acct = _req(ctx, "GET", "/v1/billing/account", token=ctx.t.key)
+        if status == 200 and isinstance(acct, dict) and acct.get("promotions_available") is False:
+            raise Skip("promotions are off on this target (billing is not live)")
         status, p = _req(ctx, "GET", f"/v1/auth/promotions/{code.lower()}/preview")
         if status != 200:
             raise Fail(f"preview of a live public code -> {status} {p!r}")

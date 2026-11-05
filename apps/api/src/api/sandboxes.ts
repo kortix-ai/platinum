@@ -6054,7 +6054,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // and a cmd_failed page for a sandbox that was deleted on request. The
         // caller waited 10s for an answer we had at 5s. loadSbx, not
         // loadSbxCached: a cached hit here would be the very row that let us in.
-        const { sbx: fresh } = await loadSbx(c);
+        // The narrow by-id read (id, state, internal_ip, deleted_at) under the
+        // same org scope: the guards read only state and deletedAt, and the
+        // full row carries env_vars (Kortix sandboxes: ~175 KB, billed
+        // PlanetScale egress on every fallback).
+        const fresh = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
         if (!fresh || fresh.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
         if (fresh.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state }, 409);
       }
@@ -7476,7 +7480,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
-    const { sbx } = await loadSbx(c);
+    // Lite: stop reads state, deletedAt, hostId and metadata.pool. The full
+    // row carries env_vars (Kortix sandboxes: ~175 KB of billed PlanetScale
+    // egress per stop, prod 2026-11-05).
+    const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);

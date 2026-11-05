@@ -1507,6 +1507,11 @@ def audit_page_bounded(ctx):
     rate_limited, never a 5xx (#2823: the count ran on the shared pool and held other
     tenants' reads for 5 s)."""
     code, b, _ = call(ctx, "GET", "/v1/audit?limit=1")
+    if code == 403 and (b or {}).get("code") == "forbidden" and "owner/admin" in str((b or {}).get("error", "")):
+        # The audit log is owner/admin only, and that refusal is the route's contract. A
+        # target whose key is a plain member (live staging) cannot read a page at all; the
+        # lane's admin key runs the rest.
+        raise Skip("the target's key is not an org owner/admin: /v1/audit is owner/admin only")
     expect(code, b, 200, "GET /v1/audit?limit=1")
     if not isinstance(b.get("total_exact"), bool):
         raise Fail(f"no total_exact on an audit page: {show(b)}")

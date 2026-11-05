@@ -34,15 +34,15 @@ printf 'PT_GUEST_FREE_PAGE_REPORTING=1\nPT_LIVE_RESIZE=root\nPT_L2_ISOLATION=enf
 grep -v '^PT_RESUME_READAHEAD_AFTER_READY=' "$W/10.0.0.1.env" > "$W/23.29.127.142.env"; echo fae9013919b3 > "$W/23.29.127.142.kver"
 
 out=$(PT_FLEET_PROFILE_GATE=enforce bash "$W/run.sh" ubuntu@10.0.0.1 2>&1); rc=$?
-[ $rc = 0 ] && echo "$out" | grep -q "carries every key" && pass "a fleet host passes under enforce" || fail "fleet host refused (rc=$rc): $out"
+[ $rc = 0 ] && grep -q "carries every key" <<<"$out" && pass "a fleet host passes under enforce" || fail "fleet host refused (rc=$rc): $out"
 out=$(PT_FLEET_PROFILE_GATE=enforce bash "$W/run.sh" ubuntu@10.0.0.7 2>&1); rc=$?
 [ $rc = 1 ] && pass "node-7 as it came up is REFUSED under enforce" || fail "node-7 rolled (rc=$rc): $out"
-echo "$out" | grep -q "lacks fleet-profile keys:.*PT_GUEST_RAM_THP" && echo "$out" | grep -q "PT_CH_PRIVDROP" && pass "the refusal names the missing keys" || fail "missing keys not named: $out"
-echo "$out" | grep -q "guest vmlinux 0b60cec4d848 is not a fleet build" && pass "the stock Ubuntu guest kernel is reported" || fail "kernel not reported: $out"
+grep -q "lacks fleet-profile keys:.*PT_GUEST_RAM_THP" <<<"$out" && grep -q "PT_CH_PRIVDROP" <<<"$out" && pass "the refusal names the missing keys" || fail "missing keys not named: $out"
+grep -q "guest vmlinux 0b60cec4d848 is not a fleet build" <<<"$out" && pass "the stock Ubuntu guest kernel is reported" || fail "kernel not reported: $out"
 out=$(PT_FLEET_PROFILE_GATE=warn bash "$W/run.sh" ubuntu@10.0.0.7 2>&1); rc=$?
-[ $rc = 0 ] && echo "$out" | grep -q "lacks fleet-profile keys" && pass "under warn (Dev, staging) the drift is printed and the roll goes on" || fail "warn mode wrong (rc=$rc): $out"
+[ $rc = 0 ] && grep -q "lacks fleet-profile keys" <<<"$out" && pass "under warn (Dev, staging) the drift is printed and the roll goes on" || fail "warn mode wrong (rc=$rc): $out"
 out=$(PT_FLEET_PROFILE_GATE=enforce bash "$W/run.sh" ubuntu@23.29.127.142 2>&1); rc=$?
-[ $rc = 0 ] && ! echo "$out" | grep -q "not a fleet build" && pass "a key named in infra/fleet-profile-exceptions passes, and a listed kernel is quiet" || fail "exception not honoured (rc=$rc): $out"
+[ $rc = 0 ] && ! grep -q "not a fleet build" <<<"$out" && pass "a key named in infra/fleet-profile-exceptions passes, and a listed kernel is quiet" || fail "exception not honoured (rc=$rc): $out"
 out=$(PT_FLEET_PROFILE_GATE=enforce bash "$W/run.sh" ubuntu@10.9.9.9 2>&1); rc=$?
 [ $rc = 1 ] && pass "a host whose host.env reads empty is refused under enforce" || fail "empty host rolled (rc=$rc): $out"
 # The gate reads only profile keys from the host: the grep it sends names them, nothing else.

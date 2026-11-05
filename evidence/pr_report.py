@@ -435,6 +435,13 @@ def live_summary(rows, base_rows=(), sha=None, target="staging"):
             "detail": {c: str(cur[c].get("detail") or "")[:120] for c in new}}
 
 
+def measured_latency(gate):
+    """The gate's latency rows the candidate was actually measured on. A gate that stopped
+    before the lane (its roll proof failed: 9d65f2c63, 2026-11-05) has a reference and no
+    candidate; drawn as 0 ms bars and counted as "0/6 steady" it read as a collapse."""
+    return {k: r for k, r in (gate.get("latency_p50_ms") or {}).items() if isinstance(r, dict) and r.get("candidate")}
+
+
 def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
@@ -480,9 +487,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     else:
         ev_cell = "❌ missing (`feature` label)" if feature else "—"
     if gates:
-        g = gates[0]; t = g.get("tests") or {}; lat = g.get("latency_p50_ms") or {}
-        steady = sum(1 for r in lat.values() if isinstance(r, dict) and r.get("state") in ("steady", "improved"))
-        gate_cell = (f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · latency {steady}/{len(lat)} steady"
+        g = gates[0]; t = g.get("tests") or {}; lat = measured_latency(g)
+        steady = sum(1 for r in lat.values() if r.get("state") in ("steady", "improved"))
+        gate_cell = (f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · "
+                     + (f"latency {steady}/{len(lat)} steady" if lat else "latency not measured")
                      + (f" · release `{str(g.get('commit'))[:9]}` carrying this PR" if g.get('release') else ""))
     else:
         gate_cell = "— not run"
@@ -503,9 +511,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     charts += [effect_chart(d) for _, d, _ in docs]
     for g in gates:
         charts.append(tiers_chart(g))
-        lat = g.get("latency_p50_ms") or {}
-        charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
-                            [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+        lat = measured_latency(g)
+        if lat:
+            charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
+                                [r["candidate"] for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
     if live:
         charts.append(chart(f"Live {live['target']} dynamic tests ({_n(live['pass'])} pass, {len(live['new'])} new fail)",
                             ["pass", "known fail", "new fail", "skip"],
