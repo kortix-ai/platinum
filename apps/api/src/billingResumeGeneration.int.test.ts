@@ -81,8 +81,10 @@ dbTest('a sampler snapshot from before a disabled-to-events round trip cannot cl
         if (!intercepted && Array.isArray(result)
           && result.some((row: any) => row?.id === sandboxId && row?.anchor_txt === before.anchor_txt)) {
           const candidate = result.find((row: any) => row?.id === sandboxId && row?.anchor_txt === before.anchor_txt);
-          const floor = Math.max(new Date(candidate.anchor_ts).getTime(), new Date(candidate.resume_txt).getTime());
-          candidateOwedMs = new Date(candidate.sampled_at).getTime() - floor;
+          // Statement-wide values (resume epoch, now()) ride on the first row only.
+          const head = result[0] as any;
+          const floor = Math.max(new Date(candidate.anchor_txt).getTime(), new Date(head.resume_txt).getTime());
+          candidateOwedMs = new Date(head.sampled_at).getTime() - floor;
           intercepted = true;
           await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'billing-resume-generation-test');
           await setConfig(K.BILLING_WRITE_MODE, 'events', 'billing-resume-generation-test');
