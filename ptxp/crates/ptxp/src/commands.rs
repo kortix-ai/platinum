@@ -924,10 +924,16 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             // record.rs). Its own process: the holders fork.
             if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
                 if let Ok(exe) = std::env::current_exe() {
-                    let restore = std::process::Command::new(exe).args(["hold", "--restore"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                    let restore = std::process::Command::new(&exe).args(["hold", "--restore"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
                     if let Ok(mut c) = restore {
                         std::thread::spawn(move || c.wait());
                     }
+                    // Every hour: a session no window came to for a week is
+                    // saved and its holder ended; its window brings it back.
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                        let _ = std::process::Command::new(&exe).args(["hold", "--park"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    });
                 }
             }
             // On a box only: the home's skill copies, the Codex/pi pointer
@@ -1839,9 +1845,10 @@ async fn tabs(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
         ptxp_ui::note(&format!("no terminal sessions on {}{}", b.name, if b.is_running() { "" } else { " (it is asleep)" }));
         return Ok(0);
     }
-    let mut tb = Table::new(["tab", "reattach"]);
+    let mut tb = Table::new(["tab", "state", "reattach"]);
     for s in &t {
-        tb.row([s.clone(), format!("ptxp attach {} --tab {}", b.name, s.trim_start_matches("tab-"))]);
+        let state = if s.saved { "saved (no window for a week)" } else { "live" };
+        tb.row([s.tab.clone(), state.to_string(), format!("ptxp attach {} --tab {}", b.name, s.tab.trim_start_matches("tab-"))]);
     }
     out(&nl(tb.render(&out_caps())))?;
     Ok(0)
