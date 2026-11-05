@@ -18,7 +18,7 @@
    "name": "prod: Kortix GET /v1/sandboxes over 4 s, 7 h",
    "unit": "count",
    "before": 21,
-   "n": 457,
+   "n": 463,
    "where": "prod",
    "window": "2026-11-04T17:45Z/2026-11-05T00:45Z",
    "source": "pt-cp journal [req] lines (read-only): bursts 23:28-23:31 and 00:31-00:33, two 503s at the 30 s statement timeout (57014) at 23:31:25 and 00:31:25"
