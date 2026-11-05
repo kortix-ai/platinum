@@ -25,6 +25,7 @@ import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
+import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -838,6 +839,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
   'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
   'limits.db_warm_on_open': { type: 'number', default: 32, min: 0, max: 512, category: 'limits', description: 'Warm on open (db/warmOnOpen.ts): how many of the request pool\'s prepared statements a NEW database connection prepares before its first query: those used between 1/min and 30/min (busier ones prepare themselves within seconds), statements run inside a transaction first, then the most used, so a create or start does not pay a describe round trip per statement on a fresh connection. Applies to this control plane\'s request pool only; the control and global pools and out-of-process scripts never warm. 0 stops it within one config refresh, no deploy. Capped by PT_DB_WARM_ON_OPEN (default 128; 0 removes it). Each prepared statement holds ~13-66 KB of server memory for the connection\'s life (24 request connections x 32 x ~30 KB ~ 23 MB); raise it from the [db.warm] eligible= counts.' },
+  // Database egress budget (db/egressMeter.ts). The prod database bills every
+  // byte a query returns ($0.06/GB, Oct 2026: 7.03 TB, $425.64); 2026-11-05 the
+  // control plane pulled ~1.3 MB/s and the nightly cas-gc ~1.45 MB/s, after the
+  // fixes then in flight well under 1 MB/s. Read at every [db.egress] window
+  // close, so a change applies within one window, no deploy.
+  'limits.db_egress_budget_mbps': { type: 'number', default: EGRESS_BUDGET_MBPS_DEFAULT, min: 0, max: 1000, category: 'limits', description: 'Database egress budget, in MB/s (1 MB = 1e6 bytes) received from Postgres by ONE process (db/egressMeter.ts counts every statement\'s reply bytes in the driver). When the rolling rate over PT_DB_EGRESS_BUDGET_SPAN_MIN (default 15 min) exceeds it, the process raises capabilityLost db.egress.over_budget (Sentry / Better Stack) with its top statements, again every 6 h while it stays over. The control plane and the nightly cas-gc each hold their own rate to it. 0 turns the alert off; the [db.egress] log lines continue. Default PT_DB_EGRESS_BUDGET_MBPS, else 2 (2026-11-05: control plane ~1.3 MB/s, cas-gc ~1.45 MB/s while it runs). 1 MB/s is ~$5.18/day at $0.06/GB.' },
   // How often each writer process re-reads the backlog. The ceiling is what
   // protects the settlement transaction, so EVERY process that settles samples
   // for itself -- a leader-only sample leaves followers blind to a ceiling that
@@ -1288,6 +1295,7 @@ export const K = {
   USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
   USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
   DB_WARM_ON_OPEN:               'limits.db_warm_on_open',
+  DB_EGRESS_BUDGET_MBPS:         'limits.db_egress_budget_mbps',
   USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
   USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
   USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',

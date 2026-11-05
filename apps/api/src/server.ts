@@ -13,6 +13,7 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
+import { egressMetricsLines, setEgressBudgetSource } from './db/egressMeter';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
@@ -2869,6 +2870,8 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    // Database egress this process has received, per pool (db/egressMeter.ts).
+    ...egressMetricsLines(),
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -3181,6 +3184,9 @@ if (warmPath) {
 }
 applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
 setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
+// The [db.egress] budget (db/egressMeter.ts) is app_config, read at each
+// window close: limits.db_egress_budget_mbps changes it without a deploy.
+setEgressBudgetSource(() => cfgNumber(K.DB_EGRESS_BUDGET_MBPS));
 if (import.meta.main) startDenseRecipeGate();
 // A key revoked or a member removed on ANOTHER control-plane process (the other
 // blue-green colour, the other region) leaves this process's auth cache within

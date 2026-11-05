@@ -6,6 +6,7 @@ import * as schema from './schema';
 import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { withBackgroundWatch } from './backgroundStatements';
+import { egressOption, poolLabel, startEgressReporter } from './egressMeter';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -308,9 +309,13 @@ publishRequestPoolMax(poolMax);
 // withBackgroundWatch times what a timer, sweeper or leader loop sends on this
 // pool from outside any request and logs the slow ones ([db.background.slow]):
 // they hold up the user statements queued behind them (db/backgroundStatements.ts).
+//
+// egressOption counts the bytes every statement receives, per pool, in the
+// driver: the database bills them as egress (db/egressMeter.ts, [db.egress]).
 export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
+  ...egressOption('req'),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
@@ -363,12 +368,18 @@ const controlMax = controlMaxRequested;
 // cp_sampler_stale page, with no indication a write had been refused.
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
+  ...egressOption('ctl'),
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
   } as any,
 }), dbPrepare));
 export const dbControl = drizzle(sqlControl, { schema });
+
+// [db.egress] every PT_DB_EGRESS_WINDOW_MIN (default 5) minutes, and the
+// egress budget alert, in every process that uses this module: the control
+// plane and the scripts on it (cas-sweep logs its own). db/egressMeter.ts.
+startEgressReporter();
 
 /**
  * A client to ANOTHER database with exactly this file's options (retry proxy,
@@ -380,6 +391,7 @@ export const dbControl = drizzle(sqlControl, { schema });
 export function makeClient(dbUrl: string, max: number, applicationName: string): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
   const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
     ...baseOpts,
+    ...egressOption(poolLabel(applicationName)),
     max,
     connection: { application_name: applicationName } as any,
   }), dbPrepareFor(dbUrl)));
