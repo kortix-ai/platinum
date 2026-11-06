@@ -64,7 +64,7 @@ const RAW_ALLOWLIST = new Set<string>([
 const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
   'api/hosts.ts:orgSecrets',
-  'api/apps.ts:apps', 'apps/rollout.ts:apps', 'api/providers.ts:cloudProviders',
+  'api/apps.ts:apps', 'api/providers.ts:cloudProviders',
   // Admin maintenance is home-region work (see RAW_ALLOWLIST): the admin
   // invite flow creating an org + owner seat. (The admin invite revoke now
   // writes through dbGlobal, inviteState.ts.)

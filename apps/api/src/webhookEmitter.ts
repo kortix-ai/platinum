@@ -18,6 +18,7 @@ import { eq, sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
+import { recordDeliveryOutcome } from './webhookDeliveryState';
 
 // Resolve a webhook row's HMAC signing secret: prefer the encrypted column
 // (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
@@ -317,20 +318,21 @@ export async function deliverToHook(
     });
   } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
   const r = await deliver(sub.id, dlvId, sub.url, whSecret(sub), event, body);
+  // Fenced on the row still being 'pending': a first fire slower than the
+  // orphan re-arm below has been handed to the retry loop, whose outcome wins.
+  const fence = { kind: 'first' as const, id: dlvId };
   if (r.ok) {
-    await dbGlobal.update(webhookDeliveries).set({
-      status: 'success', responseCode: r.code,
-      responseBodySample: sample(r.body), finishedAt: new Date(),
-    }).where(eq(webhookDeliveries.id, dlvId)).catch(() => {});
+    await recordDeliveryOutcome(fence, 'success', {
+      responseCode: r.code, responseBodySample: sample(r.body), finishedAt: new Date(),
+    }).catch(() => {});
   } else {
     // First failure → schedule the FIRST retry. attempt remains 0; the
     // retry loop bumps it before the next try.
     const retryAt = new Date(Date.now() + BACKOFF_S[0] * 1000);
-    await dbGlobal.update(webhookDeliveries).set({
-      status: 'failed', responseCode: r.code,
-      responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+    await recordDeliveryOutcome(fence, 'failed', {
+      responseCode: r.code, responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
       nextRetryAt: retryAt,
-    }).where(eq(webhookDeliveries.id, dlvId)).catch(() => {});
+    }).catch(() => {});
   }
   return dlvId;
 }
@@ -382,7 +384,7 @@ async function retryDueOnce(): Promise<void> {
         LIMIT 100
         FOR UPDATE SKIP LOCKED
      )
-    RETURNING id, webhook_id, org_id, event, payload, attempt
+    RETURNING id, webhook_id, org_id, event, payload, attempt, next_retry_at::text AS lease
   `) as any[];
   if (!due.length) return;
   // Hydrate the matching webhook rows in one go.
@@ -391,38 +393,42 @@ async function retryDueOnce(): Promise<void> {
   const subById = new Map(subs.map(s => [s.id, s]));
   for (const d of due) {
     const sub = subById.get(d.webhook_id);
+    // Every outcome below is fenced on THIS claim (state, attempt, lease): if
+    // the lease ran out mid-request and another claimer took the row, its
+    // outcome stands and this one is dropped (webhookDeliveryState.ts).
+    const fence = { kind: 'retry' as const, id: d.id as string, attempt: Number(d.attempt ?? 0), lease: String(d.lease) };
     if (!sub || !sub.enabled) {
       // Subscription gone or disabled — mark dead_letter so we don't loop.
-      await dbGlobal.update(webhookDeliveries).set({
-        status: 'dead_letter', errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
+      await recordDeliveryOutcome(fence, 'dead_letter', {
+        errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
         nextRetryAt: null, finishedAt: new Date(),
-      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+      }).catch(() => {});
       continue;
     }
     const nextAttempt = (d.attempt ?? 0) + 1;
     const body = deliveryBody(d.id, d.event, d.org_id, d.payload);
     const r = await deliver(sub.id, d.id, sub.url, whSecret(sub), d.event, body);
     if (r.ok) {
-      await dbGlobal.update(webhookDeliveries).set({
-        status: 'success', attempt: nextAttempt, responseCode: r.code,
+      await recordDeliveryOutcome(fence, 'success', {
+        attempt: nextAttempt, responseCode: r.code,
         responseBodySample: sample(r.body), errorMessage: null,
         nextRetryAt: null, finishedAt: new Date(),
-      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+      }).catch(() => {});
       continue;
     }
     if (nextAttempt >= MAX_ATTEMPTS) {
-      await dbGlobal.update(webhookDeliveries).set({
-        status: 'dead_letter', attempt: nextAttempt, responseCode: r.code,
+      await recordDeliveryOutcome(fence, 'dead_letter', {
+        attempt: nextAttempt, responseCode: r.code,
         responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
         nextRetryAt: null, finishedAt: new Date(),
-      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+      }).catch(() => {});
     } else {
       const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
-      await dbGlobal.update(webhookDeliveries).set({
-        status: 'failed', attempt: nextAttempt, responseCode: r.code,
+      await recordDeliveryOutcome(fence, 'failed', {
+        attempt: nextAttempt, responseCode: r.code,
         responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
         nextRetryAt: retryAt,
-      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+      }).catch(() => {});
     }
   }
 }
