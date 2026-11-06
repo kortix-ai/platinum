@@ -19,6 +19,7 @@
 // tell you whether a branch is taken, which is precisely how this shipped.
 import { describe, test, expect } from 'bun:test';
 import { isTransactionPooler, decidePoolSize } from './client';
+import { REQUEST_LIFETIME_TOP_S, requestLifetimeS } from './poolSize';
 
 const SRC = await Bun.file('src/db/client.ts').text();
 
@@ -88,5 +89,33 @@ describe('pool saturation is actually measurable', () => {
     // become the noise it was written to end.
     const i = SRC.indexOf('POOL SATURATION');
     expect(SRC.slice(i, i + 2600)).toContain('consecutive[label] === 2');
+  });
+});
+
+describe('a request connection is retired before the edge ends most of them', () => {
+  // Ages of the 27 connections the edge closed in a 7-minute capture on pt-cp,
+  // 2026-11-06, whose birth was in the window (db/poolSize.ts).
+  const EDGE_CLOSES_S = [91, 107, 122, 153, 161, 164, 176, 178, 180, 186, 187, 199, 200, 204, 205, 205, 206, 216, 220, 223, 226, 228, 230, 232, 237, 237, 253];
+
+  test('every value drawn is under at least 85% of those closes, and they spread', () => {
+    const lo = requestLifetimeS({}, () => 0)!;
+    const hi = requestLifetimeS({}, () => 1)!;
+    expect(hi).toBe(REQUEST_LIFETIME_TOP_S);
+    expect(EDGE_CLOSES_S.filter((s) => s > hi).length / EDGE_CLOSES_S.length).toBeGreaterThanOrEqual(0.85);
+    expect(hi - lo).toBeGreaterThanOrEqual(30);
+  });
+
+  test('PT_DB_REQUEST_LIFETIME_S moves the top, 0 and nonsense turn it off', () => {
+    expect(requestLifetimeS({ PT_DB_REQUEST_LIFETIME_S: '100' }, () => 1)).toBe(100);
+    expect(requestLifetimeS({ PT_DB_REQUEST_LIFETIME_S: '0' })).toBeNull();
+    expect(requestLifetimeS({ PT_DB_REQUEST_LIFETIME_S: 'soon' })).toBeNull();
+    expect(requestLifetimeS({ PT_DB_REQUEST_LIFETIME_S: ' ' }, () => 1)).toBe(REQUEST_LIFETIME_TOP_S);
+  });
+
+  test('the request pool draws it, and only the request pool', () => {
+    const request = SRC.slice(SRC.indexOf('export const sql = withReadOnlyRetry'), SRC.indexOf('export const db = drizzle(sql'));
+    expect(request).toContain('max_lifetime: (() => requestLifetimeS() ?? baseOpts.max_lifetime)');
+    const control = SRC.slice(SRC.indexOf('export const sqlControl'), SRC.indexOf('export const dbControl'));
+    expect(control).not.toContain('max_lifetime');
   });
 });

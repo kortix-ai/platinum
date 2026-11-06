@@ -86,3 +86,34 @@ export function publishRequestPoolMax(n: number): void {
 export function requestPoolMax(): number {
   return poolMax;
 }
+
+/**
+ * How long a request-pool connection lives, in seconds: retired by this client,
+ * before the database's edge ends most of them.
+ *
+ * PlanetScale's edge closes connections: a SYN/FIN capture on pt-cp over 7 minutes
+ * of 2026-11-06 saw 53 closes from its three addresses, and the 27 whose birth was
+ * in the window were 91-253 s old, p50 205 s. 24 of those 27 were past 150 s. Why it
+ * closes them is not known. Those closes catch statements on the wire, 164-280 an
+ * hour that day ([db.dropped], [db.unsent]), and a statement queued on a connection
+ * that has gone silent waits for the 5 s hedge: 52% of that day's 173 hedges
+ * answered within 100 ms of firing. A connection this client ends is taken out of
+ * the pool first and finishes what it has in flight, so nothing is lost
+ * (db/lifetimeRetire.int.test.ts).
+ *
+ * Each slot draws its own value, so a pool born in one burst does not retire in
+ * one burst. PT_DB_REQUEST_LIFETIME_S sets the top of the range; 0 turns it off.
+ * This churn replaces the edge's: 120 s across every pool fragmented the allocator
+ * in August (client.ts), but on 2026-11-06 rss peaked at 0.92 GB with these
+ * connections already living about 200 s and the driver opening 16 a minute.
+ */
+export const REQUEST_LIFETIME_TOP_S = 150;
+export function requestLifetimeS(
+  env: Record<string, string | undefined> = process.env,
+  random: () => number = Math.random,
+): number | null {
+  const raw = env.PT_DB_REQUEST_LIFETIME_S;
+  const top = raw === undefined || raw.trim() === '' ? REQUEST_LIFETIME_TOP_S : Number(raw);
+  if (!Number.isFinite(top) || top <= 0) return null;
+  return top * (0.8 + 0.2 * random());
+}

@@ -3,7 +3,7 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, PREWARM_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
+import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, PREWARM_READ_DB_MAX, publishRequestPoolMax, requestLifetimeS, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
@@ -320,11 +320,16 @@ publishRequestPoolMax(poolMax);
 //
 // lostBackendOption ends the backend behind a socket that went away, which the
 // database's edge can leave running (db/lostBackends.ts).
+//
+// max_lifetime: a function, so each of the pool's slots draws its own (postgres.js
+// asks once per slot). Only this pool: ctl connections live 800 s and more, so the
+// edge's closes do not reach them (db/poolSize.ts requestLifetimeS).
 export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
   ...egressOption('req'),
   ...lostBackendOption(`platinum-cp-${process.pid}`),
+  max_lifetime: (() => requestLifetimeS() ?? baseOpts.max_lifetime) as unknown as number, // the driver's types say number; its timer() takes a function too
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
