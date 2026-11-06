@@ -7,6 +7,7 @@
 // migration pitch: we subsidize migration costs and take over existing
 // contracts.
 
+import { fullName } from '@/lib/person-name';
 import { useState } from 'react';
 import PtLogo from '@/components/pt-logo';
 import '../_landing/landing.css';
@@ -24,7 +25,7 @@ const FIELD: React.CSSProperties = {
 };
 
 export default function ContactPage() {
-  const [form, setForm] = useState({ name: '', company: '', email: '', provider: '', message: '' });
+  const [form, setForm] = useState({ firstName: '', lastName: '', company: '', email: '', provider: '', message: '' });
   const [state, setState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
@@ -37,7 +38,7 @@ export default function ContactPage() {
       const res = await fetch('/v1/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
+        body: JSON.stringify({ name: fullName(form.firstName, form.lastName), company: form.company, email: form.email, provider: form.provider, message: form.message }),
       });
       setState(res.ok ? 'sent' : 'error');
     } catch {
@@ -63,7 +64,10 @@ export default function ContactPage() {
         </p>
 
         <form onSubmit={submit} className="space-y-4" style={{ maxWidth: 460 }}>
-          <input style={FIELD} placeholder="Your name" value={form.name} onChange={set('name')} aria-label="Your name" />
+          <div className="grid grid-cols-2 gap-4">
+            <input style={FIELD} placeholder="First name" autoComplete="given-name" value={form.firstName} onChange={set('firstName')} aria-label="First name" />
+            <input style={FIELD} placeholder="Last name" autoComplete="family-name" value={form.lastName} onChange={set('lastName')} aria-label="Last name" />
+          </div>
           <input style={FIELD} placeholder="Company name" value={form.company} onChange={set('company')} aria-label="Company name" />
           <input style={FIELD} placeholder="name@company.com" type="email" required value={form.email} onChange={set('email')} aria-label="Email" />
           <div>
