@@ -2472,9 +2472,14 @@ export function serializeUnresolvedHold(h: HeldMount) {
 }
 
 export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
-  const rows = await db.select({ m: volumeMounts, name: volumes.name }).from(volumeMounts)
+  const rows = await db.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
-  const stale = await staleForRead(rows.map((r: { m: MountRow }) => r.m));
+  // The joined read already proves these mounts current at its snapshot (the
+  // same head exclusions staleProbe uses). Do not spend another round trip on
+  // fresh attaches. Unknown/different heads still take the bounded probe/walk;
+  // this is only the advisory response field, never a write/merge decision.
+  const stale = await staleForRead(rows.filter(({ m, headCommitId }) => !headCommitId
+    || (headCommitId !== m.mountedCommitId && headCommitId !== m.subCurrentCommitId)).map((r) => r.m));
   return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id)));
 }
 
