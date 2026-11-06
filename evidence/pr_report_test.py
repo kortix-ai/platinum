@@ -458,3 +458,23 @@ class BlobTests(unittest.TestCase):
         with mock.patch.object(pr_report, "pick_run", return_value=({"id": 1}, [{"id": 7, "status": "completed", "conclusion": "success", "name": "api-int"}])):
             _, _, jobs, _ = pr_report.build(gh, 1)
         self.assertIn("log unavailable", jobs[0]["tests"]["notes"][0])
+
+    def test_the_reporting_job_does_not_report_itself_as_pending(self):
+        # tests.yml's gate job posts the report from inside the run it reports.
+        from unittest import mock
+        gh = mock.Mock()
+        gh.pr.return_value = {"head": {"sha": "abc"}}
+        gh.evidence.return_value = []
+        jobs = [{"id": 7, "status": "completed", "conclusion": "success", "name": "api-int"},
+                {"id": 8, "status": "in_progress", "conclusion": None, "name": "gate"}]
+        env = {"PR_REPORT_SELF_JOB": "gate", "GITHUB_RUN_ID": "1"}
+        with mock.patch.object(pr_report, "pick_run", return_value=({"id": 1}, [dict(j) for j in jobs])), \
+             mock.patch.dict(os.environ, env):
+            _, _, got, _ = pr_report.build(gh, 1, fetch_logs=False)
+        self.assertEqual([j["name"] for j in got], ["api-int"])
+        self.assertEqual(pr_report.summarize_jobs(got)["pending"], [])
+        # Reporting another run (a manual re-render) keeps every job.
+        with mock.patch.object(pr_report, "pick_run", return_value=({"id": 2}, [dict(j) for j in jobs])), \
+             mock.patch.dict(os.environ, env):
+            _, _, got, _ = pr_report.build(gh, 1, fetch_logs=False)
+        self.assertEqual(len(got), 2)

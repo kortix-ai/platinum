@@ -1,7 +1,9 @@
 name: Quality
 
-# Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Everything
-# runs on opted-in PRs and main pushes. PR results are advisory for merging.
+# Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Each job
+# runs on opted-in PRs and main pushes that change what it checks (the
+# `changes` job), and all of them on the nightly schedule and on dispatch.
+# PR results are advisory for merging.
 # Typecheck/lint/vet/fmt failures still report red. Only coverage jobs
 # (api-coverage, route-coverage)
 # stay continue-on-error (informational; ratchet via their MIN_* envs).
@@ -32,11 +34,36 @@ permissions:
   contents: read
 
 jobs:
-  api-typecheck:
-    if: &pr_checks >-
+  # Path lanes (infra/ci/test_lanes.py, suite quality): a job runs when a file it
+  # reads changed against the pull request's base or the push's previous head.
+  # These checks are advisory, so the plain path rule; every lane runs when the
+  # base is unknown (schedule, dispatch) or this workflow, the lane table or a
+  # lockfile changed.
+  changes:
+    if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      api: ${{ steps.plan.outputs.api }}
+      edge: ${{ steps.plan.outputs.edge }}
+      sdkpy: ${{ steps.plan.outputs.sdkpy }}
+      web: ${{ steps.plan.outputs.web }}
+      go: ${{ steps.plan.outputs.go }}
+      nft: ${{ steps.plan.outputs.nft }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: plan the lanes
+        id: plan
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
+        run: python3 infra/ci/test_lanes.py diff --suite quality --base "$BASE"
+
+  api-typecheck:
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -47,7 +74,8 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -58,7 +86,8 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   sdk-py-typecheck:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.sdkpy == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -77,7 +106,8 @@ jobs:
           python -m mypy platinum/__init__.py platinum/aio.py
 
   web:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -98,11 +128,9 @@ jobs:
     # for this report. It runs where the report is read: on ready pull
     # requests (the sticky comment), nightly on main (the lcov artifact) and
     # on demand.
-    if: >-
-      github.event_name != 'push' && (
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
-       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test')))
+    # Admission is `changes`'s (skipped unless admitted, and so is this job).
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
@@ -220,7 +248,8 @@ jobs:
             }
 
   route-coverage:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
@@ -286,7 +315,8 @@ jobs:
           retention-days: 14
 
   go-quality:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -315,7 +345,8 @@ jobs:
   # box. Informational for its first release: promote to blocking (drop
   # continue-on-error) once it has been observed green.
   nft-syntax:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.nft == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     continue-on-error: true
     steps:

@@ -164,10 +164,21 @@ jobs:
   # Like deploy-cp, the suite passes ONCE PER EXACT SHA: the Platinum CI
   # controller sets vars.PT_TESTS_RECEIPT to the run that proved every leg of
   # tests.yml on this commit (a host roll of a promoted SHA, or the same push's
-  # own tests-first phase), and `tests` is skipped. Unset, the suite runs.
+  # own tests-first phase), and `tests` is skipped. Unset, the suite runs, and
+  # inside it every lane whose inputs already passed (the merged pull request on
+  # the same tree, deploy-cp's call for this commit) is skipped on its proof;
+  # see tests.yml's header.
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
     uses: ./.github/workflows/tests.yml
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
 
   # NEVER ROLL THE FLEET BACKWARDS. The group above never cancels an in-flight
   # roll, and a push run that queued behind one can start after a NEWER push run

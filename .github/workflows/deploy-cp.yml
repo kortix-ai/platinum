@@ -31,6 +31,11 @@ name: Deploy Control Plane
 # `tests` job is skipped. Only the controller sets it, from its run ledger
 # (infra/ci/runs.ts); it is never a repository or environment variable. Unset —
 # a SHA never tested, or any GitHub-hosted run — the suite runs as always.
+# On GitHub the call itself is cheap when the suite already passed: tests.yml
+# skips every lane whose inputs carry a proof (a `tests-proof-<lane>-<digest>`
+# artifact from the pull request tested on the same tree, or from another run
+# of this commit), and `gate` is still the job that must pass. A lane without
+# a proof runs here exactly as before.
 # After the deploy, smoke.yml re-verifies from the outside (public edge for
 # prod, SSH-localhost for staging): health, TLS, auth gate, deployed version.
 #
@@ -90,6 +95,14 @@ jobs:
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
     uses: ./.github/workflows/tests.yml
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
 
   deploy:
     needs: tests

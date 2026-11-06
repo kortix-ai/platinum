@@ -38,6 +38,16 @@ jobs:
   # "real" tests.
   tests:
     uses: ./.github/workflows/tests.yml
+    with:
+      all: true # every lane, whatever proofs exist: the point of a nightly
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
 
   # Turn on the TOCTOU stress demonstrator that self-skips everywhere else.
   # `-run TestShare` targets the whole adversarial share suite in

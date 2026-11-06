@@ -143,5 +143,5 @@ refuses it without valid evidence.
 - No placeholders, no hedges ("should work", "probably"), and no "faster" or
   "improved" without the number. `check.py` rejects them.
 - Report the evidence file in the PR body. A claim not in the file is not made.
-- Read the PR report comment (`.github/workflows/pr-report.yml`, `evidence/pr_report.py`) before calling a
+- Read the PR report comment (posted by `tests.yml`'s `gate` job, `evidence/pr_report.py`) before calling a
   PR done: every CI job, the tests each really ran, the evidence and the gate, in one table.

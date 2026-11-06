@@ -585,6 +585,11 @@ def build(gh, pr_number, run_id=None, fetch_logs=True):
     pr = gh.pr(pr_number)
     sha = pr["head"]["sha"]
     run, jobs = pick_run(gh, sha, run_id)
+    # Run from inside the Tests run it reports (tests.yml's gate job): that job is still in
+    # progress and is the reporter, not a pending CI job.
+    me = os.environ.get("PR_REPORT_SELF_JOB")
+    if me and run and str(run.get("id")) == os.environ.get("GITHUB_RUN_ID"):
+        jobs = [j for j in jobs if not (j.get("name") == me and j.get("status") != "completed")]
     for j in jobs:
         if fetch_logs and j.get("status") == "completed" and j.get("conclusion") not in ("skipped", "cancelled"):
             try:

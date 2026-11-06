@@ -30,6 +30,20 @@ name: Tests
 # failure (14-day retention) so red runs are debuggable without a re-run.
 # Red here blocks deploys (deploy-cp calls this workflow and `needs:` it before
 # deploying). Typecheck/lint/vet live in quality.yml, warning-only.
+#
+# Lanes: once per input, not once per event. The suites are grouped into lanes
+# (guards, api, edge, sdk, web, infra, go; infra/ci/test_lanes.py lists each lane's jobs
+# and the paths they read). `changes` hashes each lane's inputs in the tree under
+# test; `gate` uploads a `tests-proof-<lane>-<digest>` artifact for every lane
+# that passed. A lane whose digest already has a proof from a trusted run is
+# skipped: its jobs would run byte-identical inputs. So the merge of a pull
+# request that was tested on the same tree does not run the suite again in
+# deploy-cp and deploy-hosts, and a pull request that does not touch hosts/ does
+# not run the eight Go jobs. Any lookup failure, a missing or expired proof, the
+# `full-tests` label, nightly (inputs.all) and act run every lane.
+# feature-evidence (label-gated) is not laned. `gate` is the one check that says the
+# suite passed: red if a lane that had to run did not pass. It also posts the
+# PR report comment (formerly pr-report.yml's workflow_run job).
 
 on:
   pull_request:
@@ -38,7 +52,16 @@ on:
   # as the workflow_call gate inside deploy-cp.yml (which needs: tests before it
   # deploys). Running it here too would double every main-push run. PRs cover
   # pre-merge; nightly.yml re-runs the full suite to catch merge-skew.
-  workflow_call: {}
+  # Callers grant `actions: read` (proof lookup, report) and `pull-requests` /
+  # `issues: write` (the report, pull requests only) on their calling job: a
+  # called job cannot hold more than its caller.
+  workflow_call:
+    inputs:
+      all:
+        description: Run every lane, ignoring proofs (nightly)
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
@@ -58,11 +81,49 @@ permissions:
   contents: read
 
 jobs:
-  test-guards:
-    if: &pr_checks >-
+  # Which lanes this tree still needs (see the header). Never fails on an API
+  # error: a lane it cannot prove runs.
+  changes:
+    if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # list the proof artifacts
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+      guards: ${{ steps.plan.outputs.guards }}
+      guards_digest: ${{ steps.plan.outputs.guards_digest }}
+      api: ${{ steps.plan.outputs.api }}
+      api_digest: ${{ steps.plan.outputs.api_digest }}
+      edge: ${{ steps.plan.outputs.edge }}
+      edge_digest: ${{ steps.plan.outputs.edge_digest }}
+      sdk: ${{ steps.plan.outputs.sdk }}
+      sdk_digest: ${{ steps.plan.outputs.sdk_digest }}
+      web: ${{ steps.plan.outputs.web }}
+      web_digest: ${{ steps.plan.outputs.web_digest }}
+      infra: ${{ steps.plan.outputs.infra }}
+      infra_digest: ${{ steps.plan.outputs.infra_digest }}
+      go: ${{ steps.plan.outputs.go }}
+      go_digest: ${{ steps.plan.outputs.go_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: plan the lanes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULL: ${{ inputs.all || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+        run: |
+          args=()
+          if [ "$FULL" = true ]; then args+=(--all); fi
+          python3 infra/ci/test_lanes.py plan --suite tests "${args[@]}"
+
+  test-guards:
+    needs: changes
+    if: needs.changes.outputs.guards == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -172,7 +233,8 @@ jobs:
         run: python3 evidence/check.py --pr ${{ github.event.pull_request.number }} --git
 
   api-unit:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -208,7 +270,8 @@ jobs:
           retention-days: 14
 
   api-int:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
@@ -305,7 +368,8 @@ jobs:
           retention-days: 14
 
   edge:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -327,7 +391,8 @@ jobs:
           retention-days: 14
 
   native-runtime:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -348,7 +413,8 @@ jobs:
           retention-days: 14
 
   sdk:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -381,7 +447,8 @@ jobs:
           retention-days: 14
 
   mcp:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -408,7 +475,8 @@ jobs:
           retention-days: 14
 
   cli:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -449,7 +517,8 @@ jobs:
   # lint+typecheck step), and two checks with one name is unreadable on the PR:
   # a red quality run and a green test run both appear as "web".
   web-unit:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -481,7 +550,8 @@ jobs:
   # Each suite exits nonzero on a failed claim; the loop reports every file and
   # fails the job if any did, so one red suite cannot hide behind the others.
   infra-sh:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.infra == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -513,7 +583,8 @@ jobs:
           retention-days: 14
 
   go:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     # host-agent's test step alone is 20-22 min now (volimg 700 s, vold 330-470 s,
     # cas, cmd/host-agent ~5 min each, -race, 4 packages at a time), and the job
@@ -643,7 +714,8 @@ jobs:
   # (-skip of both patterns, so no test is in none of them). Solo sums: about
   # 260 s, 340 s and 290 s.
   go-volimg:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 25
     strategy:
@@ -690,7 +762,8 @@ jobs:
   # libext2fs and mke2fs 1.47.2, pt-volfs built as build-host-binaries.sh
   # builds it. The runner's Go toolchain and module cache are mounted in.
   go-volfs-trixie:
-    if: *pr_checks
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
@@ -732,3 +805,81 @@ jobs:
           name: go-volfs-trixie-logs
           path: ${{ runner.temp }}/go-volfs.log
           retention-days: 14
+
+  # The suite's verdict, its proofs and the PR report, in one job.
+  #   verdict — red unless every lane `changes` asked for passed (a skipped lane
+  #             is fine only when it was skipped on a proof) and feature-evidence
+  #             passed or was not asked for.
+  #   proofs  — one `tests-proof-<lane>-<digest>` artifact per lane that passed
+  #             here, uploaded even when another lane is red: a lane's result
+  #             depends on its inputs alone.
+  #   report  — the sticky PR comment, with the reporter from the DEFAULT
+  #             branch (never the PR's code), as pr-report.yml's workflow_run
+  #             job did before it was folded in here.
+  # always(): runs whatever the lanes did, so a red or skipped lane still ends
+  # in one red-or-green `gate`; skipped only when nothing was admitted.
+  gate:
+    needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, native-runtime, sdk, mcp, cli, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
+    if: ${{ always() && (needs.changes.result != 'skipped' || needs.feature-evidence.result != 'skipped') }}
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the report reads this run's jobs and logs
+      pull-requests: write # the report comment
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: infra/ci
+      - name: verdict
+        id: verdict
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 infra/ci/test_lanes.py verdict --suite tests
+      - name: proof record
+        run: |
+          printf '{"sha":"%s","run":"%s","event":"%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_EVENT_NAME" > "$RUNNER_TEMP/proof.json"
+      - if: steps.verdict.outputs.prove_guards == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-guards-${{ needs.changes.outputs.guards_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_api == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-api-${{ needs.changes.outputs.api_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_edge == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-edge-${{ needs.changes.outputs.edge_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_sdk == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-sdk-${{ needs.changes.outputs.sdk_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_web == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-web-${{ needs.changes.outputs.web_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_infra == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-infra-${{ needs.changes.outputs.infra_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_go == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - name: check out the reporter (default branch, never the PR's code)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          sparse-checkout: evidence
+          persist-credentials: false
+      - name: PR report
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        # A report that cannot post must not turn the suite red.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_REPORT_SELF_JOB: gate # this job, still running: not a pending CI job
+        run: python3 trusted/evidence/pr_report.py --repo "$GITHUB_REPOSITORY" --pr "$PR" --run "$GITHUB_RUN_ID" --post --out "$GITHUB_STEP_SUMMARY"
+      - name: the suite passed
+        if: steps.verdict.outputs.ok != 'true'
+        run: |
+          echo "::error::the blocking suite did not pass (see the verdict step)"
+          exit 1
