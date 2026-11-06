@@ -41,6 +41,10 @@ mock.module('drizzle-orm', () => ({
     return out;
   }, { raw: (s: string) => s, join: () => '' }),
   eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
+  // billingFinalize reaches db/pipeline through adminRoute's import graph.
+  is: () => false,
+  SQL: class {},
+  fillPlaceholders: (params: unknown[]) => params,
 }));
 
 const { adminRoute } = await import('./admin');
