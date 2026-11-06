@@ -425,6 +425,59 @@ dbTest('a stale pending row is healed only for the org whose copy is in S3: the 
   }
 });
 
+dbTest('a writer\'s report that names no commit clears only the rows of orgs whose copy is in S3', async () => {
+  const { submitCommit } = await import('./commits');
+  const { blocksFlushedUnscoped } = await import('./fastack');
+  const { hostBlocksFlushed } = await import('./hostApi');
+  const orgB = await makeOrg(pg);
+  try {
+    const sha = fakeSha('c');
+    const common = { imageSha: fakeSha('3'), indexSha: fakeSha('4'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+    const a = await volume(1);
+    const b = await volume(1, { org: orgB });
+    for (const v of [a, b]) {
+      await submitCommit({ ...common, volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
+    }
+    const pendingOf = async (id: string) => (await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${id} AND lost_at IS NULL`)[0]!.n;
+    // Through the host route, with S3 unreachable: nothing is confirmed, nothing goes.
+    expect((await hostBlocksFlushed(hostId, { shas: [sha] })).status).toBe(200);
+    expect(await pendingOf(a.id)).toBe(1);
+    expect(await pendingOf(b.id)).toBe(1);
+    // Only org A's copy exists: only org A's row goes.
+    expect(await blocksFlushedUnscoped(hostId, [sha], async (key) => (key.includes(`/${orgId}/`) && key.includes('/blocks/') ? { size: 1 } : null))).toBe(1);
+    expect(await pendingOf(a.id)).toBe(0);
+    expect(await pendingOf(b.id)).toBe(1);
+    expect((await vrow(a.id)).durable).toBe(2);
+    expect((await vrow(b.id)).durable).toBe(1);
+  } finally {
+    await pg`DELETE FROM volume_pending_blocks WHERE org_id = ${orgB}`;
+    for (const v of await pg`SELECT id FROM volumes WHERE org_id = ${orgB}`) {
+      await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v.id}`;
+      await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
+      await pg`DELETE FROM volume_commits WHERE volume_id = ${v.id}`;
+      await pg`DELETE FROM volume_billing_intervals WHERE resource_id = ${v.id}`;
+      await pg`DELETE FROM volumes WHERE id = ${v.id}`;
+    }
+    await cleanupOrg(pg, orgB);
+  }
+});
+
+dbTest('a rewind ends a sole-writer mount on another host too: it could only be refused on the moved head', async () => {
+  const { submitCommit } = await import('./commits');
+  const { fastAckLost } = await import('./fastack');
+  const v = await volume(1, { mountPath: null });
+  const c2 = newCommitId();
+  // A shared writer's fast-acked commit, then a root mount on another host based before it.
+  await submitCommit({ volumeId: v.id, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), sizeBytes: 1073741824,
+    logicalBytes: 0, fileCount: 0, authorKind: 'system', hostId, pendingBlocks: [fakeSha('f')], l2Node: 'l2-1' });
+  const m = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, created_at)
+           VALUES (${m}, ${v.id}, ${orgId}, ${'sbx_' + m.slice(3)}, ${otherHost}, '/', 1, ${v.head}, ${v.head}, 'mounted', now() - interval '1 hour')`;
+  await pg`UPDATE volume_commits SET created_at = now() - interval '2 hours' WHERE id = ${v.head}`;
+  expect((await fastAckLost(v.id, hostId, [fakeSha('f')])).rewoundTo).toBe(v.head);
+  expect((await pg`SELECT state FROM volume_mounts WHERE id = ${m}`)[0]!.state).toBe('lost');
+});
+
 dbTest('a fast ack lost under a running root disk rewinds: the writer\'s mount goes lost in the same transaction, not a refusal on every tick', async () => {
   const { submitCommit } = await import('./commits');
   const { fastAckLost } = await import('./fastack');

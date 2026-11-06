@@ -21,7 +21,7 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
-import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, hostConverting } from './chunks';
@@ -836,7 +836,9 @@ const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCK
 export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = BlocksFlushedBody.parse(raw);
-    return ok({ deleted: await blocksFlushed(hostId, b.shas, b.commitId ?? null) });
+    // A report that names no commit does not say which org's copy it stored:
+    // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId) : await blocksFlushedUnscoped(hostId, b.shas) });
   } catch (e) { return fail(e); }
 }
 

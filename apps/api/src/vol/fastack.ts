@@ -172,6 +172,65 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
   return deleted.length;
 }
 
+/** Most S3 HEADs one commit-less report spends; the rest is left to healStalePending. */
+const UNSCOPED_FLUSH_HEADS = 4096;
+
+/**
+ * A writer's report that names no commit (its vold lost track of it). The
+ * same bytes can be pending from this host for several orgs, and the report
+ * does not say which org's copy it stored, so no row is cleared on the host's
+ * word alone: each (org, sha) is checked by HEAD under that org's prefix (a
+ * whole block, or a recipe for a chunked volume) and only the rows of orgs
+ * whose copy exists go, scoped to their volume. A row not confirmed (S3
+ * unreachable, past the HEAD budget) stays for healStalePending.
+ */
+export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat?: (key: string) => Promise<unknown | null>): Promise<number> {
+  if (!shas.length) return 0;
+  const rows: Array<{ org_id: string; volume_id: string; sha: string; chunked: boolean }> = [];
+  for (let i = 0; i < shas.length; i += 5000) {
+    const part = shas.slice(i, i + 5000);
+    rows.push(...await db.execute(sql`
+      SELECT DISTINCT p.org_id, p.volume_id, p.sha, COALESCE(v.vol_format, 1) >= 2 AS chunked
+        FROM volume_pending_blocks p LEFT JOIN volumes v ON v.id = p.volume_id
+       WHERE p.host_id = ${hostId} AND p.lost_at IS NULL
+         AND p.sha IN (${sql.join(part.map((s) => sql`${s}`), sql`, `)})
+    `) as any[]);
+  }
+  if (!rows.length) return 0;
+  const { volS3, statObject, objKey } = await import('./s3');
+  const s3 = volS3();
+  if (!s3) return 0;
+  const look = stat ?? ((key: string) => statObject(s3, key));
+  // One answer per (org, sha, chunked): every volume of that org shares the copy.
+  const found = new Map<string, Promise<boolean>>();
+  const inS3 = (org: string, sha: string, chunked: boolean): Promise<boolean> => {
+    const k = `${org}\n${sha}\n${chunked}`;
+    let p = found.get(k);
+    if (!p) {
+      if (found.size >= UNSCOPED_FLUSH_HEADS) return Promise.resolve(false);
+      p = (async () => !!(await look(objKey(s3.cfg, org, 'blocks', sha)).catch(() => null)
+        ?? (chunked ? await look(objKey(s3.cfg, org, 'recipes', sha)).catch(() => null) : null)))();
+      found.set(k, p);
+    }
+    return p;
+  };
+  const groups = new Map<string, { volumeId: string; orgId: string; shas: string[] }>();
+  for (let i = 0; i < rows.length; i += 32) {
+    const batch = rows.slice(i, i + 32);
+    const ok = await Promise.all(batch.map((r) => inS3(r.org_id, r.sha, !!r.chunked)));
+    batch.forEach((r, j) => {
+      if (!ok[j]) return;
+      const k = `${r.org_id}\n${r.volume_id}`;
+      const g = groups.get(k) ?? { volumeId: r.volume_id, orgId: r.org_id, shas: [] };
+      g.shas.push(r.sha);
+      groups.set(k, g);
+    });
+  }
+  let n = 0;
+  for (const g of groups.values()) n += await blocksFlushed(hostId, g.shas, null, null, { volumeId: g.volumeId, orgId: g.orgId });
+  return n;
+}
+
 /**
  * The merge gate, per job: for each pending job of the volume whose side
  * commit still has blocks only on its writer and L2, the time until it merges
@@ -444,13 +503,19 @@ async function claimAndRewind(tx: Tx, volumeId: string, fromHostId: string, aske
   // the rewind under it, so the transaction rolled back on every tick, the
   // loss never paged, and a sandbox restarted elsewhere stacked commits on a
   // head naming a block in no store.
+  // A rewind also ends every live root or exclusive mount of the volume,
+  // wherever it runs: a sole writer commits only on the head it holds
+  // (commits.ts checkRootWriter), so after the head moves under it each of
+  // its commits would be refused while it still read as mounted.
   const lostFrom = new Date(Math.min(...commits.map((c) => new Date(c.createdAt as any).getTime())));
+  const rewinding = !!(target && vol);
   const mounts: Array<{ id: string }> = await tx.update(volumeMounts).set({ state: 'lost', error: 'a fast-acked commit was lost with its writer and the L2 node', updatedAt: new Date() })
     .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt),
       sql`${volumeMounts.state} NOT IN ('lost','failed','unmounted')`,
       sql`(${volumeMounts.hostId} = ${fromHostId} OR EXISTS (
         SELECT 1 FROM volume_commits c WHERE c.id IN (${volumeMounts.baseCommitId}, ${volumeMounts.mountedCommitId})
-           AND c.created_at >= ${lostFrom.toISOString()}::timestamptz))`))
+           AND c.created_at >= ${lostFrom.toISOString()}::timestamptz)
+        OR (${rewinding}::boolean AND (${volumeMounts.mountPath} = '/' OR ${volumeMounts.exclusive})))`))
     .returning({ id: volumeMounts.id });
   let restore: CommitRow | null = null;
   if (target && vol) {
