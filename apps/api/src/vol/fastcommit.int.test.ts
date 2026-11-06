@@ -462,6 +462,82 @@ dbTest('a writer\'s report that names no commit clears only the rows of orgs who
   }
 });
 
+dbTest('the heal checks each (org, sha) once, however many volumes hold it', async () => {
+  const { submitCommit } = await import('./commits');
+  const { healStalePending } = await import('./fastack');
+  const sha = fakeSha('4');
+  const common = { imageSha: fakeSha('3'), indexSha: fakeSha('4'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+  const vs = [await volume(1), await volume(1), await volume(1)];
+  for (const v of vs) {
+    await submitCommit({ ...common, volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
+    await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+  }
+  const asked: string[] = [];
+  await healStalePending(async (key) => { if (key.endsWith(sha)) asked.push(key); return key.includes(`/${orgId}/`) ? { size: 1 } : null; });
+  expect(asked.length).toBe(1);
+  for (const v of vs) expect((await vrow(v.id)).durable).toBe(2);
+});
+
+dbTest('a rewind deletes its copied restore only when its own work rolled back, never after an error at COMMIT', async () => {
+  const { submitCommit } = await import('./commits');
+  const { fastAckLost } = await import('./fastack');
+  const s3 = (await import('./s3')).volS3()!;
+  const deletes: string[] = [];
+  const orig = s3.client.delete;
+  s3.client.delete = async (k: string) => { deletes.push(k); };
+  const fn = `pt_test_fail_commit_${newVolumeId().toLowerCase()}`;
+  try {
+    const v = await volume();
+    const c2 = newCommitId();
+    await submitCommit({ volumeId: v.id, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), sizeBytes: 1073741824,
+      logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', mountId: v.mount, hostId, pendingBlocks: [fakeSha('8')], l2Node: 'l2-1' });
+    // The COMMIT itself fails (as a connection lost mid-COMMIT can look): the
+    // restore may have landed, so its files stay.
+    await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.volume_id = '${v.id}' AND NEW.kind = 'restore' THEN RAISE EXCEPTION 'injected: the COMMIT failed'; END IF; RETURN NEW; END $$`);
+    await pg.unsafe(`CREATE CONSTRAINT TRIGGER ${fn} AFTER INSERT ON volume_commits DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+    await expect(fastAckLost(v.id, hostId, [fakeSha('8')])).rejects.toThrow();
+    expect(deletes).toEqual([]);
+    await pg.unsafe(`DROP TRIGGER ${fn} ON volume_commits`);
+    // The work inside the transaction fails: nothing was committed, the copy goes.
+    await pg.unsafe(`CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.volume_id = '${v.id}' AND NEW.state = 'lost' THEN RAISE EXCEPTION 'injected: the rewind died here'; END IF; RETURN NEW; END $$`);
+    await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON volume_mounts FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+    await expect(fastAckLost(v.id, hostId, [fakeSha('8')])).rejects.toThrow();
+    await pg.unsafe(`DROP TRIGGER ${fn} ON volume_mounts`);
+    expect(deletes.some((k) => k.endsWith('/image.json') && k.includes(`/${v.id}/`))).toBe(true);
+  } finally {
+    s3.client.delete = orig;
+    await pg.unsafe(`DROP TRIGGER IF EXISTS ${fn} ON volume_commits`);
+    await pg.unsafe(`DROP TRIGGER IF EXISTS ${fn} ON volume_mounts`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS ${fn}()`);
+  }
+});
+
+dbTest('a fork of an unmerged side commit carries its base\'s pending blocks and its own', async () => {
+  const { submitCommit } = await import('./commits');
+  const { forkVolume } = await import('./service');
+  const v = await volume();
+  const common = { volumeId: v.id, sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, hostId };
+  const c2 = newCommitId();
+  await submitCommit({ ...common, mountId: v.mount, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), pendingBlocks: [fakeSha('a')], l2Node: 'l2-1' });
+  const c3 = newCommitId();
+  await submitCommit({ ...common, mountId: v.mount, commitId: c3, baseCommitId: c2, imageSha: fakeSha('8'), indexSha: fakeSha('9') });
+  // A writer behind the head: its commit on c2 is a side commit, queued.
+  const side = newCommitId();
+  const q = await submitCommit({ ...common, commitId: side, baseCommitId: c2, imageSha: fakeSha('5'), indexSha: fakeSha('9'), pendingBlocks: [fakeSha('e')], l2Node: 'l2-1' });
+  expect(q.outcome).toBe('queued');
+  try {
+    const fork = await forkVolume(await rec('volumes', v.id), await rec('volume_commits', side), `side-${v.id.slice(-12).toLowerCase()}`, { kind: 'system', id: null } as any, { root: true });
+    vols.push(fork.id);
+    const rows = await pg`SELECT sha FROM volume_pending_blocks WHERE volume_id = ${fork.id} ORDER BY sha`;
+    expect(rows.map((r: any) => r.sha)).toEqual([fakeSha('a'), fakeSha('e')]);
+    expect((await vrow(fork.id)).durable).toBe(0);
+  } finally {
+    await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id} AND state <> 'done'`;
+  }
+});
+
 dbTest('a rewind ends a sole-writer mount on another host too: it could only be refused on the moved head', async () => {
   const { submitCommit } = await import('./commits');
   const { fastAckLost } = await import('./fastack');
@@ -548,10 +624,12 @@ dbTest('a stale heartbeat is a silent writer only once this process has seen the
       await reconcileFastAck({ now: t + dt });
       expect(await sent()).toBe(0);
     }
-    // A check missed for longer than 30 s starts the count again.
-    for (const dt of [61_000, 71_000, 81_000]) await reconcileFastAck({ now: t + dt });
+    // A gap of minutes (a stall, a spell not leading) starts the count again.
+    await reconcileFastAck({ now: t + 6 * 60_000 });
     expect(await sent()).toBe(0);
-    await reconcileFastAck({ now: t + 92_000 });
+    // A slow tick (40 s after the last, longer than a writer is given) does
+    // not: the count from the restart has run 40 s, and the writer is copied.
+    await reconcileFastAck({ now: t + 6 * 60_000 + 40_000 });
     expect(await sent()).toBe(1);
   } finally {
     __setHeartbeatWatch(null);

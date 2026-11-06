@@ -412,9 +412,10 @@ export async function prepareRestore(vol: VolumeRecord, to: CommitRecord): Promi
 }
 
 /**
- * The files of a prepared restore whose transaction did not land, removed
- * best effort, and only when no commit row took the id (a COMMIT that went
- * through with its answer lost keeps them).
+ * The files of a prepared restore whose transaction is known to have rolled
+ * back (its own work threw, so no COMMIT was sent), removed best effort. The
+ * caller never calls it for an error that may have hit the COMMIT itself; the
+ * row check is a second guard only.
  */
 export async function discardPreparedRestore(vol: Pick<VolumeRecord, 'id' | 'orgId'>, commitId: string): Promise<void> {
   try {
