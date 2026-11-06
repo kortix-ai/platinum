@@ -569,6 +569,13 @@ dbTest('a fork of a side commit built on another side commit carries the whole c
   };
   // Neither merged: Ck's, S1's and S2's blocks.
   expect(await forkAt('chain')).toEqual([fakeSha('a'), fakeSha('b'), fakeSha('e')]);
+  // A walk cut off by its cap (S2, S1, then the cap) never reaches Ck: every
+  // pending row of the source is copied, Ck's included.
+  const { __setForkChainMax } = await import('./fastack');
+  __setForkChainMax(1);
+  try {
+    expect(await forkAt('capped')).toEqual([fakeSha('a'), fakeSha('b'), fakeSha('e')]);
+  } finally { __setForkChainMax(null); }
   // S1 merged as head seq 3 (which brought a block of its own), S2 not: that merge's blocks too.
   const m = await headCommit(3, '9');
   await pend(m, fakeSha('d'));

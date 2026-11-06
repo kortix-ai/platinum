@@ -58,7 +58,9 @@ export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: str
 }
 
 /** Most side commits a fork point's chain is walked through (as commits.ts GIVEN_CHAIN_MAX). */
-const FORK_CHAIN_MAX = 64;
+let FORK_CHAIN_MAX = 64;
+/** Tests: a shorter cap on the fork point's chain walk (null: the default). */
+export function __setForkChainMax(n: number | null): void { FORK_CHAIN_MAX = n ?? 64; }
 
 /**
  * A fork of a commit whose blocks are not all in S3 yet shares them: its own
@@ -90,7 +92,11 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
       SELECT GREATEST(
         (SELECT max(seq) FROM chain),
         (SELECT max(mc.seq) FROM chain JOIN volume_merge_jobs j ON j.side_commit_id = chain.id AND j.state = 'done'
-           JOIN volume_commits mc ON mc.id = j.result_commit_id)) AS seq
+           JOIN volume_commits mc ON mc.id = j.result_commit_id)) AS seq,
+        -- The walk did not reach the head (past the cap, or a base that is
+        -- gone): what the fork point holds is not known, so every pending
+        -- row of the source is copied.
+        NOT EXISTS (SELECT 1 FROM chain WHERE seq IS NOT NULL) AS unknown
     )
     INSERT INTO volume_pending_blocks (commit_id, sha, org_id, volume_id, host_id, l2_node, created_at)
     SELECT DISTINCT ON (b.sha) ${fork.commitId}, b.sha, b.org_id, ${fork.volumeId}, b.host_id, b.l2_node, b.created_at
@@ -99,7 +105,7 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
       LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
       LEFT JOIN volume_commits mc ON mc.id = j.result_commit_id
      WHERE b.volume_id = ${srcVolumeId} AND b.lost_at IS NULL
-       AND (b.commit_id IN (SELECT id FROM chain) OR COALESCE(c.seq, mc.seq) <= (SELECT seq FROM reach))
+       AND ((SELECT unknown FROM reach) OR b.commit_id IN (SELECT id FROM chain) OR COALESCE(c.seq, mc.seq) <= (SELECT seq FROM reach))
      ORDER BY b.sha, b.created_at
     ON CONFLICT DO NOTHING
     RETURNING 1
