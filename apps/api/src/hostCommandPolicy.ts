@@ -1170,6 +1170,29 @@ export async function enqueueDeleteAndCommit(
 }
 
 /**
+ * Terminal boot enqueue for a spawn whose other writes have finished. The
+ * normal policy/mount/scratch reads still run before the committing batch.
+ * `dispatchingCommit` fences connection-drop retries before COMMIT can reach
+ * the server: losing its answer must not create a second sandbox on retry.
+ * No wake here; the route signals only after the transaction resolves.
+ */
+export async function enqueueSpawnAndCommit(
+  args: EnqueueIn<'sandbox.create' | 'sandbox.restore_clone'>,
+  tx: PipelinedTx,
+  dispatchingCommit: () => void,
+): Promise<string> {
+  const command = await commandRow(args as EnqueueArgs, tx);
+  const insert = tx.insert(hostCommands).values(command);
+  const t = performance.now();
+  dispatchingCommit();
+  await tx.send([insert], { commit: true });
+  // The create clock's insert phase now includes the overlapped COMMIT.
+  // The only caller supplies a synchronous in-memory timing accumulator.
+  args.phase?.('enq_insert', performance.now() - t);
+  return command.id;
+}
+
+/**
  * enqueueHostCommand in two halves, for a caller with a write of its own to make
  * first: the reads that build the row (the egress replay, the size read, the
  * mounts) go out NOW, beside that write, and the INSERT waits for insert().

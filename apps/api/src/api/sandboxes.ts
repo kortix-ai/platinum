@@ -121,7 +121,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteAndCommit, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -4570,15 +4570,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (the PlanetScale idle close, ~10 an hour) inside this transaction and
     // answered 503 'database connection reset, retry' after 549 ms; 8 user
     // creates in 6 h. A drop once the body has returned may have committed
-    // (only COMMIT's answer was lost), so that one still answers 503.
+    // (only COMMIT's answer was lost), so that one still answers 503. The
+    // terminal enqueue can send COMMIT before the body returns: fence retries
+    // at that dispatch too, not just at callback completion.
     let spawnBodyDone = false;
+    let spawnCommitDispatched = false;
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
+      spawnCommitDispatched = false;
       const r = await fn(...a);
       spawnBodyDone = true;
       return r;
     };
-    await withSpawnSlot(() => withRetry(() => db.transaction(spawnBody(async (tx) => {
+    await withSpawnSlot(() => withRetry(() => pipelinedTransaction(db, spawnBody(async (tx: any) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
@@ -5139,7 +5143,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const egressWire = attachSet.length
         ? await effectivePolicy(tx, sbxId, netPolicy)
         : netPolicy;
-      const enqueueWrite = enqueueHostCommand({
+      // The collapsed plain path already overlaps its deferred writes with the
+      // INSERT. Keep its automatic COMMIT rather than adding a wait in front
+      // of that overlap. All other paths have finished their writes: their
+      // final command INSERT can carry COMMIT in the same round trip.
+      const enqueueBoot = pendingSpawnWrites ? enqueueHostCommand
+        : (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
+          enqueueSpawnAndCommit(args, t, () => { spawnCommitDispatched = true; });
+      const enqueueWrite = enqueueBoot({
         hostId: placement.hostId,
         sandboxId: sbxId,
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
@@ -5212,7 +5223,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
-    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && isTransientDbConnectionError(e)) }));
+    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e)) }));
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.

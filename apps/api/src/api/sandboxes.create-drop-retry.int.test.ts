@@ -12,6 +12,9 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
 import * as hostCommandPolicy from '../hostCommandPolicy';
 import { sandboxesRoute } from './sandboxes';
+import { K, setConfig } from '../config';
+import { sql } from 'drizzle-orm';
+import * as commandWake from '../commandWake';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '';
@@ -49,7 +52,7 @@ afterAll(async () => {
   await cleanupOrg(pg, ORG);
 });
 
-dbTest('a connection dropped inside the spawn transaction: the create is re-run and answers 201, one sandbox, one command', async () => {
+dbTest('a connection dropped inside the spawn transaction: the create is re-run and answers 201, one sandbox, one command', () => withCollapse(true, async () => {
   const sbxBefore = (await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n;
   const orig = hostCommandPolicy.enqueueHostCommand;
   let calls = 0;
@@ -66,9 +69,9 @@ dbTest('a connection dropped inside the spawn transaction: the create is re-run 
   expect((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n).toBe(sbxBefore + 1);
   const cmds = await pg!`SELECT op FROM host_commands WHERE sandbox_id = ${id}` as any[];
   expect(cmds.map((c) => c.op)).toEqual(['sandbox.create']);
-});
+}));
 
-dbTest('any other error inside the spawn transaction is not re-run', async () => {
+dbTest('any other error inside the spawn transaction is not re-run', () => withCollapse(true, async () => {
   const orig = hostCommandPolicy.enqueueHostCommand;
   let calls = 0;
   const spy = spyOn(hostCommandPolicy, 'enqueueHostCommand').mockImplementation(((..._a: Parameters<typeof orig>) => {
@@ -79,4 +82,111 @@ dbTest('any other error inside the spawn transaction is not re-run', async () =>
   try { res = await create(); } finally { spy.mockRestore(); }
   expect(res.status).toBeGreaterThanOrEqual(500);
   expect(calls).toBe(1);
-});
+}));
+
+// Force the non-collapsed tail (mounted/secret creates use it regardless of
+// this flag). Keep the original tests above exercising the collapsed path.
+async function withCollapse(value: boolean, run: () => Promise<void>) {
+  const before = await pg!`SELECT value FROM app_config WHERE key = ${K.COLLAPSE_SPAWN_TX}`;
+  await setConfig(K.COLLAPSE_SPAWN_TX, value, 'spawn-tail-test');
+  try { await run(); }
+  finally {
+    if (before.length) await setConfig(K.COLLAPSE_SPAWN_TX, before[0]!.value, 'spawn-tail-test');
+    else {
+      await setConfig(K.COLLAPSE_SPAWN_TX, true, 'spawn-tail-test');
+      await pg!`DELETE FROM app_config WHERE key = ${K.COLLAPSE_SPAWN_TX}`;
+    }
+  }
+}
+const uncollapsed = (run: () => Promise<void>) => withCollapse(false, run);
+const countSandboxes = async () => Number((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0]!.n);
+
+for (const code of ['CONNECTION_CLOSED', '40P01']) {
+  dbTest(`terminal spawn: ${code} before dispatch retries and commits exactly once`, () => uncollapsed(async () => {
+    const before = await countSandboxes();
+    const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+    let calls = 0;
+    const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (...args) => {
+      if (++calls === 1) throw Object.assign(new Error('before terminal dispatch'), { code });
+      return orig(...args);
+    });
+    let res: Response;
+    try { res = await create(); } finally { spy.mockRestore(); }
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(calls).toBe(2);
+    expect(await countSandboxes()).toBe(before + 1);
+    const { id } = await res.json() as any;
+    expect([...(await pg!`SELECT op FROM host_commands WHERE sandbox_id = ${id}`)]).toEqual([{ op: 'sandbox.create' }]);
+    expect(await pg!`SELECT sandbox_id FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`).toHaveLength(1);
+  }));
+}
+
+dbTest('terminal spawn: INSERT failure rolls back sandbox, command and watermark', () => uncollapsed(async () => {
+  const before = await countSandboxes();
+  const wmBefore = Number((await pg!`SELECT count(*)::int AS n FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE s.org_id = ${ORG}`)[0]!.n);
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+    calls++;
+    const send = tx.send.bind(tx);
+    tx.send = (queries, opts) => send([sql`SELECT 1/0`, ...queries], opts);
+    return orig(args, tx, dispatched);
+  });
+  let res: Response;
+  try { res = await create(); } finally { spy.mockRestore(); }
+  expect(res.status).toBeGreaterThanOrEqual(500);
+  expect(calls).toBe(1);
+  expect(await countSandboxes()).toBe(before);
+  expect(Number((await pg!`SELECT count(*)::int AS n FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE s.org_id = ${ORG}`)[0]!.n)).toBe(wmBefore);
+}));
+
+for (const landed of [false, true]) {
+  dbTest(`terminal spawn: dispatched COMMIT, dropped answer, landed=${landed}: never retries`, () => uncollapsed(async () => {
+    const before = await countSandboxes();
+    const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+    let calls = 0;
+    const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+      calls++;
+      const send = tx.send.bind(tx);
+      tx.send = async (queries, opts) => {
+        if (landed) await send(queries, opts);
+        throw dropped(); // the caller cannot distinguish these outcomes
+      };
+      return orig(args, tx, dispatched);
+    });
+    const wake = spyOn(commandWake, 'wakeHost').mockImplementation(() => {});
+    let res: Response;
+    try {
+      res = await create();
+      expect(wake).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); wake.mockRestore(); }
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    expect(calls).toBe(1);
+    expect(await countSandboxes()).toBe(before + (landed ? 1 : 0));
+  }));
+}
+
+
+dbTest('terminal batch server serialization error rolls back, retries and commits exactly once', () => uncollapsed(async () => {
+  const before = await countSandboxes();
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+    if (++calls === 1) {
+      const send = tx.send.bind(tx);
+      tx.send = (queries, opts) => send([sql`DO $$ BEGIN RAISE EXCEPTION 'retry terminal batch' USING ERRCODE = '40001'; END $$`, ...queries], opts);
+    }
+    return orig(args, tx, dispatched);
+  });
+  const wake = spyOn(commandWake, 'wakeHost').mockImplementation(() => {});
+  let res: Response;
+  try {
+    res = await create();
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(calls).toBe(2);
+    expect(await countSandboxes()).toBe(before + 1);
+    const { id } = await res.json() as any;
+    expect(await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id}`).toHaveLength(1);
+    expect(wake.mock.calls.filter(([host]) => host === HOST)).toHaveLength(1);
+  } finally { spy.mockRestore(); wake.mockRestore(); }
+}));

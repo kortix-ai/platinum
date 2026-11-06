@@ -7,7 +7,7 @@
 // detail into a failed boot. So the fallbacks past the cap are created parked
 // (still asking for node) and the create answers 201; mounts that ASKED to be
 // private past the cap stay the caller's error (403).
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -16,6 +16,9 @@ import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { GUEST_VOL_CAP } from '../vol/mounts';
 import { sandboxesRoute } from './sandboxes';
+import * as hostCommandPolicy from '../hostCommandPolicy';
+import { sql } from 'drizzle-orm';
+import * as commandWake from '../commandWake';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', VOL = '';
@@ -150,4 +153,52 @@ dbTest('share_fallback "refuse" on an optional node mount while node share is of
   expect(rows.map((r) => r.mount_path)).toContain('/req');
   const [cmd] = await pg!`SELECT payload FROM host_commands WHERE sandbox_id = ${body.id} AND op = 'sandbox.create'` as any[];
   expect((cmd?.payload?.volMounts ?? []).map((m: any) => m.mountPath)).toEqual(['/req']);
+});
+
+
+dbTest('terminal mounted enqueue: failed final batch rolls back mount, sandbox and watermark together', async () => {
+  const counts = async () => (await pg!`SELECT
+    (SELECT count(*)::int FROM sandboxes WHERE org_id = ${ORG}) AS s,
+    (SELECT count(*)::int FROM volume_mounts WHERE org_id = ${ORG}) AS m,
+    (SELECT count(*)::int FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})) AS w,
+    (SELECT count(*)::int FROM host_commands WHERE host_id = ${HOST}) AS c`)[0];
+  const before = await counts();
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+    calls++;
+    const send = tx.send.bind(tx);
+    tx.send = (queries, opts) => send([sql`SELECT 1/0`, ...queries], opts);
+    return orig(args, tx, dispatched);
+  });
+  let res: Response;
+  try { res = await create(mounts(1, 'atomic')); } finally { spy.mockRestore(); }
+  expect(res.status).toBeGreaterThanOrEqual(500);
+  expect(calls).toBe(1);
+  expect(await counts()).toEqual(before);
+});
+
+dbTest('terminal mounted enqueue: rows become visible together only after the final batch', async () => {
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  const wake = spyOn(commandWake, 'wakeHost').mockImplementation(() => {});
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+    calls++;
+    expect(wake).not.toHaveBeenCalled();
+    expect(await pg!`SELECT id FROM sandboxes WHERE id = ${args.sandboxId!}`).toHaveLength(0);
+    const id = await orig(args, tx, dispatched);
+    expect(await pg!`SELECT id FROM sandboxes WHERE id = ${args.sandboxId!}`).toHaveLength(1);
+    expect(await pg!`SELECT sandbox_id FROM sandbox_billing_watermark WHERE sandbox_id = ${args.sandboxId!}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM volume_mounts WHERE sandbox_id = ${args.sandboxId!}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM host_commands WHERE id = ${id}`).toHaveLength(1);
+    expect(wake).not.toHaveBeenCalled();
+    return id;
+  });
+  let res: Response;
+  try {
+    res = await create(mounts(1, 'atomic'));
+    expect(wake.mock.calls.filter(([host]) => host === HOST)).toHaveLength(1);
+  } finally { spy.mockRestore(); wake.mockRestore(); }
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(calls).toBe(1);
 });
