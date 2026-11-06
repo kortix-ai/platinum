@@ -21,6 +21,7 @@ import { sql } from 'drizzle-orm';
 import * as commandWake from '../commandWake';
 import * as pipeline from '../db/pipeline';
 import * as createMounts from '../vol/createMounts';
+import * as inflightGate from '../spawnInflightGate';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', VOL = '';
@@ -294,4 +295,51 @@ dbTest('a mounted idempotency key is atomic with its mounts and a replay makes n
   expect((await replay.json() as any).id).toBe(id);
   expect(await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.create'`).toHaveLength(1);
   expect(await pg!`SELECT id FROM volume_mounts WHERE sandbox_id = ${id}`).toHaveLength(1);
+});
+
+
+// Count DELETE statements, not affected rows: a repeated lazy DELETE matches
+// zero rows and is otherwise invisible to assertions on the final state.
+dbTest('a mounted create consumes its in-flight admission with exactly one DELETE', async () => {
+  await pg!`UPDATE sandboxes SET state = 'running' WHERE org_id = ${ORG} AND state = 'provisioning'`;
+  const key = K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS;
+  const before = await pg!`SELECT value FROM app_config WHERE key = ${key}`;
+  await setConfig(key, true, 'mounted-admission-once.int');
+  await pg!`CREATE TABLE mounted_admission_delete_probe (n int)`;
+  await pg!`CREATE FUNCTION mounted_admission_delete_probe() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO mounted_admission_delete_probe VALUES (1); RETURN NULL; END $$`;
+  await pg!`CREATE TRIGGER mounted_admission_delete_probe AFTER DELETE ON sandbox_spawn_admissions
+    FOR EACH STATEMENT EXECUTE FUNCTION mounted_admission_delete_probe()`;
+  const admit = inflightGate.admitInflight;
+  let admissionId: string | null = null;
+  const spy = spyOn(inflightGate, 'admitInflight').mockImplementation(async (...args) => {
+    const result = await admit(...args);
+    expect(result.admitted).toBe(true);
+    if (result.admitted) {
+      expect(result.gated).toBe(true);
+      admissionId = result.id;
+      // Admission also prunes expired rows; count only the create transaction.
+      await pg!`TRUNCATE mounted_admission_delete_probe`;
+      expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE id = ${result.id}`).toHaveLength(1);
+    }
+    return result;
+  });
+  try {
+    const res = await create(mounts(1, 'admission-once'), `admission-once-${Date.now()}`);
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(admissionId).not.toBeNull();
+    const id = (await res.json() as any).id;
+    expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE id = ${admissionId}`).toHaveLength(0);
+    expect(await pg!`SELECT n FROM mounted_admission_delete_probe`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM volume_mounts WHERE sandbox_id = ${id}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.create'`).toHaveLength(1);
+  } finally {
+    spy.mockRestore();
+    await pg!`DROP TRIGGER mounted_admission_delete_probe ON sandbox_spawn_admissions`;
+    await pg!`DROP FUNCTION mounted_admission_delete_probe()`;
+    await pg!`DROP TABLE mounted_admission_delete_probe`;
+    if (before.length) await setConfig(key, before[0]!.value, 'mounted-admission-once.int');
+    else { await pg!`DELETE FROM app_config WHERE key = ${key}`; }
+  }
 });

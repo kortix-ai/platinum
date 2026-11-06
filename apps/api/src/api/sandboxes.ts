@@ -4928,10 +4928,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Mount INSERTs must follow the sandbox (their FK) and idempotency row
         // on this connection, not wait for their replies. Lazy builders can be
         // overtaken by mount work's tx.execute, so dispatch these in wire order.
-        // The watermark/admission were already sent above; drain every reply
-        // and prefer the row batch's own failure to the aborted mount queries.
-        const ordered = inOrder(tx, [sandboxInsert, ...(idemWrite ? [idemWrite] : [])]);
-        const rows = [ordered[0], watermarkWrite, admissionConsume, ...ordered.slice(1)];
+        // Only the watermark was already sent above. Dispatch the lazy admission
+        // DELETE exactly once with the row batch; rows must contain only
+        // dispatched promises, since both joins below observe each entry.
+        // Drain every reply and prefer row failure to aborted mount queries.
+        const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         // Keep Promise.all's original first-error precedence, but join every
         // sibling before letting that error escape the transaction callback.
         const first = Promise.all(rows);
@@ -4944,7 +4946,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       let cfg: ReturnType<typeof snapshotConfigForTemplate>;
       let useRestore = false;
-      let createVisTimeoutS: number | undefined;
+      const createVisTimeoutS = tpl.manifestS3Key
+        ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
+        : undefined;
       try {
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
       //
@@ -5131,9 +5135,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (hosts.ts). A healthy VM, built and then destroyed. Not a slow-host bug
       // to fix on the host: the same clone cost shows up on the create path,
       // which survives it purely because it was budgeted for it.
-      createVisTimeoutS = tpl.manifestS3Key
-        ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
-        : undefined;
       timing.mark('w_idem_snap');
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
