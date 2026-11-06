@@ -11,7 +11,8 @@
 //   DATABASE_URL=... bun test src/vol/orgStoredBound.int.test.ts
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -208,3 +209,69 @@ dbTest('the uploads after a cutoff are read by time, not by probing each of the 
     }
   }
 }, 120_000);
+
+// A BLUE-GREEN SWAP KEEPS THE SNAPSHOTS. Prod 2026-11-06: the new colour started
+// with none, so GET /v1/volumes/limits took 13-22 s in the first minute after a
+// swap, every budget check read exactly under the org's lock, and the statements
+// behind them waited for the 5 s hedge.
+const inStateDir = async (body: (dir: string) => Promise<void>): Promise<void> => {
+  const dir = mkdtempSync(join(tmpdir(), 'vol-growth-'));
+  const had = process.env.STATE_DIRECTORY;
+  process.env.STATE_DIRECTORY = dir;
+  try { await body(dir); }
+  finally {
+    if (had === undefined) delete process.env.STATE_DIRECTORY; else process.env.STATE_DIRECTORY = had;
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+dbTest('a new colour answers from the snapshot the old one saved, without reading exactly', async () => {
+  const { orgStoredBytes, resetOrgGrowthForTests, saveOrgGrowth, settleOrgGrowthForTests } = await import('./service');
+  await inStateDir(async () => {
+    resetOrgGrowthForTests();
+    const v = await volume('swap', 10 * MIB);
+    await orgStoredBytes(ORG, undefined, { bounded: true });
+    await settleOrgGrowthForTests();
+    await saveOrgGrowth();
+    const saved = await orgStoredBytes(ORG, undefined, { bounded: true });
+
+    // Only an exact read sees an upload backdated past the snapshot's cutoff
+    // (see the first test), so an answer without it came from the snapshot.
+    await commit(v, 5 * MIB, HOUR / 2);
+    resetOrgGrowthForTests();   // a new process: nothing in memory
+    expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(saved);
+    expect(await orgStoredBytes(ORG)).toBe(saved + 5 * MIB);
+  });
+}, 60_000);
+
+dbTest('a saved snapshot past its age limit, or a damaged file, is a cold start: the exact read answers', async () => {
+  const { growthSnapshotPath, orgStoredBytes, resetOrgGrowthForTests, saveOrgGrowth, settleOrgGrowthForTests } = await import('./service');
+  await inStateDir(async () => {
+    resetOrgGrowthForTests();
+    const v = await volume('stale', 10 * MIB);
+    await orgStoredBytes(ORG, undefined, { bounded: true });
+    await settleOrgGrowthForTests();
+    await saveOrgGrowth();
+    await commit(v, 5 * MIB, HOUR / 2);
+    const exact = await orgStoredBytes(ORG);
+
+    const path = growthSnapshotPath()!;
+    const file = JSON.parse(readFileSync(path, 'utf8'));
+    file[ORG].at = Date.now() - 31 * 60_000;
+    writeFileSync(path, JSON.stringify(file));
+    resetOrgGrowthForTests();
+    expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);
+    await settleOrgGrowthForTests();
+
+    file[ORG].at = 'not a time';
+    writeFileSync(path, JSON.stringify(file));
+    resetOrgGrowthForTests();
+    expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);
+    await settleOrgGrowthForTests();
+
+    writeFileSync(path, '{"org_x":{"at":1');
+    resetOrgGrowthForTests();
+    expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);
+    await settleOrgGrowthForTests();
+  });
+}, 60_000);

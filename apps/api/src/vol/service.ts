@@ -6,6 +6,8 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
+import { readFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
@@ -760,6 +762,70 @@ const growthSnaps = new Map<string, GrowthSnap>();
 const growthReads = new Map<string, Promise<GrowthSnap | null>>();
 
 /**
+ * The snapshots are kept on disk, so a blue-green swap does not throw them away.
+ * The new colour started with none, so every budget check and GET
+ * /v1/volumes/limits took the exact read until its own snapshots landed, the
+ * writes among them holding the org's budget lock meanwhile. Prod 2026-11-06:
+ * limits took 13-22 s at 09:15:31-09:16:03 and up to 20 s at 07:44, right after
+ * the swaps of those minutes, with the statements behind them waiting for the
+ * 5 s hedge.
+ *
+ * Nothing about a snapshot depends on the process that read it: its cutoff and
+ * its `at` are absolute, its age limit still applies, and orgStoredBound still
+ * checks its swept bytes and cutoff against the database before using it.
+ */
+const GROWTH_SAVE_MS = 5_000;
+let growthLoaded = false;
+let growthSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** $STATE_DIRECTORY/vol-growth.json, else nowhere: blue and green share that directory. */
+export function growthSnapshotPath(env: Record<string, string | undefined> = process.env): string | null {
+  const dir = env.STATE_DIRECTORY?.split(':')[0]?.trim();
+  return dir ? `${dir.replace(/\/+$/, '')}/vol-growth.json` : null;
+}
+
+/** Once per process, before the first ask. A file that is missing or damaged is a cold start. */
+function loadGrowthSnaps(): void {
+  if (growthLoaded) return;
+  growthLoaded = true;
+  const path = growthSnapshotPath();
+  if (!path) return;
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as Record<string, any>;
+    for (const [orgId, s] of Object.entries(saved)) {
+      const age = Date.now() - Number(s?.at);
+      if (!(age >= 0 && age <= GROWTH_MAX_AGE_MS) || typeof s.cutoff !== 'string' || !Array.isArray(s.byVolume)) continue;
+      if (growthSnaps.has(orgId)) continue;
+      growthSnaps.set(orgId, {
+        cutoff: s.cutoff, swept: Number(s.swept), total: Number(s.total), byVolume: new Map(s.byVolume), at: Number(s.at),
+      });
+    }
+  } catch { /* cold start */ }
+}
+
+/** Write the usable snapshots, atomically. Blue and green can both write: the last one wins, and either is valid. */
+export async function saveOrgGrowth(): Promise<void> {
+  const path = growthSnapshotPath();
+  if (!path) return;
+  const now = Date.now();
+  const out: Record<string, unknown> = {};
+  for (const [orgId, s] of growthSnaps) {
+    if (now - s.at <= GROWTH_MAX_AGE_MS) out[orgId] = { ...s, byVolume: [...s.byVolume] };
+  }
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(out), { mode: 0o600 });
+    await rename(tmp, path);
+  } catch (e: any) { console.warn(`[vol] stored-bytes snapshots not saved: ${e?.message ?? e}`); }
+}
+
+function saveOrgGrowthSoon(): void {
+  if (growthSaveTimer || !growthSnapshotPath()) return;
+  growthSaveTimer = setTimeout(() => { growthSaveTimer = null; void saveOrgGrowth(); }, GROWTH_SAVE_MS);
+  growthSaveTimer.unref?.();
+}
+
+/**
  * The org's counted uploads after a snapshot's cutoff, less `except`'s: a
  * range of volume_commit_uploads_created_idx (the recent end), each row's
  * volume checked by its key. Never one probe per volume of the org.
@@ -778,7 +844,10 @@ export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string
      AND ${orgCounted(orgId)} ${except ? sql`AND v.id <> ${except}` : sql``})`;
 
 /** Tests only: forget every snapshot. */
-export function resetOrgGrowthForTests(): void { growthSnaps.clear(); growthReads.clear(); }
+export function resetOrgGrowthForTests(): void {
+  growthSnaps.clear(); growthReads.clear(); growthLoaded = false;
+  if (growthSaveTimer) { clearTimeout(growthSaveTimer); growthSaveTimer = null; }
+}
 /** Tests only: wait for the snapshot reads in flight. */
 export async function settleOrgGrowthForTests(): Promise<void> { await Promise.all([...growthReads.values()]); }
 
@@ -806,6 +875,7 @@ function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
     const snap: GrowthSnap = { cutoff: String(r.cutoff), swept: Number(r.swept ?? 0), total, byVolume, at: Date.now() };
     if (growthSnaps.size >= 10_000 && !growthSnaps.has(orgId)) growthSnaps.clear();
     growthSnaps.set(orgId, snap);
+    saveOrgGrowthSoon();
     return snap;
   })().catch((e) => { console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
     .finally(() => growthReads.delete(orgId));
@@ -820,6 +890,7 @@ function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
  * usable snapshot exists: the caller reads exactly.
  */
 async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Promise<number | null> {
+  loadGrowthSnaps();
   const snap = growthSnaps.get(orgId) ?? null;
   const age = snap ? Date.now() - snap.at : Infinity;
   if (age > GROWTH_RETAKE_MS) void readGrowthSnap(orgId);
