@@ -203,6 +203,13 @@ while :; do
       echo "[boot] $(date -Is) node $j (pid $p) EXITED rc=$rc — restarting in ${BACKOFF}s (restart #$RESTARTS; state is in the bucket, a fenced node re-acquires its lease after the TTL)"
       sleep "$BACKOFF"
       BACKOFF=$((BACKOFF * 2)); [ "$BACKOFF" -gt "$MAX_BACKOFF" ] && BACKOFF=$MAX_BACKOFF
+      # Look again: the backoff is up to 4x the lease, and a stop that lands
+      # inside it has already taken its pgrep snapshot without this node. A node
+      # started now would be one the stop never hands off or waits for.
+      if [ -e "$STOP_MARKER" ]; then
+        echo "[boot] $(date -Is) node $j: a host stop began during the backoff — not restarting"
+        j=$((j + 1)); continue
+      fi
       start_node "$j"; p=$NODE_PID; STARTED_AT=$(date +%s)
     fi
     NEW="$NEW $p"; j=$((j + 1))

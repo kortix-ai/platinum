@@ -46,6 +46,11 @@ echo "CELLD_DOCKER_HOST: ${DOCKER_HOST:-<unset>}"
 echo "CELLD_VARS: $(env | grep '^CELLD_VAR_' | cut -d= -f1 | sort | tr '\n' ' ')"
 # A host stop in progress: celld-stop drops the marker, THEN the node exits.
 [ -n "${STUB_STOPS_HOST:-}" ] && : >"$CELLD_STOP_MARKER"
+# A crash, then a host stop that lands while the supervisor sits out its backoff.
+if [ -n "${STUB_STOPS_HOST_AFTER:-}" ]; then
+  ( sleep "$STUB_STOPS_HOST_AFTER"; : >"$CELLD_STOP_MARKER" ) >/dev/null 2>&1 &
+  exit 1
+fi
 exit 0
 CELLDEOF
   cat > "$dir/bin/tail" <<'TAILEOF'
@@ -328,6 +333,16 @@ case "$out" in
   *) fail "host stop is not a crash" "$(echo "$out" | grep -E 'EXITED|exited|restart' | tail -2 | tr '\n' ' ')" ;;
 esac
 [ "$(echo "$out" | grep -c "CELLD_ARGV:")" -eq 1 ] && pass "…and it was started exactly once" || fail "not restarted" "starts: $(echo "$out" | grep -c "CELLD_ARGV:")"
+# A stop that lands DURING the restart backoff. The node crashed (no marker), the
+# supervisor chose to restart it and sleeps out the backoff (4 s at a 3 s lease);
+# celld-stop drops the marker 1.5 s after that decision and snapshots the nodes
+# without this one. The supervisor must look again after the sleep.
+out=$(RUN_BOOT_WAIT_FOR="began during the backoff" run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_TTL_MS=3000 STUB_STOPS_HOST_AFTER=3.5)
+case "$out" in
+  *"began during the backoff — not restarting"*) pass "a stop that lands during the restart backoff is honoured after the sleep" ;;
+  *) fail "stop during backoff" "$(echo "$out" | grep -E 'EXITED|exited|restart|backoff' | tail -2 | tr '\n' ' ')" ;;
+esac
+[ "$(echo "$out" | grep -c "CELLD_ARGV:")" -eq 1 ] && pass "…and the crashed node was not started again" || fail "not restarted after a stop in the backoff" "starts: $(echo "$out" | grep -c "CELLD_ARGV:")"
 # The rootfs outlives a stop, so the LAST stop's marker is still there at the
 # next boot; it must not suppress this boot's crash restarts.
 out=$(PRE_STOP_MARKER=1 RUN_BOOT_WAIT_PIDS=2 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_TTL_MS=900)

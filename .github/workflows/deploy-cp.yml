@@ -54,6 +54,7 @@ on:
       - 'packages/**'
       - 'infra/deploy-bundle.sh'
       - 'infra/cp-swap.sh'
+      - 'infra/cp-tree.sh'
       - 'infra/caddy/**'
       # env.sh renders /etc/platinum.env during the deploy, so a change to it
       # is a change to the deploy. (It wasn't here at first, and the fix for a

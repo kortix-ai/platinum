@@ -224,8 +224,14 @@ log "$CP_HOST: stage ${T_STAGE}s"
 # nested Zod 4 while the application intentionally remains on Zod 3).
 log "installing on $CP_HOST"
 t=$(date +%s)
+# From here this node's disk may hold the new tree: a run that ends without
+# swapping it puts the proven one back (restore_unswapped, at exit).
+printf '%s\n' "$CP_HOST" > "$(node_state "$CP_HOST").prepared"
 ssh "$CP_HOST" "sudo -n bash -s" <<EOF
 set -e
+# Keep the tree the serving colour runs from before overwriting it, and mark
+# the new one unproven until a colour passes the gate on it (infra/cp-tree.sh).
+bash /tmp/platinum-deploy/infra/cp-tree.sh snapshot "$VERSION"
 mkdir -p /opt/platinum/dist
 # --filter 'protect node_modules' tells rsync NOT to delete node_modules
 # on the destination even though they're not in the source (we excluded
@@ -637,7 +643,9 @@ echo "PT_HOST_SOURCE_VERSIONS=$HOST_VERSIONS" >> /etc/platinum.env
 # The running version is not a guess: each colour serves it on its private health
 # port ({"status":"ok","version":"git:..."}), which is what cp-swap gates on. This
 # only stops the FILE from disagreeing with it.
-if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" \
+# PT_SWAP_STAGED_TREE: this is the deploy that staged the unproven tree, the
+# one caller cp-swap lets start a colour on it.
+if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" PT_SWAP_STAGED_TREE=1 \
     bash /opt/platinum/infra/cp-swap.sh; then
   # ASK THE PROCESS, don't trust the file. Restoring PREV_SOURCE_VERSION alone
   # only preserves whatever the file already said — and if a PREVIOUS deploy was
@@ -660,6 +668,10 @@ if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" \
     echo "PT_SOURCE_VERSION=\$RUNNING_VERSION" >> /etc/platinum.env
   fi
   echo "✗ deploy: cp-swap did not swap — PT_SOURCE_VERSION set to \${RUNNING_VERSION:-<unset>} (what :\$live_hp reports serving)"
+  # And the CODE must match that label: put back the tree the serving colour
+  # came from now, not when the whole run ends, since another region may keep
+  # rolling for minutes and a crash restart here would boot the failed tree.
+  bash /opt/platinum/infra/cp-tree.sh restore || echo "✗ deploy: the proven tree could not be put back (see above)"
   exit 1
 fi
 EOF
@@ -753,7 +765,27 @@ wait_for_subscribers() {
 
 STATE_DIR="$(mktemp -d)"
 BARRIER_DIR="$STATE_DIR"
-trap 'rm -rf "$STATE_DIR"' EXIT
+# A run that fails leaves every node it prepared but did not swap with the new
+# tree on disk under the old running process. Put the proven tree back on each
+# (cp-tree.sh restore is a no-op on a node whose swap passed its gate), so the
+# label, the code on disk and what a restart boots agree again. Runs after
+# every region's subshell has ended, so it never races a swap.
+restore_unswapped() {
+  local f h
+  for f in "$STATE_DIR"/*.prepared; do
+    [ -e "$f" ] || continue
+    h="$(cat "$f")"
+    log "$h: this run did not finish; putting back the tree its serving colour runs"
+    ssh "$h" "sudo -n bash -s restore" < "$REPO_ROOT/infra/cp-tree.sh" \
+      || echo "✗ $h: could not put the proven tree back; cp-swap there refuses to start a colour until a deploy swaps or cp-tree.sh restore succeeds" >&2
+  done
+}
+on_exit() {
+  local rc=$?
+  if [ "$rc" != 0 ]; then restore_unswapped; fi
+  rm -rf "$STATE_DIR"
+}
+trap on_exit EXIT
 
 REGIONS=""            # distinct regions, first-seen order
 N_REGIONS=0
