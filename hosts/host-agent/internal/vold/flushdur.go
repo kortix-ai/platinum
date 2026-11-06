@@ -367,10 +367,13 @@ func (m *Mount) resumeFlushChainSoon() {
 // resumeFlushChain continues the generation's chain where an earlier Mount
 // of it left off: the head file this host wrote, then each link after it
 // (links are dense: a flush link per seq, a seal at most once on top), so a
-// long chain costs a GET or two, not a listing. Only without a head file
-// (none was written, or it is gone) is the chain listed. A new generation
-// finds neither and starts at seq 1. A chain sealed by a replay elsewhere
-// fails the flush, as its link would.
+// long chain costs a GET or two, not a listing. The head's own link must be
+// there and name the head: a chain pruned after a replay sealed it keeps only
+// the seal, and a head file one flush behind would otherwise probe into the
+// pruned gap and miss the seal above it. Without a head file, or when its
+// link does not check out, the chain is listed. A new generation finds
+// nothing and starts at seq 1. A chain sealed by a replay elsewhere fails
+// the flush, as its link would.
 func (m *Mount) resumeFlushChain(ctx context.Context, f *flushState) error {
 	p := m.d.flushHeadPath(m.st.MountID, m.st.Generation)
 	if b, err := os.ReadFile(p); err == nil {
@@ -389,44 +392,57 @@ func (m *Mount) resumeFlushChain(ctx context.Context, f *flushState) error {
 		return nil
 	}
 	org, vol, mnt, gen := m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation
-	take := func(seq int64) (found bool, err error) {
+	read := func(seq int64) (*FlushLink, error) {
 		raw, err := cs.GetFlushLink(ctx, org, vol, mnt, gen, seq)
 		if errors.Is(err, volimg.ErrNotFound) {
-			return false, nil
+			return nil, nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
+			return nil, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
 		}
 		var l FlushLink
 		if err := json.Unmarshal(raw, &l); err != nil {
-			return false, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
+			return nil, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
 		}
 		if l.Kind != linkFlush {
 			m.d.alert("vold.flush_sealed", errFlushSealed, map[string]string{"mountId": mnt, "volumeId": vol})
-			return false, errFlushSealed
+			return nil, errFlushSealed
 		}
-		f.seq, f.prev, f.prevEp = uint64(seq), l.Head, l.Epoch
-		return true, nil
+		return &l, nil
 	}
-	if f.seq == 0 {
+	verified := false
+	if f.seq > 0 {
+		l, err := read(int64(f.seq))
+		if err != nil {
+			return err
+		}
+		verified = l != nil && l.Head == f.prev
+	}
+	if !verified {
 		seqs, err := cs.ListFlushLinks(ctx, org, vol, mnt, gen)
 		if err != nil {
 			return fmt.Errorf("resume flush chain: %w", err)
 		}
 		if n := len(seqs); n > 0 {
-			if _, err := take(seqs[n-1]); err != nil {
+			top := seqs[n-1]
+			l, err := read(top) // a seal on top fails here
+			if err != nil {
 				return err
+			}
+			if l != nil && top >= int64(f.seq) {
+				f.seq, f.prev, f.prevEp = uint64(top), l.Head, l.Epoch
 			}
 		}
 	}
 	for f.seq > 0 {
-		found, err := take(int64(f.seq) + 1)
+		l, err := read(int64(f.seq) + 1)
 		if err != nil {
 			return err
 		}
-		if !found {
+		if l == nil {
 			break
 		}
+		f.seq, f.prev, f.prevEp = f.seq+1, l.Head, l.Epoch
 	}
 	return nil
 }

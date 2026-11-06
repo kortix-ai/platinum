@@ -200,6 +200,55 @@ func TestFlushKeptInStoreBeforePinRunsOut(t *testing.T) {
 	}
 }
 
+// A head file one flush behind (the crash fell between a flush's link and
+// its head file), on a chain a replay elsewhere sealed and then pruned down
+// to its seal: the resume must not probe into the pruned gap, recreate the
+// lost link and acknowledge a flush on a generation another host took over.
+func TestFlushChainResumeOnAPrunedSealedChain(t *testing.T) {
+	const size = 8 * BlockSize
+	m, _, _ := newDurMount(t, size, DurabilityPeer)
+	ctx, org := context.Background(), m.org()
+	headPath := m.d.flushHeadPath(m.st.MountID, m.st.Generation)
+	var behind []byte
+	for i := int64(0); i < 3; i++ {
+		writeBlock(t, m, i, byte('a'+i))
+		if err := m.durableFlush(ctx, DurabilityPeer); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			b, err := os.ReadFile(headPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			behind = b
+		}
+	}
+	if err := os.WriteFile(headPath, behind, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := m.d.cfg.Store.(chainedStore)
+	vol, mnt, gen := m.st.VolumeID, m.st.MountID, m.st.Generation
+	_, seal, err := sealFlushChain(ctx, cs, org, vol, mnt, gen, "host_new/g2")
+	if err != nil || seal != 4 {
+		t.Fatalf("seal at %d: %v", seal, err)
+	}
+	if err := cs.PruneFlushChain(ctx, org, vol, mnt, gen, seal); err != nil {
+		t.Fatal(err)
+	}
+
+	m2 := takeOver(m)
+	writeBlock(t, m2, 5, 'z')
+	if err := m2.durableFlush(ctx, DurabilityPeer); !errors.Is(err, errFlushSealed) {
+		t.Fatalf("flush on a pruned sealed chain: %v, want errFlushSealed", err)
+	}
+	if err := m2.durableFlush(ctx, DurabilityPeer); err == nil {
+		t.Fatal("a later flush on the sealed chain was acknowledged")
+	}
+	if seqs, _ := cs.ListFlushLinks(ctx, org, vol, mnt, gen); len(seqs) != 1 || seqs[0] != 4 {
+		t.Fatalf("chain links %v, want only the seal [4]", seqs)
+	}
+}
+
 // countingChain is a chainedStore that counts its chain listings and link
 // reads, and can fail the reads.
 type countingChain struct {
