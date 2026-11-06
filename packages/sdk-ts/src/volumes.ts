@@ -421,6 +421,8 @@ const LONG_CALL_MS = 180_000;
 const COMMIT_WAIT_BUDGET_MS = 15 * 60_000;
 /** Seconds one commit request asks the server to wait before it answers 202 (the server caps it). */
 const COMMIT_POLL_WAIT_S = 20;
+/** One publish request: a server that does not answer 202 holds it up to 55 s. */
+const PUBLISH_CALL_MS = 70_000;
 
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1058,11 +1060,32 @@ export class Volume {
   // ── publish and wait (handoffs between sandboxes) ──
   /** Commit every read/write mount of this volume in a running sandbox (or
    *  only `mountId`) and wait for the merges. `commit_id` is the head that
-   *  holds them all: a reader passes it to `waitFor`. The server holds the
-   *  request up to 240 s for a long save, then answers a retryable
-   *  `commit_failed`. */
-  async commit(opts?: { mountId?: string }): Promise<VolumePublish> {
-    const r = await this.client.request<VolumePublish>('POST', `${this.base}/commit`, opts?.mountId ? { mount_id: opts.mountId } : {}, { timeoutMs: 260_000 });
+   *  holds them all: a reader passes it to `waitFor`. A commit still running
+   *  is polled until it lands, for up to `timeoutMs` (default 15 min) in all;
+   *  past that a `PlatinumTimeoutError` names its `command_ids`, and the
+   *  commits carry on. `commit_failed` is retried a few times first. */
+  async commit(opts?: { mountId?: string; timeoutMs?: number }): Promise<VolumePublish> {
+    const path = `${this.base}/commit`;
+    const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
+    // A 202 is a commit still running: ask again by the ids it named. A retry
+    // after a commit_failed starts over (the server joins commits still
+    // pending on each mount).
+    const r = await withCommitRetry(async () => {
+      let commandIds: string[] | undefined;
+      for (;;) {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new PlatinumTimeoutError({ command_ids: commandIds }, `POST ${path}: a commit is still running after the caller's timeout (commands ${commandIds?.join(', ')}); it continues on the host`);
+        }
+        const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
+        const body = commandIds ? { command_ids: commandIds } : opts?.mountId ? { mount_id: opts.mountId } : {};
+        const res = await this.client.request<Response>('POST', path, body,
+          { timeoutMs: PUBLISH_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
+        const out = await res.json() as VolumePublish & { command_ids?: string[] };
+        if (res.status !== 202) return out;
+        commandIds = out.command_ids ?? commandIds;
+      }
+    });
     return this.sawHead(r);
   }
 

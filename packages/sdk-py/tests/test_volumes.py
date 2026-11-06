@@ -184,6 +184,51 @@ def test_async_commit_202_is_polled_by_command_id():
     assert [b for b, _ in reqs] == [{"wait": True}, {"wait": True, "command_id": "cmd_1"}]
 
 
+_PUBLISH = {"commit_id": "vc_3", "head_commit_id": "vc_3",
+            "commits": [{"mount_id": "vm_1", "sandbox_id": "sbx_1", "commit_id": "vc_3", "outcome": "fast"}]}
+
+
+def _running_publish(running):
+    reqs = []
+
+    def h(r):
+        if r.method == "GET":
+            return httpx.Response(200, json=VOL)
+        reqs.append((json.loads(r.content), r.headers.get("prefer")))
+        if len(reqs) <= running:
+            return httpx.Response(202, json={"state": "running", "command_ids": ["cmd_1", "cmd_2"]})
+        return httpx.Response(200, json=_PUBLISH)
+
+    return h, reqs
+
+
+def test_publish_202_is_polled_by_command_ids():
+    h, reqs = _running_publish(2)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert dn.volumes.get("data").commit(mount_id="vm_1") == _PUBLISH
+    assert [b for b, _ in reqs] == [{"mount_id": "vm_1"}, {"command_ids": ["cmd_1", "cmd_2"]}, {"command_ids": ["cmd_1", "cmd_2"]}]
+    assert reqs[0][1] == "respond-async, wait=20"
+
+
+def test_publish_202_respects_the_callers_timeout():
+    h, _ = _running_publish(10 ** 9)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        dn.volumes.get("data").commit(timeout=1.5)
+    assert ei.value.body == {"command_ids": ["cmd_1", "cmd_2"]}
+
+
+def test_async_publish_202_is_polled_by_command_ids():
+    h, reqs = _running_publish(1)
+
+    async def go():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as dn:
+            return await (await dn.volumes.get("data")).commit()
+
+    assert asyncio.run(go()) == _PUBLISH
+    assert [b for b, _ in reqs] == [{}, {"command_ids": ["cmd_1", "cmd_2"]}]
+
+
 class FlakyGateway(FakeGateway):
     """The org's upload slots are full for the first plan, and every block
     fails once (a 503, then a dropped connection) before it sticks."""

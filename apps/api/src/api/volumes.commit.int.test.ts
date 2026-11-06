@@ -14,7 +14,8 @@ import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
-import { sandboxVolumesRoute } from './volumes';
+import { COMMIT_HOLDS, sandboxVolumesRoute, volumesRoute } from './volumes';
+import { SERVER_IDLE_TIMEOUT_S } from '../limits';
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -30,6 +31,7 @@ app.use('*', async (c, next) => {
   await next();
 });
 app.route('/v1/sandboxes', sandboxVolumesRoute);
+app.route('/v1/volumes', volumesRoute);
 
 const ASYNC = { prefer: 'respond-async, wait=1' };
 const commit = (sbx: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
@@ -166,8 +168,8 @@ dbTest('a commit that failed keeps its error code', async () => {
 }, 90_000);
 
 // A save of a few GB runs past the server's 60 s idle timeout: a client that
-// did not ask for 202s is held for it, the request's idle timeout lifted, and
-// gets the commit's answer instead of a 503 at 60 s.
+// did not ask for 202s is held up to 75 s, the request's idle timeout lifted,
+// and gets the commit's answer when it lands in that time.
 dbTest('a commit waited on without Prefer lifts the request idle timeout and answers when it lands', async () => {
   const sbx = await mountedSandbox();
   const idle: number[] = [];
@@ -181,13 +183,66 @@ dbTest('a commit waited on without Prefer lifts the request idle timeout and ans
     if (!cmd) await Bun.sleep(20);
   }
   await Bun.sleep(200);
-  expect(idle[0]).toBeGreaterThan(60);
-  expect(idle[0]).toBeLessThanOrEqual(255);
+  expect(idle[0]).toBe(COMMIT_HOLDS.mountIdleS);
   await finish(cmd!, 'done', {});
   const r = await held;
   expect(r.status).toBe(200);
   expect((await r.json() as any).outcome).toBe('noop');
 }, 90_000);
+
+// The edge answers a response whose headers take 90 s with an HTML 504 that
+// carries no command id (infra/caddy/Caddyfile response_header_timeout), and
+// the server closes a request idle for SERVER_IDLE_TIMEOUT_S unless lifted.
+dbTest('every synchronous commit hold answers inside the edge budget', () => {
+  const EDGE_MS = 90_000;
+  expect(COMMIT_HOLDS.mountMs).toBeLessThanOrEqual(80_000);
+  expect(COMMIT_HOLDS.mountIdleS * 1000).toBeGreaterThan(COMMIT_HOLDS.mountMs);
+  expect(COMMIT_HOLDS.mountIdleS * 1000).toBeLessThan(EDGE_MS);
+  // A publish is not lifted: it answers before the idle timeout, and before an
+  // older SDK's 70 s request timeout, with the typed 503.
+  expect(COMMIT_HOLDS.publishMs).toBeLessThan(SERVER_IDLE_TIMEOUT_S * 1000);
+  expect(COMMIT_HOLDS.asyncMs).toBeLessThan(SERVER_IDLE_TIMEOUT_S * 1000);
+});
+
+const publish = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+  app.request(`/v1/volumes/${volName}/commit`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+
+dbTest('a publish still running answers 202 with its command ids, and a poll by them answers the head', async () => {
+  const sbx = await mountedSandbox();
+  const [{ id: mountId }] = await pg`SELECT id FROM volume_mounts WHERE sandbox_id = ${sbx}`;
+  const first = await publish({ mount_id: mountId }, ASYNC);
+  expect(first.status).toBe(202);
+  expect(first.headers.get('preference-applied')).toBe('respond-async');
+  const a = await first.json() as any;
+  expect(a.state).toBe('running');
+  expect(a.command_ids).toHaveLength(1);
+  expect(a.commits[0]).toMatchObject({ mount_id: mountId, sandbox_id: sbx, command_id: a.command_ids[0] });
+
+  // Still running: the poll answers 202 again, with no new command.
+  const again = await publish({ command_ids: a.command_ids }, ASYNC);
+  expect(again.status).toBe(202);
+  expect((await again.json() as any).command_ids).toEqual(a.command_ids);
+  expect((await commitCommands(sbx)).length).toBe(1);
+
+  await finish(a.command_ids[0], 'done', {});
+  const done = await publish({ command_ids: a.command_ids }, ASYNC);
+  expect(done.status).toBe(200);
+  const r = await done.json() as any;
+  expect(r.commit_id).toBe(head);
+  expect(r.commits).toEqual([{ mount_id: mountId, sandbox_id: sbx, commit_id: head, outcome: 'noop' }]);
+  expect((await commitCommands(sbx)).length).toBe(1);
+}, 90_000);
+
+dbTest('a publish poll names only commits of this volume', async () => {
+  const sbx = await mountedSandbox();
+  const own = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  expect((await publish({ command_ids: ['cmd_nope'] }, ASYNC)).status).toBe(404);
+  expect((await publish({ command_ids: [own, 'cmd_nope'] }, ASYNC)).status).toBe(404);
+  expect((await publish({ command_ids: 'x' }, ASYNC)).status).toBe(400);
+  await finish(own, 'done', {});
+});
 
 dbTest('a poll names only a commit of this mount', async () => {
   const sbx = await mountedSandbox();

@@ -6,7 +6,7 @@
 // whole surface answers 404 as if it did not exist.
 
 import { Hono } from 'hono';
-import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
@@ -102,16 +102,17 @@ const UPLOADS_PER_ORG = 4;
 const MOUNT_WAIT_MS = 30_000;
 const COMMIT_WAIT_MS = 60_000;
 /**
- * How long a mount commit (wait: true, no `Prefer: respond-async`) and a
- * publish (POST /v1/volumes/{v}/commit) hold the request for a commit still
- * running. A save of a few GB takes minutes, and a cap at the server's 60 s
- * idle timeout (limits.ts) answered it with a 503 every time. The request's
- * idle timeout is lifted to COMMIT_HOLD_IDLE_S for the wait (Bun caps a
- * per-request one at 255 s). Past the hold: the retryable 503 with the
- * command id, as before.
+ * How long a mount commit (wait: true, no `Prefer: respond-async`) holds the
+ * request for a commit still running. The edge answers a request whose
+ * headers take longer than 90 s with an HTML 504 (infra/caddy/Caddyfile,
+ * response_header_timeout), so this stays under it with room to answer, as
+ * the SDK's MAX_EXEC_TIMEOUT_MS (85 s) does. Past 60 s the server's idle
+ * timeout (limits.ts) would close the connection, so it is lifted to
+ * COMMIT_HOLD_IDLE_S for the wait. Past the hold: the retryable 503 with the
+ * command id. A save longer than that is polled: `Prefer: respond-async`.
  */
-const COMMIT_HOLD_MS = 240_000;
-const COMMIT_HOLD_IDLE_S = 250;
+const COMMIT_HOLD_MS = 75_000;
+const COMMIT_HOLD_IDLE_S = 85;
 /**
  * A detach answers 202 with its command id after this; its final commit
  * keeps running on the host. The server closes a connection that has
@@ -502,30 +503,70 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/commit', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req);
-    const only = body.mount_id == null ? null : String(body.mount_id);
-    const rows = await db.select({ m: volumeMounts, s: sandboxes }).from(volumeMounts).innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
-      .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), only ? eq(volumeMounts.id, only) : undefined));
-    if (only && !rows.length) return err(c, 404, 'mount_not_found', `volume has no live mount ${only}`);
-    if (only && rows[0]!.m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
-    const writers = rows.filter((r: any) => !r.m.readOnly && r.m.state === 'mounted' && r.s.state === 'running' && r.s.hostId);
-    if (only && !writers.length) return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
-    await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: writers.map((r: any) => r.m.id) } });
-    const deadline = Date.now() + COMMIT_HOLD_MS;
-    const { commits, heads } = await holdingRequest(c, async () => {
-      const commits = await Promise.all(writers.map(async (r: any) => {
-        const res = await commitMountOnHost(r.s, r.m, COMMIT_HOLD_MS - 10_000);
-        return { mount_id: r.m.id, sandbox_id: r.s.id, commit_id: res.commit_id, outcome: res.outcome };
-      }));
-      // The barrier is the first head holding every one of them (head is one
-      // chain, so the latest of their heads holds the rest).
-      const ids = commits.length ? commits.map((x) => x.commit_id).filter(Boolean) : [(await currentHead(vol.id)) ?? ''];
-      const heads = await waitUntil(headKey(vol.id), Math.max(0, deadline - Date.now()), async () => {
-        const hs = await Promise.all(ids.map((id) => containingSeq(vol.id, id)));
-        return hs.every(Boolean) ? hs as Array<{ seq: number; id: string }> : null;
+    // A client that sends `Prefer: respond-async` gets 202 with the command
+    // ids while a commit is still running and polls with them; one that does
+    // not is held PUBLISH_WAIT_MS, under the edge's budget, as before.
+    const pref = preferAsync(c);
+    const deadline = Date.now() + (pref.async ? pref.waitMs : PUBLISH_WAIT_MS);
+    let jobs: PublishJob[];
+    if (body.command_ids !== undefined) {
+      const ids = body.command_ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > MAX_MOUNTS_PER_VOLUME_POLL || !ids.every((x: unknown) => typeof x === 'string')) {
+        return err(c, 400, 'bad_request', 'command_ids must be the command ids a 202 of this volume named');
+      }
+      const own = await db.select({ id: hostCommands.id, mountId: volumeMounts.id, sandboxId: volumeMounts.sandboxId, base: volumeMounts.baseCommitId })
+        .from(hostCommands).innerJoin(volumeMounts, sql`${volumeMounts.id} = ${hostCommands.payload}->>'mountId'`)
+        .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeMounts.volumeId, vol.id)));
+      if (own.length !== new Set(ids).size) return err(c, 404, 'not_found', 'no such commit on this volume');
+      jobs = own.map((r: any) => ({ mount_id: r.mountId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null }));
+    } else {
+      const only = body.mount_id == null ? null : String(body.mount_id);
+      const rows = await db.select({ m: volumeMounts, s: sandboxes }).from(volumeMounts).innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+        .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), only ? eq(volumeMounts.id, only) : undefined));
+      if (only && !rows.length) return err(c, 404, 'mount_not_found', `volume has no live mount ${only}`);
+      if (only && rows[0]!.m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
+      const writers = rows.filter((r: any) => !r.m.readOnly && r.m.state === 'mounted' && r.s.state === 'running' && r.s.hostId);
+      if (only && !writers.length) return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+      await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: writers.map((r: any) => r.m.id) } });
+      jobs = await Promise.all(writers.map(async (r: any) => ({
+        mount_id: r.m.id, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
+        command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, r.m.id)).cmdId,
+      })));
+    }
+    const pending = () => jobs.map((j) => ({ mount_id: j.mount_id, sandbox_id: j.sandbox_id, command_id: j.command_id }));
+    const running = () => {
+      c.header('Location', c.req.path);
+      c.header('Preference-Applied', 'respond-async');
+      return c.json({ state: 'running', command_ids: jobs.map((j) => j.command_id), commits: pending() }, 202);
+    };
+    // A held request leaves the merge barrier its last 10 s, as before.
+    const cmdWait = Math.max(0, deadline - Date.now() - (pref.async ? 0 : 10_000));
+    const cmds = await Promise.all(jobs.map((j) => waitForCommand(j.command_id, cmdWait)));
+    const still = jobs.filter((_, i) => !cmds[i]);
+    if (still.length) {
+      if (pref.async) return running();
+      throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', {
+        retryable: true, command_id: still[0]!.command_id, command_ids: jobs.map((j) => j.command_id),
       });
-      return { commits, heads };
+    }
+    for (const cmd of cmds) if (cmd!.status === 'failed') throw hostFailure(cmd!, 'commit_failed');
+    const commits = await Promise.all(jobs.map(async (j, i) => {
+      const r = (cmds[i]!.result ?? {}) as any;
+      const res = (await hostCommitToApi(vol.id, r))
+        ?? toCommitResult({ commit_id: j.base ?? '', outcome: 'noop', head_commit_id: (await currentHead(vol.id)) ?? r.headCommitId ?? '' });
+      return { mount_id: j.mount_id, sandbox_id: j.sandbox_id, commit_id: res.commit_id, outcome: res.outcome };
+    }));
+    // The barrier is the first head holding every one of them (head is one
+    // chain, so the latest of their heads holds the rest).
+    const ids = commits.length ? commits.map((x) => x.commit_id).filter(Boolean) : [(await currentHead(vol.id)) ?? ''];
+    const heads = await waitUntil(headKey(vol.id), Math.max(0, deadline - Date.now()), async () => {
+      const hs = await Promise.all(ids.map((id) => containingSeq(vol.id, id)));
+      return hs.every(Boolean) ? hs as Array<{ seq: number; id: string }> : null;
     });
-    if (!heads) throw new VolConflict(503, 'commit_failed', 'a commit is still merging; retry', { retryable: true, commits });
+    if (!heads) {
+      if (pref.async && jobs.length) return running();
+      throw new VolConflict(503, 'commit_failed', 'a commit is still merging; retry', { retryable: true, commits });
+    }
     const top = heads.reduce((a, b) => (b.seq > a.seq ? b : a));
     return c.json({ commit_id: top.id, head_commit_id: (await currentHead(vol.id)) ?? top.id, commits });
   }))
@@ -883,6 +924,18 @@ export const volumesRoute = new Hono<Env>()
   }));
 
 /**
+ * A publish holds a client that did not ask for 202s this long in all, under
+ * the server's 60 s idle timeout: an older SDK (70 s timeout) still gets the
+ * typed retryable 503 with the command ids.
+ */
+const PUBLISH_WAIT_MS = 55_000;
+/** The synchronous holds, for the test that keeps them under the edge's budget. */
+export const COMMIT_HOLDS = { mountMs: COMMIT_HOLD_MS, mountIdleS: COMMIT_HOLD_IDLE_S, publishMs: PUBLISH_WAIT_MS, asyncMs: COMMIT_ASYNC_WAIT_MS } as const;
+/** A publish poll names at most this many commands (one per mount). */
+const MAX_MOUNTS_PER_VOLUME_POLL = 256;
+type PublishJob = { mount_id: string; sandbox_id: string; command_id: string; base: string | null };
+
+/**
  * Run `wait` with the request's idle timeout lifted to COMMIT_HOLD_IDLE_S
  * (responseStream.ts), so a wait past the server's 60 s still answers.
  */
@@ -942,17 +995,6 @@ function preferAsync(c: any): { async: boolean; waitMs: number } {
   if (!prefs.includes('respond-async')) return { async: false, waitMs: COMMIT_HOLD_MS };
   const n = Number(prefs.find((p) => p.startsWith('wait='))?.slice(5));
   return { async: true, waitMs: Number.isFinite(n) && n >= 0 ? Math.min(n * 1000, COMMIT_ASYNC_WAIT_MS) : COMMIT_ASYNC_WAIT_MS };
-}
-
-/** Commit a mount on its host now, waiting for the merge (CommitResult). */
-async function commitMountOnHost(sbx: { id: string; hostId: string | null }, m: { id: string; volumeId: string; baseCommitId: string | null }, waitMs: number): Promise<CommitResultApi> {
-  const { cmdId } = await apiCommitCommand({ id: sbx.id, hostId: sbx.hostId! }, m.id);
-  const cmd = await waitForCommand(cmdId, waitMs);
-  if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
-  if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
-  const r = (cmd.result ?? {}) as any;
-  const res = await hostCommitToApi(m.volumeId, r);
-  return res ?? toCommitResult({ commit_id: m.baseCommitId ?? '', outcome: 'noop', head_commit_id: (await currentHead(m.volumeId)) ?? r.headCommitId ?? '' });
 }
 
 // ── /v1/sandboxes/{id}/volumes ─────────────────────────────────────────────

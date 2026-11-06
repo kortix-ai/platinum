@@ -288,6 +288,35 @@ describe('mount commit still running', () => {
   });
 });
 
+describe('publish still running', () => {
+  const VOLD = { id: 'vol_01J0000000000000000000000A', name: 'data', temporary: false, head_commit_id: 'vc_1' };
+  const RESULT = { commit_id: 'vc_3', head_commit_id: 'vc_3', commits: [{ mount_id: 'vm_1', sandbox_id: 'sbx_1', commit_id: 'vc_3', outcome: 'fast' }] };
+  function fake(running: number) {
+    const reqs: Array<{ body: any; prefer: string | null }> = [];
+    const fetch = (async (_u: any, init?: any) => {
+      if ((init?.method ?? 'GET') === 'GET') return json(200, VOLD);
+      reqs.push({ body: JSON.parse(init.body), prefer: new Headers(init.headers).get('prefer') });
+      return reqs.length <= running ? json(202, { state: 'running', command_ids: ['cmd_1', 'cmd_2'] }) : json(200, RESULT);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), reqs };
+  }
+
+  test('a 202 is polled by its command ids until every commit lands', async () => {
+    const { dn, reqs } = fake(2);
+    const r = await (await dn.volumes.get('data')).commit({ mountId: 'vm_1' });
+    expect(r).toEqual(RESULT as any);
+    expect(reqs.map((q) => q.body)).toEqual([{ mount_id: 'vm_1' }, { command_ids: ['cmd_1', 'cmd_2'] }, { command_ids: ['cmd_1', 'cmd_2'] }]);
+    expect(reqs[0].prefer).toBe('respond-async, wait=20');
+  });
+
+  test("the caller's timeout ends the wait with the command ids", async () => {
+    const { dn } = fake(Infinity);
+    const e: any = await (await dn.volumes.get('data')).commit({ timeoutMs: 1_500 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_ids).toEqual(['cmd_1', 'cmd_2']);
+  });
+});
+
 describe('volume handle', () => {
   /** A fake that answers files calls with a new head each time and pages listings. */
   function fake() {
