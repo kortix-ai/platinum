@@ -23,6 +23,7 @@ import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
+import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
 import { guardedMountUpdate } from '../vol/volumeMountState';
@@ -101,6 +102,17 @@ const UPLOADS_PER_ORG = 4;
 const MOUNT_WAIT_MS = 30_000;
 const COMMIT_WAIT_MS = 60_000;
 /**
+ * How long a mount commit (wait: true, no `Prefer: respond-async`) and a
+ * publish (POST /v1/volumes/{v}/commit) hold the request for a commit still
+ * running. A save of a few GB takes minutes, and a cap at the server's 60 s
+ * idle timeout (limits.ts) answered it with a 503 every time. The request's
+ * idle timeout is lifted to COMMIT_HOLD_IDLE_S for the wait (Bun caps a
+ * per-request one at 255 s). Past the hold: the retryable 503 with the
+ * command id, as before.
+ */
+const COMMIT_HOLD_MS = 240_000;
+const COMMIT_HOLD_IDLE_S = 250;
+/**
  * A detach answers 202 with its command id after this; its final commit
  * keeps running on the host. The server closes a connection that has
  * written nothing for SERVER_IDLE_TIMEOUT_S (60 s, limits.ts), which the
@@ -114,7 +126,7 @@ const DETACH_WAIT_MS = 20_000;
  * a commit still running after it answers 202 with its command id, and the
  * client polls (POST again with `command_id`). Under the server's idle
  * timeout for the same reason as DETACH_WAIT_MS. A client that did not ask
- * keeps the COMMIT_WAIT_MS wait and the retryable 503.
+ * waits COMMIT_HOLD_MS, then gets the retryable 503.
  */
 const COMMIT_ASYNC_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
@@ -498,17 +510,20 @@ export const volumesRoute = new Hono<Env>()
     const writers = rows.filter((r: any) => !r.m.readOnly && r.m.state === 'mounted' && r.s.state === 'running' && r.s.hostId);
     if (only && !writers.length) return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: writers.map((r: any) => r.m.id) } });
-    const deadline = Date.now() + PUBLISH_WAIT_MS;
-    const commits = await Promise.all(writers.map(async (r: any) => {
-      const res = await commitMountOnHost(r.s, r.m, PUBLISH_WAIT_MS - 10_000);
-      return { mount_id: r.m.id, sandbox_id: r.s.id, commit_id: res.commit_id, outcome: res.outcome };
-    }));
-    // The barrier is the first head holding every one of them (head is one
-    // chain, so the latest of their heads holds the rest).
-    const ids = commits.length ? commits.map((x) => x.commit_id).filter(Boolean) : [(await currentHead(vol.id)) ?? ''];
-    const heads = await waitUntil(headKey(vol.id), Math.max(0, deadline - Date.now()), async () => {
-      const hs = await Promise.all(ids.map((id) => containingSeq(vol.id, id)));
-      return hs.every(Boolean) ? hs as Array<{ seq: number; id: string }> : null;
+    const deadline = Date.now() + COMMIT_HOLD_MS;
+    const { commits, heads } = await holdingRequest(c, async () => {
+      const commits = await Promise.all(writers.map(async (r: any) => {
+        const res = await commitMountOnHost(r.s, r.m, COMMIT_HOLD_MS - 10_000);
+        return { mount_id: r.m.id, sandbox_id: r.s.id, commit_id: res.commit_id, outcome: res.outcome };
+      }));
+      // The barrier is the first head holding every one of them (head is one
+      // chain, so the latest of their heads holds the rest).
+      const ids = commits.length ? commits.map((x) => x.commit_id).filter(Boolean) : [(await currentHead(vol.id)) ?? ''];
+      const heads = await waitUntil(headKey(vol.id), Math.max(0, deadline - Date.now()), async () => {
+        const hs = await Promise.all(ids.map((id) => containingSeq(vol.id, id)));
+        return hs.every(Boolean) ? hs as Array<{ seq: number; id: string }> : null;
+      });
+      return { commits, heads };
     });
     if (!heads) throw new VolConflict(503, 'commit_failed', 'a commit is still merging; retry', { retryable: true, commits });
     const top = heads.reduce((a, b) => (b.seq > a.seq ? b : a));
@@ -867,8 +882,18 @@ export const volumesRoute = new Hono<Env>()
     return c.json(withoutExtra(r));
   }));
 
-/** One publish's whole budget, under the server's 60 s idle timeout. */
-const PUBLISH_WAIT_MS = 55_000;
+/**
+ * Run `wait` with the request's idle timeout lifted to COMMIT_HOLD_IDLE_S
+ * (responseStream.ts), so a wait past the server's 60 s still answers.
+ */
+async function holdingRequest<T>(c: any, wait: () => Promise<T>): Promise<T> {
+  const restore = suspendServerIdleTimeout(c.env, c.req.raw, COMMIT_HOLD_IDLE_S);
+  try {
+    return await wait();
+  } finally {
+    restore(false);
+  }
+}
 
 async function handoffWait(c: any, volumeId: string, mountId: string | null) {
   const commit = c.req.query('commit');
@@ -914,7 +939,7 @@ async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMount
 /** `Prefer: respond-async[, wait=N]` (RFC 7240): answer 202 once N seconds (capped) pass. */
 function preferAsync(c: any): { async: boolean; waitMs: number } {
   const prefs = String(c.req.header('prefer') ?? '').toLowerCase().split(',').map((p) => p.trim());
-  if (!prefs.includes('respond-async')) return { async: false, waitMs: COMMIT_WAIT_MS };
+  if (!prefs.includes('respond-async')) return { async: false, waitMs: COMMIT_HOLD_MS };
   const n = Number(prefs.find((p) => p.startsWith('wait='))?.slice(5));
   return { async: true, waitMs: Number.isFinite(n) && n >= 0 ? Math.min(n * 1000, COMMIT_ASYNC_WAIT_MS) : COMMIT_ASYNC_WAIT_MS };
 }
@@ -1454,7 +1479,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId, joined: started.joined } });
     }
     if (!wait) return running(cmdId);
-    const cmd = await waitForCommand(cmdId, pref.waitMs);
+    const cmd = pref.async ? await waitForCommand(cmdId, pref.waitMs) : await holdingRequest(c, () => waitForCommand(cmdId, pref.waitMs));
     if (!cmd) {
       if (pref.async) return running(cmdId);
       throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });

@@ -165,6 +165,30 @@ dbTest('a commit that failed keeps its error code', async () => {
   expect((await r.json() as any).code).toBe('commit_failed');
 }, 90_000);
 
+// A save of a few GB runs past the server's 60 s idle timeout: a client that
+// did not ask for 202s is held for it, the request's idle timeout lifted, and
+// gets the commit's answer instead of a 503 at 60 s.
+dbTest('a commit waited on without Prefer lifts the request idle timeout and answers when it lands', async () => {
+  const sbx = await mountedSandbox();
+  const idle: number[] = [];
+  const server = { timeout: (_req: Request, s: number) => { idle.push(s); } };
+  const held = app.request(`/v1/sandboxes/${sbx}/volumes/%2Fdata/commit`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ wait: true }),
+  }, server);
+  let cmd: string | undefined;
+  for (let i = 0; i < 100 && !cmd; i++) {
+    cmd = (await commitCommands(sbx))[0]?.id;
+    if (!cmd) await Bun.sleep(20);
+  }
+  await Bun.sleep(200);
+  expect(idle[0]).toBeGreaterThan(60);
+  expect(idle[0]).toBeLessThanOrEqual(255);
+  await finish(cmd!, 'done', {});
+  const r = await held;
+  expect(r.status).toBe(200);
+  expect((await r.json() as any).outcome).toBe('noop');
+}, 90_000);
+
 dbTest('a poll names only a commit of this mount', async () => {
   const sbx = await mountedSandbox();
   const r = await commit(sbx, { command_id: 'cmd_nope' }, ASYNC);

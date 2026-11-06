@@ -1744,7 +1744,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {
     '200': ref('CommitResult'),
-    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others get the retryable 503 commit_failed.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
+    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 240 s, then get the retryable 503 commit_failed (with command_id).', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
     '409': ref('ApiError'), '503': ref('ApiError'),
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': {

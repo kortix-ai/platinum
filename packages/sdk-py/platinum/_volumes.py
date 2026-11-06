@@ -762,9 +762,11 @@ class Volume(_VolumeBase):
     def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
         """Commit every read/write mount of this volume in a running sandbox (or
         only ``mount_id``) and wait for the merges. ``commit_id`` in the answer is
-        the head that holds them all: a reader passes it to :meth:`wait_for`."""
+        the head that holds them all: a reader passes it to :meth:`wait_for`. The
+        server holds the request up to 240 s for a long save, then answers a
+        retryable ``commit_failed``."""
         body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
-        r = self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+        r = self._c.request("POST", f"{self._base}/commit", json=body, timeout=260.0)
         if r.get("head_commit_id"):
             self._data["head_commit_id"] = r["head_commit_id"]
         return dict(r)
@@ -1437,7 +1439,7 @@ class AsyncVolume(_VolumeBase):
 
     async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
-        r = await self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+        r = await self._c.request("POST", f"{self._base}/commit", json=body, timeout=260.0)
         if r.get("head_commit_id"):
             self._data["head_commit_id"] = r["head_commit_id"]
         return dict(r)

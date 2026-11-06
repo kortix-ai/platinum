@@ -1058,9 +1058,11 @@ export class Volume {
   // ── publish and wait (handoffs between sandboxes) ──
   /** Commit every read/write mount of this volume in a running sandbox (or
    *  only `mountId`) and wait for the merges. `commit_id` is the head that
-   *  holds them all: a reader passes it to `waitFor`. */
+   *  holds them all: a reader passes it to `waitFor`. The server holds the
+   *  request up to 240 s for a long save, then answers a retryable
+   *  `commit_failed`. */
   async commit(opts?: { mountId?: string }): Promise<VolumePublish> {
-    const r = await this.client.request<VolumePublish>('POST', `${this.base}/commit`, opts?.mountId ? { mount_id: opts.mountId } : {}, { timeoutMs: 70_000 });
+    const r = await this.client.request<VolumePublish>('POST', `${this.base}/commit`, opts?.mountId ? { mount_id: opts.mountId } : {}, { timeoutMs: 260_000 });
     return this.sawHead(r);
   }
 
