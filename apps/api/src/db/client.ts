@@ -3,7 +3,7 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
+import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, PREWARM_READ_DB_MAX, publishRequestPoolMax, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
@@ -146,10 +146,11 @@ const _limit = await probeServerConnLimit();
 const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 // Account for the independently cancellable request-meter connection, the
 // block sweep's own client (vol/gc.ts), the status page's (status.ts), the
-// billing sampler's read client (billing.ts) and the admin panel's analytics
-// client (adminReadDb.ts) without changing the configured capacity of other
+// billing sampler's read client (billing.ts), the admin panel's analytics
+// client (adminReadDb.ts) and the template prewarm pass's read client
+// (templatePrewarmReadDb.ts) without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX;
+const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX;
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -200,7 +201,7 @@ if (_limit) {
   });
   if (pooled) {
     console.log(
-      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin kept: connected via a TRANSACTION POOLER ` +
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm kept: connected via a TRANSACTION POOLER ` +
       `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
       `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
       `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
@@ -217,7 +218,7 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin of ${_limit.usable} usable ` +
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm of ${_limit.usable} usable ` +
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
@@ -448,7 +449,7 @@ async function assertPoolFitsServer(): Promise<void> {
     if (ours > budget) {
       console.error(
         `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
-        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX}) but the server allows ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX} + prewarm-read=${PREWARM_READ_DB_MAX}) but the server allows ` +
         `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
         `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
         `"cannot execute INSERT in a read-only transaction" on every write — not as ` +

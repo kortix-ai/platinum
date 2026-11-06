@@ -25,6 +25,7 @@
 //   - the host runs it under heavyOp, so a booting guest always wins the disk
 
 import { db } from './db/client';
+import { prewarmReadDb } from './templatePrewarmReadDb';
 import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { hosts, templates, sandboxes, hostCommands } from './db/schema';
@@ -449,7 +450,7 @@ export async function prewarmTemplates(): Promise<void> {
   // full query returns the same rows. The dir/keep-set and unknown-op guards
   // below are unchanged in meaning; only the evaluation order moved.
   const residency = residencySql(sql`t`);
-  const missing = (await db.execute(sql`
+  const missing = (await prewarmReadDb().execute(sql`
     WITH ready_hosts AS MATERIALIZED (
       SELECT h.id, h.metadata, h.guest_kernel, h.pool
         FROM ${hosts} h

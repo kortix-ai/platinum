@@ -59,6 +59,13 @@ export const BILLING_READ_DB_MAX = 2;
  */
 export const ADMIN_READ_DB_MAX = 1;
 
+/**
+ * Connections of the template prewarm pass's read client (templatePrewarmReadDb.ts):
+ * its selector runs there, never on the request pool. One: the pass runs one
+ * selector at a time. Counted in the server budget like the others.
+ */
+export const PREWARM_READ_DB_MAX = 1;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;
