@@ -3265,28 +3265,102 @@ func (m *Mount) sweepJobs(ctx context.Context) int {
 	}
 	n := 0
 	for _, j := range m.pendingJobs() {
+		if m.d.handoff.Load() || m.stopping() {
+			return n
+		}
 		hr, err := cp.AwaitHead(ctx, m.st.MountID, j.JobID, 0)
 		switch {
 		case err != nil && ctx.Err() != nil:
 			return n
 		case err != nil:
-			if st := httpStatus(err); st == 404 || st == 403 {
+			// Not known (yet): a job only just queued may not be readable
+			// where this read landed. Only an older one is taken as gone.
+			if st := httpStatus(err); (st == 404 || st == 403) && jobOlderThan(j.JobID, jobUnknownAfter) {
 				m.dropJob(j.JobID)
 				n++
 			}
 		case hr.JobState == "done":
 			m.dropJob(j.JobID)
 			n++
-		case hr.JobState == "failed" && hr.JobSuperseded:
+		case hr.JobState == "failed" && hr.JobGivenUp:
 			why := hr.JobError
 			if why == "" {
 				why = "merge failed"
 			}
 			_ = m.abandonJobQuietly(j, why+"; the control plane gave the merge up")
 			n++
+		case hr.JobState == "failed" && hr.JobSupersededBy != nil:
+			m.adoptResubmission(j, *hr.JobSupersededBy)
+			n++
 		}
 	}
 	return n
+}
+
+// jobUnknownAfter is how old a job must be before sweepJobs takes the
+// control plane not knowing it as the job being gone.
+const jobUnknownAfter = time.Minute
+
+// jobOlderThan reports whether job id (prefix_<ulid>) was minted more than
+// d ago. An id whose time cannot be read is not.
+func jobOlderThan(id string, d time.Duration) bool {
+	_, u, ok := strings.Cut(id, "_")
+	if !ok || len(u) != 26 {
+		return false
+	}
+	var ms uint64
+	for _, ch := range strings.ToUpper(u[:10]) {
+		i := strings.IndexRune(crockford, ch)
+		if i < 0 {
+			return false
+		}
+		ms = ms<<5 | uint64(i)
+	}
+	return time.Since(time.UnixMilli(int64(ms))) > d
+}
+
+// stopping reports whether the commit loop was told to stop.
+func (m *Mount) stopping() bool {
+	select {
+	case <-m.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// adoptResubmission takes up a resubmission of failed that the mount made
+// but never heard the answer to (the control plane says by carries its
+// changes): by's job replaces failed's, and when the mount's base is still
+// the image it resubmitted, by is its base, as resubmit records it.
+func (m *Mount) adoptResubmission(failed pendingJob, by SupersededBy) {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	kept := m.st.PendingJobs[:0]
+	have := false
+	for _, j := range m.st.PendingJobs {
+		if j.JobID == by.JobID {
+			have = true
+		}
+		if j.JobID != failed.JobID {
+			kept = append(kept, j)
+		}
+	}
+	m.st.PendingJobs = kept
+	if by.ImageSha != "" && by.ImageSha == m.st.BaseRef.ImageSha && m.st.BaseRef.SubPath == "" && holdsCommit(by.CommitID, m.st.BaseRef.CommitID) {
+		m.st.BaseCommitID = by.CommitID
+		m.st.BaseRef.CommitID = by.CommitID
+		m.st.LastCommitID = by.CommitID
+	}
+	if by.JobID != "" && !have {
+		origin := failed.Origin
+		if origin == "" {
+			origin = failed.CommitID
+		}
+		m.st.PendingJobs = append([]pendingJob{{JobID: by.JobID, CommitID: by.CommitID, BaseID: failed.BaseID, Resubmits: failed.Resubmits + 1, Origin: origin}}, m.st.PendingJobs...)
+	}
+	_ = m.saveStateLocked()
+	log.Printf("[vold] %s merge job %s was resubmitted as %s (job %q); following that", m.key(), failed.JobID, by.CommitID, by.JobID)
 }
 
 func (m *Mount) dropJob(jobID string) {
@@ -3381,10 +3455,21 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 			if why == "" {
 				why = "merge failed"
 			}
-			if hr.JobSuperseded {
+			if hr.JobGivenUp {
 				// Given up on the control plane: a resubmission would land
 				// what an operator abandoned (or blocks that are gone).
 				_ = m.abandonJobQuietly(j, why+"; the control plane gave the merge up")
+				continue
+			}
+			if by := hr.JobSupersededBy; by != nil {
+				// Already resubmitted (the answer was lost): follow that.
+				m.adoptResubmission(j, *by)
+				if mine != nil && by.JobID != "" {
+					mine[by.JobID] = true
+				}
+				if res.MergeJobID == j.JobID {
+					res.MergeJobID = by.JobID
+				}
 				continue
 			}
 			if mine != nil {

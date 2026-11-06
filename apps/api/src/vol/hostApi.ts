@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
-import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMergeJobs, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
 import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
@@ -284,6 +284,37 @@ async function replicaReportMount(hostId: string, replicaId: string, b: z.infer<
   return ok({});
 }
 
+/**
+ * What became of a failed merge job marked superseded, for the host that
+ * follows it. superseded_at is set for two different things:
+ *  - a resubmission: the mount committed the same changes again on the
+ *    failed commit's base (commits.ts, contract section 18). The host is
+ *    told the commit (and its job, '' when it landed at once) that carries
+ *    them, and follows that: a resubmission whose answer it lost is still
+ *    on the host's list as the failed job, and dropping it there would
+ *    leave the new job, if it too parks, with nobody to resubmit it.
+ *  - a give-up: an operator abandoned it (abandonFailedMergeJob), the
+ *    fast-acked blocks it needed were lost (fastack.ts), or its volume was
+ *    deleted (gc.ts). Never retried: jobGivenUp, and the host drops it.
+ * Anything else is answered as a plain failed job (the host resubmits it).
+ */
+async function supersededJobAnswer(job: typeof volumeMergeJobs.$inferSelect, side: { id: string; mountId: string | null; baseId: string | null } | null): Promise<Record<string, unknown>> {
+  if (side?.mountId && side.baseId) {
+    // Commit ids are ULIDs: the resubmission was made after the side commit.
+    const [next] = await db.execute(sql`
+      SELECT c.id, c.image_sha, j.id AS job_id FROM volume_commits c
+        LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id
+       WHERE c.volume_id = ${job.volumeId} AND c.mount_id = ${side.mountId} AND c.base_id = ${side.baseId} AND c.id > ${side.id}
+       ORDER BY c.id ASC LIMIT 1`) as any[];
+    if (next) return { jobSupersededBy: { jobId: next.job_id ?? '', commitId: next.id, imageSha: next.image_sha ?? '' } };
+  }
+  const err = job.error ?? '';
+  if (err.includes('; abandoned: ') || err.startsWith('fast-acked blocks lost')) return { jobGivenUp: true };
+  const [vol] = await db.select({ deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, job.volumeId)).limit(1);
+  if (!vol || vol.deletedAt) return { jobGivenUp: true };
+  return {};
+}
+
 /** hostMountHead for a replica: a whole-volume writer at the head, never pinned. */
 async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
   const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -303,9 +334,7 @@ async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob
     else {
       out.jobState = st.state;
       if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
-      // Given up (abandonFailedMergeJob, a fast-ack loss): never retried, so
-      // the host stops following it rather than resubmit it.
-      if (st.state === 'failed' && st.job.supersededAt) out.jobSuperseded = true;
+      if (st.state === 'failed' && st.job.supersededAt) Object.assign(out, await supersededJobAnswer(st.job, side));
       if (st.state === 'done') {
         const done = await commitById(st.job.sideCommitId);
         const { overwritten, skipped } = splitOverwritten(done?.overwritten);
@@ -1016,9 +1045,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
         // A parked job: vold treats the epoch as not on the head, reports the
         // mount unflushed, and resubmits it (contract section 17).
         if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
-        // Given up (abandonFailedMergeJob, a fast-ack loss): never retried, so
-        // vold stops following it rather than resubmit it.
-        if (st.state === 'failed' && st.job.supersededAt) out.jobSuperseded = true;
+        if (st.state === 'failed' && st.job.supersededAt) Object.assign(out, await supersededJobAnswer(st.job, side));
         if (st.state === 'done') {
           const side = await commitById(st.job.sideCommitId);
           const { overwritten, skipped } = splitOverwritten(side?.overwritten);
