@@ -275,25 +275,35 @@ export async function billingAudit(row: {
  * invisible in the panel. Anything that learns a refund's terminal status now
  * reports it back here, whichever path got there first.
  *
- * Keyed on stripe_refund_id, so it is a no-op for refunds issued outside this
- * panel (dashboard refunds have no request row) and for a row that never reached
- * Stripe. Never throws: a bookkeeping update must not turn a settled refund into
- * a Stripe retry.
+ * Keyed on stripe_refund_id, OR on the request id the panel stamps on the
+ * refund's metadata (`platinum_request_id`). The second key closes the race
+ * where Stripe's webhook beats the panel's own write of stripe_refund_id: the
+ * row is found by its request id, adopts the refund id, and settles. Without it
+ * the webhook matched nothing and a slow-rail refund read 'pending' forever.
+ * A no-op for refunds issued outside this panel (dashboard refunds have no
+ * request row). Never throws: a bookkeeping update must not turn a settled
+ * refund into a Stripe retry.
  */
 export async function markRefundRequestState(
   stripeRefundId: string,
   state: 'succeeded' | 'failed' | 'pending',
   failure?: { code?: string | null; message?: string | null },
+  requestId?: string | null,
 ): Promise<void> {
   if (!stripeRefundId) return;
+  const byRequest = typeof requestId === 'string' && requestId.startsWith('rr_') ? requestId : null;
   try {
     await db.execute(sql`
       UPDATE billing_refund_requests
          SET state = ${state},
+             stripe_refund_id = COALESCE(stripe_refund_id, ${stripeRefundId}),
              failure_code    = ${failure?.code ?? null},
              failure_message = ${failure?.message ? String(failure.message).slice(0, 1000) : null},
              updated_at = now()
-       WHERE stripe_refund_id = ${stripeRefundId}
+       WHERE (stripe_refund_id = ${stripeRefundId}
+              -- A row found by its request id adopts this refund only while it
+              -- has none of its own: never re-point a row at a different refund.
+              OR (${byRequest}::text IS NOT NULL AND id = ${byRequest} AND stripe_refund_id IS NULL))
          -- Never drag a row BACKWARDS out of a terminal state. Stripe can
          -- redeliver an older event after a newer one, and a redelivered
          -- 'pending' must not un-settle a refund we already recorded as done.

@@ -411,7 +411,7 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
       await markRefundRequestState(refundId, 'failed', {
         code: typeof refund.status === 'string' ? refund.status : null,
         message: typeof refund.failure_reason === 'string' ? refund.failure_reason : null,
-      });
+      }, refund.metadata?.platinum_request_id);
       // The money never reached the customer, so a clawback taken while the
       // refund read 'succeeded' has to be given back.
       await reverseFailedRefundClawback(refundId, refund, event);
@@ -578,7 +578,7 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
   // issued from the admin panel, close its request row out — this is the ONLY
   // path that runs for a refund created 'pending' on a slow rail and settled by
   // Stripe hours later, so without it that row reads 'pending' forever.
-  await markRefundRequestState(refundId, 'succeeded');
+  await markRefundRequestState(refundId, 'succeeded', undefined, refund.metadata?.platinum_request_id);
 
   console.log(
     `[refunds] ${event.type} ${refundId} org=${res.orgId} −${clawback}µ$ (cash ${refund.amount}¢) ` +

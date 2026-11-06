@@ -3664,6 +3664,9 @@ export const topupAttempts = pgTable('topup_attempts', {
 }, (t) => ({
   orgTimeIdx: index('topup_attempts_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
   stateIdx:   index('topup_attempts_state_idx').on(t.state),
+  // The set AttemptState names (autoTopup.ts). Added NOT VALID (migration 0175).
+  stateCk:    check('topup_attempts_state_ck',
+    sql`${t.state} in ('pending', 'processing', 'succeeded', 'failed', 'requires_action', 'canceled')`),
 }));
 
 // ── Stripe invoices (the customer's paperwork) ────────────────────────────
@@ -3721,6 +3724,9 @@ export const billingInvoices = pgTable('billing_invoices', {
   orgTimeIdx: index('billing_invoices_org_time_idx').on(t.orgId, t.issuedAt.desc().nullsFirst()),
   orderIdx:   index('billing_invoices_order_idx').on(t.orderId),
   attemptIdx: index('billing_invoices_attempt_idx').on(t.topupAttemptId),
+  // The set InvoiceStatus names (billingInvoices.ts). Added NOT VALID (migration 0175).
+  statusCk:   check('billing_invoices_status_ck',
+    sql`${t.status} in ('draft', 'open', 'paid', 'void', 'uncollectible')`),
 }));
 
 // ── Operator-issued refunds ───────────────────────────────────────────────
@@ -3776,6 +3782,8 @@ export const billingRefundRequests = pgTable('billing_refund_requests', {
 }, (t) => ({
   orgTimeIdx: index('billing_refund_requests_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
   piIdx:      index('billing_refund_requests_pi_idx').on(t.paymentIntentId),
+  // The states payments.ts and markRefundRequestState write. Added NOT VALID (migration 0175).
+  stateCk:    check('billing_refund_requests_state_ck', sql`${t.state} in ('pending', 'succeeded', 'failed')`),
 }));
 
 // ── Fenced per-sandbox metering watermark ─────────────────────────────────

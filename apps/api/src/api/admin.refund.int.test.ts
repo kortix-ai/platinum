@@ -51,6 +51,9 @@ const stripeState = {
   // Set to simulate Stripe being unreadable during a resume: the code must
   // REFUSE to re-drive rather than risk a duplicate refund.
   listThrows: null as null | string,
+  // Runs after Stripe has created the refund and before the response reaches
+  // us: where a webhook that outruns the create response is modelled.
+  onCreate: null as null | ((refund: any) => Promise<void>),
 };
 
 let refundSeq = 0;
@@ -115,6 +118,7 @@ mock.module('../stripe', () => ({
         held.push(refund);
         stripeState.byPi.set(params.payment_intent, held);
         stripeState.amountRefunded += params.amount;
+        if (stripeState.onCreate) await stripeState.onCreate(refund);
         return refund;
       },
     },
@@ -167,6 +171,7 @@ beforeEach(() => {
   stripeState.byKey.clear();
   stripeState.byPi.clear();
   stripeState.listThrows = null;
+  stripeState.onCreate = null;
 });
 
 /** An org holding one $500 purchase that granted $600 of credit. */
@@ -496,6 +501,26 @@ dbTest('a settled webhook closes out a request row left PENDING on a slow rail',
     data: { object: { ...stripeState.byKey.get(`refund:${pi}:slowrail-1`), status: 'succeeded' } },
   });
   expect((await requests(pi))[0].state).toBe('succeeded');
+  expect(await balance(org)).toBe(600_000_000 - 120_000_000);
+});
+
+dbTest('a settle webhook that beats the create response still closes the request row', async () => {
+  const { org, pi } = await seedPurchase();
+  stripeState.refundStatus = 'pending';
+  const { handleRefund } = await import('../refunds');
+  // The refund settles at Stripe and its webhook lands while our create call is
+  // still in flight, so the row has no stripe_refund_id yet.
+  stripeState.onCreate = async (refund: any) => {
+    await handleRefund({ id: 'evt_early', type: 'refund.updated', data: { object: { ...refund, status: 'succeeded' } } });
+  };
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'webhook first', idempotency_key: 'early-1' });
+  expect(r.status).toBe(200);
+  const [row] = await requests(pi);
+  // Found by platinum_request_id, and the create response's 'pending' did not
+  // un-settle it afterwards.
+  expect(row.state).toBe('succeeded');
+  expect(row.stripe_refund_id).toBe(stripeState.byKey.get(`refund:${pi}:early-1`).id);
   expect(await balance(org)).toBe(600_000_000 - 120_000_000);
 });
 

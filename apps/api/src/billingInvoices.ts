@@ -260,6 +260,11 @@ export async function upsertInvoice(
                             WHEN billing_invoices.status IN ('paid', 'void') THEN billing_invoices.status
                             WHEN billing_invoices.status = 'uncollectible' AND EXCLUDED.status <> 'paid'
                               THEN billing_invoices.status
+                            -- A finalized invoice never goes back to draft: a late
+                            -- invoice.created landing after invoice.finalized
+                            -- used to turn an open invoice into a draft.
+                            WHEN billing_invoices.status = 'open' AND EXCLUDED.status = 'draft'
+                              THEN billing_invoices.status
                             ELSE EXCLUDED.status
                           END,
       -- A settled invoice's amount is what was paid; a stale event must not
