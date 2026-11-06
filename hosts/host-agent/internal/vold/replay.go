@@ -137,6 +137,12 @@ func (m *Mount) pruneSealedChains() {
 			done[c.Gen] = true
 		}
 		m.stMu.Lock()
+		defer m.stMu.Unlock()
+		if m.gone.Load() {
+			// Retired meanwhile: its directory was moved away, and a later
+			// mount of the generation may already hold the path.
+			return
+		}
 		kept := m.st.SealedChains[:0]
 		for _, c := range m.st.SealedChains {
 			if !done[c.Gen] {
@@ -148,7 +154,6 @@ func (m *Mount) pruneSealedChains() {
 		}
 		m.st.SealedChains = kept
 		_ = m.saveStateLocked()
-		m.stMu.Unlock()
 	}()
 }
 
