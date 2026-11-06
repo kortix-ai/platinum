@@ -6,6 +6,7 @@
 // every 60s into status_samples; 90-day uptime is check-based and accrues from
 // launch (we never backfill uptime we didn't measure).
 
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
@@ -361,15 +362,55 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
 // once by another full read of host_commands. That kept the database's disk
 // busy and made every request's cold read slower.
 const PERF_CACHE_MS = 10 * 60_000;
-export function staleWhileRevalidate<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
+
+// The last good result of each section is kept on disk, so the colour a
+// blue-green swap starts serves it from its first request. Prod 2026-11-06: the
+// new colour's first performance read hit the 30 s statement_timeout on a slow
+// database, the once-per-10-minutes rule then held the next read back, and
+// /status.json served `performance: null` until that read landed. The deploy's
+// smoke failed on it with both control planes already live, which stopped the
+// host roll. A section older than this is not served.
+export const STATUS_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
+
+/** Where a section's last good result is kept: $STATE_DIRECTORY/status-<name>.json, else nowhere. */
+export function statusSnapshotPath(name: string, env: Record<string, string | undefined> = process.env): string | null {
+  const dir = env.STATE_DIRECTORY?.split(':')[0]?.trim();
+  return dir ? `${dir.replace(/\/+$/, '')}/status-${name}.json` : null;
+}
+
+function readStatusSnapshot<T>(path: string | null): { data: T } | null {
+  if (!path) return null;
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    const age = Date.now() - saved?.at;
+    return saved?.data != null && age >= 0 && age <= STATUS_SNAPSHOT_MAX_AGE_MS ? { data: saved.data } : null;
+  } catch { return null; }
+}
+
+function writeStatusSnapshot(path: string | null, data: unknown): void {
+  if (!path) return;
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ at: Date.now(), data }));
+    renameSync(tmp, path);
+  } catch (e: any) { console.warn(`[status] snapshot ${path} not written: ${e?.message ?? e}`); }
+}
+
+export function staleWhileRevalidate<T>(
+  name: string,
+  load: () => Promise<T>,
+  snapshotPath: string | null = statusSnapshotPath(name),
+): () => Promise<T | null> {
   let last: { data: T } | null = null;
+  let seeded = false;
   let inflight: Promise<void> | null = null;
   let startedAt = -Infinity;
   return async () => {
+    if (!seeded) { seeded = true; last = readStatusSnapshot<T>(snapshotPath); }
     if (!inflight && Date.now() - startedAt > PERF_CACHE_MS) {
       startedAt = Date.now();
       inflight = load()
-        .then((data) => { last = { data }; })
+        .then((data) => { last = { data }; writeStatusSnapshot(snapshotPath, data); })
         .catch((e: any) => console.warn(`[status] ${name} err: ${e?.message ?? e}`))
         .finally(() => { inflight = null; });
     }
