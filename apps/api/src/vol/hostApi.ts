@@ -312,7 +312,7 @@ async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob
     }
   }
   if (q.settled === '1' || q.settled === 'true') {
-    const settled = await waitUntil(headKey(r.volumeId), waitMs, async () => ((await mountMergePending(replicaId)) ? null : true));
+    const settled = await waitUntil(headKey(r.volumeId), waitMs, async () => ((await mountMergePending(r.volumeId, replicaId)) ? null : true));
     if (!settled) out.unsettled = true;
   }
   const [vol] = await db.select().from(volumes).where(eq(volumes.id, r.volumeId)).limit(1);
@@ -958,11 +958,16 @@ export async function hostChunksStored(hostId: string, raw: unknown): Promise<Ho
  * mounts). With `afterJob`, first long-polls until that merge job leaves
  * pending and returns its outcome as a HostCommitResult.
  */
-/** A merge of this mount's own commits that has not landed on head yet. */
-async function mountMergePending(mountId: string): Promise<boolean> {
+/**
+ * A merge of this mount's own commits that has not landed on head yet.
+ * Scoped to the volume so it rides volume_merge_jobs_volume_pending_idx
+ * instead of walking every open merge job in the fleet (it is polled per
+ * long-poll tick).
+ */
+export async function mountMergePending(volumeId: string, mountId: string): Promise<boolean> {
   const rows = await db.execute(sql`
     SELECT 1 FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
-     WHERE c.mount_id = ${mountId} AND j.state IN ('pending', 'running') LIMIT 1
+     WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id = ${mountId} LIMIT 1
   `) as any[];
   return rows.length > 0;
 }
@@ -1027,7 +1032,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       // as deleted by head. Wait for the mount's own merges to land.
       // null keeps waiting: waitUntil returns any other value at once, so a
       // bare `false` for "still pending" ended the wait on its first read.
-      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true), HOST_HEAD_BACKSTOP_MS);
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(row.v.id, mountId)) ? null : true), HOST_HEAD_BACKSTOP_MS);
       if (!settled) out.unsettled = true;
     }
     if (row.m.pinnedCommitId) {

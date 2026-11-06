@@ -170,7 +170,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // residential proxy regardless of payment (residentialGrants.ts); a number there
 // would read as absent, so the operator who typed {"residentialProxy": 1} would
 // see the org still refused with no feedback.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy']);
+// cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -200,6 +201,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'scratchDisk',
   // PTXP (the Platinum Experience) for one org: flags.ptxp_enabled, ptxpEnabled().
   'ptxp',
+  // The `cell` runtime and Workers for one org: flags.cell_runtime_enabled, cellRuntimeEnabled().
+  'cell',
   // The residential proxy for one org before it has paid, or never: residentialProxyPaidFor().
   'residentialProxy',
 ]);
@@ -867,7 +870,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
   // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
-  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
+  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
   // does today -- no outbox row, no extra statement, no added failure mode.
@@ -2288,6 +2291,27 @@ export function ptxpEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.PTXP);
+}
+
+/**
+ * The `cell` runtime and Workers for an org: its explicit `cell` override, else
+ * flags.cell_runtime_enabled (default off). `true` enables one org while the
+ * flag is off; `false` disables one org while it is on. No admin bypass, like
+ * the create refusal this replaces. celld is not safe for hostile multi-tenant
+ * use (runtimes.ts), so every surface asks this one question: create, /v1/workers,
+ * worker storage, GET /v1/runtimes, the template list and the dashboard.
+ *
+ * Off stops new cells and hides Workers. It does not stop a cell that is already
+ * running, and nothing in an org's Worker folder is deleted.
+ */
+export function cellRuntimeEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { cell?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.cell; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CELL_RUNTIME);
 }
 
 /** A scratch disk's size bounds, GiB (docs/internal/ptxp-v2.md §3). */

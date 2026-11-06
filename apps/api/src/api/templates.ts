@@ -17,7 +17,8 @@ import {
 } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
-import { orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { cellRuntimeEnabled, orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { cellTemplateAllowlist } from '../cellStorage';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
@@ -750,7 +751,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
     // Deprecated rows are internal audit records, including soft-deleted templates.
     // Filter before pagination and reuse the predicate for the total count.
-    const visible = sqlExpr`${scope} AND state <> 'deprecated'`;
+    // A cell's global runner template is only listed to an org that has cells.
+    const runners = adminCrossOrg || cellRuntimeEnabled(auth.orgId)
+      ? sqlExpr`true`
+      : sqlExpr`NOT (org_id IS NULL AND name IN (${sqlExpr.join(cellTemplateAllowlist().map((n) => sqlExpr`${n}`), sqlExpr`, `)}))`;
+    const visible = sqlExpr`${scope} AND ${runners} AND state <> 'deprecated'`;
     const where = nameFilter ? sqlExpr`${visible} AND name = ${nameFilter}` : visible;
     // EXCLUDE the multi-KB build_logs blob from the list view. Each row was
     // shipping ~31 KiB of buildLogs that the dashboard's <Templates/> grid

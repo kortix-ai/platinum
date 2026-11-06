@@ -3933,6 +3933,25 @@ const OrgsView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
   const { data: regionData, err: regionErr } = useFetch('/internal/admin/regions.json', token, 0);
   const [busyOrgId, setBusyOrgId] = useState(null);
+  // Workers (the `cell` runtime) for one org: limits.org_overrides[org].cell.
+  const setWorkers = async (org, enabled) => {
+    if (!(await uiConfirm({
+      title: enabled ? 'Enable Workers?' : 'Disable Workers?',
+      subtitle: `${org.name || org.id} · ${org.id}`,
+      body: enabled
+        ? 'This org can deploy Workers and create cells. A cell runs on a host alongside its own org only, but celld is not built for hostile tenants: enable orgs you trust.'
+        : 'Workers disappear for this org: no new cells, /v1/workers answers 404 and its storage credentials stop working. Cells already running keep running, and nothing is deleted.',
+      confirmLabel: enabled ? 'Enable' : 'Disable',
+      tone: enabled ? 'success' : 'danger',
+    }))) return;
+    setBusyOrgId(org.id + ':workers');
+    try {
+      await patchOrgOverride(apiFetch, token, org.id, { set: { cell: enabled } });
+      await reload?.();
+    } catch (e) {
+      await uiAlert({ title: 'Workers change failed', subtitle: org.id, body: e.message, tone: 'danger' });
+    } finally { setBusyOrgId(null); }
+  };
   const setRegion = async (org, region, enabled) => {
     setBusyOrgId(org.id + ':region:' + region);
     try {
@@ -4046,7 +4065,7 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'access', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'workers', 'billable', 'access', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
@@ -4057,7 +4076,7 @@ const OrgsView = ({ token }) => {
            neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>regions</th><th>billable</th><th>access</th><th>purge</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>workers</th><th>regions</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -4073,6 +4092,14 @@ const OrgsView = ({ token }) => {
               disabled=${busyOrgId === o.id + ':gpu-enabled'}
               onClick=${() => toggle(o, 'gpu-enabled', !o.gpuEnabled)}
             >${busyOrgId === o.id + ':gpu-enabled' ? '…' : (o.gpuEnabled ? 'enabled · disable' : 'disabled · enable')}</button>
+          </td>
+          <td>
+            <button
+              class=${'badge ' + (o.cellRuntime ? 'b-run' : 'b-mut')}
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':workers' ? 0.5 : 1 }}
+              disabled=${!!busyOrgId} aria-pressed=${!!o.cellRuntime}
+              onClick=${() => setWorkers(o, !o.cellRuntime)}
+            >${busyOrgId === o.id + ':workers' ? '…' : (o.cellRuntime ? 'enabled · disable' : 'disabled · enable')}</button>
           </td>
           <td>
             <div class="flex flex-wrap gap-1" aria-label=${'Region access for ' + (o.name || o.id)}>

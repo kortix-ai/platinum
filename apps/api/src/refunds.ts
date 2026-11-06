@@ -58,6 +58,10 @@ import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 import { requestPoolMax } from './db/poolSize';
+import { captureMessage } from './observability';
+
+/** Stripe's ~72h redelivery ladder plus a day: past this a grant cannot arrive by itself. */
+const GRANT_PENDING_MAX_MS = 96 * 3600_000;
 
 /**
  * Thrown when a refund/dispute cannot be attributed to an org. The webhook lets
@@ -513,6 +517,9 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
         },
         status: 'error',
       });
+      // A HELD order (paid, never credited) refunded by an operator is resolved:
+      // the customer has their money back, so it stops reading as owed.
+      if (res.order?.state === 'held' && res.orderId) await markOrderState(res.orderId, 'refunded');
       return null;
     }
     if (clawback !== amountMicros) {
@@ -1103,7 +1110,24 @@ async function reverseFailedRefundClawback(refundId: string, refund: any, event:
  * an auto top-up whose charge exists but whose credit has not been applied.
  */
 async function grantPending(res: Resolution): Promise<string | null> {
-  if (res.order && (res.order.state === 'quoted' || res.order.state === 'paid')) return `order ${res.order.state}`;
+  if (res.order && (res.order.state === 'quoted' || res.order.state === 'paid')) {
+    // BOUNDED. A grant arrives by Stripe redelivering the checkout event, and
+    // Stripe stops after ~72h. An order still quoted/paid past that will never be
+    // granted by itself, so waiting on it only turned this refund or dispute into
+    // a retry loop that Stripe eventually dropped with no clawback recorded. Past
+    // the bound it is not pending: the clawback proceeds against what was
+    // actually granted, and an operator is paged about the order.
+    const since = res.order.updatedAt ? new Date(res.order.updatedAt).getTime() : Date.now();
+    if (Date.now() - since > GRANT_PENDING_MAX_MS) {
+      try {
+        captureMessage('[billing] an order stayed ungranted past the Stripe retry horizon', 'error', {
+          alertKey: 'billing.order_grant_never_landed', orgId: res.order.orgId, orderId: res.order.id, state: res.order.state,
+        });
+      } catch { /* alerting must not fail the clawback */ }
+      return null;
+    }
+    return `order ${res.order.state}`;
+  }
   if (!res.paymentIntentId) return null;
   const rows = await db.execute(sql`
     SELECT state FROM topup_attempts

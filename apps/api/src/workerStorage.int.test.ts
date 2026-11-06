@@ -28,6 +28,7 @@ const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
+const { patchOrgOverride } = await import('./config');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -52,12 +53,26 @@ beforeAll(async () => {
   pg = intPg();
   orgId = await makeOrg(pg);
   _setKeyStatusForTests(async (id) => id === 'key_live');
+  await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
 afterAll(async () => {
   if (!pg) return;
   if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
+});
+
+dbTest('a credential stops working the moment its org loses Workers', async () => {
+  const c = cred('shop');
+  await patchOrgOverride(orgId, { set: { cell: false } }, 'workerStorage.int');
+  try {
+    const r = await call(c, 'GET', '/shop/deploy/current.json');
+    expect(r.status).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  } finally {
+    await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
+  }
 });
 
 s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through the endpoint', async () => {

@@ -302,15 +302,3 @@ export PLATINUM_API_KEY=pt_live_…
 pt sandbox list --state running -o json | jq -r '.[].id'
 pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ```
-
-## Workers
-
-```
-pt worker deploy [dir] [--name <worker>] [--dry-run]
-pt worker credentials <name> [--ttl <seconds>] [--env]
-pt worker list · pt worker get <name> · pt worker activate <name> <version>
-```
-
-`deploy` runs stock `celld deploy` on `dir` (its `wrangler.json[c]`, unmodified) against the Worker's storage endpoint, with a short-lived credential for that one Worker in celld's environment — every binding celld supports deploys as it would to a self-hosted fleet, and running cells adopt the version within 30 s. It needs `celld` (0.6.2) and `esbuild` on `PATH`, or `PT_CELLD`. Without celld it uploads one built module through the API (`--bundle`, `--no-activate`), which carries Durable Objects, services and string vars only, and refuses a config declaring anything else by name.
-
-`credentials --env` prints `export AWS_…` lines and the celld flags, for `celld r2 …`, `celld cell list` and friends.
