@@ -22,7 +22,9 @@ permissions:
 jobs:
   promote:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
-    timeout-minutes: 40
+    # Two waits for the deploy (a test-only failure is retried once) and the steps around them,
+    # so a CI backlog cannot cancel this job after the branch moved (infra/test/promote-timeout.test.sh).
+    timeout-minutes: 250
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -104,13 +106,13 @@ jobs:
           # promoted-but-unverified, which is the state the operator must see.
           wait_run() {
             local status="" last="" attempt
-            for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+            for attempt in $(seq 1 480); do   # 480 x 15 s = 120 min: deploy-cp's own budget plus a queue for runners
               status="$(gh run view "$run_id" --json status --jq .status)"
               [ "$status" != "$last" ] && { echo "deploy staging run $run_id: $status"; last="$status"; }
               [ "$status" = completed ] && return 0
               sleep 15
             done
-            echo "::error::staging deploy run $run_id did not complete within 60 minutes (status=$status)"
+            echo "::error::staging deploy run $run_id did not complete within 120 minutes (status=$status)"
             exit 1
           }
           wait_run

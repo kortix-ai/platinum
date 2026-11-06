@@ -57,7 +57,9 @@ jobs:
   promote:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: Production
-    timeout-minutes: 40
+    # Two waits for the deploy (a test-only failure is retried once) and the steps around them,
+    # so a CI backlog cannot cancel this job after the branch moved (infra/test/promote-timeout.test.sh).
+    timeout-minutes: 250
     steps:
       - name: Require the prod workflow ref
         run: |
@@ -196,13 +198,13 @@ jobs:
           # promoted-but-unverified, which is the state the operator must see.
           wait_run() {
             local status="" last="" attempt
-            for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+            for attempt in $(seq 1 480); do   # 480 x 15 s = 120 min: deploy-cp's own budget plus a queue for runners
               status="$(gh run view "$run_id" --json status --jq .status)"
               [ "$status" != "$last" ] && { echo "deploy production run $run_id: $status"; last="$status"; }
               [ "$status" = completed ] && return 0
               sleep 15
             done
-            echo "::error::production deploy run $run_id did not complete within 60 minutes (status=$status)"
+            echo "::error::production deploy run $run_id did not complete within 120 minutes (status=$status)"
             exit 1
           }
           wait_run
