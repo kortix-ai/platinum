@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -442,31 +443,75 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		break
 	}
 
-	// The fetch outlives a cancelled first waiter, so others can still use it.
-	raw, err := fetch(context.WithoutCancel(ctx))
-	stored := false
-	if err == nil {
-		if len(raw) != BlockSize {
-			err = fmt.Errorf("block %s: %d bytes", sha, len(raw))
-		} else {
-			stored, err = l.insert(org, sha, raw)
+	// The fetch outlives a cancelled first waiter, so others can still use
+	// it; the waiter itself returns on its own deadline (a guest read's).
+	return detached(ctx, func() (raw []byte, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				raw, err = nil, fmt.Errorf("l1 fetch %s: panic: %v", sha, p)
+			}
+			if err == nil {
+				l.Fetches.Add(1)
+			}
+			c.err = err
+			l.mu.Lock()
+			delete(l.flight, key)
+			l.mu.Unlock()
+			close(c.done)
+		}()
+		raw, err = fetch(context.WithoutCancel(ctx))
+		if err != nil {
+			return nil, err
 		}
-	}
-	if err == nil {
-		l.Fetches.Add(1)
+		if len(raw) != BlockSize {
+			return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
+		}
+		stored, err := l.insert(org, sha, raw)
+		if err != nil {
+			return nil, err
+		}
 		if !stored {
 			c.raw = raw
 		}
+		return raw, nil
+	})
+}
+
+type giveUpKey struct{}
+
+// WithGiveUp marks ctx as a waiter that may give up on a fetch in flight (a
+// guest read on its deadline): it returns when ctx ends, and the fetch runs
+// on for the next reader.
+func WithGiveUp(ctx context.Context) context.Context {
+	return context.WithValue(ctx, giveUpKey{}, true)
+}
+
+// detached runs fn, which must run to its end whoever waits for it. A
+// caller marked WithGiveUp waits for it or for ctx, whichever ends first;
+// fn then runs on its own goroutine, where a memory fault is a panic as it
+// is on the caller's. Any other caller waits for fn as before: a prefetch
+// or a commit that is cancelled must not leave fetches running past its
+// owner.
+func detached(ctx context.Context, fn func() ([]byte, error)) ([]byte, error) {
+	if give, _ := ctx.Value(giveUpKey{}).(bool); !give || ctx.Done() == nil {
+		return fn()
 	}
-	c.err = err
-	l.mu.Lock()
-	delete(l.flight, key)
-	l.mu.Unlock()
-	close(c.done)
-	if err != nil {
-		return nil, err
+	type result struct {
+		raw []byte
+		err error
 	}
-	return raw, nil
+	ch := make(chan result, 1)
+	go func() {
+		debug.SetPanicOnFault(true)
+		raw, err := fn()
+		ch <- result{raw, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.raw, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // demandFetch is a guest read's fetch of a block a batch has claimed and has
@@ -509,11 +554,18 @@ func (l *L1) demandFetch(ctx context.Context, org, sha string, batch *l1Call, fe
 			return nil, ctx.Err()
 		}
 	}
-	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchFetchTimeout)
-	defer cancel()
-	raw, err := l.fetchInsert(fctx, org, sha, fetch)
-	d.raw, d.err = raw, err
-	close(d.done)
+	raw, err := detached(ctx, func() (raw []byte, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				raw, err = nil, fmt.Errorf("l1 fetch %s: panic: %v", sha, p)
+			}
+			d.raw, d.err = raw, err
+			close(d.done)
+		}()
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchFetchTimeout)
+		defer cancel()
+		return l.fetchInsert(fctx, org, sha, fetch)
+	})
 	if err != nil {
 		// The batch may still land it.
 		select {

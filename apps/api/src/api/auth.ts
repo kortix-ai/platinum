@@ -32,7 +32,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIpFromHeaders } from '../rateLimit';
 
@@ -227,13 +227,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // volV1 override) — gates the dashboard Volumes tab. The same predicate
       // every /v1/volumes route answers 404 behind.
       volV1Enabled: volV1Enabled(auth.orgId),
-      // The `cell` runtime (flags.cell_runtime_enabled) — gates the dashboard
-      // Workers tab. Read with the SAME cfgBool the create path refuses on
-      // (api/sandboxes.ts), so the tab and the 501 cannot disagree: before this,
-      // the tab rendered on every deployment while creating a cell answered
-      // runtime_not_enabled, which reads as a broken product rather than an
-      // unreleased one. No per-org override: the refusal has none either.
-      cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME),
+      // The `cell` runtime (flags.cell_runtime_enabled / the org's `cell`
+      // override) — gates the dashboard Workers tab. The SAME predicate the
+      // create path refuses on and /v1/workers answers 404 behind, so the tab
+      // and the API cannot disagree.
+      cellRuntimeEnabled: cellRuntimeEnabled(auth.orgId),
       // LLM inference proxy (flags.inference_enabled) — gates the dashboard
       // Inference tab. Same cfgBool the /v1/inference namespace 404s behind, so
       // the tab and the route cannot disagree.

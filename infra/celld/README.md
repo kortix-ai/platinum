@@ -98,7 +98,8 @@ per cell belongs in a separate Worker — a folder per session, deployed with it
 
 `flags.cell_runtime_enabled` defaults to **false**, and creating a
 `runtime: 'cell'` sandbox is refused with `501 runtime_not_enabled` until an
-operator turns it on for that environment.
+operator turns it on for that environment. One org: `limits.org_overrides[org].cell`
+(Admin → orgs · flags → workers) wins over the flag, in both directions.
 
 The default is the decision, not an oversight. `cell` is `status: 'available'`
 in the registry and every host with `PT_S3_*` advertises the `isolate` runner —
@@ -186,7 +187,8 @@ before going further; a host that does not advertise `isolate` will never be
 given a cell, and `DEFAULT_RUNNER_KINDS` is `['microvm']` so an un-rolled host
 correctly refuses.
 
-**4. Only now flip `flags.cell_runtime_enabled`,** for that environment alone.
+**4. Only now flip `flags.cell_runtime_enabled`,** for that environment alone, or
+enable one org with its `cell` override.
 
 **5. Verify, in this order.** Create one cell and check the agent logged
 `[cell-s3] gateway listening`; then create a SECOND cell in the same org on the

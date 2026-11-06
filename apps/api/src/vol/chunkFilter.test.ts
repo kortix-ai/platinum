@@ -1,9 +1,9 @@
 // The catalog's in-process filter of the table's shas (vol/chunkFilter.ts):
-// membership, merging, what a merge and a pass cost the event loop, passes
-// over a fake table, catch-up, rebuild, and its bounds.
+// no false negatives and its false positive rate, what a pass costs the event
+// loop, passes over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, FILTER_EARLY_PASSES, FILTER_REBUILD_MS, PrefixSet, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
+import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -43,73 +43,39 @@ async function longestBlock(run: () => Promise<void>): Promise<number> {
   return worst;
 }
 
-describe('PrefixSet', () => {
-  test('holds what was added, not what was removed, across merges, and counts exactly', () => {
-    const set = new PrefixSet(4);
-    const a = Array.from({ length: 2000 }, (_, i) => sha(`a${i}`));
-    for (const s of a.slice(0, 1000)) set.add(s);
-    expect(set.size).toBe(1000);
-    for (const s of a.slice(0, 1000)) expect(set.has(s)).toBe(true);
-    for (const s of a.slice(1000)) expect(set.has(s)).toBe(false);
-    // Adding twice is one entry; removing what is not there is nothing.
-    set.add(a[0]!);
-    set.remove(a[1500]!);
-    expect(set.size).toBe(1000);
-    for (const s of a.slice(0, 500)) set.remove(s);
-    expect(set.size).toBe(500);
-    for (const s of a.slice(0, 500)) expect(set.has(s)).toBe(false);
-    for (const s of a.slice(500, 1000)) expect(set.has(s)).toBe(true);
-    // Back again after a removal.
-    set.add(a[3]!);
-    expect(set.has(a[3]!)).toBe(true);
-    expect(set.size).toBe(501);
-    // Changes stay bounded per bucket: at most mergeAt - 1 in each of 256.
-    expect(set.unmerged).toBeLessThan(256 * 4);
+describe('ShaBloom', () => {
+  test('never answers no for a sha it was given, answers yes for ~0.8% of others at 10 bits, and takes 1.25 bytes an entry', () => {
+    const n = 1_000_000;
+    const f = ShaBloom.sized(n);
+    const held = Array.from({ length: n }, (_, i) => sha(`h${i}`));
+    for (const s of held) f.add(s);
+    expect(f.size).toBeGreaterThan(n * 0.995); // an add a filter already said yes to is not counted
+    for (const s of held) if (!f.has(s)) throw new Error(`false negative: ${s}`);
+    let yes = 0;
+    const probes = 200_000;
+    for (let i = 0; i < probes; i++) if (f.has(sha(`absent${i}`))) yes++;
+    expect(yes / probes).toBeGreaterThan(0.004);
+    expect(yes / probes).toBeLessThan(0.012);
+    expect(f.bytes / n).toBe(1.25);
+    // Prod 2026-11-06: 44 M rows across orgs fit FILTER_MAX_BYTES at full precision, with room for ~80 M.
+    expect(Math.floor((FILTER_MAX_BYTES * 8) / FILTER_BITS_PER_ENTRY)).toBeGreaterThan(80_000_000);
   });
 
-  test('matches a plain Set over random adds and removes, at the edges of the key space too', () => {
-    const set = new PrefixSet(8);
-    const model = new Set<string>();
-    const pool = [...Array.from({ length: 3000 }, (_, i) => sha(`r${i}`)), '0'.repeat(64), 'f'.repeat(64), `00${'f'.repeat(62)}`, `ff${'0'.repeat(62)}`];
-    let seed = 7;
-    const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; };
-    for (let i = 0; i < 40_000; i++) {
-      const s = pool[Math.floor(rnd() * pool.length)]!;
-      if (rnd() < 0.6) { set.add(s); model.add(key(s)); } else { set.remove(s); model.delete(key(s)); }
+  test('grown a layer at a time from its smallest size, or filled past its size, it still never answers no for a sha it was given', () => {
+    const grown = ShaBloom.sized(FILTER_MIN_CAP);
+    const over = ShaBloom.sized(1_000);
+    const held = Array.from({ length: 50_000 }, (_, i) => sha(`g${i}`));
+    for (const s of held) {
+      if (grown.add(s) && grown.filled) grown.grow(grown.cap);
+      over.add(s);
     }
-    expect(set.size).toBe(model.size);
-    for (const s of pool) expect(set.has(s)).toBe(model.has(key(s)));
-  });
-
-  test('at the entry bound (16M) a set takes 64 MB of arrays, and no add or remove holds the event loop for more than a few ms', () => {
-    const n = 16_000_000;
-    const buckets: Uint32Array[] = [];
-    let seed = 1;
-    for (let b = 0; b < 256; b++) {
-      const a = new Uint32Array(n / 256);
-      for (let i = 0; i < a.length; i++) { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; a[i] = seed; }
-      a.sort();
-      let k = 0;
-      for (let i = 0; i < a.length; i++) if (k === 0 || a[k - 1] !== a[i]) a[k++] = a[i]!;
-      buckets.push(a.slice(0, k));
-    }
-    const set = PrefixSet.of(buckets);
-    expect(set.size).toBeGreaterThan(n - 20_000);
-    expect(buckets.reduce((x, a) => x + a.byteLength, 0)).toBeLessThanOrEqual(64_000_000);
-    // 140k changes: every bucket merges (at 256 changes) a few hundred times.
-    const shas = Array.from({ length: 70_000 }, (_, i) => sha(`big${i}`));
-    let worst = 0;
-    for (const s of shas) { const t = performance.now(); set.add(s); worst = Math.max(worst, performance.now() - t); }
-    for (const s of shas) { const t = performance.now(); set.remove(s); worst = Math.max(worst, performance.now() - t); }
-    // One bucket's merge: a few ms on a workstation; a shared CI runner adds
-    // GC pauses. A merge of the whole set would take seconds.
-    expect(worst).toBeLessThan(100);
-    // A 4096-chunk claim's lookups.
-    const t0 = performance.now();
-    let hit = 0;
-    for (let i = 0; i < 4096; i++) if (set.has(sha(`probe${i}`))) hit++;
-    expect(performance.now() - t0).toBeLessThan(250);
-    expect(hit).toBeLessThan(5); // 40 bits: ~1 in 70k of absent shas collide at 16M
+    expect(grown.state.length).toBe(7); // 1k, 1k, 2k, ..., 32k
+    expect(grown.bytes / grown.size).toBeLessThan(2 * 1.25 + 0.1);
+    for (const s of held) if (!grown.has(s) || !over.has(s)) throw new Error(`false negative: ${s}`);
+    // 50x past its size the overfilled one says yes to almost everything: a lookup each, never a miss.
+    let yes = 0;
+    for (let i = 0; i < 1000; i++) if (over.has(sha(`n${i}`))) yes++;
+    expect(yes).toBeGreaterThan(900);
   });
 });
 
@@ -137,14 +103,15 @@ describe('ChunkFilters', () => {
     expect(f.probable('org_a', [sha('l0')])).toBeNull();
     const during = await Promise.all(Array.from({ length: 8 }, () => Promise.resolve(f.probable('org_a', [sha('l1')]))));
     expect(during.every((x) => x === null)).toBe(true);
-    // Recorded (and dropped) by this process while the pass reads: l7's row
-    // is read after its drop, as a statement that began before it would.
+    // Recorded by this process while the pass reads. A drop is not taken out
+    // (a Bloom filter cannot): l7 is a lookup that finds nothing until the
+    // next rebuild.
     f.stored('org_a', [sha('reported'), sha('l5')]);
     f.forgot('org_a', [sha('l7')]);
     open();
     await f.settled();
     const got = f.probable('org_a', [sha('l0'), sha('l5'), sha('l7'), sha('reported'), sha('nope')])!;
-    expect([...got].sort()).toEqual([sha('l0'), sha('l5'), sha('reported')].sort());
+    expect([...got].sort()).toEqual([sha('l0'), sha('l5'), sha('l7'), sha('reported')].sort());
     expect(t.scans.length).toBe(3);
   });
 
@@ -213,80 +180,47 @@ describe('ChunkFilters', () => {
     expect(f.probable('org_a', [sha('p3'), sha('p100'), sha('p101')])).toEqual(new Set([sha('p100'), sha('p101')]));
   });
 
-  test('the entry bound drops the least recently claimed org to a marker; an org past it alone stays unfiltered and is not read again', async () => {
-    const t = table();
-    for (let i = 0; i < 6; i++) t.insert('org_a', sha(`a${i}`));
-    for (let i = 0; i < 6; i++) t.insert('org_b', sha(`b${i}`));
-    for (let i = 0; i < 12; i++) t.insert('org_big', sha(`g${i}`));
-    const warn: string[] = [];
-    const f = new ChunkFilters(t.src, { maxEntries: 10, pauseMs: 0, passMinMs: 0, log: (m) => warn.push(m) });
+  test('past the byte bound a pass sizes every org at fewer bits and drops none; a filter that cannot grow fills past its size and still misses nothing', async () => {
+    const t = table(100);
+    const a = Array.from({ length: 3000 }, (_, i) => sha(`a${i}`));
+    const b = Array.from({ length: 3000 }, (_, i) => sha(`b${i}`));
+    for (const s of a) t.insert('org_a', s);
+    for (const s of b) t.insert('org_b', s);
+    let now = 0;
+    // 4 KB: 2 x 3000 entries at 10 bits would take 7.5 KB.
+    const f = new ChunkFilters(t.src, { maxBytes: 4096, pauseMs: 0, passMinMs: 0, now: () => now, log: () => {} });
     f.probable('org_a', []);
-    await f.settled();
     f.probable('org_b', []);
     await f.settled();
-    // The second pass read both (12 > 10): org_a, least recent, went off.
-    expect(f.state('org_a')).toBe('off');
-    expect(f.state('org_b')).toBe('ready');
-    expect(f.entries()).toBe(6);
+    expect([f.state('org_a'), f.state('org_b')]).toEqual(['ready', 'ready']);
+    expect(f.probable('org_a', a)!.size).toBe(a.length);
+    expect(f.probable('org_b', b)!.size).toBe(b.length);
+    // The rebuild knows both sizes: each gets its share of the bound at once.
+    now += FILTER_REBUILD_MS;
+    f.probable('org_a', []);
+    await f.settled();
+    expect(f.bytes()).toBeLessThanOrEqual(4096 + 16);
+    const more = Array.from({ length: 5000 }, (_, i) => sha(`more${i}`));
+    f.stored('org_a', more);
+    expect(f.bytes()).toBeLessThanOrEqual(4096 + 16);
+    expect(f.probable('org_a', [...a, ...more])!.size).toBe(a.length + more.length);
+    expect(f.probable('org_b', b)!.size).toBe(b.length);
+    let yes = 0;
+    for (let i = 0; i < 1000; i++) if (f.probable('org_b', [sha(`absent${i}`)])!.size) yes++;
+    expect(yes).toBeLessThan(1000); // fewer bits: more lookups, still not all
+  });
+
+  test('a pass sizes an org it has no filter for from the table\'s statistics: one layer, not one per doubling', async () => {
+    const t = table(1000);
+    const big = Array.from({ length: 40_000 }, (_, i) => sha(`big${i}`));
+    for (const s of big) t.insert('org_big', s);
+    const src: FilterSource = { ...t.src, sizes: async () => new Map([['org_big', 39_000]]) };
+    const f = new ChunkFilters(src, { pauseMs: 0, log: () => {} });
     f.probable('org_big', []);
     await f.settled();
-    expect(f.state('org_big')).toBe('off');
-    expect(f.probable('org_big', [sha('g0')])).toBeNull();
-    expect(warn.some((m) => m.includes('org_big'))).toBe(true);
-    // Passes after it leave it out, and later fits and evictions keep its marker.
-    f.stored('org_b', Array.from({ length: 5 }, (_, i) => sha(`more${i}`)));
-    expect(f.state('org_b')).toBe('off'); // pushed past the bound alone
-    expect(f.state('org_big')).toBe('off');
-    const seen = t.scans.length, passes = f.passes;
-    f.probable('org_c', []);
-    await f.settled();
-    expect(f.passes).toBe(passes + 1);
-    expect(f.state('org_c')).toBe('ready');
-    for (const s of t.scans.slice(seen)) expect(s.orgs).toEqual(['org_c']);
-    expect(f.probable('org_big', [sha('g0')])).toBeNull();
-    expect(f.state('org_big')).toBe('off');
-  });
-
-  test('a pass keeps what it gathers within the entry bound, dropping the least recently claimed orgs from it', async () => {
-    const t = table(100);
-    for (let i = 0; i < 8; i++) t.insert('old', sha(`old${i}`));
-    for (let i = 0; i < 8; i++) t.insert('new', sha(`new${i}`));
-    const f = new ChunkFilters(t.src, { maxEntries: 10, pauseMs: 0 });
-    const open = t.hold();
-    f.probable('old', []);
-    f.probable('new', []);
-    open();
-    await f.settled();
-    expect(f.state('old')).toBe('off');
-    expect(f.state('new')).toBe('ready');
-    expect(f.entries()).toBe(8);
-  });
-
-  test('an org a bound dropped is not read again until the next rebuild is due, so orgs that do not fit together do not make every claim a pass', async () => {
-    const t = table();
-    for (let i = 0; i < 6; i++) t.insert('org_a', sha(`a${i}`));
-    for (let i = 0; i < 6; i++) t.insert('org_b', sha(`b${i}`));
-    let now = 0;
-    const f = new ChunkFilters(t.src, { maxEntries: 10, pauseMs: 0, passMinMs: 0, rebuildMs: 1_000, catchupMs: 1e9, now: () => now });
-    f.probable('org_a', []);
-    await f.settled();
-    f.probable('org_b', []);
-    await f.settled();
-    expect(f.state('org_a')).toBe('off');
-    const passes = f.passes;
-    for (let i = 0; i < 3; i++) {
-      expect(f.probable('org_a', [sha('a0')])).toBeNull();
-      await f.settled();
-    }
-    expect(f.passes).toBe(passes);
-    expect(f.state('org_a')).toBe('off');
-    expect(f.state('org_b')).toBe('ready');
-    now = 1_000;
-    f.probable('org_a', []);
-    await f.settled();
-    expect(f.passes).toBe(passes + 1);
-    expect(f.state('org_a')).toBe('ready');
-    expect(f.state('org_b')).toBe('off');
+    expect(f.probable('org_big', big)!.size).toBe(big.length);
+    // ~1.25 x 39k entries at 10 bits; doubling from 1k would hold 64k.
+    expect(f.bytes()).toBeLessThan(39_000 * 1.25 * 1.25 + 64);
   });
 
   test('the org bound drops the least recently claimed org', async () => {
@@ -372,7 +306,7 @@ describe('ChunkFilters', () => {
     expect(['a', 'b', 'c', 'd'].map((o) => f.state(o))).toEqual(['ready', 'ready', 'ready', 'ready']);
   });
 
-  test('a pass of 2M rows never holds the event loop long, and reports during its sort are kept', async () => {
+  test('a pass of 2M rows never holds the event loop long, and reports during it are kept', async () => {
     const n = 2_000_000;
     const per = 30_000;
     // One statement's rows at a time, as the database hands them over.
@@ -391,13 +325,16 @@ describe('ChunkFilters', () => {
       await f.settled();
     });
     expect(f.state('big')).toBe('ready');
-    expect(f.entries()).toBeGreaterThan(n + late.length - 10); // 40 bits: a 2M set holds ~2 colliding pairs
+    // An add the filter already said yes to is not counted. Grown from its
+    // smallest size (no statistics here) through 12 layers, it says yes to ~8%.
+    expect(f.entries()).toBeGreaterThan((n + late.length) * 0.9);
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
-    // One statement's 30k rows, or one bucket's sort: about 50-100 ms on a workstation,
-    // up to ~170 ms on a shared CI runner. A pass that held the loop for its
-    // whole 2M rows would take seconds.
+    for (let i = 0; i < n; i += 997) expect(f.probable('big', [sha(`b${i}`)])!.size).toBe(1);
+    // One statement's 30k rows: tens of ms on a workstation, more on a shared
+    // CI runner. A pass that held the loop for its whole 2M rows would take
+    // seconds.
     expect(worst).toBeLessThan(500);
-  }, 60_000); // sorts 2M rows: CPU-bound, slow on a shared CI runner
+  }, 60_000); // hashes 2M rows: CPU-bound, slow on a shared CI runner
 });
 
 describe('ChunkFilters snapshots', () => {
@@ -490,39 +427,13 @@ describe('ChunkFilters snapshots', () => {
     now = MIN;
     expect((await restart({ ...good, pages: 999 })).passes).toBe(1);
     expect(warn.pop()).toContain('the table has 4');
-    const unsorted = good.orgs[0]!.buckets.map((b) => b.slice());
-    const b = unsorted.findIndex((x) => x.length >= 1);
-    unsorted[b] = Uint32Array.of(unsorted[b]![0]!, unsorted[b]![0]!);
-    expect((await restart({ ...good, orgs: [{ id: 'org_a', buckets: unsorted }] })).passes).toBe(1);
-    expect(warn.pop()).toContain('not sorted and unique');
-    expect((await restart({ ...good, orgs: [{ id: 'org_a', buckets: unsorted.slice(1) }] })).passes).toBe(1);
-    expect(warn.pop()).toContain('no full bucket list');
+    const layer = good.orgs[0]!.layers[0]!;
+    expect((await restart({ ...good, orgs: [{ id: 'org_a', layers: [{ ...layer, k: 0 }] }] })).passes).toBe(1);
+    expect(warn.pop()).toContain('layer out of range');
+    expect((await restart({ ...good, orgs: [{ id: 'org_a', layers: [] }] })).passes).toBe(1);
+    expect(warn.pop()).toContain('no layers');
     // And the good one still is.
     expect((await restart(good)).passes).toBe(0);
-  });
-
-  test('an org too large for a filter stays unfiltered after a restart, without a pass of its own', async () => {
-    const t = table(1);
-    for (let i = 0; i < 10; i++) t.insert('org_big', sha(`g${i}`));
-    t.insert('org_a', sha('small'));
-    let now = 0;
-    const { m, store } = memStore();
-    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, maxEntries: 5, now: () => now, store, log: () => {} };
-    const f1 = new ChunkFilters(t.src, opts);
-    // org_big first: the pass's trim drops the least recently claimed first.
-    f1.probable('org_big', []);
-    f1.probable('org_a', []);
-    await f1.settled();
-    expect(f1.state('org_big')).toBe('off');
-    expect(f1.state('org_a')).toBe('ready');
-    expect(m.snap!.large).toEqual(['org_big']);
-    now += 20 * MIN;
-    const f2 = new ChunkFilters(t.src, opts);
-    expect(f2.probable('org_big', [sha('g1')])).toBeNull();
-    await f2.settled();
-    expect(f2.state('org_big')).toBe('off');
-    expect(f2.probable('org_a', [sha('small')])!.size).toBe(1);
-    expect(f2.passes).toBe(0);
   });
 
   test('a store that fails costs only the snapshot', async () => {

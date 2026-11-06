@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -2056,7 +2056,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ORDER BY active DESC NULLS LAST, o.created_at DESC
         LIMIT 200
     `);
-    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id) })));
+    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id), cellRuntime: cellRuntimeEnabled(o.id) })));
   })
 
   // One org's volume limits: the tier's values, the org's own overrides, the

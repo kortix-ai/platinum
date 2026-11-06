@@ -581,11 +581,29 @@ type CommitResp struct {
 	CommandsFinished []string `json:"commandsFinished,omitempty"`
 }
 
+// SupersededBy is the resubmission that carries a superseded job's changes:
+// its commit, and its merge job ("" when it landed on head at once).
+type SupersededBy struct {
+	JobID    string `json:"jobId"`
+	CommitID string `json:"commitId"`
+	ImageSha string `json:"imageSha"`
+}
+
 type HeadResp struct {
 	Head      CommitRef     `json:"head"`
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
 	JobError  string        `json:"jobError,omitempty"`
+	// JobGivenUp: a failed job the control plane gave up (an operator
+	// abandoned it, the fast-acked blocks it needed were lost, or its volume
+	// was deleted). It is never retried and never lands: the mount stops
+	// following it.
+	JobGivenUp bool `json:"jobGivenUp,omitempty"`
+	// JobSupersededBy: a failed job a resubmission of the mount replaced
+	// (the same changes committed again on its base). The mount follows
+	// that commit's job instead; it is here when the answer to the
+	// resubmission never reached the mount.
+	JobSupersededBy *SupersededBy `json:"jobSupersededBy,omitempty"`
 	// Unsettled (settled heads only): a merge of the mount's own commits was
 	// still waiting when the wait ran out, so head may not contain them.
 	Unsettled bool `json:"unsettled,omitempty"`

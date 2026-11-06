@@ -1830,7 +1830,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
 }
 
 /** Running jobs whose command already ended without a hand-off, and FIFOs with nothing in flight. */
-async function reapMergeJobs(): Promise<void> {
+export async function reapMergeJobs(): Promise<void> {
   await reapDeadGatewayCommands();
   const orphaned = await db.selectDistinct({ commandId: volumeMergeJobs.commandId, status: hostCommands.status, err: hostCommands.errorMessage, result: hostCommands.result })
     .from(volumeMergeJobs).innerJoin(hostCommands, eq(hostCommands.id, volumeMergeJobs.commandId))
@@ -1839,16 +1839,49 @@ async function reapMergeJobs(): Promise<void> {
   for (const o of orphaned) {
     // The result carries the gateway's own verdict (failedJobId, retryable),
     // which outranks anything the error text seems to say.
-    await onMergeCommandFailed(o.commandId!, o.status === 'done' ? 'merge finished without a hand-off' : o.err, o.status === 'done' ? undefined : o.result);
+    try {
+      await onMergeCommandFailed(o.commandId!, o.status === 'done' ? 'merge finished without a hand-off' : o.err, o.status === 'done' ? undefined : o.result);
+    } catch (e: any) {
+      console.warn(`[vol] merge reaper: failing command ${o.commandId}: ${e?.message ?? e}`);
+    }
   }
+  const now = Date.now();
+  for (const [id, b] of reaperBackoff) if (b.until <= now - REAPER_BACKOFF_FORGET_MS) reaperBackoff.delete(id);
+  const skip = [...reaperBackoff].filter(([, b]) => b.until > now).map(([id]) => id);
+  // Oldest waiting job first, so a volume queued longest is never starved by
+  // newer ones; volumes whose dispatch keeps throwing sit out their backoff
+  // in SQL, so they cannot fill the batch either.
   const idle = await db.execute(sql`
-    SELECT DISTINCT j.volume_id FROM volume_merge_jobs j
+    SELECT j.volume_id FROM volume_merge_jobs j
      WHERE j.state = 'pending' AND (j.not_before IS NULL OR j.not_before <= now())
        AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs r WHERE r.volume_id = j.volume_id AND r.state = 'running')
-     LIMIT 200
+       ${skip.length ? sql`AND j.volume_id <> ALL(string_to_array(${skip.join(',')}::text, ','))` : sql``}
+     GROUP BY j.volume_id ORDER BY min(j.seq)
+     LIMIT ${REAPER_DISPATCH_MAX}
   `) as any[];
-  for (const r of idle) await dispatchMerge(r.volume_id);
+  for (const r of idle) {
+    // One volume that throws must not hold up every volume after it.
+    try {
+      await dispatchMerge(r.volume_id);
+      reaperBackoff.delete(r.volume_id);
+    } catch (e: any) {
+      const fails = (reaperBackoff.get(r.volume_id)?.fails ?? 0) + 1;
+      const delay = Math.min(REAPER_BACKOFF_MAX_MS, REAPER_BACKOFF_BASE_MS * 2 ** (fails - 1));
+      reaperBackoff.set(r.volume_id, { fails, until: Date.now() + delay });
+      console.warn(`[vol] merge reaper: dispatch of volume ${r.volume_id} failed (${fails} in a row, next try in ${Math.round(delay / 1000)}s): ${e?.message ?? e}`);
+    }
+  }
 }
+
+/** Volumes the merge reaper dispatches per tick. */
+const REAPER_DISPATCH_MAX = 200;
+/** A volume whose dispatch threw sits out this long, doubling per failure in a row, up to the max. */
+const REAPER_BACKOFF_BASE_MS = 30_000;
+const REAPER_BACKOFF_MAX_MS = 15 * 60_000;
+/** A backoff entry this long expired is dropped (its volume dispatched elsewhere, or gone). */
+const REAPER_BACKOFF_FORGET_MS = 60 * 60_000;
+/** The merge reaper's per-volume backoff after a dispatch that threw (in memory: a restart retries at once). */
+export const reaperBackoff = new Map<string, { fails: number; until: number }>();
 
 /** Every object store with a vol-capable host gets its empty images, so the first create does not 503. */
 async function bootstrapEmptyImages(): Promise<void> {
@@ -2405,8 +2438,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
     ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
     ...counter('aec_vol_mount_departing_refused_total', 'Of those, mounts refused (409 volume_flushing) because the writer\'s last data was still being saved at the wait bound', departingWaits.refused),
-    ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),
-    ...counter('aec_vol_mount_subimage_behind_total', 'New drive sub_path mounts that opened on an earlier head\'s image while the head\'s was derived; volume.sync catches them up (this process)', driveSubimageFallbacks.behind),
+    ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),    ...counter('aec_vol_mount_subimage_behind_total', 'New drive sub_path mounts that opened on an earlier head\'s image while the head\'s was derived; volume.sync catches them up (this process)', driveSubimageFallbacks.behind),
     ...counter('aec_vol_mount_subimage_waited_total', 'New drive sub_path mounts that waited for the head\'s image because no earlier one was there', driveSubimageFallbacks.waited),
     ...counter('aec_vol_mount_optional_held_total', 'Mounts marked required: false that a create or attach could not prepare and held instead of failing the request (this process)', optionalMountStats.held),
     ...counter('aec_vol_mount_optional_host_failed_total', 'Mounts marked required: false that a host could not attach and that were held for a retry (this process)', optionalMountStats.hostFailed),

@@ -891,6 +891,7 @@ export async function finalizeInterval(args: {
     await insertRows(tx, rows, endAt, sinks.rows);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
 
+    let closeKinds: string[] = [];
     if (accWrite) {
       // A terminal flush closes BOTH resources: after finalized_at is stamped no
       // further interval is ever billed for this sandbox, so a segment left open
@@ -958,11 +959,7 @@ export async function finalizeInterval(args: {
       //
       // Idempotent by construction: it closes only rows that are still open, so
       // when the planner already closed them this matches nothing.
-      const done = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
-      if (done.length > 0) {
-        await closeOpenSegments(tx, terminal ? 'delete' : 'stop',
-          { sandboxIds: [spec.sandboxId], kinds: done });
-      }
+      closeKinds = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
     }
 
     // WHAT THIS FLUSH OWES, handed over rather than written here. The period
@@ -993,7 +990,22 @@ export async function finalizeInterval(args: {
       ...(accWrite && spec.userId ? [{ key: `${key}#user`, kind: 'flush' as const, target: 'user' as const, orgId: spec.orgId, userId: spec.userId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, settles, metadata: meta }] : []),
       ...(enforced ? [{ key, kind: 'flush' as const, target: 'debit' as const, orgId: spec.orgId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, bumpDebited: accWrite, metadata: meta }] : []),
     ] : [];
-    const keys = await recordSettlementRows(tx, owedRows);
+    // The plan has landed. Its final close and the outbox inserts consume no
+    // answers from each other: send the close first, then the outbox behind it
+    // on this transaction's connection, instead of paying a round trip between
+    // them. Both helpers are joined before returning (and committing).
+    // On any failure join both, then prefer the close's error over an aborted
+    // outbox statement, so a caller's SAVEPOINT can roll the whole flush back.
+    const closing = closeKinds.length
+      ? closeOpenSegments(tx, terminal ? 'delete' : 'stop',
+        { sandboxIds: [spec.sandboxId], kinds: closeKinds })
+      : Promise.resolve(0);
+    const [closed, recorded] = await Promise.allSettled([
+      closing, recordSettlementRows(tx, owedRows),
+    ]);
+    if (closed.status === 'rejected') throw closed.reason;
+    if (recorded.status === 'rejected') throw recorded.reason;
+    const keys = recorded.value;
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros: 0, debited: false,

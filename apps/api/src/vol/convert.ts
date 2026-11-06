@@ -106,14 +106,23 @@ export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFing
  * holds it. Returns why it did not.
  */
 export async function flipVolumeFormat(volumeId: string, commitId: string): Promise<'flipped' | 'converted' | 'head_moved' | 'volume_mounted' | 'gone'> {
-  const rows = await db.execute(sql`
+  // Under the volume's mount lock, exclusive (rootVolume.ts assertSingleWriter,
+  // createMounts.ts take it shared or exclusive with the mount rows): a
+  // mount being created is either committed and seen below, or waits for the
+  // flip and mounts format 2. Without it a mount whose transaction had not
+  // committed was invisible to the NOT EXISTS, and went on reading and
+  // writing the volume as format 1 after the flip.
+  const rows = await db.transaction(async (tx: any) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${volumeId}`}))`);
+    return tx.execute(sql`
     UPDATE volumes SET vol_format = 2, updated_at = now()
      WHERE id = ${volumeId} AND deleted_at IS NULL AND COALESCE(vol_format, 1) = 1
        AND head_commit_id = ${commitId} AND durable_seq >= commit_seq
        AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND m.unmounted_at IS NULL)
        AND NOT EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = volumes.id AND r.closed_at IS NULL)
     RETURNING id
-  `) as Array<{ id: string }>;
+  `);
+  }) as Array<{ id: string }>;
   if (rows[0]) return 'flipped';
   const [v] = await db.execute(sql`SELECT vol_format, head_commit_id, deleted_at FROM volumes WHERE id = ${volumeId}`) as Array<{ vol_format: number | null; head_commit_id: string | null; deleted_at: unknown }>;
   if (!v || v.deleted_at) return 'gone';

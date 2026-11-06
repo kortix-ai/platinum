@@ -10,6 +10,7 @@ import { authenticateRequest } from '../auth';
 import { workersRoute } from '../api/workers';
 import { handleWorkerStorage } from '../api/workerStorage';
 import { s3Cfg } from '../s3';
+import { patchOrgOverride } from '../config';
 
 // Shared by the permanent integration regression and the finite standalone smoke.
 // No auth/status overrides: bearer minting, SigV4 and revocation all hit real DB.
@@ -67,6 +68,7 @@ export async function workerStorageLoadContract(receipt: (event: object) => void
   }
   try {
     orgs.push(await makeOrg(pg), await makeOrg(pg));
+    for (const o of orgs) await patchOrgOverride(o, { set: { cell: true } }, 'workerStorageLoad');
     const owner = await key(orgs[0]!);
     const janitor = await key(orgs[0]!);
     const outsider = await key(orgs[1]!);

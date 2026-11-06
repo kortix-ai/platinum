@@ -37,8 +37,9 @@ type Config struct {
 	// IndexCheckEvery: one drive merge in this many checks its indexes
 	// against full walks of their images (indexcheck.go); 0 is 32, below 0
 	// never. IndexCheckMaxEntries skips heads with more entries (0: 200k).
-	// The check reports (log line, merge stats) and never fails a merge
-	// unless IndexCheckEnforce is set.
+	// The check is an audit run after the merge, outside the volume's lock,
+	// that only logs; IndexCheckEnforce runs it inside the merge instead
+	// and fails a merge whose index differs.
 	IndexCheckEvery      int
 	IndexCheckMaxEntries int64
 	IndexCheckEnforce    bool
@@ -71,6 +72,8 @@ type Gateway struct {
 	// subDeltaCheckEvery overrides subDeltaCheckEvery (tests: 1 checks
 	// every delta derivation).
 	subDeltaCheckEvery int
+	// audits runs the sampled index checks of published merges.
+	audits indexAudits
 }
 
 // New builds a gateway.

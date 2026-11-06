@@ -6,7 +6,7 @@ first, which is rarely the same as the cause.
 
 **The runtime is OFF by default** (`flags.cell_runtime_enabled`). A create with
 `runtime: 'cell'` is refused `501 runtime_not_enabled` until it is turned on for
-an environment. Nothing below applies to a fleet that has not done that.
+an environment, or for one org by its `cell` override (`limits.org_overrides`). Nothing below applies to a fleet that has not done that.
 
 ---
 

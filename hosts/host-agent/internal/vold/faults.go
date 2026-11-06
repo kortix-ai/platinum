@@ -8,6 +8,7 @@ import (
 	"log"
 	"runtime"
 	"runtime/debug"
+	"time"
 )
 
 // faultsAsPanics makes a memory fault in the calling goroutine (a read of a
@@ -80,6 +81,80 @@ func (m *Mount) notePanic(where string, p any) {
 	log.Printf("[vold] %v; the mount is fenced until the daemon reopens it", err)
 	if m.d != nil {
 		m.d.alert("vold.mount_faulted", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
+	}
+}
+
+// Wedge fences a mount whose state lock has stayed held far past any state
+// write: every request from here on fails with EIO, so its guest sees a
+// failed disk instead of one that hangs, while the daemon and every other
+// mount of the host serve on. Replacing the daemon instead stalled every
+// volume on the host for a recovery, and failed the VMs of root disks that
+// did not come back.
+//
+// Requests already in the handler are left to answer on their own: failing
+// them early would hand their buffers to the next requests while a late
+// handler still writes into one (a read) or reads its data out of one (a
+// write), and a late write could then land over a newer, acknowledged one.
+// Commits go on: what the guest was acknowledged still lands.
+//
+// The fence lifts by itself once the locks that held the mount are seen free
+// (a slow state write that finished after all): its I/O is served again.
+// One that stays stuck is the host agent's to replace the daemon for,
+// throttled. It reports true when this call set the fence.
+func (m *Mount) Wedge(why string) bool {
+	if !m.wedged.CompareAndSwap(false, true) {
+		return false
+	}
+	err := fmt.Errorf("%s: fenced, its I/O now fails: %s", m.key(), why)
+	s := err.Error()
+	m.lastErr.Store(&s)
+	log.Printf("[vold] %v", err)
+	if m.d != nil {
+		tags := map[string]string{"mountKey": m.key()}
+		if v := m.view.Load(); v != nil {
+			tags["mountId"], tags["volumeId"] = v.MountID, v.VolumeID
+		}
+		m.d.alert("vold.mount_wedged", err, tags)
+	}
+	go m.liftWedgeWhenFree(&s, wedgePoll)
+	return true
+}
+
+// wedgePoll is how often a fenced mount checks whether its locks are free.
+var wedgePoll = time.Second
+
+// liftWedgeWhenFree lifts the fence once the state lock and the drive log's
+// lock are both free (never waiting on either: a waiter queued on a lock
+// held for good would only add to it), or ends with the mount.
+func (m *Mount) liftWedgeWhenFree(msg *string, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	var stop <-chan struct{}
+	if m.d != nil && m.d.ctx != nil {
+		stop = m.d.ctx.Done()
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if !m.wedged.Load() || m.closed.Load() || m.superseded.Load() {
+			return
+		}
+		if !m.stMu.TryLock() {
+			continue
+		}
+		m.stMu.Unlock()
+		if !m.adoptMu.TryLock() {
+			continue
+		}
+		m.adoptMu.Unlock()
+		if m.wedged.CompareAndSwap(true, false) {
+			m.lastErr.CompareAndSwap(msg, nil)
+			log.Printf("[vold] %s: its state lock is free again; the fence is lifted and its I/O is served", m.key())
+		}
+		return
 	}
 }
 

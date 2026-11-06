@@ -219,6 +219,8 @@ type genReq struct {
 	RpoTargetS *int64 `json:"rpoTargetS,omitempty"`
 	// ReleaseAll (POST mounts/<id>/hold) ends every holder's hold.
 	ReleaseAll bool `json:"releaseAll,omitempty"`
+	// Reason (POST mounts/<id>/wedge): why the host agent fences the mount.
+	Reason string `json:"reason,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -501,6 +503,11 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "thaw":
 		s.thaw(m.key(), !req.NoGuest)
 		writeJSON(w, 200, map[string]any{})
+	case "wedge":
+		// Takes none of the mount's locks: it is sent for a mount whose
+		// state lock is held for good.
+		m.Wedge(req.Reason)
+		writeJSON(w, 200, map[string]any{})
 	case "folders":
 		writeJSON(w, 200, m.AdoptedFolders())
 	case "adopt":
@@ -618,7 +625,39 @@ func NewClient(path string) *Client {
 // restarted (killed, crashed, or handing off to a new build).
 const daemonRestartWait = 15 * time.Second
 
+// callTimeout bounds a call whose context carries no deadline, so a daemon
+// that accepts the connection and never answers (one mount's lock held for
+// good under a call that waits on it) cannot hold its caller forever. The
+// calls that move a volume's data (a commit, a close that commits, a flush,
+// a prewarm, a replica's open or close, an L2 flush, a block fetch) run as
+// long as that data takes and are bounded by their callers; they get none.
+var callTimeout = 2 * time.Minute
+
+// callBound is the default deadline of a call to path (0: none).
+func callBound(path string) time.Duration {
+	p, _, _ := strings.Cut(path, "?")
+	switch p {
+	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "block":
+		return 0
+	}
+	if rest, ok := strings.CutPrefix(p, "mounts/"); ok {
+		_, action, _ := strings.Cut(rest, "/")
+		switch action {
+		case "commit", "close", "flush":
+			return 0
+		}
+	}
+	return callTimeout
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	if _, ok := ctx.Deadline(); !ok {
+		if d := callBound(path); d > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, d)
+			defer cancel()
+		}
+	}
 	var raw []byte
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -875,6 +914,12 @@ const adoptBatchBytes = 256 << 10
 // Thaw ends a pause freeze.
 func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen}, nil)
+}
+
+// Wedge fences a mount whose state lock stays held: its I/O fails from here
+// on (Mount.Wedge). A daemon that predates the call answers ErrNotFound.
+func (c *Client) Wedge(ctx context.Context, id string, gen int, why string) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/wedge", genReq{Gen: gen, Reason: why}, nil)
 }
 
 // ThawStopped ends a pause freeze without calling the guest: its VM is down.

@@ -16,7 +16,7 @@ import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
-import { volS3, volStorageFingerprint, commitDir, objKey, platformObjKey, trashKey, platformEmptyDir, tagsKey, copyObject, getObject, putObject, withS3Retry, isNotFound, type VolS3 } from './s3';
+import { volS3, volStorageFingerprint, commitDir, objKey, platformObjKey, trashKey, platformEmptyDir, tagsKey, copyObject, deleteObject, getObject, putObject, withS3Retry, isNotFound, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
 import { growImage } from './grow';
@@ -372,6 +372,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         id: commitId, kind: 'fork', ref: { ...ref, commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),
         authorKind: author.kind, authorId: author.id, baseId: at.id,
       });
+      await (await import('./fastack')).copyPendingToFork(tx, src.id, at, { volumeId: id, commitId });
       const [fresh] = await tx.select().from(volumes).where(eq(volumes.id, id)).limit(1);
       return fresh;
     });
@@ -410,9 +411,30 @@ export async function prepareRestore(vol: VolumeRecord, to: CommitRecord): Promi
   return commitId;
 }
 
+/**
+ * The files of a prepared restore whose transaction is known to have rolled
+ * back (its own work threw, so no COMMIT was sent), removed best effort. The
+ * caller never calls it for an error that may have hit the COMMIT itself; the
+ * row check is a second guard only.
+ */
+export async function discardPreparedRestore(vol: Pick<VolumeRecord, 'id' | 'orgId'>, commitId: string): Promise<void> {
+  try {
+    const [row] = await db.select({ id: volumeCommits.id }).from(volumeCommits).where(eq(volumeCommits.id, commitId)).limit(1);
+    if (row) return;
+    const s3 = requireS3();
+    const dir = commitDir(s3.cfg, vol.orgId, vol.id, commitId);
+    await Promise.all(['image.json', 'index.bin', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`).catch(() => {})));
+  } catch (e: any) {
+    console.warn(`[vol] discard prepared restore ${vol.id}/${commitId}: ${e?.message ?? e}`);
+  }
+}
+
 /** A restore's head move, in the caller's transaction, on the volume row it locked FOR UPDATE. */
-export async function appendRestore(tx: Tx, locked: VolumeRecord, to: CommitRecord, commitId: string, author: Author): Promise<CommitRecord> {
-  await (await import('./rootVolume')).assertRootRestorable(tx, locked.id);
+export async function appendRestore(tx: Tx, locked: VolumeRecord, to: CommitRecord, commitId: string, author: Author, opts: { rewind?: boolean } = {}): Promise<CommitRecord> {
+  // A fast-ack loss's rewind (fastack.ts claimAndRewind) is not refused by a
+  // live writer: the head it would keep names a block in no store, and the
+  // same transaction marks that writer's mounts lost.
+  if (!opts.rewind) await (await import('./rootVolume')).assertRootRestorable(tx, locked.id);
   return appendHead(tx, locked, {
     id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
     authorKind: author.kind, authorId: author.id, baseId: to.id,
