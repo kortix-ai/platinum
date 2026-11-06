@@ -15,7 +15,7 @@ mock.module('./client', () => ({
 }));
 mock.module('../config', () => ({ cfgBool: () => true, K: { DB_END_LOST_BACKENDS: 'db.end_lost_backends' } }));
 
-const { LOST_TRIES, noteLostBackend, setLostRetryMs } = await import('./lostBackends');
+const { LOST_TRIES, noteLostBackend, sayTally, setLostRetryMs } = await import('./lostBackends');
 setLostRetryMs(1);
 
 async function settled(want: number) {
@@ -47,4 +47,18 @@ test('no pid, no pass', async () => {
   noteLostBackend(0, 'app');
   await new Promise((r) => setTimeout(r, 30));
   expect(calls).toBe(0);
+});
+
+test('reports that find nothing are counted, and said at most once a minute', async () => {
+  const later = (s: number) => Date.now() + s * 1000;
+  sayTally(later(600)); // what the tests above left
+  failing = 0;
+  noteLostBackend(301, 'a', 'warm-up');
+  noteLostBackend(302, 'a', 'nothing');
+  noteLostBackend(303, 'a', 'nothing');
+  expect(sayTally(later(5))).toBeNull();
+  const line = sayTally(later(61));
+  expect(line).toContain('3 socket(s) lost in 61 s (2 nothing, 1 warm-up)');
+  expect(line).toContain('0 backend(s) still on the server, 0 ended');
+  expect(sayTally(later(122))).toBeNull(); // nothing since
 });

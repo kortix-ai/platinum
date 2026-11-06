@@ -18,6 +18,15 @@
 // connection's should, and the statement that was running has already failed
 // on the client.
 //
+// Every socket that goes is reported, not only one with a statement on it: what
+// this side believes idle says nothing about what the server received, and a
+// warm-up batch is on no queue at all. Most reports find nothing, because the
+// edge usually closes both sides, so a minute's reports are counted on one line.
+// Reporting only sockets with a statement on them, prod's first five hours ran
+// this pass again and again, logged nothing, and the reaper ended 31 backends in
+// the state this exists to end. A report that matched nothing was invisible, so
+// nothing said whether it ran.
+//
 // This pass matters beyond speed. The reaper ends a backend stuck mid-statement,
 // but one idle in an open transaction it only reports while
 // db.zombie_reap_idle_in_tx is off, because from the outside that looks like a
@@ -31,8 +40,13 @@
 
 import { sql } from 'drizzle-orm';
 
-export type LostBackend = { pid: number; app: string };
-type Ended = { pid: number; app: string; state: string | null; wait_event: string | null; query: string | null; terminated: boolean };
+/** What the socket had on it when it went (connection.js reportLost). */
+export type LostOn = 'statement' | 'transaction' | 'warm-up' | 'nothing';
+export type LostBackend = { pid: number; app: string; on?: LostOn };
+type Ended = {
+  pid: number; app: string; state: string | null; wait_event: string | null; query: string | null;
+  terminated: boolean; connection_s: number | null; wrote: boolean;
+};
 type Executor = { execute: (q: ReturnType<typeof sql>) => Promise<unknown> };
 
 /** Ended in one statement. */
@@ -42,6 +56,8 @@ const PENDING_MAX = 1024;
 /** Passes a report gets, and the wait between them: a drop often comes with its neighbours. */
 export const LOST_TRIES = 8;
 let retryMs = 2_000;
+/** At most one line of counts this often. */
+const TALLY_EVERY_MS = 60_000;
 
 /** Tests: the wait between passes; returns a restore function. */
 export function setLostRetryMs(ms: number): () => void {
@@ -61,6 +77,8 @@ export async function endLostBackends(ex: Executor, lost: LostBackend[]): Promis
   return await ex.execute(sql`
     SELECT pid, application_name AS app, state, wait_event,
            left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
+           extract(epoch from now() - backend_start)::int AS connection_s,
+           backend_xid IS NOT NULL AS wrote,
            pg_terminate_backend(pid) AS terminated
       FROM pg_stat_activity
      WHERE backend_type = 'client backend'
@@ -69,8 +87,23 @@ export async function endLostBackends(ex: Executor, lost: LostBackend[]): Promis
   `) as Ended[];
 }
 
-const pending = new Map<number, { app: string; tries: number }>();
+const pending = new Map<number, { app: string; on?: LostOn; tries: number }>();
 let draining = false;
+
+const tally = { lost: new Map<string, number>(), found: 0, ended: 0, since: 0 };
+
+/** The line that says what the reports came to, found or not. */
+export function sayTally(now = Date.now()): string | null {
+  if (!tally.lost.size || now - tally.since < TALLY_EVERY_MS) return null;
+  const by = [...tally.lost].sort((a, b) => b[1] - a[1]).map(([on, n]) => `${n} ${on}`).join(', ');
+  const total = [...tally.lost.values()].reduce((a, b) => a + b, 0);
+  const line = `[db.lost] ${total} socket(s) lost in ${Math.round((now - tally.since) / 1000)} s (${by}): `
+    + `${tally.found} backend(s) still on the server, ${tally.ended} ended`;
+  tally.lost.clear();
+  tally.found = tally.ended = 0;
+  tally.since = now;
+  return line;
+}
 
 async function drain(): Promise<void> {
   let batch: Array<LostBackend & { tries: number }> = [];
@@ -81,16 +114,21 @@ async function drain(): Promise<void> {
       batch = [...pending].slice(0, BATCH).map(([pid, l]) => ({ pid, ...l }));
       for (const l of batch) pending.delete(l.pid);
       if (cfgBool(K.DB_END_LOST_BACKENDS)) {
+        const on = new Map(batch.map((l) => [l.pid, l.on ?? 'statement']));
         for (const r of await endLostBackends(dbControl, batch)) {
-          console.warn(`[db.lost] ${r.terminated ? 'ended' : 'could not end'} backend ${r.pid} (${r.app}, ${r.state ?? '-'}/${r.wait_event ?? '-'}): ${r.query ?? ''}`);
+          tally.found++;
+          if (r.terminated) tally.ended++;
+          console.warn(`[db.lost] ${r.terminated ? 'ended' : 'could not end'} backend ${r.pid} (${r.app}, ${r.state ?? '-'}/${r.wait_event ?? '-'}, lost with ${on.get(r.pid)} on it, connection ${r.connection_s ?? '?'} s old, ${r.wrote ? 'holding a write' : 'nothing written'}): ${r.query ?? ''}`);
         }
       }
       batch = [];
     }
+    const line = sayTally();
+    if (line) console.warn(line);
     draining = false;
   } catch (e: any) {
     for (const l of batch) {
-      if (l.tries + 1 < LOST_TRIES) pending.set(l.pid, { app: l.app, tries: l.tries + 1 });
+      if (l.tries + 1 < LOST_TRIES) pending.set(l.pid, { app: l.app, on: l.on, tries: l.tries + 1 });
       else console.error(`[db.lost] gave up on backend ${l.pid} (${l.app}) after ${LOST_TRIES} passes: an open transaction there keeps its locks`);
     }
     console.warn(`[db.lost] pass failed (${pending.size} waiting): ${e?.message ?? e}`);
@@ -99,20 +137,22 @@ async function drain(): Promise<void> {
   }
 }
 
-/** The socket of pool `app` went away with backend `pid` still working for it. */
-export function noteLostBackend(pid: number | null | undefined, app: string): void {
+/** The socket of pool `app` went away from backend `pid`, with `on` on it. */
+export function noteLostBackend(pid: number | null | undefined, app: string, on?: LostOn): void {
   if (!pid) return;
+  if (!tally.lost.size) tally.since = Date.now();
+  tally.lost.set(on ?? 'statement', (tally.lost.get(on ?? 'statement') ?? 0) + 1);
   if (pending.size >= PENDING_MAX) {
     console.error(`[db.lost] dropped the report of backend ${pid} (${app}): ${PENDING_MAX} waiting`);
     return;
   }
-  pending.set(pid, { app, tries: 0 });
+  pending.set(pid, { app, on, tries: 0 });
   if (draining) return;
   draining = true;
   setTimeout(() => { void drain(); }, 0);
 }
 
 /** The postgres() option that reports a pool's lost backends. */
-export function lostBackendOption(app: string): { onbackendlost: (pid: number) => void } {
-  return { onbackendlost: (pid) => noteLostBackend(pid, app) };
+export function lostBackendOption(app: string): { onbackendlost: (pid: number, on?: LostOn) => void } {
+  return { onbackendlost: (pid, on) => noteLostBackend(pid, app, on) };
 }

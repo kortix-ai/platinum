@@ -1,6 +1,6 @@
-Platinum patch revision 6. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 7. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccd..9d78e85 100644
+index 1b1cccd..397d10d 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -75,6 +75,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -468,7 +468,7 @@ index 1b1cccd..9d78e85 100644
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +764,95 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +764,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -510,16 +510,26 @@ index 1b1cccd..9d78e85 100644
 +    return e
 +  }
 +
-+  // Platinum: this socket went away with a statement or a transaction on it,
-+  // and the server may not know: a proxy that drops the client side can leave
-+  // the backend open behind it, holding what it locked and waiting for input
-+  // that will never come (db/lostBackends.ts). Once per socket.
++  // Platinum: this socket went away and the server may not know: a proxy that
++  // drops the client side can leave the backend open behind it, waiting for
++  // input that will never come (db/lostBackends.ts). Once per socket, with what
++  // this side had on it. That need not be a statement: a warm-up batch is on no
++  // queue here, and its backend sits mid-batch just the same. What this side
++  // believes idle says nothing about what the server received, so only a close
++  // this side asked for, with nothing on it, is not a loss.
 +  function reportLost() {
-+    if (!lostArmed || !options.onbackendlost || !(query || sent.length || connection.reserved))
++    if (!lostArmed || !options.onbackendlost)
 +      return
 +    lostArmed = false
++    const on = warming !== null ? 'warm-up'
++      : query || sent.length ? 'statement'
++      : connection.reserved ? 'transaction'
++      : terminated ? null
++      : 'nothing'
++    if (on === null)
++      return
 +    try {
-+      options.onbackendlost(backend.pid)
++      options.onbackendlost(backend.pid, on)
 +    } catch (e) { /* a report must not break the connection */ }
 +  }
 +
@@ -564,7 +574,7 @@ index 1b1cccd..9d78e85 100644
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +862,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +872,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -579,7 +589,7 @@ index 1b1cccd..9d78e85 100644
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +876,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +886,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -590,7 +600,7 @@ index 1b1cccd..9d78e85 100644
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +954,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +964,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -619,7 +629,7 @@ index 1b1cccd..9d78e85 100644
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -549,8 +986,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,8 +996,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -635,7 +645,7 @@ index 1b1cccd..9d78e85 100644
      if (initial) {
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
-@@ -564,6 +1008,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -564,6 +1018,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -645,7 +655,7 @@ index 1b1cccd..9d78e85 100644
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -605,6 +1052,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -605,6 +1062,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
        return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
  
@@ -657,7 +667,7 @@ index 1b1cccd..9d78e85 100644
      if (query.options.simple)
        return BindComplete()
  
-@@ -763,6 +1215,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -763,6 +1225,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function BackendKeyData(x) {
      backend.pid = x.readUInt32BE(5)
      backend.secret = x.readUInt32BE(9)
@@ -665,7 +675,7 @@ index 1b1cccd..9d78e85 100644
    }
  
    async function fetchArrayTypes() {
-@@ -810,11 +1263,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1273,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -688,7 +698,7 @@ index 1b1cccd..9d78e85 100644
      }
    }
  
-@@ -855,6 +1316,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1326,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -709,7 +719,7 @@ index 1b1cccd..9d78e85 100644
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1338,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1348,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -722,7 +732,7 @@ index 1b1cccd..9d78e85 100644
          final = callback
          stream = null
        }
-@@ -921,7 +1398,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1408,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
@@ -732,7 +742,7 @@ index 1b1cccd..9d78e85 100644
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3d..639c51c 100644
+index c7fba3d..a81b41a 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -107,9 +107,14 @@ function Postgres(a, b) {
@@ -925,8 +935,8 @@ index c7fba3d..639c51c 100644
 +    // the bytes the server sent for it (connection.js rx); statement is null
 +    // for bytes no statement was in flight for.
 +    egress          : typeof o.egress === 'function' ? o.egress : null,
-+    // Platinum: `onbackendlost(pid)` is called when a socket goes away with a
-+    // statement or a transaction on it (connection.js reportLost).
++    // Platinum: `onbackendlost(pid, on)` is called when a socket goes away other
++    // than by this side's own close (connection.js reportLost).
 +    onbackendlost   : typeof o.onbackendlost === 'function' ? o.onbackendlost : null,
      ...mergeUserTypes(o.types)
    }

@@ -140,12 +140,18 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send:
   // transaction back and frees the connection (db/pipeline.ts).
   const work = pipelinedTransaction(db, (tx) =>
     run(tx, async (queries) => (await tx.send([set, ...queries], { commit: true })).slice(1)));
-  // The work may still settle after the race is lost; it is bounded by its
-  // statement_timeout and rolls back on it.
-  work.catch(() => {});
+  // The work may still settle after the race is lost. A statement it is running
+  // is bounded by its statement_timeout and rolls back on it, but a backend
+  // waiting for this client's next message is not (db/zombieBackends.ts), so say
+  // how a call that ran out ended: its caller has long been answered.
+  let ranOut = 0;
+  work.catch((e: any) => {
+    if (ranOut) console.warn(`[vol.chunks] a call that ran out failed ${Date.now() - ranOut} ms later: ${e?.code ?? e?.message ?? e}`);
+  });
   try {
     const r = await Promise.race([work, late]);
     if (r === 'late') {
+      ranOut = Date.now();
       s.ms = opts.spendAll === false ? s.ms + Date.now() - t0 : uploadBudgetMs;
       return fallback;
     }

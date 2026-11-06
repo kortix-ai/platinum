@@ -317,8 +317,8 @@ publishRequestPoolMax(poolMax);
 // only: this module prints nothing about it. The [db.egress] lines and the
 // budget alert belong to a process that calls startEgressReporter().
 //
-// lostBackendOption ends the backend behind a socket that went away with work on
-// it, which the database's edge can leave running (db/lostBackends.ts).
+// lostBackendOption ends the backend behind a socket that went away, which the
+// database's edge can leave running (db/lostBackends.ts).
 export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),

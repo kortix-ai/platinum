@@ -53,7 +53,7 @@ export const ZOMBIE_CLIENT_READ_S = 60;
 export const ZOMBIE_IDLE_IN_TX_S = 120;
 export const ZOMBIE_REAP_EVERY_MS = 30_000;
 
-export type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; query: string; terminated: boolean };
+export type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; connection_s: number | null; wrote: boolean; query: string; terminated: boolean };
 
 type Executor = { execute: (q: ReturnType<typeof sql>) => Promise<unknown> };
 
@@ -68,6 +68,8 @@ export async function reapZombieBackends(
   const rows = await ex.execute(sql`
     SELECT pid, application_name AS app, state, wait_event,
            extract(epoch from now() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::int AS age_s,
+           extract(epoch from now() - backend_start)::int AS connection_s,
+           backend_xid IS NOT NULL AS wrote,
            left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
            CASE WHEN state IN ('active', 'idle in transaction (aborted)') OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
       FROM pg_stat_activity
@@ -81,7 +83,7 @@ export async function reapZombieBackends(
   `) as ZombieBackend[];
   for (const r of rows) {
     const verb = r.terminated ? 'terminated' : (r.state === 'idle in transaction' ? 'would terminate (report-only)' : 'could not terminate');
-    console.error(`[db.zombie] ${verb} backend ${r.pid} (${r.app}, ${r.state}/${r.wait_event ?? '-'} for ${r.age_s}s): ${r.query}`);
+    console.error(`[db.zombie] ${verb} backend ${r.pid} (${r.app}, ${r.state}/${r.wait_event ?? '-'} for ${r.age_s}s, connection ${r.connection_s ?? '?'} s old, ${r.wrote ? 'holding a write' : 'nothing written'}): ${r.query}`);
   }
   if (rows.length) {
     const { captureException } = await import('../observability');
