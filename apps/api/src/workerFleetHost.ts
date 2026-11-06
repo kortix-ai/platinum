@@ -12,9 +12,10 @@
 import { sql } from 'drizzle-orm';
 import { hosts, sandboxes } from './db/schema';
 import { hostRunnerKindGate, ramAllocRatioSql } from './scheduler';
+import { LIVE_SANDBOX_STATES } from './sandboxState';
 
 /** States in which a cell's celld runs, or is about to. A stopped cell holds no lease. */
-const LIVE = ['provisioning', 'starting', 'running', 'resuming', 'restoring', 'migrating'];
+const LIVE = LIVE_SANDBOX_STATES;
 
 /** The host the Worker's live cells run on (the one most of them do, if a split predates this), or null. */
 export async function workerFleetHost(dbOrTx: any, orgId: string, worker: string, exceptSandboxId: string | null = null): Promise<string | null> {

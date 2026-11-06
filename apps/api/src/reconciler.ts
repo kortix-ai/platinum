@@ -36,7 +36,7 @@ import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
-import { sql, eq, and, type SQL } from 'drizzle-orm';
+import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -4696,6 +4696,12 @@ export async function enforceAutoDelete(): Promise<void> {
       FROM eligible e
       LEFT JOIN inflight i ON i.host_id = e.host_id
      WHERE s.id = e.id
+       -- The eligible CTE is a statement snapshot. A /start that claimed the row
+       -- (archived -> unarchiving) or a DELETE can commit after that scan but
+       -- before this UPDATE gets the row lock; re-checked here, EvalPlanQual sees
+       -- the committed row and leaves it alone (as claimDueBackups does).
+       AND s.state = 'archived'
+       AND s.deleted_at IS NULL
        AND (e.host_id IS NULL
             OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
      RETURNING s.id, s.host_id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.deleted_at,
@@ -5397,6 +5403,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
     const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts });
 
     if (failedHosts.length >= maxAttempts) {
+      let flipped = false;
       try {
         await db.transaction(async (tx) => {
           // NO deletedAt. Three hosts failing one restore is far more often one
@@ -5406,14 +5413,22 @@ export async function reconcileRestoringFailures(): Promise<void> {
           // worthless". Marking releases the capacity; the tombstone was what
           // then 404'd /restore-from-backup and fed the 30-day S3 reaper, so the
           // operator's one remaining lever was removed by the failure itself.
-          await tx.update(sandboxes).set({
+          //
+          // Only while the row is still the restore read above, on the same
+          // host: the SELECT is stale by now, and a DELETE or a restore that
+          // went on elsewhere owns the row (and its capacity) from then on.
+          const moved = await tx.update(sandboxes).set({
             state: 'failed-start',
             errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`
               + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
             stoppedAt: new Date(),
             metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-          }).where(eq(sandboxes.id, row.id));
-          if (row.host_id) {
+          }).where(and(
+            eq(sandboxes.id, row.id), eq(sandboxes.state, 'restoring'), isNull(sandboxes.deletedAt),
+            row.host_id ? eq(sandboxes.hostId, row.host_id) : isNull(sandboxes.hostId),
+          )).returning({ id: sandboxes.id });
+          flipped = moved.length > 0;
+          if (flipped && row.host_id) {
             await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
           }
         });
@@ -5421,6 +5436,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
         console.warn(`[reconciler] restore-terminal for ${row.id} failed: ${e?.message ?? e}`);
         continue;
       }
+      if (!flipped) continue;
       recordHostEvent({
         hostId: row.host_id ?? 'unknown',
         sandboxId: row.id,
@@ -6764,8 +6780,14 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
                error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
                  + '(disk left INTACT on that host — recoverable if it returns)'}
          WHERE id = ${sbxId}
+           -- The selection above is stale by now: a DELETE, a stop or a move
+           -- in between owns the row, as in the stale-backup branch.
+           AND state IN ('running', 'starting', 'resuming')
+           AND deleted_at IS NULL
+           AND host_id = ${row.host_id}
         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
       `) as any[])[0];
+      if (!lost) continue;
       if (lost) {
         await settleTransition({
           id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,

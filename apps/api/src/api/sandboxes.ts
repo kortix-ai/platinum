@@ -163,6 +163,10 @@ import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
+import {
+  START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
+  transitionSandboxState, type SandboxState,
+} from '../sandboxState';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -1489,8 +1493,8 @@ function stillUnarchiving(c: any, id: string, hostId: string, commandId: string)
 //                                      transient, retry once it settles
 //   anything else (never-ran failed-start, lost, …) -> 409 `sandbox_not_startable`
 // The join decision reads the row fresh: the cached row can be one replica stale.
-const START_JOINABLE_STATES = ['starting', 'unarchiving', 'resuming'];
-const START_TRANSIENT_STATES = ['stopping', 'archiving', 'migrating', 'provisioning'];
+const START_JOINABLE_STATES: readonly string[] = START_JOINABLE;
+const START_TRANSIENT_STATES: readonly string[] = START_TRANSIENT;
 
 /** Response for a /start (or /resume) that does not need a claim, or null when the box is startable now. */
 async function joinOrRefuseStart(c: any, id: string, waitSince: number): Promise<Response | null> {
@@ -1549,14 +1553,10 @@ const cannotRestoreOn = (image: CpuFeatures | null, hostMetadata: unknown) =>
 type StartClaim = { state: 'starting' | 'unarchiving'; token: string };
 
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
-async function dropStartClaim(id: string, claim: StartClaim, to: string = 'stopped'): Promise<boolean> {
-  const dropped = await db.execute(sqlExpr`
-    UPDATE ${sandboxes} SET state = ${to}
-     WHERE id = ${id} AND deleted_at IS NULL AND state = ${claim.state}
-       AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
-    RETURNING id`) as unknown as unknown[];
+async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
+  const dropped = await transitionSandboxState(db, id, { from: claim.state, to, claimToken: claim.token });
   invalidateSbx(id);
-  return dropped.length > 0;
+  return dropped;
 }
 
 /**
@@ -1725,7 +1725,8 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   const rootVol = await import('../vol/rootVolume');
   const giveBack = async (status: 409 | 503 | 403, body: Record<string, unknown>) => {
     const back = sbx.state === 'failed-start' || sbx.state === 'archived' ? sbx.state : 'stopped';
-    await db.update(sandboxes).set({ state: back }).where(eq(sandboxes.id, id));
+    // Only the claim this request holds (a DELETE in between keeps the row).
+    await transitionSandboxState(db, id, { from: ['starting', 'unarchiving'], to: back });
     invalidateSbx(id);
     return c.json(body, status);
   };
@@ -7863,7 +7864,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (targetHostId === sbx.hostId && ipConflict) {
             // The source is known to refuse. Keep the durable archive retryable
             // instead of downloading it there and spending a failed start.
-            await dropStartClaim(id, claim, sbx.state);
+            await dropStartClaim(id, claim, sbx.state as SandboxState);
             return c.json({
               error: 'no compatible host currently has enough capacity to restore this archive without its source IP conflict',
               code: 'relocation_unavailable', state: sbx.state,
@@ -8043,8 +8044,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // instead of hopping again. A live neighbour or a dead source still relocate.
       if (refusedHereBefore && !neighbourActive && origAlive
           && (await resumeHostHops(db, id)) >= resumeFlapHostCap()) {
-        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
+        await dropStartClaim(id, claim);
         return c.json({
           error: 'resume is flapping across hosts on a stale guest-IP reservation; held on the source to settle',
           code: 'resume_flap_guard', state: 'stopped',
@@ -8690,10 +8690,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).
+    // The claim's token and the state it came from: a refusal below gives back
+    // exactly this claim, to exactly that state (a failed-start box refused
+    // capacity stays failed-start), and writes nothing if a DELETE took the row.
     const claimed = await db.execute(sqlExpr`
+      WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state IN ('stopped','failed-start') AND deleted_at IS NULL RETURNING id`);
+       WHERE id = ${id} AND state IN ('stopped','failed-start') AND deleted_at IS NULL
+       RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token, (SELECT state FROM prev) AS prev_state`);
     if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped/failed-start (concurrent start/resize?)');
+    const resizeClaim: StartClaim = { state: 'starting', token: (claimed as any[])[0].claim_token };
+    const resizeFrom: SandboxState = (claimed as any[])[0].prev_state === 'failed-start' ? 'failed-start' : 'stopped';
     // The claim moved stopped → starting, so the cached row is stale from here
     // on. Every other branch of this handler invalidates, but they are all
     // FAILURE branches: on the path where the resize actually succeeds nothing
@@ -8709,8 +8716,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
     });
     if (!ok) {
-      await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-      invalidateSbx(id);
+      await dropStartClaim(id, resizeClaim, resizeFrom);
       return err(c, 503, 'capacity', `host saturated — cannot resize to ${newCpu}c/${newRam}m right now`);
     }
     // Persist the new size, then enqueue the cold boot. If anything here throws
@@ -8778,7 +8784,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     } catch (e: any) {
       await releaseCapacity(sbx.hostId!, newCpu, newRam, newDisk, sbx.gpus ?? 0).catch(() => {});
-      await db.update(sandboxes).set({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+      await transitionSandboxState(db, id, {
+        from: 'starting', to: resizeFrom, claimToken: resizeClaim.token,
+        set: { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+      }).catch(() => false);
       invalidateSbx(id);
       return err(c, 500, 'resize_failed', `could not enqueue resize: ${String(e?.message ?? e).slice(0, 200)}`);
     }
@@ -9597,17 +9606,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
+    // Every refusal below gives back exactly this claim (dropStartClaim, by its
+    // token): a DELETE or a reaper that moved the row in between keeps it.
     const resumeClaim = await db.execute(sqlExpr`
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
-       RETURNING id, state, lifecycle_claimed_at, (SELECT billable_since FROM prev) AS prev_billable_since`);
+       RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
+                 (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
+    const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token };
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
@@ -9654,8 +9667,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const [targetHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
           .from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
         if (Number(targetHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
-          await db.update(sandboxes).set({ state: 'archived' }).where(eq(sandboxes.id, id));
-          invalidateSbx(id);
+          await dropStartClaim(id, claim, 'archived');
           return c.json(SECRETS_UNSUPPORTED_BODY, 503);
         }
       }
@@ -9755,8 +9767,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // source still relocate — those are real reasons to move.
       if (refusedHereBefore && !activeIpNeighbour && !sourceUnavailable
           && (await resumeHostHops(db, id)) >= resumeFlapHostCap()) {
-        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
+        await dropStartClaim(id, claim);
         return c.json({
           error: 'resume is flapping across hosts on a stale guest-IP reservation; held on the source to settle',
           code: 'resume_flap_guard', state: 'stopped',
@@ -9765,8 +9776,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const hasOffHostSnapshot = refsFresh && hasCompleteImmutableResumeRefs(sbx);
       if (sourceUnavailable && !hasOffHostSnapshot) {
-        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
+        await dropStartClaim(id, claim);
         return c.json({
           error: 'source host is unavailable and the latest stateful snapshot is not present off-host',
           code: 'relocation_snapshot_unavailable', state: 'stopped',
@@ -9953,8 +9963,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           }
           if (refusal) {
             await unbookTarget();
-            await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-            invalidateSbx(id);
+            await dropStartClaim(id, claim);
             c.header('Retry-After', String(spreadRetryAfterSeconds(RESUME_SNAPSHOT_RETRY_AFTER_S)));
             return c.json({
               error: 'this sandbox\'s host cannot take it back right now, and its latest snapshot is not '
@@ -9978,11 +9987,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // only a claim we still hold — if the row moved on under us (a
             // stuck-'starting' reap, a delete) we are not its owner any more and
             // must not migrate on top of whoever is.
-            const handoff = await db.execute(sqlExpr`
-              UPDATE ${sandboxes} SET state = 'stopped'
-               WHERE id = ${id} AND state = 'starting' AND deleted_at IS NULL
-               RETURNING id`);
-            if (!(handoff as any[]).length) {
+            if (!await dropStartClaim(id, claim)) {
               console.warn(`[resume] ${id}: resume claim lost before migrate, releasing capacity on ${target}`);
               await unbookTarget();
               return;
@@ -10043,8 +10048,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ id, state: 'migrating', host_id: target });
         }
         if (minSecretPolicyV && Number(srcHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
-          await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-          invalidateSbx(id);
+          await dropStartClaim(id, claim);
           return c.json(SECRETS_UNSUPPORTED_BODY, 503);
         }
         // cantStartHere was proven above. Falling through would reserve and
@@ -10054,8 +10058,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (sched?.hostId === sbx.hostId) {
           await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
         }
-        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
+        await dropStartClaim(id, claim);
         return c.json({
           error: 'no compatible host currently has enough capacity to resume this sandbox',
           code: 'relocation_unavailable', state: 'stopped',
@@ -10067,8 +10070,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const [freshHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
         .from(hosts).where(eq(hosts.id, fresh!.hostId!)).limit(1);
       if (Number(freshHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
-        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-        invalidateSbx(id);
+        // An unarchive that landed leaves the bytes local: 'stopped' either way.
+        await dropStartClaim(id, claim);
         return c.json(SECRETS_UNSUPPORTED_BODY, 503);
       }
     }
@@ -10086,7 +10089,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const stillOurs = await db.execute(sqlExpr`
       UPDATE ${sandboxes}
          SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state IN ('starting', 'unarchiving') AND deleted_at IS NULL
+       WHERE id = ${id} AND state = ${claim.state} AND deleted_at IS NULL
+         AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
        RETURNING id`);
     if (!(stillOurs as any[]).length) {
       invalidateSbx(id);

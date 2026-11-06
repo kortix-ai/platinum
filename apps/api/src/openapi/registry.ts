@@ -15,6 +15,8 @@
 // anyway — handlers return untyped c.json(); verify/spec-contract.sh guards them.
 // A future refinement could source request bodies from a zod-only schema module.
 
+import { API_SANDBOX_STATES } from '../sandboxState';
+
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
 
@@ -390,10 +392,9 @@ export const COMPONENTS: Record<string, JSON> = {
       hostId: { type: ['string', 'null'] },
       state: {
         type: 'string',
-        enum: ['pending', 'provisioning', 'starting', 'running', 'stopping',
-               'stopped', 'resuming', 'restoring', 'migrating', 'archiving',
-               'archived', 'unarchiving', 'failed-provision',
-               'failed-start', 'lost', 'deleted'],
+        // sandboxState.ts: what a row can hold, plus three values kept for
+        // published clients (pending, failed-provision and lost are never written).
+        enum: [...API_SANDBOX_STATES],
       },
       type: { type: 'string', enum: ['persistent', 'ephemeral'] },
       region: { type: ['string', 'null'] },

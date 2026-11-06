@@ -16,6 +16,10 @@ export function toNeutralState(raw: string | null | undefined): NeutralState {
     case 'starting':
     case 'restoring':
     case 'resuming':
+    // Both end in a box that is up (or stopped where it was): a client waiting
+    // on a start keeps waiting through them.
+    case 'unarchiving':
+    case 'migrating':
       return 'starting';
     case 'running':
       return 'running';
@@ -31,6 +35,12 @@ export function toNeutralState(raw: string | null | undefined): NeutralState {
       return 'archived';
     case 'error':
     case 'failed':
+    // The failure states (sandboxState.ts TERMINAL_API_SANDBOX_STATES): nothing
+    // moves the box on by itself, so a client polling for 'started' must be
+    // told to stop, not left waiting for ever on the default below.
+    case 'failed-start':
+    case 'failed-provision':
+    case 'lost':
       return 'error';
     case 'deleted':
       return 'deleted';

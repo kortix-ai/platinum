@@ -44,6 +44,7 @@ import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config
 import { shipKeys, recordSettlementRows, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
+import { BILLABLE_COMPUTE_STATES } from './sandboxState';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
 // Re-exported so existing importers keep working; the definition lives in
@@ -96,7 +97,7 @@ export function writerBoundaryMs(raw: unknown): number | null {
 }
 
 /** Compute is billable only while the guest is actually up. */
-const COMPUTE_STATES = new Set(['running', 'stopping']);
+const COMPUTE_STATES: ReadonlySet<string> = new Set(BILLABLE_COMPUTE_STATES);
 
 // 'stopping' IS billed for compute, deliberately. The guest stays alive until the
 // host confirms the stop, a failed stop leaves it running and merely re-enqueues,
