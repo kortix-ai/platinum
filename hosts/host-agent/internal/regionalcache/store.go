@@ -1660,3 +1660,51 @@ func (s *Store) noteDiskSuccess() {
 		s.diskRecoveryOps.Store(0)
 	}
 }
+
+// ProbeDisk is the recovery path of an unhealthy disk that serves no
+// traffic. Recovery used to need three successful PUTs or evictions, and a
+// node the control plane depooled for its unhealthy disk gets neither, so
+// one ENOSPC or EIO (even from a heartbeat's statfs) kept it depooled until
+// a restart. The probe does what a publication does at small scale: statfs,
+// a write into the store's root, fsync, unlink. Each success counts toward
+// the same hysteresis as a PUT; a failure resets it. A healthy disk is not
+// probed. It reports whether the disk is healthy after the probe.
+func (s *Store) ProbeDisk() bool {
+	if s.diskHealthy.Load() {
+		return true
+	}
+	if err := s.probeDiskOnce(); err != nil {
+		s.noteDiskFailure(err)
+		return s.diskHealthy.Load()
+	}
+	s.noteDiskSuccess()
+	return s.diskHealthy.Load()
+}
+
+func (s *Store) probeDiskOnce() error {
+	if _, err := s.diskAvailable(s.root); err != nil {
+		return err
+	}
+	if _, _, err := s.diskInodes(s.root); err != nil {
+		return err
+	}
+	// ".tmp-": a probe file a crash leaves behind is swept by the startup scan.
+	f, err := os.CreateTemp(s.root, ".tmp-probe-")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err := f.Write(make([]byte, 4096)); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Remove(name)
+}

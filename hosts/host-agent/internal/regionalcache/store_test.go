@@ -839,6 +839,47 @@ func TestStoreDiskIOFailureDegradesReadinessUntilHystereticRecovery(t *testing.T
 	}
 }
 
+// A node depooled for an unhealthy disk gets no PUTs, so the disk must be
+// able to recover without them: probes count toward the same hysteresis,
+// a failed probe resets it, and a disk that keeps failing stays unhealthy.
+func TestStoreUnhealthyDiskRecoversByProbeWithoutTraffic(t *testing.T) {
+	s := newTestStore(t, 1024, 64, nil)
+	realAvailable := s.diskAvailable
+	s.diskAvailable = func(string) (int64, error) { return 0, syscall.EIO }
+	if s.Stats().DiskHealthy || s.Ready() {
+		t.Fatal("an EIO statfs left the disk healthy")
+	}
+	if s.ProbeDisk() || s.Ready() {
+		t.Fatal("a probe of a disk still failing statfs reported healthy")
+	}
+	s.diskAvailable = realAvailable
+	for i := 0; i < 2; i++ {
+		if s.ProbeDisk() || s.Ready() {
+			t.Fatalf("recovered before the hysteresis, at probe %d", i+1)
+		}
+	}
+	s.diskAvailable = func(string) (int64, error) { return 0, syscall.ENOSPC }
+	if s.ProbeDisk() {
+		t.Fatal("a failed probe counted toward recovery")
+	}
+	s.diskAvailable = realAvailable
+	for i := 0; i < 2; i++ {
+		if s.ProbeDisk() {
+			t.Fatalf("a failed probe did not reset the hysteresis (healthy at probe %d)", i+1)
+		}
+	}
+	if !s.ProbeDisk() || !s.Ready() || !s.Stats().DiskHealthy {
+		t.Fatal("three good probes in a row did not bring the disk back")
+	}
+	if ents, _ := os.ReadDir(s.root); len(ents) > 0 {
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), ".tmp-probe-") {
+				t.Fatalf("a probe left %s behind", e.Name())
+			}
+		}
+	}
+}
+
 func TestStoreInvalidExternalSnapshotIsReconciledBeforeLRUTouch(t *testing.T) {
 	s := newTestStore(t, 100, 40, nil)
 	a := bytes.Repeat([]byte("a"), 40)

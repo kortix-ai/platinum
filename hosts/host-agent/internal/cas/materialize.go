@@ -896,43 +896,50 @@ var materializeManifestAttemptTimeout = 30 * time.Second
 // fetchManifest gets the manifest object, retrying transport failures with the
 // same backoff shape the GC sweep uses. Each attempt owns its own deadline and
 // closes its own object, and the caller's ctx always wins over the budget.
-func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+// etag is the ETag of the GET that returned body ("" when it carried none):
+// the identity of exactly these bytes, which a later HEAD is not.
+func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) (body []byte, etag string, err error) {
 	var lastErr error
 	for attempt := 0; attempt < casMaterializeManifestTries; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, "", ctx.Err()
 		}
 		if attempt > 0 {
 			// Backoff, but bail immediately if the start is already aborting.
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, "", ctx.Err()
 			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		body, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
+		body, etag, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
 		if err == nil {
-			return body, nil
+			return body, etag, nil
 		}
 		lastErr = err
 	}
-	return nil, fmt.Errorf("cas.materialize manifest after %d attempts: %w", casMaterializeManifestTries, lastErr)
+	return nil, "", fmt.Errorf("cas.materialize manifest after %d attempts: %w", casMaterializeManifestTries, lastErr)
 }
 
 // fetchManifestOnce performs a single get+read under its own fresh deadline.
-func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, string, error) {
 	mctx, mcancel := context.WithTimeout(ctx, materializeManifestAttemptTimeout)
 	defer mcancel()
 	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
+		return nil, "", fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
 	defer mObj.Close()
 	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+		return nil, "", fmt.Errorf("cas.materialize manifest read: %w", err)
 	}
-	return body, nil
+	// The GET's own response headers, already read: no second request.
+	etag := ""
+	if info, serr := mObj.Stat(); serr == nil {
+		etag = info.ETag
+	}
+	return body, etag, nil
 }
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
@@ -957,7 +964,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// 1. Fetch + validate manifest. Transport failures retry with a fresh
 	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
 	//    fail-closed below.
-	body, err := m.fetchManifest(ctx, bucket, manifestS3Key)
+	body, manifestETag, err := m.fetchManifest(ctx, bucket, manifestS3Key)
 	if err != nil {
 		return err
 	}
@@ -1292,6 +1299,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("cas.materialize close: %w", err)
 	}
+	// The old generation's identity goes before the new bytes are visible:
+	// between the rename and the new sidecars, a reader must find none (a
+	// re-verification) rather than the old ones beside new bytes.
+	sidecarPath := rootfsPath + ".manifest-etag"
+	_ = os.Remove(rootfsPath + ".manifest-sha256")
+	_ = os.Remove(sidecarPath)
 	if err := os.Rename(tmpPath, rootfsPath); err != nil {
 		return fmt.Errorf("cas.materialize rename: %w", err)
 	}
@@ -1309,24 +1322,31 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// detect when the manifest behind manifestS3Key has been replaced
 	// (e.g. operator re-chunkifies after a build-script bugfix) and re-
 	// materialize instead of using a now-stale cached rootfs.
-	{
-		sidecarPath := rootfsPath + ".manifest-etag"
-		if curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key); herr == nil {
-			if err := writeIdentitySidecar(sidecarPath, []byte(curEtag)); err != nil {
-				log.Printf("[cas] template=%s could not persist manifest ETag sidecar: %v", templateID, err)
-			}
-		} else {
-			// No ETag to record. Drop any sidecar left by an earlier
-			// generation instead of leaving it next to bytes it no longer
-			// describes — the fast path reads that file as "these bytes are
-			// the manifest with this ETag", and pairing an old ETag with
-			// freshly fetched bytes is the one way this sidecar could hand
-			// back a false "fresh". Costs a re-materialize next time; that
-			// is the direction we want to be wrong in.
-			_ = os.Remove(sidecarPath)
-			log.Printf("[cas] template=%s materialized but ETag unavailable (%v) — dropped the freshness sidecar at %s",
-				templateID, herr, sidecarPath)
+	//
+	// The ETag of the GET that produced these bytes, not a HEAD after the
+	// rename: a manifest overwritten while this ran would give the HEAD the
+	// NEW ETag, labelling the old bytes fresh for good on unpinned paths.
+	if manifestETag != "" {
+		if err := writeIdentitySidecar(sidecarPath, []byte(manifestETag)); err != nil {
+			log.Printf("[cas] template=%s could not persist manifest ETag sidecar: %v", templateID, err)
 		}
+	} else {
+		// No ETag to record, and the old sidecar is already gone: the fast
+		// path reads that file as "these bytes are the manifest with this
+		// ETag", and pairing an old ETag with freshly fetched bytes is the
+		// one way it could hand back a false "fresh". Costs a re-materialize
+		// next time; that is the direction we want to be wrong in.
+		log.Printf("[cas] template=%s materialized but its manifest GET carried no ETag — no freshness sidecar at %s",
+			templateID, sidecarPath)
+	}
+	// The rename and both sidecars survive a crash together: without this
+	// a power loss could keep the new rootfs entry and lose its sidecars, or
+	// the reverse.
+	if d, err := os.Open(filepath.Dir(rootfsPath)); err == nil {
+		if err := d.Sync(); err != nil {
+			log.Printf("[cas] template=%s fsync of %s after publishing: %v", templateID, filepath.Dir(rootfsPath), err)
+		}
+		_ = d.Close()
 	}
 
 	dur := time.Since(tStart)

@@ -290,6 +290,11 @@ func run() error {
 		defer background.Done()
 		runStoreReconciler(ctx, store)
 	}()
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		runDiskProbe(ctx, store)
+	}()
 	switcher.set(cacheServer.Handler())
 	httpServer := &http.Server{
 		Addr: listenAddr, Handler: cacheServer.Handler(), TLSConfig: tlsConfig,
@@ -365,6 +370,30 @@ func run() error {
 		}
 	}
 	return runErr
+}
+
+// diskProbeEvery paces the probe of an unhealthy disk: three good probes
+// (regionalcache's hysteresis) bring it back in about 30 s.
+const diskProbeEvery = 10 * time.Second
+
+// runDiskProbe lets an unhealthy disk recover without traffic: a node
+// depooled for it gets no PUTs, the only other way back (Store.ProbeDisk).
+func runDiskProbe(ctx context.Context, store *regionalcache.Store) {
+	ticker := time.NewTicker(diskProbeEvery)
+	defer ticker.Stop()
+	healthy := true
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := store.ProbeDisk() // a no-op on a healthy disk
+			if now && !healthy {
+				log.Printf("cache-agent disk healthy again after probes")
+			}
+			healthy = now
+		}
+	}
 }
 
 func runStoreReconciler(ctx context.Context, store *regionalcache.Store) {
