@@ -604,13 +604,13 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 // retry twice; a missing object returns ErrNotFound at once.
 func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte, error) {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(err, 3); attempt++ {
 		var blob []byte
 		// Each round waits longer. One object can stall for minutes at the
 		// provider while every other GET is fast (measured on the rig: 117 s
 		// for one block, 1.3 s for the same GET minutes later); a fixed
 		// 20 s cut turned that stall into EIO in every guest reading it.
-		blob, err = s.getOnce(ctx, key, getTimeout<<(2*attempt), attempt < 2)
+		blob, err = s.getOnce(ctx, key, getTimeout<<(2*min(attempt, 2)), attempt < 2)
 		if err == nil {
 			raw, derr := Decode(blob)
 			if derr == nil && Sum(raw) == want {
@@ -629,18 +629,21 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 		if errors.Is(err, errGetStalled) {
 			continue // the stall already cost the wait; ask again now
 		}
-		if attempt < 2 && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
 			return nil, err
 		}
 	}
 	return nil, err
 }
 
-// getRetryWait is the pause before GET round attempt+2; a throttled GET
-// waits longer, since the bucket asked for fewer requests.
+// getRetryWait is the pause before GET round attempt+2. A GET the bucket
+// refused (a 5xx, SlowDown, a dropped connection) gets pts3.ServerRounds with
+// pts3.ServerWait between them: the client sends each request at most twice,
+// so the patience its ten sends gave every round comes from here, and a
+// guest read rides out a short outage instead of failing with EIO.
 func getRetryWait(err error, attempt int) time.Duration {
-	if pts3.Throttled(err) {
-		return pts3.Backoff(attempt + 3)
+	if pts3.ServerFailure(err) {
+		return pts3.ServerWait(err, attempt+1)
 	}
 	return time.Duration(attempt+1) * 200 * time.Millisecond
 }
@@ -652,35 +655,37 @@ func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 	// every retry and hedge; those readers keep it alive until they finish.
 	body = bytes.Clone(body)
 	var err error
+	// Four rounds, or pts3.ServerRounds for a PUT the bucket refused.
 	const attempts = 4
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := 0; ; attempt++ {
 		stall := putStallAfter(len(body))
-		if attempt == attempts-1 {
+		if attempt >= attempts-1 {
 			stall = putTimeout
 		}
 		if err = s.putHedged(ctx, key, body, stall); err == nil || ctx.Err() != nil {
 			return err
 		}
-		if attempt == attempts-1 {
-			break
+		if attempt+1 >= pts3.Rounds(err, attempts) {
+			return err
 		}
 		if sleepCtx(ctx, putRetryWait(err, attempt)) != nil {
 			return err
 		}
 	}
-	return err
 }
 
 // putRetryWait is the pause before PUT round attempt+2. A stalled request
 // already cost its wait, so the next round goes after a short jittered pause
-// rather than at once in step with every other stalled PUT. A throttled one
-// waits longest: the bucket asked for fewer requests.
+// rather than at once in step with every other stalled PUT. A PUT the bucket
+// refused (a 5xx, SlowDown, a dropped connection) waits pts3.ServerWait: the
+// client sends each request at most twice, so the patience its ten sends
+// gave every round comes from here, longest while the bucket is throttling.
 func putRetryWait(err error, attempt int) time.Duration {
 	switch {
-	case pts3.Throttled(err):
-		return pts3.Backoff(attempt + 3) // 0.5-1 s, 1-2 s, 2-4 s
 	case errors.Is(err, errPutStalled):
 		return pts3.Backoff(attempt + 1) // 125-250 ms, 250-500 ms, 0.5-1 s
+	case pts3.ServerFailure(err):
+		return pts3.ServerWait(err, attempt+1)
 	}
 	return time.Duration(attempt+1) * 500 * time.Millisecond
 }
@@ -1303,11 +1308,11 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 
 func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(err, 3); attempt++ {
 		var b []byte
 		// Retried like getVerified: a DNS or connection blip of a second
 		// or two otherwise fails a merge or a pull outright.
-		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*attempt), 64<<20, attempt < 2); err == nil {
+		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*min(attempt, 2)), 64<<20, attempt < 2); err == nil {
 			return b, nil
 		}
 		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
@@ -1316,7 +1321,7 @@ func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
 		if errors.Is(err, errGetStalled) {
 			continue
 		}
-		if attempt < 2 && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
 			return nil, err
 		}
 	}

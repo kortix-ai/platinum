@@ -862,12 +862,17 @@ func startCASHedge() bool {
 
 func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
 	var last error
-	for a := 0; a < tries; a++ {
+	// A PUT the bucket refused gets pts3.ServerRounds with ServerWait between
+	// them: the client sends each request at most twice now, so the patience
+	// its ten sends gave every try comes from here.
+	for a := 0; a < pts3.Rounds(last, tries); a++ {
 		if a > 0 {
-			select {
-			case <-ctx.Done():
+			wait := time.Duration(a) * 500 * time.Millisecond
+			if pts3.ServerFailure(last) {
+				wait = pts3.ServerWait(last, a)
+			}
+			if pts3.SleepCtx(ctx, wait) != nil {
 				return ctx.Err()
-			case <-time.After(time.Duration(a) * 500 * time.Millisecond):
 			}
 		}
 		// Take a host-wide slot for THIS attempt only. Acquired here, after the
@@ -903,7 +908,7 @@ func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body [
 			return ctx.Err()
 		}
 		last = err
-		log.Printf("[cas] PUT %s attempt %d/%d failed: %v", key, a+1, tries, err)
+		log.Printf("[cas] PUT %s attempt %d/%d failed: %v", key, a+1, pts3.Rounds(err, tries), err)
 	}
 	return last
 }

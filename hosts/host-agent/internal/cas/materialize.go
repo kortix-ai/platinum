@@ -23,6 +23,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // followerWaitTimeout bounds how long a second caller waits on the first
@@ -107,6 +108,15 @@ var ErrEncodedChunkCacheMiss = fs.ErrNotExist
 // a guarantee this sentinel upholds — it is attribution-only and practically
 // unreachable on a Linux TCP client in this path.
 var ErrEncodedChunkCacheDisabled = errors.ErrUnsupported
+
+// retryWait waits before retry attempt n: pts3.ServerWait when the last
+// error was the bucket refusing the request, else sleepBackoff.
+func retryWait(ctx context.Context, lastErr error, attempt int) error {
+	if pts3.ServerFailure(lastErr) {
+		return pts3.SleepCtx(ctx, pts3.ServerWait(lastErr, attempt))
+	}
+	return sleepBackoff(ctx, attempt)
+}
 
 // sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
 // to 50% jitter subtracted so concurrent fetchers spread out instead of
@@ -472,9 +482,9 @@ func (m *Materializer) statManifest(ctx context.Context, bucket, key string) (mi
 // compared against a recorded one.
 func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string) (string, error) {
 	var lastErr error
-	for attempt := 0; attempt < manifestHeadTries; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, manifestHeadTries); attempt++ {
 		if attempt > 0 {
-			if err := sleepBackoff(ctx, attempt); err != nil {
+			if err := retryWait(ctx, lastErr, attempt); err != nil {
 				return "", fmt.Errorf("manifest HEAD (key=%s) cancelled during backoff: %w", key, err)
 			}
 		}
@@ -491,7 +501,7 @@ func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string)
 		}
 		return info.ETag, nil
 	}
-	return "", fmt.Errorf("manifest HEAD (key=%s) after %d attempts: %w", key, manifestHeadTries, lastErr)
+	return "", fmt.Errorf("manifest HEAD (key=%s) after %d attempts: %w", key, pts3.Rounds(lastErr, manifestHeadTries), lastErr)
 }
 
 // Materialize ensures the rootfs at rootfsPath exists on local disk by
@@ -900,16 +910,20 @@ var materializeManifestAttemptTimeout = 30 * time.Second
 // the identity of exactly these bytes, which a later HEAD is not.
 func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) (body []byte, etag string, err error) {
 	var lastErr error
-	for attempt := 0; attempt < casMaterializeManifestTries; attempt++ {
+	// A GET the bucket refused gets pts3.ServerRounds with ServerWait between
+	// them (the patience the client's ten sends used to give each attempt).
+	for attempt := 0; attempt < pts3.Rounds(lastErr, casMaterializeManifestTries); attempt++ {
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
 		if attempt > 0 {
 			// Backoff, but bail immediately if the start is already aborting.
-			select {
-			case <-ctx.Done():
+			wait := time.Duration(attempt) * 500 * time.Millisecond
+			if pts3.ServerFailure(lastErr) {
+				wait = pts3.ServerWait(lastErr, attempt)
+			}
+			if pts3.SleepCtx(ctx, wait) != nil {
 				return nil, "", ctx.Err()
-			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
 		body, etag, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
@@ -918,7 +932,7 @@ func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key 
 		}
 		lastErr = err
 	}
-	return nil, "", fmt.Errorf("cas.materialize manifest after %d attempts: %w", casMaterializeManifestTries, lastErr)
+	return nil, "", fmt.Errorf("cas.materialize manifest after %d attempts: %w", pts3.Rounds(lastErr, casMaterializeManifestTries), lastErr)
 }
 
 // fetchManifestOnce performs a single get+read under its own fresh deadline.
@@ -1575,16 +1589,23 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// started together stay in lockstep and retry in a single burst, which is
 	// the same thundering herd one layer down.
 	key := path.Join(chunkPrefix, ChunkKeyPrefix, sha[:2], sha)
+	//
+	// A GET the bucket refused (a 5xx, SlowDown, a dropped connection) gets
+	// ServerRounds with ServerWait between them: the S3 client sends each
+	// request at most twice, so the patience its ten sends used to give
+	// every attempt comes from here. A stalled or corrupt fetch keeps
+	// chunkFetchTries.
 	var lastErr error
-	for attempt := 0; attempt < chunkFetchTries; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, chunkFetchTries); attempt++ {
 		if attempt > 0 {
-			if err := sleepBackoff(ctx, attempt); err != nil {
+			if err := retryWait(ctx, lastErr, attempt); err != nil {
 				return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
 			}
 		}
 		attemptStart := time.Now()
-		blob, err := m.s3GetChunkBlobHedged(ctx, bucket, key, chunkGetTimeout(attempt), &tr)
-		tr.s3Wait[attempt] = time.Since(attemptStart)
+		slot := min(attempt, chunkFetchTries-1)
+		blob, err := m.s3GetChunkBlobHedged(ctx, bucket, key, chunkGetTimeout(slot), &tr)
+		tr.s3Wait[slot] += time.Since(attemptStart)
 		tr.s3Attempts++
 		if err != nil {
 			lastErr = err

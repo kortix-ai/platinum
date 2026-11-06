@@ -25,12 +25,28 @@ type throttlingS3 struct {
 	// slowDownPuts / slowDownGets: how many more of each get a 503; <0 is all.
 	slowDownPuts, slowDownGets atomic.Int64
 	stallPuts                  atomic.Bool
+	// outageUntil: unix nanos before which every GET, HEAD and PUT gets a
+	// 500 InternalError, a bucket briefly down rather than throttling.
+	outageUntil atomic.Int64
 }
 
 func (f *throttlingS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slowDown := func(n *atomic.Int64) bool {
 		v := n.Load()
 		return v < 0 || (v > 0 && n.Add(-1) >= 0)
+	}
+	if time.Now().UnixNano() < f.outageUntil.Load() {
+		switch r.Method {
+		case http.MethodPut:
+			f.puts.Add(1)
+		case http.MethodGet:
+			f.gets.Add(1)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>`)
+		return
 	}
 	switch r.Method {
 	case http.MethodPut:
@@ -82,10 +98,10 @@ func TestClientRetriesAtMostOnce(t *testing.T) {
 	}
 }
 
-// A bucket answering 503 SlowDown to every PUT: one small PUT is its four
-// rounds of at most two sends, not the 50-90 requests the client's ten sends
-// inside each round and each hedge made. Only the first round can hedge (its
-// twins may start before its first 503 comes back); the rest do not.
+// A bucket answering 503 SlowDown to every PUT: one small PUT is its
+// ServerRounds rounds of at most two sends, not the 50-90 requests the
+// client's ten sends inside each round and each hedge made. Only the first
+// round can hedge (its twins may start before its first 503 comes back).
 func TestPutUnderSlowDownBoundsRequests(t *testing.T) {
 	st, f := newThrottlingStore(t)
 	f.slowDownPuts.Store(-1)
@@ -94,11 +110,11 @@ func TestPutUnderSlowDownBoundsRequests(t *testing.T) {
 	if err == nil || !pts3.Throttled(err) {
 		t.Fatalf("PutFile = %v, want a SlowDown", err)
 	}
-	if n, max := f.puts.Load(), int64((3+3)*pts3.ClientAttempts); n > max {
+	if n, max := f.puts.Load(), int64((2+pts3.ServerRounds)*pts3.ClientAttempts); n > max {
 		t.Fatalf("one PUT sent %d requests, want at most %d", n, max)
 	}
-	// The rounds back off: 0.5-1 s, 1-2 s, 2-4 s.
-	if d := time.Since(start); d < 3500*time.Millisecond {
+	// The rounds back off: 1-2 s, then 2-4 s.
+	if d := time.Since(start); d < 9*time.Second {
 		t.Fatalf("throttled PUT gave up after %s; its rounds did not back off", d)
 	}
 	if st.startHedge() {
@@ -159,8 +175,8 @@ func TestStalledPutBoundsRequests(t *testing.T) {
 	}
 }
 
-// GETs under SlowDown: three rounds of at most two sends; only the first
-// can carry a hedge.
+// GETs under SlowDown: ServerRounds rounds of at most two sends; only the
+// first can carry a hedge.
 func TestGetUnderSlowDownBoundsRequests(t *testing.T) {
 	st, f := newThrottlingStore(t)
 	if err := st.PutFile(context.Background(), "idx/page", []byte("page")); err != nil {
@@ -171,7 +187,7 @@ func TestGetUnderSlowDownBoundsRequests(t *testing.T) {
 	if err == nil {
 		t.Fatal("GetFile succeeded through a SlowDown")
 	}
-	if n, max := f.gets.Load(), int64((3+1)*pts3.ClientAttempts); n > max {
+	if n, max := f.gets.Load(), int64((pts3.ServerRounds+1)*pts3.ClientAttempts); n > max {
 		t.Fatalf("one GET sent %d requests, want at most %d", n, max)
 	}
 }

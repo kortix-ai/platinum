@@ -56,8 +56,15 @@ func TestRetry(t *testing.T) {
 
 	n = 0
 	err = Retry(ctx, 5, func(context.Context) error { n++; return slow })
-	if !Throttled(err) || n != 5 {
-		t.Fatalf("throttled op: err=%v calls=%d, want SlowDown after 5", err, n)
+	if !Throttled(err) || n != ServerRounds {
+		t.Fatalf("throttled op: err=%v calls=%d, want SlowDown after %d", err, n, ServerRounds)
+	}
+
+	// A request cut by its own deadline is not a server failure: base rounds.
+	n = 0
+	err = Retry(ctx, 3, func(context.Context) error { n++; return context.DeadlineExceeded })
+	if n != 3 || err == nil {
+		t.Fatalf("deadline: err=%v calls=%d, want 3 calls", err, n)
 	}
 
 	n = 0
@@ -72,6 +79,35 @@ func TestRetry(t *testing.T) {
 	err = Retry(cctx, 5, func(context.Context) error { n++; cancel(); return slow })
 	if n != 1 || err == nil {
 		t.Fatalf("canceled ctx: err=%v calls=%d, want one call", err, n)
+	}
+}
+
+// The waits ServerRounds spreads a server failure over cover a ~3 s outage
+// even at their shortest, and a throttled one more.
+func TestServerRoundsPatience(t *testing.T) {
+	slow := minio.ErrorResponse{StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}
+	five := minio.ErrorResponse{StatusCode: 500, Code: "InternalError"}
+	for _, c := range []struct {
+		err      error
+		min, max time.Duration
+	}{{five, 5750 * time.Millisecond, 11500 * time.Millisecond}, {slow, 9 * time.Second, 18 * time.Second}} {
+		lo, hi := time.Duration(0), time.Duration(0)
+		for a := 1; a < ServerRounds; a++ {
+			want := min(retryBase<<(a), retryCap)
+			if Throttled(c.err) {
+				want = min(retryBase<<(a+2), retryCap)
+			}
+			lo, hi = lo+want/2, hi+want
+			if d := ServerWait(c.err, a); d < want/2 || d > want {
+				t.Fatalf("ServerWait(%v, %d) = %s", c.err, a, d)
+			}
+		}
+		if lo != c.min || hi != c.max {
+			t.Fatalf("%v: patience %s-%s, want %s-%s", c.err, lo, hi, c.min, c.max)
+		}
+	}
+	if Rounds(five, 3) != ServerRounds || Rounds(context.DeadlineExceeded, 3) != 3 || Rounds(io.ErrUnexpectedEOF, 3) != ServerRounds {
+		t.Fatal("Rounds misclassifies")
 	}
 }
 

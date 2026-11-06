@@ -390,15 +390,20 @@ func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, ke
 // never list/abort other uploads by key (another writer may own them).
 func (c *Client) createMultipart(ctx context.Context, core minio.Core, key string) (string, error) {
 	var lastErr error
-	for attempt := 0; attempt < uploadCreateAttempts; attempt++ {
+	attempt := 0
+	for ; attempt < Rounds(lastErr, uploadCreateAttempts); attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
+			// A refused request waits ServerWait: the client no longer
+			// spends ten sends' worth of patience inside each round.
+			wait := time.Duration(attempt) * uploadCreateBackoff
+			if ServerFailure(lastErr) {
+				wait = ServerWait(lastErr, attempt)
+			}
+			if SleepCtx(ctx, wait) != nil {
 				return "", ctx.Err()
-			case <-time.After(time.Duration(attempt) * uploadCreateBackoff):
 			}
 		}
 		actx, cancel := context.WithTimeout(ctx, uploadCreateTimeout)
@@ -415,7 +420,7 @@ func (c *Client) createMultipart(ctx context.Context, core minio.Core, key strin
 			return "", err
 		}
 	}
-	return "", fmt.Errorf("after %d attempts: %w", uploadCreateAttempts, lastErr)
+	return "", fmt.Errorf("after %d attempts: %w", attempt, lastErr)
 }
 
 // putPart uploads one part, retrying it in isolation.
@@ -430,17 +435,19 @@ func (c *Client) putPart(
 	f *os.File, off, n int64,
 ) (minio.ObjectPart, error) {
 	var lastErr error
-	for attempt := 1; attempt <= uploadPartAttempts; attempt++ {
+	attempt := 1
+	// A stalled part gets uploadPartAttempts; a part the bucket refused gets
+	// ServerRounds with ServerWait between them, the patience the client's
+	// ten sends used to give each attempt.
+	for ; attempt <= Rounds(lastErr, uploadPartAttempts); attempt++ {
 		// The parent context carries the whole-object budget, so a part can
 		// never outlive it however many attempts remain.
-		// The client retries a part once at most; the wait between rounds
-		// is here, longer while the bucket is throttling.
 		if attempt > 1 {
-			n := attempt - 1
-			if Throttled(lastErr) {
-				n += 2
+			wait := Backoff(attempt - 1)
+			if ServerFailure(lastErr) {
+				wait = ServerWait(lastErr, attempt-1)
 			}
-			_ = SleepBackoff(ctx, n)
+			_ = SleepCtx(ctx, wait)
 		}
 		if err := ctx.Err(); err != nil {
 			if lastErr != nil {
@@ -457,7 +464,7 @@ func (c *Client) putPart(
 		}
 		lastErr = err
 	}
-	return minio.ObjectPart{}, fmt.Errorf("after %d attempts: %w", uploadPartAttempts, lastErr)
+	return minio.ObjectPart{}, fmt.Errorf("after %d attempts: %w", attempt-1, lastErr)
 }
 
 // abortMultipart discards an upload's parts. Best-effort and on its own short
