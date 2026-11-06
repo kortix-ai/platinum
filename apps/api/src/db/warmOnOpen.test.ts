@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { applyWarmCap, armWarm, warmCapFor, warmOptsFor, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
+import { applyWarmCap, armWarm, isLifecycleRequest, pinWarm, warmCapFor, warmOptsFor, warmPinned, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
 
 test('PT_DB_WARM_ON_OPEN: unset is the default, 0 or junk is off, a number caps it', () => {
   expect(warmCapFor(undefined)).toBe(WARM_DEFAULT);
@@ -99,6 +99,28 @@ test('a statement\'s long-run rank survives a swap; a snapshot from before it ex
   expect(by(ranked.string).rank).toBe(ranked.rank);
   const written = warmEntries(c).find((e) => e.string === ranked.string)!;
   expect(written.rank).toBeGreaterThan(written.score);
+});
+
+test('the requests a caller is blocked on are the sandbox create, start, stop and their aliases', () => {
+  for (const p of ['/v1/sandboxes', '/v1/sandboxes/sbx_1/start', '/v1/sandboxes/sbx_1/stop', '/v1/sandboxes/sbx_1/resume',
+    '/v1/sandboxes/sbx_1/pause', '/v1/sandboxes/sbx_1/restart']) expect(isLifecycleRequest('POST', p)).toBe(true);
+  expect(isLifecycleRequest('GET', '/v1/sandboxes')).toBe(false);
+  expect(isLifecycleRequest('POST', '/v1/sandboxes/sbx_1/exec')).toBe(false);
+  expect(isLifecycleRequest('POST', '/v1/volumes')).toBe(false);
+});
+
+test('pinWarm marks what runs inside it, across awaits, and nothing outside', async () => {
+  expect(warmPinned()).toBe(false);
+  const seen = await pinWarm(async () => { await Bun.sleep(1); return warmPinned(); });
+  expect(seen).toBe(true);
+  expect(warmPinned()).toBe(false);
+});
+
+test('a pin survives a swap', () => {
+  const c = fakeClient();
+  const pinned = { ...entry('select p from t where id = $1', c.options.warm.min_score * 8), pin: true };
+  seedWarm(c, [pinned], 0);
+  expect(warmEntries(c).find((e) => e.string === pinned.string)!.pin).toBe(true);
 });
 
 test('a statement the new process already ran keeps its own count', () => {

@@ -31,6 +31,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { db } from '../db/client';
+import { warmPinned } from '../db/warmOnOpen';
 import { K, resetConfig, setConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -702,6 +703,25 @@ describe('cross-host resume: concurrency', () => {
     expect(body.code).toBeUndefined();
     expect(response.status).toBeLessThan(300);
     expect(['starting', 'running']).toContain(body.state);
+  });
+
+  // warm-on-open pins what a caller is blocked on (db/warmOnOpen.ts): the route
+  // must reach the driver with the pin on.
+  dbTest('a resume runs its statements pinned for warm-on-open', async () => {
+    const src = await readyHost(uniqFamily());
+    const id = await stoppedSbx(src);
+    await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
+    const seen: boolean[] = [];
+    const select = db.select.bind(db) as any;
+    const spy = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      seen.push(warmPinned());
+      return select(fields);
+    }) as any);
+    await resume(id);
+    spy.mockRestore();
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(Boolean)).toBe(true);
+    expect(warmPinned()).toBe(false);
   });
 
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {

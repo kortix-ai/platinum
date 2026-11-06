@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
-import { applyWarmCap, armWarm, seedWarm, warmEntries } from './warmOnOpen';
+import { applyWarmCap, armWarm, pinWarm, seedWarm, warmEntries, warmPinned } from './warmOnOpen';
 
 // patches/postgres@3.4.9.patch, warm on open: a new connection prepares the
 // statements its client used recently before it runs its first query, so a
@@ -456,6 +456,34 @@ run('with a tight cap, the transaction statement used most over hours beats one 
     expect(warms[0].sent).toBe(1);
     expect(warms[0].eligible).toBe(2);
     expect(await preparedOn(sql, 'select id from warm_probe where v = $1')).toBe(true);
+    expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
+// The same night's second lesson: the commit path outranked the create on the
+// slow count too, so what a person waits on is pinned, not ranked.
+run('with a tight cap, a statement run for a person beats a transaction statement used far more', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = postgres(proxied, {
+    max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: 1, warm_min_per_min: 0, warm_pinned: warmPinned, onwarm: (s: Warm) => warms.push(s),
+  } as any);
+  try {
+    const p = await pid(sql);
+    for (let i = 0; i < 12; i++) {
+      await sql.begin(async (tx) => { await tx`select v from warm_probe where id = ${1}`; }); // the busy path
+    }
+    await pinWarm(() => sql.begin(async (tx) => {
+      // Pipelined like the spawn transaction's reads: the mark must survive the queue.
+      await Promise.all([tx`select id from warm_probe where v = ${'pinned'}`, tx`select 1 from warm_probe where id = ${2}`]);
+    }));
+    const pinned = [...(sql as any).options.warm.seen.values()].filter((e: any) => e.pin).map((e: any) => e.string);
+    expect(pinned.length).toBe(2);
+    await recycle(sql, p);
+    expect(warms[0].sent).toBe(1);
     expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
   } finally {
     await sql.end({ timeout: 2 });

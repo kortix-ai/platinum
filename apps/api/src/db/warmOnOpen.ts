@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 // Warm on open — patches/postgres@3.4.9.patch (connection.js startWarm).
 //
 // A connection prepares a statement the first time it runs it, and a cold
@@ -28,6 +30,28 @@
 
 export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number };
 
+// ── WHAT A PERSON IS WAITING ON ──────────────────────────────────────────────
+//
+// The cap holds fewer statements than transactions use (133 against 64 on prod),
+// so some stay cold. Ranking them by use, even over hours, keeps the busiest:
+// on the night of 2026-11-06 the hosts' volume commits outranked the create's
+// statements while one tenant's creates were quiet, and every other tenant's
+// create paid +150 ms inside its transaction. A statement run for a sandbox
+// create, start or stop is pinned instead, so the caller's path is warm whatever
+// else is busy.
+const warmPin = new AsyncLocalStorage<true>();
+
+/** Run `fn` with every statement it reaches pinned for warm-on-open. */
+export const pinWarm = <T>(fn: () => T): T => warmPin.run(true, fn);
+
+/** The driver's question: is the statement being built one to pin? */
+export const warmPinned = (): boolean => warmPin.getStore() === true;
+
+const LIFECYCLE = /^\/v1\/sandboxes(\/[^/]+\/(start|stop|resume|pause|restart))?\/?$/;
+
+/** A request a caller is blocked on until a sandbox changes state. */
+export const isLifecycleRequest = (method: string, path: string): boolean => method === 'POST' && LIFECYCLE.test(path);
+
 export const WARM_DEFAULT = 128;
 export const WARM_MAX = 512;
 
@@ -44,6 +68,7 @@ export function warmOptsFor(pool: string, prepare: boolean, env: string | undefi
   if (cap === 0) return {};
   return {
     warm_statements: cap,
+    warm_pinned: warmPinned,
     onwarm: (s: WarmStats) => console.log(
       `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)}`),
   };
@@ -110,7 +135,7 @@ export function applyWarmCap(cap: number): void {
  * use count when written, `rank` its slower count (what orders it under the
  * cap). A snapshot from before `rank` existed has none: it starts from `score`.
  */
-export type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean };
+export type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean; pin?: boolean };
 
 export const WARM_SNAPSHOT_EVERY_MS = 60_000;
 /** Older than this, a snapshot is ignored: every score in it has decayed by 2^12. */
@@ -133,7 +158,7 @@ export function warmEntries(client: { options?: any }, now = performance.now()):
   for (const e of warm.seen.values()) {
     const score = e.n * Math.pow(0.5, (now - e.at) / warm.half_life_ms);
     const rank = (e.rank || e.n) * Math.pow(0.5, (now - e.at) / warm.rank_half_life_ms);
-    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true });
+    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true, pin: e.pin === true });
   }
   return out.sort((a, b) => b.score - a.score);
 }
@@ -165,7 +190,7 @@ export function seedWarm(client: { options?: any }, entries: unknown[], ageMs = 
   let added = 0;
   for (const e of ok) {
     if (warm.seen.has(e.signature)) continue;
-    warm.seen.set(e.signature, { signature: e.signature, string: e.string, types: e.types.slice(), n: e.score, rank: e.rank, at: now, tx: e.tx === true });
+    warm.seen.set(e.signature, { signature: e.signature, string: e.string, types: e.types.slice(), n: e.score, rank: e.rank, at: now, tx: e.tx === true, pin: e.pin === true });
     added++;
     if (warm.seen.size > warm.track) warm.seen.delete(warm.seen.keys().next().value);
   }

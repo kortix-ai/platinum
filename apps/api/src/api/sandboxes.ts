@@ -23,6 +23,7 @@ import {
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
 import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
+import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
@@ -3357,6 +3358,9 @@ type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?
 const CREDIT_GATE_REUSE_MS = 2_000;
 
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
+
+  // A caller is blocked on these: their statements stay warm whatever else is busy.
+  .use('*', async (c, next) => (isLifecycleRequest(c.req.method, c.req.path) ? pinWarm(next) : next()))
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
   // /exec on a cell, which is not a shell, would otherwise run an arbitrary
