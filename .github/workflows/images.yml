@@ -3,7 +3,8 @@
 #   ghcr.io/kortix-ai/platinum-web   web console
 #
 # Pull request -> build both, run infra/compose/smoke.sh against them. Never pushes.
-# Push to main -> the same build and smoke, then push :sha-<12 hex> and :edge.
+# Push to main -> the same build and smoke, then push :sha-<12 hex> for every
+#                 commit, and move :edge if the commit is still main's head.
 # Tag vX.Y.Z   -> no rebuild: the tag's commit must be on main and its :sha-<12 hex>
 #                 images (pushed only after their smoke passed) must exist; those
 #                 same digests get :X.Y.Z, and :latest when X.Y.Z is the highest
@@ -37,8 +38,11 @@ on:
 permissions:
   contents: read
 
+# Pull requests: one run per PR, the newest wins. Pushes: one group per commit,
+# so every main commit gets its own :sha- images (a release can only tag a commit
+# that has them) instead of only the newest of a burst of merges.
 concurrency:
-  group: images-${{ github.ref }}
+  group: images-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -75,7 +79,6 @@ jobs:
           images: ${{ env.API_IMAGE }}
           tags: |
             type=raw,value=sha-${{ steps.v.outputs.short }}
-            type=raw,value=edge
           labels: |
             org.opencontainers.image.title=platinum-api
             org.opencontainers.image.description=Platinum control plane: API server, migrations and the sandbox-host install bundle
@@ -89,7 +92,6 @@ jobs:
           images: ${{ env.WEB_IMAGE }}
           tags: |
             type=raw,value=sha-${{ steps.v.outputs.short }}
-            type=raw,value=edge
           labels: |
             org.opencontainers.image.title=platinum-web
             org.opencontainers.image.description=Platinum web console
@@ -171,6 +173,22 @@ jobs:
           annotations: ${{ steps.meta_web.outputs.annotations }}
           cache-from: type=gha,scope=platinum-web
 
+      # Builds of consecutive main commits can finish out of order, so :edge only
+      # moves when this commit is still the head of main, and then to the exact
+      # digests just pushed.
+      - name: Move :edge
+        id: edge
+        if: steps.v.outputs.publish == 'true'
+        run: |
+          head="$(git ls-remote origin refs/heads/main | cut -c1-12)"
+          if [ "$head" != "${{ steps.v.outputs.short }}" ]; then
+            echo "main is at $head now; leaving :edge where it is"; echo "moved=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          for img in "$API_IMAGE" "$WEB_IMAGE"; do
+            docker buildx imagetools create -t "$img:edge" "$img:sha-${{ steps.v.outputs.short }}"
+          done
+          echo "moved=true" >> "$GITHUB_OUTPUT"
+
       - name: Summary
         if: steps.v.outputs.publish == 'true'
         run: |
@@ -180,7 +198,7 @@ jobs:
             echo "${API_IMAGE}:sha-${{ steps.v.outputs.short }}  ${{ steps.push_api.outputs.digest }}"
             echo "${WEB_IMAGE}:sha-${{ steps.v.outputs.short }}  ${{ steps.push_web.outputs.digest }}"
             echo '```'
-            echo "Also tagged :edge."
+            [ "${{ steps.edge.outputs.moved }}" = true ] && echo "Also tagged :edge." || echo ":edge not moved (main has moved on)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
