@@ -565,14 +565,12 @@ export async function finalizeInterval(args: {
     // transition takes its exclusive counterpart first, so an old generation
     // cannot claim after the transition commits and the two paths cannot invert
     // their lock order.
-    // Three reads that used to be four sequential round trips: the advisory
-    // lock (inside lockBillingConfig, awaited first there), the watermark row
-    // under FOR UPDATE, and the liveness check. Started together they are
-    // pipelined on the transaction's connection in exactly this send order —
-    // lock first, then the two row reads, then lockBillingConfig's config
-    // reads once the lock resolves — so every read still executes after the
-    // lock is held. If the lock is not granted the two row reads were wasted
-    // and the transaction ends; nothing was written.
+    // The advisory lock and its two config reads (lockBillingConfig's raw
+    // batch), then the watermark FOR UPDATE and liveness check share a flight
+    // on the transaction's one connection. The lock still executes first. If
+    // its try-lock is denied the reads were wasted and nothing is written.
+    // The boundary is re-read AGAIN below, after the watermark lock: this
+    // generation snapshot cannot replace that cutover fence.
     const [generation, wmRows, aliveRows] = await Promise.all([
       lockBillingConfig(tx, 'try-shared'),
       tx.execute(sql`
