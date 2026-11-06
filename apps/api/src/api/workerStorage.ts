@@ -22,7 +22,7 @@ import { isOrgTombstoned } from '../orgTombstone';
 import { getOrgSuspension } from '../orgSuspension';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
-import { billingSinks, configLoaded, K } from '../config';
+import { billingSinks, cellRuntimeEnabled, configLoaded, K } from '../config';
 import { debitScope, meterPrice, recordCharge } from '../meterCharge';
 import { shipKeys } from '../billingSettlementShip';
 import { db } from '../db/client';
@@ -63,6 +63,8 @@ export function _setKeyStatusForTests(fn: (id: string) => Promise<boolean>) { ke
 async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
   if (await isOrgTombstoned(g.orgId)) return false;
   if (await getOrgSuspension(g.orgId)) return false;
+  // The org lost Workers: a credential minted before that stops here, not at its expiry.
+  if (!cellRuntimeEnabled(g.orgId)) return false;
   if (!g.apiKeyId) return true;
   const hit = keyLive.get(g.apiKeyId);
   if (hit && Date.now() - hit.at < 30_000) return hit.live;

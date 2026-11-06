@@ -358,13 +358,3 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
-## Workers
-
-```ts
-const cred = await pt.workers.storageCredentials('pi-agent');   // for stock `celld deploy` / `celld r2`
-await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
-const { workers } = await pt.workers.list();            // name, script_name, version, cells
-await pt.workers.activate('pi-agent', version);         // { cells, restart_required: false } — cells adopt it within 30 s
-```
-
-`storageCredentials(name)` is a short-lived S3 credential for one Worker's folder: run `celld deploy --bucket <bucket> --endpoint <endpoint> --region <region>` with it to deploy everything celld supports. `deploy` is the one-module upload: `manifestFromWrangler(config)` builds celld's manifest for Durable Objects, services and string vars (pinned against manifests celld 0.6.2 wrote) and throws on anything only `celld deploy` can carry.
