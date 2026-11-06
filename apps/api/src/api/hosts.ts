@@ -74,6 +74,7 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
+import { hostReportFromStates } from '../sandboxState';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -772,7 +773,9 @@ const CompleteBody = z.object({
   status: z.enum(['done', 'failed']),
   result: z.any().optional(),
   errorMessage: z.string().optional(),
-  // Optional state changes the host agent reports back about a sandbox
+  // Optional state changes the host agent reports back about a sandbox.
+  // `state` stays a string so a value outside the alphabet finalizes the
+  // command and is dropped (below) rather than 400 and retried for ever.
   sandboxStateUpdate: z.object({
     sandboxId: z.string(),
     state: z.string(),
@@ -3451,7 +3454,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (origCmd && body.sandboxStateUpdate) {
       const u = body.sandboxStateUpdate;
       const subject = commandSandboxId(origCmd);
-      const reason = u.sandboxId !== subject
+      // A state no host writes (sandboxState.ts HOST_REPORTED_SANDBOX_STATES)
+      // would be mirrored verbatim, and every state list would misread it.
+      const reason = !hostReportFromStates(u.state)
+        ? `reports state ${JSON.stringify(u.state).slice(0, 40)}, which no host writes`
+        : u.sandboxId !== subject
         ? `names ${u.sandboxId}, but ${origCmd.op} ${origCmd.id} was issued for ${subject ?? 'no sandbox'}`
         : u.state === 'deleted' && !DELETING_OPS.has(origCmd.op)
         ? `reports deleted from ${origCmd.op}, which does not delete a sandbox`
@@ -3892,6 +3899,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sandboxStateUpdateCausallyOwned = sandboxStateUpdatePlacementOwned
           && !staleSnapshotStartCompletion
           && (body.sandboxStateUpdate.state === 'deleted' || !lockedSandbox?.deletedAt)
+          // The transition itself (sandboxState.ts hostReportFromStates): no
+          // host report moves a row out of an archive, whose image is in S3
+          // and whose local bytes are gone, except the archive's own completion.
+          && (hostReportFromStates(body.sandboxStateUpdate.state) ?? []).includes(lockedSandbox?.state as any)
           && (origCmd?.op !== 'sandbox.stop'
             || lockedSandbox?.state === 'stopping'
             || lockedSandbox?.state === 'migrating');
@@ -4292,6 +4303,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const conds = [eq(sandboxes.id, u.sandboxId), eq(sandboxes.hostId, hostId)];
         if (stopCausalGuard) conds.push(inArray(sandboxes.state, ['stopping', 'migrating']));
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
+        // Mirrors the transition check in sandboxStateUpdateCausallyOwned.
+        conds.push(inArray(sandboxes.state, hostReportFromStates(u.state) ?? []));
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
           .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state });
