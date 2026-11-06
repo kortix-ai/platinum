@@ -112,6 +112,13 @@ const COMMIT_WAIT_MS = 60_000;
  * command id. A save longer than that is polled: `Prefer: respond-async`.
  */
 const COMMIT_HOLD_MS = 75_000;
+/**
+ * How long past its command wait a mount commit still waits for a queued
+ * commit's merge; one not merged by then answers 'queued' with its id.
+ */
+const COMMIT_MERGE_GRACE_MS = 5_000;
+/** The longest a queued commit's merge is waited on. */
+const MERGE_WAIT_MS = 30_000;
 const COMMIT_HOLD_IDLE_S = 85;
 /**
  * A detach answers 202 with its command id after this; its final commit
@@ -539,7 +546,8 @@ export const volumesRoute = new Hono<Env>()
       c.header('Preference-Applied', 'respond-async');
       return c.json({ state: 'running', command_ids: jobs.map((j) => j.command_id), commits: pending() }, 202);
     };
-    // A held request leaves the merge barrier its last 10 s, as before.
+    // A held request leaves its last 10 s to the merges and the barrier, which
+    // share what is left until the deadline.
     const cmdWait = Math.max(0, deadline - Date.now() - (pref.async ? 0 : 10_000));
     const cmds = await Promise.all(jobs.map((j) => waitForCommand(j.command_id, cmdWait)));
     const still = jobs.filter((_, i) => !cmds[i]);
@@ -552,7 +560,7 @@ export const volumesRoute = new Hono<Env>()
     for (const cmd of cmds) if (cmd!.status === 'failed') throw hostFailure(cmd!, 'commit_failed');
     const commits = await Promise.all(jobs.map(async (j, i) => {
       const r = (cmds[i]!.result ?? {}) as any;
-      const res = (await hostCommitToApi(vol.id, r))
+      const res = (await hostCommitToApi(vol.id, r, deadline))
         ?? toCommitResult({ commit_id: j.base ?? '', outcome: 'noop', head_commit_id: (await currentHead(vol.id)) ?? r.headCommitId ?? '' });
       return { mount_id: j.mount_id, sandbox_id: j.sandbox_id, commit_id: res.commit_id, outcome: res.outcome };
     }));
@@ -930,7 +938,9 @@ export const volumesRoute = new Hono<Env>()
  */
 const PUBLISH_WAIT_MS = 55_000;
 /** The synchronous holds, for the test that keeps them under the edge's budget. */
-export const COMMIT_HOLDS = { mountMs: COMMIT_HOLD_MS, mountIdleS: COMMIT_HOLD_IDLE_S, publishMs: PUBLISH_WAIT_MS, asyncMs: COMMIT_ASYNC_WAIT_MS } as const;
+export const COMMIT_HOLDS = {
+  mountMs: COMMIT_HOLD_MS, mergeGraceMs: COMMIT_MERGE_GRACE_MS, mountIdleS: COMMIT_HOLD_IDLE_S, publishMs: PUBLISH_WAIT_MS, asyncMs: COMMIT_ASYNC_WAIT_MS,
+} as const;
 /** A publish poll names at most this many commands (one per mount). */
 const MAX_MOUNTS_PER_VOLUME_POLL = 256;
 type PublishJob = { mount_id: string; sandbox_id: string; command_id: string; base: string | null };
@@ -1142,8 +1152,12 @@ async function commitLandedSince(m: { id: string; volumeId: string }, since: Dat
   return toCommitResult({ commit_id: row.id, outcome: row.onHead ? 'fast' : 'queued', head_commit_id: vol?.head ?? row.id });
 }
 
-/** HostCommitResult → CommitResult, waiting for the merge when the commit was queued. */
-async function hostCommitToApi(volumeId: string, r: any): Promise<CommitResultApi | null> {
+/**
+ * HostCommitResult → CommitResult, waiting for the merge when the commit was
+ * queued: up to 30 s, and never past `deadline` (epoch ms) when given. A merge
+ * not done by then answers the queued outcome with the commit's id.
+ */
+async function hostCommitToApi(volumeId: string, r: any, deadline?: number): Promise<CommitResultApi | null> {
   if (!r || !r.commitId) return null;
   const base = toCommitResult({
     commit_id: r.commitId, outcome: r.outcome, head_commit_id: r.headCommitId,
@@ -1152,7 +1166,8 @@ async function hostCommitToApi(volumeId: string, r: any): Promise<CommitResultAp
   });
   let out: CommitResultApi = base;
   if (base.outcome === 'queued' && r.mergeJobId) {
-    const merged = await awaitMerge(volumeId, r.mergeJobId, r.commitId, 30_000);
+    const waitMs = deadline === undefined ? MERGE_WAIT_MS : Math.min(MERGE_WAIT_MS, Math.max(0, deadline - Date.now()));
+    const merged = await awaitMerge(volumeId, r.mergeJobId, r.commitId, waitMs);
     if (merged) out = { ...base, ...merged };
   }
   // The host names the head it knew when it committed, which can be older
@@ -1521,6 +1536,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
       await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId, joined: started.joined } });
     }
     if (!wait) return running(cmdId);
+    // The command's wait, then a queued commit's merge for at most
+    // COMMIT_MERGE_GRACE_MS past it: the whole answer stays inside the edge's
+    // budget (COMMIT_HOLDS).
+    const deadline = Date.now() + pref.waitMs;
     const cmd = pref.async ? await waitForCommand(cmdId, pref.waitMs) : await holdingRequest(c, () => waitForCommand(cmdId, pref.waitMs));
     if (!cmd) {
       if (pref.async) return running(cmdId);
@@ -1528,7 +1547,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     }
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const r = (cmd.result ?? {}) as any;
-    const res = await hostCommitToApi(m.volumeId, r);
+    const res = await hostCommitToApi(m.volumeId, r, Math.max(deadline, Date.now()) + COMMIT_MERGE_GRACE_MS);
     return c.json(res ?? toCommitResult({ commit_id: m.baseCommitId ?? '', outcome: 'noop', head_commit_id: (await currentHead(m.volumeId)) ?? r.headCommitId ?? '' }));
   }))
 

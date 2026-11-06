@@ -195,8 +195,10 @@ dbTest('a commit waited on without Prefer lifts the request idle timeout and ans
 // the server closes a request idle for SERVER_IDLE_TIMEOUT_S unless lifted.
 dbTest('every synchronous commit hold answers inside the edge budget', () => {
   const EDGE_MS = 90_000;
-  expect(COMMIT_HOLDS.mountMs).toBeLessThanOrEqual(80_000);
-  expect(COMMIT_HOLDS.mountIdleS * 1000).toBeGreaterThan(COMMIT_HOLDS.mountMs);
+  // The command's hold plus a queued commit's merge, every route.
+  expect(COMMIT_HOLDS.mountMs + COMMIT_HOLDS.mergeGraceMs).toBeLessThanOrEqual(85_000);
+  expect(COMMIT_HOLDS.asyncMs + COMMIT_HOLDS.mergeGraceMs).toBeLessThan(SERVER_IDLE_TIMEOUT_S * 1000);
+  expect(COMMIT_HOLDS.mountIdleS * 1000).toBeGreaterThan(COMMIT_HOLDS.mountMs + COMMIT_HOLDS.mergeGraceMs);
   expect(COMMIT_HOLDS.mountIdleS * 1000).toBeLessThan(EDGE_MS);
   // A publish is not lifted: it answers before the idle timeout, and before an
   // older SDK's 70 s request timeout, with the typed 503.
@@ -233,6 +235,33 @@ dbTest('a publish still running answers 202 with its command ids, and a poll by 
   expect(r.commit_id).toBe(head);
   expect(r.commits).toEqual([{ mount_id: mountId, sandbox_id: sbx, commit_id: head, outcome: 'noop' }]);
   expect((await commitCommands(sbx)).length).toBe(1);
+}, 90_000);
+
+// A commit the host queued for a merge that does not finish: the merge wait
+// ends at the request's deadline, not 30 s after the command, and the answer
+// is the queued commit (a publish's barrier is not met: 202).
+dbTest('a queued merge is waited on only until the request deadline', async () => {
+  const sbx = await mountedSandbox();
+  const [{ id: mountId }] = await pg`SELECT id FROM volume_mounts WHERE sandbox_id = ${sbx}`;
+  const side = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${side}, ${volId}, ${ORG}, false, 'side', 'system', ${sha('2')}, ${sha('e')}, 1073741824, true)`;
+  const queued = { commitId: side, outcome: 'queued', mergeJobId: 'vmj_never', headCommitId: head };
+
+  const cmd = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  await finish(cmd, 'done', queued);
+  let t = Date.now();
+  const r = await commit(sbx, { command_id: cmd }, ASYNC);
+  expect(r.status).toBe(200);
+  expect(await r.json()).toMatchObject({ commit_id: side, outcome: 'queued' });
+  expect(Date.now() - t).toBeLessThan(1_000 + COMMIT_HOLDS.mergeGraceMs + 3_000);
+
+  const p = await (await publish({ mount_id: mountId }, ASYNC)).json() as any;
+  await finish(p.command_ids[0], 'done', queued);
+  t = Date.now();
+  const polled = await publish({ command_ids: p.command_ids }, ASYNC);
+  expect(polled.status).toBe(202);
+  expect(Date.now() - t).toBeLessThan(1_000 + 3_000);
 }, 90_000);
 
 dbTest('a publish poll names only commits of this volume', async () => {
