@@ -4925,8 +4925,14 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            -- /start keeps the claim for a copy that outlives the inline wait
            -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
            -- nothing else would explain a claim older than the grace.
+           -- No upper bound. NOW() is when this statement began and its snapshot
+           -- comes after planning, so a claim can be visible here with a later
+           -- timestamp than NOW(). That is the freshest claim there is: read as
+           -- stale, it reverted a start 20 ms before its command landed. PROD
+           -- 2026-11-06 22:34:17, sbx_01M6SFYS1HFJ6KR7ZTHRE6GKXC: the host
+           -- finished the start, the row said stopped, /start hung for 30 s.
            ((s.lifecycle_claimed_at IS NOT NULL
-             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW())
+             AND s.lifecycle_claimed_at >= NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL)
             OR (s.lifecycle_claimed_at IS NOT NULL AND EXISTS (
                   SELECT 1 FROM ${hostCommands} f
                    WHERE f.sandbox_id = s.id AND f.op = 'sandbox.fetch_snap'
