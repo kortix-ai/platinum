@@ -108,11 +108,21 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 
 // ── retention pass (hourly) ───────────────────────────────────────────────
 
-export async function pinnedCommitIds(volumeId: string, opts: { subimages?: boolean } = {}): Promise<Set<string>> {
+// The pass runs on the sweep's own client, not the shared request pool. It walks
+// every volume eight at a time, reading all of a volume's unpurged commits, and
+// postgres.js pipelines a request's statement onto a busy connection when none is
+// idle. Prod 2026-11-06, leaving out the minutes after each swap: the 13 windows of
+// the pass's [db.background.slow] lines held 16% of the day, 39% of its [db.hedge]
+// lines and 47% of its GET /v1/sandboxes/:id over 5 s, and a single read ran 25 s
+// on a request connection at 11:05. On the sweep client only the sweep waits (see
+// sweepDb).
+
+export async function pinnedCommitIds(volumeId: string, opts: { subimages?: boolean; ex?: typeof db } = {}): Promise<Set<string>> {
+  const ex = opts.ex ?? db;
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
-    db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
+    ex.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
     // Every row not ended, whatever its state: a mount marked lost with its
     // host (markHostMountsLost) is not ended, and the host may come back with
     // the VM still writing. Pinned by state, its base and given were thinned
@@ -124,7 +134,7 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
     // its host committed through after it ended, whatever dirty bytes it last
     // reported: that host still holds the mount, and its next commit merges
     // against the same base and given.
-    db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
+    ex.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.unmountedAt} IS NULL
         OR ${volumeMounts.state} NOT IN ('unmounted','lost','failed')
         OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days')
@@ -143,7 +153,7 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
     // hour after it was made once newer commits fill keepLast; with its mount
     // ended nothing else held it, and a backlog or a retry two days later
     // failed on 'base index not found'.
-    db.execute(sql`
+    ex.execute(sql`
       SELECT j.side_commit_id AS c, s.base_id AS b, s.stats->>'resubmit_of' AS o,
              CASE WHEN v.sync_mode = 'drive' THEN m.mounted_commit_id END AS g
         FROM volume_merge_jobs j
@@ -153,9 +163,9 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
                               AND (j.state IN ('pending','running') OR j.superseded_at IS NULL)) s ON true
         LEFT JOIN volume_mounts m ON m.id = s.mount_id
        WHERE j.volume_id = ${volumeId} AND j.state IN ('pending','running','failed')`) as unknown as Promise<Array<{ c: string; b: string | null; o: string | null; g: string | null }>>,
-    db.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
+    ex.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
       .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > now() - make_interval(days => ${SUBIMAGE_PIN_DAYS})`)),
-    db.select({ c: volumeCommitIntents.commitId, b: volumeCommitIntents.baseCommitId }).from(volumeCommitIntents)
+    ex.select({ c: volumeCommitIntents.commitId, b: volumeCommitIntents.baseCommitId }).from(volumeCommitIntents)
       .where(and(eq(volumeCommitIntents.volumeId, volumeId), eq(volumeCommitIntents.state, 'active'))),
   ]);
   for (const t of tags) add(t.c);
@@ -254,13 +264,14 @@ export async function retainVolume(volumeId: string, now: number, opts: { keepLa
   // both, as a skipped volume's warn line used to name neither.
   let step = 'read';
   const t0 = Date.now();
+  const sdb = sweepDb();
   try {
     // volume_commits_retention_idx covers this read (index-only). Its own
     // transaction: the SET LOCAL is sent first and the read pipelined behind
     // it, so it costs no round trip of its own. Never a top-level read either,
     // which the hedge (db/readOnlyRetry.ts) re-sent at 5 s, so the slowest
     // volume's read ran twice, each copy slowing the other.
-    const rows = await db.transaction(async (tx) => {
+    const rows = await sdb.transaction(async (tx) => {
       const set = tx.execute(sql`SET LOCAL statement_timeout = ${sql.raw(String(RETENTION_READ_TIMEOUT_MS))}`).then(() => undefined);
       const read = tx.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
         createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
@@ -269,16 +280,16 @@ export async function retainVolume(volumeId: string, now: number, opts: { keepLa
     });
     step = 'pins';
     const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
-      await pinnedCommitIds(volumeId), now, opts);
+      await pinnedCommitIds(volumeId, { ex: sdb }), now, opts);
     const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
     const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
     step = 'expire';
     for (let i = 0; i < toExpire.length; i += RETENTION_UPDATE_BATCH) {
-      await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
+      await sdb.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
     }
     step = 'revive';
     for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
-      await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
+      await sdb.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
     }
     return toExpire.length;
   } catch (e) {
@@ -302,7 +313,7 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
   const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
   const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
-  const vols = await db.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
+  const vols = await sweepDb().select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
   let expired = 0;
   const failed: string[] = [];
   const named: string[] = [];
@@ -585,10 +596,11 @@ export async function settleCommitFilesCleanup(timeoutMs = 30_000): Promise<void
 }
 
 async function reapEndedRows(): Promise<number> {
+  const sdb = sweepDb();
   const cutoff = sql`now() - make_interval(days => ${ROW_EOL_DAYS})`;
   // Parked jobs past PARKED_EOL_DAYS, apart, to say which: each held data
   // that was never merged, and its side commit is purged 48 h after this.
-  const lapsed = await db.execute(sql`
+  const lapsed = await sdb.execute(sql`
     DELETE FROM volume_merge_jobs WHERE id IN (SELECT j.id FROM volume_merge_jobs j
       WHERE j.state = 'failed' AND j.superseded_at IS NULL
         AND j.finished_at < now() - make_interval(days => ${PARKED_EOL_DAYS}) LIMIT 5000)
@@ -665,7 +677,7 @@ async function reapEndedRows(): Promise<number> {
   ];
   let n = lapsed.length;
   for (const q of batches) {
-    const rows = await db.execute(sql`WITH d AS (${q} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
+    const rows = await sdb.execute(sql`WITH d AS (${q} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
     n += Number(rows[0]?.n ?? 0);
   }
   return n;
@@ -678,7 +690,8 @@ async function reapEndedRows(): Promise<number> {
  */
 export async function dropIdleSubimages(before: number): Promise<void> {
   const s3 = volS3();
-  const idle = await db.select().from(volumeSubimages).where(and(
+  const sdb = sweepDb();
+  const idle = await sdb.select().from(volumeSubimages).where(and(
     lt(volumeSubimages.lastUsedAt, new Date(before)),
     sql`NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${volumeSubimages.volumeId}
           AND m.mounted_commit_id = ${volumeSubimages.commitId} AND m.sub_path = ${volumeSubimages.subPath}
@@ -687,11 +700,11 @@ export async function dropIdleSubimages(before: number): Promise<void> {
   for (const sub of idle) {
     try {
       if (s3) {
-        const [v] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, sub.volumeId)).limit(1);
+        const [v] = await sdb.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, sub.volumeId)).limit(1);
         const dir = `${orgPrefix(s3.cfg, v!.orgId)}${sub.volumeId}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
         for (const f of ['image.json', 'index.bin']) await deleteObject(s3, `${dir}${f}`);
       }
-      await db.delete(volumeSubimages).where(and(eq(volumeSubimages.volumeId, sub.volumeId), eq(volumeSubimages.commitId, sub.commitId), eq(volumeSubimages.subPath, sub.subPath)));
+      await sdb.delete(volumeSubimages).where(and(eq(volumeSubimages.volumeId, sub.volumeId), eq(volumeSubimages.commitId, sub.commitId), eq(volumeSubimages.subPath, sub.subPath)));
     } catch (e: any) {
       console.warn(`[vol-gc] drop sub_path image ${sub.volumeId}/${sub.commitId}: ${e?.message ?? e}`);
     }
@@ -709,6 +722,7 @@ const PURGE_BUDGET_MS = 20 * 60_000;
 async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
+  const sdb = sweepDb();
   const cut = `${new Date(before).toISOString()}`;
   const started = Date.now();
   let n = 0;
@@ -729,7 +743,7 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
     // statement_timeout on prod (2026-10-28, 260k unpurged commits), so the
     // pass failed after its expiry work and never recorded a success. Probed
     // per volume it is 514 ms for the same 2000 rows.
-    const rows = await db.execute(sql`
+    const rows = await sdb.execute(sql`
       (SELECT c.id, c.volume_id, c.org_id FROM volume_commits c
         WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed ${notSkipped} LIMIT 2000)
       UNION
@@ -744,7 +758,7 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
       const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
       try {
         await Promise.all(['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`)));
-        await db.update(volumeCommits).set({ purgedAt: new Date(), expiredAt: sql`COALESCE(${volumeCommits.expiredAt}, now())` }).where(eq(volumeCommits.id, r.id));
+        await sdb.update(volumeCommits).set({ purgedAt: new Date(), expiredAt: sql`COALESCE(${volumeCommits.expiredAt}, now())` }).where(eq(volumeCommits.id, r.id));
         n++;
       } catch (e: any) {
         failed.add(r.id);
@@ -821,6 +835,8 @@ const GC_PARALLEL = 32;
  * the lease must not queue behind the sweep it guards.
  */
 let sweepClient: typeof db | null = null;
+/** Tests only: build the client again, for a test that needs the real one. */
+export function resetSweepClientForTests(): void { sweepClient = null; }
 function sweepDb(): typeof db {
   if (!sweepClient) {
     // A test's partial stub of db/client has no makeClient: share its db.

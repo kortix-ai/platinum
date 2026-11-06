@@ -31,7 +31,7 @@ test('the read sets its own statement timeout, above the server default, in its 
   expect(RETENTION_READ_TIMEOUT_MS).toBeGreaterThan(30_000);   // prod role default (db/client.ts)
   const src = readFileSync(join(import.meta.dir, 'gc.ts'), 'utf8');
   const body = src.slice(src.indexOf('export async function retainVolume'), src.indexOf('export function retentionFailureLine'));
-  expect(body).toMatch(/const rows = await db\.transaction\(async \(tx\) => \{\s+const set = tx\.execute\(sql`SET LOCAL statement_timeout = \$\{sql\.raw\(String\(RETENTION_READ_TIMEOUT_MS\)\)\}`\)/);
+  expect(body).toMatch(/const rows = await sdb\.transaction\(async \(tx\) => \{\s+const set = tx\.execute\(sql`SET LOCAL statement_timeout = \$\{sql\.raw\(String\(RETENTION_READ_TIMEOUT_MS\)\)\}`\)/);
   expect(body).toMatch(/\.from\(volumeCommits\)\.where\(and\(eq\(volumeCommits\.volumeId, volumeId\), isNull\(volumeCommits\.purgedAt\)\)\);\s+return \(await Promise\.all\(\[set, read\]\)\)\[1\];/);
 });
 
@@ -109,5 +109,35 @@ dbTest('the pass names a skipped volume and its step in the warn line', async ()
     expect(line).toContain(`skipped this pass: ${volId} at read after 31012 ms: canceling statement due to statement timeout`);
   } finally {
     warn.mockRestore();
+  }
+});
+
+// Prod 2026-11-06, without the minutes after each swap: the pass's windows held
+// 16% of the day, 39% of its hedges and 47% of its GET /v1/sandboxes/:id over 5 s,
+// and one read ran 25 s on a request connection. postgres.js pipelines a request's
+// statement behind a busy connection.
+dbTest('a volume\'s retention runs on the sweep client, not the request pool', async () => {
+  const { egressMeter } = await import('../db/egressMeter');
+  const { retainVolume, resetSweepClientForTests } = await import('./gc');
+  resetSweepClientForTests();
+  egressMeter.roll(1_000); // start a clean window
+  await retainVolume(volId, Date.now(), { keepLast: 50, days: 7 });
+  const window = egressMeter.roll(1_000);
+  const mine = window.top.filter((s) => s.text.includes('"volume_commits"') || s.text.includes('"volume_tags"') || s.text.includes('"volume_mounts"'));
+  expect(mine.length).toBeGreaterThan(1);
+  for (const s of mine) expect(s.pool, s.text).toBe('sweep');
+});
+
+test('the rest of the pass is on the sweep client too', () => {
+  const src = readFileSync(join(import.meta.dir, 'gc.ts'), 'utf8');
+  for (const [from, to] of [
+    ['export async function runRetention', 'export async function alertStaleParkedJobs'],
+    ['async function reapEndedRows', 'export async function dropIdleSubimages'],
+    ['export async function dropIdleSubimages', 'async function purgeExpired'],
+    ['async function purgeExpired', '// ── the block sweep'],
+  ] as const) {
+    const body = src.slice(src.indexOf(from), src.indexOf(to));
+    expect(body.length).toBeGreaterThan(100);
+    expect(body, from).not.toMatch(/\bawait db\./);
   }
 });
