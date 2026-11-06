@@ -345,7 +345,17 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
 
 // ── live mounts ──────────────────────────────────────────────────────────────
 
-const stateTone = (s: string) => s === 'mounted' ? 'b-run' : s === 'lost' || s === 'failed' ? 'b-err' : 'b-stop';
+// volume_mounts.state (apps/api/src/db/schema.ts volume_mounts_state_ck). Both
+// lists render the mounts table (GET /v1/volumes/:v/mounts and a sandbox's
+// volume_mounts), never volume_attachments. Amber is in flight only; parked and
+// unmounted are resting, so they read idle, not as a move that never ends.
+const MOUNT_TONE: Record<string, string> = {
+  mounted: 'b-run',
+  pending: 'b-stop', pulling: 'b-stop', unmounting: 'b-stop', unflushed: 'b-stop',
+  parked: 'b-mut', unmounted: 'b-mut',
+  lost: 'b-err', failed: 'b-err',
+};
+const stateTone = (s: string) => MOUNT_TONE[s] || 'b-mut';
 const modeBadge = (m: any) => h('span', { className: 'badge ' + (m.read_only ? 'b-arch' : 'b-mut'), title: m.read_only ? 'read-only' : 'read/write' }, m.read_only ? 'RO' : 'RW');
 
 /**
@@ -380,8 +390,9 @@ function MountRowItem({ m, label, busy, onUnmount }: { m: any; label: string; bu
     h('div', { className: 'flex items-center gap-2 min-w-0' },
       h('span', { className: 'font-mono text-[12px] text-zinc-200 truncate', title: m.mount_path }, m.mount_path),
       modeBadge(m),
-      m.state !== 'mounted' && h('span', { className: 'badge ' + stateTone(m.state) }, m.state),
-      h('button', { className: 'btn-ghost danger text-[11px] ml-auto shrink-0', onClick: onUnmount, disabled: busy || m.state === 'detaching' || m.state === 'unmounting' },
+      // unflushed is said once, by the note below (the API sets `unflushed` from this same state).
+      m.state !== 'mounted' && !m.unflushed && h('span', { className: 'badge ' + stateTone(m.state) }, m.state),
+      h('button', { className: 'btn-ghost danger text-[11px] ml-auto shrink-0', onClick: onUnmount, disabled: busy || m.state === 'unmounting' },
         busy ? 'Unmounting…' : 'Unmount')),
     h('div', { className: 'flex items-center gap-2 mt-0.5 text-[11px] text-zinc-500 min-w-0' },
       h('span', { className: 'font-mono truncate', title: label }, label),

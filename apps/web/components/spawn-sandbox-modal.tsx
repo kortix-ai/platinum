@@ -273,10 +273,13 @@ export function SpawnSandboxModal({
   // first paint, so a stale err (from a prior failed spawn) would flash for one
   // frame when reopening. Clearing on close means the next open paints clean.
   // Secrets reset with it: a credential left checked from a previous open would
-  // be attached to the next sandbox without anyone asking for it.
+  // be attached to the next sandbox without anyone asking for it. Env values and
+  // metadata reset for the same reason: env often holds API keys, and a value
+  // typed for one sandbox must not ride along into the next one unseen.
   useEffect(() => {
     if (!open) {
-      setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
+      setErr(''); setNoCredit(false); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
+      setEnvPairs([{ key: '', value: '' }]); setEnvRaw(''); setMetadataRaw('');
     }
   }, [open]);
 

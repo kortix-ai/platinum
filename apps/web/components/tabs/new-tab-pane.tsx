@@ -27,7 +27,7 @@ const fmtGb = (mb?: number) => (mb == null ? null : mb % 1024 === 0 ? String(mb 
 
 export function NewTabPane({
   sandboxId, state, name, region, spec, active, exposedPorts, detached, titles,
-  onTerminal, onReattach, onKill, onBrowser, onStart,
+  onTerminal, onReattach, onKill, onBrowser, onStart, canStart = true,
 }: {
   sandboxId: string;
   state?: string;
@@ -43,6 +43,8 @@ export function NewTabPane({
   onKill: (session: string) => void;
   onBrowser: (port: number) => void;
   onStart: () => Promise<unknown>;
+  /** startVerb(sandbox) found a start for this state (lost, a never-ran failed-start, deleted: none). */
+  canStart?: boolean;
 }) {
   const running = state === 'running';
   const transition = isBusyState(state);
@@ -80,6 +82,8 @@ export function NewTabPane({
   const ports = Array.from(new Set([...(live || []), ...exposedPorts])).sort((a, b) => a - b);
   const submit = () => { const p = parseInt(port, 10); if (p >= 1 && p <= 65535) onBrowser(p); };
   const busy = transition || starting;
+  // Nothing to start from this state (lost, a never-ran failed-start): no button that can only 409.
+  const blocked = !busy && !canStart;
   const gb = fmtGb(spec?.ramMb);
 
   return (
@@ -111,18 +115,18 @@ export function NewTabPane({
 
           <div className="nt-rise flex flex-col gap-2" style={{ animationDelay: '80ms' }}>
             {!running && (
-              <button autoFocus disabled={busy} onClick={doStart}
-                className={CARD + (busy ? ' opacity-70' : '')}>
+              <button autoFocus disabled={busy || blocked} onClick={doStart}
+                className={CARD + (busy || blocked ? ' opacity-70' : '')}>
                 <span className={'w-9 shrink-0 whitespace-nowrap text-center text-[17px] text-[var(--tb-dim,#a1a1aa)]' + (busy ? ' animate-pulse' : '')}>▶</span>
                 <span className="min-w-0">
                   <span className="block text-[13px] text-[var(--tb-fg,#e4e4e7)]">
-                    {busy ? (state === 'resuming' || state === 'restoring' ? 'Resuming…' : 'Starting…') : startErr ? 'Start failed — retry' : 'Start sandbox'}
+                    {busy ? (state === 'resuming' || state === 'restoring' ? 'Resuming…' : 'Starting…') : blocked ? `Can’t start while ${state || 'unknown'}` : startErr ? 'Start failed — retry' : state === 'failed-start' ? 'Retry start' : 'Start sandbox'}
                   </span>
                   <span className="block truncate text-[11px] text-[var(--tb-mut,#6b6b72)]">
-                    {startErr ? 'the start call didn’t go through — tap to try again' : 'terminals and previews need the sandbox up'}
+                    {blocked ? 'this sandbox has nothing to start from; see the dashboard' : startErr ? 'the start call didn’t go through — tap to try again' : 'terminals and previews need the sandbox up'}
                   </span>
                 </span>
-                {!busy && <kbd className={KBD}>↵</kbd>}
+                {!busy && !blocked && <kbd className={KBD}>↵</kbd>}
               </button>
             )}
             <button autoFocus={running} onClick={onTerminal} className={CARD + (!running ? ' opacity-80' : '')}>

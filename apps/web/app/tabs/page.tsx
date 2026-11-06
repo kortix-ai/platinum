@@ -19,7 +19,7 @@ import { TabSwitcher } from '@/components/tabs/tab-switcher';
 import { MobileKeybar } from '@/components/tabs/mobile-keybar';
 import { PrefsMenu } from '@/components/tabs/prefs-menu';
 import { usePrefs, THEME_VARS } from '@/components/tabs/prefs';
-import { stateDotColour } from '@/lib/sandbox-state';
+import { stateDotColour, startVerb } from '@/lib/sandbox-state';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
 // A terminal tab labels itself by what's running in it (like iTerm/Warp): the foreground
@@ -408,7 +408,9 @@ export default function TabsPage() {
     flushSave();
   };
   const killSession = async (s: string) => { if (id) await killTmux(id, s); setDetached((d) => d.filter((x) => x !== s)); };
-  const startSandbox = () => (id ? api.post(`/v1/sandboxes/${id}/start`) : Promise.reject(new Error('no id')));
+  // startVerb (lib/sandbox-state.ts) is the one start-vs-resume decision, shared
+  // with the dashboard. /start is the fallback: it joins a start in flight.
+  const startSandbox = () => (id ? api.post(`/v1/sandboxes/${id}/${startVerb(sbx) ?? 'start'}`) : Promise.reject(new Error('no id')));
 
   // ── keyboard shortcuts ─────────────────────────────────────────────────────────
   // Alt-based + capture phase so they fire even while the terminal owns focus (xterm
@@ -467,7 +469,7 @@ export default function TabsPage() {
       <div className="flex min-w-0 items-center gap-2 border-r border-[var(--tb-border,#212126)] pl-1 pr-3">
         <span className={stateDot(sbx?.state)} title={`${sbx?.state ?? ''}${sbx?.id ? ' · ' + sbx.id : ''}`} />
         {sbx?.name && <span className="truncate text-[11px] text-[var(--tb-fg,#e4e4e7)]">{sbx.name}</span>}
-        {(sbx?.state === 'stopped' || sbx?.state === 'archived') && (
+        {startVerb(sbx) && (
           <button onClick={() => { startSandbox().catch(() => {}); }} className="shrink-0 text-[10px] uppercase tracking-wider text-emerald-500 hover:text-emerald-400">start</button>
         )}
       </div>
@@ -530,7 +532,7 @@ export default function TabsPage() {
                 spec={{ cpu: sbx?.cpu, ramMb: sbx?.ramMb, diskGb: sbx?.diskGb }}
                 active={t.key === activeKey} detached={detached} titles={liveInfo} exposedPorts={sbx?.exposedPorts || []}
                 onTerminal={() => pickTerminal(t.key)} onReattach={(s) => pickReattach(t.key, s)}
-                onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} onStart={startSandbox} />
+                onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} onStart={startSandbox} canStart={!sbx?.state || !!startVerb(sbx)} />
             )}
           </div>
         ))}

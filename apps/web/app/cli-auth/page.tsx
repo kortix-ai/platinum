@@ -12,8 +12,13 @@
 import { useEffect, useState } from 'react';
 import PtLogo from '@/components/pt-logo';
 import { activeOrgId, resolveOrg, switchOrg, type OrgRow } from './org-select';
+import { clearHandoff, loadHandoff, meOutcome, revokeKey, saveHandoff, type Handoff } from './handoff';
 
-type Phase = 'loading' | 'need-login' | 'ready' | 'authorizing' | 'done' | 'error';
+// `sent` is NOT "the CLI is signed in": the page hands the key to the loopback
+// callback and cannot see whether `pt login` was still listening (handoff.ts).
+type Phase = 'loading' | 'need-login' | 'unavailable' | 'ready' | 'authorizing' | 'sent' | 'revoked' | 'error';
+
+const session = () => { try { return window.sessionStorage; } catch { return null; } };
 
 function isLoopback(cb: string): boolean {
   try {
@@ -30,6 +35,9 @@ export default function CliAuth() {
   const [params, setParams] = useState<{ callback: string; state: string; name: string } | null>(null);
   const [switching, setSwitching] = useState(false);
   const [notice, setNotice] = useState('');
+  const [handoff, setHandoff] = useState<Handoff | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [probe, setProbe] = useState(0); // bumped by Retry on an unavailable /me
 
   // Make `orgId` the session's active org, then show what /me now says. On a
   // failure the refreshed /me still replaces the list (a removed org drops out).
@@ -54,8 +62,17 @@ export default function CliAuth() {
       return;
     }
     setParams({ callback, state, name });
+    // Back on this page after the handoff (back button, reload): the key was
+    // already minted for this attempt. Say so and offer to revoke it; never mint again.
+    const prior = loadHandoff(session(), state);
+    if (prior) { setHandoff(prior); setPhase('sent'); return; }
+    setPhase('loading');
     fetch('/v1/auth/me', { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then(async (r) => {
+        const outcome = meOutcome(r.status);
+        if (outcome !== 'ok') throw outcome;
+        return r.json();
+      })
       .then((m) => {
         setMe(m);
         setPhase('ready');
@@ -69,8 +86,10 @@ export default function CliAuth() {
           void selectOrg(hit.id);
         }
       })
-      .catch(() => setPhase('need-login'));
-  }, []);
+      // 401/403 is signed out. A 5xx or a network failure is the service, not
+      // the session: telling a signed-in user to sign in again sends them in circles.
+      .catch((e) => setPhase(e === 'signed-out' ? 'need-login' : 'unavailable'));
+  }, [probe]);
 
   const authorize = async () => {
     if (!params) return;
@@ -84,16 +103,30 @@ export default function CliAuth() {
         body: JSON.stringify({ name: `CLI · ${params.name}`.slice(0, 120), scopes: ['*'] }),
       });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
-      const { token } = await r.json();
+      const { token, id, name, prefix } = await r.json();
       const url = new URL(params.callback);
       url.searchParams.set('token', token);
       url.searchParams.set('state', params.state);
-      setPhase('done');
+      // Remember WHICH key went out (never the token), so a return to this page
+      // can offer to revoke it if the terminal never picked it up.
+      const h: Handoff = { state: params.state, keyId: String(id || ''), keyName: String(name || ''), prefix: prefix ?? null };
+      if (h.keyId) { saveHandoff(session(), h); setHandoff(h); }
+      setPhase('sent');
       window.location.href = url.toString();   // hand the token to the CLI's local server
     } catch (e: any) {
       setErr(String(e?.message || e));
       setPhase('error');
     }
+  };
+
+  const revoke = async () => {
+    if (!handoff) return;
+    setRevoking(true);
+    setErr('');
+    const res = await revokeKey(fetch, handoff.keyId);
+    setRevoking(false);
+    if (res.ok) { clearHandoff(session()); setPhase('revoked'); }
+    else setErr(res.error);
   };
 
   const account = me?.user?.email ?? me?.userId ?? '—';
@@ -120,6 +153,16 @@ export default function CliAuth() {
                 Log in to Platinum, then run <code style={{ color: '#c8c8ce' }}>pt login</code> again to authorize the CLI.
               </p>
               <a href="/dashboard" className="btn-primary">Sign in →</a>
+            </>
+          )}
+
+          {phase === 'unavailable' && (
+            <>
+              <h1 className="text-[15px] mb-2" style={{ color: '#e8e8ec' }}>Platinum is not reachable</h1>
+              <p className="text-[13px] mb-5 leading-relaxed" style={{ color: '#86868d' }}>
+                Your session could not be checked right now. This is not a sign-out. Try again in a moment.
+              </p>
+              <button onClick={() => setProbe((n) => n + 1)} className="btn-primary">Try again</button>
             </>
           )}
 
@@ -173,11 +216,32 @@ export default function CliAuth() {
             </>
           )}
 
-          {phase === 'done' && (
+          {phase === 'sent' && (
             <>
-              <h1 className="text-[15px] mb-1.5" style={{ color: '#34d399' }}>Authorized</h1>
+              <h1 className="text-[15px] mb-1.5" style={{ color: '#e8e8ec' }}>Key sent to your terminal</h1>
+              <p className="text-[13px] mb-4 leading-relaxed" style={{ color: '#86868d' }}>
+                Your terminal shows the result. If it did not pick this up (for example, <code style={{ color: '#c8c8ce' }}>pt login</code> had
+                already exited), revoke this key and run <code style={{ color: '#c8c8ce' }}>pt login</code> again.
+              </p>
+              {handoff && (
+                <>
+                  <p className="text-[12px] mb-4" style={{ color: '#5e5e64' }}>
+                    {handoff.keyName}{handoff.prefix ? <> · <code style={{ color: '#86868d' }}>{handoff.prefix}</code></> : null}
+                  </p>
+                  {err && <p role="alert" className="text-[12px] mb-4 break-words" style={{ color: '#f0b45c' }}>{err}</p>}
+                  <button onClick={revoke} disabled={revoking} className="btn-secondary">
+                    {revoking ? 'Revoking…' : 'Revoke this key'}
+                  </button>
+                </>
+              )}
+            </>
+          )}
+
+          {phase === 'revoked' && (
+            <>
+              <h1 className="text-[15px] mb-1.5" style={{ color: '#c8c8ce' }}>Key revoked</h1>
               <p className="text-[13px] leading-relaxed" style={{ color: '#86868d' }}>
-                The CLI is signed in. You can close this window and return to your terminal.
+                Run <code style={{ color: '#c8c8ce' }}>pt login</code> again to authorize the CLI.
               </p>
             </>
           )}
@@ -186,11 +250,15 @@ export default function CliAuth() {
             <>
               <h1 className="text-[15px] mb-2" style={{ color: '#c8c8ce' }}>Something went wrong</h1>
               <p className="text-[13px] break-words" style={{ color: '#86868d' }}>{err}</p>
+              {/* A failed mint is retryable from here; a bad callback link is not. */}
+              {params && me && (
+                <button onClick={() => { setErr(''); setPhase('ready'); }} className="btn-secondary mt-4">Try again</button>
+              )}
             </>
           )}
         </div>
 
-        {phase !== 'done' && (
+        {phase !== 'sent' && phase !== 'revoked' && (
           <div className="px-6 py-3" style={{ borderTop: '1px solid #1b1b1e' }}>
             <p className="text-[11px]" style={{ color: '#5e5e64' }}>
               No browser? <code style={{ color: '#86868d' }}>pt login --token pt_live_…</code>

@@ -129,28 +129,46 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     resizeTimer.current = setTimeout(() => { resizeTimer.current = null; applySize(); }, 180);
   };
 
+  // One connect at a time. connect() awaits a session probe and the WS origin
+  // before the socket exists; without this flag the running-effect (or a
+  // reconnect timer) could start a second connect in that window, and two
+  // sockets would attach and both write into the one xterm.
+  const connectingRef = useRef(false);
   const connect = async () => {
-    if (disposedRef.current) return;
+    if (disposedRef.current || connectingRef.current) return;
     // Don't hammer a stopped box — the running-effect below reconnects on start.
     if (!runningRef.current) { setStatus('closed'); return; }
-    // RE-attach only: if another device ✕-killed this session, `new-session -A` would
-    // resurrect it as an empty impostor shell — probe first. exec failure = unknown →
-    // proceed (never brick on a flaky probe); a definite "no" ends this tab.
-    if (reconnectRef.current.tries > 0 && sessRef.current) {
-      const exists = await hasTmuxSession(sandboxId, sessRef.current, asUser);
-      if (disposedRef.current) return;
-      if (exists === false) { setGone(true); setStatus('closed'); return; }
-    }
+    // A live socket already serves this tab.
+    const live = wsRef.current;
+    if (live && (live.readyState === WebSocket.CONNECTING || live.readyState === WebSocket.OPEN)) return;
+    connectingRef.current = true;
+    // `connecting` BEFORE any await, so nothing reads this tab as closed meanwhile.
     setStatus('connecting');
     let ws: WebSocket;
     try {
-      const base = await sandboxWsBase(sandboxId);
-      if (disposedRef.current || !runningRef.current) return;
-      ws = new WebSocket(`${base}/v1/sandboxes/${sandboxId}/terminal`);
-    } catch { scheduleReconnect(); return; }
+      // RE-attach only: if another device ✕-killed this session, `new-session -A` would
+      // resurrect it as an empty impostor shell — probe first. exec failure = unknown →
+      // proceed (never brick on a flaky probe); a definite "no" ends this tab.
+      if (reconnectRef.current.tries > 0 && sessRef.current) {
+        const exists = await hasTmuxSession(sandboxId, sessRef.current, asUser);
+        if (disposedRef.current) return;
+        if (exists === false) { setGone(true); setStatus('closed'); return; }
+      }
+      try {
+        const base = await sandboxWsBase(sandboxId);
+        if (disposedRef.current) return;
+        if (!runningRef.current) { setStatus('closed'); return; }
+        ws = new WebSocket(`${base}/v1/sandboxes/${sandboxId}/terminal`);
+      } catch { scheduleReconnect(); return; }
+    } finally { connectingRef.current = false; }
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
+    // Every handler below acts only while `ws` is still this tab's socket. A
+    // replaced socket closing late must not mark the live one disconnected or
+    // schedule yet another reconnect.
+    const current = () => wsRef.current === ws;
     ws.onopen = () => {
+      if (!current()) { try { ws.close(); } catch {} return; }
       // RECONNECT: wipe the pane before the new session writes a byte.
       // The xterm is still parked on tmux's ALTERNATE screen from the previous
       // attach, showing the running TUI. The fresh PTY opens with a login shell
@@ -224,6 +242,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       termRef.current?.focus();
     };
     ws.onmessage = (e: MessageEvent) => {
+      if (!current()) return;
       const t = termRef.current; if (!t) return;
       if (typeof e.data === 'string') { t.write(e.data); if (!readyRef.current && e.data.indexOf(ALT_SCREEN) >= 0) markReady(); }
       else {
@@ -231,7 +250,10 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
         if (!readyRef.current && indexOfBytes(u, ALT_BYTES) >= 0) markReady();
       }
     };
-    ws.onclose = () => { setStatus('closed'); if (!disposedRef.current) scheduleReconnect(); };
+    ws.onclose = () => {
+      if (!current()) return;
+      setStatus('closed'); if (!disposedRef.current) scheduleReconnect();
+    };
     ws.onerror = () => { try { ws.close(); } catch {} };
   };
 

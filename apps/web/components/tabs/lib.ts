@@ -6,6 +6,7 @@ export type Sandbox = {
   id: string;
   name?: string;
   state?: string;
+  startedAt?: string | null;
   region?: string;
   api_url?: string;
   cpu?: number;

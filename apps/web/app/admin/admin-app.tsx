@@ -11,6 +11,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { stateBadgeClass } from '@/lib/sandbox-state';
 import { adminHostPath, regionGrantPatch } from './region-access-client';
 import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
@@ -502,16 +503,17 @@ const DialogHost = () => {
 // Maps the rich admin state vocabulary onto the 5 shared badge colours
 // (globals.css .b-*): green=healthy, amber=in-flight, red=fault, blue=archived/
 // installing, grey=idle. Same palette the dashboard uses → one visual language.
-const stateColour = (state) => ({
-  running: 'b-run', ready: 'b-run', done: 'b-run', completed: 'b-run',
-  stopped: 'b-mut',
-  archived: 'b-arch', installing: 'b-arch',
-  provisioning: 'b-stop', starting: 'b-stop', stopping: 'b-stop', resuming: 'b-stop',
-  unarchiving: 'b-stop', pending: 'b-stop', in_progress: 'b-stop', verifying: 'b-stop', draining: 'b-stop',
+// Sandbox states are NOT listed here: they come from lib/sandbox-state.ts, the
+// one map the dashboard uses too, so a new sandbox state (restoring, migrating,
+// archiving, failed-provision) cannot read as idle on one console only.
+const ADMIN_STATE_COLOUR = {
+  ready: 'b-run', done: 'b-run', completed: 'b-run',
+  installing: 'b-arch',
+  in_progress: 'b-stop', verifying: 'b-stop', draining: 'b-stop',
   awaiting_inventory: 'b-stop', awaiting_plan: 'b-stop',
-  degraded: 'b-err', offline: 'b-err', removed: 'b-mut',
-  'failed-start': 'b-err', failed: 'b-err', lost: 'b-err', quarantined: 'b-err', error: 'b-err',
-}[state] || 'b-mut');
+  degraded: 'b-err', offline: 'b-err', removed: 'b-mut', quarantined: 'b-err',
+};
+const stateColour = (state) => ADMIN_STATE_COLOUR[state] || stateBadgeClass(state);
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
 
 const Card = ({ className = '', title, action, children }) => html`

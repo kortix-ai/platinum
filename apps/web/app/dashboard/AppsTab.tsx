@@ -21,6 +21,7 @@
 // the core dashboard never depends on this module.
 
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import { deployPollMs, deployStalled } from './app-deploy-poll';
 
 const h = React.createElement as any;
 
@@ -102,6 +103,11 @@ function sourceLabel(source) {
   return '—';
 }
 
+// A deploy that outlived any rollout (app-deploy-poll.ts) reads as stalled, not in flight.
+const stateBadge = (a) => deployStalled(a)
+  ? h('span', { className: 'badge b-err', title: 'this deploy has not finished in 20 minutes; it may have been interrupted. Redeploy to retry.' }, 'deploying · stalled')
+  : h('span', { className: 'badge ' + stateTone(a.state) }, a.state);
+
 const stateTone = (s) => ({
   running: 'b-run', deploying: 'b-stop', created: 'b-mut',
   degraded: 'b-arch', stopped: 'b-mut', failed: 'b-err',
@@ -134,10 +140,12 @@ export function AppsTab({ api, me, ui }) {
     return () => { cancelled = true; };
   }, [api, tick]);
 
-  // Poll while any app is mid-rollout so state/url settle without a manual refresh.
+  // Poll while any app is mid-rollout so state/url settle without a manual refresh;
+  // slowly once only stalled deploys remain (app-deploy-poll.ts).
   useEffect(() => {
-    if (!rows.some((a) => a.state === 'deploying')) return;
-    const id = setInterval(() => setTick((x) => x + 1), 4000);
+    const ms = deployPollMs(rows);
+    if (!ms) return;
+    const id = setInterval(() => setTick((x) => x + 1), ms);
     return () => clearInterval(id);
   }, [rows]);
 
@@ -196,7 +204,7 @@ export function AppsTab({ api, me, ui }) {
                       : h('span', { className: 'text-zinc-600' }, '—')),
                   h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' },
                     a.currentDeploymentId ? h('span', { className: 'badge b-run' }, 'live') : h('span', { className: 'text-zinc-600' }, 'no release')),
-                  h('td', null, h('span', { className: 'badge ' + stateTone(a.state) }, a.state)),
+                  h('td', null, stateBadge(a)),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(a.createdAt || a.created_at)),
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     h('button', { className: 'icon-btn', title: a.state === 'failed' ? 'build logs (why it failed)' : 'logs',
@@ -581,10 +589,11 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
     return () => { cancelled = true; };
   }, [api, appId, tick]);
 
-  // Poll while mid-rollout.
+  // Poll while mid-rollout; slowly once the deploy has stalled.
   useEffect(() => {
-    if (!app || app.state !== 'deploying') return;
-    const id = setInterval(reload, 4000);
+    const ms = deployPollMs(app ? [app] : []);
+    if (!ms) return;
+    const id = setInterval(reload, ms);
     return () => clearInterval(id);
   }, [app]);
 
@@ -630,7 +639,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
       : h(React.Fragment, null,
           // action bar
           h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
-            h('span', { className: 'badge ' + stateTone(app.state) }, app.state),
+            stateBadge(app),
             app.url && h('a', { href: app.url, target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline text-[13px] font-mono' },
               app.url.replace(/^https?:\/\//, '').replace(/\/$/, '')),
             h('div', { className: 'flex-1' }),

@@ -19,7 +19,7 @@ import { toast } from '@/lib/toast';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
-import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
+import { stateBadgeClass, stateDotColour, isSettledState, startVerb } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
@@ -1427,10 +1427,10 @@ function EmptyState({ art, delay = 0, title, hint, action }) {
   );
 }
 
-// States a sandbox stays in until something acts on it. Anything else
-// (provisioning, starting, stopping, archiving, a state this list does not
-// know yet) is in motion, and the sandbox list polls fast while one is shown.
-const SETTLED_SANDBOX_STATES = new Set(['running', 'stopped', 'archived', 'failed', 'failed-start', 'error', 'deleted', 'paused']);
+// States a sandbox stays in until something acts on it are `isSettledState`
+// (lib/sandbox-state.ts, which also counts the resting faults lost and
+// failed-provision). Anything else is in motion, and the sandbox list polls
+// fast while one is shown.
 
 // Polls `fn` every `intervalMs` while the document is visible and the deps
 // haven't changed. Hidden tabs make no request and a visibility return fires
@@ -2384,13 +2384,18 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // (refs: a change must not restart the poll, see below).
   const listAskedAt = useRef(0);
   const listSettled = useRef(false);
+  // Every ask takes a number; only the newest one's answer is applied. A slow
+  // answer for the previous page, filter or org must not land over the new one.
+  const listSeq = useRef(0);
   const refresh = useCallback(async () => {
     listAskedAt.current = Date.now();
+    const seq = ++listSeq.current;
     const params = new URLSearchParams({ paginated: 'true', limit: String(limit), offset: String(offset) });
     if (stateFilter !== 'all') params.set('state', stateFilter);
     if (runtimeFilter !== 'all') params.set('runtime', runtimeFilter);
     try {
       const r = await api.get(`/v1/sandboxes?${params}`);
+      if (seq !== listSeq.current) return;
       // Client-side narrows the current PAGE by query — for full-corpus search
       // we'd need a server-side filter; the user dashboard list is small enough
       // that this is fine.
@@ -2399,7 +2404,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
       // runtime explicitly in the filter to see them here anyway.
       const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
-      listSettled.current = rows.every((s) => SETTLED_SANDBOX_STATES.has(s?.state));
+      listSettled.current = rows.every((s) => isSettledState(s?.state));
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
@@ -2410,8 +2415,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       setData({ rows: visible, total: r.total - (r.rows.length - rows.length), has_more: r.has_more, unavailableRegions: r.regions?.unavailable || [] });
       setErr('');
     } catch (e) {
-      setErr(String(e?.message || e));
-    } finally { setLoading(false); }
+      if (seq === listSeq.current) setErr(String(e?.message || e));
+    } finally { if (seq === listSeq.current) setLoading(false); }
     // authedAt in deps so org-switch (which bumps it) forces an immediate
     // refetch under the new org context — without it, the cached `refresh`
     // closure would keep the previous org's view alive until next poll tick.
@@ -2740,9 +2745,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     // Start/stop toggle + terminal on EVERY row so the action column
                     // never shifts; terminal is disabled until the box is running.
+                    // startVerb (lib/sandbox-state.ts) is the one start-vs-resume decision:
+                    // a failed-start that ran before retries through /start (/resume
+                    // refuses it with 409), and an in-flight or faulted state gets no
+                    // start at all, so the button is disabled rather than a sure 409.
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
-                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, s.state === 'archived' ? 'start' : 'resume') }),
+                      : startVerb(s)
+                        ? h(IconBtn, { icon: 'resume', label: s.state === 'failed-start' ? 'retry start' : 'start', onClick: () => act(s.id, startVerb(s)) })
+                        : h(IconBtn, { icon: 'resume', label: `cannot start while ${s.state || 'unknown'}`, disabled: true }),
                     // A cell has no terminal (501 by the runtime gate): its action is the log
                     // read, which opens the drawer on Logs — readable stopped or running.
                     (s.runtime === 'cell')
@@ -2988,8 +2999,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
         h('span', { className: 'w-2 h-2 rounded-full ' + stateDotColour(s.state) }),
         h('span', { className: 'text-zinc-200 capitalize' }, (s.state || 'unknown').replace(/_/g, ' ')),
       ),
-      stopped && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
-      s.state === 'archived' && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'start') }, 'Start'),
+      startVerb(s) && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, startVerb(s)) }, s.state === 'failed-start' ? 'Retry start' : 'Start'),
       running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement
@@ -3060,14 +3070,14 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // cell itself (409 → "start it to read its logs" with the start button), so
   // it is not behind the running gate below.
   const logsPanel = h('div', { className: 'flex-1 min-h-0 overflow-y-auto p-5', key: 'logs-' + s.id },
-    h(CellLogs, { api, ui: { Segmented, IconBtn }, cell: s, busy: '', onStart: () => act(s.id, 'resume'), onClose: () => setTab('settings') }));
+    h(CellLogs, { api, ui: { Segmented, IconBtn }, cell: s, busy: '', onStart: () => act(s.id, startVerb(s) || 'resume'), onClose: () => setTab('settings') }));
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
       h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
         h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
-    stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+    startVerb(s) ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, startVerb(s)) }, s.state === 'failed-start' ? 'Retry start' : 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
   const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
