@@ -818,6 +818,19 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 	return nil
 }
 
+// rollBackStop abandons a stop whose VM is paused: resume it and fail with
+// cause, or, when the VM will not resume, tearDown and report the stop done.
+// A failed stop is reported as state "running"; a paused VM is not.
+func rollBackStop(sandboxID string, cause error, resume func() error, tearDown func()) error {
+	rerr := resume()
+	if rerr == nil {
+		return cause
+	}
+	log.Printf("[host-agent] sandbox %s: stop abandoned (%v) AND resume failed (%v); force-tearing down (disk kept)", sandboxID, cause, rerr)
+	tearDown()
+	return nil
+}
+
 // stopWedgedDiskOnly force-tears-down a VM whose VMM stopped answering mid-stop
 // and leaves it resumable as a disk-only stop.
 //
@@ -1347,6 +1360,23 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return out, err
 	}
 
+	// abandonStop is every failure after the snapshot that gives the stop up:
+	// resume and fail with cause, so the CP keeps the box running. A VM that
+	// will not resume is wedged paused, not running, so it is torn down
+	// disk-only exactly like the snapshot-failure branch below, and the stop
+	// succeeds. Returning the error instead had the handler report "running"
+	// for a paused (possibly guest-frozen) VM still tracked in vms, which no
+	// stale reap ever clears.
+	abandonStop := func(cause error, why string) error {
+		return rollBackStop(sandboxID, cause, func() error {
+			_, err := resumeVM()
+			return err
+		}, func() {
+			stopWedgedDiskOnly(sandboxID, v, why+" and the VM could not be resumed (VMM wedged)", token)
+			timing.mode = "disk_only"
+		})
+	}
+
 	timing.begin("hypervisor_pause")
 	if out, err := chRemote(30*time.Second, "pause"); err != nil {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
@@ -1381,10 +1411,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// return an explicit error instead of publishing the snapshot.
 	timing.begin("snapshot_finalize")
 	if _, err := stripSnapshotFSDevices(filepath.Join(snapDir, "config.json")); err != nil {
-		if _, rerr := resumeVM(); rerr != nil {
-			log.Printf("[host-agent] sandbox %s: snapshot config fs strip and resume failed: %v", sandboxID, rerr)
-		}
-		return fmt.Errorf("strip snapshot fs devices: %w", err)
+		return abandonStop(fmt.Errorf("strip snapshot fs devices: %w", err), "the snapshot config could not be rewritten")
 	}
 
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, Cid: v.vsockCid, FsFrozen: fsFrozen}
@@ -1392,19 +1419,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		// Keep the guest runnable; returning while CH stays paused would strand
 		// a frozen guest.
-		if _, rerr := resumeVM(); rerr != nil {
-			log.Printf("[host-agent] sandbox %s: stop metadata write failed and resume failed: %v", sandboxID, rerr)
-		}
-		return err
+		return abandonStop(err, "the stop metadata write failed")
 	}
-	if err := persistFullStopCapture(snapDir, token, func() error {
+	if err := writeLocalStopCapture(snapDir, token); err != nil {
 		// Same rollback as a stop-meta write failure: CH is paused but still owns
 		// the live disk. Resume it before returning so a marker fsync failure can
 		// never strand a paused guest or report a half-completed stop.
-		_, err := resumeVM()
-		return err
-	}); err != nil {
-		return err
+		return abandonStop(fmt.Errorf("write stop capture identity: %w", err), "the stop capture marker could not be written")
 	}
 
 	// Capture jailDir before stopVMKeepDisk clears the vmEntry — we need it
