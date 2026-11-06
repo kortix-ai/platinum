@@ -21,11 +21,19 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { cpuAllocRatioSql } from './scheduler';
 
 const SRC = import.meta.dir;
 
 // `cpu_total * ${…}` in raw SQL, or `${hosts.cpuTotal} * ${…}` in drizzle sql``.
 const SITE = /cpu_?[Tt]otal\}?\s*\*\s*(\$\{[^}]+\})(::float8)?/g;
+
+// cpuAllocRatioSql() (scheduler.ts, overcommit.cpu_alloc_ratio_by_pool) binds
+// every ratio it renders as ::float8 itself; the last test below checks the
+// default render, scheduler.poolCpuRatio.int.test.ts runs a fractional per-pool
+// CASE (0.4) against real Postgres.
+const SELF_CAST = /^\$\{cpuAllocRatioSql\(/;
 
 function sites() {
   const out: { file: string; line: number; expr: string; cast: boolean }[] = [];
@@ -37,7 +45,7 @@ function sites() {
       const lines = readFileSync(p, 'utf8').split('\n');
       lines.forEach((l, i) => {
         for (const m of l.matchAll(SITE)) {
-          out.push({ file: p.slice(SRC.length + 1), line: i + 1, expr: m[1], cast: !!m[2] });
+          out.push({ file: p.slice(SRC.length + 1), line: i + 1, expr: m[1], cast: !!m[2] || SELF_CAST.test(m[1]) });
         }
       });
     }
@@ -61,5 +69,9 @@ describe('cpu_alloc_ratio is bound as float8 everywhere it multiplies cpu_total'
   test('every interpolated multiplier of cpu_total carries ::float8', () => {
     const uncast = found.filter((s) => !s.cast).map((s) => `${s.file}:${s.line} ${s.expr}`);
     expect(uncast).toEqual([]);
+  });
+
+  test('cpuAllocRatioSql() binds its ratio as float8', () => {
+    expect(new PgDialect().sqlToQuery(cpuAllocRatioSql()).sql).toBe('$1::float8');
   });
 });

@@ -1,0 +1,112 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "pool-cpu-alloc-ratio",
+  "pr": 2960,
+  "commit": "eb151f5cd3acf0db2fa954b6568187d35b526b08",
+  "claim": "A dedicated pool can cap guest vCPUs per physical core with overcommit.cpu_alloc_ratio_by_pool; at 0.4 a 16-core fast host stops at 32 vCPUs instead of 80.",
+  "metrics": [
+    {
+      "name": "fast pool host: online physical cores (SMT off)",
+      "unit": "cores",
+      "before": 16,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06",
+      "source": "lscpu on the fast pool's only host, read-only: CPU(s) 32, on-line 0-15, off-line 16-31"
+    },
+    {
+      "name": "fast pool host: advertised cpu_total (16 cores x PT_CPU_OVERCOMMIT 5)",
+      "unit": "vCPU",
+      "before": 80,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06",
+      "source": "hosts.cpu_total of the fast pool host, read-only; host-agent hostVCPUTotal"
+    },
+    {
+      "name": "fast pool host: guest vCPUs of running VMs, peak",
+      "unit": "vCPU",
+      "before": 112,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-05",
+      "source": "sum of cpu over running sandboxes on the fast pool host, read-only (range 100-112 over the day)"
+    },
+    {
+      "name": "fast pool host: host CPU PSI some, peak",
+      "unit": "%",
+      "before": 37,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-05",
+      "source": "/proc/pressure/cpu on the fast pool host, read-only (range 21-37)"
+    },
+    {
+      "name": "vCPU line a 80-vCPU fast-pool host admits at ratio 0.4 (eight 4-vCPU sandboxes, ninth refused)",
+      "unit": "vCPU",
+      "before": 80,
+      "after": 32,
+      "n": 9,
+      "where": "local",
+      "source": "cd apps/api && bun test src/scheduler.poolCpuRatio.int.test.ts against postgres:16 (before = the same host with the map empty)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "scheduler.poolCpuRatio.int.test.ts::new placement (schedule) > a fast-pool host at 0.4 stops at 32 of its 80 advertised vCPUs; a general host stays at 80",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun test src/scheduler.poolCpuRatio.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with scheduler.ts call sites back on the bare global ratio the ninth 4-vCPU runner was placed on the fast host (expected null); 4 of 7 cases failed. With the whole source change reverted: SyntaxError, export cpuAllocRatioFor not found"
+    },
+    {
+      "id": "scheduler.poolCpuRatio.int.test.ts::named-host and resident paths agree with placement > reserveCapacity / residentStartFits use the same per-pool line",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun test src/scheduler.poolCpuRatio.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the call sites back on the global ratio residentStartFits admitted 30 + 4 vCPU on the fast host: expected false, received true"
+    },
+    {
+      "id": "poolCpuRatio.test.ts::no call site multiplies CPU by the bare global ratio",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/poolCpuRatio.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scheduler.ts call sites back on cpuAllocRatio() the fence failed on scheduler.ts; with the whole source change reverted: SyntaxError, export validatePoolCpuRatios not found"
+    },
+    {
+      "id": "poolCpuRatio.test.ts::empty map = today: every pool reads the global ratio and the SQL is unchanged",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/poolCpuRatio.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "eb151f5cd3acf0db2fa954b6568187d35b526b08",
+      "result": "pass",
+      "detail": "poolCpuRatio 9/9, scheduler.poolCpuRatio.int 7/7, cpuAllocRatio.float8 3/3, poolRamRatio, scheduler.{poolRamRatio,placement,pools,inflight}.int, config.validate, hostHealthGate, capacityPlan, capacitySampler.int, adminCapacity, orgPool, publicCapacity.int, templatePrewarm, seedBaker, poolFence.background.int, statusPlaceable.int, probation.int, alert-cron all pass; tsc clean",
+      "source": "local run, one file per bun process, against a throwaway postgres:16 migrated as in tests.yml api-int"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check for the per-pool CPU ratio",
+      "why": "The lane has no dedicated-pool host, and moving its host into a pool and writing app_config there would change placement for every other check in the same gate run. The ceilings are pinned against real Postgres in scheduler.poolCpuRatio.int.test.ts."
+    },
+    {
+      "what": "pre-prod gate run on this commit",
+      "why": "Not run from this change's session. With the default {} the placement SQL is byte-for-byte unchanged (poolCpuRatio.test.ts), so the gate measures the pre-existing path."
+    },
+    {
+      "what": "prod after-numbers (guest vCPUs per core, CPU PSI, VM boot time on the fast host)",
+      "why": "They need an operator to set overcommit.cpu_alloc_ratio_by_pool after release; this PR changes no config. Compare with 100-112 guest vCPUs, PSI some 21-37% and boot 12 s to 26 s on 2026-11-05."
+    }
+  ],
+  "rollback": "DELETE /internal/admin/config/overcommit.cpu_alloc_ratio_by_pool returns to {} (today's SQL); or revert the PR. No schema or host change.",
+  "links": ["https://github.com/kortix-ai/platinum/pull/1814", "OPS.md"]
+}

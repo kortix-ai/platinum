@@ -22,7 +22,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, type PoolLimits } from './config';
-import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
+import { cpuAllocRatioFor, ramAllocRatioFor } from './scheduler';
 
 export type Supply = { cpu: number; ramMb: number; diskGb: number; maxHost: { cpu: number; ramMb: number; diskGb: number }; hosts: number };
 export type PoolResource = 'cpu' | 'ram_mb' | 'disk_gb';
@@ -42,10 +42,9 @@ export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Sup
        WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
          AND last_heartbeat > now() - interval '2 minutes'`) as any;
     const list: any[] = Array.isArray(rows) ? rows : (rows?.rows ?? []);
-    const cpuRatio = cpuAllocRatio();
     value = { cpu: 0, ramMb: 0, diskGb: 0, maxHost: { cpu: 0, ramMb: 0, diskGb: 0 }, hosts: list.length };
     for (const h of list) {
-      const cpu = Math.floor(Number(h.cpu_total) * cpuRatio);
+      const cpu = Math.floor(Number(h.cpu_total) * cpuAllocRatioFor(h.pool));
       const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool));
       const diskGb = Number(h.disk_total_gb);
       value.cpu += cpu; value.ramMb += ramMb; value.diskGb += diskGb;

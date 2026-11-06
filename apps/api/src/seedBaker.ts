@@ -14,7 +14,7 @@ import { PT_REGION } from "./cpRegion";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
+import { schedule, scheduleOnHost } from "./scheduler";
 import { cfgNumber, K, orgGrantedPools } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 

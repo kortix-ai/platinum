@@ -2149,8 +2149,7 @@ app.get('/v1/me', (c) => {
 // are returned (can't pick one the scheduler can't serve). Auth like /v1.
 app.get('/v1/regions', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
-  const { cpuAllocRatio, hostCpuRefusePct } = await import('./scheduler');
-  const ratio = cpuAllocRatio();
+  const { cpuAllocRatioSql, hostCpuRefusePct } = await import('./scheduler');
   const refuse = hostCpuRefusePct();
   // We compute an AVAILABLE-host count per DC purely to decide, server-side,
   // whether a public region is selectable at all — a host that would pass
@@ -2168,7 +2167,8 @@ app.get('/v1/regions', async (c) => {
                AND COALESCE(proxy_reachable, true)
                AND extract(epoch from now() - last_heartbeat) < 30
                AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${refuse}
-               AND (cpu_total * ${ratio}::float8 - cpu_allocated) >= 1
+               -- Each host at its own pool's ratio (overcommit.cpu_alloc_ratio_by_pool).
+               AND (cpu_total * ${cpuAllocRatioSql()} - cpu_allocated) >= 1
                AND (ram_total_mb - ram_allocated_mb) >= 512
            )::int AS hosts,
            COUNT(*) FILTER (WHERE state = 'ready')::int AS ready_hosts,
