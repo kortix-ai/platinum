@@ -111,6 +111,25 @@ func TestVolPrepareBootOpensEveryMountAtOnce(t *testing.T) {
 	}
 }
 
+// A boot's opens are bounded: a daemon that never answers an open fails the
+// boot within volPrepareBootMax instead of holding the start for good.
+func TestVolPrepareBootIsBounded(t *testing.T) {
+	prev := volPrepareBootMax
+	volPrepareBootMax = 300 * time.Millisecond
+	t.Cleanup(func() { volPrepareBootMax = prev })
+	fakeOpenDaemon(t, 5*time.Second, "")
+	const sbx = "sbx_openbound"
+	t.Cleanup(func() { volAbortBoot(sbx); volStopHelperListener(sbx); volShareDropSandbox(sbx) })
+	t0 := time.Now()
+	err := volPrepareBoot(context.Background(), sbx, bootMounts("vm_root", "vm_a"))
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the open's deadline", err)
+	}
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Fatalf("an unanswered open held the boot for %v", took)
+	}
+}
+
 // One refused open fails the boot, names that mount, and closes every
 // device that did open: none of them is ever attached.
 func TestVolPrepareBootClosesWhatOpenedWhenOneOpenFails(t *testing.T) {

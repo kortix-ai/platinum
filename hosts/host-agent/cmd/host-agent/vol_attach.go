@@ -311,7 +311,16 @@ func volMayLeaveOut(m vold.VolMount, degrade bool) bool {
 	return volOptional(m) || (degrade && !m.Root && !m.Exclusive && !m.Reopen)
 }
 
+// volPrepareBootMax bounds a boot's volume opens, as a resume's are bounded
+// (startFromSnapshot): sandbox.create, restore, restore_from_backup and
+// resize_boot run under the agent's own context, and one daemon call that
+// never answers held the sandbox's start, and the locks it holds, for good. Past it a mount that has not opened is a failed open: required,
+// it fails the boot; optional, it is left out.
+var volPrepareBootMax = 2 * time.Minute
+
 func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
+	ctx, cancel := context.WithTimeout(ctx, volPrepareBootMax)
+	defer cancel()
 	mayLeaveOut := func(m vold.VolMount) bool { return volMayLeaveOut(m, degrade) }
 	// A new VM: no node share session of the old one can be resumed.
 	volShareColdBoot(sandboxID)

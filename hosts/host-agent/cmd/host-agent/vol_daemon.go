@@ -678,14 +678,21 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			fails = 0
 			volLive.answered()
-			if why, stuck := volStuckMount(st.Mounts); stuck {
-				restart(why)
-				continue
+			// A mount stuck on its state lock is fenced alone: its I/O fails
+			// and every other mount is served on. Only one the daemon cannot
+			// fence (a build that predates the call) hands it off, as a
+			// faulted mount does, and as rarely.
+			why, replace := volFenceStuckMounts(ctx, st.Mounts, c.Wedge)
+			if replace {
+				why += "; it could not be fenced"
+			} else {
+				why, replace = volFaultedMount(st.Mounts)
 			}
-			if why, faulted := volFaultedMount(st.Mounts); faulted && time.Since(faultHandoff) >= volFaultHandoffEvery {
-				// Its overlay files were unmapped under it: only a new daemon,
-				// mapping them afresh, can serve it again. Handed off, not
-				// killed: every other device stalls for one recovery.
+			if replace && time.Since(faultHandoff) >= volFaultHandoffEvery {
+				// A faulted mount's overlay files were unmapped under it: only
+				// a new daemon, mapping them afresh, can serve it again.
+				// Handed off, not killed: every other device stalls for one
+				// recovery.
 				faultHandoff = time.Now()
 				log.Printf("[host-agent] volumes: %s; handing the daemon off so the next one reopens it", why)
 				// Quick: every volume call of the host waits on it, so only

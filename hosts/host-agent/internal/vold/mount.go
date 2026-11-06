@@ -174,6 +174,10 @@ type MountStats struct {
 	// fails every request and commits nothing; a new daemon reopens it from
 	// its files (the host agent hands the daemon off).
 	Faulted bool `json:"faulted,omitempty"`
+	// Wedged: the host agent fenced the mount after its state lock stayed
+	// held past any state write (Mount.Wedge). Every new request fails with
+	// EIO; its commits go on, so what the guest was acknowledged still lands.
+	Wedged bool `json:"wedged,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -309,6 +313,10 @@ type Mount struct {
 	// (notePanic). It serves no request and commits nothing until the
 	// daemon is replaced and reopens it from its files.
 	faulted atomic.Bool
+	// wedged: the host agent fenced this mount after its state lock stayed
+	// held for minutes (Wedge). It fails every new request with EIO until it
+	// closes; the host's other mounts, and the daemon, serve on.
+	wedged atomic.Bool
 	// volGone: the control plane answered a commit of this still-open mount
 	// with volume_not_found (the volume was deleted). Like fenced, nothing
 	// it holds can ever land: it commits nothing more and is retired once
@@ -591,7 +599,7 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
 		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
 		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
-		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(), Faulted: m.faulted.Load(),
+		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(), Faulted: m.faulted.Load(), Wedged: m.wedged.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		// A faulted mount's epoch files are not read again (notePanic).
@@ -646,6 +654,11 @@ func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 
 // ---- block I/O ----
 
+// guestReadTimeout bounds one guest read. A block fetch retries for minutes
+// (a missing block alone is waited for blockWait); past this the read fails
+// with EIO and the fetch goes on for the next reader (L1.ensure).
+var guestReadTimeout = 90 * time.Second
+
 // handle serves one ublk request. A request that trips a bug fails with EIO
 // and leaves the daemon, and every other mount on the host, serving. That
 // includes a memory fault: a read of an epoch file already unmapped is a
@@ -659,14 +672,22 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 			res = -int32(syscall.EIO)
 		}
 	}()
-	if m.faulted.Load() {
+	if m.faulted.Load() || m.wedged.Load() {
 		return -int32(syscall.EIO)
 	}
 	ctx := r.Ctx
 	switch r.Op {
 	case ublk.OpRead:
 		m.reads.Add(1)
-		if err := m.readAt(ctx, r.Buf, r.Off); err != nil {
+		// Bounded: a block the store does not answer for fails this read
+		// with EIO instead of holding the guest's I/O for as long as the
+		// fetch retries. The handler itself returns, so the request's buffer
+		// is never written after its answer (the queue hands it to the next
+		// request, a write's data included), and a read changes nothing a
+		// write was acknowledged with.
+		rctx, cancel := context.WithTimeout(WithGiveUp(ctx), guestReadTimeout)
+		defer cancel()
+		if err := m.readAt(rctx, r.Buf, r.Off); err != nil {
 			m.ioErr("read", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
 		}

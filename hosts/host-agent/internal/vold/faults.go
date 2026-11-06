@@ -83,6 +83,37 @@ func (m *Mount) notePanic(where string, p any) {
 	}
 }
 
+// Wedge fences a mount whose state lock has stayed held far past any state
+// write: every request from here on fails with EIO, so its guest sees a
+// failed disk instead of one that hangs, while the daemon and every other
+// mount of the host serve on. Replacing the daemon instead stalled every
+// volume on the host for a recovery, and failed the VMs of root disks that
+// did not come back.
+//
+// Requests already in the handler are left to answer on their own: failing
+// them early would hand their buffers to the next requests while a late
+// handler still writes into one (a read) or reads its data out of one (a
+// write), and a late write could then land over a newer, acknowledged one.
+// Commits go on: what the guest was acknowledged still lands. The fence
+// holds until the mount closes; it reports true when this call set it.
+func (m *Mount) Wedge(why string) bool {
+	if !m.wedged.CompareAndSwap(false, true) {
+		return false
+	}
+	err := fmt.Errorf("%s: fenced, its I/O now fails: %s", m.key(), why)
+	s := err.Error()
+	m.lastErr.Store(&s)
+	log.Printf("[vold] %v", err)
+	if m.d != nil {
+		tags := map[string]string{"mountKey": m.key()}
+		if v := m.view.Load(); v != nil {
+			tags["mountId"], tags["volumeId"] = v.MountID, v.VolumeID
+		}
+		m.d.alert("vold.mount_wedged", err, tags)
+	}
+	return true
+}
+
 // notePanicErr is notePanic for a panic another package's recover already
 // turned into an error carrying it (volimg.PanicError, from the chunk
 // planner's goroutines): a fault there is as much this mount's as one in
