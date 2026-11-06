@@ -186,7 +186,7 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
         </div>
 
         <p className="pt-claim-fine">
-          {life ? `${life}. ` : ''}Compute only, on free-plan limits.
+          {life ? `${life}. ` : ''}Compute only, for new users.
         </p>
       </div>
     </>
