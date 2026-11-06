@@ -667,10 +667,13 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
   return r;
 }
 
-async function createOnce(label: string, t: Tenant): Promise<Result> {
+// create_idem  the same create with an Idempotency-Key (a fresh one: no replay).
+//   Every create of Kortix's org carries one, and half of them have no mounts.
+async function createOnce(label: string, t: Tenant, idem = false): Promise<Result> {
   await resetHost();
   const r = await traced(label, () => api.request('/v1/sandboxes', {
-    method: 'POST', headers: headers(t), body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }),
+    method: 'POST', headers: { ...headers(t), ...(idem ? { 'idempotency-key': `cprt-${label}-${Math.random()}` } : {}) },
+    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }),
   }));
   const id = r.body?.id;
   const cmds = id ? await pg`SELECT op, status, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
@@ -758,9 +761,10 @@ async function createSubpathMountsOnce(label: string, t: Tenant): Promise<Result
   return r;
 }
 
-type Kind = 'start' | 'get' | 'list' | 'delete' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
+type Kind = 'start' | 'get' | 'list' | 'delete' | 'create' | 'create_idem' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'start' ? startOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'list' ? listOnce(label, t, sbx) : kind === 'delete' ? deleteOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+    : kind === 'create_idem' ? createOnce(label, t, true)
     : kind === 'create_mounts_subpath' ? createSubpathMountsOnce(label, t)
     : createMountsOnce(label, t, kind === 'create_mounts_opt');
 
@@ -803,7 +807,7 @@ try {
   const t0 = performance.now();
   const out: string[] = [];
   const only = (process.env.CPRT_ONLY ?? '').split(',').filter(Boolean);
-  for (const kind of (['start', 'get', 'list', 'delete', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
+  for (const kind of (['start', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));

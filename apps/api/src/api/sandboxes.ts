@@ -4889,26 +4889,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // provisioning, so the org's in-flight count never sees both or neither.
       // Lazy, like the INSERT: it rides the same pipelined round trip.
       const admissionConsume = inflightAdmissionId ? consumeInflight(tx, auth.orgId, inflightAdmissionId) : null;
-      // Plain path (no secret bindings, no mounts, no idempotency key): the
-      // sandbox row, its billing watermark, and the host_commands enqueue below
-      // are three INDEPENDENT INSERTs with no read-back, so they pipeline on the
-      // transaction's one connection as a single round trip instead of three
-      // sequential ones. Defer the await to the enqueue site; every other path
-      // keeps the original order (secrets must insert binding rows BEFORE the
-      // command reads effectivePolicy; mounts insert rows the command reads back;
-      // an idem key keeps its minimal-window adjacency to the sandbox INSERT).
+      // Plain path (no secret bindings, no mounts): the sandbox row, its billing
+      // watermark, and the host_commands enqueue below are INDEPENDENT INSERTs
+      // with no read-back, so they pipeline on the transaction's one connection
+      // as a single round trip instead of sequential ones. Defer the await to the
+      // enqueue site; every other path keeps the original order (secrets must
+      // insert binding rows BEFORE the command reads effectivePolicy; mounts
+      // insert rows the command reads back).
+      //
+      // The idempotency record goes out right behind the sandbox row it names, on
+      // the same connection, on both paths. Collapsing takes a round trip out of
+      // the time between that INSERT and COMMIT, which is the time a losing racer
+      // waits on this row with host locks held (see the 23505 handling below).
+      // Every create of Kortix's org carries a key, so half of them, the ones
+      // with no mounts, paid that round trip for nothing until this went in.
       const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
-        && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0 && !idemKey;
+        && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0;
+      const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, ...(idemKey ? [tx.insert(sandboxIdempotencyKeys).values({
+        orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
+      })] : [])];
       let pendingSpawnWrites: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
-        pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
+        pendingSpawnWrites = Promise.all(spawnWrites);
+        // A racer's 23505 can land while a later statement is being awaited.
+        pendingSpawnWrites.catch(() => {});
       } else {
-        // The idempotency record (see w_secrets below) goes out right behind the
-        // sandbox row it names, on the same connection: one round trip where it
-        // was its own, and no further from the INSERT than before.
-        await Promise.all([sandboxInsert, watermarkWrite, admissionConsume, ...(idemKey ? [tx.insert(sandboxIdempotencyKeys).values({
-          orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
-        })] : [])]);
+        await Promise.all(spawnWrites);
       }
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
