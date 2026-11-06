@@ -112,15 +112,11 @@ jobs:
         env:
           TESTS: ${{ needs.tests.result }}
           RECEIPT: ${{ vars.PT_TESTS_RECEIPT }}
-        run: |
-          if [ "$TESTS" = success ]; then echo "tests.yml passed in this run"; exit 0; fi
-          # Skipped is only acceptable on a controller run id (32 hex).
-          if [ "$TESTS" = skipped ] && printf '%s' "$RECEIPT" | grep -Eq '^[0-9a-f]{32}$'; then
-            echo "tests.yml already passed on $(git rev-parse HEAD) in Platinum CI run $RECEIPT"
-            exit 0
-          fi
-          echo "::error::refusing to deploy: tests=$TESTS receipt='$RECEIPT'"
-          exit 1
+          RECEIPT_SHA: ${{ vars.PT_TESTS_RECEIPT_SHA }}
+          CI_URL: ${{ vars.PLATINUM_CI_URL }}
+        # Skipped is only acceptable on a controller receipt bound to this exact
+        # commit, under act (see the script).
+        run: bash infra/scripts/verify-tests-receipt.sh deploy
 
       - name: Select target environment
         id: target

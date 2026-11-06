@@ -36,6 +36,8 @@ export interface RunReceipt {
 
 /** The workflow variable deploy-cp.yml reads to skip its `tests` job. Set only by the controller, from this ledger. */
 export const TESTS_RECEIPT_VAR = 'PT_TESTS_RECEIPT';
+/** The commit that receipt's run tested, set beside it: the workflow refuses a receipt that does not name the commit it deploys (infra/scripts/verify-tests-receipt.sh). */
+export const TESTS_RECEIPT_SHA_VAR = 'PT_TESTS_RECEIPT_SHA';
 
 /**
  * Whether a run executes a workflow that honours a receipt: deploy-cp.yml and

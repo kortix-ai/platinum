@@ -134,7 +134,7 @@ test('a green suite deploys in a second phase on the run\'s own receipt', async 
   expect(r.starts[1]).toContain("-W '/work/ci/workflows/deploy-cp.yml' --concurrent-jobs 1");
   expect(r.starts[1]).toContain('getent passwd');
   expect(r.starts[1]).not.toContain('secret-scan');
-  expect(varsWrites(r.writes)).toEqual(['OTHER="kept"\n', `OTHER="kept"\nPT_TESTS_RECEIPT="${'f'.repeat(32)}"\n`]);
+  expect(varsWrites(r.writes)).toEqual(['OTHER="kept"\n', `OTHER="kept"\nPT_TESTS_RECEIPT="${'f'.repeat(32)}"\nPT_TESTS_RECEIPT_SHA="${'a'.repeat(40)}"\n`]);
   expect(out.jobs.map(j => j.job)).toEqual(['api-int', 'api-unit', 'go', 'go', 'gitleaks', 'tests', 'deploy']);
   // Durations measured from act's own timestamps feed the next plan.
   expect(out.seconds).toMatchObject({ 'Tests|api-int|{}': 40, 'Tests|api-unit|{}': 12, 'Tests|go|{"module":"hosts/host-agent"}': 30 });

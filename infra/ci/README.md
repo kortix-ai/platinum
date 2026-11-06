@@ -181,10 +181,15 @@ suite the rest (api-int 286 s, the Go race suite 270 s, api-unit 135 s, …).
 
 The ledger records `testsPassed: true` on a run only when every job and matrix
 leg of tests.yml reported success in it. When a deploy-cp unit of the same exact
-SHA starts, the controller sets `PT_TESTS_RECEIPT` to that run's id. deploy-cp
-then skips its `tests` job, its first deploy step refuses anything but a passed
-suite or a 32-hex receipt, and smoke runs as before. The commit status names the
-reused run. A run that deployed on a receipt never becomes one.
+SHA starts, the controller sets `PT_TESTS_RECEIPT` to that run's id and
+`PT_TESTS_RECEIPT_SHA` to the commit it tested. deploy-cp then skips its `tests`
+job, its first deploy step (`infra/scripts/verify-tests-receipt.sh`) refuses
+anything but a passed suite or a receipt bound to the deployed commit, and smoke
+runs as before. The gate honours a receipt only under act (`ACT=true`), only when
+`PT_TESTS_RECEIPT_SHA` equals HEAD, and, when `PLATINUM_CI_URL` answers, only
+when the ledger row at `/runs/<id>` names HEAD and proved the suite (or is this
+push's own running run). The commit status names the reused run. A run that
+deployed on a receipt never becomes one.
 
 The suite runs as before when there is no receipt: a SHA never tested, red or
 partial runs, runs recorded before this rule, and any GitHub-hosted run. Only the

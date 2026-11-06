@@ -38,7 +38,7 @@ import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
 import { contextStatus, matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, scheduleEnvironment, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, TESTS_RECEIPT_SHA_VAR, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, scheduleEnvironment, testsReceiptFor, type RunReceipt } from './runs.ts';
 import { ConcurrencyGroups, type GroupRun } from './groups.ts';
 import { GuestBudget } from './guests.ts';
 
@@ -119,6 +119,7 @@ function configFor(environment: string | null) {
   // Only the ledger may vouch for a SHA's tests (runPlanned). A receipt typed
   // into a config file would skip the suite on every deploy.
   delete vars[TESTS_RECEIPT_VAR];
+  delete vars[TESTS_RECEIPT_SHA_VAR];
   return {
     vars,
     secrets: { ...readEnvFile('secrets.env'), ...(environment ? readEnvFile(`${environment}.secrets.env`) : {}) },
@@ -352,7 +353,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
     const res = await runUnit(pt, {
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
-      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id } : {}) },
+      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id, [TESTS_RECEIPT_SHA_VAR]: reused.sha } : {}) },
       size: runSize(p.unit.workflows, SIZE), signal, journal, lanes: LANES, jobSeconds, testsFirst,
       guests: GUESTS, guestBudget,
       onProgress: progress => {

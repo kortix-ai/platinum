@@ -221,15 +221,26 @@ jobs:
         env:
           TESTS: ${{ needs.tests.result }}
           RECEIPT: ${{ vars.PT_TESTS_RECEIPT }}
+          RECEIPT_SHA: ${{ vars.PT_TESTS_RECEIPT_SHA }}
+          CI_URL: ${{ vars.PLATINUM_CI_URL }}
+        # Skipped is only acceptable on a controller receipt bound to this exact
+        # commit, under act (see the script).
+        run: bash infra/scripts/verify-tests-receipt.sh "roll hosts"
+
+      # A lane's hosts take only that lane's branch, as deploy-cp.yml maps it.
+      # The environment here comes from a dispatch INPUT, so without this a
+      # dispatch from main with environment=Production rolled main's code onto
+      # the production fleet, past staging and promote-prod. The control plane's
+      # host-roll buttons already dispatch on the lane's own ref (cluster.ts).
+      - name: The environment matches the branch
+        env:
+          ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
+          REF: ${{ github.ref_name }}
         run: |
-          if [ "$TESTS" = success ]; then echo "tests.yml passed in this run"; exit 0; fi
-          # Skipped is only acceptable on a controller run id (32 hex).
-          if [ "$TESTS" = skipped ] && printf '%s' "$RECEIPT" | grep -Eq '^[0-9a-f]{32}$'; then
-            echo "tests.yml already passed on $(git rev-parse HEAD) in Platinum CI run $RECEIPT"
-            exit 0
-          fi
-          echo "::error::refusing to roll hosts: tests=$TESTS receipt='$RECEIPT'"
-          exit 1
+          case "$ENVIRONMENT:$REF" in
+            Development:main|Staging:staging|Production:prod) echo "$ENVIRONMENT hosts roll from $REF" ;;
+            *) echo "::error::refusing to roll $ENVIRONMENT hosts from '$REF': Development rolls from main, Staging from staging, Production from prod"; exit 1 ;;
+          esac
 
       - name: Configure SSH to the hosts
         id: target
