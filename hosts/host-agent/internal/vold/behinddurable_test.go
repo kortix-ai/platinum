@@ -178,8 +178,128 @@ func TestBehindJobRidesOutAnS3Outage(t *testing.T) {
 	}
 }
 
+// Format 1 fast-acked blocks waiting for S3 keep their L2 pins from running
+// out: not only the PUTs a worker is retrying, but every block still queued
+// (here no worker runs at all while S3 is away).
+func TestFastAckQueuedBlocksKeepTheirL2Pins(t *testing.T) {
+	old := behindRepinEvery
+	behindRepinEvery = 10 * time.Millisecond
+	t.Cleanup(func() { behindRepinEvery = old })
+	m := newTestMount(t, 2*BlockSize)
+	d := m.d
+	d.cfg.CP = newFastCP()
+	st := &outageStore{BlockStore: d.cfg.Store}
+	st.down.Store(true)
+	d.cfg.Store = st
+	l2 := newPinL2()
+	d.cfg.L2 = l2
+	d.l2 = newL2Tier(d.ctx, l2)
+	d.s3Queue = make(chan fastAckPut) // nothing drains it yet: every block waits
+	if err := os.MkdirAll(filepath.Join(d.cfg.DataDir, "s3pending"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var shas []string
+	for i := byte(1); i <= 5; i++ {
+		raw := bytes.Repeat([]byte{i, 40}, BlockSize/2)
+		sha := sum(raw).String()
+		if _, ok := d.fastAckBlockUntil(ctx, "org", sha, raw, time.Now().Add(time.Minute)); !ok {
+			t.Fatal("not fast-acked")
+		}
+		shas = append(shas, sha)
+	}
+	keyA, err := d.recordFastAck("vc_fa_qa", "org", shas[:3])
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := d.recordFastAck("vc_fa_qb", "org", shas[3:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.trackFastAck(keyA, "vc_fa_qa", "org", shas[:3])
+	d.trackFastAck(keyB, "vc_fa_qb", "org", shas[3:])
+	// The node loses one block meanwhile: it is written to it again.
+	l2.mu.Lock()
+	delete(l2.m, regionalcache.VolKey("org", shas[4]))
+	l2.mu.Unlock()
+	eventually(t, "every queued block's L2 pin extended", func() bool {
+		for _, s := range shas {
+			if u, ok := l2.pinned("org", s); !ok || time.Until(u) < 30*time.Minute {
+				return false
+			}
+		}
+		return true
+	})
+	if b, err := l2.Get(ctx, regionalcache.VolKey("org", shas[4])); err != nil || len(b) == 0 {
+		t.Fatalf("the lost block was not written to the node again: %v", err)
+	}
+	st.down.Store(false)
+	go d.fastAckLoop()
+	eventually(t, "the blocks stored and the markers gone", func() bool {
+		for _, k := range []string{keyA, keyB} {
+			if _, err := os.Stat(d.markerPath(k)); !os.IsNotExist(err) {
+				return false
+			}
+		}
+		for _, s := range shas {
+			if ok, _ := st.Has(ctx, "org", s); !ok {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// A behind job whose chunk write is answered volume_not_found for a volume
+// that still exists ("volume has no head") keeps the job: its blocks reach
+// the store (whole) before they are reported flushed. Only a deleted volume
+// drops it.
+func TestBehindJobKeepsBlocksOnANotDeletedVolumeAnswer(t *testing.T) {
+	old, oldRetry := behindTries, behindRetry
+	behindTries, behindRetry = 2, time.Millisecond
+	t.Cleanup(func() { behindTries, behindRetry = old, oldRetry })
+	for name, c := range map[string]struct {
+		msg    string
+		stored bool
+	}{
+		"no head": {`status=404 body={"error":"volume has no head","code":"volume_not_found"}`, true},
+		"deleted": {`status=404 body={"error":"volume was deleted","code":"volume_not_found"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			r := newBehindRig(t, 6*BlockSize)
+			e404 := errors.New(c.msg)
+			r.ch.failWith.Store(&e404)
+			if err := r.m.writeAt(ctx, behindTextBytes(rand.New(rand.NewSource(85)), BlockSize+100), BlockSize); err != nil {
+				t.Fatal(err)
+			}
+			e := takeEpoch(t, r.m)
+			if _, err := r.m.commitEpoch(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+			pending := r.cp.reqs[0].PendingBlocks
+			if len(pending) == 0 {
+				t.Fatal("not acknowledged before the chunk write")
+			}
+			r.waitIdle(t)
+			for _, s := range pending {
+				whole, _ := r.ms.Has(ctx, "org", s)
+				if whole != c.stored {
+					t.Fatalf("block %s stored whole: %v, want %v", s, whole, c.stored)
+				}
+			}
+			if c.stored {
+				r.waitFlushed(t, e.commitID, len(pending))
+			}
+			if _, err := os.Stat(r.m.d.markerPath(e.commitID)); !os.IsNotExist(err) {
+				t.Fatalf("marker left: %v", err)
+			}
+		})
+	}
+}
+
 // A format 1 fast-acked block whose S3 PUT keeps failing keeps its L2 pin
-// from running out: the retry loop extends it.
+// from running out.
 func TestFastAckPutExtendsTheL2PinWhileItRetries(t *testing.T) {
 	old := behindRepinEvery
 	behindRepinEvery = 10 * time.Millisecond

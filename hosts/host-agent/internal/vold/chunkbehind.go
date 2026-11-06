@@ -630,7 +630,12 @@ func (d *Daemon) runBehind(r *behindRun) {
 			if d.ctx.Err() != nil {
 				return // stopping: the files stay for the next daemon
 			}
-			if volumeGone(err) {
+			// Only a deleted volume drops the job. The other volume_not_found
+			// answers ("volume has no head", a pinned commit gone) leave the
+			// volume and this commit's pending rows in place: the blocks are
+			// stored (whole, if the chunk write cannot plan) before they are
+			// reported flushed.
+			if volumeDeleted(err) {
 				log.Printf("[vold] behind commit %s of %s: %v (the volume is gone; dropped)", j.Ref.CommitID, j.VolumeID, err)
 				finish()
 				return

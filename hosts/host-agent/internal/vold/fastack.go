@@ -10,6 +10,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,6 +236,7 @@ func (d *Daemon) trackFastAck(key, commitID, org string, shas []string) {
 	}
 	d.fa[key] = c
 	d.faMu.Unlock()
+	d.startFastAckPins()
 	go func() {
 		for _, s := range shas {
 			select {
@@ -243,6 +246,49 @@ func (d *Daemon) trackFastAck(key, commitID, org string, shas []string) {
 			}
 		}
 	}()
+}
+
+// startFastAckPins starts keepFastAckPinned once per daemon, with the
+// interval as it is now (0, or no L2: not started).
+func (d *Daemon) startFastAckPins() {
+	every := behindRepinEvery
+	if every <= 0 || d.l2 == nil || d.l2.c == nil || !d.faPinsOn.CompareAndSwap(false, true) {
+		return
+	}
+	go d.keepFastAckPinned(every)
+}
+
+// keepFastAckPinned extends, every interval, the L2 pins of every block of
+// every fast-acked try still waiting for S3: queued behind a full s3Queue,
+// held by a sender, or retrying alike. An S3 outage longer than
+// fastAckPinFor must not let the pins run out: a host that dies then would
+// find its blocks gone from the L2 (flush_l2 Missing) and its acknowledged
+// commits rewound. A block the node lost is written to it again from L1.
+func (d *Daemon) keepFastAckPinned(every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-t.C:
+		}
+		byOrg := map[string][]string{}
+		d.faMu.Lock()
+		for _, c := range d.fa {
+			for s := range c.left {
+				byOrg[c.org] = append(byOrg[c.org], s)
+			}
+		}
+		d.faMu.Unlock()
+		for org, shas := range byOrg {
+			sort.Strings(shas)
+			shas = slices.Compact(shas)
+			if n := d.repinShas(d.ctx, org, shas, true); n > 0 {
+				log.Printf("[vold] fast-ack: %d of %d pending blocks of %s not pinned again on the L2", n, len(shas), org)
+			}
+		}
+	}
 }
 
 // abandonFastAck lets go of a recorded try the control plane never heard of
@@ -322,12 +368,13 @@ func (d *Daemon) fastAckLoop() {
 				case <-time.After(wait):
 				}
 			}
-			// Until the PUT lands, L1 and the L2 hold the only copies: a PUT
-			// that keeps failing (an S3 outage) keeps the L2 pin from running
-			// out, as a behind job does (keepBehindPinned).
+			// Until the PUT lands, L1 and the L2 hold the only copies. A
+			// commit's blocks have their L2 pins extended by keepFastAckPinned
+			// (queued or retrying alike); a per-block one, which no commit
+			// tracks, is extended here while its PUT keeps failing.
 			pinnedAt := p.at
 			for attempt := 0; ; attempt++ {
-				if every := behindRepinEvery; every > 0 && d.l2.c != nil && time.Since(pinnedAt) >= every {
+				if every := behindRepinEvery; p.key == "" && every > 0 && d.l2.c != nil && time.Since(pinnedAt) >= every {
 					d.repinShas(d.ctx, p.org, []string{p.sha}, true)
 					pinnedAt = time.Now()
 				}

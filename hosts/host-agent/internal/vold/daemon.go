@@ -219,8 +219,10 @@ type Daemon struct {
 	// each try of a commit that records a marker gets its own.
 	markerMu   sync.Mutex
 	markerKeys map[string]bool
-	flushedMu  sync.Mutex
-	flushed    []flushedBlock
+	// faPinsOn: keepFastAckPinned runs (startFastAckPins).
+	faPinsOn  atomic.Bool
+	flushedMu sync.Mutex
+	flushed   []flushedBlock
 	// behindS: format 2 commits acknowledged before their chunk write, and
 	// their unsaved bytes (chunkbehind.go).
 	behindS behindState
