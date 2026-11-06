@@ -100,3 +100,40 @@ dbTest('a boot op on a sandbox without live mounts answers nothing and writes no
   const { db } = await import('../db/client');
   expect(await volMountsForCommand(db, `sbx_none_${Date.now()}`, hostId, 'sandbox.start', true)).toEqual({ volMounts: null, hasRw: false });
 });
+
+dbTest('a cold boot of a sandbox that already ran re-points its ordinary mounts; the root disk and a fresh create open as written', async () => {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  // A root-volume start boots with sandbox.create on the host it placed: the
+  // root disk was re-pointed there at head (rootVolume.ts repointRootMount);
+  // the data mount was parked by the stop on its last host, its base moved by
+  // the stop's final commit while it still names the commit of the first boot.
+  const lastHost = await makeHost(pg, { state: 'ready' });
+  const root = await makeVolume(false);
+  const data = await makeVolume(false);
+  const fresh = await makeVolume(false);
+  const sandboxId = `sbx_rpc_${Date.now()}`;
+  const mid = () => `vm_rp_${Math.random().toString(36).slice(2, 12)}`;
+  const [mr, md, mf] = [mid(), mid(), mid()];
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mr}, ${root.volId}, ${orgId}, ${sandboxId}, ${hostId}, '/', 2, ${root.headId}, ${root.headId}, 'pending')`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${md}, ${data.volId}, ${orgId}, ${sandboxId}, ${lastHost}, '/mnt/v', 1, ${data.headId}, ${data.oldId}, 'parked')`;
+  // A row a create just wrote on this host opens at the commit it was prepared on.
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mf}, ${fresh.volId}, ${orgId}, ${sandboxId}, ${hostId}, '/mnt/f', 1, ${fresh.oldId}, ${fresh.oldId}, 'pending')`;
+  try {
+    const boot = await volMountsForCommand(db, sandboxId, hostId, 'sandbox.create', true);
+    const byId = new Map(boot.volMounts!.map((m) => [(m as import('./mounts').VolMount).mountId, m as import('./mounts').VolMount]));
+    expect(byId.get(mr)!).toMatchObject({ generation: 2, commit: { commitId: root.headId } });
+    expect(byId.get(md)!).toMatchObject({ generation: 2, baseCommitId: data.headId, commit: { commitId: data.headId } });
+    expect(byId.get(mf)!).toMatchObject({ generation: 1, commit: { commitId: fresh.oldId } });
+    const [row] = await pg`SELECT state, host_id, generation, mounted_commit_id, base_commit_id FROM volume_mounts WHERE id = ${md}`;
+    expect(row).toMatchObject({ state: 'pending', host_id: hostId, generation: 2, mounted_commit_id: data.headId, base_commit_id: data.headId });
+    const [f] = await pg`SELECT generation, mounted_commit_id FROM volume_mounts WHERE id = ${mf}`;
+    expect(f).toMatchObject({ generation: 1, mounted_commit_id: fresh.oldId });
+  } finally {
+    await pg`DELETE FROM volume_mounts WHERE sandbox_id = ${sandboxId}`;
+    await pg`DELETE FROM hosts WHERE id = ${lastHost}`;
+  }
+});
