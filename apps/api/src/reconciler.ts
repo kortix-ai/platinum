@@ -984,21 +984,40 @@ const PURGE_ELIGIBLE = sql`(
   AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
        OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
 
-/** Rows a hard delete cannot remove, because a record that is ON DELETE
- *  RESTRICT references them, either directly or through the volume_attachments
- *  rows the delete cascades to. The JuiceFS lifecycle records are durable on
- *  purpose (every one of their FKs is RESTRICT), so dropping them is not the
- *  purge's call. These rows are skipped and counted.
+/** The legacy JuiceFS records that hold a sandbox row through ON DELETE
+ *  RESTRICT, directly or through the volume_attachments rows its delete
+ *  cascades to. They used to be skipped here ("durable on purpose"), but #1268
+ *  removed every writer and reader of those tables: no state in them can move
+ *  again, and keeping them kept their sandboxes, and those sandboxes' S3
+ *  objects, forever (prod 2026-10-31: 27 rows past retention). So the purge
+ *  deletes them with the sandbox, in the same transaction, children first.
+ *  Migration 0177 dropped the triggers that refused those deletes.
  *
- *  Before this, ONE such row failed every batch it was in, and oldest-first put
- *  it in the first batch of every pass. Prod, 2026-10-31, the first pass after
- *  #2384: 27 rows held up a 12k backlog. */
-const PURGE_RESTRICTED = sql`(
-  EXISTS (SELECT 1 FROM juicefs_git_workspaces g WHERE g.sandbox_id = sandboxes.id)
-  OR EXISTS (SELECT 1 FROM volume_attachments va
-              WHERE va.sandbox_id = sandboxes.id
-                AND (EXISTS (SELECT 1 FROM juicefs_volume_operations j WHERE j.attachment_id = va.id)
-                     OR EXISTS (SELECT 1 FROM juicefs_git_workspaces g WHERE g.attachment_id = va.id))))`;
+ *  `ids` is a text[] of sandbox ids. Attachments (A), git workspaces (W) and
+ *  volume operations (O) are re-derived per statement; none of the three is
+ *  deleted until the rows that reference them are. */
+const LEGACY_A = (ids: SQL) => sql`(SELECT id FROM volume_attachments WHERE sandbox_id = ANY(${ids}))`;
+const LEGACY_W = (ids: SQL) => sql`(SELECT id FROM juicefs_git_workspaces
+  WHERE sandbox_id = ANY(${ids}) OR attachment_id IN ${LEGACY_A(ids)})`;
+const LEGACY_O = (ids: SQL) => sql`(SELECT id FROM juicefs_volume_operations
+  WHERE attachment_id IN ${LEGACY_A(ids)} OR git_workspace_id IN ${LEGACY_W(ids)})`;
+const legacyHeld = (ids: SQL) => sql`
+  SELECT EXISTS ${LEGACY_W(ids)} OR EXISTS ${LEGACY_O(ids)} AS held`;
+const clearLegacyHolders = (ids: SQL): SQL[] => [
+  sql`DELETE FROM juicefs_recovery_handoffs
+       WHERE previous_operation_id IN ${LEGACY_O(ids)} OR successor_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_usage_evidence_outbox
+       WHERE sample_id IN (SELECT id FROM juicefs_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)})`,
+  sql`DELETE FROM juicefs_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_usage_evidence_watermarks WHERE last_source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_usage_evidence_outbox
+       WHERE sample_id IN (SELECT id FROM juicefs_git_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)})`,
+  sql`DELETE FROM juicefs_git_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_usage_evidence_watermarks WHERE last_source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_checkpoints WHERE workspace_id IN ${LEGACY_W(ids)}`,
+  sql`DELETE FROM juicefs_volume_operations WHERE id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_workspaces WHERE id IN ${LEGACY_W(ids)}`,
+];
 
 const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
 const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
@@ -1024,13 +1043,13 @@ export async function purgeSoftDeletedSandboxes(
   const reapedSbxs: any[] = [];
   const started = Date.now();
   let more = false;
-  // Rows this pass found held by a RESTRICT reference PURGE_RESTRICTED does not
+  // Rows this pass found held by a RESTRICT reference the purge does not
   // know about. They are excluded for the rest of the pass so they cannot fail
   // every batch after them; the next pass tries them once more.
   const skipped: string[] = [];
   const pick = () => sql`
     SELECT id FROM ${sandboxes}
-     WHERE ${PURGE_ELIGIBLE} AND NOT ${PURGE_RESTRICTED}
+     WHERE ${PURGE_ELIGIBLE}
        AND id <> ALL(${textArray(skipped)}::text[])
      ORDER BY deleted_at
      LIMIT ${batch}`;
@@ -1047,27 +1066,44 @@ export async function purgeSoftDeletedSandboxes(
                backup_s3_key, backup_s3_bucket,
                snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket,
                snap_refs_mem_dropped_key`;
+  // One batch. Almost always nothing legacy holds it, and it is the one DELETE
+  // it always was. Otherwise one transaction deletes the legacy JuiceFS rows
+  // holding it, then the sandbox rows, so a failure leaves both as they were;
+  // the cleanup runs in a savepoint, and if it fails (a holder or trigger
+  // nobody has named yet) the sandbox DELETE meets the RESTRICT reference and
+  // the row-by-row fallback below names it, as for any other holder.
+  const purgeIds = async (ids: string[]): Promise<any[]> => {
+    const arr = sql`${textArray(ids)}::text[]`;
+    const [h] = await db.execute(legacyHeld(arr)) as any[];
+    if (!h?.held) return await db.execute(purge(sql`SELECT unnest(${arr})`)) as any[];
+    return await db.transaction(async (tx) => {
+      try {
+        await tx.transaction(async (sp) => { for (const stmt of clearLegacyHolders(arr)) await sp.execute(stmt); });
+      } catch (e: any) {
+        console.warn(`[reconciler] purge: could not clear the legacy JuiceFS rows holding ${ids.join(',')}: ${e?.message ?? e}`);
+      }
+      return await tx.execute(purge(sql`SELECT unnest(${arr})`)) as any[];
+    });
+  };
   for (;;) {
-    let picked: number;
+    const ids = ((await db.execute(pick())) as any[]).map((r) => r.id as string);
+    const picked = ids.length;
+    if (!picked) break;
     try {
-      const rows = await db.execute(purge(pick())) as any[];
-      reapedSbxs.push(...rows);
-      picked = rows.length;
+      reapedSbxs.push(...await purgeIds(ids));
     } catch (e: any) {
       if (pgErrorCode(e) !== '23503') throw e;
-      // A row in this batch is held by a RESTRICT reference that
-      // PURGE_RESTRICTED does not cover. Delete this batch one row at a time,
-      // so the rest of it is not lost with that row, and name the holder.
-      const ids = ((await db.execute(pick())) as any[]).map((r) => r.id as string);
-      picked = ids.length;
+      // A row in this batch is held by a RESTRICT reference the purge does not
+      // know about. Delete this batch one row at a time, so the rest of it is
+      // not lost with that row, and name the holder.
       for (const id of ids) {
         try {
-          reapedSbxs.push(...(await db.execute(purge(sql`${id}`)) as any[]));
+          reapedSbxs.push(...await purgeIds([id]));
         } catch (e1: any) {
           if (pgErrorCode(e1) !== '23503') throw e1;
           skipped.push(id);
           console.warn(`[reconciler] purge: ${id} is held by ${pgConstraint(e1) ?? 'a RESTRICT reference'}, skipped. `
-            + `Add that reference to PURGE_RESTRICTED, or resolve the record holding it.`);
+            + `Delete that reference with the sandbox (see clearLegacyHolders), or resolve the record holding it.`);
         }
       }
     }
@@ -1093,12 +1129,10 @@ export async function purgeSoftDeletedSandboxes(
   }
   // The RESTRICT-held set, counted for the same reason: rows that never purge
   // must stay visible, or they become a silent leak.
-  const [restrictedRow] = await db.execute(sql`
-    SELECT count(*)::int AS n FROM ${sandboxes} WHERE ${PAST_PURGE_DAYS} AND ${PURGE_RESTRICTED}`) as any[];
-  const restricted = Number(restrictedRow?.n ?? 0) + skipped.length;
+  const restricted = skipped.length;
   if (restricted > 0) {
-    console.log(`[reconciler] purge: ${restricted} sandbox(es) past ${PURGE_DAYS}d are held by a RESTRICT reference `
-      + `(JuiceFS lifecycle records${skipped.length ? `, ${skipped.length} unrecognised` : ''}) and are not purged`);
+    console.log(`[reconciler] purge: ${restricted} sandbox(es) past ${PURGE_DAYS}d are held by an unrecognised `
+      + `RESTRICT reference and are not purged`);
   }
   // Each key travels with the bucket its row says it was written to. The
   // columns were write-only until now: with one bucket that was harmless, with

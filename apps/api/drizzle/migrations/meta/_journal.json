@@ -1177,6 +1177,13 @@
       "when": 1793978791750,
       "tag": "0176_vol_state_checks",
       "breakpoints": true
+    },
+    {
+      "idx": 177,
+      "version": "7",
+      "when": 1793982450763,
+      "tag": "0177_retire_juicefs_triggers",
+      "breakpoints": true
     }
   ]
 }
