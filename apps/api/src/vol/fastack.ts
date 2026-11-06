@@ -57,11 +57,14 @@ export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: str
   return out;
 }
 
+/** Most side commits a fork point's chain is walked through (as commits.ts GIVEN_CHAIN_MAX). */
+const FORK_CHAIN_MAX = 64;
+
 /**
  * A fork of a commit whose blocks are not all in S3 yet shares them: its own
  * head names the same blocks. The source's pending rows that the fork point
  * reaches (an on-head commit at or below it, a side commit merged at or below
- * it, or the commit itself) are copied to the fork's head commit, keeping
+ * it, the side commits it is built on) are copied to the fork's head commit, keeping
  * their writer, L2 node and age. So the fork's durable_seq waits for them,
  * the reconciler copies them from L2 for the fork too when the writer goes
  * silent, and a loss pages and marks the fork's mounts lost (fastAckLost per
@@ -69,16 +72,26 @@ export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: str
  * wait is added to the fork. In the fork's transaction; nothing to copy is
  * one index probe.
  */
-export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: string; seq?: number | string | null }, fork: { volumeId: string; commitId: string }): Promise<number> {
-  const atSeq = at.seq === null || at.seq === undefined || !Number.isFinite(Number(at.seq)) ? null : Number(at.seq);
-  // A side commit (no seq of its own) holds its base's blocks and its own:
-  // the head seq it reaches is the merge that folded it in, when there is
-  // one, else its base's.
-  const reach = atSeq !== null ? sql`${atSeq}::bigint` : sql`COALESCE(
-    (SELECT mc.seq FROM volume_merge_jobs j JOIN volume_commits mc ON mc.id = j.result_commit_id
-      WHERE j.side_commit_id = ${at.id} AND j.state = 'done' LIMIT 1),
-    (SELECT bc.seq FROM volume_commits s JOIN volume_commits bc ON bc.id = s.base_id WHERE s.id = ${at.id}))`;
+export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: string }, fork: { volumeId: string; commitId: string }): Promise<number> {
+  // The fork point's chain: itself, and while it is off the head (a side
+  // commit, no seq) its base, and so on: a mount's next side commit is based
+  // on its own earlier one until that merges (commits.ts newestGiven). It
+  // holds the blocks of every side commit in the chain and of the head up to
+  // the furthest of: the first on-head base's seq, and the seq of any merge
+  // that folded a chain member in. For an on-head fork point the chain is
+  // itself and the reach its own seq.
   const copied = await tx.execute(sql`
+    WITH RECURSIVE chain(id, seq, base_id, depth) AS (
+      SELECT id, seq, base_id, 0 FROM volume_commits WHERE id = ${at.id} AND volume_id = ${srcVolumeId}
+      UNION ALL
+      SELECT p.id, p.seq, p.base_id, chain.depth + 1 FROM volume_commits p JOIN chain ON p.id = chain.base_id
+       WHERE chain.seq IS NULL AND chain.depth < ${FORK_CHAIN_MAX} AND p.volume_id = ${srcVolumeId}
+    ), reach AS (
+      SELECT GREATEST(
+        (SELECT max(seq) FROM chain),
+        (SELECT max(mc.seq) FROM chain JOIN volume_merge_jobs j ON j.side_commit_id = chain.id AND j.state = 'done'
+           JOIN volume_commits mc ON mc.id = j.result_commit_id)) AS seq
+    )
     INSERT INTO volume_pending_blocks (commit_id, sha, org_id, volume_id, host_id, l2_node, created_at)
     SELECT DISTINCT ON (b.sha) ${fork.commitId}, b.sha, b.org_id, ${fork.volumeId}, b.host_id, b.l2_node, b.created_at
       FROM volume_pending_blocks b
@@ -86,7 +99,7 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
       LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
       LEFT JOIN volume_commits mc ON mc.id = j.result_commit_id
      WHERE b.volume_id = ${srcVolumeId} AND b.lost_at IS NULL
-       AND (b.commit_id = ${at.id} OR COALESCE(c.seq, mc.seq) <= ${reach})
+       AND (b.commit_id IN (SELECT id FROM chain) OR COALESCE(c.seq, mc.seq) <= (SELECT seq FROM reach))
      ORDER BY b.sha, b.created_at
     ON CONFLICT DO NOTHING
     RETURNING 1

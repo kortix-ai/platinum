@@ -538,6 +538,44 @@ dbTest('a fork of an unmerged side commit carries its base\'s pending blocks and
   }
 });
 
+dbTest('a fork of a side commit built on another side commit carries the whole chain\'s pending blocks, merged or not', async () => {
+  const { forkVolume } = await import('./service');
+  const v = await volume(1, { mountPath: null });
+  const pend = (commit: string, sha: string) => pg`INSERT INTO volume_pending_blocks (commit_id, sha, org_id, volume_id, host_id, l2_node)
+    VALUES (${commit}, ${sha}, ${orgId}, ${v.id}, ${hostId}, 'l2-1')`;
+  const headCommit = async (seq: number, img: string) => {
+    const id = newCommitId();
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+             VALUES (${id}, ${v.id}, ${orgId}, ${seq}, true, 'fast', 'sandbox', ${fakeSha(img)}, ${fakeSha('2')}, 1073741824, true)`;
+    await pg`UPDATE volumes SET head_commit_id = ${id}, commit_seq = ${seq} WHERE id = ${v.id}`;
+    return id;
+  };
+  const sideCommit = async (base: string, img: string) => {
+    const id = newCommitId();
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, base_id, author_kind, image_sha, index_sha, size_bytes, s3_written)
+             VALUES (${id}, ${v.id}, ${orgId}, false, 'side', ${base}, 'sandbox', ${fakeSha(img)}, ${fakeSha('2')}, 1073741824, true)`;
+    return id;
+  };
+  const ck = await headCommit(2, '6');
+  await pend(ck, fakeSha('a'));
+  const s1 = await sideCommit(ck, '7');
+  await pend(s1, fakeSha('b'));
+  const s2 = await sideCommit(s1, '8');
+  await pend(s2, fakeSha('e'));
+  const forkAt = async (name: string) => {
+    const f = await forkVolume(await rec('volumes', v.id), await rec('volume_commits', s2), `${name}-${v.id.slice(-12).toLowerCase()}`, { kind: 'system', id: null } as any, { root: true });
+    vols.push(f.id);
+    return (await pg`SELECT sha FROM volume_pending_blocks WHERE volume_id = ${f.id} ORDER BY sha`).map((r: any) => r.sha);
+  };
+  // Neither merged: Ck's, S1's and S2's blocks.
+  expect(await forkAt('chain')).toEqual([fakeSha('a'), fakeSha('b'), fakeSha('e')]);
+  // S1 merged as head seq 3 (which brought a block of its own), S2 not: that merge's blocks too.
+  const m = await headCommit(3, '9');
+  await pend(m, fakeSha('d'));
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, result_commit_id) VALUES (${'vj_' + s1.slice(3)}, ${v.id}, ${s1}, '', 'done', ${m})`;
+  expect(await forkAt('merged')).toEqual([fakeSha('a'), fakeSha('b'), fakeSha('d'), fakeSha('e')]);
+});
+
 dbTest('a rewind ends a sole-writer mount on another host too: it could only be refused on the moved head', async () => {
   const { submitCommit } = await import('./commits');
   const { fastAckLost } = await import('./fastack');
