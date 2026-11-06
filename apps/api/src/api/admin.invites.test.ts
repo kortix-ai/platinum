@@ -32,8 +32,7 @@ const selectChain: any = {
   limit() { return Promise.resolve(nextSelect()); },
 };
 
-mock.module('../db/client', () => ({
-  db: {
+const dbStub: any = {
     select: () => selectChain,
     insert: (t: any) => ({
       values: (v: any) => {
@@ -47,8 +46,12 @@ mock.module('../db/client', () => ({
       set: (v: any) => ({ where: async (w: any) => { updates.push({ table: t?._name ?? 'unknown', set: v, where: w }); } }),
     }),
     delete: () => ({ where: async () => undefined }),
-    execute: async (_sql: any) => executeQueue.shift() ?? [],
-  },
+    // The per-org invite lock (invites.ts) is not a query a test answers.
+    execute: async (q: any) => (String(q).includes('pg_advisory_xact_lock') ? [] : executeQueue.shift() ?? []),
+    transaction: async (fn: any) => fn(dbStub),
+};
+mock.module('../db/client', () => ({
+  db: dbStub,
   sql: {},
   url: '',
 }));
@@ -333,16 +336,20 @@ test('DELETE /invites/:id — pending invite is soft-cancelled and re-revoke is 
     [{ id: 'inv_1', status: 'pending', organizationId: 'org_1', email: 'x@y.com' }],
     [{ id: 'inv_1', status: 'cancelled', organizationId: 'org_1', email: 'x@y.com' }],
   ];
+  // The guarded move (inviteState.ts) is one UPDATE ... RETURNING through execute.
+  executeQueue = [[{ id: 'inv_1' }]];
   const r1 = await app.request('/invites/inv_1', { method: 'DELETE' });
   expect(r1.status).toBe(200);
-  expect(((await r1.json()) as any).ok).toBe(true);
+  const j1 = await r1.json() as any;
+  expect(j1.ok).toBe(true);
+  expect(j1.already).toBeUndefined();
+  expect(executeQueue.length).toBe(0);           // the move ran
   // A cancelled row shouldn't be updated again.
-  const beforeUpdates = updates.length;
   const r2 = await app.request('/invites/inv_1', { method: 'DELETE' });
   expect(r2.status).toBe(200);
   const j2 = await r2.json() as any;
   expect(j2.already).toBe('cancelled');
-  expect(updates.length).toBe(beforeUpdates);   // no extra UPDATE fired
+  expect(updates.length).toBe(0);                // never an unguarded UPDATE
 });
 
 test('DELETE /invites/:id — missing invite returns 404', async () => {

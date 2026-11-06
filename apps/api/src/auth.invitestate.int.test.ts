@@ -1,0 +1,156 @@
+// Invitation transitions, against a REAL Postgres.
+//
+//   1. ACCEPT IS A CAS. The /v1 accept read the invite, inserted the member if a
+//      read said it was absent, then marked the invite accepted `WHERE id = …`.
+//      Concurrent accepts all passed the read and all inserted: bauth_member has
+//      no unique (org, user), so the user ended up a member several times. And
+//      an accept racing a cancel wrote 'accepted' over the cancel.
+//   2. AN EXPIRED INVITE IS NOT A PENDING ONE. createInvite deduped on
+//      status='pending' alone, so re-inviting someone whose invite had expired
+//      handed back the dead invite (`deduped: true`, no mail, a link that 410s),
+//      and the per-org cap counted expired rows nobody could use.
+//
+// Run: `bun test src/auth.invitestate.int.test.ts`
+import { expect, afterAll, describe } from 'bun:test';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from './test/integration';
+import { cleanupOrg, makeOrg } from './test/factories';
+import { authRoute } from './api/auth';
+import { INVITE_PENDING_CAP_PER_ORG, INVITE_TTL_MS } from './invites';
+import { moveInvitation } from './inviteState';
+import { dbGlobal } from './db/global';
+import type { AuthCtx } from './auth';
+
+const pg = intPg(4);
+
+let seq = 0;
+const uniq = (p: string) => `${p}_${process.pid}_${Date.now().toString(36)}_${seq++}`;
+const orgs: string[] = [];
+const users: string[] = [];
+
+async function org(): Promise<string> {
+  const id = await makeOrg(pg);
+  orgs.push(id);
+  return id;
+}
+async function user(): Promise<{ id: string; email: string }> {
+  const id = uniq('usr_invst');
+  const email = `${id}@example.test`;
+  await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+           VALUES (${id}, 'Invite State', ${email}, true, now(), now())`;
+  users.push(id);
+  return { id, email };
+}
+async function invite(orgId: string, inviterId: string, opts: { email?: string; status?: string; expiresInMs?: number } = {}): Promise<string> {
+  const id = uniq('inv');
+  const expires = new Date(Date.now() + (opts.expiresInMs ?? INVITE_TTL_MS));
+  await pg`INSERT INTO bauth_invitation (id, organization_id, email, role, status, expires_at, inviter_id)
+           VALUES (${id}, ${orgId}, ${opts.email ?? `${id}@example.test`}, 'member',
+                   ${opts.status ?? 'pending'}, ${expires}, ${inviterId})`;
+  return id;
+}
+
+function appAs(auth: Partial<AuthCtx>) {
+  const app = new Hono();
+  app.use('*', async (c: any, next: any) => {
+    c.set('auth', { orgId: '', apiKeyId: null, role: 'org', ...auth } as AuthCtx);
+    await next();
+  });
+  app.route('/v1/auth', authRoute);
+  return app;
+}
+const post = (auth: Partial<AuthCtx>, path: string, body: unknown) =>
+  appAs(auth).request(`/v1/auth${path}`, {
+    method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' },
+  });
+const memberRows = async (orgId: string, userId: string) =>
+  (await pg`SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${orgId} AND user_id = ${userId}`)[0].n as number;
+const statusOf = async (id: string) => (await pg`SELECT status FROM bauth_invitation WHERE id = ${id}`)[0]?.status;
+
+afterAll(async () => {
+  if (DB_READY) {
+    for (const o of orgs) {
+      await pg`DELETE FROM bauth_invitation WHERE organization_id = ${o}`;
+      await pg`DELETE FROM bauth_member WHERE organization_id = ${o}`;
+    }
+    for (const o of orgs) await cleanupOrg(pg, o);
+    for (const u of users) {
+      await pg`DELETE FROM bauth_session WHERE user_id = ${u}`;
+      await pg`DELETE FROM bauth_user WHERE id = ${u}`;
+    }
+  }
+  await pg.end();
+});
+
+describe('accepting an invite is a guarded transition', () => {
+  dbTest('ten concurrent accepts of one invite make ONE member and one success', async () => {
+    const o = await org();
+    const owner = await user();
+    const u = await user();
+    const inv = await invite(o, owner.id, { email: u.email });
+    const rs = await Promise.all(Array.from({ length: 10 }, () =>
+      post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: inv })));
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 200).length).toBe(1);
+    expect(codes.filter((c) => c !== 200).every((c) => c === 409)).toBe(true);
+    expect(await memberRows(o, u.id)).toBe(1);
+    expect(await statusOf(inv)).toBe('accepted');
+  });
+
+  dbTest('two different pending invites for one user still make one member', async () => {
+    const o = await org();
+    const owner = await user();
+    const u = await user();
+    const a = await invite(o, owner.id, { email: u.email });
+    const b = await invite(o, owner.id, { email: u.email });
+    await Promise.all([
+      post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: a }),
+      post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: b }),
+    ]);
+    expect(await memberRows(o, u.id)).toBe(1);
+  });
+
+  dbTest('a cancelled invite is not resurrected as accepted', async () => {
+    const o = await org();
+    const owner = await user();
+    const inv = await invite(o, owner.id, { status: 'cancelled' });
+    expect(await dbGlobal.transaction((tx) => moveInvitation(tx, inv, 'accepted'))).toBe(false);
+    expect(await statusOf(inv)).toBe('cancelled');
+  });
+
+  dbTest('an expired pending invite cannot be accepted', async () => {
+    const o = await org();
+    const owner = await user();
+    const inv = await invite(o, owner.id, { expiresInMs: -60_000 });
+    expect(await dbGlobal.transaction((tx) => moveInvitation(tx, inv, 'accepted'))).toBe(false);
+    expect(await statusOf(inv)).toBe('pending');
+  });
+});
+
+describe('an expired invite does not block a re-invite', () => {
+  dbTest('re-inviting after expiry creates a fresh invite instead of returning the dead one', async () => {
+    const o = await org();
+    const owner = await user();
+    await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+             VALUES (${uniq('mem')}, ${o}, ${owner.id}, 'owner', now())`;
+    const email = `${uniq('reinv')}@example.test`;
+    const dead = await invite(o, owner.id, { email, expiresInMs: -60_000 });
+    const r = await post({ orgId: o, userId: owner.id, orgRole: 'owner' }, '/orgs/members/invite', { email });
+    expect(r.status).toBe(200);
+    const body = await r.json() as any;
+    expect(body.deduped).toBeUndefined();
+    expect(body.id).not.toBe(dead);
+    expect(new Date(body.expiresAt).getTime()).toBeGreaterThan(Date.now());
+  });
+
+  dbTest('expired invites do not count against the pending cap', async () => {
+    const o = await org();
+    const owner = await user();
+    await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+             VALUES (${uniq('mem')}, ${o}, ${owner.id}, 'owner', now())`;
+    for (let i = 0; i < INVITE_PENDING_CAP_PER_ORG; i++) await invite(o, owner.id, { expiresInMs: -60_000 });
+    const r = await post({ orgId: o, userId: owner.id, orgRole: 'owner' }, '/orgs/members/invite',
+      { email: `${uniq('cap')}@example.test` });
+    expect(r.status).toBe(200);
+  });
+});

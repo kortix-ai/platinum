@@ -9,6 +9,8 @@ import { Hono } from 'hono';
 import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
 import { hostname } from 'node:os';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
+import { moveInvitation } from '../inviteState';
 import { hostCommands, hosts, sandboxes, templates } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
@@ -2214,15 +2216,22 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     // Upsert: re-suspending an already-suspended org extends/edits it rather
     // than 409ing, which is what an operator adjusting a reason or a window
-    // actually wants. suspended_at is left alone on conflict — the cleanup grace
-    // clock runs from the ORIGINAL suspension, so editing the reason can't
-    // silently hand the org a fresh grace window.
+    // actually wants. suspended_at is left alone on conflict while the existing
+    // suspension is ACTIVE — the cleanup grace clock runs from the ORIGINAL
+    // suspension, so editing the reason can't silently hand the org a fresh
+    // grace window. A LAPSED row (expires_at passed; lapsed rows are never
+    // deleted) is not a suspension, so suspending again starts a new one and
+    // its clock restarts. Keeping the old suspended_at there made a months-old
+    // stamp count as the grace already served, and the next reconciler pass
+    // stopped every running sandbox of the org with no grace at all.
     await db.execute(sql`
       INSERT INTO org_suspensions (org_id, reason, suspended_by, expires_at, cleanup_grace_hours)
       VALUES (${id}, ${reason}, ${auth?.userId ?? 'admin_token'}, ${expires.toISOString()}::timestamptz,
               ${cleanupGraceHours ?? null})
       ON CONFLICT (org_id) DO UPDATE
-        SET reason = EXCLUDED.reason,
+        SET suspended_at = CASE WHEN org_suspensions.expires_at <= now() THEN now()
+                                ELSE org_suspensions.suspended_at END,
+            reason = EXCLUDED.reason,
             suspended_by = EXCLUDED.suspended_by,
             expires_at = EXCLUDED.expires_at,
             cleanup_grace_hours = EXCLUDED.cleanup_grace_hours
@@ -3471,7 +3480,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Idempotent: revoking an already-cancelled invite is a no-op success.
       return c.json({ ok: true, id, already: inv.status });
     }
-    await db.update(bauthInvitation).set({ status: 'cancelled' }).where(eq(bauthInvitation.id, id));
+    // Guarded, and through dbGlobal (bauth_invitation is GLOBAL): a cancel that
+    // lost to an accept reports what the invite became instead of overwriting it.
+    if (!await moveInvitation(dbGlobal, id, 'cancelled')) {
+      const [now] = await dbGlobal.select({ status: bauthInvitation.status }).from(bauthInvitation)
+        .where(eq(bauthInvitation.id, id)).limit(1);
+      return c.json({ ok: true, id, already: now?.status ?? 'deleted' });
+    }
     (c as any).set('audited', true);
     await auditRaw({
       orgId: inv.organizationId, apiKeyId: auth.apiKeyId, actorUserId: auth.userId ?? null,

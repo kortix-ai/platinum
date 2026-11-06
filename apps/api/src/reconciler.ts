@@ -3655,8 +3655,9 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
 // the tenant nothing but time.
 //
 // The grace clock runs from suspended_at, which the suspend upsert deliberately
-// does NOT bump on conflict — otherwise an operator editing the reason would
-// silently hand the org a fresh grace window every time.
+// does NOT bump while the suspension is active — otherwise an operator editing
+// the reason would silently hand the org a fresh grace window every time. It
+// does restart when a LAPSED suspension is suspended again (api/admin.ts).
 export async function reapSuspendedOrgs(): Promise<void> {
   const stopEligible = sql`
          state = 'running'

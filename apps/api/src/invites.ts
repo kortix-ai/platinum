@@ -12,7 +12,7 @@ import { db } from './db/client';
 // bauth_invitation is GLOBAL (db/ownership.ts): the insert goes through dbGlobal.
 import { dbGlobal } from './db/global';
 import { bauthInvitation, bauthMember, bauthOrganization, bauthUser } from './auth/schema';
-import { eq, and, sql } from 'drizzle-orm';
+import { eq, and, gt, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { auditRaw, ctxActor } from './audit';
 import { sendEmail, appBaseUrl } from './email/client';
@@ -75,13 +75,38 @@ export async function createInvite(c: any, input: CreateInviteInput): Promise<Cr
      WHERE m.organization_id = ${orgId} AND lower(u.email) = ${email} LIMIT 1`);
   if ((memberRows as any[]).length > 0) return { ok: false, code: 'already_member', email };
 
-  // 2. Dedup: return the still-pending invite instead of creating a duplicate.
-  const [dupe] = await db.select().from(bauthInvitation).where(and(
-    eq(bauthInvitation.organizationId, orgId),
-    eq(bauthInvitation.email, email),
-    eq(bauthInvitation.status, 'pending'),
-  )).limit(1);
-  if (dupe) {
+  // 2-4. Dedup, cap and insert under one per-org lock, so two concurrent invites
+  // for the same address cannot both miss the dedup read, and a burst cannot
+  // overshoot the cap. Only a LIVE invite (pending and unexpired) dedups or
+  // counts: an expired one is dead (accept answers 410), so returning it would
+  // hand back a link that cannot be used, and counting it let an org fill its
+  // cap with invites nobody could accept.
+  const decided = await dbGlobal.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`invite:${orgId}`}))`);
+    // 2. Dedup: return the live invite instead of creating a duplicate.
+    const [dupe] = await tx.select().from(bauthInvitation).where(and(
+      eq(bauthInvitation.organizationId, orgId),
+      eq(bauthInvitation.email, email),
+      eq(bauthInvitation.status, 'pending'),
+      gt(bauthInvitation.expiresAt, sql`now()`),
+    )).limit(1);
+    if (dupe) return { kind: 'dupe' as const, dupe };
+
+    // 3. Per-org pending cap — bounds blast radius from one org.
+    const pendingRows = await tx.execute(sql`
+      SELECT count(*)::int AS n FROM bauth_invitation
+       WHERE organization_id = ${orgId} AND status = 'pending' AND expires_at > now()`);
+    if (Number((pendingRows as any[])[0]?.n ?? 0) >= INVITE_PENDING_CAP_PER_ORG) return { kind: 'cap' as const };
+
+    const id = `inv_${ulid()}`;
+    const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
+    await tx.insert(bauthInvitation).values({
+      id, organizationId: orgId, email, role, status: 'pending', expiresAt, inviterId: inviterUserId,
+    });
+    return { kind: 'new' as const, id, expiresAt };
+  });
+  if (decided.kind === 'dupe') {
+    const dupe = decided.dupe;
     return {
       ok: true,
       id: dupe.id,
@@ -94,20 +119,8 @@ export async function createInvite(c: any, input: CreateInviteInput): Promise<Cr
       deduped: true,
     };
   }
-
-  // 3. Per-org pending cap — bounds blast radius from one org.
-  const pendingRows = await db.execute<any>(sql`
-    SELECT count(*)::int AS n FROM bauth_invitation
-     WHERE organization_id = ${orgId} AND status = 'pending'`);
-  if (Number((pendingRows as any[])[0]?.n ?? 0) >= INVITE_PENDING_CAP_PER_ORG) {
-    return { ok: false, code: 'cap_reached', cap: INVITE_PENDING_CAP_PER_ORG };
-  }
-
-  const id = `inv_${ulid()}`;
-  const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
-  await dbGlobal.insert(bauthInvitation).values({
-    id, organizationId: orgId, email, role, status: 'pending', expiresAt, inviterId: inviterUserId,
-  });
+  if (decided.kind === 'cap') return { ok: false, code: 'cap_reached', cap: INVITE_PENDING_CAP_PER_ORG };
+  const { id, expiresAt } = decided;
 
   const acceptUrl = `${appBaseUrl()}/dashboard?invite=${id}`;
   const { emailed, emailSkipped } = await sendInviteEmail({ inviteId: id, orgId, email, role, inviterUserId, acceptUrl, expiresAt });

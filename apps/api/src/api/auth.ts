@@ -19,6 +19,7 @@ import { db } from '../db/client';
 // mint/revoke all died there with 42501 (security review M7,
 // api/auth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
+import { moveInvitation } from '../inviteState';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
@@ -1096,23 +1097,41 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         currentEmail: u?.email ?? null,
       }, 403);
     }
-    // Idempotent: if already a member, skip the insert and just mark accepted.
-    const [existing] = await db.select().from(bauthMember).where(and(
-      eq(bauthMember.organizationId, inv.organizationId),
-      eq(bauthMember.userId, auth.userId),
-    )).limit(1);
-    if (!existing) {
-      await dbGlobal.insert(bauthMember).values({
-        id: `mem_${ulid()}`, organizationId: inv.organizationId,
-        userId: auth.userId, role: inv.role ?? 'member',
-      });
+    // One transaction, two guards. The invite moves pending -> accepted only if
+    // it is still pending and unexpired (moveInvitation), so of N concurrent
+    // accepts exactly one proceeds and an accept racing a cancel or decline
+    // loses instead of overwriting it. The member insert runs behind a lock on
+    // (org, user), because bauth_member has no unique key and two DIFFERENT
+    // pending invites for the same person would otherwise each insert a row.
+    // Idempotent: a user who is already a member just consumes the invite.
+    const userId = auth.userId;
+    const moved = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`member:${inv.organizationId}:${userId}`}))`);
+      if (!await moveInvitation(tx, inv.id, 'accepted')) return false;
+      const [existing] = await tx.select({ id: bauthMember.id }).from(bauthMember).where(and(
+        eq(bauthMember.organizationId, inv.organizationId),
+        eq(bauthMember.userId, userId),
+      )).limit(1);
+      if (!existing) {
+        await tx.insert(bauthMember).values({
+          id: `mem_${ulid()}`, organizationId: inv.organizationId,
+          userId, role: inv.role ?? 'member',
+        });
+      }
+      if (auth.sessionId) {
+        await tx.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
+          .where(eq(bauthSession.id, auth.sessionId));
+      }
+      return true;
+    });
+    if (!moved) {
+      const [now] = await dbGlobal.select({ status: bauthInvitation.status, expiresAt: bauthInvitation.expiresAt })
+        .from(bauthInvitation).where(eq(bauthInvitation.id, inv.id)).limit(1);
+      if (!now) return c.json({ error: 'invite not found — check the link/code' }, 404);
+      if (now.status === 'pending') return c.json({ error: 'invite expired — ask for a new one' }, 410);
+      return c.json({ error: `invite already ${now.status}` }, 409);
     }
-    await dbGlobal.update(bauthInvitation).set({ status: 'accepted' }).where(eq(bauthInvitation.id, inv.id));
-    if (auth.sessionId) {
-      await dbGlobal.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
-        .where(eq(bauthSession.id, auth.sessionId));
-      evict(authCacheKey.session(auth.sessionId));
-    }
+    if (auth.sessionId) evict(authCacheKey.session(auth.sessionId));
     // Attribute to the JOINED org, not the accepter's previously-active org —
     // audit(c,...) would stamp auth.orgId, which is the wrong org here. Derive
     // actor fields (an API-key or impersonated accept must not read as a plain
@@ -1146,7 +1165,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!u || u.email.toLowerCase() !== inv.email.toLowerCase()) {
       return c.json({ error: `this invite is for ${inv.email} — sign in as that user to decline` }, 403);
     }
-    await dbGlobal.update(bauthInvitation).set({ status: 'rejected' }).where(eq(bauthInvitation.id, inv.id));
+    // Guarded: a decline that lost to an accept (or a cancel) must not rewrite it.
+    if (!await dbGlobal.transaction((tx) => moveInvitation(tx, inv.id, 'rejected'))) {
+      return c.json({ error: 'invite is no longer pending', code: 'invite_not_pending' }, 409);
+    }
     await audit(c, 'org.invite_declined', { resourceType: 'invite', resourceId: inv.id,
       metadata: { email: inv.email, role: inv.role } });
     return c.json({ ok: true });
