@@ -11,7 +11,6 @@ import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
 import { sql } from 'drizzle-orm';
-import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatioSql } from './scheduler';
 
@@ -97,8 +96,10 @@ export async function computeComponents(): Promise<Component[]> {
   // no-junk guarantee aborts them) and during template-generation rollovers.
   // Counting them painted a fake multi-day "major_outage" on the public page
   // (53% on 2026-06-11) while user-facing provisioning was 100% healthy.
+  // The status list is HOST_COMMAND_TERMINAL_STATUSES (hostCommandStatus.ts),
+  // spelled out because stallReadIndexes.int plans this statement from source.
   const prov = ((await statusDb().execute(sql`
-    SELECT count(*) FILTER (WHERE hc.status IN ${HOST_COMMAND_TERMINAL_SQL}) AS attempts,
+    SELECT count(*) FILTER (WHERE hc.status IN ('done','failed','timeout','cancelled')) AS attempts,
            count(*) FILTER (WHERE hc.status = 'done')                                   AS ok
       FROM host_commands hc
       LEFT JOIN sandboxes s ON s.id = hc.sandbox_id
