@@ -206,10 +206,12 @@ dbTest('an operator quarantine over a self-quarantine stays sticky', async () =>
 });
 
 dbTest('a self-quarantine is never a way out of an operator state', async () => {
+  // A drain is not converted into a quarantine either: it stays the operator's
+  // drain (hostState.ts HOST_REPORTED_TRANSITIONS.quarantined).
   for (const held of ['draining', 'quarantined']) {
     await setState(pg, held);
     await postState(AS_HOST, 'quarantined');
     await postState(AS_HOST, 'ready');
-    expect({ held, state: await readState(pg) }).toEqual({ held, state: 'quarantined' });
+    expect({ held, state: await readState(pg) }).toEqual({ held, state: held });
   }
 });

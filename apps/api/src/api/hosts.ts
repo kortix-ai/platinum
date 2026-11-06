@@ -30,6 +30,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
   type StartRestoreInfo,
@@ -1844,12 +1845,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // quarantines on a runtime failure (a full data disk fails its write
       // test) and posts ready once the probe passes again. Without this a
       // transient ENOSPC left the host out of rotation until a human noticed.
-      const promoted = await db.update(hosts)
-        .set({ state: 'ready', metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` })
-        .where(and(eq(hosts.id, id), sql`(${hosts.state} NOT IN ('draining', 'quarantined')
-          OR (${hosts.state} = 'quarantined' AND ${hosts.metadata}->>'selfQuarantined' = 'true'))`))
-        .returning({ id: hosts.id, state: hosts.state });
-      if (promoted[0]) return c.json({ id, state: promoted[0].state });
+      //
+      // The allowed starting states live in hostState.ts and are judged on the
+      // EFFECTIVE state: a host that went 'lost' while quarantined is still
+      // quarantined, so a self-test after a power-on cannot launder it to ready.
+      // 'gone' is not a starting state either: a retired row stays retired.
+      const promoted = await transitionHost(db, id, 'ready', {
+        from: HOST_REPORTED_TRANSITIONS.ready,
+        orSelfQuarantined: true,
+        metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) - 'selfQuarantined'`,
+      });
+      if (promoted) return c.json({ id, state: promoted });
       // Matched no row: the host is either absent or in an operator-set state.
       // This read feeds only the RESPONSE — the decision already happened
       // atomically above — so a stale value here cannot produce a wrong write.
@@ -1861,14 +1867,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (auth.role === 'host' && body.state === 'quarantined') {
       // Mark the quarantine as the host's own so its recovery above may lift
-      // it, unless an operator already holds the host (draining/quarantined):
-      // a self-quarantine must never become a way out of an operator's state.
-      await db.update(hosts).set({
-        state: 'quarantined',
-        metadata: sql`CASE WHEN state IN ('draining', 'quarantined') THEN metadata
-          ELSE COALESCE(metadata, '{}'::jsonb) || '{"selfQuarantined": true}'::jsonb END`,
-      }).where(eq(hosts.id, id));
-      return c.json({ id, state: 'quarantined' });
+      // it, unless the host is already quarantined (an operator's quarantine
+      // must stay the operator's). A self-quarantine must never become a way
+      // out of an operator's state, so it is refused over a drain, and over
+      // 'gone', which it used to overwrite and so resurrect a retired row.
+      const quarantined = await transitionHost(db, id, 'quarantined', {
+        from: HOST_REPORTED_TRANSITIONS.quarantined,
+        metadata: sql`CASE WHEN ${effectiveHostState()} = 'quarantined' THEN ${hosts.metadata}
+          ELSE COALESCE(${hosts.metadata}, '{}'::jsonb) || '{"selfQuarantined": true}'::jsonb END`,
+      });
+      if (quarantined) return c.json({ id, state: quarantined });
+      const [cur] = await db.select({ state: hosts.state })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      if (!cur) return c.json({ error: 'host not found' }, 404);
+      // 409, not 200: the agent marks itself quarantined on any success and
+      // stops re-posting, so a declined quarantine must look declined. It
+      // retries on its 30 s probe cycle, which is what we want once the
+      // operator state is lifted.
+      console.log(`[hosts] ${id} self-reported quarantined; keeping operator-set state=${cur.state}`);
+      return c.json({ error: `host is ${cur.state}; a host may not quarantine itself from it`, state: cur.state }, 409);
+    }
+    // 'draining' and 'gone' are operator decisions about the machine. The
+    // host's own credential used to be able to drain or retire itself here.
+    if (auth.role === 'host') {
+      return c.json({ error: `a host may only report ready or quarantined, not ${body.state}` }, 403);
     }
     await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
     return c.json({ id, state: body.state });
@@ -1888,10 +1910,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // hosts.state → 'lost' after 5 min of silence; without this the operator
     // has to manually un-lost the host once it comes back. 'draining' and
     // 'quarantined' are operator-set states and stay sticky — only 'lost'
-    // is automatic-and-thus-auto-revertable.
+    // is automatic-and-thus-auto-revertable. Sticky includes a spell in
+    // 'lost': the demotion records the operator state it displaced and this
+    // restores it (hostState.ts). It used to restore 'ready', so a box
+    // quarantined for an RMA rejoined scheduling the moment it was powered on.
     const upd: any = {
       lastHeartbeat: new Date(),
-      state: sql`CASE WHEN state = 'lost' THEN 'ready' ELSE state END`,
+      state: stateOnHeartbeat(),
     };
     // host_recovered event on the lost → ready transition. Fired AFTER the
     // UPDATE lands (deferred to bottom of handler) so the row is committed
@@ -2209,7 +2234,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         upd.metadata = expr;
       }
     }
-    await db.update(hosts).set(upd).where(eq(hosts.id, id));
+    const [afterBeat] = await db.update(hosts).set(upd).where(eq(hosts.id, id)).returning({ state: hosts.state });
     // Telemetry only: a failed tier-stats write must never fail the beat.
     if (body.casTierTotals && body.agentInstanceId) {
       await ingestHostCasTierTotals(id, body.agentInstanceId, body.casTierTotals)
@@ -2421,7 +2446,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         kind: 'host_recovered',
         severity: 'info',
         message: `host heartbeat resumed after being lost`,
-        context: { downMs },
+        context: { downMs, state: afterBeat?.state },
         // Dedupe within 60 min so duplicate heartbeats around the lost→ready
         // edge can't double-stamp the timeline. Also makes a reconciler-side
         // safety net (below) idempotent — if /heartbeat's fire-and-forget

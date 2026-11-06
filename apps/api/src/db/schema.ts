@@ -410,7 +410,7 @@ export const hosts = pgTable('hosts', {
   zone: text('zone').notNull(),
   publicIp: text('public_ip').notNull(),
   internalIp: text('internal_ip'),
-  state: text('state').notNull(), // registering | ready | draining | quarantined | gone
+  state: text('state').notNull(), // HOST_STATES in hostState.ts: installing | verifying | ready | draining | quarantined | lost | gone
   cpuTotal: integer('cpu_total').notNull(),
   ramTotalMb: integer('ram_total_mb').notNull(),
   diskTotalGb: integer('disk_total_gb').notNull(),

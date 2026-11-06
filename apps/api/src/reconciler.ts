@@ -51,6 +51,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { metadataEnteringLost } from './hostState';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
@@ -1249,8 +1250,13 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
     return [];
   }
 
+  // An operator state survives the spell in 'lost': the state it displaced is
+  // recorded here and the heartbeat that ends the silence restores it
+  // (hostState.ts). Without it a quarantined or draining host came back as
+  // 'ready' on its first beat, with no operator action.
   const justLost = await db.execute(sql`
-    UPDATE hosts h SET state = 'lost'
+    UPDATE hosts h SET state = 'lost',
+           metadata = ${metadataEnteringLost(sql`h.metadata`, sql`prev.state`)}
       FROM hosts prev
      WHERE prev.id = h.id
        AND ${SILENT_HOST}
@@ -1268,7 +1274,8 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
       // ignore the channel — and this channel carries real host failures.
       //
       // The state still becomes 'lost' (that is accurate, and the scheduler must
-      // skip it either way); only the severity reflects that we knew.
+      // skip it either way); only the severity reflects that we knew. The
+      // quarantine itself is kept aside and comes back with the heartbeat.
       const planned = h.prev_state === 'quarantined';
       recordHostEvent({
         hostId: h.id,

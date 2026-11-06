@@ -151,6 +151,7 @@ export function __resetProxyDebounce(): void {
  * Safe to stop, because probing is NOT how a host comes back. Recovery is
  * heartbeat-driven: POST /internal/hosts/:id/heartbeat writes
  *   state = CASE WHEN state = 'lost' THEN 'ready' ELSE state END
+ *   (or the operator state the demotion displaced: hostState.ts stateOnHeartbeat)
  * (api/hosts.ts), so a machine that returns from the dead re-registers itself
  * and lands back in this query on the very next cycle. An hour is far longer
  * than any real blip — the demotion threshold is five minutes — so this only
