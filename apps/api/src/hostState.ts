@@ -44,7 +44,7 @@ const sqlList = (xs: readonly string[]) => sql.join(xs.map((x) => sql`${x}::text
  */
 export function metadataEnteringLost(metadata: SQL, prevState: SQL): SQL {
   return sql`CASE WHEN ${prevState} IN (${sqlList(OPERATOR_HELD_STATES)})
-    THEN COALESCE(${metadata}, '{}'::jsonb) || jsonb_build_object(${LOST_FROM_KEY}::text, ${prevState})
+    THEN COALESCE(${metadata}, '{}'::jsonb) || jsonb_build_object(${LOST_FROM_KEY}::text, ${prevState}::text)
     ELSE COALESCE(${metadata}, '{}'::jsonb) - ${LOST_FROM_KEY}::text END`;
 }
 
