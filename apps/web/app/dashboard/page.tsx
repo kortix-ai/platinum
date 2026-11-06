@@ -23,7 +23,8 @@ import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
-import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';
+import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
+import { fullName } from '@/lib/person-name';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
@@ -1625,7 +1626,8 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const [password, setPassword] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
   const [showPw, setShowPw] = useState(false);
-  const [name, setName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   // The launch scene reports whether it is up; with it, a sign-in flies the
@@ -1684,12 +1686,12 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const submitCreds = async (path) => {
     setBusy(true); setErr('');
     try {
-      // Name is optional in the form but required by the sign-up endpoint (a
+      // The name is optional in the form but required by the sign-up endpoint (a
       // missing one is a 400), so a blank one falls back to the email's local part.
       // The API mails the verification link with the sign-up; callbackURL is
       // where that link returns, the same place the Billing strip's resend uses.
       const body = mode === 'signup'
-        ? { email, password, name: name.trim() || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl() }
         : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
@@ -1822,9 +1824,10 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         // already filled (browser autofill case). Otherwise just acts like Tab.
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
       }),
-      mode === 'signup' && fld('Name', 'text', name, setName, {
-        placeholder: 'optional', autoComplete: 'name',
-      }),
+      mode === 'signup' && h('div', { className: 'grid grid-cols-2 gap-3' },
+        fld('First name', 'text', firstName, setFirstName, { autoComplete: 'given-name' }),
+        fld('Last name', 'text', lastName, setLastName, { autoComplete: 'family-name' }),
+      ),
       mode !== 'forgot' && fld('Password', 'password', password, setPassword, {
         placeholder: mode === 'signup' ? '≥ 8 characters' : '',
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
@@ -2322,7 +2325,7 @@ function SelectionBar({ count, onClear, children }) {
   );
 }
 
-function Sandboxes({ api, me, onTerminal, authedAt }) {
+function Sandboxes({ api, me, authedAt }) {
   // Pagination + filter state lives here. Refetched whenever any of these
   // change (debounced for the search box so each keystroke doesn't fire).
   const [data, setData]       = useState({ rows: [], total: 0, has_more: false });
@@ -2538,11 +2541,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // State filter dropdown — common states; "all" first.
   const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'resuming', 'restoring', 'stopping', 'migrating', 'archiving', 'archived', 'unarchiving', 'failed-start', 'lost'];
 
-  // Per-sandbox modals
-  const [portsFor, setPortsFor] = useState(null);
-  const [snapsFor, setSnapsFor] = useState(null);
-  const [filesFor, setFilesFor] = useState(null);
-  const [detailFor, setDetailFor] = useState(null);   // row-click → detail drawer
+  // The sandbox drawer. A row click opens it on its default tab; a quick action
+  // (terminal, logs, the ⋯ menu's Files/Snapshots/Network) opens it on that tab.
+  const [detailFor, setDetailFor] = useState(null);
+  const [detailTab, setDetailTab] = useState(null);
+  const openDetail = (s, tab = null) => { setDetailTab(tab); setDetailFor(s); };
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   // Maintenance notices: a host being drained for an update stamps each running
@@ -2690,7 +2693,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 const stopped = s.state === 'stopped';
                 return h('tr', {
                   key: s.id,
-                  onClick: () => setDetailFor(s),
+                  onClick: () => openDetail(s),
                   className: 'cursor-pointer ' + (sel.isSel(s.id) ? 'bg-zinc-900/70' : 'hover:bg-zinc-900/40'),
                 },
                   // Per-row select — stopPropagation so it doesn't open the drawer.
@@ -2737,18 +2740,18 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   // the ⋯ menu. stopPropagation so clicks don't also open the drawer.
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     // Start/stop toggle + terminal on EVERY row so the action column
-                    // never shifts; terminal is disabled until the box is running.
+                    // never shifts. A box that is not running opens on the tab's Start.
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
                       : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, s.state === 'archived' ? 'start' : 'resume') }),
                     // A cell has no terminal (501 by the runtime gate): its action is the log
                     // read, which opens the drawer on Logs — readable stopped or running.
                     (s.runtime === 'cell')
-                      ? h(IconBtn, { icon: 'scroll', label: 'logs', onClick: () => setDetailFor(s) })
-                      : h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
+                      ? h(IconBtn, { icon: 'scroll', label: 'logs', onClick: () => openDetail(s, 'logs') })
+                      : h(IconBtn, { icon: 'shell', label: 'terminal', onClick: () => openDetail(s, 'terminal') }),
                     h(RowMenu, {
                       s, running,
-                      onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
+                      onOpen: openDetail,
                       onFork: fork, onRename: rename,
                       onArchive: async (x) => {
                         if (await confirm({ title: `Archive ${x.name || x.id}?`, body: 'Frees its host footprint (offloaded to storage). Data is kept and it can be unarchived.', confirmLabel: 'Archive' }))
@@ -2778,16 +2781,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       );
     })(),
 
-    portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
-    snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
-    filesFor && h(FilesModal, { api, sandbox: filesFor, onClose: () => setFilesFor(null) }),
     detailFor && h(SandboxDetail, {
       // Re-derive from the live list (4 s poll) so the open panel reflects
       // state changes — e.g. Start flips stopped→running and the terminal mounts.
       s: (data.rows || []).find(x => x.id === detailFor.id) || detailFor,
       api,
+      initialTab: detailTab,
       onClose: () => setDetailFor(null),
-      onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
       onFork: fork, onRename: rename, onDelete: del, act, volumesEnabled,
     }),
   );
@@ -2803,9 +2803,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 // `absolute` menu got clipped by that wrapper on the bottom rows (Rename/Delete
 // lost). Portalling escapes the wrapper; it also flips above the trigger when
 // there isn't room below the viewport.
-function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onArchive, onDelete }) {
+function RowMenu({ s, running, onOpen, onFork, onRename, onArchive, onDelete }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);   // fixed-viewport {top,left}; null until measured
+  const isCell = s.runtime === 'cell';
   const btnRef = useRef(null);
   const menuRef = useRef(null);
 
@@ -2858,10 +2859,11 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onAr
           // hidden until measured so the first (unpositioned) paint doesn't flash
           style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
         },
-          running && item('Files',     () => onFiles(s)),
-          running && item('Snapshots', () => onSnaps(s)),
-          running && item('Network',   () => onPorts(s)),
-          running && item('Fork',      () => onFork(s)),
+          // A cell has no files, snapshots or fork (501 by the runtime gate).
+          running && !isCell && item('Files',     () => onOpen(s, 'files')),
+          running && !isCell && item('Snapshots', () => onOpen(s, 'snapshots')),
+          running && item('Network',   () => onOpen(s, 'ports')),
+          running && !isCell && item('Fork',      () => onFork(s)),
           item('Rename', () => onRename(s)),
           // Archive frees the box's host footprint (offloaded to S3), keeping
           // its data recoverable. The API requires a STOPPED box, so only offer
@@ -2930,17 +2932,18 @@ function ResizeRow({ api, s, running }) {
   );
 }
 
-function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act, volumesEnabled }) {
+function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete, act, volumesEnabled }) {
   // Right-pane view. On mobile the panel is ONE column and the details column
   // joins the same tab set as 'overview' — so `null` means "whatever this
   // viewport's default is", resolved below without a layout-flashing effect.
-  const [tabState, setTab] = useState(null);
+  // A quick action names the tab to open on.
+  const [tabState, setTab] = useState(initialTab ?? null);
   const mobile = useIsMobile();
   // A cell (runtime 'cell') has no terminal, files or snapshots — those routes
   // answer 501 by the runtime gate — so its workspace opens on its logs, the one
   // thing an operator opens a cell for (the Workers tab's log panel, reused).
   const isCell = (s.runtime || 'microvm') === 'cell';
-  const tab = tabState ?? defaultDetailTab({ isCell, mobile });
+  const tab = resolveDetailTab(tabState, { isCell, mobile });
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -3066,6 +3069,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
     stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+    s.state === 'archived' ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
   const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
@@ -3103,12 +3107,12 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
         : !running
           ? notRunning
           : tab === 'files'
-            ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(FilesModal, { api, sandbox: s, embedded: true }))
+            ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(FilesModal, { api, sandbox: s }))
             : tab === 'ports'
-              ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
+              ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s }))
               : tab === 'snapshots'
-                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
-                : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
+                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s }))
+                : h(TerminalPane, { sandbox: s, key: 'term-' + s.id }),
   );
 
   // Desktop = details column + workspace side by side. Mobile = workspace only,
@@ -3122,7 +3126,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
 // FilesModal — browses the whole guest filesystem via /v1/sandboxes/:id/files
 // (vsock RPC, absolute paths anywhere: /workspace, /etc, /root, ...). Opens on
 // /workspace and falls back to / when the template has no /workspace.
-function FilesModal({ api, sandbox, onClose, embedded }) {
+function FilesModal({ api, sandbox }) {
   const [cwd, setCwd]   = useState('/workspace');
   const [rows, setRows] = useState(null);
   const [err, setErr]   = useState('');
@@ -3214,9 +3218,7 @@ function FilesModal({ api, sandbox, onClose, embedded }) {
     return (n / 1024 / 1024 / 1024).toFixed(2) + ' GiB';
   };
 
-  // Toolbar actions (folder/upload/refresh) shared by the Drawer footer and the
-  // embedded (tab-pane) header. The hidden file input lives here so it renders in
-  // whichever mode is active.
+  // Toolbar actions (folder/upload/refresh). The hidden file input lives here.
   const toolbar = h(React.Fragment, null,
     h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
       onChange: e => { upload(e.target.files); e.target.value = ''; } }),
@@ -3224,7 +3226,7 @@ function FilesModal({ api, sandbox, onClose, embedded }) {
     h('button', { className: 'btn-ghost text-[12px]', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
     h('button', { className: 'btn-ghost text-[12px]', onClick: refresh, disabled: busy }, '↻ refresh'),
   );
-  const body = h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: embedded ? undefined : { minHeight: 360 } },
+  const body = h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2' },
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
       h('nav', { className: 'flex items-center gap-1 text-[12px] font-mono flex-wrap', 'aria-label': 'path' },
         (() => {
@@ -3279,21 +3281,14 @@ function FilesModal({ api, sandbox, onClose, embedded }) {
                 )),
       ),
     );
-  // Embedded (sandbox-detail "Files" tab): render the browser + a compact
-  // toolbar, no Drawer chrome. Otherwise the standalone Drawer modal.
-  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-3 gap-2 overflow-y-auto' },
+  // The sandbox drawer's Files tab: the browser + a compact toolbar.
+  return h('div', { className: 'flex flex-col h-full min-h-0 p-3 gap-2 overflow-y-auto' },
     h('div', { className: 'flex items-center gap-2 shrink-0' }, toolbar),
     body,
   );
-  return h(Drawer, {
-    title: `Files · ${sandbox.id}`,
-    subtitle: 'Browse and manage files inside the sandbox.',
-    onClose, width: '720px',
-    footer: h(React.Fragment, null, toolbar, h('button', { className: 'btn-primary', onClick: onClose }, 'Close')),
-  }, body);
 }
 
-function SnapshotsModal({ api, sandbox, onClose, embedded }) {
+function SnapshotsModal({ api, sandbox }) {
   const [rows, setRows] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr]   = useState('');
@@ -3323,7 +3318,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
       body: `Sandbox ${sandbox.id}\nfrom snapshot ${sid}\n\nThe sandbox's live state (memory, running processes, scratch files) is replaced with the snapshot.`,
       confirmLabel: 'Restore', danger: true,
     })) return;
-    try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
+    try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); }
     catch { /* toasted */ }
   };
   // Clone = a brand-new, separately-billed sandbox from this snapshot; the
@@ -3365,8 +3360,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
           )),
         ),
   );
-  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
-  return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' }, body);
+  return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
 }
 
 // ── network policy ────────────────────────────────────────────────
@@ -3827,7 +3821,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 // with their public URL + copy button. Form to add a new port (number,
 // public toggle, optional TTL when private). Reads sandbox metadata
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
-function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
+function PortsModal({ api, sandbox }) {
   const [sbx, setSbx]     = useState(sandbox);
   const [port, setPort]   = useState('8000');   // sensible default so Expose is ready
   const [pub,  setPub]    = useState(true);
@@ -3896,7 +3890,6 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
       setLast({ port: portNum, url: r.url, token: r.token, public: r.public });
       setPort('');
       await refresh();
-      onChange?.();
     } catch (e) {
       setErr(String(e?.message || e));
     } finally { setBusy(false); }
@@ -3908,7 +3901,6 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     try {
       await api.del(`/v1/sandboxes/${sandbox.id}/expose/${p}`);
       await refresh();
-      onChange?.();
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
@@ -3991,20 +3983,12 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     // ─ per-sandbox outbound network policy ─
     h(NetworkSection, { api, sandboxId: sandbox.id, onApplied: refresh }),
   );
-  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
-  return h(Drawer, {
-    title: 'Network',
-    subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
-    onClose,
-    width: '560px',
-    // No footer: Drawer already renders a close control in its header, and a
-    // second one at the bottom is the same action twice with no second meaning.
-  }, body);
+  return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
 }
 
 // ── terminal pane (xterm via WebSocket → in-VM PTY) ──────────────
 // Embeddable: renders a thin status bar + the xterm surface, fills its parent.
-// Used both standalone (TerminalModal) and inside the sandbox detail panel.
+// Used inside the sandbox detail panel.
 const XTERM_DARK = {
   background: '#0a0a0c', foreground: '#e8e8ec',
   cursor: '#e8e8ec', selectionBackground: '#e8e8ec44',
@@ -4080,13 +4064,13 @@ function fitFixedGrid(term, host) {
   try { term.options.fontSize = next; term.resize(PTY_COLS, PTY_ROWS); } catch {}
 }
 
-function TerminalPane({ sandbox, bare }) {
+function TerminalPane({ sandbox }) {
   const theme = React.useContext(ChartThemeCtx);
   const containerRef = React.useRef(null);
   const termRef = React.useRef(null);
   const cleanupRef = React.useRef(null);
   const resizeCleanupRef = React.useRef(null);
-  const [status, setStatus] = useState('connecting');
+  const [failed, setFailed] = useState('');   // the terminal could not start
 
   // Live theme swap — recolours the OPEN terminal on theme toggle, no reconnect.
   useEffect(() => {
@@ -4144,7 +4128,6 @@ function TerminalPane({ sandbox, bare }) {
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
         ws.onopen    = () => {
-          setStatus('connected');
           // Second fit pass, for the panes that mount before they have a size —
           // the first ran the instant term.open() returned. Cheap and idempotent:
           // it no-ops once the measured font size stops changing.
@@ -4152,8 +4135,7 @@ function TerminalPane({ sandbox, bare }) {
           term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n');
           term.focus();
         };
-        ws.onclose   = () => { setStatus('disconnected'); term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
-        ws.onerror   = () => { setStatus('error'); };
+        ws.onclose   = () => { term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
         ws.onmessage = (e) => {
           const data = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
           term.write(data);
@@ -4177,7 +4159,7 @@ function TerminalPane({ sandbox, bare }) {
         cleanupRef.current = onContainerClick;
         resizeCleanupRef.current = onResize;
       } catch (e) {
-        setStatus('error: ' + (e?.message || e));
+        setFailed(String(e?.message || e));
       }
     })();
 
@@ -4199,38 +4181,12 @@ function TerminalPane({ sandbox, bare }) {
   }, [sandbox.id]);
 
   return h('div', { className: 'flex flex-col h-full min-h-0 ' + (theme === 'light' ? 'bg-white' : 'bg-[#0a0a0c]') },
-    // `bare` (inside the detail-panel tab bar) drops this status header so there's
-    // no double bar above the terminal — the xterm prints its own connected line.
-    bare ? null : h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0' },
-      h('span', { className: 'w-2 h-2 rounded-full ' + (status === 'connected' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-red-500') }),
-      h('span', { className: 'text-zinc-300' }, 'Terminal'),
-      h('span', { className: 'ml-auto text-zinc-600 tracking-wide' }, status),
-    ),
+    failed ? h('div', { role: 'alert', className: 'px-3 py-2 text-[12px] text-red-400 border-b border-zinc-900 shrink-0' }, 'Terminal failed: ' + failed) : null,
     h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden min-h-0' }),
   );
 }
 
 // ── terminal modal — quick full-view terminal (row shortcut) ─────
-function TerminalModal({ sandbox, onClose }) {
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return h('div', {
-    className: 'fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6',
-    onClick: e => { if (e.target === e.currentTarget) onClose(); },
-  },
-    h('div', { className: 'w-full max-w-5xl h-[78vh] frame bg-zinc-950 flex flex-col overflow-hidden' },
-      h('div', { className: 'h-10 flex items-center justify-between px-4 border-b border-zinc-900 text-[12px] shrink-0' },
-        h('span', { className: 'text-zinc-300 font-mono truncate' }, sandbox.name || sandbox.id),
-        h('button', { onClick: onClose, className: 'text-zinc-500 hover:text-zinc-100 px-2' }, '✕ close'),
-      ),
-      h('div', { className: 'flex-1 min-h-0' }, h(TerminalPane, { sandbox })),
-    ),
-  );
-}
-
 // ── templates tab ──────────────────────────────────────────────────
 function Templates({ api, me, authedAt }) {
   const [data, setData]   = useState({ rows: [], total: 0, has_more: false });
@@ -9817,7 +9773,6 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
-  const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
   // Theme: 'light' | 'dark'. Dark-first — SSR-stable default 'dark' so the
   // server pass and first client render agree (reading localStorage in the
@@ -10066,7 +10021,7 @@ function App() {
   if (!sessionAuthed) return h(React.Fragment, null, null, loginEl);
 
   let body;
-  if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
+  if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
   else if (tab === 'apps')      {
     // EXPERIMENTAL, flag-gated. If the flag is off, a deep-link #apps bounces
@@ -10188,7 +10143,6 @@ function App() {
         body,
       ),
     ),
-    terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
   )), loginEl);

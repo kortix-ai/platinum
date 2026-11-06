@@ -91,6 +91,11 @@ export function detailTabs(o: { isCell: boolean; mobile: boolean }): { id: strin
 /** The tab a freshly opened drawer shows: the details on a phone, else the thing the box is for. */
 export const defaultDetailTab = (o: { isCell: boolean; mobile: boolean }): string => (o.mobile ? 'overview' : o.isCell ? 'logs' : 'terminal');
 
+/** The tab to show: the one asked for when this box has it, else the default. */
+export function resolveDetailTab(wanted: string | null, o: { isCell: boolean; mobile: boolean }): string {
+  return wanted && detailTabs(o).some((t) => t.id === wanted) ? wanted : defaultDetailTab(o);
+}
+
 /** Whether a 409's `state` is one the start action can act on. */
 export const canStartFrom = (state: any) => ['stopped', 'archived'].includes(String(state ?? 'stopped'));
 
