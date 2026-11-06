@@ -1,4 +1,4 @@
-Platinum patch revision 7. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 8. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 index 1b1cccd..397d10d 100644
 --- a/src/connection.js
@@ -742,7 +742,7 @@ index 1b1cccd..397d10d 100644
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3d..a81b41a 100644
+index c7fba3d..ce751ec 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -107,9 +107,14 @@ function Postgres(a, b) {
@@ -835,7 +835,7 @@ index c7fba3d..a81b41a 100644
      } catch (error) {
        throw error
      }
-@@ -265,17 +313,28 @@ function Postgres(a, b) {
+@@ -265,17 +313,47 @@ function Postgres(a, b) {
          if (uncaughtError)
            throw uncaughtError
        } catch (e) {
@@ -856,17 +856,38 @@ index c7fba3d..a81b41a 100644
        }
  
        if (!name) {
+-        prepare
+-          ? await sql`prepare transaction '${ sql.unsafe(prepare) }'`
+-          : await sql`commit`
 +        // Platinum: a body that sent COMMIT behind its last statements (and
 +        // threw if any of them, COMMIT included, did not run) has ended the
 +        // transaction in the round trip of that batch.
-         prepare
-           ? await sql`prepare transaction '${ sql.unsafe(prepare) }'`
--          : await sql`commit`
-+          : committedByBody ? null : await sql`commit`
++        //
++        // A body that returns without waiting for its statements gets its COMMIT
++        // written right behind them, in the pipelined BEGIN's group. If one of
++        // them fails, the server skips everything up to that group's Sync,
++        // COMMIT included, and this await rejects with the transaction still
++        // open and aborted: nothing has ended it, and only a ReadyForQuery 'I'
++        // gives the connection back to the pool. Stock code has no rollback on
++        // this path, so the connection sat reserved until the zombie reaper
++        // ended it two minutes later (prod 2026-11-06, drive log appends).
++        // Once the connection has left this transaction a COMMIT did end it, so
++        // there is nothing to roll back. A rollback that fails means the
++        // connection went, which ended the transaction too; `e` is what the
++        // caller needs.
++        try {
++          prepare
++            ? await sql`prepare transaction '${ sql.unsafe(prepare) }'`
++            : committedByBody ? null : await sql`commit`
++        } catch (e) {
++          if (connection.reserved === ownReserved)
++            await sql`rollback`.catch(() => { /* see above */ })
++          throw e instanceof PostgresError && e.code === '25P02' && uncaughtError || e
++        }
        }
  
        return result
-@@ -290,6 +349,28 @@ function Postgres(a, b) {
+@@ -290,6 +368,28 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -895,7 +916,7 @@ index c7fba3d..a81b41a 100644
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -299,7 +380,7 @@ function Postgres(a, b) {
+@@ -299,7 +399,7 @@ function Postgres(a, b) {
      function onexecute(c) {
        connection = c
        move(c, reserved)
@@ -904,7 +925,7 @@ index c7fba3d..a81b41a 100644
          ? c.execute(queries.shift())
          : move(c, reserved)
      }
-@@ -496,6 +577,36 @@ function parseOptions(a, b) {
+@@ -496,6 +596,36 @@ function parseOptions(a, b) {
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
