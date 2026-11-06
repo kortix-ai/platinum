@@ -32,6 +32,7 @@
 
 import { and, eq, inArray, isNull, like } from 'drizzle-orm';
 import { db } from '../db/client';
+import { ATTACHED_MOUNT_STATES } from './volumeMountState';
 import { hosts, sandboxes, volumeMounts } from '../db/schema';
 import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled, volRpoLimits } from '../config';
 import { VOL_V_ASYNC_INDEX } from './meta';
@@ -89,7 +90,7 @@ export function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'ma
 }
 
 /** States in which the disk is live or still being saved, so an error means changes are at risk now. */
-const LIVE_STATES = new Set(['mounted', 'unflushed', 'pending', 'pulling']);
+const LIVE_STATES = new Set<string>([...ATTACHED_MOUNT_STATES, 'unflushed']);
 
 const CODE_RE = /^([a-z_]+):/;
 

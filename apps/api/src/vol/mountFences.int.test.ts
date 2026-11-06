@@ -1,0 +1,222 @@
+// Every write that moves a volume_mounts row after deciding from a read
+// re-checks, in its own WHERE, what it read (vol/volumeMountState.ts): the
+// state, and the host, generation or command that fence it. Each race below
+// holds the row's lock while the code under test reads it, moves the row the
+// way a concurrent start, detach or stop would, and lets the write through:
+// the write must find the row moved and leave it alone.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { newCommitId, newMountId, newVolumeId } from './paths';
+
+const pg = intPg();
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'd'.repeat(64);
+let orgId = '';
+let hostA = '';
+let hostB = '';
+let templateId = '';
+const vols: string[] = [];
+const sbxs: string[] = [];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostA = await makeHost(pg, { state: 'ready' });
+  hostB = await makeHost(pg, { state: 'ready' });
+  templateId = await makeTemplate(pg);
+  await pg`UPDATE hosts SET vol_v = 11, vol_config_fingerprint = ${FP} WHERE id IN (${hostA}, ${hostB})`;
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  for (const v of vols) {
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    await pg`UPDATE volumes SET head_commit_id = NULL WHERE id = ${v}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_billing_intervals WHERE resource_id = ${v}`;
+    await pg`DELETE FROM volumes WHERE id = ${v}`;
+  }
+  await pg`DELETE FROM host_commands WHERE host_id IN (${hostA}, ${hostB})`;
+  for (const s of sbxs) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${s}`;
+  }
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await pg`DELETE FROM hosts WHERE id IN (${hostA}, ${hostB})`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+/** A volume at one head commit, a running sandbox on host A, and its mount at `state`, generation 3. */
+async function mountOn(state: string, o: { commandId?: string | null; prevGeneration?: number | null } = {}) {
+  const volId = newVolumeId();
+  const head = newCommitId();
+  vols.push(volId);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, sync_mode)
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 1, 'git')`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${volId}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volId}`;
+  const sandboxId = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'running' });
+  sbxs.push(sandboxId);
+  const id = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, prev_generation, base_commit_id, mounted_commit_id, state, command_id)
+           VALUES (${id}, ${volId}, ${orgId}, ${sandboxId}, ${hostA}, '/data', 3, ${o.prevGeneration ?? null}, ${head}, ${head}, ${state}, ${o.commandId ?? null})`;
+  return { id, volId, head, sandboxId };
+}
+
+const row = async (id: string) => (await pg`
+  SELECT state, generation, host_id, error, command_id, unmounted_at FROM volume_mounts WHERE id = ${id}`)[0]!;
+
+/** Wait until some statement of this database waits on a row lock. */
+async function lockWaiter(): Promise<void> {
+  for (let i = 0; i < 300; i++) {
+    const [r] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+    if (r!.n > 0) return;
+    await Bun.sleep(10);
+  }
+  throw new Error('the code under test never waited on the mount row');
+}
+
+/**
+ * Run `op` while the mount row is locked; once `op` waits on the lock, move
+ * the row with `change` (as a concurrent writer would) and release it.
+ */
+async function race<T>(mountId: string, op: () => Promise<T>, change: (tx: any) => Promise<unknown>): Promise<T> {
+  let p!: Promise<T>;
+  await pg.begin(async (tx: any) => {
+    await tx`SELECT 1 FROM volume_mounts WHERE id = ${mountId} FOR UPDATE`;
+    p = op();
+    p.catch(() => {});
+    await lockWaiter();
+    await change(tx);
+  });
+  return p;
+}
+
+const repointToB = (id: string) => (tx: any) => tx`
+  UPDATE volume_mounts SET host_id = ${hostB}, generation = 4, prev_generation = 3, state = 'pending', error = NULL WHERE id = ${id}`;
+
+dbTest('a lost report from the old host never overwrites a row a start re-pointed to another host meanwhile', async () => {
+  const { reportMount } = await import('./mounts');
+  const m = await mountOn('mounted');
+  await race(m.id, () => reportMount(hostA, m.id, { state: 'lost', error: 'host restarted' }), repointToB(m.id));
+  expect(await row(m.id)).toMatchObject({ state: 'pending', generation: 4, host_id: hostB, error: null, unmounted_at: null });
+});
+
+dbTest('a mounted report from the fenced host never rolls a re-pointed row back to its generation', async () => {
+  const { reportMount } = await import('./mounts');
+  const m = await mountOn('mounted');
+  await race(m.id, () => reportMount(hostA, m.id, { state: 'mounted', generation: 3 }), repointToB(m.id));
+  expect(await row(m.id)).toMatchObject({ state: 'pending', generation: 4, host_id: hostB });
+});
+
+dbTest('a late mounted report of an older generation never rolls back a generation its host confirmed', async () => {
+  const { reportMount } = await import('./mounts');
+  const m = await mountOn('mounted', { prevGeneration: 2 });
+  await pg`UPDATE volume_mounts SET generation = 4, prev_generation = 3 WHERE id = ${m.id}`;
+  expect(await reportMount(hostA, m.id, { state: 'mounted', generation: 3 })).toBe(true);
+  expect(await row(m.id)).toMatchObject({ state: 'mounted', generation: 4 });
+  // A row still pending is the start's guess: the memory resume's report of
+  // the generation it stashed is what the host runs, and it is taken.
+  await pg`UPDATE volume_mounts SET state = 'pending' WHERE id = ${m.id}`;
+  expect(await reportMount(hostA, m.id, { state: 'mounted', generation: 3 })).toBe(true);
+  expect(await row(m.id)).toMatchObject({ state: 'mounted', generation: 3 });
+});
+
+dbTest('a boot never re-points a mount a detach took meanwhile', async () => {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const m = await mountOn('mounted');
+  const boot = await race(m.id, () => volMountsForCommand(db, m.sandboxId, hostA, 'sandbox.start', true),
+    (tx) => tx`UPDATE volume_mounts SET state = 'unmounting', command_id = 'cmd_detach_race' WHERE id = ${m.id}`);
+  expect(await row(m.id)).toMatchObject({ state: 'unmounting', generation: 3, command_id: 'cmd_detach_race', unmounted_at: null });
+  expect((boot.volMounts ?? []).map((v: any) => v.mountId)).not.toContain(m.id);
+});
+
+dbTest('a boot re-points a mount it read, once it holds the row', async () => {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const m = await mountOn('parked');
+  const boot = await volMountsForCommand(db, m.sandboxId, hostB, 'sandbox.start', true);
+  expect((boot.volMounts ?? []).map((v: any) => v.mountId)).toContain(m.id);
+  expect(await row(m.id)).toMatchObject({ state: 'pending', generation: 4, host_id: hostB });
+});
+
+const unmountCmd = (cmdId: string, m: { id: string; sandboxId: string }) =>
+  ({ id: cmdId, op: 'volume.unmount', hostId: hostA, sandboxId: m.sandboxId, payload: { sandboxId: m.sandboxId, mountId: m.id, commit: true } });
+
+dbTest('a detach completion ends only the row that detach still owns', async () => {
+  const { onVolCommandComplete } = await import('./hostApi');
+  // Re-pointed by a start since the detach was sent: the row still names the
+  // old detach, but it is a new generation the detach never saw.
+  const cmd = await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.unmount', status: 'in_progress' });
+  const repointed = await mountOn('pending', { commandId: cmd });
+  await onVolCommandComplete(unmountCmd(cmd, repointed), { status: 'done' }, null);
+  expect(await row(repointed.id)).toMatchObject({ state: 'pending', unmounted_at: null });
+  await onVolCommandComplete(unmountCmd(cmd, repointed), { status: 'failed', result: { code: 'commit_failed' } }, null);
+  expect((await row(repointed.id)).state).toBe('pending');
+
+  // Another detach owns it now.
+  const other = await mountOn('unmounting', { commandId: 'cmd_other_detach' });
+  await onVolCommandComplete(unmountCmd(cmd, other), { status: 'done' }, null);
+  expect(await row(other.id)).toMatchObject({ state: 'unmounting', unmounted_at: null });
+
+  // Its own detach: the row ends; a commit_failed leaves it unflushed.
+  const own = await mountOn('unmounting', { commandId: cmd });
+  await onVolCommandComplete(unmountCmd(cmd, own), { status: 'done' }, null);
+  const ended = await row(own.id);
+  expect(ended.state).toBe('unmounted');
+  expect(ended.unmounted_at).not.toBeNull();
+  const kept = await mountOn('unmounting', { commandId: cmd });
+  await onVolCommandComplete(unmountCmd(cmd, kept), { status: 'failed', errorMessage: 'final commit failed', result: { code: 'commit_failed' } }, null);
+  expect(await row(kept.id)).toMatchObject({ state: 'unflushed', command_id: cmd, unmounted_at: null });
+});
+
+const pullCmd = (m: { id: string; sandboxId: string }) =>
+  ({ id: `cmd_pull_${m.id}`, op: 'volume.pull', hostId: hostA, sandboxId: m.sandboxId, payload: { sandboxId: m.sandboxId, mountId: m.id } });
+
+dbTest('a pull completion ends only a pull still in charge: it never revives a parked, lost or unflushed mount', async () => {
+  const { onVolCommandComplete } = await import('./hostApi');
+  for (const state of ['parked', 'lost', 'unflushed', 'pending']) {
+    const m = await mountOn(state);
+    await onVolCommandComplete(pullCmd(m), { status: 'done', result: { generation: 4, mountedCommitId: m.head } }, null);
+    expect((await row(m.id)).state).toBe(state);
+  }
+  const pulling = await mountOn('pulling');
+  await onVolCommandComplete(pullCmd(pulling), { status: 'done', result: { generation: 4, mountedCommitId: pulling.head } }, null);
+  expect(await row(pulling.id)).toMatchObject({ state: 'mounted', generation: 4 });
+  // A detach that came in meanwhile keeps the row; the device is the pulled one.
+  const detaching = await mountOn('unmounting', { commandId: 'cmd_detach_after_pull' });
+  await onVolCommandComplete(pullCmd(detaching), { status: 'done', result: { generation: 4, mountedCommitId: detaching.head } }, null);
+  expect(await row(detaching.id)).toMatchObject({ state: 'unmounting', generation: 4 });
+  // A pull from another host (the row moved since) changes nothing.
+  const moved = await mountOn('pulling');
+  await pg`UPDATE volume_mounts SET host_id = ${hostB} WHERE id = ${moved.id}`;
+  await onVolCommandComplete(pullCmd(moved), { status: 'done', result: { generation: 4, mountedCommitId: moved.head } }, null);
+  expect(await row(moved.id)).toMatchObject({ state: 'pulling', generation: 3 });
+});
+
+dbTest('a pull that finds the mount moved before it could take it sends nothing', async () => {
+  const { sandboxVolumesRoute } = await import('../api/volumes');
+  const { K, setConfig, resetConfig } = await import('../config');
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId, orgRole: 'owner', apiKeyId: 'key_mountfences', userId: null, scopes: null }); await next(); });
+  app.route('/v1/sandboxes', sandboxVolumesRoute);
+  await setConfig(K.VOLUMES_ENABLED, true, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [orgId]: { volV1: true } }, 'int-test');
+  try {
+  const m = await mountOn('mounted');
+  const res = await race(m.id, async () => app.request(`/v1/sandboxes/${m.sandboxId}/volumes/${m.id}/pull`, { method: 'POST' }),
+    (tx) => tx`UPDATE volume_mounts SET state = 'parked' WHERE id = ${m.id}`);
+  expect(res.status).toBe(409);
+  expect(JSON.stringify(await res.json())).toContain('mount_state_changed');
+  expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${m.sandboxId} AND op = 'volume.pull'`)[0]!.n).toBe(0);
+  expect((await row(m.id)).state).toBe('parked');
+  } finally {
+    await resetConfig(K.ORG_OVERRIDES, 'int-test');
+    await resetConfig(K.VOLUMES_ENABLED, 'int-test');
+  }
+}, 15_000);

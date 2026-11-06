@@ -29,6 +29,7 @@ import { cfgBool, cfgNumber, K, platformSweepMode, rootSeedPolicy, rootVolumeEna
 import { volS3, volStorageFingerprint, commitDir, deleteObject, isNotFound, platformRootfsDir } from './s3';
 import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
+import { DEVICE_HELD_STATES } from './volumeMountState';
 import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, newVolumeFormat, resolveVolume, VOL_FORMAT_CHUNKED, type Author } from './service';
 import { newCommitId, newVolumeId } from './paths';
 import { startQuery } from '../db/startQuery';
@@ -744,7 +745,7 @@ export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string
   }
   // Still attached to a device on its last host (the close has not been
   // reported yet): a second generation must never be opened next to it.
-  if (['mounted', 'pending', 'pulling', 'unmounting'].includes(row.state)) {
+  if ((DEVICE_HELD_STATES as readonly string[]).includes(row.state)) {
     throw new VolConflict(409, 'root_volume_busy', 'the last session of this sandbox still holds its root disk; retry shortly', { retry_after: 5 });
   }
   if (!vol || vol.deletedAt) throw new VolConflict(409, 'root_volume_deleted', 'the root volume of this sandbox was deleted');
@@ -782,7 +783,7 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
     if (row.state === 'unflushed') {
       throw new VolConflict(409, 'exclusive_volume_flushing', `the last session's writes to ${row.mountPath} are still being saved; retry shortly`, { ...extra, retry_after: 5 });
     }
-    if (['mounted', 'pending', 'pulling', 'unmounting'].includes(row.state)) {
+    if ((DEVICE_HELD_STATES as readonly string[]).includes(row.state)) {
       throw new VolConflict(409, 'exclusive_volume_busy', `the last session of this sandbox still holds ${row.mountPath}; retry shortly`, { ...extra, retry_after: 5 });
     }
     if (!vol || vol.deletedAt) throw new VolConflict(409, 'volume_deleted', `the volume mounted at ${row.mountPath} was deleted`, extra);

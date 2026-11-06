@@ -28,10 +28,9 @@ import { publishVolume, unpublishVolume } from './directory';
 type Tx = any;
 const GIB = 1024 ** 3;
 
-/** Mount states that pin a volume: delete refuses while any row is in one of them. */
-export const BUSY_MOUNT_STATES = ['pending', 'mounted', 'pulling', 'unmounting', 'unflushed', 'parked'] as const;
-/** States in which a mount is attached to a running guest (or about to be). */
-export const LIVE_MOUNT_STATES = ['pending', 'mounted', 'pulling', 'unmounting', 'unflushed'] as const;
+// The mount state sets live with the mount state machine (volumeMountState.ts).
+import { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES } from './volumeMountState';
+export { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES };
 
 // ── lookup ────────────────────────────────────────────────────────────────
 

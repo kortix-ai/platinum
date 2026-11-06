@@ -12,7 +12,8 @@ import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, 
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathMaxBytes } from './limits';
-import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
+import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
+import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import type { CommitRef } from './format';
@@ -1962,10 +1963,17 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Prom
   // path. Mounts made in one create share created_at, and their ids are not
   // ordered, so without the path the boot's list (and which mount the host
   // tries first) changed from one boot to the next (optionalMounts.int).
+  // The mount rows are locked as they are read: the boot re-points them from
+  // what it read here, and a detach, a stop or a host report that moved one
+  // in between was overwritten (a detach in flight undone, an unflushed row
+  // re-pointed away from the host with its overlay). Inside the boot's
+  // transaction they wait for it instead, and it decides on the row they
+  // left. The writes re-check the state they read all the same
+  // (volMountsForCommand), for a caller that passes no transaction.
   const [r] = await ex.execute(sql`
     SELECT
       (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
-         FROM ${volumeMounts} m WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
+         FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL FOR UPDATE) m) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
       (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability,
                                                   'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
@@ -2059,7 +2067,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         ? ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
             .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)))
         : row.hostId !== hostId
-          ? ex.update(volumeMounts).set({ hostId, updatedAt: new Date() }).where(eq(volumeMounts.id, row.id))
+          ? guardedMountUpdate(ex, row.id, [row.state as MountState], { hostId, updatedAt: new Date() })
           : null;
       if (held) {
         repoints.push(startQuery(held as unknown as PromiseLike<unknown>).then(() => {}));
@@ -2067,6 +2075,9 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       }
       continue;
     }
+    // A detach in flight owns the row (its completion ends it): re-pointed
+    // here, the detach was undone and the volume booted again.
+    if (row.state === 'unmounting') continue;
     if (row.shareEffective === 'node') {
       // A node attachment has no device to re-point: on its replica's host
       // it is listed as a share (vol/nodeReplicas.ts); anywhere else it runs
@@ -2090,11 +2101,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // boot, so it waits parked (mounted at a later start that has room); a
     // node request goes back to asking for a node share then.
     if (privateDisks >= maxPrivate && row.state !== 'unflushed' && row.mountPath !== '/' && !row.exclusive) {
-      await ex.update(volumeMounts).set({
+      await guardedMountUpdate(ex, row.id, [row.state as MountState], {
         state: 'parked', updatedAt: new Date(),
         error: `no room: the sandbox already has ${maxPrivate} private mounts${row.shareFallbackReason ? ` (share "node" runs private here: ${row.shareFallbackReason})` : ''}`,
         ...(row.shareRequested === 'node' ? { shareEffective: 'node', replicaId: null } : {}),
-      }).where(eq(volumeMounts.id, row.id));
+      }, { generation: Number(row.generation) });
       continue;
     }
     if (row.state === 'unflushed') {
@@ -2109,8 +2120,9 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       }
       // Base and image agree: a generation vold has to recreate diffs from
       // exactly what it boots on.
-      const [updated] = await ex.update(volumeMounts).set({ state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() })
-        .where(eq(volumeMounts.id, row.id)).returning();
+      const [updated] = await guardedMountUpdate(ex, row.id, ['unflushed'], { state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() },
+        { hostId, generation: Number(row.generation) }) as MountRow[];
+      if (!updated) continue; // moved since it was read: no longer this boot's to reopen
       const vm = volMountPayload(updated, ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
       const fb = await headRefFor(updated, ex);
       if (fb) {
@@ -2140,15 +2152,19 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     privateDisks++;
     // Caught here only so a throw later in this loop leaves no unhandled
     // rejection behind; Promise.all below still reports the failure.
-    repoints.push(startQuery(ex.update(volumeMounts).set({
+    // Only the row as read (state and generation): one a detach, stop or
+    // report moved since is no longer this boot's to re-point, and is left out.
+    repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], {
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
-    }).where(eq(volumeMounts.id, row.id)).returning() as PromiseLike<MountRow[]>).then(([updated]) => {
-      out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
+    }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(([updated]) => {
+      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }
   await Promise.all(repoints);
+  // A slot whose row moved before its re-point landed has no mount.
+  for (let i = out.length - 1; i >= 0; i--) if (!out[i]) out.splice(i, 1);
   const sbx = sbxRow;
   if (sbx) {
     for (const m of out) {
@@ -2684,7 +2700,7 @@ export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost un
 export async function markHostMountsLost(hostId: string): Promise<number> {
   const rows = await db.update(volumeMounts).set({ state: 'lost', error: HOST_LOST_ERROR, updatedAt: new Date() })
     .where(and(eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt),
-      inArray(volumeMounts.state, [...LIVE_MOUNT_STATES.filter((st) => st !== 'unflushed'), 'parked'])))
+      inArray(volumeMounts.state, [...HOST_LOSABLE_STATES])))
     .returning({ id: volumeMounts.id });
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
@@ -2748,6 +2764,20 @@ export async function reportMount(hostId: string, mountId: string, r: {
   generation?: number; mountedCommitId?: string; baseCommitId?: string; deviceId?: string; serial?: string;
   code?: string; guestCaps?: string[];
 }): Promise<boolean> {
+  // A start, a detach or a stop that moved the row between the read and the
+  // write below makes the write miss (it re-checks what was read): the report
+  // is then judged again against the row as it now stands. Written by id
+  // alone, an old host's report overwrote a row a start had just re-pointed to
+  // another host, and a mounted one rolled its generation (the commit fence of
+  // a root or exclusive mount) back to the fenced host's.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const applied = await reportMountOnce(hostId, mountId, r);
+    if (applied !== 'moved') return applied;
+  }
+  return true;
+}
+
+async function reportMountOnce(hostId: string, mountId: string, r: Parameters<typeof reportMount>[2]): Promise<boolean | 'moved'> {
   const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)`,
     temporary: sql<boolean>`coalesce(${volumes.temporary}, false)` })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
@@ -2760,6 +2790,13 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commit was refused. A mounted report stays authoritative whatever its
   // generation: a memory resume serves the snapshot's.
   if (r.state !== 'mounted' && r.generation && r.generation < row.m.generation) return true;
+  // A mounted report of an older generation is what a memory resume runs
+  // (the snapshot's), and only a row still pending, re-pointed by the start
+  // that resumed it, waits for that answer. A row its host already confirmed
+  // at a newer generation (mounted, or moved on since) is not rolled back by
+  // a late or repeated report: for a root or exclusive mount the generation
+  // is the commit fence, and the device that serves it would be fenced.
+  if (r.state === 'mounted' && r.generation && r.generation < row.m.generation && row.m.state !== 'pending') return true;
   // A closed device that still holds data is not done: its uploads are
   // still running. An older host reported such a mount unmounted after each
   // landing of a close with more epochs queued, and the row ended (live
@@ -2815,7 +2852,15 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // A mount report never marks the template: it comes from whatever rootfs
   // the sandbox runs now, which its tenant controls. Only a first boot or a
   // build is evidence about the template (capsEvidenceTemplate).
-  await db.update(volumeMounts).set(set).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+  // A report the machine has no move for (a held optional mount that failed
+  // here has no device to report on) says nothing about the row.
+  if (!isMountState(row.m.state) || !canMoveMount(row.m.state, state as MountState)) {
+    console.warn(`[vol] mount ${mountId} on host ${hostId}: ignored a ${r.state} report of a ${row.m.state} row`);
+    return true;
+  }
+  // Only the row as read: same state, host and generation.
+  const moved = await guardedMountUpdate(db, mountId, [row.m.state as MountState], set, { hostId, generation: Number(row.m.generation) });
+  if (!moved.length) return 'moved';
   // A live mount report keeps a temporary volume alive, like a heartbeat.
   // Only a temporary one: the write was a round trip on every boot and
   // resume of a sandbox with a volume, for a row it never changed.

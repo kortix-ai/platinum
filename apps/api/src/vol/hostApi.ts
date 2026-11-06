@@ -19,6 +19,7 @@ import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERRO
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
+import { guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
@@ -1182,6 +1183,15 @@ const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply
 export const DETACH_RESUMES_MAX = 3;
 /** The host's code for a detach that could not reach its volume daemon and changed nothing (vol_attach.go). */
 export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
+
+/**
+ * The rows a detach's done completion ends (with the fence that the row still
+ * names the detach, on its host): the detach in flight, or a row a stop
+ * parked, or a report left unflushed or lost, meanwhile. Never pending or
+ * mounted: that is a device a boot opened again, or one a refusal or the
+ * stuck-command reaper gave back, and this command did not take it out.
+ */
+const DETACH_ENDS_FROM: readonly MountState[] = ['unmounting', 'parked', 'unflushed', 'lost'];
 /** How long a detach the daemon could not take waits before it is sent again. Overridable for tests only. */
 const detachResendDelayMs = () => Number(process.env.PT_DETACH_RESEND_DELAY_MS) || 5_000;
 export const AGENT_RESTARTED = 'host agent restarted while this was running';
@@ -1313,7 +1323,7 @@ async function onReplicaSyncComplete(replicaId: string, epoch: number, body: Com
  * mounted). A host that holds nothing of it answers the unmount at once.
  */
 async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
-  const [m] = await db.select({ state: volumeMounts.state, endedAt: volumeMounts.unmountedAt, hostId: volumeMounts.hostId, sandboxId: volumeMounts.sandboxId,
+  const [m] = await db.select({ state: volumeMounts.state, endedAt: volumeMounts.unmountedAt, hostId: volumeMounts.hostId, sandboxId: volumeMounts.sandboxId, commandId: volumeMounts.commandId,
     detach: hostCommands.status, detachPayload: hostCommands.payload, sbxState: sandboxes.state, sbxHost: sandboxes.hostId })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId)).leftJoin(hostCommands, eq(hostCommands.id, volumeMounts.commandId))
     .where(eq(volumeMounts.id, mountId)).limit(1);
@@ -1321,7 +1331,10 @@ async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
   const ended = !!m.endedAt;
   if (!ended && !(m.state === 'unmounting' && m.detach === 'done')) return;
   const commit = ended ? false : (m.detachPayload as any)?.commit !== false;
-  await enqueueHostCommand({ hostId: cmd.hostId, sandboxId: m.sandboxId, op: 'volume.unmount', payload: { sandboxId: m.sandboxId, mountId, commit } } as any);
+  const id = await enqueueHostCommand({ hostId: cmd.hostId, sandboxId: m.sandboxId, op: 'volume.unmount', payload: { sandboxId: m.sandboxId, mountId, commit } } as any);
+  // The row names this unmount now: its completion is the one that ends it
+  // (a done completion ends only a row that names its command).
+  if (!ended && typeof id === 'string') await guardedMountUpdate(db, mountId, ['unmounting'], { commandId: id, updatedAt: new Date() }, { commandId: m.commandId });
   wakeHost(cmd.hostId);
   console.warn(`[vol] mount ${mountId} attached on host ${cmd.hostId} after it was ${ended ? 'detached' : 'being detached'}; unmounting it`);
 }
@@ -1405,8 +1418,14 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
-          await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+          // Only a row this detach still owns (it names the command, on this
+          // host) and that no start re-pointed since: a stop may have parked
+          // it, or a report left it unflushed or lost, and the device is gone
+          // all the same. A row a boot made pending again, or one a busy
+          // refusal or the stuck-command reaper gave back to mounted, is a
+          // device this command did not take out.
+          await guardedMountUpdate(db, mountId, DETACH_ENDS_FROM, { state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 },
+            { hostId: cmd.hostId, commandId: cmd.id });
         } else if (r.code === DETACH_DAEMON_UNAVAILABLE) {
           // The host could not reach its volume daemon before it touched the
           // guest or the device (one still coming back after a restart): the
@@ -1422,8 +1441,8 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         } else if (r.code === 'commit_failed') {
           // commandId remembers that a DETACH left it unflushed: once it drains,
           // the mount ends instead of parking (mounts.ts detachRequested).
-          await db.update(volumeMounts).set({ state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+          await guardedMountUpdate(db, mountId, ['unmounting', 'parked'], { state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now },
+            { hostId: cmd.hostId, commandId: cmd.id });
         } else {
           // Busy or refused: the device is still attached and serving, and
           // the detach is over (commandId no longer names it).
@@ -1437,21 +1456,30 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
-          // The device changed whatever else did, but only a pull still in
-          // charge ends as mounted: a detach that came in meanwhile (the host
-          // runs it next) keeps unmounting, or its refusal finds nothing to
-          // settle and a later stop ends the mount instead of parking it.
-          await db.update(volumeMounts).set({
-            state: sql`CASE WHEN ${volumeMounts.state} = 'unmounting' THEN 'unmounting' ELSE 'mounted' END`,
+          // Only a pull still in charge ends as mounted: a detach that came in
+          // meanwhile (the host runs it next) keeps unmounting, or its refusal
+          // finds nothing to settle and a later stop ends the mount instead of
+          // parking it. Any other row (a stop parked it, its host was lost, a
+          // start re-pointed it) is not this pull's any more: taken to mounted
+          // here, a pull answered after a stop revived a parked mount. Only on
+          // the host that ran it, and never back to an older generation (it
+          // answers the generation it swapped to, or the one it kept).
+          const gen = Number(r.generation) || null;
+          const device = {
             mountedCommitId: r.mountedCommitId ?? undefined,
             ...(r.mountedCommitId ? { subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}),
-            ...(r.generation ? { generation: Number(r.generation) } : {}),
+            ...(gen ? { generation: gen } : {}),
             deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
             // What the device now serves: the head as of the request, or the
             // mount's own commit when the pull committed and landed fast.
             baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, error: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId })
-            .then((got: Array<{ v: string }>) => { if (got[0]) notifyVol(appliedKey(got[0].v)); });
+          };
+          const replaced = gen ? { generationAtMost: gen } : {};
+          const got = [
+            ...await guardedMountUpdate(db, mountId, ['pulling'], { ...device, state: 'mounted' }, { hostId: cmd.hostId, ...replaced }),
+            ...await guardedMountUpdate(db, mountId, ['unmounting'], device, { hostId: cmd.hostId, ...replaced }),
+          ] as Array<{ volumeId: string }>;
+          if (got[0]) notifyVol(appliedKey(got[0].volumeId));
         } else {
           await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pulling')));

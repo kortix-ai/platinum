@@ -25,6 +25,7 @@ import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
+import { guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
@@ -1482,8 +1483,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (!derived) throw new VolConflict(503, 'unavailable', 'the head is still being prepared for this sub_path mount', { retry_after: 2 });
       headRef = derived;
     }
+    // Only a mount still as read (mounted, on the sandbox's host, at that
+    // generation) is pulled. One a stop, detach or start moved meanwhile was
+    // sent a pull all the same, whose completion then wrote over the move.
     const cmdId = await db.transaction(async (tx: any) => {
-      await tx.update(volumeMounts).set({ state: 'pulling', updatedAt: new Date() }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'mounted')));
+      const took = await guardedMountUpdate(tx, m.id, ['mounted'], { state: 'pulling', updatedAt: new Date() }, { hostId: m.hostId, generation: Number(m.generation) });
+      if (!took.length) throw new VolConflict(409, 'mount_state_changed', 'the mount changed state while the pull was starting; retry', { retryable: true });
       return enqueueTx(sbx.hostId!, sbx.id, 'volume.pull', { sandboxId: sbx.id, mountId: m.id, head: headRef }, tx);
     });
     wakeHost(sbx.hostId);

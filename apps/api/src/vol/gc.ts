@@ -12,6 +12,7 @@
 
 import { reconcileDriveSync } from './driveSync';
 import { compactDriveLog, drainDriveLog } from './driveLog';
+import { HOST_LOSABLE_STATES } from './volumeMountState';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -1712,7 +1713,7 @@ export async function runReapers(): Promise<void> {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
        WHERE m.unmounted_at IS NULL AND h.state = 'lost'
-         AND m.state IN ('pending','mounted','pulling','unmounting','parked')
+         AND m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
   });

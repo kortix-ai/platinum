@@ -16,9 +16,10 @@ import { db } from '../db/client';
 import { volumeCommits, volumeMounts } from '../db/schema';
 import { VolConflict } from './commits';
 import { appliedKey, waitUntil } from './events';
+import { ATTACHED_MOUNT_STATES } from './volumeMountState';
 
 /** Mount states attached to a running guest, which a wait on every mount covers. */
-const ATTACHED = ['pending', 'mounted', 'pulling'];
+const ATTACHED: readonly string[] = ATTACHED_MOUNT_STATES;
 
 /** The longest one wait request holds: under the server's idle timeout. Clients loop. */
 export const HANDOFF_MAX_WAIT_MS = 50_000;
