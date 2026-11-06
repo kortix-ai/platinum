@@ -219,9 +219,16 @@ func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
 	return raw, nil
 }
 
-// readThrough is a demand fault: L2 first, S3 hedged in behind it.
+// readThrough is a demand fault: L2 first, S3 hedged in behind it. Once one
+// side returns a verified block the other is canceled: an L2 hit slower than
+// the hedge delay must not still run a whole S3 GET, with its retries, for a
+// block it already has.
 func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, error) {
 	t.gets.Add(1)
+	// The caller's ctx is often detached from the guest read (L1 fetches
+	// under WithoutCancel), so returning alone would leave the loser running.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	type res struct {
 		raw  []byte
 		err  error

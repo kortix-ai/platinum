@@ -263,8 +263,12 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 	if st.Size() <= uploadPartSize {
 		// Single PUT: minio cannot start a multipart at this size, so there is
 		// no upload to abort and no orphan parts to clean up on failure.
-		info, perr := c.mc.PutObject(uctx, c.cfg.Bucket, key, f, st.Size(), minio.PutObjectOptions{
-			ContentType: "application/zstd",
+		// A fresh reader per round: a failed PUT may have consumed the file.
+		var info minio.UploadInfo
+		perr := Retry(uctx, RetryAttempts, func(ctx context.Context) (err error) {
+			info, err = c.mc.PutObject(ctx, c.cfg.Bucket, key, io.NewSectionReader(f, 0, st.Size()), st.Size(),
+				minio.PutObjectOptions{ContentType: "application/zstd"})
+			return err
 		})
 		if perr != nil {
 			return "", 0, fmt.Errorf("s3.upload PUT: %w", perr)
@@ -354,7 +358,11 @@ func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, ke
 	// place where giving up costs the whole transfer and saves nothing.
 	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), completeTimeout)
 	defer ccancel()
-	info, err := core.CompleteMultipartUpload(cctx, c.cfg.Bucket, key, uploadID, parts, minio.PutObjectOptions{})
+	var info minio.UploadInfo
+	err = Retry(cctx, RetryAttempts, func(ctx context.Context) (err error) {
+		info, err = core.CompleteMultipartUpload(ctx, c.cfg.Bucket, key, uploadID, parts, minio.PutObjectOptions{})
+		return err
+	})
 	if err != nil {
 		c.abortMultipart(key, uploadID)
 		return "", 0, fmt.Errorf("s3.upload complete-multipart: %w", err)
@@ -425,6 +433,15 @@ func (c *Client) putPart(
 	for attempt := 1; attempt <= uploadPartAttempts; attempt++ {
 		// The parent context carries the whole-object budget, so a part can
 		// never outlive it however many attempts remain.
+		// The client retries a part once at most; the wait between rounds
+		// is here, longer while the bucket is throttling.
+		if attempt > 1 {
+			n := attempt - 1
+			if Throttled(lastErr) {
+				n += 2
+			}
+			_ = SleepBackoff(ctx, n)
+		}
 		if err := ctx.Err(); err != nil {
 			if lastErr != nil {
 				return minio.ObjectPart{}, fmt.Errorf("%w (after %v)", err, lastErr)
@@ -506,15 +523,29 @@ func (c *Client) Download(ctx context.Context, key, localPath string) (size int6
 		return n, nil
 	}
 
-	obj, err := c.mc.GetObject(dctx, c.cfg.Bucket, key, minio.GetObjectOptions{})
+	// A failed GET or stream starts over from byte 0 in an emptied file.
+	var n int64
+	err = Retry(dctx, RetryAttempts, func(ctx context.Context) error {
+		n = 0
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		if terr := f.Truncate(0); terr != nil {
+			return terr
+		}
+		obj, gerr := c.mc.GetObject(ctx, c.cfg.Bucket, key, minio.GetObjectOptions{})
+		if gerr != nil {
+			return fmt.Errorf("GET: %w", gerr)
+		}
+		defer obj.Close()
+		var cerr error
+		if n, cerr = io.Copy(f, obj); cerr != nil {
+			return fmt.Errorf("stream: %w", cerr)
+		}
+		return nil
+	})
 	if err != nil {
-		return 0, fmt.Errorf("s3.download GET: %w", err)
-	}
-	defer obj.Close()
-
-	n, err := io.Copy(f, obj)
-	if err != nil {
-		return n, fmt.Errorf("s3.download stream: %w", err)
+		return n, fmt.Errorf("s3.download %w", err)
 	}
 	if err := f.Close(); err != nil {
 		return n, fmt.Errorf("s3.download close: %w", err)
@@ -569,23 +600,27 @@ func (c *Client) downloadRanged(ctx context.Context, key string, f *os.File, siz
 				cancel()
 				return
 			}
-			obj, err := c.mc.GetObject(ctx, c.cfg.Bucket, key, opts)
+			// A failed range is fetched again from its start: it rewrites
+			// only its own span, so a retry cannot leave a gap.
+			err := Retry(ctx, RetryAttempts, func(ctx context.Context) error {
+				obj, err := c.mc.GetObject(ctx, c.cfg.Bucket, key, opts)
+				if err != nil {
+					return fmt.Errorf("range %d-%d GET: %w", start, end, err)
+				}
+				defer obj.Close()
+				// Copy straight into this part's offset. Each goroutine owns a
+				// disjoint span, so concurrent WriteAt needs no coordination.
+				n, err := io.Copy(&sectionWriter{f: f, off: start}, obj)
+				if err != nil {
+					return fmt.Errorf("range %d-%d stream: %w", start, end, err)
+				}
+				if want := end - start + 1; n != want {
+					return fmt.Errorf("range %d-%d short read: got %d want %d", start, end, n, want)
+				}
+				return nil
+			})
 			if err != nil {
-				errCh <- fmt.Errorf("range %d-%d GET: %w", start, end, err)
-				cancel()
-				return
-			}
-			defer obj.Close()
-			// Copy straight into this part's offset. Each goroutine owns a
-			// disjoint span, so concurrent WriteAt needs no coordination.
-			n, err := io.Copy(&sectionWriter{f: f, off: start}, obj)
-			if err != nil {
-				errCh <- fmt.Errorf("range %d-%d stream: %w", start, end, err)
-				cancel()
-				return
-			}
-			if want := end - start + 1; n != want {
-				errCh <- fmt.Errorf("range %d-%d short read: got %d want %d", start, end, n, want)
+				errCh <- err
 				cancel()
 			}
 		}(start, end)
@@ -647,7 +682,11 @@ func (w *sectionWriter) Write(p []byte) (int, error) {
 func (c *Client) Stat(ctx context.Context, key string) (size int64, etag string, exists bool, err error) {
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	info, err := c.mc.StatObject(sctx, c.cfg.Bucket, key, minio.StatObjectOptions{})
+	var info minio.ObjectInfo
+	err = Retry(sctx, RetryAttempts, func(ctx context.Context) (err error) {
+		info, err = c.mc.StatObject(ctx, c.cfg.Bucket, key, minio.StatObjectOptions{})
+		return err
+	})
 	if err != nil {
 		errResp := minio.ToErrorResponse(err)
 		if errResp.StatusCode == 404 || errResp.Code == "NoSuchKey" {
@@ -792,5 +831,7 @@ func (c *Client) probePrefix(ctx context.Context, prefix string) (listed, read, 
 func (c *Client) Delete(ctx context.Context, key string) error {
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return c.mc.RemoveObject(dctx, c.cfg.Bucket, key, minio.RemoveObjectOptions{})
+	return Retry(dctx, RetryAttempts, func(ctx context.Context) error {
+		return c.mc.RemoveObject(ctx, c.cfg.Bucket, key, minio.RemoveObjectOptions{})
+	})
 }
