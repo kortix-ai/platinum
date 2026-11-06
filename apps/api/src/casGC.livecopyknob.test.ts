@@ -90,4 +90,4 @@ test('a knob lowered during a flush applies from the next batch of that same flu
   expect(peakByBatch[0]).toBeGreaterThan(1);
   expect(peakByBatch[1]).toBe(1);
   expect(peakByBatch[2]).toBe(1);
-});
+}, 30_000); // a real sweep of 256 shards: 2.8 s on an idle laptop, over bun's default 5 s on a busy runner
