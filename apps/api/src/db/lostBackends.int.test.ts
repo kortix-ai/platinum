@@ -9,7 +9,7 @@ import net from 'node:net';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY } from '../test/integration';
-import { url } from './client';
+import { sql as requestPool, sqlControl, url } from './client';
 import { endLostBackends, noteLostBackend } from './lostBackends';
 
 const tag = process.pid;
@@ -68,7 +68,7 @@ afterAll(async () => {
 });
 
 /** Open a transaction through the edge, leave a row locked, and drop the client. */
-async function dropped(app: string, id: number, report: boolean, work?: (s: any) => Promise<unknown>) {
+async function dropped(app: string, id: number, report: boolean) {
   const proxy = edge(Number(new URL(url).port || 5432), new URL(url).hostname);
   const port = await proxy.listen();
   const reported: number[] = [];
@@ -81,7 +81,7 @@ async function dropped(app: string, id: number, report: boolean, work?: (s: any)
   const held = new Promise<void>((r) => { release = r; });
   const tx = pg.begin(async (s: any) => {
     await s.unsafe(`UPDATE ${TABLE} SET n = n + 1 WHERE id = ${id}`);
-    await (work ? work(s) : held);
+    await held;
   }).catch((e: unknown) => e);
   await until(async () => (await backends(app)).length === 1 && (await other.unsafe(
     `SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = '${app}' AND l.mode = 'RowExclusiveLock'`)).length > 0, 3000);
@@ -129,15 +129,44 @@ dbTest('a transaction idle when its socket goes: the backend is ended and its ro
   }
 });
 
-dbTest('a statement in flight when its socket goes: the backend is ended too', async () => {
+dbTest('a statement in flight outside any transaction: the backend is ended too', async () => {
   const app = `pt_lost_busy_${tag}`;
-  const { proxy, pg, before, reported } = await dropped(app, 3, true, (s) => s.unsafe('SELECT pg_sleep(30)'));
+  const proxy = edge(Number(new URL(url).port || 5432), new URL(url).hostname);
+  const reported: number[] = [];
+  const pg = postgres(through(await proxy.listen()), {
+    max: 1, onnotice() {}, connection: { application_name: app } as any,
+    onbackendlost: (pid: number) => { reported.push(pid); noteLostBackend(pid, app); },
+  } as any);
   try {
-    expect(reported).toEqual([before!.pid]);
+    const running = pg.unsafe('SELECT pg_sleep(30)').catch((e: unknown) => e);
+    expect(await until(async () => (await other`SELECT 1 FROM pg_stat_activity
+      WHERE application_name = ${app} AND state = 'active' AND query LIKE '%pg_sleep%'`).length === 1, 3000)).toBe(true);
+    const [b] = await backends(app);
+    proxy.drop();
+    await running;
+    expect(reported).toEqual([b!.pid]);
     expect(await until(async () => (await backends(app)).length === 0, 3000)).toBe(true);
   } finally {
     proxy.close();
     await pg.end({ timeout: 0 }).catch(() => {});
+  }
+});
+
+dbTest('the real pools report under the application_name they connect with', async () => {
+  for (const [pool, app] of [[requestPool, `platinum-cp-${process.pid}`], [sqlControl, `platinum-cp-ctl-${process.pid}`]] as const) {
+    const report = (pool as any).options?.onbackendlost;
+    expect(typeof report).toBe('function');
+    // A connection of ours named as the pool: the option must end it by that name.
+    const named = postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any });
+    try {
+      await named`SELECT 1`;
+      const [b] = (await other`SELECT pid FROM pg_stat_activity
+        WHERE application_name = ${app} ORDER BY backend_start DESC LIMIT 1`) as unknown as Array<{ pid: number }>;
+      report(b!.pid);
+      expect(await until(async () => (await other`SELECT 1 FROM pg_stat_activity WHERE pid = ${b!.pid}`).length === 0, 3000)).toBe(true);
+    } finally {
+      await named.end({ timeout: 0 }).catch(() => {});
+    }
   }
 });
 
