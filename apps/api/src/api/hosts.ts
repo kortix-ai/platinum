@@ -2234,7 +2234,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         upd.metadata = expr;
       }
     }
-    const [afterBeat] = await db.update(hosts).set(upd).where(eq(hosts.id, id)).returning({ state: hosts.state });
+    await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Telemetry only: a failed tier-stats write must never fail the beat.
     if (body.casTierTotals && body.agentInstanceId) {
       await ingestHostCasTierTotals(id, body.agentInstanceId, body.casTierTotals)
@@ -2446,7 +2446,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         kind: 'host_recovered',
         severity: 'info',
         message: `host heartbeat resumed after being lost`,
-        context: { downMs, state: afterBeat?.state },
+        context: { downMs },
         // Dedupe within 60 min so duplicate heartbeats around the lost→ready
         // edge can't double-stamp the timeline. Also makes a reconciler-side
         // safety net (below) idempotent — if /heartbeat's fire-and-forget
