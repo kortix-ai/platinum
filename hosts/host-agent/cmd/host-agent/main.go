@@ -1355,8 +1355,14 @@ func main() {
 			// staging cleanup defer (prod 2026-08-21: a 27 GB clone from a roll
 			// eight days earlier). Same provably-safe-elsewhere rule.
 			backupStagingSweep()
+			// Everything above freed space inside the data root; a loop-backed
+			// one only gives it to the disk underneath once trimmed.
+			kickDataRootTrim("hourly sweep")
 		}
 	}()
+	// Trim a loop-backed data root after reclaim and hourly (datadisk_trim.go).
+	// No-op on hosts whose data root is a real block device.
+	go func() { defer guard("dataRootTrim"); dataRootTrimLoop() }()
 	// Disk self-heal safety valve. Every 90s, if the data disk is at/over the
 	// 85% high-water mark, run an AGGRESSIVE reclaim NOW (deleted-sandbox dirs →
 	// deprecated template rootfs → cas-gc, in that order) so bulk deletes free
