@@ -130,7 +130,8 @@ func TestFlushChainSealOfAnEmptyChain(t *testing.T) {
 // A store without chains (an older store, the L2-only test setups) keeps
 // today's behaviour: the flush is acknowledged with only the local head.
 func TestFlushWithoutChainStoreUnchanged(t *testing.T) {
-	m, _, _ := newDurMount(t, 4*BlockSize, DurabilityPeer)
+	m, _, st := newDurMount(t, 4*BlockSize, DurabilityPeer)
+	m.d.cfg.Store = st
 	q := newFakeQueue(m)
 	defer q.wait()
 	if rc := writeAndFlush(t, q, 0, 'x'); rc != 0 {

@@ -192,6 +192,19 @@ func (t *l2Tier) getAt(ctx context.Context, org, sha, node string) ([]byte, erro
 
 // get reads one block from the L2 and returns its verified raw bytes.
 func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
+	raw, err := t.getObject(ctx, org, sha)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
+	}
+	return raw, nil
+}
+
+// getObject reads one object of any size from the L2 (a peer flush's
+// manifest is smaller than a block) and returns its verified raw bytes.
+func (t *l2Tier) getObject(ctx context.Context, org, sha string) ([]byte, error) {
 	if t.c == nil {
 		return nil, ErrStoreDisabled
 	}
@@ -212,10 +225,7 @@ func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
 		}
 	}
 	// The client's verifier proves the frame matches the key; the key already
-	// names org and sha, so the bytes are this org's block.
-	if len(raw) != BlockSize {
-		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
-	}
+	// names org and sha, so the bytes are this org's object.
 	return raw, nil
 }
 

@@ -209,11 +209,22 @@ func lastFlushBelow(ctx context.Context, cs volimg.FlushChainStore, org, volumeI
 // manifests oldest first (none when it never flushed at `peer`). get reads a
 // manifest object by sha (the L2, then the store).
 func ReplayFlushChain(ctx context.Context, cs volimg.FlushChainStore, get func(sha string) ([]byte, error), org, volumeID, mountID string, gen int, by string) ([]*FlushManifest, error) {
+	return replayFlushChain(ctx, cs, get, org, volumeID, mountID, gen, by, 0)
+}
+
+// replayFlushChain is ReplayFlushChain over a commit of epoch after (> 0):
+// it reads only the manifests of newer epochs, the ones RebuildFromFlushes
+// lays over that commit, and none when the last flush is of that epoch or
+// an older one. The manifests a commit holds may be gone from the L2.
+func replayFlushChain(ctx context.Context, cs volimg.FlushChainStore, get func(sha string) ([]byte, error), org, volumeID, mountID string, gen int, by string, after int) ([]*FlushManifest, error) {
 	last, err := SealFlushChain(ctx, cs, org, volumeID, mountID, gen, by)
 	if err != nil || last == nil {
 		return nil, err
 	}
-	mfs, err := LoadFlushManifests(last.Head, get)
+	if after > 0 && last.Epoch > 0 && last.Epoch <= after {
+		return nil, nil
+	}
+	mfs, err := loadFlushManifests(last.Head, after, get)
 	if err != nil {
 		return nil, err
 	}
