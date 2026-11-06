@@ -9490,6 +9490,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state === 'running' || START_JOINABLE_STATES.includes(sbx.state)) {
       const joined = await joinOrRefuseStart(c, id, waitSince);
       if (joined) return joined;
+      // Nothing to join: the start we saw gave its claim back, so the row we
+      // hold is out of date. Judged by it, a stopped box reads as "not paused".
+      invalidateSbx(id);
+      sbx = await loadResumeTarget();
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
     if (sbx.state === 'migrating') {
       return c.json({ error: 'resume already in progress', code: 'in_progress', state: sbx.state }, 409);

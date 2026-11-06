@@ -24,12 +24,13 @@
 // by migrateSandbox's claim, so its presence PROVES the migrate got past the
 // state guard that used to reject it), and hosts.*_allocated.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
+import { db } from '../db/client';
 import { K, resetConfig, setConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -671,6 +672,37 @@ describe('cross-host resume: concurrency', () => {
       expect(await cmdOps(src)).toEqual([]);
     });
   }
+
+  // The order CI hit on 2026-11-06, which failed a prod deploy: this resume read
+  // the winner's `starting`, then the winner failed and gave the row back before
+  // joinOrRefuseStart looked. Nothing to join, and the box is stopped: it must be
+  // resumed, not told it is "not paused" from the row it read first.
+  dbTest('a resume whose start gave its claim back goes on from the fresh row', async () => {
+    const src = await readyHost(uniqFamily());
+    const id = await stoppedSbx(src);
+    await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
+    const select = db.select.bind(db) as any;
+    const spy = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      const builder = select(fields);
+      if (!fields?.startedAt) return builder; // only joinOrRefuseStart's fresh read
+      spy.mockRestore();
+      const from = builder.from.bind(builder);
+      builder.from = (table: any) => {
+        const query = from(table);
+        const run = query.then.bind(query);
+        query.then = (ok: any, no: any) => pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`.then(() => run(ok, no));
+        return query;
+      };
+      return builder;
+    }) as any);
+
+    const response = await resume(id);
+    spy.mockRestore();
+    const body = (await response.json()) as any;
+    expect(body.code).toBeUndefined();
+    expect(response.status).toBeLessThan(300);
+    expect(['starting', 'running']).toContain(body.state);
+  });
 
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
