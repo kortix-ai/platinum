@@ -1406,7 +1406,10 @@ export const volumes = pgTable('volumes', {
   // NULL for Local Volumes and legacy Shared rows, which remain inaccessible
   // until explicitly reconciled by a future operator migration.
   storageConfigFingerprint: text('storage_config_fingerprint'),
-  state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
+  // vold writes available, deleted and retired (a legacy row an admin retired);
+  // the other values are the legacy drivers' vocabulary, still on old rows
+  // (volumes_state_ck).
+  state: text('state').notNull(),                                      // available | deleted | retired | legacy: pending attaching attached detaching restoring deleting failed
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
   // A volume a sandbox owns (a create's exclusive mount with
   // delete_with_sandbox, or the copy a fork of a root-volume sandbox made of
@@ -1522,6 +1525,7 @@ export const volumes = pgTable('volumes', {
   createdBy: text('created_by'),
   updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
+  stateCk: check('volumes_state_ck', sql`${t.state} in ('pending','available','attaching','attached','detaching','restoring','deleting','deleted','failed','retired')`),
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   // v1 names and legacy names are separate namespaces: a legacy row the v1 API
   // cannot show or delete must not take a name away from a v1 volume.
@@ -1954,6 +1958,7 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
     .where(sql`${t.uploadId} is not null and ${t.state} <> 'done' and ${t.pendingBytes} > 0`),
   commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
   finishedIdx: index('volume_commit_intents_finished_idx').on(t.finishedAt).where(sql`${t.state} <> 'active'`),
+  stateCk: check('volume_commit_intents_state_ck', sql`${t.state} in ('active','done','released','expired')`),
 }));
 
 // Sum of unique_bytes over each org's live v1 volumes (driver vold, not
@@ -1996,6 +2001,7 @@ export const volumeMergeJobs = pgTable('volume_merge_jobs', {
   finishedIdx: index('volume_merge_jobs_finished_idx').on(t.finishedAt).where(sql`${t.state} in ('done','failed')`),
   // Parked jobs still at risk: the gauge, the alert and the supersede update.
   failedIdx: index('volume_merge_jobs_failed_idx').on(t.volumeId).where(sql`${t.state} = 'failed' and ${t.supersededAt} is null`),
+  stateCk: check('volume_merge_jobs_state_ck', sql`${t.state} in ('pending','running','done','failed')`),
 }));
 
 // Derived sub_path images, one per (commit, sub_path), built by the gateway.
