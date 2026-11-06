@@ -74,7 +74,7 @@ pub fn superseded_by(b: &DevBox, other: &DevBox) -> bool {
     if other.supersedes.as_deref().is_some_and(|s| s == b.id || s == b.name) {
         return true;
     }
-    if b.state == BoxState::Running || b.state == BoxState::Starting {
+    if matches!(b.state, BoxState::Running | BoxState::Starting | BoxState::Unarchiving | BoxState::Migrating) {
         return false;
     }
     matches!((secs(&b.last_active_at), secs(&other.created_at)), (Some(used), Some(made)) if used <= made)
@@ -280,6 +280,19 @@ mod tests {
         // An explicit supersede wins even while the old one runs.
         let replaced = [plain("main", "running", "2026-10-25T14:09:00Z", "2026-10-27T15:00:00Z"), m("main2", "stopped", Some("2026-10-27T14:48:25Z"), None, json!({"pt.experience": "box", "pt.supersedes": "sbx_main"}))];
         assert_eq!(pick(&replaced, None, Some("main")), "main2");
+    }
+
+    /// A lost or never-provisioned machine never runs again: it is never
+    /// chosen, pinned or recorded, so new windows do not target it.
+    #[test]
+    fn a_lost_machine_is_never_the_primary() {
+        let main = plain("main", "stopped", "2026-10-20T10:00:00Z", "2026-10-27T04:00:00Z");
+        for dead in ["lost", "failed-provision"] {
+            let gone = plain("new", dead, "2026-10-27T10:00:00Z", "2026-10-27T10:00:00Z");
+            let v = [main.clone(), gone];
+            assert_eq!(pick(&v, None, None), "main", "{dead}: newest but dead");
+            assert_eq!(pick(&v, Some("new"), Some("new")), "main", "{dead}: a pin or record on it does not hold");
+        }
     }
 
     #[test]

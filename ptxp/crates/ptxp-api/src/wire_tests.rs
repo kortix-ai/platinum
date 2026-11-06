@@ -636,6 +636,58 @@ async fn a_start_refused_while_the_disk_is_still_saving_is_asked_again() {
     assert_eq!(*n.lock().unwrap(), 2);
 }
 
+/// A box being archived is refused a start (`in_progress`) until its archive
+/// settles; the wake waits it out, then starts it, instead of polling an
+/// archiving box for BOOT_TIMEOUT and failing.
+#[tokio::test]
+async fn waking_an_archiving_box_waits_for_the_archive_then_starts_it() {
+    let gets = Arc::new(Mutex::new(0u32));
+    let started = Arc::new(Mutex::new(false));
+    let (g2, s2) = (gets.clone(), started.clone());
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/v1/sandboxes/sbx_01JXABCDEFGH/start") => {
+            if *g2.lock().unwrap() < 3 {
+                Resp::json(409, json!({"error": "sandbox is archiving; retry once it settles", "code": "in_progress", "state": "archiving"}))
+            } else {
+                *s2.lock().unwrap() = true;
+                Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "state": "running"}))
+            }
+        }
+        ("GET", "/v1/sandboxes/sbx_01JXABCDEFGH") => {
+            let mut k = g2.lock().unwrap();
+            *k += 1;
+            let state = if *s2.lock().unwrap() { "running" } else if *k < 3 { "archiving" } else { "archived" };
+            Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": state}))
+        }
+        _ => Resp::json(404, json!({"code": "not_found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let archiving = DevBox::from_sandbox(&json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "archiving", "api_url": m.url})).unwrap();
+    let t = std::time::Instant::now();
+    let b = crate::boxes::wake(&ctx, archiving).await.unwrap();
+    assert!(b.is_running());
+    assert_eq!(m.count("POST", "/start"), 2, "asked, waited out, asked again");
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+}
+
+/// A lost box is not waited on: the wake says so at once.
+#[tokio::test]
+async fn waking_a_lost_box_fails_at_once() {
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/v1/sandboxes/sbx_01JXABCDEFGH") => Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "lost"})),
+        _ => Resp::json(404, json!({"code": "not_found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let lost = DevBox::from_sandbox(&json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "lost", "api_url": m.url})).unwrap();
+    let t = std::time::Instant::now();
+    let e = crate::boxes::wake(&ctx, lost).await.unwrap_err();
+    assert!(format!("{e:#}").contains("is lost"), "{e:#}");
+    assert_eq!(m.count("POST", "/start"), 0);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
 #[test]
 fn start_refusals_by_code() {
     let e = |code: &str| crate::ApiError::Http { method: "POST".into(), path: "/x".into(), status: 409, code: Some(code.into()), message: "busy now".into(), body: json!({}), retry_after: None };
