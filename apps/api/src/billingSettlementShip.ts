@@ -59,21 +59,27 @@ export type SettlementRow = {
   metadata?: Record<string, unknown> | null;
 };
 
-/** Insert the rows a writer owes, inside the writer's own regional transaction. Duplicate keys are ignored. */
-export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
-  // Sent together, not one after another: the inserts are independent (one key each, ON CONFLICT
-  // DO NOTHING) and share the writer's transaction, which pipelines them into one round trip. A
-  // failure still aborts that transaction as before. A delete's finalize writes three (org, user,
-  // debit): two round trips fewer on every stop and delete (cp-roundtrips delete).
+/** Build the writer's final batch without starting any SQL. Keys include conflicts. */
+export function settlementBatch(rows: SettlementRow[]): { queries: SQL[]; keys: string[] } {
   const due = rows.map((r) => ({ r, micros: Math.round(r.micros) })).filter(({ micros }) => micros > 0);
-  await Promise.all(due.map(({ r, micros }) => tx.execute(sql`
+  const queries = due.map(({ r, micros }) => sql`
       INSERT INTO billing_settlement_outbox
         (key, kind, target, org_id, user_id, sandbox_id, period_start, micros, settles, bump_debited, metadata)
       VALUES (${r.key}, ${r.kind}, ${r.target}, ${r.orgId}, ${r.userId ?? null}, ${r.sandboxId ?? null},
               ${r.periodStart}::timestamptz, ${micros}, ${r.settles ?? 1}, ${r.bumpDebited ?? false},
               ${r.metadata ? JSON.stringify(r.metadata) : null}::jsonb)
-      ON CONFLICT (key) DO NOTHING`)));
-  return due.map(({ r }) => r.key);
+      ON CONFLICT (key) DO NOTHING`);
+  return { queries, keys: due.map(({ r }) => r.key) };
+}
+
+/** Insert the rows a writer owes, inside its regional transaction. Duplicate keys are ignored. */
+export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
+  const batch = settlementBatch(rows);
+  // The independent inserts share a flight. Drain all before an owning caller
+  // can roll back a SAVEPOINT, retaining the first statement's own error.
+  const results = await Promise.allSettled(batch.queries.map((q) => tx.execute(q)));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+  return batch.keys;
 }
 
 export type ShipOutcome =

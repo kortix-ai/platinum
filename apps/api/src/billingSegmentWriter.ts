@@ -28,7 +28,7 @@
  * the same for the UPDATEs, which have no unique index to raise for them.
  */
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { lit, numLit } from './billingAccumulator';
 import type { SegmentPlan, OpenOp } from './billingSegments';
@@ -175,22 +175,31 @@ export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPla
  * settlement that read these segments loses its claim rather than accumulating
  * into a row this just closed.
  */
-export async function closeOpenSegments(
-  ex: Executor,
+export function closeOpenSegmentsQuery(
   reason: string,
   where: { sandboxIds?: readonly string[]; all?: boolean; kinds?: readonly string[] },
-): Promise<number> {
-  if (!where.all && (!where.sandboxIds || where.sandboxIds.length === 0)) return 0;
+): SQL | null {
+  if (!where.all && (!where.sandboxIds || where.sandboxIds.length === 0)) return null;
   const scope = where.all
     ? sql``
     : sql` AND sandbox_id IN (${sql.raw(where.sandboxIds!.map(lit).join(','))})`;
   const kinds = where.kinds && where.kinds.length > 0
     ? sql` AND bill_state IN (${sql.raw(where.kinds.map(lit).join(','))})`
     : sql``;
-  const res = await ex.execute(sql`
+  return sql`
     UPDATE billing_usage_segments
        SET ended_at = settled_through, close_reason = ${reason}
      WHERE ended_at IS NULL${scope}${kinds}
-    RETURNING id`) as any[];
+    RETURNING id`;
+}
+
+export async function closeOpenSegments(
+  ex: Executor,
+  reason: string,
+  where: { sandboxIds?: readonly string[]; all?: boolean; kinds?: readonly string[] },
+): Promise<number> {
+  const query = closeOpenSegmentsQuery(reason, where);
+  if (!query) return 0;
+  const res = await ex.execute(query) as any[];
   return res.length;
 }
