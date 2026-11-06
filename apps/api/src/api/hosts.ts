@@ -2071,7 +2071,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       if (body.volUnflushed !== undefined) {
         const { volUnflushedList } = await import('../vol/hostApi');
-        md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);
+        md.volUnflushed = volUnflushedList(body.volUnflushed ?? [], md.volUnflushed);
       }
       if (body.peering !== undefined) {
         md.peering = body.peering;

@@ -2409,7 +2409,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
         WHERE state <> 'gone' AND jsonb_typeof(metadata->'volUnflushed') = 'array') AS host_unflushed,
       (SELECT count(*)::int FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'volUnflushed') = 'array' THEN h.metadata->'volUnflushed' ELSE '[]'::jsonb END) e
         WHERE h.state <> 'gone' AND jsonb_typeof(h.metadata->'volUnflushed') = 'array'
-          AND e->>'fenced' = 'true') AS host_fenced,
+          AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true') AS host_fenced,
       (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_commits WHERE meta_flushed = false) AS meta_oldest_s,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
