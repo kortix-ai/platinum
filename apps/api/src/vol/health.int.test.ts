@@ -3,7 +3,7 @@
 // per volume by the test). The shapes of home-stuck-20261025, a stale upload
 // intent, a held gateway lock and a mount stuck unmounting, each get their
 // reason; a healthy volume is ok; nothing the route reads is changed by it;
-// and it answers in p95 < 50 ms on a volume with 10,000 commits.
+// and it answers in p50 < 50 ms on a volume with 10,000 commits.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
