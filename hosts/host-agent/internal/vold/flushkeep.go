@@ -26,9 +26,10 @@ import (
 // puts there when the L2 is down. A commit of its epoch drops the record:
 // a replay over that commit never reads it.
 //
-// Records live in memory. A Mount that resumes a chain (resumeFlushChain)
-// records the manifests it finds above the newest commit; their blocks need
-// no copy, as its first flush puts every uncommitted block again.
+// Records live in memory. A Mount that resumes a chain (at its recovery or
+// reopen, resumeFlushChainSoon) records the manifests it finds above the
+// newest commit and the blocks they name, each due by the time its manifest
+// was made, so an idle guest's last fsync is kept all the same.
 
 // flushKeepAfter is how old a record gets before its objects are copied.
 var flushKeepAfter atomic.Int64
@@ -60,18 +61,30 @@ func (m *Mount) keepFlushRecord(f *flushState, r *flushRecord) {
 	f.keepMu.Unlock()
 }
 
+// armFlushKeepLocked has keepFlushes run after the given wait, or sooner
+// when it is already due sooner. A run in progress arms itself again when it
+// is done, for every record it finds then.
 func (m *Mount) armFlushKeepLocked(f *flushState, after time.Duration) {
-	if f.keepArmed || len(f.keep) == 0 {
+	if len(f.keep) == 0 {
 		return
 	}
-	f.keepArmed = true
-	time.AfterFunc(max(after, 0), func() { m.keepFlushes(f) })
+	after = max(after, 0)
+	at := time.Now().Add(after)
+	if f.keepArmed {
+		if !at.Before(f.keepAt) || f.keepTimer == nil || !f.keepTimer.Stop() {
+			return
+		}
+	}
+	f.keepArmed, f.keepAt = true, at
+	f.keepTimer = time.AfterFunc(after, func() { m.keepFlushes(f) })
 }
 
 // keepFlushes copies the objects of every record that is due to the store,
 // after dropping the records a commit holds, and arms itself for the next.
 func (m *Mount) keepFlushes(f *flushState) {
-	if m.gone.Load() || m.d.ctx.Err() != nil {
+	if m.gone.Load() || m.reopened.Load() || m.d.ctx.Err() != nil {
+		// Retired, or a reopen's new Mount took the generation (and recalls
+		// the chain itself).
 		f.keepMu.Lock()
 		f.keep, f.keepArmed = nil, false
 		f.keepMu.Unlock()
@@ -160,17 +173,20 @@ func (m *Mount) committedFlushEpoch(ctx context.Context) (int, bool) {
 	return e, true
 }
 
-// storeFlushRecord copies a record's objects from the L2 to the store.
+// storeFlushRecord copies a record's objects from the L2 to the store. One
+// the store already has (a flush that fell back to it) is put again fresh:
+// nothing references it, and a replay may still need it.
 func (m *Mount) storeFlushRecord(ctx context.Context, r *flushRecord) error {
 	org := m.org()
 	return m.parallel(ctx, len(r.shas), func(i int, _ []byte) error {
 		sha := r.shas[i]
 		raw, err := m.d.l2.getObject(ctx, org, sha)
 		if err != nil {
-			if _, serr := m.d.cfg.Store.Get(ctx, org, sha); serr == nil {
-				return nil // already there (a flush that fell back to it)
+			b, serr := m.d.cfg.Store.Get(ctx, org, sha)
+			if serr != nil {
+				return fmt.Errorf("read %s from the L2: %w", sha[:12], err)
 			}
-			return fmt.Errorf("read %s from the L2: %w", sha[:12], err)
+			raw = b
 		}
 		if sum(raw).String() != sha {
 			return fmt.Errorf("l2 object %s does not hash to its name", sha[:12])
@@ -185,12 +201,15 @@ func (m *Mount) storeFlushRecord(ctx context.Context, r *flushRecord) error {
 }
 
 // recallFlushRecords records the manifests of a resumed chain, from head
-// back to the newest commit's epoch, for keepFlushes. Their blocks are left
-// out: the resuming flush took every uncommitted block again.
+// back to the newest commit's epoch, and the blocks they name, for
+// keepFlushes. A block the newest commit holds is skipped; a manifest
+// without its time is due at once.
 func (m *Mount) recallFlushRecords(f *flushState, head string) {
 	if _, ok := m.d.cfg.Store.(volimg.FlushChainStore); !ok || m.d.l2.c == nil {
 		return
 	}
+	base := m.ls.Load().base
+	seen := map[string]bool{}
 	ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
 	defer cancel()
 	committed, known := m.committedFlushEpoch(ctx)
@@ -215,7 +234,45 @@ func (m *Mount) recallFlushRecords(f *flushState, head string) {
 		if known && mf.Epoch <= committed {
 			break
 		}
-		recs = append(recs, &flushRecord{epoch: mf.Epoch, shas: append([]string{sha}, mf.Parts...)})
+		r := &flushRecord{epoch: mf.Epoch, shas: append([]string{sha}, mf.Parts...)}
+		// Without its time (an older daemon's manifest), due now, with the
+		// usual retries before it counts as lost.
+		r.at = time.Now().Add(-time.Duration(flushKeepAfter.Load()))
+		if mf.At > 0 {
+			r.at = time.Unix(mf.At, 0)
+		}
+		blocks := mf.Blocks
+		if len(mf.Parts) > 0 {
+			blocks = map[int64]string{}
+			for _, p := range mf.Parts {
+				praw, err := m.d.l2.getObject(ctx, org, p)
+				if err != nil {
+					praw, err = m.d.cfg.Store.Get(ctx, org, p)
+				}
+				var part FlushManifest
+				if err == nil {
+					err = json.Unmarshal(praw, &part)
+				}
+				if err != nil {
+					log.Printf("[vold] %s recall flush manifest part %s: %v", m.key(), p[:12], err)
+					continue
+				}
+				for b, s := range part.Blocks {
+					blocks[b] = s
+				}
+			}
+		}
+		for blk, s := range blocks {
+			if s == "" || seen[s] {
+				continue
+			}
+			if blk >= 0 && blk < int64(len(base.Blocks)) && base.Blocks[blk].String() == s {
+				continue
+			}
+			seen[s] = true
+			r.shas = append(r.shas, s)
+		}
+		recs = append(recs, r)
 		sha = mf.Prev
 	}
 	if len(recs) == 0 {
@@ -223,6 +280,11 @@ func (m *Mount) recallFlushRecords(f *flushState, head string) {
 	}
 	f.keepMu.Lock()
 	f.keep = append(f.keep, recs...)
-	m.armFlushKeepLocked(f, 0)
+	// Due from the oldest record's time on.
+	due := time.Duration(flushKeepAfter.Load())
+	for _, r := range recs {
+		due = min(due, time.Duration(flushKeepAfter.Load())-time.Since(r.at))
+	}
+	m.armFlushKeepLocked(f, due)
 	f.keepMu.Unlock()
 }

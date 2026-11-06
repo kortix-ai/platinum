@@ -116,13 +116,20 @@ type flushState struct {
 	prevEp int        // its epoch
 	synced string     // the epochs state.json was last fsynced with
 	// resumed: the chain was picked up from the head file and the store
-	// (a peer flush does this once per Mount).
-	resumed bool
+	// (once per Mount: at its open after a restart or reopen, else at its
+	// first peer flush). A failed resume is tried again no sooner than
+	// resumeAt, so a store outage does not make every fsync wait it out.
+	resumed     bool
+	resumeErr   error
+	resumeAt    time.Time
+	resumeAfter time.Duration
 
 	// The manifests whose objects only the L2 holds (flushkeep.go).
 	keepMu    sync.Mutex
 	keep      []*flushRecord
 	keepArmed bool
+	keepAt    time.Time
+	keepTimer *time.Timer
 }
 
 func newFlushState(nBlocks int64) *flushState {
@@ -217,6 +224,9 @@ type FlushManifest struct {
 	// PrevEpoch is Prev's epoch: a replay over a commit of that epoch or a
 	// newer one stops here without reading Prev (0: not recorded).
 	PrevEpoch int `json:"prevEpoch,omitempty"`
+	// At is when the flush was made (unix seconds), so a Mount that resumes
+	// the chain knows how long its L2 pins have left.
+	At int64 `json:"at,omitempty"`
 }
 
 // flushHead is flushmf/<mount>.g<generation>.json: the newest manifest.
@@ -250,11 +260,10 @@ func (m *Mount) durableFlush(ctx context.Context, level string) error {
 	t0 := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, flushTimeout)
 	defer cancel()
-	if level == DurabilityPeer && !f.resumed {
-		if err := m.resumeFlushChain(ctx, f); err != nil {
+	if level == DurabilityPeer {
+		if err := m.resumeOnce(ctx, f); err != nil {
 			return err
 		}
-		f.resumed = true
 	}
 	blks, over := f.take()
 	seeding := !f.seeded || over
@@ -302,15 +311,67 @@ func (m *Mount) flushOnce(ctx context.Context, f *flushState, level string, blks
 	return m.putFlushManifest(ctx, f, ls, eps, blks, shas, onL2)
 }
 
-// resumeFlushChain continues the generation's chain where an earlier Mount
-// of it left off: the head file this host wrote, or the chain's newest link
-// when that is newer (a flush whose link landed before its head file). A new
-// generation finds neither and starts at seq 1. A chain whose newest link is
-// a seal was replayed elsewhere: the flush fails, as its link would.
-func (m *Mount) resumeFlushChain(ctx context.Context, f *flushState) error {
-	if f.prev != "" {
+// resumeBackoffMax bounds the wait between failed resumes.
+const resumeBackoffMax = 30 * time.Second
+
+// resumeOnce resumes the chain unless that is done, or failed too recently
+// (then it answers the last error at once). f.mu is held. On success it
+// starts recalling what the chain needs kept (flushkeep.go).
+func (m *Mount) resumeOnce(ctx context.Context, f *flushState) error {
+	if f.resumed {
 		return nil
 	}
+	if f.resumeErr != nil && time.Now().Before(f.resumeAt) {
+		return f.resumeErr
+	}
+	if err := m.resumeFlushChain(ctx, f); err != nil {
+		f.resumeAfter = min(max(2*f.resumeAfter, time.Second), resumeBackoffMax)
+		f.resumeErr, f.resumeAt = err, time.Now().Add(f.resumeAfter)
+		log.Printf("[vold] %s resume the flush chain (again in %s): %v", m.key(), f.resumeAfter, err)
+		return err
+	}
+	f.resumed, f.resumeErr, f.resumeAfter = true, nil, 0
+	if f.prev != "" {
+		log.Printf("[vold] %s resumed its flush chain at seq %d", m.key(), f.seq)
+		go m.recallFlushRecords(f, f.prev)
+	}
+	return nil
+}
+
+// resumeFlushChainSoon resumes the chain of a peer Mount that took a
+// generation over (a recovery, a reopen) right away, not at the guest's
+// first fsync: until it has, nothing keeps the previous process's L2-only
+// flushes past their pins, and the guest may never fsync again.
+func (m *Mount) resumeFlushChainSoon() {
+	if m.durability() != DurabilityPeer {
+		return
+	}
+	if _, ok := m.d.cfg.Store.(volimg.FlushChainStore); !ok {
+		if _, err := os.Stat(m.d.flushHeadPath(m.st.MountID, m.st.Generation)); err != nil {
+			return
+		}
+	}
+	f := m.flushState()
+	go func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.resumed || m.gone.Load() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.d.ctx, flushTimeout)
+		defer cancel()
+		_ = m.resumeOnce(ctx, f)
+	}()
+}
+
+// resumeFlushChain continues the generation's chain where an earlier Mount
+// of it left off: the head file this host wrote, then each link after it
+// (links are dense: a flush link per seq, a seal at most once on top), so a
+// long chain costs a GET or two, not a listing. Only without a head file
+// (none was written, or it is gone) is the chain listed. A new generation
+// finds neither and starts at seq 1. A chain sealed by a replay elsewhere
+// fails the flush, as its link would.
+func (m *Mount) resumeFlushChain(ctx context.Context, f *flushState) error {
 	p := m.d.flushHeadPath(m.st.MountID, m.st.Generation)
 	if b, err := os.ReadFile(p); err == nil {
 		var h flushHead
@@ -323,32 +384,49 @@ func (m *Mount) resumeFlushChain(ctx context.Context, f *flushState) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("flush head: %w", err)
 	}
-	if cs, ok := m.d.cfg.Store.(volimg.FlushChainStore); ok {
-		org, vol, mnt, gen := m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok {
+		return nil
+	}
+	org, vol, mnt, gen := m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation
+	take := func(seq int64) (found bool, err error) {
+		raw, err := cs.GetFlushLink(ctx, org, vol, mnt, gen, seq)
+		if errors.Is(err, volimg.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
+		}
+		var l FlushLink
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return false, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
+		}
+		if l.Kind != linkFlush {
+			m.d.alert("vold.flush_sealed", errFlushSealed, map[string]string{"mountId": mnt, "volumeId": vol})
+			return false, errFlushSealed
+		}
+		f.seq, f.prev, f.prevEp = uint64(seq), l.Head, l.Epoch
+		return true, nil
+	}
+	if f.seq == 0 {
 		seqs, err := cs.ListFlushLinks(ctx, org, vol, mnt, gen)
 		if err != nil {
 			return fmt.Errorf("resume flush chain: %w", err)
 		}
-		if n := len(seqs); n > 0 && seqs[n-1] > int64(f.seq) {
-			top := seqs[n-1]
-			raw, err := cs.GetFlushLink(ctx, org, vol, mnt, gen, top)
-			if err != nil {
-				return fmt.Errorf("resume flush chain: link %d: %w", top, err)
+		if n := len(seqs); n > 0 {
+			if _, err := take(seqs[n-1]); err != nil {
+				return err
 			}
-			var l FlushLink
-			if err := json.Unmarshal(raw, &l); err != nil {
-				return fmt.Errorf("resume flush chain: link %d: %w", top, err)
-			}
-			if l.Kind != linkFlush {
-				m.d.alert("vold.flush_sealed", errFlushSealed, map[string]string{"mountId": mnt, "volumeId": vol})
-				return errFlushSealed
-			}
-			f.seq, f.prev, f.prevEp = uint64(top), l.Head, l.Epoch
 		}
 	}
-	if f.prev != "" {
-		log.Printf("[vold] %s resumed its flush chain at seq %d", m.key(), f.seq)
-		go m.recallFlushRecords(f, f.prev)
+	for f.seq > 0 {
+		found, err := take(int64(f.seq) + 1)
+		if err != nil {
+			return err
+		}
+		if !found {
+			break
+		}
 	}
 	return nil
 }
@@ -509,7 +587,7 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 			all[b] = shas[i].String()
 		}
 	}
-	mf := FlushManifest{V: 1, VolumeID: m.st.VolumeID, MountID: m.st.MountID, Generation: m.st.Generation,
+	mf := FlushManifest{V: 1, VolumeID: m.st.VolumeID, MountID: m.st.MountID, Generation: m.st.Generation, At: time.Now().Unix(),
 		Seq: f.seq + 1, Epoch: ls.active.id, BaseCommitID: m.BaseRef().CommitID, Prev: f.prev, Blocks: all}
 	if f.prev != "" {
 		mf.PrevEpoch = f.prevEp

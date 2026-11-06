@@ -5,7 +5,9 @@ package vold
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,6 +196,123 @@ func TestFlushKeptInStoreBeforePinRunsOut(t *testing.T) {
 	clear(l2.m)
 	l2.mu.Unlock()
 	if got := rebuilt(t, m, l2, EmptyImage(size), 0, false); !bytes.Equal(got, deviceImage(t, m)) {
+		t.Fatal("the store's copy does not rebuild the device")
+	}
+}
+
+// countingChain is a chainedStore that counts its chain listings and link
+// reads, and can fail the reads.
+type countingChain struct {
+	chainedStore
+	lists, gets atomic.Int64
+	failGets    atomic.Bool
+}
+
+func (c *countingChain) ListFlushLinks(ctx context.Context, org, vol, mount string, gen int) ([]int64, error) {
+	c.lists.Add(1)
+	return c.chainedStore.ListFlushLinks(ctx, org, vol, mount, gen)
+}
+
+func (c *countingChain) GetFlushLink(ctx context.Context, org, vol, mount string, gen int, seq int64) ([]byte, error) {
+	c.gets.Add(1)
+	if c.failGets.Load() {
+		return nil, errors.New("store down")
+	}
+	return c.chainedStore.GetFlushLink(ctx, org, vol, mount, gen, seq)
+}
+
+// A resume with a head file never lists the chain (a busy generation's has
+// a link per flush): it reads the links after the head, one GET each. A
+// resume that fails is not tried again by every fsync at once.
+func TestFlushChainResumeReadsForwardFromTheHead(t *testing.T) {
+	const size = 8 * BlockSize
+	m, l2, _ := newDurMount(t, size, DurabilityPeer)
+	cc := &countingChain{chainedStore: m.d.cfg.Store.(chainedStore)}
+	m.d.cfg.Store = cc
+	ctx := context.Background()
+	for i := int64(0); i < 50; i++ {
+		writeBlock(t, m, i%8, byte(i))
+		if err := m.durableFlush(ctx, DurabilityPeer); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m2 := takeOver(m)
+	cc.lists.Store(0)
+	cc.gets.Store(0)
+	cc.failGets.Store(true)
+	writeBlock(t, m2, 1, 'x')
+	if err := m2.durableFlush(ctx, DurabilityPeer); err == nil {
+		t.Fatal("a flush whose resume failed was acknowledged")
+	}
+	gets := cc.gets.Load()
+	if err := m2.durableFlush(ctx, DurabilityPeer); err == nil || cc.gets.Load() != gets {
+		t.Fatalf("a second flush right after a failed resume: %v, %d reads (was %d)", err, cc.gets.Load(), gets)
+	}
+	cc.failGets.Store(false)
+	f := m2.fdur.Load()
+	f.mu.Lock()
+	f.resumeAt = time.Time{}
+	f.mu.Unlock()
+	if err := m2.durableFlush(ctx, DurabilityPeer); err != nil {
+		t.Fatalf("flush once the store is back: %v", err)
+	}
+	if n := cc.lists.Load(); n != 0 {
+		t.Fatalf("the resume listed the chain %d times", n)
+	}
+	if h := headOf(t, m2); h.Seq != 51 {
+		t.Fatalf("head seq %d, want 51", h.Seq)
+	}
+	if got := rebuilt(t, m2, l2, EmptyImage(size), 0, true); !bytes.Equal(got, deviceImage(t, m2)) {
+		t.Fatal("the resumed chain does not rebuild the device")
+	}
+}
+
+// After a restart with commits stalled and a guest that never fsyncs again,
+// the recovered Mount still copies the previous process's L2-only flushes,
+// blocks included, to the store before their pins run out.
+func TestFlushRecoveredIdleMountKeepsItsFlushes(t *testing.T) {
+	old := flushKeepAfter.Load()
+	t.Cleanup(func() { flushKeepAfter.Store(old) })
+	flushKeepAfter.Store(int64(time.Hour)) // the old process never copies
+	const size = 8 * BlockSize
+	m, l2, st := newDurMount(t, size, DurabilityPeer)
+	ctx, org := context.Background(), m.org()
+	for i := int64(0); i < 3; i++ {
+		writeBlock(t, m, i, byte('p'+i))
+		if err := m.durableFlush(ctx, DurabilityPeer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st.count() != 0 {
+		t.Fatalf("%d objects in the store with the L2 up", st.count())
+	}
+
+	flushKeepAfter.Store(int64(20 * time.Millisecond))
+	m2 := takeOver(m)
+	m2.resumeFlushChainSoon()
+	head := headOf(t, m).Head
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		f := m2.fdur.Load()
+		f.mu.Lock()
+		resumed := f.resumed
+		f.mu.Unlock()
+		f.keepMu.Lock()
+		n, armed := len(f.keep), f.keepArmed
+		f.keepMu.Unlock()
+		if _, err := st.Get(ctx, org, head); err == nil && resumed && n == 0 && !armed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the recovered Mount did not keep its flushes (resumed %v, %d records)", resumed, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	l2.mu.Lock()
+	clear(l2.m)
+	l2.mu.Unlock()
+	if got := rebuilt(t, m2, l2, EmptyImage(size), 0, false); !bytes.Equal(got, deviceImage(t, m2)) {
 		t.Fatal("the store's copy does not rebuild the device")
 	}
 }
