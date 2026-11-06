@@ -61,7 +61,7 @@ type Server struct {
 	volWriteLimit int64
 	putSlotWait   time.Duration
 	putMu         sync.Mutex
-	putPending    map[string]struct{}
+	putPending    map[string]*putFlight
 	serveData     atomic.Bool
 	// localRefusal is a node-side reason to refuse serving that OUTRANKS the
 	// control plane's serve_data. SetServeData is called on every heartbeat,
@@ -215,7 +215,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		volWriteSlots:  make(chan struct{}, max(1, writeAdmission/2)),
 		volWriteLimit:  int64(max(1, writeAdmission/2)),
 		putSlotWait:    cfg.PutSlotWait,
-		putPending:     make(map[string]struct{}),
+		putPending:     make(map[string]*putFlight),
 	}
 	s.serveData.Store(true)
 	return s, nil
@@ -657,6 +657,13 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	ct.bytesServed.Add(uint64(n))
 }
 
+// putFlight is one PUT of a sha in progress; later PUTs of the sha coalesce
+// onto it. stored is set before done closes.
+type putFlight struct {
+	done   chan struct{}
+	stored bool
+}
+
 func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.puts.Add(1)
 	countVol(r, &s.volPuts, 1)
@@ -694,24 +701,55 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	// Coalesce identical fills before consuming a scarce verification/write
-	// worker. The active leader owns the body and publication; later requests
-	// are accepted as redundant asynchronous work and their bodies are closed
+	// worker. The active leader owns the body and publication; a later plain
+	// fill is accepted as redundant asynchronous work and its body is closed
 	// without verification. This keeps a same-SHA stampede from rejecting an
 	// unrelated hot object during a regional burst.
-	s.putMu.Lock()
-	if _, pending := s.putPending[sha]; pending {
+	//
+	// A pinned PUT is different: its writer acknowledges a commit on the
+	// answer, so it must never hear "accepted" for bytes that may not land.
+	// It waits for the leader and answers with the leader's real outcome;
+	// when the leader failed, it stores its own body (still unread) instead.
+	pinned := r.Header.Get(PinUntilHeader) != ""
+	var flight *putFlight
+	for coalesced := false; flight == nil; {
+		s.putMu.Lock()
+		leader, pending := s.putPending[sha]
+		if !pending {
+			flight = &putFlight{done: make(chan struct{})}
+			s.putPending[sha] = flight
+			s.putMu.Unlock()
+			break
+		}
 		s.putMu.Unlock()
-		s.coalescedPuts.Add(1)
-		_ = r.Body.Close()
-		w.WriteHeader(http.StatusAccepted)
-		return
+		if !coalesced {
+			coalesced = true
+			s.coalescedPuts.Add(1)
+		}
+		if !pinned {
+			_ = r.Body.Close()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		select {
+		case <-leader.done:
+		case <-r.Context().Done():
+			s.clientAborts.Add(1)
+			http.Error(w, "client cancelled", http.StatusBadRequest)
+			return
+		}
+		if leader.stored {
+			_ = r.Body.Close()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// The leader failed: try again, as the leader unless another got there.
 	}
-	s.putPending[sha] = struct{}{}
-	s.putMu.Unlock()
 	defer func() {
 		s.putMu.Lock()
 		delete(s.putPending, sha)
 		s.putMu.Unlock()
+		close(flight.done)
 	}()
 	if !s.acquirePutSlot(w, r) {
 		return
@@ -722,6 +760,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	}()
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
 	created, size, err := s.store.PutClass(r.Context(), sha, r.Body, chunkclass.Name(class))
+	flight.stored = err == nil
 	if err != nil {
 		if r.Context().Err() != nil {
 			// The body stopped arriving because the caller hung up. The status

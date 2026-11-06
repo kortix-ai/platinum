@@ -1096,6 +1096,17 @@ func (c *Client) Demote(ctx context.Context, sha string, encoded []byte) error {
 	return c.PutProducer(ctx, sha, encoded)
 }
 
+// errPinUnconfirmed: the node accepted a pinned write without confirming the
+// block is stored (an older node that coalesced it onto another write).
+var errPinUnconfirmed = errors.New("regional cache: pinned write not confirmed stored")
+
+// pinConfirmAttempts and pinConfirmBackoff bound how often PutPinned asks
+// again after an unconfirmed answer before reporting the block unstored.
+const (
+	pinConfirmAttempts = 4
+	pinConfirmBackoff  = 50 * time.Millisecond
+)
+
 // PutPinned is PutProducer for a volume block acknowledged before its S3
 // copy exists: the node keeps it from eviction until until (or Unpin). It
 // returns the node written to.
@@ -1116,7 +1127,22 @@ func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, unti
 	if len(order) == 0 {
 		return "", ErrUnavailable
 	}
-	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, pinUntil: until.Unix(), class: c.classFor(ctx)}, c.fillTimeout)
+	fill := fillRequest{sha: sha, blob: encoded, pinUntil: until.Unix(), class: c.classFor(ctx)}
+	err := c.putOne(ctx, fill, c.fillTimeout)
+	// Only a stored block counts. An unconfirmed answer (an older node that
+	// coalesced the write) is asked again: by then the other write has
+	// landed (204) or failed and this one stores its own bytes (201).
+	for attempt := 1; errors.Is(err, errPinUnconfirmed) && attempt < pinConfirmAttempts; attempt++ {
+		t := time.NewTimer(time.Duration(attempt) * pinConfirmBackoff)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			c.recordFillOutcome(err)
+			return "", err
+		}
+		err = c.putOne(ctx, fill, c.fillTimeout)
+	}
 	c.recordFillOutcome(err)
 	if err != nil {
 		return "", err
@@ -1517,6 +1543,12 @@ func (c *Client) putTo(parent context.Context, ep *endpointState, fill fillReque
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if fill.pinUntil > 0 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
 		ep.notePinCaps(resp.Header)
+	}
+	if fill.pinUntil > 0 && resp.StatusCode == http.StatusAccepted {
+		// An older node coalesced this pinned write onto another in flight
+		// and answered before the bytes were stored. Not a stored block, and
+		// not a node fault.
+		return errPinUnconfirmed
 	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
 		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter, c.window)
