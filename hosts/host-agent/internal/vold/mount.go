@@ -659,6 +659,10 @@ func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 // with EIO and the fetch goes on for the next reader (L1.ensure).
 var guestReadTimeout = 90 * time.Second
 
+// isRoot: the mount is a sandbox's root disk. MountPath is set at open and
+// never changes (readCtx reads it the same way).
+func (m *Mount) isRoot() bool { return m.st.MountPath == "/" }
+
 // handle serves one ublk request. A request that trips a bug fails with EIO
 // and leaves the daemon, and every other mount on the host, serving. That
 // includes a memory fault: a read of an epoch file already unmapped is a
@@ -685,8 +689,16 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		// is never written after its answer (the queue hands it to the next
 		// request, a write's data included), and a read changes nothing a
 		// write was acknowledged with.
-		rctx, cancel := context.WithTimeout(WithGiveUp(ctx), guestReadTimeout)
-		defer cancel()
+		//
+		// Not a root disk's: an EIO there can leave an ext4 group corrupt
+		// until a remount, or SIGBUS the guest's init into a panic. Its read
+		// waits for the fetch, as it always did.
+		rctx := ctx
+		if !m.isRoot() {
+			var cancel context.CancelFunc
+			rctx, cancel = context.WithTimeout(WithGiveUp(ctx), guestReadTimeout)
+			defer cancel()
+		}
 		if err := m.readAt(rctx, r.Buf, r.Off); err != nil {
 			m.ioErr("read", r.Off, r.Len, err)
 			return -int32(syscall.EIO)

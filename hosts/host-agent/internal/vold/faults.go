@@ -8,6 +8,7 @@ import (
 	"log"
 	"runtime"
 	"runtime/debug"
+	"time"
 )
 
 // faultsAsPanics makes a memory fault in the calling goroutine (a read of a
@@ -94,8 +95,12 @@ func (m *Mount) notePanic(where string, p any) {
 // them early would hand their buffers to the next requests while a late
 // handler still writes into one (a read) or reads its data out of one (a
 // write), and a late write could then land over a newer, acknowledged one.
-// Commits go on: what the guest was acknowledged still lands. The fence
-// holds until the mount closes; it reports true when this call set it.
+// Commits go on: what the guest was acknowledged still lands.
+//
+// The fence lifts by itself once the locks that held the mount are seen free
+// (a slow state write that finished after all): its I/O is served again.
+// One that stays stuck is the host agent's to replace the daemon for,
+// throttled. It reports true when this call set the fence.
 func (m *Mount) Wedge(why string) bool {
 	if !m.wedged.CompareAndSwap(false, true) {
 		return false
@@ -111,7 +116,46 @@ func (m *Mount) Wedge(why string) bool {
 		}
 		m.d.alert("vold.mount_wedged", err, tags)
 	}
+	go m.liftWedgeWhenFree(&s, wedgePoll)
 	return true
+}
+
+// wedgePoll is how often a fenced mount checks whether its locks are free.
+var wedgePoll = time.Second
+
+// liftWedgeWhenFree lifts the fence once the state lock and the drive log's
+// lock are both free (never waiting on either: a waiter queued on a lock
+// held for good would only add to it), or ends with the mount.
+func (m *Mount) liftWedgeWhenFree(msg *string, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	var stop <-chan struct{}
+	if m.d != nil && m.d.ctx != nil {
+		stop = m.d.ctx.Done()
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if !m.wedged.Load() || m.closed.Load() || m.superseded.Load() {
+			return
+		}
+		if !m.stMu.TryLock() {
+			continue
+		}
+		m.stMu.Unlock()
+		if !m.adoptMu.TryLock() {
+			continue
+		}
+		m.adoptMu.Unlock()
+		if m.wedged.CompareAndSwap(true, false) {
+			m.lastErr.CompareAndSwap(msg, nil)
+			log.Printf("[vold] %s: its state lock is free again; the fence is lifted and its I/O is served", m.key())
+		}
+		return
+	}
 }
 
 // notePanicErr is notePanic for a panic another package's recover already

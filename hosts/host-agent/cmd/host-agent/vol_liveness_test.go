@@ -174,6 +174,35 @@ func TestVolStuckMountIsFencedAlone(t *testing.T) {
 	}); replace {
 		t.Fatal("a fence call that failed in transit asked for a daemon replacement; it is retried next tick")
 	}
+
+	// Fenced and still stuck long after: its commits need the lock too, so
+	// the daemon is handed off for it (throttled by the caller).
+	never := func(context.Context, string, int, string) error {
+		t.Fatal("a fenced mount was fenced again")
+		return nil
+	}
+	fenced.StaleMs = (volWedgedMax - time.Second).Milliseconds()
+	if why, replace := volFenceStuckMounts(context.Background(), []vold.MountInfo{fenced}, never); replace {
+		t.Fatalf("a fenced mount asked for a handoff before volWedgedMax: %s", why)
+	}
+	fenced.StaleMs = volWedgedMax.Milliseconds()
+	why, replace = volFenceStuckMounts(context.Background(), []vold.MountInfo{fenced}, never)
+	if !replace || !strings.Contains(why, "vm_fenced") {
+		t.Fatalf("a mount still stuck past volWedgedMax: %q %v; want a handoff for it", why, replace)
+	}
+}
+
+// A fenced mount is in the heartbeat's unflushed list whatever it holds, so
+// its sandbox is never read as healthy with a dead disk.
+func TestVolFencedMountIsReported(t *testing.T) {
+	clean := vold.MountInfo{MountStats: vold.MountStats{MountID: "vm_a", Clean: true}}
+	if volReportUnflushed(clean) {
+		t.Fatal("a clean live mount was reported unflushed")
+	}
+	clean.Wedged = true
+	if !volReportUnflushed(clean) {
+		t.Fatal("a fenced mount was left out of the report")
+	}
 }
 
 // A mount the daemon fenced after a memory fault is named, so the supervisor

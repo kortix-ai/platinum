@@ -17,15 +17,15 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
 
-// stallStore answers a Get only once open is closed, whatever its context
+// gatedStore answers a Get only once open is closed, whatever its context
 // says: an object the store does not answer.
-type stallStore struct {
+type gatedStore struct {
 	*memStore
 	open chan struct{}
 	gets atomic.Int64
 }
 
-func (s *stallStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+func (s *gatedStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
 	s.gets.Add(1)
 	<-s.open
 	return s.memStore.Get(ctx, org, sha)
@@ -33,7 +33,7 @@ func (s *stallStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
 
 // stalledBaseMount is a test mount whose block 1 is a base block that only
 // the gated store holds.
-func stalledBaseMount(t *testing.T) (*Mount, *stallStore, []byte) {
+func stalledBaseMount(t *testing.T) (*Mount, *gatedStore, []byte) {
 	t.Helper()
 	m := newTestMount(t, 4*BlockSize)
 	raw := bytes.Repeat([]byte{0x5a}, BlockSize)
@@ -47,7 +47,7 @@ func stalledBaseMount(t *testing.T) (*Mount, *stallStore, []byte) {
 		t.Fatal(err)
 	}
 	m.ls.Load().base.Blocks[1] = sha
-	gs := &stallStore{memStore: ms, open: make(chan struct{})}
+	gs := &gatedStore{memStore: ms, open: make(chan struct{})}
 	m.d.cfg.Store = gs
 	return m, gs, raw
 }
@@ -261,5 +261,69 @@ func TestClientCallsWithoutADeadlineAreBounded(t *testing.T) {
 	}
 	if el := time.Since(start); el > 5*time.Second {
 		t.Fatalf("an unanswered open returned after %s", el)
+	}
+}
+
+// A root disk's read is not given up on: an EIO there can corrupt the
+// guest's root filesystem or panic its init. It waits for the fetch.
+func TestRootDiskReadWaitsForTheFetch(t *testing.T) {
+	prev := guestReadTimeout
+	guestReadTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { guestReadTimeout = prev })
+	m, gs, raw := stalledBaseMount(t)
+	m.st.MountPath = "/"
+	buf := make([]byte, UnitSize)
+	done := make(chan int32, 1)
+	go func() {
+		done <- m.handle(&ublk.Request{Ctx: context.Background(), Op: ublk.OpRead, Off: BlockSize, Len: UnitSize, Buf: buf})
+	}()
+	select {
+	case got := <-done:
+		close(gs.open)
+		t.Fatalf("a root disk's stalled read answered %d before its block came", got)
+	case <-time.After(5 * guestReadTimeout):
+	}
+	close(gs.open)
+	select {
+	case got := <-done:
+		if got != int32(UnitSize) || !bytes.Equal(buf, raw[:UnitSize]) {
+			t.Fatalf("root read = %d, equal=%v", got, bytes.Equal(buf, raw[:UnitSize]))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the root read never finished after its block came")
+	}
+}
+
+// A fence set for a state lock that was only slow lifts once the lock is
+// free again: the mount's I/O is served, and its error cleared.
+func TestWedgeLiftsOnceTheStateLockIsFree(t *testing.T) {
+	prev := wedgePoll
+	wedgePoll = 10 * time.Millisecond
+	t.Cleanup(func() { wedgePoll = prev })
+	m := newTestMount(t, 4*BlockSize)
+	ctx := context.Background()
+	m.stMu.Lock()
+	if !m.Wedge("held its state lock for 5m0s") {
+		m.stMu.Unlock()
+		t.Fatal("not fenced")
+	}
+	time.Sleep(50 * time.Millisecond)
+	got := m.handle(&ublk.Request{Ctx: ctx, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)})
+	m.stMu.Unlock()
+	if got != -int32(syscall.EIO) {
+		t.Fatalf("read while the lock is still held = %d, want -EIO", got)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for m.wedged.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the fence never lifted after the lock was freed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := m.handle(&ublk.Request{Ctx: ctx, Op: ublk.OpWrite, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}); got != int32(UnitSize) {
+		t.Fatalf("write after the fence lifted = %d", got)
+	}
+	if e := m.lastErr.Load(); e != nil {
+		t.Fatalf("the fence's error stayed: %s", *e)
 	}
 }

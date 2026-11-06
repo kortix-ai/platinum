@@ -130,6 +130,23 @@ func TestVolPrepareBootIsBounded(t *testing.T) {
 	}
 }
 
+// The reopen of an unflushed generation is not held to volPrepareBootMax:
+// the daemon waits out the commit in flight on it first, which for a large
+// volume runs far longer, and the boot waits with it.
+func TestVolPrepareBootWaitsOutAReopen(t *testing.T) {
+	prev := volPrepareBootMax
+	volPrepareBootMax = 100 * time.Millisecond
+	t.Cleanup(func() { volPrepareBootMax = prev })
+	fakeOpenDaemon(t, 500*time.Millisecond, "")
+	const sbx = "sbx_reopenwait"
+	t.Cleanup(func() { volAbortBoot(sbx); volStopHelperListener(sbx); volShareDropSandbox(sbx) })
+	ms := bootMounts("vm_root")
+	ms[0].Reopen = true
+	if err := volPrepareBoot(context.Background(), sbx, ms); err != nil {
+		t.Fatalf("a reopen slower than volPrepareBootMax failed the boot: %v", err)
+	}
+}
+
 // One refused open fails the boot, names that mount, and closes every
 // device that did open: none of them is ever attached.
 func TestVolPrepareBootClosesWhatOpenedWhenOneOpenFails(t *testing.T) {

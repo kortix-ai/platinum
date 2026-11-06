@@ -222,6 +222,11 @@ func volJudgeSlowStats(ctx context.Context, c *vold.Client, pid int) (restart bo
 	return true, fmt.Sprintf("/v1/version: %v; %s", err, why)
 }
 
+// volWedgedMax: how long a mount's state lock may stay held, fenced, before
+// the daemon is handed off for it (volMountLockedMax to the fence, then 10
+// minutes fenced). A slow write that ends meanwhile lifts the fence.
+const volWedgedMax = volMountLockedMax + 10*time.Minute
+
 // volStuckMounts are the mounts whose state has stayed locked past
 // volMountLockedMax and that are not fenced for it yet.
 func volStuckMounts(ms []vold.MountInfo) []vold.MountInfo {
@@ -245,9 +250,20 @@ func volStuckWhy(m vold.MountInfo) string {
 // failed the VMs of other sandboxes whose root disks did not come back, and
 // came back every few minutes while the mount stayed stuck. It names the
 // first mount that could not be fenced (a daemon too old to know the call),
-// which the caller may still hand the daemon off for, throttled.
+// or that stayed stuck past volWedgedMax after it was fenced, which the
+// caller may still hand the daemon off for, throttled: its commits need the
+// lock too, so only a new daemon, reopening it from its files, saves what
+// the guest was acknowledged.
 func volFenceStuckMounts(ctx context.Context, ms []vold.MountInfo, wedge func(ctx context.Context, id string, gen int, why string) error) (string, bool) {
 	var unfenced string
+	for _, m := range ms {
+		if m.Wedged && m.Stale && time.Duration(m.StaleMs)*time.Millisecond >= volWedgedMax {
+			why := volStuckWhy(m) + ", fenced and still stuck"
+			if unfenced == "" {
+				unfenced = why
+			}
+		}
+	}
 	for _, m := range volStuckMounts(ms) {
 		why := volStuckWhy(m)
 		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
