@@ -387,16 +387,18 @@ func (s *S3Store) endHedge() {
 	s.hedges.Add(-1)
 }
 
-// noteThrottle stops new hedges for throttleQuiet when err is the bucket
-// asking for fewer requests (a 503 SlowDown or a 429). A hedge doubles the
-// request rate of the very requests the bucket is refusing.
+// noteThrottle stops new hedges for throttleQuiet when the bucket answered
+// err itself: a 503 SlowDown or 429 asking for fewer requests, or any other
+// 5xx. A hedge is for a request that stalls, not one the bucket refuses; it
+// only doubles the rate of the requests being refused.
 func (s *S3Store) noteThrottle(err error) {
-	if err != nil && pts3.Throttled(err) {
+	var r minio.ErrorResponse
+	if err != nil && (pts3.Throttled(err) || errors.As(err, &r) && r.StatusCode >= 500) {
 		s.quietUntil.Store(time.Now().Add(throttleQuiet).UnixNano())
 	}
 }
 
-// throttleQuiet is how long one 503 SlowDown keeps hedging off store-wide.
+// throttleQuiet is how long one 5xx or 429 keeps hedging off store-wide.
 const throttleQuiet = 5 * time.Second
 
 // maxHedges bounds the hedge requests in flight across the store: an eighth

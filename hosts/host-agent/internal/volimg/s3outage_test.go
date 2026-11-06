@@ -58,7 +58,9 @@ func TestShortOutageIsRiddenOut(t *testing.T) {
 		if err := st.PutFile(ctx, "idx/other", []byte("other")); err != nil {
 			t.Fatalf("PutFile through a 3 s outage: %v", err)
 		}
-		if n := f.puts.Load(); n > limit {
+		// A small PUT's first round can carry two twins; a 5xx then turns
+		// hedging off for the rest.
+		if n, limit := f.puts.Load(), int64((pts3.ServerRounds+2)*pts3.ClientAttempts); n > limit {
 			t.Fatalf("PUTs = %d, want at most %d", n, limit)
 		}
 	})
