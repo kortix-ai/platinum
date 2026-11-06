@@ -43,8 +43,8 @@
 // walk of every root, so shards finished before an abort are sound, and their
 // progress is kept so the next run resumes where this one stopped.
 
-import { createHash } from 'node:crypto';
-import { appendFile, mkdtemp, open, readdir, rm, stat, statfs, writeFile, type FileHandle } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFile, mkdir, open, readdir, rm, stat, statfs, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHUNK_REC } from './format';
@@ -739,13 +739,46 @@ async function checkReach(path: string, buf: Buffer, version: number): Promise<{
 }
 
 // ── the per-pass spill ────────────────────────────────────────────────────
-// Records of 36 bytes: u32 owner (a volume's index, or NONE) and the raw sha.
+// Records of a u32 owner (a volume's index, or NONE) and the raw sha: all 32
+// bytes of it in the block spills (cblk, hblk), whose shas are read back to
+// fetch recipes, and its first LIVE_KEY bytes in the pass spill.
 
 const NONE = 0xffffffff;
 const REC = 36;
 const CHUNK = REC * 32_768;
 
+/**
+ * The bytes of a sha the pass spill and the live set keep. The pass spill is
+ * most of a sweep's disk: one record per sha every retained root reaches, per
+ * volume reaching it. The live set is only ever asked whether a listed sha is
+ * live and who owns it, and a 16-byte prefix can only answer "live" for more
+ * shas than the full one, never fewer: two shas sharing it (about n^2 / 2^129,
+ * under 1e-18 at 10^10 shas) keep a garbage object and bill its bytes to the
+ * live one's owner, and nothing live is ever reclaimed for it. 20-byte records
+ * in place of 36: the pass spill and the live set's keys are 44% smaller.
+ */
+export const LIVE_KEY = 16;
+const LIVE_HEX = LIVE_KEY * 2;
+
 const SPILL_PREFIX = 'pt-vol-sweep-';
+
+/** The spill dirs this process has open: a dir named for this pid and not in here is a leftover. */
+const openSpills = new Set<string>();
+let spillSeq = 0;
+
+/**
+ * Where a spill may go, in order of preference: the state directory
+ * (systemd's StateDirectory=, else /var/lib/platinum, the CP's own data dir)
+ * and the OS temp dir (TMPDIR). The one with the most free space is used
+ * (Spill.open). Prod 2026-11-06: an org's sweep stopped at the floor on /tmp,
+ * 2.5 GiB free, for 35 h; it took no other disk into account.
+ */
+export function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+  const state = (env.STATE_DIRECTORY ?? '').split(':').map((d) => d.trim()).filter(Boolean);
+  return [...new Set([...(state.length ? state : ['/var/lib/platinum']), tmpdir()])];
+}
+
+const statfsFree = async (d: string): Promise<number> => { const s = await statfs(d); return Number(s.bavail) * Number(s.bsize); };
 
 /** True when `pid` names a live process (EPERM: alive, just not ours). */
 function pidAlive(pid: number): boolean {
@@ -764,11 +797,12 @@ function pidAlive(pid: number): boolean {
  * pt-cp's 17 GB root disk, the upload spool fell under its 1 GiB floor, and every
  * file upload answered 503 disk-short.
  *
- * A spill is named for the pid that owns it, so a dead owner is certain. A spill
- * from before the pid was in the name is removed only when it is older than this
- * process, which a sweep this process is running cannot be.
+ * A spill is named for the pid that owns it, so a dead owner is certain. One
+ * named for this pid that this process has not open (a close that failed) is
+ * as dead. A spill from before the pid was in the name is removed only when it
+ * is older than this process, which a sweep this process is running cannot be.
  */
-export async function reapDeadSpills(base: string, self: number = process.pid, bootMs: number = Date.now() - process.uptime() * 1000): Promise<string[]> {
+export async function reapDeadSpills(base: string, self: number = process.pid, bootMs: number = Date.now() - process.uptime() * 1000, opened: ReadonlySet<string> = openSpills): Promise<string[]> {
   let names: string[];
   try { names = await readdir(base); } catch { return []; }
   const reaped: string[] = [];
@@ -779,7 +813,7 @@ export async function reapDeadSpills(base: string, self: number = process.pid, b
     let dead: boolean;
     if (m) {
       const pid = Number(m[1]);
-      dead = pid !== self && !pidAlive(pid);
+      dead = pid === self ? !opened.has(path) : !pidAlive(pid);
     } else {
       const st = await stat(path).catch(() => null);
       dead = !!st && st.isDirectory() && st.mtimeMs < bootMs;
@@ -816,10 +850,12 @@ class SpillFloor {
   private readonly min: number;
   private readonly every: number;
   private readonly free: (dir: string) => Promise<number>;
-  constructor(private readonly dir: string, o: SpillDiskOpts = {}) {
+  /** Bytes queued for the disk, over every spill sharing this floor. */
+  total = 0;
+  constructor(readonly dir: string, o: SpillDiskOpts = {}) {
     this.min = o.minFreeBytes ?? SPILL_MIN_FREE_BYTES;
     this.every = o.checkBytes ?? SPILL_FLOOR_CHECK_BYTES;
-    this.free = o.freeBytes ?? (async (d) => { const s = await statfs(d); return Number(s.bavail) * Number(s.bsize); });
+    this.free = o.freeBytes ?? statfsFree;
   }
   /** Throws when the disk is under the floor. Free space it cannot read is no stop: ENOSPC still is. */
   async check(): Promise<void> {
@@ -833,6 +869,7 @@ class SpillFloor {
   /** `bytes` were queued for the disk. Off the write path: the read's answer stops a later buffer. */
   note(bytes: number): void {
     if (this.stop) throw this.stop;
+    this.total += bytes;
     this.since += bytes;
     if (this.since < this.every || this.checking) return;
     this.since = 0;
@@ -849,8 +886,12 @@ class Spill {
   private size = CHUNK;
   /** Written buffers, reused: the spill allocates nothing once it is warm. */
   private spare: Buffer[] = [];
-  private constructor(readonly dir: string, private pending: Pool, private meter: Meter, readonly floor: SpillFloor) {}
-  /** A second spill of `parts` files named `name-<i>` inside an open spill's dir (removed with it). */
+  /** One record: the u32 owner and the first `key` bytes of the sha. */
+  readonly rec: number;
+  private constructor(readonly dir: string, private pending: Pool, private meter: Meter, readonly floor: SpillFloor, readonly key: number = SHA) {
+    this.rec = 4 + key;
+  }
+  /** A second spill of `parts` files named `name-<i>` inside an open spill's dir (removed with it), of whole shas. */
   static async within(dir: string, name: string, parts: number, pending: Pool, meter: Meter, floor: SpillFloor): Promise<Spill> {
     const s = new Spill(dir, pending, meter, floor);
     s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / parts / REC) * REC));
@@ -864,14 +905,35 @@ class Spill {
     meter.add(parts * s.size);
     return s;
   }
+  /**
+   * The pass spill, of LIVE_KEY-byte sha prefixes, in a new dir under `base`,
+   * else under whichever of spillCandidates() has the most free space. Every
+   * candidate's dead spills are removed first, so what they held counts.
+   */
   static async open(passes: number, pending: Pool, meter: Meter, base?: string, disk?: SpillDiskOpts): Promise<Spill> {
-    const root = base ?? tmpdir();
-    await reapDeadSpills(root);
-    const floor = new SpillFloor(root, disk);
-    await floor.check();
-    const s = new Spill(await mkdtemp(join(root, `${SPILL_PREFIX}${process.pid}-`)), pending, meter, floor);
+    const roots = base !== undefined ? [base] : spillCandidates();
+    for (const r of roots) await reapDeadSpills(r);
+    const freeOf = disk?.freeBytes ?? statfsFree;
+    // Most free first; a candidate whose free space cannot be read (it does
+    // not exist) last. Equal ones keep the candidates' order.
+    const ranked = (await Promise.all(roots.map(async (r) => ({ r, free: await freeOf(r).catch(() => -1) }))))
+      .sort((a, b) => b.free - a.free).map((x) => x.r);
+    let dir = '';
+    let floor: SpillFloor | null = null;
+    let err: unknown = null;
+    for (const root of ranked) {
+      const f = new SpillFloor(root, disk);
+      // The most free is under the floor: so is every other.
+      await f.check();
+      const d = join(root, `${SPILL_PREFIX}${process.pid}-${++spillSeq}-${randomBytes(4).toString('hex')}`);
+      openSpills.add(d);
+      try { await mkdir(d); dir = d; floor = f; break; }
+      catch (e) { openSpills.delete(d); err ??= e; }
+    }
+    if (!floor) throw err ?? new SweepAbort('no spill directory');
+    const s = new Spill(dir, pending, meter, floor, LIVE_KEY);
     // Every pass has a buffer open at once: they share SPILL_OPEN_BYTES.
-    s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / passes / REC) * REC));
+    s.size = Math.max(s.rec * 256, Math.min(s.rec * 32_768, Math.floor(SPILL_OPEN_BYTES / passes / s.rec) * s.rec));
     for (let p = 0; p < passes; p++) {
       s.files.push(join(s.dir, `pass-${p}`));
       await writeFile(s.files[p]!, '');
@@ -886,8 +948,8 @@ class Spill {
   add(p: number, owner: number, src: Buffer, at: number): Promise<void> | undefined {
     const b = this.cur[p]!;
     b.writeUInt32LE(owner, this.off[p]!);
-    src.copy(b, this.off[p]! + 4, at, at + SHA);
-    this.off[p]! += REC;
+    src.copy(b, this.off[p]! + 4, at, at + this.key);
+    this.off[p]! += this.rec;
     return this.off[p] === this.size ? this.flush(p) : undefined;
   }
   private flush(p: number): Promise<void> | undefined {
@@ -917,16 +979,20 @@ class Spill {
   async *read(p: number): AsyncGenerator<Buffer> {
     const fh = await open(this.files[p]!, 'r');
     try {
-      const buf = Buffer.allocUnsafe(CHUNK);
+      const n = this.rec * 32_768;
+      const buf = Buffer.allocUnsafe(n);
       for (;;) {
-        const { bytesRead } = await fh.read(buf, 0, CHUNK, null);
+        const { bytesRead } = await fh.read(buf, 0, n, null);
         if (!bytesRead) return;
-        if (bytesRead % REC) throw new SweepAbort('torn spill read');
+        if (bytesRead % this.rec) throw new SweepAbort('torn spill read');
         yield buf.subarray(0, bytesRead);
       }
     } finally { await fh.close(); }
   }
-  async close(): Promise<void> { await rm(this.dir, { recursive: true, force: true }); }
+  async close(): Promise<void> {
+    await rm(this.dir, { recursive: true, force: true });
+    openSpills.delete(this.dir);
+  }
 }
 
 // ── format 2: resolving blocks to packs ───────────────────────────────────
@@ -1633,7 +1699,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       }
     }
     await spill.seal();
-    say(`walk done, ${rootsSeen} roots, ${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; `
+    say(`walk done, ${rootsSeen} roots, spill ${(spill.floor.total / 2 ** 30).toFixed(2)} GiB in ${spill.dir}, ${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; `
       + `${done.size}/${nShards} shards done${resumed ? ` (resumed, run clock ${iso(now)})` : ''}`);
     const passStart = Date.now();
     const doneAtWalk = done.size;
@@ -1647,15 +1713,22 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       // This pass's slice of the live set. Value: the volume billed for the
       // sha (the oldest live one reaching it, else the oldest deleted one),
       // NONE when only held metadata does.
-      const live = new Map<string, number>();
+      // Keyed by the sha's first LIVE_KEY bytes (see LIVE_KEY), asked by the whole sha.
+      const liveKeys = new Map<string, number>();
+      const rec = spill.rec;
       for await (const chunk of spill.read(pi)) {
-        for (let o = 0; o < chunk.length; o += REC) {
+        for (let o = 0; o < chunk.length; o += rec) {
           const owner = chunk.readUInt32LE(o);
-          const sha = chunk.toString('hex', o + 4, o + REC);
-          const cur = live.get(sha);
-          if (cur === undefined || (owner !== NONE && (cur === NONE || ages[owner]! < ages[cur]!))) live.set(sha, owner);
+          const key = chunk.toString('hex', o + 4, o + rec);
+          const cur = liveKeys.get(key);
+          if (cur === undefined || (owner !== NONE && (cur === NONE || ages[owner]! < ages[cur]!))) liveKeys.set(key, owner);
         }
       }
+      const live = {
+        has: (sha: string) => liveKeys.has(sha.slice(0, LIVE_HEX)),
+        get: (sha: string) => liveKeys.get(sha.slice(0, LIVE_HEX)),
+        get size() { return liveKeys.size; },
+      };
       peakLive = Math.max(peakLive, live.size);
       counters.live += live.size;
 
