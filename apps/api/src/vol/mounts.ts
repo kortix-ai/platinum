@@ -6,6 +6,7 @@
 import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
+import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
@@ -1468,8 +1469,13 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
  */
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
+  // Create only: called once after all INSERTs are queued, even for empty input.
+  // Must use this transaction, without committing or opening another scope.
+  // Its work runs behind the INSERTs; all results are joined before returning,
+  // with INSERT failures preferred in statement order over a callback failure.
+  afterInsertQueued?: () => Promise<void>,
 ): Promise<MountRow[]> {
-  if (!prepared.length && !held.length) return [];
+  if (!prepared.length && !held.length && !afterInsertQueued) return [];
   const holds = [...held];
   const values = [];
   for (const p of prepared) {
@@ -1520,8 +1526,28 @@ export async function insertMountRows(
       error: `no room: the sandbox already has ${max} private mounts (share "node" runs private here: ${v.shareFallbackReason})`,
     });
   }
-  const rows: MountRow[] = values.length ? await tx.insert(volumeMounts).values(values).returning() : [];
   const withRow = holds.filter((h) => h.vol);
+  if (afterInsertQueued) {
+    // Do NOT Promise.all lazy drizzle builders with tx.execute checks: they
+    // reach postgres.js through different microtasks and can overtake each
+    // other. Queue the INSERTs synchronously before invoking the checks, so
+    // they see this pass's rows and the original FK/lock order is preserved.
+    const inserts = inOrder(tx, [
+      ...(values.length ? [tx.insert(volumeMounts).values(values).returning()] : []),
+      ...(withRow.length ? [tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning()] : []),
+    ]);
+    // Attach handlers BEFORE invoking the callback, which can throw even
+    // though its typed result is a promise. Never leave an INSERT unobserved.
+    const inserted = Promise.allSettled(inserts);
+    let checked: Promise<void>;
+    try { checked = Promise.resolve(afterInsertQueued()); }
+    catch (e) { checked = Promise.reject(e); }
+    const [results, check] = await Promise.all([inserted, Promise.allSettled([checked])]);
+    for (const r of results) if (r.status === 'rejected') throw r.reason;
+    if (check[0]!.status === 'rejected') throw check[0]!.reason;
+    return results.flatMap((r) => (r as PromiseFulfilledResult<MountRow[]>).value);
+  }
+  const rows: MountRow[] = values.length ? await tx.insert(volumeMounts).values(values).returning() : [];
   if (withRow.length) rows.push(...await tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning());
   return rows;
 }
