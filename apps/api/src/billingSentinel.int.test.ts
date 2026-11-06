@@ -381,6 +381,66 @@ dbTest('rows-vs-segments drift raises a segment_drift blocker and stops performC
     .toEqual([]);
 });
 
+// One pass of the invariant scan took 8.2 s and read 251 MiB on prod, every 60 s
+// (2026-11-06). The rest of the tick stays at 60 s; this one has its own cadence,
+// and what it found has to stay on the gauge in between.
+dbTest('the invariant scan keeps its own cadence and its finding stays published between passes', async () => {
+  await setBoundary(new Date(Date.now() - 3_600_000));
+  const dialect = new PgDialect();
+  let ticks = 0;
+  let passes = 0;
+  const ex = {
+    execute: async (q: any) => {
+      const text = dialect.sqlToQuery(q).sql;
+      if (text.includes('settle_count > 1')) ticks++; // verifyCutover: once per tick
+      if (text.includes('misaligned_close')) {
+        passes++;
+        return [{ window_start: null, duplicate_open: 0, misaligned_close: 2, billed_over_span: 0, nonuniform: 0 }];
+      }
+      return db.execute(q);
+    },
+  };
+  resetSentinelForTests();
+  let stop = startBoundarySentinel(() => true, { tickMs: 50, summaryEveryMs: 60_000, invariantEveryMs: 60_000, ex });
+  try {
+    const first = await waitForReport((r) => r.at > 0 && r.invariantBreaches === 2);
+    expect(first.invariantBreaches, 'the first tick runs the scan').toBe(2);
+    const passesOnFirstTick = passes;
+    const ticksOnFirstTick = ticks;
+    await sleep(1_000);
+    expect(ticks - ticksOnFirstTick, 'the rest of the tick must keep running').toBeGreaterThan(3);
+    expect(passes, 'no further pass inside the cadence').toBe(passesOnFirstTick);
+    const later = sentinelReport();
+    expect(later.at, 'a later tick published this report').toBeGreaterThan(first.at);
+    expect(later.invariantBreaches, 'a breach must not read as zero between passes').toBe(2);
+    expect(later.findings.map((f) => f.code)).toContain('segment_invariant');
+  } finally {
+    stop();
+  }
+
+  // A pass comes back when it is due.
+  resetSentinelForTests();
+  passes = 0;
+  stop = startBoundarySentinel(() => true, { tickMs: 50, summaryEveryMs: 60_000, invariantEveryMs: 200, ex });
+  try {
+    await sleep(1_000);
+  } finally {
+    stop();
+  }
+  expect(passes, 'the scan must run again once it is due').toBeGreaterThan(2);
+
+  // A withdrawn boundary takes the carried result with it: a finding about a
+  // boundary that no longer exists must not come back when the next one is set.
+  await clearBoundary();
+  expect((await boundarySentinelScan(ex, { invariants: false })).invariantBreaches).toBe(0);
+  await setBoundary(new Date(Date.now() - 3_600_000));
+  try {
+    expect((await boundarySentinelScan(ex, { invariants: false })).invariantBreaches).toBe(0);
+  } finally {
+    await clearBoundary();
+  }
+}, 30_000);
+
 // A summary that fails must wait out its cadence like one that succeeds. It
 // used to be retried on every tick, so once the reconcile summary started
 // timing out in prod (2026-10-13) the sentinel's slowest query ran every minute

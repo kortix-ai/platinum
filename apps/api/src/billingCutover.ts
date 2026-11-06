@@ -37,7 +37,7 @@ import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_C
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import { reconcileSegments, reconcileSummary, segmentInvariants, SEGMENT_PARITY_PERIODS,
-         type ReconcileSummary } from './billingReconcile';
+         type ReconcileSummary, type SegmentInvariant } from './billingReconcile';
 
 /**
  * The boundary as a bare string, comparable across the two encodings this repo
@@ -661,13 +661,19 @@ const NEVER: SentinelReport = {
 
 let lastReport: SentinelReport = NEVER;
 
+/** What the last invariant pass found, published on the ticks that do not run
+ *  one (SENTINEL_INVARIANT_EVERY_MS). Without it the gauge would read a breach
+ *  once and zero for the next nine minutes. */
+const NO_INVARIANTS = { invariants: [] as SegmentInvariant[], breaches: 0, windowStart: null as string | null };
+let lastInvariants = NO_INVARIANTS;
+
 /** The last completed scan, for /metrics. A SNAPSHOT read: the scrape handler
  *  must never issue these queries itself, or the monitoring cost becomes a
  *  function of how many scrapers point at the control plane. */
 export function sentinelReport(): SentinelReport { return lastReport; }
 
 /** Test seam — the module-level snapshot would otherwise leak between cases. */
-export function resetSentinelForTests(): void { lastReport = NEVER; running = false; }
+export function resetSentinelForTests(): void { lastReport = NEVER; lastInvariants = NO_INVARIANTS; running = false; }
 
 /**
  * One pass. Read-only, and cheap enough for the billing cadence.
@@ -679,7 +685,7 @@ export function resetSentinelForTests(): void { lastReport = NEVER; running = fa
  */
 export async function boundarySentinelScan(
   ex: { execute: (q: any) => Promise<any> } = db,
-  opts: { summary?: boolean; now?: () => number } = {},
+  opts: { summary?: boolean; invariants?: boolean; now?: () => number } = {},
 ): Promise<SentinelReport> {
   const now = opts.now ?? Date.now;
   const c = boundaryLiteral(cfgString(K.COMPACT_READ_FROM));
@@ -691,6 +697,7 @@ export async function boundarySentinelScan(
     // is no longer in, which is how a real signal gets learned as noise. The
     // summary is carried forward: it is not about the boundary.
     lastReport = { ...NEVER, at: now(), summary: lastReport.summary, summaryAt: lastReport.summaryAt };
+    lastInvariants = NO_INVARIANTS;
     return lastReport;
   }
 
@@ -704,10 +711,13 @@ export async function boundarySentinelScan(
   const [uncovered, straddle, inv, fence, armed] = await Promise.all([
     uncoveredMeteredRows(ex, { notBefore }),
     opts.summary ? verifyCutover(ex) : verifyCutover(ex, { recentHours: SENTINEL_INVARIANT_RECENT_HOURS }),
-    // Recent segments only on the 60 s tick; every segment on the summary
-    // cadence. The narrow form finds every NEW breach (see segmentInvariants),
-    // the full one keeps the guarantee that one anywhere is found.
-    segmentInvariants(ex, undefined, { recentHours: opts.summary ? SENTINEL_SUMMARY_INVARIANT_HOURS : SENTINEL_INVARIANT_RECENT_HOURS }),
+    // Recent segments on the tick that runs it; a day of them on the summary
+    // cadence. The narrow form finds every NEW breach (see segmentInvariants).
+    // The loop asks for this one less often than the rest of the tick: see
+    // SENTINEL_INVARIANT_EVERY_MS.
+    opts.summary || opts.invariants !== false
+      ? segmentInvariants(ex, undefined, { recentHours: opts.summary ? SENTINEL_SUMMARY_INVARIANT_HOURS : SENTINEL_INVARIANT_RECENT_HOURS })
+      : lastInvariants,
     // Bounded by the same 30-minute window and driven by an index on refused_at,
     // over a table that is EMPTY on a healthy fleet. It is the cheapest of the
     // four by a wide margin and the only one that can see an 'accumulators'-mode
@@ -719,6 +729,8 @@ export async function boundarySentinelScan(
     // there. One catalog row, no table scan.
     fenceArmed(ex),
   ]);
+
+  lastInvariants = inv;
 
   const findings: SentinelFinding[] = [];
   if (!armed.ok) {
@@ -801,12 +813,27 @@ export const SENTINEL_TICK_MS = 60_000;
  * 3.02M uptime rows in the window) took 1.40 s — so a full accrual month of that
  * fleet is tens of seconds of one connection.
  *
- * Half an hour, therefore. The three checks that page run every 60s and cost
- * about 15 ms between them; these numbers are context for a dashboard, they move
+ * Half an hour, therefore. These numbers are context for a dashboard, they move
  * on the order of hours, and running them ten times as often would buy nothing
  * and cost a connection on the busiest process in the fleet.
  */
 export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
+
+/**
+ * How often the tick reads segmentInvariants: not every 60 s.
+ *
+ * The other checks on the tick are about money being lost now. This one is about
+ * the shape of segments already written, and it is the expensive one. Prod
+ * 2026-11-06: one pass took 8.2 s and read 32,147 blocks (251 MiB) from disk. The
+ * window does not narrow it: all 69,468 open segments had settled within two hours
+ * and every one is read from the heap. Past 5 s the hedge sends the scan again,
+ * which it did 21 times in two hours, the slowest answering after 34 s.
+ *
+ * Waiting delays a finding and loses none. A breach stays until a writer changes
+ * it, a closed segment is never written again, and one that closes between passes
+ * is still inside SENTINEL_INVARIANT_RECENT_HOURS at the next pass.
+ */
+export const SENTINEL_INVARIANT_EVERY_MS = 10 * 60_000;
 
 /**
  * How far back the 60 s tick looks for closed segments. Only a segment closed
@@ -852,12 +879,13 @@ let running = false;
  */
 export function startBoundarySentinel(
   isLeader: () => boolean = () => true,
-  opts: { tickMs?: number; summaryEveryMs?: number; ex?: { execute: (q: any) => Promise<any> } } = {},
+  opts: { tickMs?: number; summaryEveryMs?: number; invariantEveryMs?: number; ex?: { execute: (q: any) => Promise<any> } } = {},
 ): () => void {
   if (running) return () => { running = false; };
   running = true;
   const tickMs = opts.tickMs ?? SENTINEL_TICK_MS;
   const summaryEveryMs = opts.summaryEveryMs ?? SENTINEL_SUMMARY_EVERY_MS;
+  const invariantEveryMs = opts.invariantEveryMs ?? SENTINEL_INVARIANT_EVERY_MS;
   // Read-only checks, some of them seconds long: on the billing read client,
   // never on the request pool (billingReadDb.ts).
   const ex = opts.ex ?? billingReadDb();
@@ -865,6 +893,7 @@ export function startBoundarySentinel(
     + `(cycle=${tickMs >= 1000 ? `${Math.round(tickMs / 1000)}s` : `${tickMs}ms`}, leader only)`);
   (async () => {
     let lastSummary = 0;
+    let lastInvariantPass = 0;
     while (running) {
       if (isLeader()) {
         try {
@@ -875,7 +904,10 @@ export function startBoundarySentinel(
           // of every half hour, on exactly the database that was too busy to
           // answer it (prod 2026-10-13 onward).
           if (wantSummary) lastSummary = Date.now();
-          const r = await boundarySentinelScan(ex, { summary: wantSummary });
+          // Counted from the attempt for the same reason.
+          const wantInvariants = wantSummary || Date.now() - lastInvariantPass >= invariantEveryMs;
+          if (wantInvariants) lastInvariantPass = Date.now();
+          const r = await boundarySentinelScan(ex, { summary: wantSummary, invariants: wantInvariants });
           // Logged only when there is something to say. A silent watcher that
           // prints a clean line every minute buries the one line that matters.
           if (r.findings.length > 0) {
