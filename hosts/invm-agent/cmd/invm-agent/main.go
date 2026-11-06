@@ -281,6 +281,9 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
+	// A root freeze the agent this one replaced was holding (an execve, a
+	// respawn) gets its watchdog back before anything else runs.
+	adoptRootFreeze()
 	waitMemoryLock := startAgentMemoryLock(lockAgentMemory) // control.go
 	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
