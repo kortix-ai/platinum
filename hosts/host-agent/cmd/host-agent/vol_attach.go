@@ -2377,10 +2377,13 @@ func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref v
 		log.Printf("[host-agent] %s: volume %s after its final commit at stop: %v; its memory image is not portable", s.sandboxID, m.MountID, err)
 		return ref, true, true
 	}
-	if cur.DirtyBytes == 0 {
+	// The thaw's superblock bookkeeping counts too (NoiseBytes): the memory
+	// image holds the superblock as the guest last wrote it.
+	late := cur.DirtyBytes + cur.NoiseBytes
+	if late == 0 {
 		return ref, false, true
 	}
-	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, cur.DirtyBytes)
+	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, late)
 	// The pause freeze still holds the mount's freeze lock, and a commit
 	// takes no epoch while it does: it would answer at ref with the writes
 	// still pending. So a thaw that failed leaves them to the closed mount.

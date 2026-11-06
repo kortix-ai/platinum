@@ -304,7 +304,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var overlay int64
 		for _, m := range s.d.All() {
 			mi := m.InfoNow() // never waits on a mount's lock
-			overlay += mi.DirtyBytes
+			overlay += mi.DirtyBytes + mi.NoiseBytes
 			ms = append(ms, mi)
 		}
 		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "l1MaxBytes": s.d.l1.Max(), "l1PinnedBytes": s.d.l1.PinnedBytes(),
