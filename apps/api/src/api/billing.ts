@@ -1108,8 +1108,20 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await setAutoTopup(auth.orgId, body.enabled, thresholdMicros, amountMicros);
     // An explicit enable is the customer saying "I fixed it" — clear the circuit
     // breaker and release any attempt stuck in requires_action, which would
-    // otherwise hold the org's one in-flight slot forever.
-    if (body.enabled && acct.autoTopupSuspendedAt) await recoverAutoTopup(auth.orgId);
+    // otherwise hold the org's one in-flight slot forever. The check above read
+    // the account before this; a hold that landed since is refused in SQL, and a
+    // stuck charge Stripe would not let us close keeps the breaker tripped.
+    if (body.enabled && acct.autoTopupSuspendedAt) {
+      const rec = await recoverAutoTopup(auth.orgId);
+      if (!rec.cleared && rec.reason === 'hold') {
+        return err(c, 409, 'auto_topup_on_hold',
+          'Automatic top-ups are on hold for this account. Contact support to turn them back on.');
+      }
+      if (!rec.cleared) {
+        return err(c, 502, 'upstream_error',
+          'Could not cancel the previous top-up charge with the payment processor. Try again in a minute.');
+      }
+    }
 
     const after = await getAccount(auth.orgId);
     const card = after.autoTopupPaymentMethodId

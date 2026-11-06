@@ -38,6 +38,7 @@ const state: any = {
   setAutoTopupCalls: [] as any[],
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
+  recoverResult: null as any,
   detachCalls: [] as any[],
   defaultCalls: [] as any[],
   syncCalls: [] as any[],
@@ -196,7 +197,7 @@ mock.module('../paymentMethods', () => ({
 
 mock.module('../autoTopup', () => ({
   topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
-  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return state.recoverResult ?? { cleared: true, canceled: 0 }; },
   autoTopupStatus: async () => {
     if (state.statusThrows) throw new Error('topup_attempts unavailable');
     return { available: true, dailyCapUsd: 500, charged24hUsd: 0, capPausedUntil: null };
@@ -255,6 +256,7 @@ beforeEach(() => {
   state.setAutoTopupCalls = [];
   state.setPmCalls = [];
   state.recoverCalls = [];
+  state.recoverResult = null;
   state.detachCalls = [];
   state.defaultCalls = [];
   state.syncCalls = [];
@@ -965,6 +967,23 @@ test('an explicit enable on a SUSPENDED account clears the breaker and frees the
   const r = await post('/auto-topup', { enabled: true });
   expect(r.status).toBe(200);
   expect(state.recoverCalls).toEqual(['org_a']);
+});
+
+test('a hold that lands after the route read the account is refused, not reported as re-armed', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'card declined', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'hold' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(409);
+  expect(((await r.json()) as any).code).toBe('auto_topup_on_hold');
+});
+
+test('a stuck charge Stripe would not cancel keeps the breaker tripped and says so', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'authentication required', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'stripe_unresolved' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(502);
 });
 
 test('disabling does NOT clear a suspension (only an explicit enable is the customer saying "fixed")', async () => {

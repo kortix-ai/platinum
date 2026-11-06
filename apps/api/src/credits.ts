@@ -518,8 +518,39 @@ export function isAutoTopupHold(reason: string | null | undefined): boolean {
   return typeof reason === 'string' && (reason.startsWith('admin:') || reason.startsWith('dispute:'));
 }
 
-/** Re-arm after the customer fixes the card or completes authentication. */
-export async function clearAutoTopupSuspension(orgId: string): Promise<void> {
+/**
+ * Re-arm after the customer fixes the card or completes authentication.
+ *
+ * NEVER lifts a HOLD. The customer route checks isAutoTopupHold() first, but on
+ * a read taken before this statement: a chargeback or an operator pause landing
+ * in between used to be erased by the customer's re-enable, and the next sweep
+ * charged a disputed card. So the predicate lives in the same statement as the
+ * clear. Returns false when a hold is in place (nothing was cleared), true when
+ * the breaker is now open (cleared, or never tripped).
+ */
+export async function clearAutoTopupSuspension(orgId: string): Promise<boolean> {
+  await db.execute(sql`
+    UPDATE credit_accounts
+       SET auto_topup_suspended_at = NULL,
+           auto_topup_suspended_reason = NULL,
+           updated_at = now()
+     WHERE org_id = ${orgId}
+       AND auto_topup_suspended_at IS NOT NULL
+       AND NOT (COALESCE(auto_topup_suspended_reason, '') LIKE 'admin:%'
+                OR COALESCE(auto_topup_suspended_reason, '') LIKE 'dispute:%')
+  `);
+  const rows = await db.execute(sql`
+    SELECT auto_topup_suspended_reason AS reason FROM credit_accounts
+     WHERE org_id = ${orgId} AND auto_topup_suspended_at IS NOT NULL
+  `) as any[];
+  return !(rows.length && isAutoTopupHold(rows[0].reason));
+}
+
+/**
+ * The operator's resume: clears any suspension, a HOLD included. Only the admin
+ * route (POST /internal/admin/orgs/:id/auto-topup/resume) calls this.
+ */
+export async function liftAutoTopupHold(orgId: string): Promise<void> {
   await db.execute(sql`
     UPDATE credit_accounts
        SET auto_topup_suspended_at = NULL,

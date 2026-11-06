@@ -3628,6 +3628,8 @@ export const topupAttempts = pgTable('topup_attempts', {
   // 'pending' → 'processing' → 'succeeded' | 'failed' | 'requires_action' | 'canceled'
   // Terminal states are succeeded/failed/canceled. requires_action is terminal for
   // the SWEEP (only the customer can resolve SCA) but recoverable by the customer.
+  // The legal moves are src/topupAttemptState.ts (ALLOWED_FROM); succeeded never
+  // moves, and failed/canceled move only to succeeded when Stripe took the money.
   state:                 text('state').notNull().default('pending'),
   // Decision inputs, frozen at claim time so the audit trail explains WHY we charged.
   triggerBalanceMicros:  bigint('trigger_balance_micros', { mode: 'number' }).notNull(),
