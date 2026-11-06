@@ -170,7 +170,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // residential proxy regardless of payment (residentialGrants.ts); a number there
 // would read as absent, so the operator who typed {"residentialProxy": 1} would
 // see the org still refused with no feedback.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy']);
+// cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -200,6 +201,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'scratchDisk',
   // PTXP (the Platinum Experience) for one org: flags.ptxp_enabled, ptxpEnabled().
   'ptxp',
+  // The `cell` runtime and Workers for one org: flags.cell_runtime_enabled, cellRuntimeEnabled().
+  'cell',
   // The residential proxy for one org before it has paid, or never: residentialProxyPaidFor().
   'residentialProxy',
 ]);
@@ -867,7 +870,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
   // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
-  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
+  'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
   // does today -- no outbox row, no extra statement, no added failure mode.
@@ -1206,7 +1209,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
   'vol.gc.block_sweep_paused': { type: 'boolean', default: false, category: 'volumes', description: 'Pause the volume block sweep (vol/gc.ts), read live. A running sweep stops at its next progress check with its finished shards saved and its lease released; no new run starts until this is false. The sweep only deletes unreferenced objects, so a pause only delays reclamation and the unique bytes on volume bills. Prod 2026-10-30: the sweep held ~1.9 GB of S3 listing buffers in the control plane while it degraded.' },
   'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
-  'vol.gc.platform_sweep':    { type: 'string', default: 'off', category: 'volumes', validate: validatePlatformSweepMode, description: 'The _platform block sweep (vol/platformSweep.ts): the shared blocks, map segments and index pages of the root-volume seeds and the empty images, which no org sweep lists. off (default) = never runs. dry_run = walks every retained commit of every volume of every org, every seed and every empty image, and logs and records (region_state vol.gc.platform_sweep) what it would quarantine, deleting nothing. on = quarantines what nothing names to _platform/trash/ as an org sweep does (older than the trash window and the oldest active intent, copied, then the original deleted only if its LastModified did not move), at most vol.gc.platform_sweep_max_quarantine objects a run, restores trash a live commit names again, and deletes trash a window old. Runs every vol.gc.platform_sweep_days under the block sweep lease; a change of mode or cap makes it due at once. Turn on only after the hosts carry the _platform/trash read fallback (host-agent volimg getObject). Any mode but off walks every org and spills one 36-byte record per reachable sha to the local temp dir: prod EU 2026-11-06 passed the 13 GB free on the CP root disk and aborted at ENOSPC, and the walk reads every org\'s commits from the database. The spill now stops at PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES, but a run that stops there has reclaimed nothing, so give the sweep a disk that holds the walk first.' },
+  'vol.gc.platform_sweep':    { type: 'string', default: 'off', category: 'volumes', validate: validatePlatformSweepMode, description: 'The _platform block sweep (vol/platformSweep.ts): the shared blocks, map segments and index pages of the root-volume seeds and the empty images, which no org sweep lists. off (default) = never runs. dry_run = walks every retained commit of every volume of every org, every seed and every empty image, and logs and records (region_state vol.gc.platform_sweep) what it would quarantine, deleting nothing. on = quarantines what nothing names to _platform/trash/ as an org sweep does (older than the trash window and the oldest active intent, copied, then the original deleted only if its LastModified did not move), at most vol.gc.platform_sweep_max_quarantine objects a run, restores trash a live commit names again, and deletes trash a window old. Runs every vol.gc.platform_sweep_days under the block sweep lease; a change of mode or cap makes it due at once. Turn on only after the hosts carry the _platform/trash read fallback (host-agent volimg getObject). Any mode but off walks every org and spills one 20-byte record per reachable sha (36 for a chunked block) to the local disk with the most free space of $STATE_DIRECTORY (/var/lib/platinum) and TMPDIR: prod EU 2026-11-06 passed the 13 GB free on the CP root disk and aborted at ENOSPC, and the walk reads every org\'s commits from the database. The spill now stops at PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES, but a run that stops there has reclaimed nothing, so give the sweep a disk that holds the walk first.' },
   'vol.gc.platform_sweep_days': { type: 'number', default: 7, min: 1, max: 90, category: 'volumes', description: 'Days between runs of the _platform block sweep (vol.gc.platform_sweep). Each run walks every volume of every org (most from the reach records the org sweeps keep), so it runs less often than they do.' },
   'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'The most _platform objects one run of the _platform block sweep quarantines while vol.gc.platform_sweep is on (0 = no cap). The rest wait for the next run. For a capped first apply; set 0 once a capped run has been checked.' },
   'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'When root-volume seeds (vol/rootVolume.ts) are built and retired. eager (default) = as before: while flags.vol_root_volume_enabled is on, every template build prebuilds seeds at its default disk size and PT_ROOT_SEED_SIZES_GB, and a seed is retired only when its template is gone, failed or rebuilt. lazy = a template build prebuilds only the sizes root volumes were made at from that template within vol.root_seed_idle_days (none for a template nobody boots a root volume from: its first create builds the seed and waits up to a minute for it), and a seed no create used within vol.root_seed_idle_days is retired too. A retired seed serves no new create at once, and keeps its image.json and index.bin for a trash window before they go (also while vol.gc.platform_sweep is not off). Volumes made from a seed never depend on the seed\'s files: their commits hold copies, and the _platform sweep keeps every block they name.' },
@@ -2288,6 +2291,27 @@ export function ptxpEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.PTXP);
+}
+
+/**
+ * The `cell` runtime and Workers for an org: its explicit `cell` override, else
+ * flags.cell_runtime_enabled (default off). `true` enables one org while the
+ * flag is off; `false` disables one org while it is on. No admin bypass, like
+ * the create refusal this replaces. celld is not safe for hostile multi-tenant
+ * use (runtimes.ts), so every surface asks this one question: create, /v1/workers,
+ * worker storage, GET /v1/runtimes, the template list and the dashboard.
+ *
+ * Off stops new cells and hides Workers. It does not stop a cell that is already
+ * running, and nothing in an org's Worker folder is deleted.
+ */
+export function cellRuntimeEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { cell?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.cell; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CELL_RUNTIME);
 }
 
 /** A scratch disk's size bounds, GiB (docs/internal/ptxp-v2.md §3). */

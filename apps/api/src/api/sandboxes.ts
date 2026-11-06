@@ -85,7 +85,7 @@ import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } 
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -3745,8 +3745,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //
     // Admins are NOT exempt: the point is that the runtime has not been
     // validated on a real host, and that is as true for an admin's sandbox as
-    // for anyone's.
-    if (storageIsHostManaged(runtime) && !cfgBool(K.CELL_RUNTIME)) {
+    // for anyone's. One org can be switched on or off (cellRuntimeEnabled).
+    if (storageIsHostManaged(runtime) && !cellRuntimeEnabled(auth.orgId)) {
       return c.json({
         error: `runtime '${runtime}' is not enabled in this environment`,
         code: 'runtime_not_enabled',

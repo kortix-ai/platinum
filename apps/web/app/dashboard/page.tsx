@@ -2038,11 +2038,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // is purely presentational.) The whole section only renders when
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
-    // Workers: what a cell boots from. Gated on flags.cell_runtime_enabled
-    // (me.features.cellRuntimeEnabled) — the same flag POST /v1/sandboxes
-    // refuses a runtime:cell create with. It used to render unconditionally, so
-    // a deployment with the runtime off still advertised the tab and every
-    // create behind it answered 501 runtime_not_enabled.
+    // Workers: what a cell boots from. Granted per org
+    // (me.features.cellRuntimeEnabled) — the same predicate POST /v1/sandboxes
+    // refuses a runtime:cell create with and /v1/workers answers 404 behind.
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
@@ -10087,15 +10085,15 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    // Flag-gated (flags.cell_runtime_enabled). A deep-link #workers while the
-    // runtime is off bounces to sandboxes, mirroring the apps
+    // Granted per org. A deep-link #workers while the runtime is off for this
+    // org bounces to sandboxes, mirroring the apps
     // guards — and the same pre-probe `!me` guard, so a refresh on #workers
     // does not bounce just because the flag reads false while `me` is null.
     if (!me) {
       body = null;
     } else if (!me.features?.cellRuntimeEnabled) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
-      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'The cell runtime is not enabled for this deployment.');
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Workers are not enabled for this org.');
     } else {
       // The Sandboxes list's own primitives, handed over so the two lists cannot
       // drift apart: search box, skeleton rows + remembered row count, the badge

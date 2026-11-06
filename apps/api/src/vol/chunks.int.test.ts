@@ -390,7 +390,7 @@ dbTest('a claim and a report run on the catalog client, not the request pool', a
 });
 
 dbTest('with every catalog connection busy: requests are unaffected, a claim answers in its time, and what it would have done is left undone', async () => {
-  const { claimChunks, catalogBudgetLeft, resetCatalogBudgets } = await import('./chunks');
+  const { claimChunks, catalogBudgetLeft, resetCatalogBudgets, CATALOG_WAIT_MS } = await import('./chunks');
   const { catalogDb } = await import('./catalogDb');
   const { CATALOG_DB_MAX } = await import('../db/poolSize');
   const { db } = await import('../db/client');
@@ -412,8 +412,11 @@ dbTest('with every catalog connection busy: requests are unaffected, a claim ans
 
   const upload = 'queued-past-its-time';
   const s = sha('queued');
+  const t1 = Date.now();
   const answers = await claimChunks(orgId, upload, [{ sha: s, raw: 100 }], [pack]);
-  expect(Date.now() - t0).toBeLessThan(5_000);
+  // It waits CATALOG_WAIT_MS for a connection, not its whole call time (4 s).
+  expect(Date.now() - t1).toBeGreaterThanOrEqual(CATALOG_WAIT_MS - 5);
+  expect(Date.now() - t1).toBeLessThan(CATALOG_WAIT_MS + 700);
   expect(answers).toEqual([]); // out of time: every chunk is the writer's to store
   expect(catalogBudgetLeft(upload)).toBeGreaterThan(0); // not this upload's fault
 

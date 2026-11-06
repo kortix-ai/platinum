@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
-import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMergeJobs, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
 import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
@@ -21,10 +21,10 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
-import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -284,6 +284,37 @@ async function replicaReportMount(hostId: string, replicaId: string, b: z.infer<
   return ok({});
 }
 
+/**
+ * What became of a failed merge job marked superseded, for the host that
+ * follows it. superseded_at is set for two different things:
+ *  - a resubmission: the mount committed the same changes again on the
+ *    failed commit's base (commits.ts, contract section 18). The host is
+ *    told the commit (and its job, '' when it landed at once) that carries
+ *    them, and follows that: a resubmission whose answer it lost is still
+ *    on the host's list as the failed job, and dropping it there would
+ *    leave the new job, if it too parks, with nobody to resubmit it.
+ *  - a give-up: an operator abandoned it (abandonFailedMergeJob), the
+ *    fast-acked blocks it needed were lost (fastack.ts), or its volume was
+ *    deleted (gc.ts). Never retried: jobGivenUp, and the host drops it.
+ * Anything else is answered as a plain failed job (the host resubmits it).
+ */
+async function supersededJobAnswer(job: typeof volumeMergeJobs.$inferSelect, side: { id: string; mountId: string | null; baseId: string | null } | null): Promise<Record<string, unknown>> {
+  if (side?.mountId && side.baseId) {
+    // Commit ids are ULIDs: the resubmission was made after the side commit.
+    const [next] = await db.execute(sql`
+      SELECT c.id, c.image_sha, j.id AS job_id FROM volume_commits c
+        LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id
+       WHERE c.volume_id = ${job.volumeId} AND c.mount_id = ${side.mountId} AND c.base_id = ${side.baseId} AND c.id > ${side.id}
+       ORDER BY c.id ASC LIMIT 1`) as any[];
+    if (next) return { jobSupersededBy: { jobId: next.job_id ?? '', commitId: next.id, imageSha: next.image_sha ?? '' } };
+  }
+  const err = job.error ?? '';
+  if (err.includes('; abandoned: ') || err.startsWith('fast-acked blocks lost')) return { jobGivenUp: true };
+  const [vol] = await db.select({ deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, job.volumeId)).limit(1);
+  if (!vol || vol.deletedAt) return { jobGivenUp: true };
+  return {};
+}
+
 /** hostMountHead for a replica: a whole-volume writer at the head, never pinned. */
 async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
   const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -303,6 +334,7 @@ async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob
     else {
       out.jobState = st.state;
       if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
+      if (st.state === 'failed' && st.job.supersededAt) Object.assign(out, await supersededJobAnswer(st.job, side));
       if (st.state === 'done') {
         const done = await commitById(st.job.sideCommitId);
         const { overwritten, skipped } = splitOverwritten(done?.overwritten);
@@ -312,7 +344,7 @@ async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob
     }
   }
   if (q.settled === '1' || q.settled === 'true') {
-    const settled = await waitUntil(headKey(r.volumeId), waitMs, async () => ((await mountMergePending(replicaId)) ? null : true));
+    const settled = await waitUntil(headKey(r.volumeId), waitMs, async () => ((await mountMergePending(r.volumeId, replicaId)) ? null : true));
     if (!settled) out.unsettled = true;
   }
   const [vol] = await db.select().from(volumes).where(eq(volumes.id, r.volumeId)).limit(1);
@@ -836,7 +868,9 @@ const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCK
 export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = BlocksFlushedBody.parse(raw);
-    return ok({ deleted: await blocksFlushed(hostId, b.shas, b.commitId ?? null) });
+    // A report that names no commit does not say which org's copy it stored:
+    // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId) : await blocksFlushedUnscoped(hostId, b.shas) });
   } catch (e) { return fail(e); }
 }
 
@@ -879,10 +913,15 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
       .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
+  // A conversion of the volume running on this host writes its recipes
+  // through the catalog while the volume is still format 1 (chunks.ts
+  // convertingSql): let in, asked only when the answer would be a refusal.
+  let converting: boolean | null = null;
+  const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
   if (vol.gw !== hostId) {
-    if (!m && !(await hostHasReplica(hostId, volumeId))) return deny('this host neither mounts that volume nor is its gateway');
+    if (!m && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
   }
-  if (Number(vol.format ?? 1) < 2) return formatOne;
+  if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
   return { orgId: vol.orgId };
 }
@@ -958,11 +997,16 @@ export async function hostChunksStored(hostId: string, raw: unknown): Promise<Ho
  * mounts). With `afterJob`, first long-polls until that merge job leaves
  * pending and returns its outcome as a HostCommitResult.
  */
-/** A merge of this mount's own commits that has not landed on head yet. */
-async function mountMergePending(mountId: string): Promise<boolean> {
+/**
+ * A merge of this mount's own commits that has not landed on head yet.
+ * Scoped to the volume so it rides volume_merge_jobs_volume_pending_idx
+ * instead of walking every open merge job in the fleet (it is polled per
+ * long-poll tick).
+ */
+export async function mountMergePending(volumeId: string, mountId: string): Promise<boolean> {
   const rows = await db.execute(sql`
     SELECT 1 FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
-     WHERE c.mount_id = ${mountId} AND j.state IN ('pending', 'running') LIMIT 1
+     WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id = ${mountId} LIMIT 1
   `) as any[];
   return rows.length > 0;
 }
@@ -1013,6 +1057,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
         // A parked job: vold treats the epoch as not on the head, reports the
         // mount unflushed, and resubmits it (contract section 17).
         if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
+        if (st.state === 'failed' && st.job.supersededAt) Object.assign(out, await supersededJobAnswer(st.job, side));
         if (st.state === 'done') {
           const side = await commitById(st.job.sideCommitId);
           const { overwritten, skipped } = splitOverwritten(side?.overwritten);
@@ -1027,7 +1072,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       // as deleted by head. Wait for the mount's own merges to land.
       // null keeps waiting: waitUntil returns any other value at once, so a
       // bare `false` for "still pending" ended the wait on its first read.
-      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true), HOST_HEAD_BACKSTOP_MS);
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(row.v.id, mountId)) ? null : true), HOST_HEAD_BACKSTOP_MS);
       if (!settled) out.unsettled = true;
     }
     if (row.m.pinnedCommitId) {

@@ -2425,30 +2425,45 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		bjob = m.behindJobFor(st, e, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, behind, idx.Files)
 		idx.Files = nil
 	}
+	// submitSent: this try sent SubmitCommit, so the control plane may hold
+	// its pending rows whatever the answer was.
+	submitSent := false
 	if shas, nodes, node := faSet.list(); len(shas) > 0 {
 		var err error
+		var key string
 		if bjob != nil {
-			err = m.d.recordBehind(bjob, shas)
+			err = m.d.recordBehind(bjob, shas) // a failure leaves no files
 		} else {
-			err = m.d.recordFastAck(e.commitID, org, shas)
+			key, err = m.d.recordFastAck(e.commitID, org, shas)
 		}
 		if err != nil {
 			log.Printf("[vold] %s commit %s: fast-ack marker: %v; storing its %d blocks in S3 first", m.key(), e.commitID, err, len(shas))
-			if bjob != nil {
-				m.d.dropBehindFiles(e.commitID)
-			}
 			if err := m.d.putPendingNow(ctx, org, shas); err != nil {
 				return failIntent(err)
 			}
 		} else {
 			req.PendingBlocks, req.PendingNodes, req.L2Node = shas, nodes, node
 			// The PUTs (or the chunk write) start once SubmitCommit has
-			// answered (or this commit gave up), never before the control
-			// plane recorded the rows.
+			// answered (or this commit gave up after sending it), never
+			// before the control plane recorded the rows. A try that never
+			// sent it has no rows there: its pins and files go, and the
+			// next try records its own.
 			if bjob != nil {
-				defer m.d.trackBehind(bjob, shas)
+				defer func() {
+					if submitSent {
+						m.d.trackBehind(bjob, shas)
+					} else {
+						m.d.abandonBehind(bjob, shas)
+					}
+				}()
 			} else {
-				defer m.d.trackFastAck(e.commitID, org, shas)
+				defer func() {
+					if submitSent {
+						m.d.trackFastAck(key, e.commitID, org, shas)
+					} else {
+						m.d.abandonFastAck(key, org, shas)
+					}
+				}()
 			}
 		}
 	}
@@ -2514,6 +2529,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		return fail(fmt.Errorf("submit commit: %w", context.Cause(ctx)))
 	}
 	intent.submitting.Store(true)
+	submitSent = true
 	resp, err := cp.SubmitCommit(ctx, req)
 	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {
 		var serr error
@@ -3247,6 +3263,122 @@ func (m *Mount) pendingJobs() []pendingJob {
 	return append([]pendingJob(nil), m.st.PendingJobs...)
 }
 
+// jobsSweepEvery spaces sweepJobs: one head read per queued job.
+var jobsSweepEvery = time.Minute
+
+// sweepJobs drops every queued side commit the control plane no longer
+// holds pending: merged, unknown to it (or not this mount's), or given up.
+// settleJobs stops at the oldest job still pending or parked, and every job
+// behind it stayed listed, however long ago it landed: a closed mount kept
+// its state and reported tens of merges outstanding that were all done.
+// Nothing is resubmitted here, so a parked job is still followed in order
+// by settleJobs, and it alone keeps the mount unsettled. Callers hold
+// commitMu.
+func (m *Mount) sweepJobs(ctx context.Context) int {
+	cp := m.d.cfg.CP
+	if cp == nil {
+		return 0
+	}
+	n := 0
+	for _, j := range m.pendingJobs() {
+		if m.d.handoff.Load() || m.stopping() {
+			return n
+		}
+		hr, err := cp.AwaitHead(ctx, m.st.MountID, j.JobID, 0)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return n
+		case err != nil:
+			// Not known (yet): a job only just queued may not be readable
+			// where this read landed. Only an older one is taken as gone.
+			if st := httpStatus(err); (st == 404 || st == 403) && jobOlderThan(j.JobID, jobUnknownAfter) {
+				m.dropJob(j.JobID)
+				n++
+			}
+		case hr.JobState == "done":
+			m.dropJob(j.JobID)
+			n++
+		case hr.JobState == "failed" && hr.JobGivenUp:
+			why := hr.JobError
+			if why == "" {
+				why = "merge failed"
+			}
+			_ = m.abandonJobQuietly(j, why+"; the control plane gave the merge up")
+			n++
+		case hr.JobState == "failed" && hr.JobSupersededBy != nil:
+			m.adoptResubmission(j, *hr.JobSupersededBy)
+			n++
+		}
+	}
+	return n
+}
+
+// jobUnknownAfter is how old a job must be before sweepJobs takes the
+// control plane not knowing it as the job being gone.
+const jobUnknownAfter = time.Minute
+
+// jobOlderThan reports whether job id (prefix_<ulid>) was minted more than
+// d ago. An id whose time cannot be read is not.
+func jobOlderThan(id string, d time.Duration) bool {
+	_, u, ok := strings.Cut(id, "_")
+	if !ok || len(u) != 26 {
+		return false
+	}
+	var ms uint64
+	for _, ch := range strings.ToUpper(u[:10]) {
+		i := strings.IndexRune(crockford, ch)
+		if i < 0 {
+			return false
+		}
+		ms = ms<<5 | uint64(i)
+	}
+	return time.Since(time.UnixMilli(int64(ms))) > d
+}
+
+// stopping reports whether the commit loop was told to stop.
+func (m *Mount) stopping() bool {
+	select {
+	case <-m.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// adoptResubmission takes up a resubmission of failed that the mount made
+// but never heard the answer to (the control plane says by carries its
+// changes): by's job replaces failed's, and when the mount's base is still
+// the image it resubmitted, by is its base, as resubmit records it.
+func (m *Mount) adoptResubmission(failed pendingJob, by SupersededBy) {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	kept := m.st.PendingJobs[:0]
+	have := false
+	for _, j := range m.st.PendingJobs {
+		if j.JobID == by.JobID {
+			have = true
+		}
+		if j.JobID != failed.JobID {
+			kept = append(kept, j)
+		}
+	}
+	m.st.PendingJobs = kept
+	if by.ImageSha != "" && by.ImageSha == m.st.BaseRef.ImageSha && m.st.BaseRef.SubPath == "" && holdsCommit(by.CommitID, m.st.BaseRef.CommitID) {
+		m.st.BaseCommitID = by.CommitID
+		m.st.BaseRef.CommitID = by.CommitID
+		m.st.LastCommitID = by.CommitID
+	}
+	if by.JobID != "" && !have {
+		origin := failed.Origin
+		if origin == "" {
+			origin = failed.CommitID
+		}
+		m.st.PendingJobs = append([]pendingJob{{JobID: by.JobID, CommitID: by.CommitID, BaseID: failed.BaseID, Resubmits: failed.Resubmits + 1, Origin: origin}}, m.st.PendingJobs...)
+	}
+	_ = m.saveStateLocked()
+	log.Printf("[vold] %s merge job %s was resubmitted as %s (job %q); following that", m.key(), failed.JobID, by.CommitID, by.JobID)
+}
+
 func (m *Mount) dropJob(jobID string) {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
@@ -3338,6 +3470,23 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 			why := hr.JobError
 			if why == "" {
 				why = "merge failed"
+			}
+			if hr.JobGivenUp {
+				// Given up on the control plane: a resubmission would land
+				// what an operator abandoned (or blocks that are gone).
+				_ = m.abandonJobQuietly(j, why+"; the control plane gave the merge up")
+				continue
+			}
+			if by := hr.JobSupersededBy; by != nil {
+				// Already resubmitted (the answer was lost): follow that.
+				m.adoptResubmission(j, *by)
+				if mine != nil && by.JobID != "" {
+					mine[by.JobID] = true
+				}
+				if res.MergeJobID == j.JobID {
+					res.MergeJobID = by.JobID
+				}
+				continue
 			}
 			if mine != nil {
 				// A waiter outside commitMu: resubmit under it, unless the
@@ -3989,6 +4138,30 @@ func (m *Mount) loop() {
 		return 5 * time.Second
 	}
 	minInterval := func() time.Duration { return time.Duration(max(m.st.Policy.MinIntervalMs, 0)) * time.Millisecond }
+	// followJobs follows the queued side commits: oldest first, resubmitting
+	// a parked one (settleJobs), then, for a closed mount and at most every
+	// jobsSweepEvery while one of them holds the rest up, every later one too
+	// (sweepJobs). Not for an open one: a sync's merge wait follows its own
+	// jobs and takes each one's result as it lands.
+	var sweepAt time.Time
+	followJobs := func(now time.Time) {
+		if len(m.pendingJobs()) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
+		defer cancel()
+		m.commitMu.Lock()
+		defer m.commitMu.Unlock()
+		if _, err := m.settleJobs(ctx, CommitResult{}, false); err != nil {
+			log.Printf("[vold] %s queued side commits: %v", m.key(), err)
+		}
+		if m.closed.Load() && len(m.pendingJobs()) > 1 && now.After(sweepAt) {
+			sweepAt = now.Add(jobsSweepEvery)
+			if n := m.sweepJobs(ctx); n > 0 {
+				log.Printf("[vold] %s: %d queued side commit(s) behind an unsettled one had landed or were given up; no longer followed", m.key(), n)
+			}
+		}
+	}
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	var flushWake <-chan time.Time
@@ -4108,6 +4281,14 @@ func (m *Mount) loop() {
 			}
 			continue
 		}
+		if m.closed.Load() && now.After(jobsAt) {
+			// A closed mount is retired only once its side commits are on
+			// head (settled, above): they are followed here, whatever else
+			// the loop does, or a commit due on every pass would keep the
+			// mount, and its count of queued merges, on the host for good.
+			jobsAt = now.Add(10 * time.Second)
+			followJobs(now)
+		}
 		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
 			// A drive-log mount's flush gap follows its merges
 			// (driveLogFlushGap): its oldest one is followed as it lands.
@@ -4187,15 +4368,7 @@ func (m *Mount) loop() {
 				// A side commit the control plane parked is resubmitted here
 				// even when nobody waits for it.
 				jobsAt = now.Add(10 * time.Second)
-				if len(m.pendingJobs()) > 0 {
-					ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
-					m.commitMu.Lock()
-					if _, err := m.settleJobs(ctx, CommitResult{}, false); err != nil {
-						log.Printf("[vold] %s queued side commits: %v", m.key(), err)
-					}
-					m.commitMu.Unlock()
-					cancel()
-				}
+				followJobs(now)
 			}
 			continue
 		}

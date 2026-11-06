@@ -213,8 +213,14 @@ type Daemon struct {
 
 	// Fast-acked commits whose blocks still wait for S3, and the flushed
 	// blocks not yet reported (fastack.go).
-	faMu      sync.Mutex
-	fa        map[string]*faCommit
+	faMu sync.Mutex
+	fa   map[string]*faCommit // by marker key
+	// markerKeys are the marker keys in use in this process (markerKey):
+	// each try of a commit that records a marker gets its own.
+	markerMu   sync.Mutex
+	markerKeys map[string]bool
+	// faPinsOn: keepFastAckPinned runs (startFastAckPins).
+	faPinsOn  atomic.Bool
 	flushedMu sync.Mutex
 	flushed   []flushedBlock
 	// behindS: format 2 commits acknowledged before their chunk write, and

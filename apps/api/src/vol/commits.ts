@@ -1428,27 +1428,47 @@ function statNum(stats: unknown, k: string): number {
  */
 export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[]): Promise<Map<string, OwnCommits>> {
   const out = new Map<string, OwnCommits>();
+  const asked: Array<{ side: CommitRecord; origin: string; upper: string }> = [];
   for (const side of sides) {
     const origin = resubmitOf(side.stats);
     if (!origin || !side.mountId || origin === side.id) continue;
-    const [o] = await tx.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, mountId: volumeCommits.mountId,
-      createdAt: volumeCommits.createdAt }).from(volumeCommits).where(eq(volumeCommits.id, origin)).limit(1);
-    const res: OwnCommits = { ids: [], dirtyBlocks: statNum(side.stats, 'dirty_blocks'), changedPaths: statNum(side.stats, 'changed_paths') };
-    out.set(side.id, res);
-    // An origin that is no commit of this mount on this volume names nothing:
-    // the side is judged on its own vid alone (and fails if it has none).
-    if (!o || o.volumeId !== volumeId || o.mountId !== side.mountId) continue;
-    const rows = await tx.execute(sql`
-      SELECT c.id, c.stats FROM volume_commits c
-       WHERE c.volume_id = ${volumeId} AND c.mount_id = ${side.mountId} AND c.id <> ${side.id}
-         AND c.created_at >= ${new Date(o.createdAt).toISOString()}::timestamptz
-         AND c.created_at < ${new Date(new Date(side.createdAt).getTime() + 1).toISOString()}::timestamptz
-         AND NOT c.on_head
-         AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done')
-       ORDER BY (c.id = ${origin}) DESC, c.created_at, c.id
-       LIMIT ${MAX_OWN_COMMITS + 1}`) as Array<{ id: string; stats: unknown }>;
-    if (rows.length > MAX_OWN_COMMITS) { res.overflow = true; continue; }
-    for (const r of rows) {
+    out.set(side.id, { ids: [], dirtyBlocks: statNum(side.stats, 'dirty_blocks'), changedPaths: statNum(side.stats, 'changed_paths') });
+    asked.push({ side, origin, upper: new Date(new Date(side.createdAt).getTime() + 1).toISOString() });
+  }
+  if (!asked.length) return out;
+  // Every resubmission in ONE statement: dispatch reads this under the
+  // volume's lock, where a round trip per side held the volume's writers up.
+  // An origin that is no commit of this mount on this volume joins nothing:
+  // the side is judged on its own vid alone (and fails if it has none). The
+  // lower bound is the origin's time at millisecond precision, as it was read
+  // in JS before.
+  const list = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
+  const rows = await tx.execute(sql`
+    SELECT x.side_id, c.id, c.stats
+      FROM unnest(${list(asked.map((a) => a.side.id))}, ${list(asked.map((a) => a.origin))},
+                  ${list(asked.map((a) => a.side.mountId!))}, ${list(asked.map((a) => a.upper))}::timestamptz[])
+           WITH ORDINALITY AS x(side_id, origin, mount_id, upper, ord)
+      JOIN volume_commits o ON o.id = x.origin AND o.volume_id = ${volumeId} AND o.mount_id = x.mount_id
+     CROSS JOIN LATERAL (
+       SELECT c.id, c.stats, c.created_at FROM volume_commits c
+        WHERE c.volume_id = ${volumeId} AND c.mount_id = x.mount_id AND c.id <> x.side_id
+          AND c.created_at >= date_trunc('milliseconds', o.created_at)
+          AND c.created_at < x.upper
+          AND NOT c.on_head
+          AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done')
+        ORDER BY (c.id = x.origin) DESC, c.created_at, c.id
+        LIMIT ${MAX_OWN_COMMITS + 1}) c
+     ORDER BY x.ord, (c.id = x.origin) DESC, c.created_at, c.id`) as Array<{ side_id: string; id: string; stats: unknown }>;
+  const bySide = new Map<string, Array<{ id: string; stats: unknown }>>();
+  for (const r of rows) {
+    const l = bySide.get(r.side_id);
+    if (l) l.push(r); else bySide.set(r.side_id, [r]);
+  }
+  for (const { side, origin } of asked) {
+    const res = out.get(side.id)!;
+    const mine = bySide.get(side.id) ?? [];
+    if (mine.length > MAX_OWN_COMMITS) { res.overflow = true; continue; }
+    for (const r of mine) {
       res.ids.push(r.id);
       res.dirtyBlocks += statNum(r.stats, 'dirty_blocks');
       res.changedPaths += statNum(r.stats, 'changed_paths');

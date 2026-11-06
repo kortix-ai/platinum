@@ -1,6 +1,7 @@
 package regionalcache
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -61,8 +62,11 @@ type Server struct {
 	volWriteLimit int64
 	putSlotWait   time.Duration
 	putMu         sync.Mutex
-	putPending    map[string]struct{}
-	serveData     atomic.Bool
+	putPending    map[string]*putFlight
+	// pinWaiters is the pinned PUTs waiting on another write of their block
+	// (under putMu), at most dataLimit: they hold no admission slot.
+	pinWaiters int64
+	serveData  atomic.Bool
 	// localRefusal is a node-side reason to refuse serving that OUTRANKS the
 	// control plane's serve_data. SetServeData is called on every heartbeat,
 	// so a one-shot SetServeData(false) at boot survives about five seconds
@@ -215,7 +219,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		volWriteSlots:  make(chan struct{}, max(1, writeAdmission/2)),
 		volWriteLimit:  int64(max(1, writeAdmission/2)),
 		putSlotWait:    cfg.PutSlotWait,
-		putPending:     make(map[string]struct{}),
+		putPending:     make(map[string]*putFlight),
 	}
 	s.serveData.Store(true)
 	return s, nil
@@ -330,6 +334,94 @@ func (s *Server) unauthorized(w http.ResponseWriter) {
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
 }
 
+// admission is the admission slots one data-plane request holds. Only the
+// request's own goroutine uses it.
+type admission struct {
+	s                     *Server
+	write, volWrite, data bool
+}
+
+type admissionKey struct{}
+
+// admissionFrom is the request's admission (nil outside requireDataAuth).
+func admissionFrom(ctx context.Context) *admission {
+	a, _ := ctx.Value(admissionKey{}).(*admission)
+	return a
+}
+
+func (a *admission) takeWrite() bool {
+	s := a.s
+	select {
+	case s.writeSlots <- struct{}{}:
+		active := s.activeWrites.Add(1)
+		for peak := s.peakWrites.Load(); active > peak && !s.peakWrites.CompareAndSwap(peak, active); peak = s.peakWrites.Load() {
+		}
+		a.write = true
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *admission) takeVolWrite() bool {
+	select {
+	case a.s.volWriteSlots <- struct{}{}:
+		a.volWrite = true
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *admission) takeData() bool {
+	s := a.s
+	select {
+	case s.dataSlots <- struct{}{}:
+		active := s.activeData.Add(1)
+		for peak := s.peakData.Load(); active > peak && !s.peakData.CompareAndSwap(peak, active); peak = s.peakData.Load() {
+		}
+		a.data = true
+		return true
+	default:
+		return false
+	}
+}
+
+// release hands back every slot held. Safe to call again, and on nil.
+func (a *admission) release() {
+	if a == nil {
+		return
+	}
+	s := a.s
+	if a.volWrite {
+		<-s.volWriteSlots
+		a.volWrite = false
+	}
+	if a.write {
+		s.activeWrites.Add(-1)
+		<-s.writeSlots
+		a.write = false
+	}
+	if a.data {
+		s.activeData.Add(-1)
+		<-s.dataSlots
+		a.data = false
+	}
+}
+
+// retakePut takes a PUT's slots again after release, without waiting: on
+// false it holds none. True on nil (nothing was held).
+func (a *admission) retakePut(vol bool) bool {
+	if a == nil {
+		return true
+	}
+	if a.takeWrite() && (!vol || a.takeVolWrite()) && a.takeData() {
+		return true
+	}
+	a.release()
+	return false
+}
+
 func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// A write takes its share of the data plane BEFORE the outer data slot,
@@ -347,54 +439,37 @@ func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
 		// Retry-After the client already knows how to honour — but under its own
 		// counter, because "the write plane is full" and "the whole node is full"
 		// call for completely different operator responses.
+		// The slots are held in an admission the handler can hand back while
+		// it waits on another request (a coalesced pinned PUT), released at
+		// the latest when the request ends.
+		adm := &admission{s: s}
+		defer adm.release()
 		if r.Method == http.MethodPut {
-			select {
-			case s.writeSlots <- struct{}{}:
-				active := s.activeWrites.Add(1)
-				for peak := s.peakWrites.Load(); active > peak && !s.peakWrites.CompareAndSwap(peak, active); peak = s.peakWrites.Load() {
-				}
-				defer func() {
-					s.activeWrites.Add(-1)
-					<-s.writeSlots
-				}()
-			default:
+			if !adm.takeWrite() {
 				s.rejectPut(&s.rejectedPutAdmission)
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "too many concurrent cache writes", http.StatusServiceUnavailable)
 				return
 			}
-			if isVolClass(r) {
-				select {
-				case s.volWriteSlots <- struct{}{}:
-					defer func() { <-s.volWriteSlots }()
-				default:
-					s.rejectPut(&s.rejectedVolPuts)
-					w.Header().Set("Retry-After", "1")
-					http.Error(w, "too many concurrent volume cache writes", http.StatusServiceUnavailable)
-					return
-				}
+			if isVolClass(r) && !adm.takeVolWrite() {
+				s.rejectPut(&s.rejectedVolPuts)
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "too many concurrent volume cache writes", http.StatusServiceUnavailable)
+				return
 			}
 		}
 		// Bound the whole authenticated data plane before parsing or verifying
 		// attacker-controlled grants. Per-method limits below protect file and
 		// body resources; this outer cap protects CPU, TLS connections, and
 		// Ed25519 verification while health/readiness remain independent.
-		select {
-		case s.dataSlots <- struct{}{}:
-			active := s.activeData.Add(1)
-			for peak := s.peakData.Load(); active > peak && !s.peakData.CompareAndSwap(peak, active); peak = s.peakData.Load() {
-			}
-			defer func() {
-				s.activeData.Add(-1)
-				<-s.dataSlots
-			}()
-		default:
+		if !adm.takeData() {
 			s.rejected.Add(1)
 			s.rejectedData.Add(1)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "too many concurrent cache requests", http.StatusServiceUnavailable)
 			return
 		}
+		r = r.WithContext(context.WithValue(r.Context(), admissionKey{}, adm))
 		if !s.servingData() {
 			http.Error(w, "cache node disabled", http.StatusServiceUnavailable)
 			return
@@ -657,6 +732,19 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	ct.bytesServed.Add(uint64(n))
 }
 
+// putFlight is one PUT of a sha in progress; later PUTs of the sha coalesce
+// onto it. stored is set before done closes; waiters (under putMu) counts
+// the pinned PUTs waiting on it.
+type putFlight struct {
+	done    chan struct{}
+	stored  bool
+	waiters int
+}
+
+// maxPinWaitersPerPut bounds the pinned PUTs waiting on one in-flight write
+// of a block (a handful of hosts write one block at once).
+const maxPinWaitersPerPut = 16
+
 func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.puts.Add(1)
 	countVol(r, &s.volPuts, 1)
@@ -694,24 +782,97 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	// Coalesce identical fills before consuming a scarce verification/write
-	// worker. The active leader owns the body and publication; later requests
-	// are accepted as redundant asynchronous work and their bodies are closed
+	// worker. The active leader owns the body and publication; a later plain
+	// fill is accepted as redundant asynchronous work and its body is closed
 	// without verification. This keeps a same-SHA stampede from rejecting an
 	// unrelated hot object during a regional burst.
-	s.putMu.Lock()
-	if _, pending := s.putPending[sha]; pending {
+	//
+	// A pinned PUT is different: its writer acknowledges a commit on the
+	// answer, so it must never hear "accepted" for bytes that may not land.
+	// It waits for the leader and answers with the leader's real outcome;
+	// when the leader failed, it stores its own body (still unread) instead.
+	pinned := r.Header.Get(PinUntilHeader) != ""
+	var flight *putFlight
+	//
+	// While it waits it holds no admission slot: the volume write share is
+	// small, and followers of one shared block must not refuse every other
+	// volume write. The waiters are bounded instead, per block and in all;
+	// past that a follower is refused as a busy node would refuse it.
+	adm := admissionFrom(r.Context())
+	for coalesced, released := false, false; flight == nil; {
+		s.putMu.Lock()
+		leader, pending := s.putPending[sha]
+		if !pending {
+			f := &putFlight{done: make(chan struct{})}
+			s.putPending[sha] = f
+			s.putMu.Unlock()
+			// A follower whose leader failed leads now, once admitted again.
+			// Only it needs the slots: the others wait on it.
+			if released && !adm.retakePut(isVolClass(r)) {
+				s.putMu.Lock()
+				delete(s.putPending, sha)
+				s.putMu.Unlock()
+				close(f.done)
+				s.rejectPut(&s.rejectedVolPuts)
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "too many concurrent volume cache writes", http.StatusServiceUnavailable)
+				return
+			}
+			flight = f
+			break
+		}
+		if !coalesced {
+			coalesced = true
+			s.coalescedPuts.Add(1)
+		}
+		if !pinned {
+			s.putMu.Unlock()
+			_ = r.Body.Close()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if leader.waiters >= maxPinWaitersPerPut || s.pinWaiters >= s.dataLimit {
+			s.putMu.Unlock()
+			s.rejectPut(&s.rejectedVolPuts)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many writes of this block waiting", http.StatusServiceUnavailable)
+			return
+		}
+		leader.waiters++
+		s.pinWaiters++
+		// Handed back before a waiter is seen (it never blocks: the slots
+		// are held).
+		adm.release()
+		released = true
 		s.putMu.Unlock()
-		s.coalescedPuts.Add(1)
-		_ = r.Body.Close()
-		w.WriteHeader(http.StatusAccepted)
-		return
+		var cancelled bool
+		select {
+		case <-leader.done:
+		case <-r.Context().Done():
+			cancelled = true
+		}
+		s.putMu.Lock()
+		leader.waiters--
+		s.pinWaiters--
+		s.putMu.Unlock()
+		if cancelled {
+			s.clientAborts.Add(1)
+			http.Error(w, "client cancelled", http.StatusBadRequest)
+			return
+		}
+		if leader.stored {
+			_ = r.Body.Close()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// The leader failed: store this body instead, as the leader unless
+		// another got there.
 	}
-	s.putPending[sha] = struct{}{}
-	s.putMu.Unlock()
 	defer func() {
 		s.putMu.Lock()
 		delete(s.putPending, sha)
 		s.putMu.Unlock()
+		close(flight.done)
 	}()
 	if !s.acquirePutSlot(w, r) {
 		return
@@ -722,6 +883,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	}()
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
 	created, size, err := s.store.PutClass(r.Context(), sha, r.Body, chunkclass.Name(class))
+	flight.stored = err == nil
 	if err != nil {
 		if r.Context().Err() != nil {
 			// The body stopped arriving because the caller hung up. The status

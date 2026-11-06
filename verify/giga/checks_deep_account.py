@@ -1143,10 +1143,52 @@ def upload_worker(ctx, variant, manifest=None, key=None, name=WORKER):
     return call(ctx, "POST", f"/v1/workers/{name}/versions", data=body, headers={"Content-Type": ctype}, key=key)
 
 
+def workers_on(ctx, key=None):
+    """Workers are granted per org: features.cellRuntimeEnabled is the answer."""
+    code, me, _ = call(ctx, "GET", "/v1/auth/me", key=key)
+    expect(code, me, 200, "GET /v1/auth/me")
+    return (me.get("features") or {}).get("cellRuntimeEnabled") is True
+
+
+def require_workers(ctx):
+    if not workers_on(ctx):
+        raise Skip("workers: not enabled for this org")
+
+
+@check("workers.org_flag_contract", "workers")
+def workers_org_flag(ctx):
+    """One answer for one org, on or off: features.cellRuntimeEnabled, /v1/workers,
+    /v1/runtimes, the template list and a cell create all agree."""
+    on = workers_on(ctx)
+    code, b, _ = call(ctx, "GET", "/v1/workers")
+    rt = expect(*call(ctx, "GET", "/v1/runtimes")[:2], 200, "GET /v1/runtimes")
+    listed = any(r.get("key") == "cell" for r in rt.get("runtimes", []))
+    tpl = expect(*call(ctx, "GET", "/v1/templates?name=pt-celld")[:2], 200, "GET /v1/templates?name=pt-celld")
+    if on:
+        if code != 200 and not (code == 503 and has_code(b) and b["code"] == "storage_unconfigured"):
+            raise Fail(f"Workers on for this org, GET /v1/workers answered {code}: {show(b)}")
+        if not listed:
+            raise Fail("Workers on for this org, GET /v1/runtimes leaves `cell` out")
+        return
+    if code != 404 or not has_code(b) or b["code"] != "not_found":
+        raise Fail(f"Workers off for this org, GET /v1/workers answered {code}: {show(b)}")
+    if listed:
+        raise Fail("Workers off for this org, GET /v1/runtimes lists `cell`")
+    if tpl:
+        raise Fail(f"Workers off for this org, the template list shows pt-celld: {show(tpl)}")
+    mutating(ctx)
+    code, c, _ = call(ctx, "POST", "/v1/sandboxes", {"runtime": "cell", "worker": "giga-flag-probe"})
+    if code in (200, 201) and isinstance(c, dict) and c.get("id"):
+        call(ctx, "DELETE", f"/v1/sandboxes/{c['id']}")
+    if code != 501 or not has_code(c) or c["code"] != "runtime_not_enabled":
+        raise Fail(f"Workers off for this org, a cell create answered {code}: {show(c)}")
+
+
 @check("workers.read_contract", "workers")
 def workers_reads(ctx):
     """List, get and versions agree: each listed worker's version is the one GET reports
     active, exactly one version is active; unknown name 404, bad name 400 (machine codes)."""
+    require_workers(ctx)
     code, b, ms = call(ctx, "GET", "/v1/workers")
     if code == 503 and has_code(b) and b["code"] == "storage_unconfigured":
         raise Skip("workers: object storage is not configured here")
@@ -1178,6 +1220,7 @@ def workers_deploy(ctx):
     activate one then the other: GET and versions follow; a changed manifest on the same
     bundle 409; bad manifest/version/name 400; unknown version 404."""
     mutating(ctx)
+    require_workers(ctx)
     code, a, ms = upload_worker(ctx, "A")
     if code == 503 and has_code(a) and a["code"] == "storage_unconfigured":
         raise Skip("workers: object storage is not configured here")

@@ -1411,6 +1411,8 @@ async function reapStaleAttempts(): Promise<void> {
       console.warn(`[topup] reaped abandoned attempt=${attempt.id} org=${attempt.orgId} (no charge found at Stripe)`);
     } catch (e: any) {
       console.warn(`[topup] reap failed for attempt=${attempt.id}: ${e?.message ?? e}`);
+    } finally {
+      try { await alertIfStuck(attempt.id, attempt.orgId); } catch { /* alerting must not stop the reaper */ }
     }
   }
 }
@@ -1455,20 +1457,43 @@ async function reapInvoiceAttempt(attempt: {
   piId: string | null; cardId: string | null; idemKey: string | null; invoiceId: string | null; ageMin: number;
 }): Promise<void> {
   let invoiceId = attempt.invoiceId;
+  const card = invoiceId || !attempt.cardId ? null : await getPaymentMethodById(attempt.cardId);
 
   if (!invoiceId) {
-    if (!attempt.idemKey || !(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
-      // Past Stripe's key retention the replay would raise a NEW invoice rather
-      // than return the original, which tells us nothing. Leave the slot claimed;
-      // recoverAutoTopup() releases it when the customer acts.
-      console.warn(`[topup] attempt=${attempt.id} invoice-mode, no invoice id, key unusable — slot held`);
-      return;
-    }
-    const card = attempt.cardId ? await getPaymentMethodById(attempt.cardId) : null;
     if (!card || card.orgId !== attempt.orgId || !card.stripeCustomerId) {
+      // Nothing to ask Stripe with. Held; reapStaleAttempts pages once it is old.
       console.warn(`[topup] attempt=${attempt.id} invoice-mode, cannot resolve the card — slot held`);
       return;
     }
+    if (!attempt.idemKey || !(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
+      // Past Stripe's key retention the replay would raise a NEW invoice rather
+      // than return the original, which tells us nothing. Read the customer's
+      // invoices instead: every invoice a top-up raises carries its attempt id in
+      // metadata, so a full read of the history is a definitive answer. Before
+      // this the slot was held until the customer acted, which a customer whose
+      // card works never does: the org was silently never topped up again.
+      const scan = await findInvoiceForAttempt(card.stripeCustomerId, attempt.id);
+      if (scan === 'unknown') {
+        console.warn(`[topup] attempt=${attempt.id} invoice-mode, no invoice id, history not fully readable — slot held`);
+        return;
+      }
+      if (!scan) {
+        // The invoice is created before anything can be charged, and only an
+        // invoice carrying this attempt id is ever paid for it. None exists, so
+        // no charge does.
+        await moveAttempt(db, attempt.id, 'failed', sql`
+                 failure_code = 'abandoned',
+                 failure_message = 'no invoice was raised for this attempt',
+                 settled_at = now(),`, { from: ['pending', 'processing'] });
+        console.warn(`[topup] reaped abandoned invoice-mode attempt=${attempt.id} org=${attempt.orgId} (no invoice at Stripe)`);
+        return;
+      }
+      invoiceId = scan.id as string;
+      await attachInvoiceToAttempt(attempt.id, invoiceId);
+    }
+  }
+
+  if (!invoiceId && card?.stripeCustomerId) {
     let replayed: any;
     try {
       replayed = await getStripe().invoices.create({
@@ -1668,6 +1693,70 @@ async function findPaymentIntentForAttempt(
     // "leave it alone" by throwing, which the caller logs and skips.
     throw e;
   }
+}
+
+/**
+ * Read the customer's invoices for the one a top-up raised for this attempt.
+ * Returns the invoice, null when the whole history was read and none carries the
+ * attempt id (a definitive "no invoice"), or 'unknown' when it could not be read
+ * to the end. Read-only: unlike a replay, nothing here can create anything.
+ */
+async function findInvoiceForAttempt(customer: string, attemptId: string): Promise<any | null | 'unknown'> {
+  try {
+    let startingAfter: string | undefined;
+    for (let page = 0; page < PI_SCAN_PAGES; page++) {
+      const args: any = { customer, limit: PI_SCAN_PAGE_SIZE };
+      if (startingAfter) args.starting_after = startingAfter;
+      const list: any = await getStripe().invoices.list(args);
+      const data: any[] = list?.data ?? [];
+      for (const inv of data) {
+        if (inv?.metadata?.topup_attempt_id === attemptId) return inv;
+      }
+      if (!list?.has_more || !data.length) return null;
+      startingAfter = data[data.length - 1]?.id;
+      if (!startingAfter) return 'unknown';
+    }
+    return 'unknown';
+  } catch (e: any) {
+    console.warn(`[topup] invoice lookup for attempt=${attemptId} failed: ${e?.message ?? e}`);
+    return 'unknown';
+  }
+}
+
+/** How long an attempt may stay in flight before an operator is paged. */
+const STUCK_ALERT_MIN = 6 * 60;
+/** Last page per attempt, so a wedged slot pages hourly, not every sweep. */
+const stuckAlerted = new Map<string, number>();
+
+/**
+ * Page when an attempt is still holding the org's in-flight slot long after the
+ * reaper should have resolved it. Every "slot held" exit above is the right call
+ * for the money (an unknown outcome is never guessed into "no charge"), but each
+ * one used to end in a console.warn, so an org could go un-topped-up for days
+ * with nobody told.
+ */
+async function alertIfStuck(attemptId: string, orgId: string): Promise<void> {
+  const rows = await db.execute(sql`
+    SELECT state, EXTRACT(EPOCH FROM (now() - created_at)) / 60 AS age_min
+      FROM topup_attempts WHERE id = ${attemptId}
+  `) as any[];
+  const r = rows[0];
+  if (!r || !['pending', 'processing'].includes(r.state) || Number(r.age_min) < STUCK_ALERT_MIN) {
+    stuckAlerted.delete(attemptId);
+    return;
+  }
+  const last = stuckAlerted.get(attemptId) ?? 0;
+  if (Date.now() - last < 60 * 60_000) return;
+  stuckAlerted.set(attemptId, Date.now());
+  const ageMin = Math.round(Number(r.age_min));
+  console.error(`[topup] attempt=${attemptId} org=${orgId} STUCK in ${r.state} for ${ageMin}m — the reaper cannot resolve it`);
+  alertOps('an auto top-up attempt is stuck in flight and blocks every later top-up for its org', {
+    alertKey: 'billing.topup_stuck', orgId, attemptId, state: r.state, ageMin,
+  });
+  await billingAudit({
+    orgId, action: 'billing.topup_stuck', resourceType: 'topup_attempt', resourceId: attemptId,
+    metadata: { state: r.state, age_min: ageMin }, status: 'error',
+  });
 }
 
 interface AttemptRow {

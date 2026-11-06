@@ -52,7 +52,7 @@ Common create fields:
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
 | `pool` | — (general fleet) | Host pool to place on, e.g. `fast`. Without it the sandbox only ever lands on the general fleet; a dedicated pool is reserved for creates that name it, and must be enabled for your organization (`403 pool_not_enabled` otherwise). Region still applies within the pool. |
 | `pool_fallback` | `any` | With `pool`: `any` places on the general fleet when the pool has no room, `none` fails with the usual `503 no capacity`. The sandbox reports where it landed as `placedPool` (`placed_pool` on the create response) — `pool: "fast"` with `placedPool: "general"` is a spillover. |
-| `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
+| `runtime` | `microvm` | Execution backend. |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 | `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. Automatic backups run only while the sandbox is running, cover the root disk only (no memory), and keep one copy that each backup overwrites. See [what a backup protects](snapshots.md#know-what-a-backup-protects). |
 

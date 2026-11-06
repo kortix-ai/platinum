@@ -22,8 +22,16 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, K } from './config';
 
-export type OrderState =
-  | 'quoted' | 'paid' | 'granted' | 'refunded' | 'disputed' | 'canceled' | 'expired';
+// 'held': Stripe collected the money and the grant was REFUSED or could not be
+// written (a quote mismatch, a permanent grant error). The customer is owed
+// either their credit or their money back, and only an operator can decide
+// which: refund it from the panel (held → refunded) or fix and replay the grant
+// (held → granted). An operator alert fires when an order enters it, and the
+// alert cron pages while any order sits in it.
+export const ORDER_STATES = [
+  'quoted', 'paid', 'granted', 'refunded', 'disputed', 'canceled', 'expired', 'held',
+] as const;
+export type OrderState = (typeof ORDER_STATES)[number];
 
 export interface BillingOrder {
   id: string;
@@ -173,11 +181,12 @@ const ALLOWED_FROM: Record<OrderState, OrderState[]> = {
   // customer their credit. The grant never consults the state, so this only keeps
   // the recorded history honest.
   paid:     ['quoted', 'expired'],
-  granted:  ['quoted', 'paid', 'expired'],
-  refunded: ['paid', 'granted', 'disputed', 'refunded'],
-  disputed: ['paid', 'granted', 'refunded', 'disputed'],
+  granted:  ['quoted', 'paid', 'expired', 'held'],
+  refunded: ['paid', 'granted', 'disputed', 'refunded', 'held'],
+  disputed: ['paid', 'granted', 'refunded', 'disputed', 'held'],
   canceled: ['quoted'],
   expired:  ['quoted'],
+  held:     ['quoted', 'expired', 'paid'],
 };
 
 /**

@@ -139,6 +139,25 @@ type volUnflushedMount struct {
 	PendingJobs int    `json:"pendingJobs"`
 	Closed      bool   `json:"closed"`
 	Error       string `json:"error,omitempty"`
+	// Fenced: the mount's I/O fails, its state lock held for minutes (vold
+	// Mount.Wedge); Error says why. Listed whatever it holds, so the
+	// control plane never reads its sandbox as healthy with a dead disk.
+	Fenced bool `json:"fenced,omitempty"`
+}
+
+// volReportUnflushed: m goes in the heartbeat's volUnflushed list.
+func volReportUnflushed(m vold.MountInfo) bool {
+	if m.VolumeDeleted {
+		return false // nothing left to save: its volume was deleted
+	}
+	if m.Wedged {
+		return true
+	}
+	if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
+		return false
+	}
+	// A live mount with fresh writes is left out: its commit is on its way.
+	return m.Unflushed || m.Closed || len(m.PendingJobIDs) > 0
 }
 
 // voldEnvKey carries the spawning agent's env fingerprint into the daemon,
@@ -678,14 +697,20 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			fails = 0
 			volLive.answered()
-			if why, stuck := volStuckMount(st.Mounts); stuck {
-				restart(why)
-				continue
+			// A mount stuck on its state lock is fenced alone: its I/O fails
+			// and every other mount is served on. Only one the daemon cannot
+			// fence (a build that predates the call), or one still stuck long
+			// after its fence, hands it off, as a faulted mount does, and as
+			// rarely.
+			why, replace := volFenceStuckMounts(ctx, st.Mounts, c.Wedge)
+			if !replace {
+				why, replace = volFaultedMount(st.Mounts)
 			}
-			if why, faulted := volFaultedMount(st.Mounts); faulted && time.Since(faultHandoff) >= volFaultHandoffEvery {
-				// Its overlay files were unmapped under it: only a new daemon,
-				// mapping them afresh, can serve it again. Handed off, not
-				// killed: every other device stalls for one recovery.
+			if replace && time.Since(faultHandoff) >= volFaultHandoffEvery {
+				// A faulted mount's overlay files were unmapped under it: only
+				// a new daemon, mapping them afresh, can serve it again.
+				// Handed off, not killed: every other device stalls for one
+				// recovery.
 				faultHandoff = time.Now()
 				log.Printf("[host-agent] volumes: %s; handing the daemon off so the next one reopens it", why)
 				// Quick: every volume call of the host waits on it, so only
@@ -709,14 +734,11 @@ func startVolSupervisor(ctx context.Context) {
 				if m.VolumeDeleted {
 					continue // nothing left to save: its volume was deleted
 				}
-				if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
+				if !volReportUnflushed(m) {
 					continue
 				}
-				if !m.Unflushed && !m.Closed && len(m.PendingJobIDs) == 0 {
-					continue // a live mount with fresh writes: its commit is on its way
-				}
 				unflushed = append(unflushed, volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: m.SandboxID,
-					DirtyBytes: m.DirtyBytes, PendingJobs: len(m.PendingJobIDs), Closed: m.Closed, Error: m.LastError})
+					DirtyBytes: m.DirtyBytes, PendingJobs: len(m.PendingJobIDs), Closed: m.Closed, Error: m.LastError, Fenced: m.Wedged})
 			}
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)

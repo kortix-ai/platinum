@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -220,25 +222,84 @@ func volJudgeSlowStats(ctx context.Context, c *vold.Client, pid int) (restart bo
 	return true, fmt.Sprintf("/v1/version: %v; %s", err, why)
 }
 
-// volStuckMount names the mount whose state has stayed locked longest, when
-// that is past volMountLockedMax.
-func volStuckMount(ms []vold.MountInfo) (string, bool) {
-	var worst *vold.MountInfo
-	for i := range ms {
-		if ms[i].Stale && (worst == nil || ms[i].StaleMs > worst.StaleMs) {
-			worst = &ms[i]
+// volWedgedMax: how long a mount's state lock may stay held, fenced, before
+// the daemon is handed off for it (volMountLockedMax to the fence, then 10
+// minutes fenced). A slow write that ends meanwhile lifts the fence.
+const volWedgedMax = volMountLockedMax + 10*time.Minute
+
+// volStuckMounts are the mounts whose state has stayed locked past
+// volMountLockedMax and that are not fenced for it yet.
+func volStuckMounts(ms []vold.MountInfo) []vold.MountInfo {
+	var out []vold.MountInfo
+	for _, m := range ms {
+		if m.Stale && !m.Wedged && time.Duration(m.StaleMs)*time.Millisecond >= volMountLockedMax {
+			out = append(out, m)
 		}
 	}
-	if worst == nil || time.Duration(worst.StaleMs)*time.Millisecond < volMountLockedMax {
-		return "", false
-	}
-	return fmt.Sprintf("mount %s/g%d (sandbox %s) has held its state lock for %s",
-		worst.MountID, worst.Generation, worst.SandboxID, (time.Duration(worst.StaleMs) * time.Millisecond).Round(time.Second)), true
+	return out
 }
 
-// volFaultHandoffEvery bounds how often a faulted mount hands the daemon
-// off: a fault that comes back on the next daemon must not turn into a
-// recovery of every mount on the host each tick.
+func volStuckWhy(m vold.MountInfo) string {
+	return fmt.Sprintf("mount %s/g%d (sandbox %s) has held its state lock for %s",
+		m.MountID, m.Generation, m.SandboxID, (time.Duration(m.StaleMs) * time.Millisecond).Round(time.Second))
+}
+
+// volFenceStuckMounts fences every stuck mount (vold Mount.Wedge): its I/O
+// fails, and the daemon goes on serving every other mount of the host. A
+// daemon restart for it stalled every volume on the host for a recovery,
+// failed the VMs of other sandboxes whose root disks did not come back, and
+// came back every few minutes while the mount stayed stuck. It names the
+// first mount that could not be fenced (a daemon too old to know the call),
+// or that stayed stuck past volWedgedMax after it was fenced, which the
+// caller may still hand the daemon off for, throttled: its commits need the
+// lock too, so only a new daemon, reopening it from its files, saves what
+// the guest was acknowledged.
+func volFenceStuckMounts(ctx context.Context, ms []vold.MountInfo, wedge func(ctx context.Context, id string, gen int, why string) error) (string, bool) {
+	var unfenced string
+	for _, m := range ms {
+		if m.Wedged && m.Stale && time.Duration(m.StaleMs)*time.Millisecond >= volWedgedMax {
+			why := volStuckWhy(m) + ", fenced and still stuck"
+			if unfenced == "" {
+				unfenced = why
+			}
+		}
+	}
+	for _, m := range volStuckMounts(ms) {
+		why := volStuckWhy(m)
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := wedge(wctx, m.MountID, m.Generation, why)
+		cancel()
+		if err == nil {
+			log.Printf("[host-agent] volumes: %s; fenced it (its I/O fails), the daemon serves on", why)
+			continue
+		}
+		if !volIsRouteMissing(err) {
+			// Closed meanwhile (not found), or a call that failed: the next
+			// stats tick finds it again and retries. Never a reason to
+			// replace the daemon.
+			if !errors.Is(err, vold.ErrNotFound) {
+				log.Printf("[host-agent] volumes: %s; could not fence it yet: %v", why, err)
+			}
+			continue
+		}
+		log.Printf("[host-agent] volumes: %s; the daemon cannot fence it: %v", why, err)
+		if unfenced == "" {
+			unfenced = why
+		}
+	}
+	return unfenced, unfenced != ""
+}
+
+// volIsRouteMissing: the daemon does not know the call at all (it predates
+// it), as opposed to not knowing the mount.
+func volIsRouteMissing(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no such route")
+}
+
+// volFaultHandoffEvery bounds how often the supervisor replaces a daemon for
+// one mount (faulted, or stuck and not fenceable): a fault that comes back on
+// the next daemon must not turn into a recovery of every mount on the host
+// each tick.
 const volFaultHandoffEvery = 10 * time.Minute
 
 // volFaultedMount names a mount the daemon fenced after a memory fault in

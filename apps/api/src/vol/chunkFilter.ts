@@ -4,13 +4,16 @@
 // A claim used to read one cold index page per chunk whether the chunk was
 // stored or not (a random sha lands on a random leaf of a PK far larger than
 // the database's cache), so a commit of new data paid ~5 ms of disk per chunk
-// to learn that none of it was stored. This filter holds 40 bits of every sha
-// the table holds for an org: a chunk it does not hold is new and is answered
-// at once; only the ones it holds are looked up.
+// to learn that none of it was stored. This filter is a Bloom filter of the
+// shas the table holds for an org (ShaBloom): a chunk it does not hold is new
+// and is answered at once; only the ones it holds are looked up. It never
+// answers no for a sha it was given, so a chunk the table holds is always
+// looked up, and every `stored` answer comes from a row the claim read.
 //
 // It is only a hint about a hint. A sha it holds that the table no longer
-// does (a pack the sweep deleted through another process, or one of the
-// ~1 in 2^40 keys two shas share) costs one lookup that finds nothing. A sha
+// does (a pack the sweep deleted, here or through another process, or one of
+// the ~0.8% of new shas a Bloom filter answers yes) costs one lookup that
+// finds nothing. A sha
 // it misses (stored through another process since this one last read the
 // table) costs that chunk's dedup: the writer stores it again, and its report
 // counts it as already stored. Neither costs data: the catalog itself is
@@ -30,8 +33,8 @@
 // the next rebuild, never sooner, so orgs that do not fit together cost no
 // more passes than orgs that do. In between, a catch-up every
 // FILTER_CATCHUP_MS reads the pages the table grew by, and this process's
-// own reports and drops apply at once. Until an org is read, its claims ask
-// the database about every chunk, as before.
+// own reports apply at once. Until an org is read, its claims ask the
+// database about every chunk, as before.
 //
 // Rows another process adds in reused space below the end of the last read
 // (the other blue-green colour, a second control plane, space a sweep freed)
@@ -48,23 +51,36 @@
 // with every release: before snapshots each start read it twice (2026-11-03,
 // ~510k pages, 64-109 s a pass), while statements beside it timed out.
 //
-// Each org's filter is 256 sorted Uint32Array buckets keyed by the sha's
-// first byte, with a few hundred unmerged changes per bucket: a change merges
-// one bucket (at most ~62k entries), never the whole set, so no merge holds
-// the event loop. 4 bytes an entry: FILTER_MAX_ENTRIES across every org is
-// 64 MB, and a pass building the next filters beside the live ones at most
-// doubles it.
+// Memory is bounded in bytes, not entries, and a large org is never dropped
+// for its size. The filters were exact sets of 40-bit prefixes, 4 bytes an
+// entry under a 16 M entry bound, and an org past it alone had no filter:
+// prod's two largest writers (2026-11-06: ~27 M and ~17 M rows, the table 42 M
+// and growing ~10 M a day) had every chunk of every claim looked up. A Bloom
+// filter at 10 bits (1.25 bytes) an entry answers yes for ~0.8% of new
+// chunks: FILTER_MAX_BYTES (96 MB) holds ~80 M entries at that precision.
+// Past it a pass sizes every org at fewer bits an entry (5 bits: ~9% looked
+// up, 2.5 bits: ~30%), so growth costs lookups, never a filter. A pass builds
+// the next filters beside the live ones, so it at most doubles the bound.
+// Adds and lookups are a few hashes each, so nothing holds the event loop.
 
-/** Buckets of a filter: one per first byte of the sha. */
-const BUCKETS = 256;
-/** Unmerged changes a bucket holds before they are merged into its sorted array. */
-export const FILTER_MERGE_AT = 256;
-/** Entries held across every org (4 bytes each), and again while a pass builds. An org past it alone is not filtered. */
-export const FILTER_MAX_ENTRIES = 16_000_000;
+/** Bits an entry is sized at while the byte bound holds every org at it: ~0.8% of new chunks are looked up. */
+export const FILTER_BITS_PER_ENTRY = 10;
+/** Hashes an entry sets at most (the best count at FILTER_BITS_PER_ENTRY is 7; fewer bits use fewer). */
+const MAX_HASHES = 7;
 /**
- * Orgs filtered at once; the least recently claimed is dropped past it. An
- * org without a filter costs a few KB, so the entry bound is what holds
- * memory; this one only bounds the org list a pass sends.
+ * Bytes of every org's filter together, and again while a pass builds the
+ * next ones beside them. 96 MB holds ~80 M entries at 10 bits; past that a
+ * pass sizes every filter at fewer bits (FPR, not entries, gives way).
+ */
+export const FILTER_MAX_BYTES = 96 << 20;
+/** A pass sizes an org's filter for this many times the entries its last read found: growth until the next rebuild keeps its precision. */
+export const FILTER_HEADROOM = 1.25;
+/** The smallest layer, in entries (1280 bytes at 10 bits): an org first read starts here and grows. */
+export const FILTER_MIN_CAP = 1024;
+/**
+ * Orgs filtered at once; the least recently claimed is dropped past it. The
+ * byte bound is what holds memory; this one only bounds the org list a pass
+ * sends.
  */
 export const FILTER_MAX_ORGS = 1024;
 /** Orgs remembered past the filtered ones (a few bytes each), so an org a bound dropped is not new again. */
@@ -81,7 +97,8 @@ export const FILTER_EARLY_PASSES = 4;
  * How often a pass rebuilds every org's filter. Every pass reads the whole
  * heap through shared buffers (a TID range scan takes no bulk-read ring), so
  * rebuilds are rare: catch-ups and this process's own changes keep a filter
- * current in between, and what they miss costs dedup, never data.
+ * current in between, and what they miss costs dedup, never data. A rebuild
+ * also drops the shas whose rows went, and sizes each filter to what it read.
  */
 export const FILTER_REBUILD_MS = 6 * 60 * 60_000;
 /** How often the filters read the pages the table grew by. */
@@ -90,219 +107,130 @@ export const FILTER_CATCHUP_MS = 10 * 60_000;
 export const FILTER_SAVE_EVERY_MS = 60 * 60_000;
 /** Pages before the end of the last read that a catch-up reads again (their free space took rows since). */
 export const FILTER_CATCHUP_OVERLAP = 8;
-/** Drops recorded while a pass reads (a row it read just before it went); past it, a drop is a stale positive until the next pass. */
-const MAX_TOMBS = 1 << 20;
 
-const bucketOf = (sha: string) => parseInt(sha.slice(0, 2), 16);
-const valueOf = (sha: string) => parseInt(sha.slice(2, 10), 16);
-const EMPTY = new Uint32Array(0);
+const fmix32 = (x: number) => {
+  x ^= x >>> 16; x = Math.imul(x, 0x85ebca6b);
+  x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
+};
 
-function inSorted(a: ArrayLike<number>, v: number): number {
-  let lo = 0;
-  let hi = a.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const x = a[mid]!;
-    if (x === v) return mid;
-    if (x < v) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  return -(lo + 1);
+/** The two hashes of a sha's first 40 bits (all a pass reads of it); every index of an entry derives from them. */
+function hashesOf(sha: string): [number, number] {
+  const b = parseInt(sha.slice(0, 2), 16), v = parseInt(sha.slice(2, 10), 16);
+  const h1 = fmix32((v ^ Math.imul(b + 1, 0x9e3779b1)) >>> 0);
+  const h2 = (fmix32((v + Math.imul(b + 1, 0x27d4eb2f) ^ 0x5bd1e995) >>> 0) | 1) >>> 0;
+  return [h1, h2];
 }
 
-function insertSorted(a: number[], v: number): void {
-  const i = inSorted(a, v);
-  if (i < 0) a.splice(-(i + 1), 0, v);
+/** One layer of a ShaBloom: `cap` entries at the bits it was sized with, `n` added. */
+export type BloomLayer = { k: number; cap: number; n: number; bits: Uint32Array };
+
+/** A layer of `cap` entries at `bitsPerEntry` (at least 64 bits), with the hash count that suits it. */
+function newLayer(cap: number, bitsPerEntry: number): BloomLayer {
+  const words = Math.max(2, Math.ceil((cap * bitsPerEntry) / 32));
+  const k = Math.max(1, Math.min(MAX_HASHES, Math.round(((words * 32) / cap) * Math.LN2)));
+  return { k, cap, n: 0, bits: new Uint32Array(words) };
 }
 
-function dropSorted(a: number[] | undefined, v: number): boolean {
-  if (!a) return false;
-  const i = inSorted(a, v);
-  if (i < 0) return false;
-  a.splice(i, 1);
-  return true;
-}
+/** Bytes a layer of `cap` entries at `bitsPerEntry` takes. */
+export const layerBytes = (cap: number, bitsPerEntry: number) => Math.max(2, Math.ceil((cap * bitsPerEntry) / 32)) * 4;
 
 /**
- * A set of 40-bit sha prefixes: per first byte, a sorted Uint32Array of the
- * next four bytes searched by bisection, plus the adds and removes since
- * that bucket's last merge, merged in once they pass `mergeAt`.
+ * Which shas an org's catalog probably holds: a Bloom filter over the first
+ * 40 bits of each sha, in layers. It answers no only for a sha never added
+ * (no false negatives: a claim never skips the lookup of a chunk it was told
+ * of), and yes for ~0.8% of the others at 10 bits an entry. A layer that is
+ * full is followed by one as large as all before it while the byte bound
+ * allows; past it the last layer takes more than it was sized for, and
+ * answers yes more often: a lookup each, never a chunk missed.
+ *
+ * Nothing is removed: a sha whose row went stays a yes (one lookup that finds
+ * nothing) until the next rebuild reads the table again.
  */
-export class PrefixSet {
-  private sorted: Uint32Array[] = Array.from({ length: BUCKETS }, () => EMPTY);
-  private adds: Array<number[] | undefined> = new Array(BUCKETS);
-  private dels: Array<number[] | undefined> = new Array(BUCKETS);
-  private n = 0;
+export class ShaBloom {
+  private constructor(private readonly layers: BloomLayer[], private count: number) {}
 
-  constructor(private readonly mergeAt = FILTER_MERGE_AT) {}
-
-  /** A set of these buckets, each sorted, unique, and `BUCKETS` long. */
-  static of(buckets: Uint32Array[], mergeAt = FILTER_MERGE_AT): PrefixSet {
-    const s = new PrefixSet(mergeAt);
-    for (let b = 0; b < BUCKETS; b++) {
-      s.sorted[b] = buckets[b] ?? EMPTY;
-      s.n += s.sorted[b]!.length;
-    }
-    return s;
+  /** An empty filter sized for `cap` entries at `bitsPerEntry`. */
+  static sized(cap: number, bitsPerEntry = FILTER_BITS_PER_ENTRY): ShaBloom {
+    return new ShaBloom([newLayer(Math.max(1, Math.ceil(cap)), bitsPerEntry)], 0);
   }
 
-  /** Entries held. */
-  get size(): number { return this.n; }
-
-  /** Unmerged changes (tests). */
-  get unmerged(): number {
-    let k = 0;
-    for (let b = 0; b < BUCKETS; b++) k += (this.adds[b]?.length ?? 0) + (this.dels[b]?.length ?? 0);
-    return k;
+  /** A filter of these layers (a snapshot's). */
+  static of(layers: BloomLayer[]): ShaBloom {
+    return new ShaBloom(layers, layers.reduce((n, l) => n + l.n, 0));
   }
 
-  has(sha: string): boolean {
-    const b = bucketOf(sha), v = valueOf(sha);
-    const d = this.dels[b];
-    if (d && inSorted(d, v) >= 0) return false;
-    const a = this.adds[b];
-    return inSorted(this.sorted[b]!, v) >= 0 || (!!a && inSorted(a, v) >= 0);
-  }
+  /** Entries added (one already answered yes is not counted again). */
+  get size(): number { return this.count; }
 
-  add(sha: string): void {
-    const b = bucketOf(sha), v = valueOf(sha);
-    if (dropSorted(this.dels[b], v)) { this.n++; return; }
-    if (inSorted(this.sorted[b]!, v) >= 0) return;
-    const a = (this.adds[b] ??= []);
-    const before = a.length;
-    insertSorted(a, v);
-    if (a.length === before) return;
-    this.n++;
-    this.maybeMerge(b);
-  }
+  /** Bytes held. */
+  get bytes(): number { return this.layers.reduce((n, l) => n + l.bits.byteLength, 0); }
 
-  remove(sha: string): void {
-    const b = bucketOf(sha), v = valueOf(sha);
-    if (dropSorted(this.adds[b], v)) { this.n--; return; }
-    if (inSorted(this.sorted[b]!, v) < 0) return;
-    const d = (this.dels[b] ??= []);
-    const before = d.length;
-    insertSorted(d, v);
-    if (d.length === before) return;
-    this.n--;
-    this.maybeMerge(b);
-  }
+  /** Entries every layer was sized for. */
+  get cap(): number { return this.layers.reduce((n, l) => n + l.cap, 0); }
 
   /**
-   * Every bucket with its changes merged in: sorted, unique, BUCKETS long.
-   * The arrays are never written again (a merge replaces a bucket's array),
-   * so a caller may hold them while the set keeps changing. Yields to the
-   * event loop between buckets, as a pass's sort does.
+   * The last add filled the last layer: the adds after it raise its false
+   * positives unless it grows. True once a layer, so a filter left past its
+   * size costs nothing more per add.
    */
-  async buckets(): Promise<Uint32Array[]> {
-    const out: Uint32Array[] = new Array(BUCKETS);
-    for (let b = 0; b < BUCKETS; b++) {
-      if (this.adds[b] || this.dels[b]) this.merge(b);
-      out[b] = this.sorted[b]!;
-      if ((b & 15) === 15) await new Promise<void>((r) => setImmediate(r));
-    }
-    return out;
+  get filled(): boolean { const l = this.layers[this.layers.length - 1]!; return l.n === l.cap; }
+
+  /** The layers, as they are (a snapshot's; the arrays keep changing while the filter is used). */
+  get state(): BloomLayer[] { return this.layers; }
+
+  has(sha: string): boolean {
+    const [h1, h2] = hashesOf(sha);
+    for (const l of this.layers) if (inLayer(l, h1, h2)) return true;
+    return false;
   }
 
-  private maybeMerge(b: number): void {
-    const a = this.adds[b], d = this.dels[b];
-    if ((a?.length ?? 0) + (d?.length ?? 0) < this.mergeAt) return;
-    this.merge(b);
+  /** Add a sha; false when it already answered yes. */
+  add(sha: string): boolean {
+    const [h1, h2] = hashesOf(sha);
+    for (const l of this.layers) if (inLayer(l, h1, h2)) return false;
+    const l = this.layers[this.layers.length - 1]!;
+    const m = l.bits.length * 32;
+    let x = h1;
+    for (let i = 0; i < l.k; i++) {
+      const at = Math.min(m - 1, Math.floor((x * m) / 4294967296));
+      l.bits[at >>> 5]! |= 1 << (at & 31);
+      x = (x + h2) >>> 0;
+    }
+    l.n++;
+    this.count++;
+    return true;
   }
 
-  private merge(b: number): void {
-    const a = this.adds[b], d = this.dels[b];
-    const s = this.sorted[b]!;
-    const add = a ?? [], del = d ?? [];
-    const out = new Uint32Array(s.length + add.length - del.length);
-    let n = 0, x = 0, y = 0, z = 0;
-    while (x < s.length || y < add.length) {
-      if (y >= add.length || (x < s.length && s[x]! < add[y]!)) {
-        const v = s[x++]!;
-        while (z < del.length && del[z]! < v) z++;
-        if (z < del.length && del[z] === v) continue;
-        out[n++] = v;
-      } else {
-        out[n++] = add[y++]!;
-      }
-    }
-    this.sorted[b] = out;
-    this.adds[b] = undefined;
-    this.dels[b] = undefined;
+  /** Add a layer of `cap` entries. */
+  grow(cap: number, bitsPerEntry = FILTER_BITS_PER_ENTRY): void {
+    this.layers.push(newLayer(Math.max(1, Math.ceil(cap)), bitsPerEntry));
   }
 }
 
-/**
- * The prefixes a pass read for one org, unsorted, in growing blocks per
- * bucket, then sorted bucket by bucket into a PrefixSet.
- */
-class Gather {
-  private blocks: Uint32Array[][] = Array.from({ length: BUCKETS }, () => []);
-  private fill = new Uint32Array(BUCKETS);
-  private held = new Uint32Array(BUCKETS);
-  private tombs = new Set<number>();
-  n = 0;
-  /** Changes this process made while the gather was sorting: replayed onto the result. */
-  late: Array<[boolean, string]> | null = null;
-
-  /** A row read, or (`mine`) one this process recorded: that one also undoes an earlier drop. */
-  push(sha: string, mine = false): void {
-    if (this.late) { this.late.push([true, sha]); return; }
-    const b = bucketOf(sha);
-    const bl = this.blocks[b]!;
-    let last = bl[bl.length - 1];
-    if (!last || this.fill[b] === last.length) {
-      last = new Uint32Array(Math.min(4096, Math.max(64, this.held[b]!)));
-      bl.push(last);
-      this.fill[b] = 0;
-    }
-    last[this.fill[b]!++] = valueOf(sha);
-    this.held[b]!++;
-    this.n++;
-    if (mine && this.tombs.size) this.tombs.delete(b * 2 ** 32 + valueOf(sha));
+function inLayer(l: BloomLayer, h1: number, h2: number): boolean {
+  const m = l.bits.length * 32;
+  let x = h1;
+  for (let i = 0; i < l.k; i++) {
+    const at = Math.min(m - 1, Math.floor((x * m) / 4294967296));
+    if (!(l.bits[at >>> 5]! & (1 << (at & 31)))) return false;
+    x = (x + h2) >>> 0;
   }
-
-  /** A row this process dropped: a read that saw it before it went does not bring it back. */
-  drop(sha: string): void {
-    if (this.late) { this.late.push([false, sha]); return; }
-    if (this.tombs.size < MAX_TOMBS) this.tombs.add(bucketOf(sha) * 2 ** 32 + valueOf(sha));
-  }
-
-  /** Sort every bucket into a PrefixSet, yielding to the event loop between buckets. */
-  async finish(mergeAt: number): Promise<PrefixSet> {
-    this.late = [];
-    const out: Uint32Array[] = new Array(BUCKETS);
-    for (let b = 0; b < BUCKETS; b++) {
-      const all = new Uint32Array(this.held[b]!);
-      let at = 0;
-      const bl = this.blocks[b]!;
-      for (let i = 0; i < bl.length; i++) {
-        const k = i === bl.length - 1 ? this.fill[b]! : bl[i]!.length;
-        all.set(bl[i]!.subarray(0, k), at);
-        at += k;
-      }
-      this.blocks[b] = [];
-      all.sort();
-      let n = 0;
-      for (let i = 0; i < all.length; i++) {
-        const v = all[i]!;
-        if (n > 0 && all[n - 1] === v) continue;
-        if (this.tombs.size && this.tombs.has(b * 2 ** 32 + v)) continue;
-        all[n++] = v;
-      }
-      out[b] = n === all.length ? all : all.slice(0, n);
-      await new Promise<void>((r) => setImmediate(r));
-    }
-    const set = PrefixSet.of(out, mergeAt);
-    for (const [add, sha] of this.late) add ? set.add(sha) : set.remove(sha);
-    return set;
-  }
+  return true;
 }
 
 /** Where a filter is read from: the table's size in pages, and the shas (first 10 hex digits) of some orgs in a page range. */
 export interface FilterSource {
   pages(): Promise<number>;
   scan(orgIds: string[], fromPage: number, toPage: number): Promise<Array<{ o: string; p: string }>>;
+  /**
+   * Rows the table holds per org, roughly (the planner's statistics): a pass
+   * sizes an org it has no filter for from it, so a start without a snapshot
+   * sizes a large org in one layer instead of growing it a layer at a time
+   * (each full layer adds its ~0.8% of yes answers). Orgs it does not name
+   * start small and grow.
+   */
+  sizes?(orgIds: string[]): Promise<Map<string, number>>;
 }
 
 /**
@@ -317,10 +245,8 @@ export type FilterSnapshot = {
   passAt: number;
   /** Heap pages read by the time it was saved: a catch-up reads on from here. */
   pages: number;
-  /** Orgs with a filter, least recently claimed first; each BUCKETS sorted, unique arrays. */
-  orgs: Array<{ id: string; buckets: Uint32Array[] }>;
-  /** Orgs past maxEntries on their own: claims ask the database, and no pass reads them before a rebuild. */
-  large: string[];
+  /** Orgs with a filter, least recently claimed first, and its layers. */
+  orgs: Array<{ id: string; layers: BloomLayer[] }>;
 };
 
 /** Where a process keeps its snapshot (vol/chunkFilterStore.ts: a file in the unit's state directory). */
@@ -333,17 +259,15 @@ export type FilterState = 'loading' | 'ready' | 'off';
 
 type Entry = {
   state: FilterState;
-  set: PrefixSet | null;
-  /** 'off': past FILTER_MAX_ENTRIES on its own; a pass does not read it again. */
-  large: boolean;
+  set: ShaBloom | null;
   /** Being read by the running pass. */
-  gather: Gather | null;
+  gather: ShaBloom | null;
   /** 'off' by a bound and claimed since: the next rebuild reads it (no pass of its own, so orgs a bound cannot hold together never make a claim a pass). */
   want: boolean;
 };
 
 export type FilterOptions = {
-  maxEntries?: number;
+  maxBytes?: number;
   maxOrgs?: number;
   scanPages?: number;
   pauseMs?: number;
@@ -351,7 +275,6 @@ export type FilterOptions = {
   earlyPasses?: number;
   rebuildMs?: number;
   catchupMs?: number;
-  mergeAt?: number;
   /** Saves the filters after a pass (and at most every saveEveryMs after a catch-up); the first claim loads them. null: none. */
   store?: SnapshotStore | null;
   saveEveryMs?: number;
@@ -383,7 +306,7 @@ export class ChunkFilters {
 
   constructor(private readonly src: FilterSource, opts: FilterOptions = {}) {
     this.o = {
-      maxEntries: FILTER_MAX_ENTRIES,
+      maxBytes: FILTER_MAX_BYTES,
       maxOrgs: FILTER_MAX_ORGS,
       scanPages: FILTER_SCAN_PAGES,
       pauseMs: FILTER_SCAN_PAUSE_MS,
@@ -391,7 +314,6 @@ export class ChunkFilters {
       earlyPasses: FILTER_EARLY_PASSES,
       rebuildMs: FILTER_REBUILD_MS,
       catchupMs: FILTER_CATCHUP_MS,
-      mergeAt: FILTER_MERGE_AT,
       store: null,
       saveEveryMs: FILTER_SAVE_EVERY_MS,
       now: Date.now,
@@ -408,9 +330,9 @@ export class ChunkFilters {
   probable(orgId: string, shas: string[]): Set<string> | null {
     let e = this.orgs.get(orgId);
     if (e) this.orgs.delete(orgId);
-    else e = { state: 'loading', set: null, large: false, gather: null, want: false };
+    else e = { state: 'loading', set: null, gather: null, want: false };
     this.orgs.set(orgId, e);
-    if (e.state === 'off' && !e.large) e.want = true;
+    if (e.state === 'off') e.want = true;
     this.bound(e);
     this.kick();
     if (e.state !== 'ready' || !e.set) return null;
@@ -424,21 +346,16 @@ export class ChunkFilters {
     const e = this.orgs.get(orgId);
     if (!e) return;
     for (const s of shas) {
-      e.set?.add(s);
-      e.gather?.push(s, true);
+      if (e.set?.add(s) && e.set.filled) this.growLive(e.set);
+      if (e.gather?.add(s) && e.gather.filled) this.growPass(e.gather);
     }
-    if (e.set) this.fit(orgId);
   }
 
-  /** This process dropped these shas' rows (committed). */
-  forgot(orgId: string, shas: string[]): void {
-    const e = this.orgs.get(orgId);
-    if (!e) return;
-    for (const s of shas) {
-      e.set?.remove(s);
-      e.gather?.drop(s);
-    }
-  }
+  /**
+   * This process dropped these shas' rows (committed). A Bloom filter keeps
+   * them: each is one lookup that finds nothing until the next rebuild.
+   */
+  forgot(_orgId: string, _shas: string[]): void {}
 
   state(orgId: string): FilterState | null {
     return this.orgs.get(orgId)?.state ?? null;
@@ -449,6 +366,30 @@ export class ChunkFilters {
     let n = 0;
     for (const e of this.orgs.values()) n += e.set?.size ?? 0;
     return n;
+  }
+
+  /** Bytes held by every org's live filter. */
+  bytes(): number {
+    let n = 0;
+    for (const e of this.orgs.values()) n += e.set?.bytes ?? 0;
+    return n;
+  }
+
+  /** Bytes held by the filters the running pass builds. */
+  private passBytes(): number {
+    let n = 0;
+    for (const e of this.orgs.values()) n += e.gather?.bytes ?? 0;
+    return n;
+  }
+
+  /** A filled filter takes a layer as large as it is, if the live bound holds it; otherwise it fills past its size (more lookups, never a miss). */
+  private growLive(f: ShaBloom): void {
+    if (this.bytes() + layerBytes(f.cap, FILTER_BITS_PER_ENTRY) <= this.o.maxBytes) f.grow(f.cap);
+  }
+
+  /** growLive for a filter the running pass builds, within the pass's own bound. */
+  private growPass(f: ShaBloom): void {
+    if (this.passBytes() + layerBytes(f.cap, FILTER_BITS_PER_ENTRY) <= this.o.maxBytes) f.grow(f.cap);
   }
 
   /** Tests: wait until no pass or catch-up runs or is due. */
@@ -548,24 +489,17 @@ export class ChunkFilters {
       this.o.log(`[vol] chunk filter snapshot not used (${why}); a pass reads the table`);
       return;
     }
-    const saved = new Map(snap.orgs.map((o) => [o.id, o.buckets] as const));
-    const large = new Set(snap.large);
+    const saved = new Map(snap.orgs.map((o) => [o.id, o.layers] as const));
     // Snapshot orgs were claimed before anything this process saw: they go
     // first in the claim order (least recently claimed).
     const next = new Map<string, Entry>();
-    for (const [id, buckets] of saved) {
-      if (!this.orgs.has(id)) next.set(id, { state: 'ready', set: PrefixSet.of(buckets, this.o.mergeAt), large: false, gather: null, want: false });
-    }
-    for (const id of large) {
-      if (!this.orgs.has(id) && !next.has(id)) next.set(id, { state: 'off', set: null, large: true, gather: null, want: false });
+    for (const [id, layers] of saved) {
+      if (!this.orgs.has(id)) next.set(id, { state: 'ready', set: ShaBloom.of(layers), gather: null, want: false });
     }
     for (const [id, e] of this.orgs) {
       if (e.state === 'loading' && saved.has(id)) {
-        e.set = PrefixSet.of(saved.get(id)!, this.o.mergeAt);
+        e.set = ShaBloom.of(saved.get(id)!);
         e.state = 'ready';
-      } else if (e.state === 'loading' && large.has(id)) {
-        e.state = 'off';
-        e.large = true;
       }
       next.set(id, e);
     }
@@ -574,10 +508,9 @@ export class ChunkFilters {
     this.pages = snap.pages;
     this.caughtUpAt = -Infinity;
     this.savedAt = now;
-    this.fitAll();
     let held = 0;
     for (const e of this.orgs.values()) held += e.set?.size ?? 0;
-    console.log(`[vol] chunk filter: ${saved.size} orgs, ${held} chunks from the snapshot of the pass at ${new Date(snap.passAt).toISOString()}; catching up from page ${snap.pages} of ${pages}`);
+    console.log(`[vol] chunk filter: ${saved.size} orgs, ${held} chunks in ${this.bytes()} bytes from the snapshot of the pass at ${new Date(snap.passAt).toISOString()}; catching up from page ${snap.pages} of ${pages}`);
   }
 
   /** Why a snapshot cannot be used, or null. */
@@ -585,37 +518,56 @@ export class ChunkFilters {
     if (!Number.isFinite(s.passAt) || s.passAt > now) return 'its pass time is not in the past';
     if (now - s.passAt >= this.o.rebuildMs) return `its pass is ${Math.round((now - s.passAt) / 60_000)} min old, past the rebuild interval`;
     if (!Number.isInteger(s.pages) || s.pages < 0 || s.pages > pages) return `it read ${s.pages} pages and the table has ${pages}`;
-    if (!Array.isArray(s.orgs) || !Array.isArray(s.large) || s.orgs.length > this.o.maxOrgs) return 'its org list is malformed or past the org bound';
+    if (!Array.isArray(s.orgs) || s.orgs.length > this.o.maxOrgs) return 'its org list is malformed or past the org bound';
     let total = 0;
     for (const o of s.orgs) {
-      if (typeof o?.id !== 'string' || !Array.isArray(o.buckets) || o.buckets.length !== BUCKETS) return 'an org has no full bucket list';
-      for (const a of o.buckets) {
-        if (!(a instanceof Uint32Array)) return 'a bucket is not a Uint32Array';
-        for (let i = 1; i < a.length; i++) if (a[i - 1]! >= a[i]!) return `${o.id} has a bucket that is not sorted and unique`;
-        total += a.length;
+      if (typeof o?.id !== 'string' || !Array.isArray(o.layers) || !o.layers.length) return 'an org has no layers';
+      for (const l of o.layers) {
+        if (!(l?.bits instanceof Uint32Array) || l.bits.length < 2) return 'a layer has no bit array';
+        if (!Number.isInteger(l.k) || l.k < 1 || l.k > 16 || !(l.cap > 0) || !Number.isInteger(l.n) || l.n < 0) return `${o.id} has a layer out of range`;
+        total += l.bits.byteLength;
       }
     }
-    if (total > this.o.maxEntries) return `it holds ${total} entries, past ${this.o.maxEntries}`;
+    // A pass may leave each org a minimum layer past the bound.
+    if (total > this.o.maxBytes + s.orgs.length * layerBytes(FILTER_MIN_CAP, FILTER_BITS_PER_ENTRY)) return `it holds ${total} bytes, past ${this.o.maxBytes}`;
     return null;
   }
 
-  /** Keep what a restart starts from: every org with a filter, and the ones too large for one. */
+  /** Keep what a restart starts from: every org with a filter. */
   private async save(): Promise<void> {
     const store = this.o.store;
     if (!store) return;
     const orgs: FilterSnapshot['orgs'] = [];
-    const large: string[] = [];
-    for (const [id, e] of [...this.orgs]) {
-      if (e.state === 'ready' && e.set) orgs.push({ id, buckets: await e.set.buckets() });
-      else if (e.large) large.push(id);
+    for (const [id, e] of this.orgs) {
+      // Bits are only ever set, so one set while the file is written is an
+      // entry the snapshot also holds; its counts are this moment's.
+      if (e.state === 'ready' && e.set) orgs.push({ id, layers: e.set.state.map((l) => ({ ...l })) });
     }
-    if (!orgs.length && !large.length) return;
+    if (!orgs.length) return;
     try {
-      await store.save({ passAt: this.passAt, pages: this.pages, orgs, large });
+      await store.save({ passAt: this.passAt, pages: this.pages, orgs });
       this.savedAt = this.o.now();
     } catch (err: any) {
       this.o.log(`[vol] chunk filter snapshot not saved (${err?.message ?? err}); a restart reads the table again`);
     }
+  }
+
+  /**
+   * Bits an entry for the orgs a pass reads: FILTER_BITS_PER_ENTRY while the
+   * byte bound holds every org at what its last read found (with headroom),
+   * fewer past it, so a pass sizes every org at once and drops none.
+   */
+  private passSizing(taking: Map<string, Entry>, est: Map<string, number> | null): { bits: number; caps: Map<string, number> } {
+    const caps = new Map<string, number>();
+    let want = 0;
+    for (const [k, e] of taking) {
+      const seen = e.set?.size ?? est?.get(k) ?? 0;
+      const cap = Math.max(FILTER_MIN_CAP, Math.ceil((Number.isFinite(seen) ? seen : 0) * FILTER_HEADROOM));
+      caps.set(k, cap);
+      want += cap;
+    }
+    const bits = want ? Math.min(FILTER_BITS_PER_ENTRY, (this.o.maxBytes * 8) / want) : FILTER_BITS_PER_ENTRY;
+    return { bits, caps };
   }
 
   /** Read the whole heap once for every org that is read or waiting, and replace their filters. */
@@ -627,26 +579,35 @@ export class ChunkFilters {
     const taking = new Map<string, Entry>();
     let failed: unknown = null;
     let pages = 0;
+    let bits = FILTER_BITS_PER_ENTRY;
     try {
       pages = await this.src.pages();
       // Every org claimed by now is read: the orgs a burst of claims brings
       // share the pass.
       for (const [k, e] of this.orgs) {
         if (e.state === 'off') {
-          if (!e.want || e.large) continue;
+          if (!e.want) continue;
           e.state = 'loading';
           e.want = false;
         }
-        e.gather = new Gather();
         taking.set(k, e);
       }
+      let est: Map<string, number> | null = null;
+      if (this.src.sizes && [...taking.values()].some((e) => !e.set)) {
+        est = await this.src.sizes([...taking.keys()]).catch(() => null);
+      }
+      const sizing = this.passSizing(taking, est);
+      bits = sizing.bits;
+      for (const [k, e] of taking) e.gather = ShaBloom.sized(sizing.caps.get(k)!, bits);
       for (let p = 0; p < pages && taking.size; p += this.o.scanPages) {
         if (p > 0) await sleep(this.o.pauseMs);
         for (const [k, e] of taking) if (this.orgs.get(k) !== e || e.state === 'off') { e.gather = null; taking.delete(k); }
         if (!taking.size) break;
         const rows = await this.src.scan([...taking.keys()], p, Math.min(p + this.o.scanPages, pages));
-        for (const r of rows) taking.get(r.o)?.gather?.push(r.p);
-        this.trimPass(taking);
+        for (const r of rows) {
+          const g = taking.get(r.o)?.gather;
+          if (g && g.add(r.p) && g.filled) this.growPass(g);
+        }
       }
     } catch (err) {
       failed = err;
@@ -660,33 +621,16 @@ export class ChunkFilters {
     let held = 0;
     for (const [k, e] of taking) {
       const g = e.gather;
-      if (!g || this.orgs.get(k) !== e) continue;
-      const set = await g.finish(this.o.mergeAt);
       e.gather = null;
-      if (this.orgs.get(k) !== e || e.state === 'off') continue;
-      e.set = set;
+      if (!g || this.orgs.get(k) !== e || e.state === 'off') continue;
+      e.set = g;
       e.state = 'ready';
-      held += set.size;
+      held += g.size;
     }
     this.pages = pages;
-    this.fitAll();
-    console.log(`[vol] chunk filter pass: ${taking.size} orgs, ${held} chunks from ${pages} pages in ${this.o.now() - t0} ms`);
+    const sized = bits < FILTER_BITS_PER_ENTRY ? `, sized at ${bits.toFixed(1)} bits a chunk to stay within ${this.o.maxBytes} bytes` : '';
+    console.log(`[vol] chunk filter pass: ${taking.size} orgs, ${held} chunks in ${this.bytes()} bytes from ${pages} pages in ${this.o.now() - t0} ms${sized}`);
     await this.save();
-  }
-
-  /** Keep a pass's gathers within the entry bound: drop the least recently claimed orgs from it; one past it alone is not filtered. */
-  private trimPass(taking: Map<string, Entry>): void {
-    let total = 0;
-    for (const e of taking.values()) total += e.gather?.n ?? 0;
-    for (const [k, e] of taking) {
-      if (total <= this.o.maxEntries) return;
-      const n = e.gather?.n ?? 0;
-      total -= n;
-      e.gather = null;
-      taking.delete(k);
-      if (n > this.o.maxEntries) this.tooLarge(k, e);
-      else this.evict(e);
-    }
   }
 
   /** Read the pages the table grew by, for every org with a filter. */
@@ -701,11 +645,10 @@ export class ChunkFilters {
       const rows = await this.src.scan(orgs, p, Math.min(p + this.o.scanPages, pages));
       for (const r of rows) {
         const e = this.orgs.get(r.o);
-        if (e?.state === 'ready') e.set?.add(r.p);
+        if (e?.state === 'ready' && e.set?.add(r.p) && e.set.filled)this.growLive(e.set);
       }
     }
     this.pages = Math.max(this.pages, pages);
-    this.fitAll();
     if (this.o.now() - this.savedAt >= this.o.saveEveryMs) await this.save();
   }
 
@@ -715,12 +658,6 @@ export class ChunkFilters {
     e.state = 'off';
     e.set = null;
     e.gather = null;
-  }
-
-  private tooLarge(orgId: string, e: Entry): void {
-    this.evict(e);
-    e.large = true;
-    this.o.log(`[vol] chunk filter for ${orgId} holds more than ${this.o.maxEntries} chunks: its claims ask the database about every chunk`);
   }
 
   /**
@@ -743,26 +680,5 @@ export class ChunkFilters {
       if (this.orgs.size <= markersMax) break;
       if (e.state === 'off' && e !== keep) this.orgs.delete(k);
     }
-  }
-
-  /** fit() for the most recently claimed org with a filter. */
-  private fitAll(): void {
-    let last: string | null = null;
-    for (const [k, e] of this.orgs) if (e.set) last = k;
-    if (last) this.fit(last);
-  }
-
-  /** Keep the live filters within the entry bound: drop the least recently claimed other orgs first. */
-  private fit(orgId: string): void {
-    let total = this.entries();
-    if (total <= this.o.maxEntries) return;
-    for (const [k, e] of this.orgs) {
-      if (total <= this.o.maxEntries) return;
-      if (k === orgId || !e.set) continue;
-      total -= e.set.size;
-      this.evict(e);
-    }
-    const e = this.orgs.get(orgId);
-    if (e?.set && total > this.o.maxEntries) this.tooLarge(orgId, e);
   }
 }

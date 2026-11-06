@@ -122,7 +122,7 @@ import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, 
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startResidentialRefill } from './residentialRefill';
 import { startCellPairingWatch } from './cellPairingWatch';
-import { listRuntimes } from './runtimes';
+import { orgRuntimes, workersGate } from './runtimeAccess';
 import { listRegions } from './regions';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -2039,6 +2039,9 @@ app.route('/v1/volumes', volumesRoute);
 // apps is off. The rest of /v1/templates stays open. MUST precede the route.
 app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
+// Workers belong to the `cell` runtime, granted per org (runtimeAccess.ts).
+app.use('/v1/workers', workersGate);
+app.use('/v1/workers/*', workersGate);
 app.route('/v1/workers', workersRoute);
 // Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
 // /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
@@ -2246,7 +2249,8 @@ app.get('/v1/gpu/capacity', async (c) => {
 // largest single-host slot can size accordingly.
 // Registered sandbox runtimes (base layer — see src/runtimes.ts). Lets SDKs/UI
 // discover which execution backends exist and which are bootable today.
-app.get('/v1/runtimes', (c) => c.json({ runtimes: listRuntimes() }));
+// A runtime the caller's org cannot create is not listed.
+app.get('/v1/runtimes', (c) => c.json({ runtimes: orgRuntimes((c.get('auth') as AuthCtx | undefined)?.orgId) }));
 
 
 app.get('/v1/capacity', async (c) => {
@@ -3033,6 +3037,9 @@ const hiddenApiPrefixes = (): string[] => [
   // Volumes: per-org gated at runtime; the spec hides the namespace unless the
   // switch and the v1 implementation are on globally.
   ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
+  // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
+  // namespace unless the runtime is on for everyone.
+  ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),
   // PTXP-only operations (flags.ptxp_enabled; per org at runtime, where they
   // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
   // on for everyone.

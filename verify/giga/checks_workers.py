@@ -15,7 +15,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 
-from checks_deep_account import multipart, mutating
+from checks_deep_account import multipart, mutating, require_workers
 from core import Fail, StateProbeIncomplete, check
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
@@ -327,4 +327,5 @@ class WorkerLifecycle:
 def lifecycle_under_load(ctx):
     """Owned A/B upload, byte-exact storage/manifest/index, activation, enumeration and proven deletion; no guest execution."""
     mutating(ctx)
+    require_workers(ctx)
     WorkerLifecycle(ctx).run()
