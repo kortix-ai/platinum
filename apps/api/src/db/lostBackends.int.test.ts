@@ -9,7 +9,7 @@ import net from 'node:net';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY } from '../test/integration';
-import { sql as requestPool, sqlControl, url } from './client';
+import { makeClient, sql as requestPool, sqlControl, url } from './client';
 import { endLostBackends, noteLostBackend } from './lostBackends';
 import { seedWarm } from './warmOnOpen';
 
@@ -181,6 +181,21 @@ dbTest('the real pools report under the application_name they connect with', asy
     } finally {
       await named.end({ timeout: 0 }).catch(() => {});
     }
+  }
+});
+
+dbTest('a pool from makeClient reports too: the chunk catalog runs on one', async () => {
+  const app = `platinum-cp-catalog-test-${tag}`;
+  const { sql: pool } = makeClient(url, 1, app);
+  try {
+    await pool`SELECT 1`;
+    const report = (pool as any).options?.onbackendlost;
+    expect(typeof report).toBe('function');
+    const [b] = await backends(app);
+    report(b!.pid, 'statement');
+    expect(await until(async () => (await backends(app)).length === 0, 3000)).toBe(true);
+  } finally {
+    await pool.end({ timeout: 0 }).catch(() => {});
   }
 });
 

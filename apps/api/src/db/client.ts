@@ -397,6 +397,9 @@ export function makeClient(dbUrl: string, max: number, applicationName: string):
   const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
     ...baseOpts,
     ...egressOption(poolLabel(applicationName)),
+    // Every pool, not only the two named above: the chunk catalog's client is one
+    // of these, and the catalog's statements are where lost backends mostly sit.
+    ...lostBackendOption(applicationName),
     max,
     connection: { application_name: applicationName } as any,
   }), dbPrepareFor(dbUrl)));
