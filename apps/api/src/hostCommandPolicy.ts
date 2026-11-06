@@ -1155,8 +1155,8 @@ export async function enqueueHostCommand<O extends string>(
 
 /**
  * The final operation of a user DELETE's top-level pipelined transaction.
- * Build the normal delete row (including the RW-volume visibility probe),
- * then send its INSERT and COMMIT together. No wake: the caller signals only
+ * Build the normal delete row, evaluating its RW-volume allowance inside the
+ * final INSERT instead of waiting a separate probe. No wake: the caller signals only
  * after this resolves. Nothing fallible or database-backed may follow this
  * inside the callback, and it must never run inside a savepoint.
  */
@@ -1164,8 +1164,21 @@ export async function enqueueDeleteAndCommit(
   args: Omit<EnqueueIn<'sandbox.delete'>, 'phase'>,
   tx: PipelinedTx,
 ): Promise<string> {
-  const command = await commandRow(args, tx);
-  await tx.send([tx.insert(hostCommands).values(command)], { commit: true });
+  const baseline = policyFor(args.op).visibilityTimeoutS;
+  // Only this terminal path folds the unlocked mount probe into its write.
+  // The tombstone has already completed, so neither its billing snapshot nor
+  // the secret epoch's lock boundary moves. A later ordinary INSERT snapshot
+  // answers the same live-RW question; no mount-row lock is introduced.
+  // Giving commandRow an explicit timeout suppresses its separate probe.
+  const command = await commandRow({ ...args, visibilityTimeoutS: args.visibilityTimeoutS ?? baseline }, tx);
+  const visibilityTimeoutS = args.visibilityTimeoutS === undefined && args.sandboxId
+    ? sql`${baseline} + CASE WHEN EXISTS (
+        SELECT 1 FROM volume_mounts
+         WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL
+           AND read_only IS NOT TRUE
+      ) THEN ${VOL_FLUSH_EXTRA_S} ELSE 0 END`
+    : command.visibilityTimeoutS;
+  await tx.send([tx.insert(hostCommands).values({ ...command, visibilityTimeoutS })], { commit: true });
   return command.id;
 }
 
