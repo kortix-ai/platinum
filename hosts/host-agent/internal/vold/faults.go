@@ -142,7 +142,8 @@ func (m *Mount) liftWedgeWhenFree(msg *string, every time.Duration) {
 		}
 		// A closed mount is still watched: its device is gone, but a fence
 		// left on it lists it as fenced in every heartbeat (a kept view).
-		if !m.wedged.Load() || m.superseded.Load() {
+		// A retired one is listed nowhere.
+		if !m.wedged.Load() || m.superseded.Load() || m.gone.Load() {
 			return
 		}
 		if !m.stMu.TryLock() {
