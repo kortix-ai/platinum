@@ -10,8 +10,6 @@ import (
 	"hash/crc32"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,9 +19,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -521,49 +516,61 @@ func s3Unchunk(b []byte) []byte {
 	return out
 }
 
+// laneKey and laneStore record the lane each block read reached the store on.
+type laneKey struct{}
+
+type laneStore struct {
+	*latStore
+	mu    sync.Mutex
+	lanes map[string]string
+}
+
+func (s *laneStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	lane, _ := ctx.Value(laneKey{}).(string)
+	s.mu.Lock()
+	s.lanes[sha] = lane
+	s.mu.Unlock()
+	return s.latStore.Get(ctx, org, sha)
+}
+
+func (s *laneStore) laneOf(sha string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lane, ok := s.lanes[sha]
+	return lane, ok
+}
+
 // A guest's read of a block the trace does not hold is not queued behind
-// the prefetch: the prefetch's lane is not a demand lane, and the store
-// keeps slots for demand reads.
+// the prefetch. The store grants slots by lane class (volimg's fairsem tests
+// prove what each class gets), so what the mount owes it is the right lane:
+// the prefetch's reads on a background lane, the guest's on a demand lane.
 func TestDemandReadsWinOverBootTracePrefetch(t *testing.T) {
-	const lat = 40 * time.Millisecond
-	fake := &slowS3{objs: map[string][]byte{}}
-	srv := httptest.NewServer(fake)
-	t.Cleanup(srv.Close)
-	u, _ := url.Parse(srv.URL)
-	mc, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4("k", "secretsecret", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath})
-	if err != nil {
-		t.Fatal(err)
+	st := &laneStore{latStore: newLatStore(0, 64), lanes: map[string]string{}}
+	m, objs, data := traceMount(t, 220, st, st.putter())
+	m.d.cfg.Lane = func(ctx context.Context, lane string) context.Context {
+		return context.WithValue(ctx, laneKey{}, lane)
 	}
-	st := volimg.NewS3Store(volimg.S3Config{Client: mc, Bucket: "bkt", Root: "vol", Parallelism: 4, BlockCache: -1})
-	put := func(b []byte) string {
-		h, _, err := st.Put(context.Background(), "org", b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
-	m, objs, data := traceMount(t, 220, st, put)
-	fake.latency = lat
+	blocks := m.ls.Load().base.Blocks
 	trace := make([]traceEntry, 200)
 	for i := range trace {
 		trace[i] = traceEntry{Blk: int64(i), Seen: 0b11}
 	}
 	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Entries: trace}))
 	m.startBootTrace()
-	time.Sleep(3 * lat) // the prefetch fills the store's 4 slots and queues
-	// 200 blocks through 4 slots is 2 s of prefetch; each demand read waits
-	// for at most the one request ahead of it.
+	waitTrace(t, "the prefetch to read a block", func() bool {
+		_, ok := st.laneOf(blocks[0].String())
+		return ok
+	})
+	if lane, _ := st.laneOf(blocks[0].String()); !strings.HasPrefix(lane, "pf/") {
+		t.Fatalf("the prefetch read on lane %q, want a background lane", lane)
+	}
 	for _, b := range []int64{205, 210, 215} {
-		t0 := time.Now()
 		got := readBlockOf(t, m, b)
-		if el := time.Since(t0); el > 6*lat {
-			t.Fatalf("demand read of block %d took %s behind the prefetch", b, el)
-		}
 		if !bytes.Equal(got, data[b][8192:8192+4096]) {
 			t.Fatalf("block %d reads wrong bytes", b)
 		}
-	}
-	if m.d.l1.Has("org", m.ls.Load().base.Blocks[199].String()) {
-		t.Fatalf("the prefetch finished before the demand reads: the test proves nothing")
+		if lane, ok := st.laneOf(blocks[b].String()); !ok || !strings.HasPrefix(lane, volimg.DemandLanePrefix) {
+			t.Fatalf("the guest read block %d on lane %q, want a demand lane", b, lane)
+		}
 	}
 }

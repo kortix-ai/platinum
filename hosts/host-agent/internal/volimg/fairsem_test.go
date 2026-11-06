@@ -354,3 +354,18 @@ func TestBackgroundUsesIdleStore(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 }
+
+// The lanes vold names map to the classes the store serves them by.
+func TestLaneClasses(t *testing.T) {
+	for lane, want := range map[string]int{
+		DemandLanePrefix + "m": classDemand,
+		"pw/v":                 classBackground,
+		"pf/v":                 classBackground,
+		"c/m":                  classCommit,
+		"":                     classCommit,
+	} {
+		if got := classOf(lane); got != want {
+			t.Errorf("lane %q is class %d, want %d", lane, got, want)
+		}
+	}
+}
