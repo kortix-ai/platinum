@@ -108,6 +108,20 @@ async function pid(sql: ReturnType<typeof postgres>): Promise<number> {
   return p;
 }
 
+// How many times `work` sent to the server, which is its round trips. It reads the wire and not the
+// clock: elapsed time over DELAY_MS read 5.8 for 3 on a busy CI runner and failed a PR that had not
+// touched this code.
+async function sends(work: () => Promise<unknown>): Promise<number> {
+  let n = 0;
+  onClientBytes = () => { n++; };
+  try {
+    await work();
+  } finally {
+    onClientBytes = null;
+  }
+  return n;
+}
+
 // The client's single connection closes after 1 s idle; the next query opens a new one.
 async function recycle(sql: ReturnType<typeof postgres>, before: number) {
   await Bun.sleep(1500);
@@ -129,9 +143,7 @@ run('a recycled connection runs a rare transaction at warm speed, not ~2 round t
       const first = await pid(sql);
       await writerTx(sql, 'a'); // runs (and is remembered) on connection 1
       await recycle(sql, first); // connection 2 is open and idle, warm-up done
-      const t0 = performance.now();
-      await writerTx(sql, 'b');
-      return { rt: (performance.now() - t0) / DELAY_MS, warms };
+      return { rt: await sends(() => writerTx(sql, 'b')), warms };
     } finally {
       await sql.end({ timeout: 2 });
     }
@@ -201,16 +213,14 @@ run('a client seeded from another client\'s registry runs the rare transaction w
     try {
       const added = seeded ? seedWarm(sql as any, entries) : 0;
       await pid(sql); // the pool's first connection opens (and warms) here
-      const t0 = performance.now();
-      await writerTx(sql, seeded ? 'q' : 'r');
-      return { rt: (performance.now() - t0) / DELAY_MS, warms, added };
+      return { rt: await sends(() => writerTx(sql, seeded ? 'q' : 'r')), warms, added };
     } finally {
       await sql.end({ timeout: 2 });
     }
   };
   const cold = await firstConnection(false);
   const warm = await firstConnection(true);
-  console.log(`[warm-seed] first connection: empty registry ${cold.rt.toFixed(1)} RT, seeded ${warm.rt.toFixed(1)} RT `
+  console.log(`[warm-seed] first connection: empty registry ${cold.rt} RT, seeded ${warm.rt} RT `
     + `(warm-up ok=${warm.warms[0]?.ok} failed=${warm.warms[0]?.failed}, ${DELAY_MS} ms per server reply)`);
   expect(cold.warms).toEqual([]); // an empty registry: nothing to warm, as before
   expect(cold.rt).toBeGreaterThan(10);
@@ -236,9 +246,7 @@ run('a statement that no longer parses fails alone; the rest of the batch is war
     expect(warms.length).toBe(1);
     expect(warms[0].failed).toBe(1);
     expect(warms[0].ok).toBeGreaterThanOrEqual(7);
-    const t0 = performance.now();
-    await writerTx(sql, 'd');
-    expect((performance.now() - t0) / DELAY_MS).toBeLessThan(4);
+    expect(await sends(() => writerTx(sql, 'd'))).toBeLessThan(4);
     // A postgres.js query runs when its own then() is called; settle it explicitly.
     const err = await sql`select id from warm_doomed where id = ${1}`.then(() => null, (e: Error) => e);
     expect(String(err?.message)).toMatch(/warm_doomed/);
