@@ -319,20 +319,45 @@ func volMayLeaveOut(m vold.VolMount, degrade bool) bool {
 // the boot; optional, it is left out.
 var volPrepareBootMax = 2 * time.Minute
 
-// volReopenBootMax bounds the open of an unflushed generation (Reopen)
-// instead: the daemon first waits out the commit in flight on it (quiesce),
-// and a final commit of a large volume runs far past volPrepareBootMax. A
-// boot failed for it was a start refused for a wait that would have ended.
-// It stays inside the command's own life on the control plane: the shortest
-// op that boots under the agent's context is sandbox.restore, reaped 900 s
-// after its pick (hostCommandPolicy.ts), and a reaped command's VM must not
-// boot late, after the control plane has failed it and moved on. 13 minutes
-// leaves the rest of the boot its room. (A cold start bounds its own opens
-// at 2 minutes, pause.go.)
+// The open of an unflushed generation (Reopen) is bounded by the command that
+// boots it instead: the daemon first waits out the commit in flight on it
+// (quiesce), and a final commit of a large volume runs far past
+// volPrepareBootMax. A boot failed for it was a start refused for a wait that
+// would have ended. It must still end inside the command's life on the control
+// plane: a reaped command's VM must not boot late, after the control plane has
+// failed it and moved on. So it ends volReopenBootMargin before the command's
+// reaper deadline (volCmdDeadline): 13 minutes of a 900 s sandbox.restore,
+// 38 of a 2400 s sandbox.create. A cold start bounds its own opens at 2
+// minutes (pause.go).
+const volReopenBootMargin = 2 * time.Minute
+
+// volReopenBootMax bounds a reopen when the command carries no deadline (an
+// older control plane, or a call outside a command): the shortest op that
+// boots under the agent's context, sandbox.restore (900 s), less the margin.
 var volReopenBootMax = 13 * time.Minute
 
+type volCmdDeadlineKey struct{}
+
+// withVolCmdDeadline records c's reaper deadline in ctx for a boot's reopens
+// (volReopenDeadline), measured from receipt as offloadUploadDeadline is. It
+// is a value, not a deadline on ctx: nothing else the command does is cut.
+func withVolCmdDeadline(ctx context.Context, c hostCommand) context.Context {
+	if c.VisibilityTimeoutS == nil || *c.VisibilityTimeoutS <= 0 || c.receivedAt.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, volCmdDeadlineKey{}, c.receivedAt.Add(time.Duration(*c.VisibilityTimeoutS)*time.Second))
+}
+
+// volReopenDeadline: when a boot's reopens give up.
+func volReopenDeadline(ctx context.Context, now time.Time) time.Time {
+	if dl, ok := ctx.Value(volCmdDeadlineKey{}).(time.Time); ok {
+		return dl.Add(-volReopenBootMargin)
+	}
+	return now.Add(volReopenBootMax)
+}
+
 func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
-	rctx, rcancel := context.WithTimeout(ctx, volReopenBootMax)
+	rctx, rcancel := context.WithDeadline(ctx, volReopenDeadline(ctx, time.Now()))
 	defer rcancel()
 	ctx, cancel := context.WithTimeout(ctx, volPrepareBootMax)
 	defer cancel()
