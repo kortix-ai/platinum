@@ -12,16 +12,28 @@ name: ptxp release cut
 # This looks at prod itself: when prod's head carries a ptxp change since the
 # newest ptxp tag and a deploy-cp run for that exact commit on prod concluded
 # success (a rerun counts), the commit is tagged ptxp-v<major.minor>.<build
-# number> and ptxp-release.yml is dispatched on the tag. It runs after every
-# deploy-cp run, every 15 minutes, and by hand. A tag that exists is never
-# cut again.
+# number> and ptxp-release.yml is dispatched on the tag. A tag that exists is
+# never cut again.
+#
+# When it runs:
+# - after a deploy-cp run on prod completes. promote-prod.yml dispatches the
+#   prod deploy with GITHUB_TOKEN, and GitHub starts no workflow_run for a run
+#   the token started, so this fires for a person's rerun of a prod deploy.
+#   main/staging deploys are filtered out: they cannot verify prod's head.
+# - hourly, for everything else (an automated rerun, a cut that failed). The
+#   normal path is promote-prod.yml cutting the release itself; this is the net.
+# - by hand.
+# The `gate` job asks the GitHub API (no checkout, GitHub-hosted runner) whether
+# prod's head has an unreleased, verified ptxp change, and the `cut` job starts a
+# CI runner only when it has. `cut` re-checks everything itself with git.
 
 on:
   workflow_run:
     workflows: [Deploy Control Plane]
     types: [completed]
+    branches: [prod]
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '7 * * * *'
   workflow_dispatch: {}
 
 concurrency:
@@ -33,7 +45,52 @@ permissions:
   actions: write
 
 jobs:
+  gate:
+    # A by-hand run always cuts. The gate fails open: if it errors, `cut` runs.
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      work: ${{ steps.check.outputs.work }}
+    steps:
+      - id: check
+        name: Does prod's head carry an unreleased, verified ptxp change?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          answer() { echo "work=$1" >> "$GITHUB_OUTPUT"; echo "→ $2"; exit 0; }
+          repo="$GITHUB_REPOSITORY"
+          head="$(gh api "repos/$repo/commits/prod" --jq .sha)"
+          last="$(gh api --paginate "repos/$repo/git/matching-refs/tags/ptxp-v" --jq '.[].ref' \
+            | sed 's#^refs/tags/##' | sort -V | tail -n1)"
+          if [ -n "$last" ]; then
+            # Same paths as cut's `git diff`. Only a plain fast-forward with an
+            # untruncated file list (< 300) can say "no change"; anything else
+            # falls through to the verification check and then to cut's git.
+            read -r status files hits < <(gh api "repos/$repo/compare/$last...$head" --jq '
+              [.status, (.files | length),
+               ([.files[] | select([.filename, (.previous_filename // "")]
+                 | any(test("^(ptxp|skills/platinum-experience)(/|$)")))] | length)] | @tsv')
+            if [ "$status" = identical ] || { [ "$status" = ahead ] && [ "$files" -lt 300 ] && [ "$hits" = 0 ]; }; then
+              answer false "prod ${head:0:12} has no ptxp change since $last"
+            fi
+          fi
+          ok="$(gh run list -R "$repo" --workflow deploy-cp.yml --branch prod --limit 30 \
+            --json headSha,conclusion --jq "[.[] | select(.headSha == \"$head\" and .conclusion == \"success\")] | length")"
+          if [ "${ok:-0}" = 0 ]; then
+            answer false "prod ${head:0:12} is not verified yet (no successful deploy-cp run on prod for it)"
+          fi
+          answer true "prod ${head:0:12} has a verified ptxp change since ${last:-none}"
+
   cut:
+    needs: gate
+    if: >-
+      !cancelled() &&
+      (needs.gate.result != 'success' || needs.gate.outputs.work == 'true')
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
