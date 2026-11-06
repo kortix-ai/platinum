@@ -1102,20 +1102,7 @@ const SAVING_HOST_SILENT_S = 300;
  * data was still being saved, and those that went ahead past a writer whose
  * save failed for good (the /metrics scrape).
  */
-export const departingWaits = { waited: 0, timedOut: 0, refused: 0, stuck: 0, stalled: 0 };
-
-/**
- * A departed writer's merge that has sat queued this long, never blamed and
- * with nothing of the volume's running ahead of it, is not landing soon: the
- * gateway is down, unreachable or failing for reasons outside the job (an
- * outage never parks a job, mergeQueue.ts). Past it, a new mount stops
- * waiting on (and being refused for) that merge and opens at the head. The
- * job stays queued and merges onto the head once the outage ends, so its
- * side commit is never dropped; the mount then sees it like any other writer's.
- * Well past MERGE_PENDING_WAIT_MS and the first backoffs, so a merge that is
- * merely being dispatched or retried once is still waited for.
- */
-export const MERGE_STALLED_S = 60;
+export const departingWaits = { waited: 0, timedOut: 0, refused: 0, stuck: 0 };
 
 /**
  * Read/write writers leaving this volume whose last data is not on the head
@@ -1136,7 +1123,7 @@ export async function departingWriters(volumeId: string): Promise<{ mounts: numb
  * departingWriters, by id, and apart from them the departing mounts whose
  * save failed for good (SAVE_STUCK), which no wait lands.
  */
-type Departing = { mounts: string[]; merges: string[]; stuck?: string[]; stalled?: string[] };
+type Departing = { mounts: string[]; merges: string[]; stuck?: string[] };
 
 /**
  * Mount errors no retry fixes on its own (vold noteFailure): a tree too large
@@ -1156,20 +1143,20 @@ const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
  */
 async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
   const c = departingColumns(volumeId, opts);
-  const [r] = await db.execute(sql`SELECT ${c.mounts} AS mounts, ${c.stuck} AS stuck, ${c.replicas} AS replicas, ${c.merges} AS merges, ${c.stalled} AS stalled`) as any[];
+  const [r] = await db.execute(sql`SELECT ${c.mounts} AS mounts, ${c.stuck} AS stuck, ${c.replicas} AS replicas, ${c.merges} AS merges`) as any[];
   return departingOf(r);
 }
 
-/** departingWriterIds' five answers from one row (its own read, or departingAndVolume's). */
+/** departingWriterIds' four answers from one row (its own read, or departingAndVolume's). */
 function departingOf(r: any): Departing {
   return {
     mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])],
-    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[], stalled: (r?.stalled ?? []) as string[],
+    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[],
   };
 }
 
-/** departingWriterIds' five scalar subqueries, each an id array. */
-function departingColumns(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): { mounts: SQL; stuck: SQL; replicas: SQL; merges: SQL; stalled: SQL } {
+/** departingWriterIds' four scalar subqueries, each an id array. */
+function departingColumns(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): { mounts: SQL; stuck: SQL; replicas: SQL; merges: SQL } {
   const sub = opts.subdir ?? '';
   const overlaps = (col: ReturnType<typeof sql.raw>) => sql`(${sub}::text = '' OR ${col} = '' OR ${col} = ${sub}::text
     OR starts_with(${col}, ${sub}::text || '/') OR starts_with(${sub}::text, ${col} || '/'))`;
@@ -1188,8 +1175,6 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
   // it (rig 2026-10-28: 418,935 of 3.2M files). What ends the wait is the
   // writer landing, or its host going silent (SAVING_HOST_SILENT_S), never
   // the clock alone. A merge job's own retries are bounded: it lands or parks.
-  // An outage is not: a merge that has not moved for MERGE_STALLED_S (queued,
-  // nothing running, never blamed) is listed apart as stalled, not waited on.
   //
   // A mount still open on a deleted, stopping or archiving sandbox is saving
   // only while that teardown's host command is live (the visibility window
@@ -1212,23 +1197,6 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
                     AND hc.status IN ('pending', 'in_progress')
                     AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
   const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
-  // A departed writer's merge held up by an outage (MERGE_STALLED_S): listed
-  // apart, like a stuck mount, since waiting on it lands nothing.
-  const stalled = sql`(j.state = 'pending' AND j.attempts = 0
-          AND j.created_at < now() - make_interval(secs => ${MERGE_STALLED_S})
-          AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs rj WHERE rj.volume_id = j.volume_id AND rj.state = 'running'))`;
-  const departedMerge = sql`j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id IS NOT NULL
-          AND ${overlaps(sql.raw('j.sub_path'))} ${amongMerges}
-          AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
-            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
-          -- A live replica's merge is a live writer's, not a departing one's.
-          AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
-            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open'))`;
-  const merges = (stalledOnes: boolean) => sql`(SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
-         JOIN volume_commits c ON c.id = j.side_commit_id
-         LEFT JOIN volume_mounts m ON m.id = c.mount_id
-         LEFT JOIN sandboxes s ON s.id = m.sandbox_id
-        WHERE ${departedMerge} AND ${stalledOnes ? stalled : sql`NOT ${stalled}`})`;
   return {
     mounts: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
          JOIN hosts h ON h.id = m.host_id
@@ -1241,8 +1209,17 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
     replicas: sql`(SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
         WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND r.state = 'closing'
           AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas})`,
-    merges: merges(false),
-    stalled: merges(true),
+    merges: sql`(SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
+         JOIN volume_commits c ON c.id = j.side_commit_id
+         LEFT JOIN volume_mounts m ON m.id = c.mount_id
+         LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+        WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id IS NOT NULL
+          AND ${overlaps(sql.raw('j.sub_path'))} ${amongMerges}
+          AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
+            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
+          -- A live replica's merge is a live writer's, not a departing one's.
+          AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
+            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open')))`,
   };
 }
 
@@ -1262,14 +1239,13 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     ...getTableColumns(volumes),
     departingMounts$: sql<string[]>`${c.mounts}`, departingStuck$: sql<string[]>`${c.stuck}`,
     departingReplicas$: sql<string[]>`${c.replicas}`, departingMerges$: sql<string[]>`${c.merges}`,
-    departingStalled$: sql<string[]>`${c.stalled}`,
   }).from(volumes).where(and(
     eq(volumes.id, volumeId), eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
   )).limit(1);
   if (!r) return null;
-  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, departingStalled$, ...vol } = r;
+  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, ...vol } = r;
   return {
-    departing: departingOf({ mounts: departingMounts$, stuck: departingStuck$, replicas: departingReplicas$, merges: departingMerges$, stalled: departingStalled$ }),
+    departing: departingOf({ mounts: departingMounts$, stuck: departingStuck$, replicas: departingReplicas$, merges: departingMerges$ }),
     vol: vol as VolumeRecord,
   };
 }
@@ -1301,10 +1277,6 @@ export async function waitForDepartingWriters(vol: { id: string; name: string },
   if (first.stuck?.length) {
     departingWaits.stuck++;
     console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stuck.length} departing mount(s) whose save failed for good: ${first.stuck.join(',')}`);
-  }
-  if (first.stalled?.length) {
-    departingWaits.stalled++;
-    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stalled.length} departed writer merge(s) queued over ${MERGE_STALLED_S}s (still queued, merge later): ${first.stalled.join(',')}`);
   }
   if (!first.mounts.length && !first.merges.length) return false;
   departingWaits.waited++;

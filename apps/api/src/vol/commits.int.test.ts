@@ -395,24 +395,11 @@ dbTest('a head mount is refused while another host still saves a departed writer
   expect(await refusal(head())).toMatchObject({ code: 'volume_flushing' });
 
   // The final commit landed as a side commit whose merge is still queued:
-  // refused until the merge lands, and for as long as it runs.
+  // refused until the merge lands, however old the job.
   await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${open}`;
   const side = newCommitId(), job = newMergeJobId();
   await commit(v.id, { id: side, baseId: v.head, mountId: open, kind: 'orphan' });
-  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, created_at) VALUES (${job}, ${v.id}, ${side}, 'pending', now())`;
-  expect(await refusal(head())).toMatchObject({ status: 409, code: 'volume_flushing', mounts: [] });
-  await pg`UPDATE volume_merge_jobs SET state = 'running', created_at = now() - interval '10 minutes' WHERE id = ${job}`;
-  expect(await refusal(head())).toMatchObject({ status: 409, code: 'volume_flushing', mounts: [] });
-  // Queued past MERGE_STALLED_S with nothing running and never blamed (the
-  // gateway is down): the mount goes ahead, and the job stays queued.
-  const { MERGE_STALLED_S } = await import('./mounts');
-  const stalled = departingWaits.stalled;
-  await pg`UPDATE volume_merge_jobs SET state = 'pending', failures = 3, created_at = now() - make_interval(secs => ${MERGE_STALLED_S + 5}) WHERE id = ${job}`;
-  expect(await head()).toBe(false);
-  expect(departingWaits.stalled).toBe(stalled + 1);
-  expect((await pg`SELECT state FROM volume_merge_jobs WHERE id = ${job}`)[0]!.state).toBe('pending');
-  // A job the gateway blamed is not an outage: still waited on.
-  await pg`UPDATE volume_merge_jobs SET attempts = 1 WHERE id = ${job}`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, created_at) VALUES (${job}, ${v.id}, ${side}, 'pending', now() - interval '10 minutes')`;
   expect(await refusal(head())).toMatchObject({ status: 409, code: 'volume_flushing', mounts: [] });
   await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
   expect(await head()).toBe(false);
