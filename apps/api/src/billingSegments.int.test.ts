@@ -246,10 +246,17 @@ dbTest('2. steady state: 5 more cycles add no new segment rows; totals reconcile
   const compute0 = before.find((s) => s.bill_state === 'compute')!;
   const storage0 = before.find((s) => s.bill_state === 'storage')!;
 
+  const loopStart = Date.now();
   for (let i = 0; i < 5; i++) {
     await ageBack(A, 10);
     await sample();
   }
+  // Each cycle bills its 10 aged seconds plus the real time since the last
+  // settlement, so the five together bill 50 s plus whatever the runner took
+  // (1.26 s here gave +52 on a loaded CI runner, 2026-11-06). The +2 covers the
+  // real time before the loop and whole-second rounding. The exact check is the
+  // reconciliation against billing_events below.
+  const realSecs = Math.ceil((Date.now() - loopStart) / 1000) + 2;
 
   const after = await segmentsFor(A);
   expect(after.length).toBe(2); // exactly the same 2 rows -- no per-cycle growth
@@ -263,8 +270,10 @@ dbTest('2. steady state: 5 more cycles add no new segment rows; totals reconcile
 
   expect(compute1.settle_count).toBe(compute0.settle_count + 5);
   expect(storage1.settle_count).toBe(storage0.settle_count + 5);
-  expect(compute1.billed_secs).toBe(compute0.billed_secs + 50);
-  expect(storage1.billed_secs).toBe(storage0.billed_secs + 50);
+  expect(compute1.billed_secs).toBeGreaterThanOrEqual(compute0.billed_secs + 50);
+  expect(compute1.billed_secs).toBeLessThanOrEqual(compute0.billed_secs + 50 + realSecs);
+  expect(storage1.billed_secs).toBeGreaterThanOrEqual(storage0.billed_secs + 50);
+  expect(storage1.billed_secs).toBeLessThanOrEqual(storage0.billed_secs + 50 + realSecs);
 
   // Cumulative totals for the still-open segment equal the SUM over every
   // billing_events row this sandbox has ever written for that resource: the
