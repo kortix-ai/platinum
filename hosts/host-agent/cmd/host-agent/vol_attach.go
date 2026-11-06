@@ -321,9 +321,15 @@ var volPrepareBootMax = 2 * time.Minute
 
 // volReopenBootMax bounds the open of an unflushed generation (Reopen)
 // instead: the daemon first waits out the commit in flight on it (quiesce),
-// and a final commit of a 100 GB volume runs far past volPrepareBootMax. A
+// and a final commit of a large volume runs far past volPrepareBootMax. A
 // boot failed for it was a start refused for a wait that would have ended.
-var volReopenBootMax = 2 * time.Hour
+// It stays inside the command's own life on the control plane: the shortest
+// op that boots under the agent's context is sandbox.restore, reaped 900 s
+// after its pick (hostCommandPolicy.ts), and a reaped command's VM must not
+// boot late, after the control plane has failed it and moved on. 13 minutes
+// leaves the rest of the boot its room. (A cold start bounds its own opens
+// at 2 minutes, pause.go.)
+var volReopenBootMax = 13 * time.Minute
 
 func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
 	rctx, rcancel := context.WithTimeout(ctx, volReopenBootMax)

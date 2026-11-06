@@ -317,6 +317,8 @@ type Mount struct {
 	// held for minutes (Wedge). It fails every new request with EIO until it
 	// closes; the host's other mounts, and the daemon, serve on.
 	wedged atomic.Bool
+	// wedgeMsg: the error Wedge set, cleared from lastErr with the fence.
+	wedgeMsg atomic.Pointer[string]
 	// volGone: the control plane answered a commit of this still-open mount
 	// with volume_not_found (the volume was deleted). Like fenced, nothing
 	// it holds can ever land: it commits nothing more and is retired once

@@ -4868,6 +4868,7 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 	m.stMu.Lock()
 	m.markClosedLocked()
 	m.stMu.Unlock()
+	m.unwedgeClosed()
 	if o.KeepView && m.st.LocalWrites && !o.Discard {
 		// Durable like any closed overlay, so a reboot of this host keeps it
 		// for the resume too. Its loop drops it once the sandbox is gone.

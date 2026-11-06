@@ -499,6 +499,8 @@ const CHECK_KEYS = [
   'volSweepAbortedDetail',
   // The capacity plan the region leader stores (capacitySampler.ts, 2026-11-02).
   'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
+  // A volume mount its host fenced (2026-11-07).
+  'volFencedMounts',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1245,6 +1247,7 @@ describe('volumes v1 alerts', () => {
   // on its own with every other metric healthy.
   const cases: Array<[Partial<Metrics>, string | null]> = [
     [{ volUnflushedStale: 1 }, 'vol_unflushed'],
+    [{ volFencedMounts: 1 }, 'vol_mount_fenced'],
     [{ volLiveSaveStalled: 1 }, 'vol_live_save_stalled'],
     // M0: past the RPO a warning; past five times it, the commit path is down.
     [{ volRpoBreached: 2 }, 'vol_rpo_breach'],

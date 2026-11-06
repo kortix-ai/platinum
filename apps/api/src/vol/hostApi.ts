@@ -1193,7 +1193,9 @@ export async function hostExtendMerge(hostId: string, commandId: string, raw: un
  * The heartbeat's volUnflushed, cleaned for hosts.metadata: at most 256
  * entries of known fields, anything malformed dropped. Unflushed data lives
  * only on that host's disk, so this is what an operator reads before
- * draining or replacing it.
+ * draining or replacing it. `fenced`: the host fenced the mount (its I/O
+ * fails, its state lock held for minutes), so its sandbox has a dead disk
+ * whatever else the entry says; counted by the vol metrics and alert-cron.
  */
 export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
@@ -1207,6 +1209,7 @@ export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>>
       mountId: r.mountId, generation: n(r.generation), sandboxId: typeof r.sandboxId === 'string' ? r.sandboxId.slice(0, 64) : null,
       dirtyBytes: n(r.dirtyBytes), pendingJobs: n(r.pendingJobs), closed: r.closed === true,
       error: typeof r.error === 'string' ? r.error.slice(0, 300) : null,
+      ...(r.fenced === true ? { fenced: true } : {}),
     });
   }
   return out;
