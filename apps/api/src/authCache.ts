@@ -298,6 +298,9 @@ export const authCacheKey = {
   memberOrgPrefix: (orgId: string) => `member:${orgId}:`,
   /** The authoritative bauth_session row (active org, impersonation). */
   session: (sessionId: string) => `session:${sessionId}`,
+  /** A user's ban state (bauth_user.banned / ban_expires), read by the API-key
+   *  path. A ban or unban records this key, so the verdict moves with it. */
+  user: (userId: string) => `user:${userId}`,
 };
 
 /** How long a session row may be served from memory. Short on purpose: an org

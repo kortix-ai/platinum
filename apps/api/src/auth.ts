@@ -22,6 +22,7 @@ import { bauthMember, bauthOAuthClient, bauthSession, bauthUser } from './auth/s
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
+import { isOrgTombstoned } from './orgTombstone';
 import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
@@ -401,6 +402,22 @@ async function authenticateInner(token: string, lane: AuthLane): Promise<AuthCtx
       }));
       if (!m) return null;
       orgRole = m.role as AuthCtx['orgRole'];
+      // A banned user's keys authenticate as nobody. better-auth's ban deletes
+      // the user's sessions and refuses sign-in, but nothing on THIS path read
+      // bauth_user.banned, so every key the user had minted kept working. Same
+      // expiry rule better-auth applies at sign-in: a ban whose ban_expires has
+      // passed is no longer a ban. The row is cached, never the verdict, so an
+      // expiry is honoured on the next request; a ban or unban records
+      // authCacheKey.user (auth/index.ts) so it lands everywhere within a poll.
+      const u = await cached(authCacheKey.user(key.userId), underSlot(lane, async () => {
+        const [row] = await db.select({ banned: bauthUser.banned, banExpires: bauthUser.banExpires })
+          .from(bauthUser).where(eq(bauthUser.id, key.userId!)).limit(1);
+        // No row is not a ban: the member row above cascades from bauth_user,
+        // so a deleted user has already failed. Cached as "not banned" so the
+        // miss is not a query per request.
+        return row ?? { banned: false, banExpires: null };
+      }));
+      if (u?.banned && (!u.banExpires || new Date(u.banExpires).getTime() > Date.now())) return null;
     }
     if (shouldTouch('key:' + key.id)) {
       dbGlobal.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
@@ -450,6 +467,13 @@ async function authenticateInner(token: string, lane: AuthLane): Promise<AuthCtx
       ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined)
       : undefined;
     const hostId = boundHostId ?? legacyHostId;
+    // A soft-deleted org's keys authenticate as nobody. The tombstone used to
+    // refuse writes only, so a deleted org's keys kept reading everything they
+    // could before. Machine keys (host, cache) belong to the platform's admin
+    // org and are not the tenant's to lose. Cached and fail-open like every
+    // other tombstone read (orgTombstone.ts); a dashboard session can still
+    // reach the org's read-only export paths.
+    if (!isHostKey && !isCacheKey && await isOrgTombstoned(key.orgId)) return null;
     return {
       orgId: key.orgId,
       apiKeyId: key.id,

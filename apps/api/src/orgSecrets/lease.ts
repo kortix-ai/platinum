@@ -337,7 +337,7 @@ export function sandboxEntitled(hostId: string, sbx: SandboxRow | undefined, sus
   if (sbx.deletedAt !== null) return false;                 // soft-deleted
   if (sbx.hostId !== hostId) return false;                  // placed elsewhere (or nowhere)
   if (!LEASEABLE_SANDBOX_STATES.has(sbx.state)) return false;
-  if (suspendedOrgs.has(sbx.orgId)) return false;           // org frozen
+  if (suspendedOrgs.has(sbx.orgId)) return false;           // org frozen or deleted (api/hosts.ts)
   return true;
 }
 

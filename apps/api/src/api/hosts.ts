@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
@@ -5750,12 +5750,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Org suspension is a per-ITEM denial, not a request-level one: a host can
     // legitimately hold sandboxes from many orgs and one frozen tenant must not
-    // cost the others their credentials.
+    // cost the others their credentials. A soft-deleted (tombstoned) org is
+    // refused the same way: its sandboxes may still be running until the
+    // reconciler stops them (reapTombstonedOrgs), and they must not keep
+    // receiving plaintext in the meantime. Read from the DB, never the
+    // fail-open request caches: this is the fail-closed side.
     const orgIds = Array.from(new Set(sbxRows.map((r) => r.orgId)));
     const suspended = new Set<string>(
       orgIds.length
-        ? (await db.select({ orgId: orgSuspensions.orgId }).from(orgSuspensions)
-            .where(and(inArray(orgSuspensions.orgId, orgIds), gt(orgSuspensions.expiresAt, now)))).map((r) => r.orgId)
+        ? [
+            ...(await db.select({ orgId: orgSuspensions.orgId }).from(orgSuspensions)
+              .where(and(inArray(orgSuspensions.orgId, orgIds), gt(orgSuspensions.expiresAt, now)))).map((r) => r.orgId),
+            ...(await db.select({ orgId: orgTombstones.orgId }).from(orgTombstones)
+              .where(inArray(orgTombstones.orgId, orgIds))).map((r) => r.orgId),
+          ]
         : [],
     );
 

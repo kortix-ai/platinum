@@ -30,6 +30,7 @@ import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
 import { authCacheKey } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
+import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
@@ -709,6 +710,24 @@ export const auth = betterAuth({
       }
     }),
     after: createAuthMiddleware(async (ctx) => {
+      // Credential follow-ups for the two routes that offer no organization
+      // hook (leave) or no hook at all (ban). See auth/departedMember.ts.
+      if (!(ctx.context.returned instanceof APIError)) {
+        try {
+          if (ctx.path === '/organization/leave') {
+            const m = ctx.context.returned as any;
+            if (m?.organizationId && m?.userId) await revokeDepartedMember(String(m.organizationId), String(m.userId));
+          } else if (ctx.path === '/admin/ban-user' || ctx.path === '/admin/unban-user') {
+            const userId = (ctx.body as any)?.userId;
+            if (userId) await invalidateUserBan(String(userId));
+          }
+        } catch (e: any) {
+          // Logged loudly, not thrown: the membership or ban already committed,
+          // and authenticate() still refuses a non-member or a banned user on
+          // its own once the cached row expires.
+          console.error(`[bauth] credential follow-up for ${ctx.path} failed: ${e?.message ?? e}`);
+        }
+      }
       try {
         const failed = ctx.context.returned instanceof APIError;
         const newSession = ctx.context.newSession as any;
@@ -1141,6 +1160,17 @@ export const auth = betterAuth({
         // create and the org adapter creates it with forceAllowId, so this id
         // is the row's id. Nothing else is returned, so nothing else changes.
         beforeCreateInvitation: async () => ({ data: { id: `inv_${ulid()}` } }),
+        // Revoke the removed member's keys and sessions in this org and tell
+        // every process, as DELETE /v1/auth/orgs/members/:userId does
+        // (auth/departedMember.ts). /organization/leave has no hook; the after
+        // middleware above covers it.
+        afterRemoveMember: async ({ member }: any) => {
+          await revokeDepartedMember(String(member.organizationId), String(member.userId));
+        },
+        // The cached member row carries the role; drop it everywhere.
+        afterUpdateMemberRole: async ({ member }: any) => {
+          await invalidateMember(String(member.organizationId), String(member.userId));
+        },
         // crud-org.mjs (node_modules/better-auth/dist/plugins/organization/routes/
         // crud-org.mjs, `const deleteOrganization = …`) runs this BEFORE calling
         // adapter.deleteOrganization(organizationId), passed { organization, user }

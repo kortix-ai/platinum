@@ -2352,6 +2352,13 @@ async function cycle(): Promise<void> {
   try { await reapSuspendedOrgs(); }
   catch (e: any) { console.warn(`[reconciler] suspension cleanup reap err: ${e.message}`); }
 
+  // 3.52a') Deleted-org cleanup. A soft-deleted org's running sandboxes are
+  // STOPPED, same mechanics as 3.52a, so a deleted tenant stops running and
+  // billing instead of waiting for its balance to go negative (and forever for
+  // postpaid/internal orgs, which that reaper exempts). Own try/catch.
+  try { await reapTombstonedOrgs(); }
+  catch (e: any) { console.warn(`[reconciler] deleted-org cleanup reap err: ${e.message}`); }
+
   // 3.52b) Tier-upgrade safety-net sweep. The event hooks (checkout grant,
   // auto-topup settle, card capture, email verification) cover the moment
   // qualification changes, but this catches what they can't: reclaim (a
@@ -3681,6 +3688,46 @@ export async function reapSuspendedOrgs(): Promise<void> {
     console.log(`[reconciler] suspension-cleanup stop: ${row.id} org=${row.org_id}`);
     void auditRaw({
       orgId: row.org_id, action: 'org.suspension_cleanup_stop',
+      resourceType: 'sandbox', resourceId: row.id,
+      actorType: 'system', status: 'ok',
+    });
+  }
+}
+
+// Deleted-org cleanup reaper — see the call site in cycle() step 3.52a'. The same
+// claim-then-enqueue shape and exemptions as reapSuspendedOrgs above, and the
+// same promise: it only STOPS. Archive and delete stay the tenant's (DELETE is
+// still open to a deleted org, server.ts), so nothing here can lose data.
+//
+// No grace and no internal/postpaid exemption, on purpose. A deleted org has
+// nobody left to manage it, and those two exemptions are exactly what kept a
+// deleted postpaid or internal org's boxes running and accruing forever: the
+// negative-balance reaper never reaches them.
+export async function reapTombstonedOrgs(): Promise<void> {
+  const stopEligible = sql`
+         state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND org_id <> ${BUILDER_ORG_ID}
+       AND org_id IN (SELECT t.org_id FROM org_tombstones t)
+  `;
+  const rows = await db.execute(sql`
+    SELECT id, host_id, org_id FROM ${sandboxes} WHERE ${stopEligible}
+  `);
+  for (const row of (rows as any[])) {
+    try {
+      if (row.host_id) {
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
+        });
+        if (!commandId) continue;
+      }
+    } catch (e: any) {
+      console.warn(`[reconciler] deleted-org stop enqueue failed for ${row.id}: ${e.message}`);
+    }
+    console.log(`[reconciler] deleted-org stop: ${row.id} org=${row.org_id}`);
+    void auditRaw({
+      orgId: row.org_id, action: 'org.tombstone_cleanup_stop',
       resourceType: 'sandbox', resourceId: row.id,
       actorType: 'system', status: 'ok',
     });

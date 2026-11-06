@@ -26,7 +26,7 @@ import { test, expect, mock, describe, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
-import { sandboxes, hosts, orgSuspensions } from '../db/schema';
+import { sandboxes, hosts, orgSuspensions, orgTombstones } from '../db/schema';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
 import { SECRETS_UNSUPPORTED_HOST, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 
@@ -47,9 +47,9 @@ process.env.PT_SECRET_LEASE_BURST = '100000';
 // ---------------------------------------------------------------------------
 
 type Row = Record<string, any>;
-const TABLES = [sandboxes, hosts, orgSuspensions, sandboxSecretBindings, orgSecrets, orgSecretVersions];
+const TABLES = [sandboxes, hosts, orgSuspensions, orgTombstones, sandboxSecretBindings, orgSecrets, orgSecretVersions];
 const store: Record<string, Row[]> = {
-  sandboxes: [], hosts: [], org_suspensions: [],
+  sandboxes: [], hosts: [], org_suspensions: [], org_tombstones: [],
   sandbox_secret_bindings: [], org_secrets: [], org_secret_versions: [],
 };
 
@@ -460,6 +460,43 @@ describe('a retired version is never leased', () => {
     const raw = await r.text();
     expect(raw).not.toContain('retired');
     expect(raw).not.toContain('sec_1');
+  });
+});
+
+// ===========================================================================
+// 2b. A deleted org's sandboxes lease nothing, as a suspended org's do not
+// ===========================================================================
+//
+// The lease refused SUSPENDED orgs only. A soft-deleted org's still-running
+// sandboxes kept leasing plaintext credentials until something stopped them.
+
+describe('an org that is suspended or deleted leases nothing', () => {
+  test('a live org leases (the control)', async () => {
+    armSealing();
+    bindOneSecret();
+    as(HOST_A);
+    const body = await jsonOf(await lease());
+    expect(body.items[0].status).toBe('ok');
+  });
+
+  test('a suspended org is denied', async () => {
+    armSealing();
+    bindOneSecret();
+    store.org_suspensions.push({ orgId: 'org_1', expiresAt: new Date(Date.now() + 3600_000) });
+    as(HOST_A);
+    const raw = await (await lease()).text();
+    expect(JSON.parse(raw).items[0].status).toBe('denied');
+    expect(raw).not.toContain(VALUE);
+  });
+
+  test('a tombstoned org is denied', async () => {
+    armSealing();
+    bindOneSecret();
+    store.org_tombstones.push({ orgId: 'org_1', deletedAt: new Date() });
+    as(HOST_A);
+    const raw = await (await lease()).text();
+    expect(JSON.parse(raw).items[0].status).toBe('denied');
+    expect(raw).not.toContain(VALUE);
   });
 });
 
