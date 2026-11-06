@@ -258,3 +258,139 @@ func TestPutPinnedDoesNotCountAcceptedAsStored(t *testing.T) {
 		ts.Close()
 	}
 }
+
+// A node whose table never fills still drops the seconds its pins ran out
+// at: a day of a pin and an unpin every second leaves the index at most the
+// seconds of the next MaxPinFor, and a refusal at a full table afterwards
+// has no backlog to work through.
+func TestPinExpiryIndexStaysBoundedWhenNeverFull(t *testing.T) {
+	now := time.Unix(3_000_000, 0)
+	s := newTestStore(t, 1<<30, 256, func() time.Time { return now })
+	const objects = 1024
+	s.capacityBytes = objects * pinShare << 20
+	bound := int(MaxPinFor/time.Second) + 2
+	for i := 0; i < 86_400; i++ {
+		now = now.Add(time.Second)
+		sha := strconv.Itoa(i)
+		if err := s.PinAs(sha, "host_a", now.Add(MaxPinFor)); err != nil {
+			t.Fatal(err)
+		}
+		s.UnpinAs(sha, "host_a")
+		// A pin that is never released runs out on its own.
+		if i%7 == 0 {
+			if err := s.PinAs("held"+sha, "host_b", now.Add(time.Duration(i%3600)*time.Second+time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(s.pinExpiry) > bound || s.pinExpiryAt.Len() > bound {
+			t.Fatalf("second %d: %d seconds indexed, %d queued, bound %d", i, len(s.pinExpiry), s.pinExpiryAt.Len(), bound)
+		}
+	}
+	t.Logf("after a day: %d seconds indexed, %d queued, %d pins", len(s.pinExpiry), s.pinExpiryAt.Len(), len(s.pins))
+	for i := 0; len(s.pins) < objects; i++ {
+		if err := s.PinAs(fmt.Sprint("fill", i), "host_a", now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	if err := s.PinAs("one more", "host_a", now.Add(time.Hour)); !errors.Is(err, ErrTooManyPins) {
+		t.Fatalf("pin past a full table: %v", err)
+	}
+	if took := time.Since(start); took > 50*time.Millisecond {
+		t.Fatalf("refusal after a day took %v", took)
+	}
+}
+
+// Pinned PUTs waiting on another write of their block hold no admission
+// slot: other volume writes keep flowing past them, the waiters on one block
+// are bounded, and when the write they wait on fails exactly one of them
+// stores the block while the rest take its outcome.
+func TestCoalescedPinnedPutsWaitWithoutAdmissionSlots(t *testing.T) {
+	body := []byte("one block many hosts write")
+	sha := storeTestSHA(body)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	verify := func(ctx context.Context, want string, encoded []byte) error {
+		if want == sha && calls.Add(1) == 1 {
+			close(entered)
+			<-release
+			return errors.New("leader's bytes did not verify")
+		}
+		return rawVerifier(ctx, want, encoded)
+	}
+	store, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1 << 20, MaxObjectBytes: 256,
+		HighWatermark: .8, LowWatermark: .5,
+	}, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{
+		Store: store, BearerToken: testCacheToken, LegacyStaticMode: true,
+		MaxConcurrentData: 16, MaxConcurrentGets: 8, MaxConcurrentPuts: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.capacityBytes = 1 << 32 // pin room for every holder
+	if srv.volWriteLimit >= maxPinWaitersPerPut {
+		t.Fatalf("volume write share %d does not show the starvation", srv.volWriteLimit)
+	}
+	h := srv.Handler()
+	leader := make(chan int, 1)
+	go func() { leader <- pinnedPut(h, sha, "host_lead", body).Code }()
+	<-entered
+	waiting := func() int64 {
+		srv.putMu.Lock()
+		defer srv.putMu.Unlock()
+		return srv.pinWaiters
+	}
+	// One after another: each must get in although more of them than the
+	// volume write share are already waiting.
+	followers := make(chan int, maxPinWaitersPerPut)
+	for i := 0; i < maxPinWaitersPerPut; i++ {
+		go func() { followers <- pinnedPut(h, sha, fmt.Sprint("host_", i), body).Code }()
+		deadline := time.Now().Add(10 * time.Second)
+		for waiting() < int64(i+1) {
+			select {
+			case code := <-followers:
+				t.Fatalf("follower %d answered %d instead of waiting", i, code)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d waiters, want %d", waiting(), i+1)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if rr := pinnedPut(h, sha, "host_extra", body); rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("waiter past the bound answered %d", rr.Code)
+	}
+	for i := 0; i < 4; i++ {
+		other := []byte(fmt.Sprint("another volume block ", i))
+		if rr := pinnedPut(h, storeTestSHA(other), "host_other", other); rr.Code != http.StatusCreated {
+			t.Fatalf("unrelated volume write behind %d waiters answered %d", maxPinWaitersPerPut, rr.Code)
+		}
+	}
+	close(release)
+	if lc := <-leader; lc < 400 {
+		t.Fatalf("failing leader answered %d", lc)
+	}
+	created := 0
+	for i := 0; i < maxPinWaitersPerPut; i++ {
+		switch code := <-followers; code {
+		case http.StatusCreated:
+			created++
+		case http.StatusNoContent:
+		default:
+			t.Fatalf("follower answered %d", code)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("%d followers stored the block, want 1", created)
+	}
+	if !store.Pinned(sha) || waiting() != 0 || srv.activeWrites.Load() != 0 || srv.activeData.Load() != 0 {
+		t.Fatalf("pinned %v, waiters %d, writes %d, data %d", store.Pinned(sha), waiting(), srv.activeWrites.Load(), srv.activeData.Load())
+	}
+}

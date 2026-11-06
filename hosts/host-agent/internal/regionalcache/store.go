@@ -1439,22 +1439,29 @@ func (s *Store) indexPinLocked(ref pinRef, until time.Time) {
 	if s.pinExpiry == nil {
 		s.pinExpiry = map[int64]map[pinRef]struct{}{}
 	}
-	b := s.pinExpiry[sec]
+	b, queued := s.pinExpiry[sec]
 	if b == nil {
-		// A second is filed once: it is only reclaimed once it has come,
-		// and no pin set after that can run out at or before it.
 		b = map[pinRef]struct{}{}
 		s.pinExpiry[sec] = b
-		heap.Push(&s.pinExpiryAt, sec)
+		// A second is queued once, until reclaimed: an emptied second keeps
+		// its key (nil set) so filing it again does not queue it twice.
+		if !queued {
+			heap.Push(&s.pinExpiryAt, sec)
+		}
 	}
 	b[ref] = struct{}{}
 }
 
 // unindexPinLocked removes ref, filed under until, from the expiry index
-// (s.mu held). An emptied second stays until it is reclaimed.
+// (s.mu held). An emptied second frees its set and stays queued (a nil
+// set) until reclaimed.
 func (s *Store) unindexPinLocked(ref pinRef, until time.Time) {
-	if b := s.pinExpiry[pinSec(until)]; b != nil {
+	sec := pinSec(until)
+	if b := s.pinExpiry[sec]; b != nil {
 		delete(b, ref)
+		if len(b) == 0 {
+			s.pinExpiry[sec] = nil
+		}
 	}
 }
 
@@ -1481,9 +1488,10 @@ func (s *Store) dropPinHolderLocked(sha, holder string) {
 }
 
 // reclaimPinsLocked drops the pins that ran out, from the expiry index: the
-// cost is the pins it drops plus one look at the index when none ran out, so
-// a full table pays nothing per pin for the pins still held (s.mu held). A
-// pin that ran out within the current second waits for the next call.
+// cost is the pins it drops (and the seconds it dequeues) plus one look at
+// the index when none ran out, so a full table pays nothing per pin for the
+// pins still held (s.mu held). A pin that ran out within the current second
+// waits for the next call.
 func (s *Store) reclaimPinsLocked(now time.Time) {
 	nowSec := now.Unix()
 	for s.pinExpiryAt.Len() > 0 && s.pinExpiryAt[0] <= nowSec {
@@ -1503,24 +1511,20 @@ func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 	if until.After(now.Add(MaxPinFor)) {
 		until = now.Add(MaxPinFor)
 	}
+	// Every pin reclaims what ran out, so the index only ever holds the
+	// seconds of the next MaxPinFor; with nothing run out it is one look.
+	s.reclaimPinsLocked(now)
 	hs := s.pins[sha]
 	if !until.After(now) {
 		s.dropPinHolderLocked(sha, holder)
 		return nil
 	}
 	if hs == nil && len(s.pins) >= s.pinLimit() {
-		s.reclaimPinsLocked(now)
-		if len(s.pins) >= s.pinLimit() {
-			return ErrTooManyPins
-		}
+		return ErrTooManyPins
 	}
 	_, held := hs[holder]
 	if !held && s.pinEntries >= s.pinEntryLimit() {
-		s.reclaimPinsLocked(now)
-		if s.pinEntries >= s.pinEntryLimit() {
-			return ErrTooManyPins
-		}
-		hs = s.pins[sha] // the sweep may have dropped it
+		return ErrTooManyPins
 	}
 	if !held && hs != nil && len(hs) >= maxPinHolders {
 		s.pinHeldLocked(sha, now)
