@@ -110,3 +110,11 @@ test('the changed-timer flag is escaped for the heredoc it sits in', async () =>
   expect(bundle).toContain('"\\$cas_gc_timer_changed"');
   expect(bundle).not.toMatch(/[^\\]\$cas_gc_timer_changed/);
 });
+
+// Prod 2026-11-05: a knob changed at 19:36 never reached the run started at 18:17.
+test('the sweep keeps its config fresh, so a lowered knob reaches a running sweep', async () => {
+  const script = await read('../scripts/cas-sweep.ts');
+  expect(script).toContain('startConfigRefresh();');
+  expect(script.indexOf('await loadConfig();')).toBeLessThan(script.indexOf('startConfigRefresh();'));
+  expect(script.indexOf('startConfigRefresh();')).toBeLessThan(script.indexOf('runScheduledCasSweepOnce(state'));
+});

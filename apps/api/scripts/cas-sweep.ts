@@ -17,7 +17,7 @@
 // PT_CAS_GC_ENABLED=0 remains the kill switch.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { cfgNumber, K, loadConfig } from '../src/config';
+import { cfgNumber, K, loadConfig, startConfigRefresh } from '../src/config';
 import { runScheduledCasSweepOnce, sweepRunOutcome } from '../src/casGC';
 import { encodeSweepRunState, endSweepRun, parseSweepRunState, startSweepRun, type SweepRunState } from '../src/casSweepAutopilot';
 import { initObservability, flushSentry } from '../src/observability';
@@ -48,6 +48,11 @@ initObservability({ release: 'cas-sweep' });
 
 try {
   await loadConfig();
+  // Kept fresh for the run's 12 h, like vol-sweep.ts: without this a config change
+  // reached only the next run. Prod 2026-11-05: 6 -> 12 copies at 19:36 never
+  // reached the running sweep, which held 4 x 6 until it was stopped at 23:49, and
+  // the only way to slow it under load was to kill it.
+  startConfigRefresh();
   // The sweep logs its own [db.egress] windows (stderr) and holds its own rate
   // to the same app_config budget as the control plane; its exit report's
   // cum= is the whole run's database egress.

@@ -1096,6 +1096,9 @@ export function __setRevalidateReuseMs(n: number | null): void { revalidateReuse
 let shardWorkersOverride: number | null = null;
 /** Test seam: shard workers regardless of storage.cas_sweep_shard_workers (null = read the knob). */
 export function __setSweepShardWorkers(n: number | null): void { shardWorkersOverride = n; }
+let copyCeilingOverride: (() => number) | null = null;
+/** Test seam: the copy concurrency each batch reads (null = read the knob). */
+export function __setCopyCeilingRead(fn: (() => number) | null): void { copyCeilingOverride = fn; }
 let autothrottleOverride: boolean | null = null;
 /** Test seam: the self-throttle regardless of storage.cas_sweep_autothrottle (null = read the knob). */
 export function __setSweepAutothrottle(v: boolean | null): void { autothrottleOverride = v; }
@@ -2540,7 +2543,9 @@ async function runCasChunkGcInner(
   // storage.cas_sweep_autothrottle on it is a ceiling under one controller that
   // every shard worker shares: the throttle belongs to the bucket, not to a
   // worker, so one SlowDown slows them all. Off, nothing below reads a clock.
-  let copyCeiling = await sweepKnob('CAS_QUARANTINE_COPY_CONCURRENCY', QUARANTINE_COPY_CONCURRENCY, 128);
+  const readCopyCeiling = async (): Promise<number> => copyCeilingOverride?.()
+    ?? sweepKnob('CAS_QUARANTINE_COPY_CONCURRENCY', QUARANTINE_COPY_CONCURRENCY, 128);
+  let copyCeiling = await readCopyCeiling();
   const copyThrottle: { state: CopyThrottle } | null = (autothrottleOverride ?? await sweepFlag('CAS_SWEEP_AUTOTHROTTLE'))
     ? { state: newCopyThrottle(copyCeiling) } : null;
   // Quarantine what one worker's listing has classified so far, then forget it.
@@ -2548,12 +2553,15 @@ async function runCasChunkGcInner(
     if (!buf.keys.length) return undefined;
     // Copied-and-checked sources, deleted once per batch in one DeleteObjects.
     const toDelete: Array<{ key: string; size: number }> = [];
-    const ceiling = copyCeiling = await sweepKnob('CAS_QUARANTINE_COPY_CONCURRENCY', QUARANTINE_COPY_CONCURRENCY, 128);
+    let ceiling = copyCeiling = await readCopyCeiling();
     const meter: CopyMeter | undefined = copyThrottle ? { copyMs: [], throttled: 0 } : undefined;
     let batchEpoch = 0;
     const res = await quarantineInBatches({
       keys: buf.keys, sizes: buf.sizes,
       gate: async () => {
+        // Per batch, not per flush: a 50,000-key flush lasts ~16 min at 50/s, too
+        // slow to be a brake. A lowered knob reaches every worker within a batch.
+        ceiling = copyCeiling = await readCopyCeiling();
         const durationStop = sweepDurationAbort(t0);
         if (durationStop) return { ok: false, reason: durationStop };
         const leaseStop = leaseGuard?.stopReason();
@@ -2606,7 +2614,7 @@ async function runCasChunkGcInner(
       batchSize: QUARANTINE_COPY_BATCH,
       concurrency: copyThrottle
         ? () => { batchEpoch = copyThrottle.state.epoch; return Math.min(copyThrottle.state.concurrency, ceiling); }
-        : ceiling,
+        : () => ceiling,
     });
     skippedRelive += res.skippedRelive;
     buf.keys.length = 0; buf.sizes.length = 0; buf.mtimes.length = 0;
