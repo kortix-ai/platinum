@@ -274,14 +274,15 @@ describe('memory bound', () => {
   test('the reach phase holds a bounded number of bytes for 8 volumes of ~140k objects each, and records and merges lose no sha', async () => {
     // Each volume: S map segments, root 0 and root 1 (root 1 rewrites the
     // last 64 blocks of every segment); disjoint across volumes. Shas are
-    // injective in (kind, volume, segment, index) and spread over shards.
+    // injective in (kind, volume, segment, index) within their first 16 bytes
+    // (the live set's key, LIVE_KEY), and spread over shards.
     const V = 8, S = 34, SEG = 4096;
     const put = (b: Buffer, at: number, k: number, v: number, s: number, i: number) => {
       let x = Math.imul(k * 31 + v, 0x9e3779b1) ^ Math.imul(s * 8191 + i, 0x85ebca6b);
       x = Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) ^ (x >>> 12);
       b.writeUInt32BE(x >>> 0, at);
-      b.writeUInt32BE(k, at + 4); b.writeUInt32BE(v, at + 8); b.writeUInt32BE(s, at + 12); b.writeUInt32BE(i, at + 16);
-      b.fill(7, at + 20, at + 32);
+      b.writeUInt16BE(k, at + 4); b.writeUInt16BE(v, at + 6); b.writeUInt16BE(s, at + 8); b.writeUInt16BE(i, at + 10);
+      b.fill(7, at + 12, at + 32);
     };
     const hex = (k: number, v: number, s: number, i: number) => { const b = Buffer.alloc(32); put(b, 0, k, v, s, i); return b.toString('hex'); };
     // Block i of segment s as root r sees it: root r > 0 owns its last 64.
@@ -458,7 +459,7 @@ describe('fail closed, resume', () => {
 });
 
 describe('a spill left by a sweep that died mid-run is removed by the next sweep', () => {
-  test('dead owners and pre-pid spills older than this process go; live ones stay', async () => {
+  test('dead owners, this process\'s unopened spills and pre-pid spills older than it go; live ones stay', async () => {
     const base = await mkdtemp(join(tmpdir(), 'reap-'));
     try {
       const dead = 2 ** 22 + 12345; // above any default pid_max on the test hosts
@@ -469,13 +470,14 @@ describe('a spill left by a sweep that died mid-run is removed by the next sweep
       };
       await mk(`pt-vol-sweep-${dead}-abc123`);
       await mk(`pt-vol-sweep-${process.pid}-mine01`);
+      await mk(`pt-vol-sweep-${process.pid}-7-left01`);   // this pid, a close that failed
       await mk(`pt-vol-sweep-${process.ppid}-parent`);
       await mk('pt-vol-sweep-gikO9n', 3600_000);   // legacy, older than this process
       await mk('pt-vol-sweep-fresh1');             // legacy, newer than this process
       await mk('unrelated-dir', 3600_000);
       const bootMs = Date.now() - 60_000;
-      const reaped = await reapDeadSpills(base, process.pid, bootMs);
-      expect(reaped.sort()).toEqual([`pt-vol-sweep-${dead}-abc123`, 'pt-vol-sweep-gikO9n'].sort());
+      const reaped = await reapDeadSpills(base, process.pid, bootMs, new Set([join(base, `pt-vol-sweep-${process.pid}-mine01`)]));
+      expect(reaped.sort()).toEqual([`pt-vol-sweep-${dead}-abc123`, `pt-vol-sweep-${process.pid}-7-left01`, 'pt-vol-sweep-gikO9n'].sort());
       expect((await readdir(base)).sort()).toEqual(
         [`pt-vol-sweep-${process.pid}-mine01`, `pt-vol-sweep-${process.ppid}-parent`, 'pt-vol-sweep-fresh1', 'unrelated-dir'].sort());
     } finally {
@@ -534,6 +536,44 @@ describe('a spill stops at its disk floor', () => {
     expect([...got.store.keys()].sort()).toEqual([...plain.store.keys()].sort());
     expect(out.quarantined).toBe(ref.quarantined);
     await rm(base, { recursive: true, force: true });
+  }, SPILL_TEST_MS);
+
+  test('the spill goes to the candidate with the most free space, after every candidate\'s leftovers are removed', async () => {
+    const a = await mkdtemp(join(tmpdir(), 'spill-a-'));
+    const b = await mkdtemp(join(tmpdir(), 'spill-b-'));
+    const prev = process.env.STATE_DIRECTORY;
+    process.env.STATE_DIRECTORY = `${a}:${b}`;
+    try {
+      const dead = 2 ** 22 + 4321;
+      await mkdir(join(a, `pt-vol-sweep-${dead}-x`));
+      await writeFile(join(a, `pt-vol-sweep-${dead}-x`, 'pass-0'), 'x');
+      await mkdir(join(b, `pt-vol-sweep-${process.pid}-9-y`));
+      const seen = new Set<string>();
+      const kept: string[][] = [];
+      const got = clone(world(3, 120, 200));
+      const plain = clone(world(3, 120, 200));
+      const out = await sweepSharded(fakeIO(got, { p: null }), {
+        now: NOW, trashMs: TRASH_MS, shards: 1, shardsPerPass: 1, parallel: 4,
+        spillDisk: { checkBytes: 1, minFreeBytes: GiB, freeBytes: async (d) => {
+          seen.add(d);
+          if (d === b) kept.push(await readdir(b));
+          return d === b ? 20 * GiB : 5 * GiB;
+        } },
+      });
+      const ref = await sweepSharded(fakeIO(plain, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 1, shardsPerPass: 1, parallel: 4, tmpDir: a });
+      expect(out.complete).toBe(true);
+      expect(out.quarantined).toBe(ref.quarantined);
+      expect([...got.store.keys()].sort()).toEqual([...plain.store.keys()].sort());
+      expect(seen.has(a) && seen.has(b)).toBe(true);
+      // Mid-walk reads are of b, which held this sweep's spill and nothing else.
+      expect(kept.some((names) => names.length === 1 && names[0]!.startsWith(`pt-vol-sweep-${process.pid}-`) && names[0] !== `pt-vol-sweep-${process.pid}-9-y`)).toBe(true);
+      expect(await readdir(a)).toEqual([]);
+      expect(await readdir(b)).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.STATE_DIRECTORY; else process.env.STATE_DIRECTORY = prev;
+      await rm(a, { recursive: true, force: true });
+      await rm(b, { recursive: true, force: true });
+    }
   }, SPILL_TEST_MS);
 
   test('free space it cannot read does not stop a sweep', async () => {

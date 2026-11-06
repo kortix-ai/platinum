@@ -20,7 +20,7 @@ import urllib.parse
 
 import gutil as g
 from checks_deep_account import (TMP, WORKER, Undo, call, expect, hide, mint, mutating, new_secret, new_webhook,
-                                 other_key, refusal, show, upload_worker, whoami)
+                                 other_key, refusal, show, upload_worker, whoami, workers_on)
 from core import Fail, Skip, check
 
 Z = "01GIGAGIGAGIGAGIGAGIGAGIGA"
@@ -361,11 +361,15 @@ def account_resources(ctx):
             P("GET", f"/v1/workers/{WORKER}")
             P("GET", f"/v1/workers/{WORKER}/versions")
             P("POST", f"/v1/workers/{WORKER}/activate", {"version": wver})
+        # Workers are granted per org: an org without them lists nothing and gets 404.
         code, lst, _ = call(ctx, "GET", "/v1/workers", key=kb)
-        a_only = {w["name"] for w in expect(*call(ctx, "GET", "/v1/workers")[:2], 200, "GET /v1/workers").get("workers", [])}
-        b_names = {w.get("name") for w in (lst or {}).get("workers", [])} if isinstance(lst, dict) else set()
-        if wver and WORKER in b_names and WORKER in a_only:
-            ctx.note("org B lists a worker with A's worker name (B deployed its own?)")
+        if not workers_on(ctx, key=kb) and code != 404:
+            P.sev1.append(f"org B has no Workers, GET /v1/workers answered {code}")
+        if workers_on(ctx):
+            a_only = {w["name"] for w in expect(*call(ctx, "GET", "/v1/workers")[:2], 200, "GET /v1/workers").get("workers", [])}
+            b_names = {w.get("name") for w in (lst or {}).get("workers", [])} if isinstance(lst, dict) else set()
+            if wver and WORKER in b_names and WORKER in a_only:
+                ctx.note("org B lists a worker with A's worker name (B deployed its own?)")
 
         # B's own refused attempts on A's ids are audited in B's org (unaudited_mutation, status
         # error, actor = B's key): that is B's history, not A's. A row about A's resource that

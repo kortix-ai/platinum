@@ -21,8 +21,8 @@
 #   - the apt package cache
 #   - rotated logs (*.gz, *.1 .. *.9, *.old) under /var/log
 #   - pt-install-bundle-* / pt-version-* / pt-vol-sweep-* temp dirs in /tmp
-#     left by a control plane process that no longer exists (each live process
-#     builds its bundle at boot and a volume sweep spills gigabytes there; a
+#     (and pt-vol-sweep-* in /var/lib/platinum) left by a control plane
+#     process that no longer exists (each live process builds its bundle at boot and a volume sweep spills gigabytes there; a
 #     swapped-out, SIGKILLed or OOM-killed one never runs its cleanup). On
 #     2026-10-27 three leaked sweep spills were 7 GB of pt-cp's 17 GB disk.
 #   - upload spool files older than 48 h (the API's own orphan age is 24 h and
@@ -116,8 +116,9 @@ say "-- orphaned install-bundle / sweep-spill temp dirs"
 # removed only when that pid is dead: the block sweep runs in its own unit
 # (platinum-vol-sweep.service, scripts/vol-sweep.ts), not in server.ts, and a
 # big org's call holds its spill for days, longer than any control plane
-# between deploys. The same rule as reapDeadSpills (src/vol/sweep.ts).
-for d in /tmp/pt-vol-sweep-*; do
+# between deploys. The same rule as reapDeadSpills (src/vol/sweep.ts). A spill
+# goes to /tmp or the state directory, whichever has more free space.
+for d in /tmp/pt-vol-sweep-* /var/lib/platinum/pt-vol-sweep-*; do
   [ -d "$d" ] || continue
   pid=$(basename "$d" | sed -nE 's/^pt-vol-sweep-([0-9]+)-.*/\1/p')
   [ -n "$pid" ] || continue
