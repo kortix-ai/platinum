@@ -111,7 +111,7 @@ func (m *Mount) keepFlushes(f *flushState) {
 	f.keep = kept
 	f.keepMu.Unlock()
 
-	done := map[*flushRecord]bool{}
+	done, failed := map[*flushRecord]bool{}, map[*flushRecord]bool{}
 	for _, r := range due {
 		err := m.storeFlushRecord(ctx, r)
 		if err == nil {
@@ -125,6 +125,7 @@ func (m *Mount) keepFlushes(f *flushState) {
 				map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
 			continue
 		}
+		failed[r] = true
 		log.Printf("[vold] %s keep a peer flush of epoch %d: %v", m.key(), r.epoch, err)
 	}
 
@@ -138,8 +139,10 @@ func (m *Mount) keepFlushes(f *flushState) {
 			continue
 		}
 		kept = append(kept, r)
+		// Only a copy that failed waits to be tried again; a record that came
+		// due during this pass (or was added during it) runs at once.
 		wait := max(after-time.Since(r.at), 0)
-		if wait == 0 {
+		if failed[r] {
 			wait = flushKeepRetry
 		}
 		if next < 0 || wait < next {

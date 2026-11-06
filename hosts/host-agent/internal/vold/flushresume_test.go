@@ -161,12 +161,42 @@ func TestFlushReplaySkipsCommittedManifests(t *testing.T) {
 	}
 }
 
+// keepDue makes every keep record of m due (as if half its pin had passed)
+// and runs one keep pass, with no timer. It fails the test with the copy's
+// error when a record is left.
+func keepDue(t *testing.T, m *Mount) {
+	t.Helper()
+	f := m.fdur.Load()
+	f.keepMu.Lock()
+	n := len(f.keep)
+	for _, r := range f.keep {
+		r.at = time.Now().Add(-time.Duration(flushKeepAfter.Load()))
+	}
+	f.keepMu.Unlock()
+	if n == 0 {
+		t.Fatal("no keep records")
+	}
+	m.keepFlushes(f)
+	f.keepMu.Lock()
+	left := append([]*flushRecord(nil), f.keep...)
+	f.keepMu.Unlock()
+	if len(left) > 0 {
+		t.Fatalf("%d of %d records left after a keep pass: %v", len(left), n, m.storeFlushRecord(context.Background(), left[0]))
+	}
+}
+
+// slowKeep keeps every keep timer of the test from firing: the test runs
+// the passes itself.
+func slowKeep(t *testing.T) {
+	old := flushKeepAfter.Load()
+	flushKeepAfter.Store(int64(time.Hour))
+	t.Cleanup(func() { flushKeepAfter.Store(old) })
+}
+
 // A flush the L2 alone took is copied to the store before its pin runs out,
 // so the chain rebuilds the device once the L2 has dropped everything.
 func TestFlushKeptInStoreBeforePinRunsOut(t *testing.T) {
-	old := flushKeepAfter.Load()
-	flushKeepAfter.Store(int64(20 * time.Millisecond))
-	t.Cleanup(func() { flushKeepAfter.Store(old) })
+	slowKeep(t)
 	const size = 8 * BlockSize
 	m, l2, st := newDurMount(t, size, DurabilityPeer)
 	ctx, org := context.Background(), m.org()
@@ -176,21 +206,12 @@ func TestFlushKeptInStoreBeforePinRunsOut(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	head := headOf(t, m).Head
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := st.Get(ctx, org, head); err == nil {
-			m.fdur.Load().keepMu.Lock()
-			n := len(m.fdur.Load().keep)
-			m.fdur.Load().keepMu.Unlock()
-			if n == 0 {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the flushes were not copied to the store")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if st.count() != 0 {
+		t.Fatalf("%d objects in the store with the L2 up", st.count())
+	}
+	keepDue(t, m)
+	if _, err := st.Get(ctx, org, headOf(t, m).Head); err != nil {
+		t.Fatalf("the head manifest is not in the store: %v", err)
 	}
 	l2.mu.Lock()
 	clear(l2.m)
@@ -321,9 +342,7 @@ func TestFlushChainResumeReadsForwardFromTheHead(t *testing.T) {
 // the recovered Mount still copies the previous process's L2-only flushes,
 // blocks included, to the store before their pins run out.
 func TestFlushRecoveredIdleMountKeepsItsFlushes(t *testing.T) {
-	old := flushKeepAfter.Load()
-	t.Cleanup(func() { flushKeepAfter.Store(old) })
-	flushKeepAfter.Store(int64(time.Hour)) // the old process never copies
+	slowKeep(t)
 	const size = 8 * BlockSize
 	m, l2, st := newDurMount(t, size, DurabilityPeer)
 	ctx, org := context.Background(), m.org()
@@ -337,26 +356,30 @@ func TestFlushRecoveredIdleMountKeepsItsFlushes(t *testing.T) {
 		t.Fatalf("%d objects in the store with the L2 up", st.count())
 	}
 
-	flushKeepAfter.Store(int64(20 * time.Millisecond))
+	// The restart: the old process's records are gone with it.
 	m2 := takeOver(m)
 	m2.resumeFlushChainSoon()
-	head := headOf(t, m).Head
-	deadline := time.Now().Add(10 * time.Second)
+	// Resume and recall run in the background without timers; wait for them.
+	deadline := time.Now().Add(time.Minute)
 	for {
 		f := m2.fdur.Load()
 		f.mu.Lock()
 		resumed := f.resumed
 		f.mu.Unlock()
 		f.keepMu.Lock()
-		n, armed := len(f.keep), f.keepArmed
+		n := len(f.keep)
 		f.keepMu.Unlock()
-		if _, err := st.Get(ctx, org, head); err == nil && resumed && n == 0 && !armed {
+		if resumed && n == 3 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the recovered Mount did not keep its flushes (resumed %v, %d records)", resumed, n)
+			t.Fatalf("the recovered Mount did not recall its chain (resumed %v, %d records)", resumed, n)
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
+	}
+	keepDue(t, m2)
+	if _, err := st.Get(ctx, org, headOf(t, m).Head); err != nil {
+		t.Fatalf("the head manifest is not in the store: %v", err)
 	}
 	l2.mu.Lock()
 	clear(l2.m)
