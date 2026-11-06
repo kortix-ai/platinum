@@ -4,11 +4,13 @@ import {
   HOMEPAGE_MARKDOWN,
   HOMEPAGE_MARKDOWN_TOKENS,
 } from '@/lib/agent-discovery';
+import { isRickrolled, RICKROLL_URL } from '@/lib/claim-rickroll';
 import { PTXP_PATHS } from '@/lib/ptxp-access';
 import { ptxpGate } from '@/lib/ptxp-gate';
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  if (isRickrolled(pathname)) return NextResponse.redirect(RICKROLL_URL, 307);
   // PTXP is private (lib/ptxp-access.ts): 404 unless the caller's org has it.
   if (PTXP_PATHS.test(pathname)) return ptxpGate(request);
   if (pathname !== '/') return NextResponse.next();
@@ -27,4 +29,6 @@ export async function proxy(request: NextRequest) {
   return NextResponse.next();
 }
 
-export const config = { matcher: ['/', '/ptxp', '/ptxp/:path*', '/experience', '/experience/:path*'] };
+export const config = {
+  matcher: ['/', '/ptxp', '/ptxp/:path*', '/experience', '/experience/:path*', '/G4J42', '/0X4E'],
+};
