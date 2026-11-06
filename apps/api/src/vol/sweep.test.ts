@@ -492,6 +492,9 @@ describe('a spill left by a sweep that died mid-run is removed by the next sweep
 // root disk and stopped only on ENOSPC, with the disk already full.
 describe('a spill stops at its disk floor', () => {
   const GiB = 2 ** 30;
+  // Real files, up to two whole sweeps: 3 s on a quiet runner, past bun's default
+  // 5 s on a loaded one (Dev 5629d0193, 2026-11-06).
+  const SPILL_TEST_MS = 60_000;
   // One pass and ~5 MB of records: buffers of ~1.2 MB fill during the walk. A
   // smaller walk flushes only at seal, and would not exercise the mid-walk stop.
   const run = async (spillDisk: { minFreeBytes?: number; checkBytes?: number; freeBytes?: (d: string) => Promise<number> }) => {
@@ -508,7 +511,7 @@ describe('a spill stops at its disk floor', () => {
     expect([...got.store.keys()].sort()).toEqual(before);
     expect(await readdir(base)).toEqual([]);
     await rm(base, { recursive: true, force: true });
-  });
+  }, SPILL_TEST_MS);
 
   test('a disk that falls under it mid-walk stops the sweep, deletes nothing and removes the spill', async () => {
     let reads = 0;
@@ -520,7 +523,7 @@ describe('a spill stops at its disk floor', () => {
     expect([...got.store.keys()].sort()).toEqual(before);
     expect(await readdir(base)).toEqual([]);
     await rm(base, { recursive: true, force: true });
-  });
+  }, SPILL_TEST_MS);
 
   test('above the floor a sweep decides what it decided without one', async () => {
     const { got, base, attempt } = await run({ minFreeBytes: GiB, checkBytes: 1, freeBytes: async () => 13 * GiB });
@@ -531,11 +534,11 @@ describe('a spill stops at its disk floor', () => {
     expect([...got.store.keys()].sort()).toEqual([...plain.store.keys()].sort());
     expect(out.quarantined).toBe(ref.quarantined);
     await rm(base, { recursive: true, force: true });
-  });
+  }, SPILL_TEST_MS);
 
   test('free space it cannot read does not stop a sweep', async () => {
     const { base, attempt } = await run({ checkBytes: 1, freeBytes: async () => { throw new Error('statfs EIO'); } });
     expect((await attempt).complete).toBe(true);
     await rm(base, { recursive: true, force: true });
-  });
+  }, SPILL_TEST_MS);
 });
