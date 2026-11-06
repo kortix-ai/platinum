@@ -15,7 +15,9 @@ import (
 )
 
 // fakeHelper writes a stand-in pt-volfs: it answers OPEN and STATFS from a
-// canned reply stream, then runs tail (shell). No environment reaches a
+// canned reply stream, then runs tail (shell). cat does not get its stdin: a
+// kill landing as cat exits would leave the pipe open behind it, and the
+// host's next call would write and read the canned STATFS from a dead helper. No environment reaches a
 // helper, so everything it needs is in the script.
 func fakeHelper(t *testing.T, tail string) string {
 	t.Helper()
@@ -39,7 +41,7 @@ func fakeHelper(t *testing.T, tail string) string {
 		t.Fatal(err)
 	}
 	script := filepath.Join(dir, "pt-volfs")
-	body := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'pt-volfs 2 (fake)'; exit 0; }\n/bin/cat %s\n%s\n", replies, tail)
+	body := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'pt-volfs 2 (fake)'; exit 0; }\n/bin/cat %s </dev/null\n%s\n", replies, tail)
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
