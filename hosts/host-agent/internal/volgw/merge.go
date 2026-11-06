@@ -240,7 +240,11 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (_ *MergeComplete, err 
 	// the job, so they load for the whole batch at once; only the apply,
 	// which reads the head as earlier jobs left it, runs in FIFO order.
 	ins := g.loadJobs(ctx, s, r.Jobs, subs)
-	if s.checkIndex = g.sampleIndexCheck(r, s.baseIdx); s.checkIndex {
+	// A sampled check walks whole images (indexcheck.go): under
+	// IndexCheckEnforce it gates the merge, so it runs here; otherwise it is
+	// an audit of what the merge published, run after it and off its path.
+	sampled := g.sampleIndexCheck(r, s.baseIdx)
+	if s.checkIndex = sampled && g.cfg.IndexCheckEnforce; s.checkIndex {
 		if err := g.checkSides(ctx, s, r.Jobs, subs, ins); err != nil {
 			return nil, err
 		}
@@ -351,6 +355,9 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (_ *MergeComplete, err 
 		if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
 			return nil, batchFailed(fmt.Errorf("volgw: merge complete: %w", err))
 		}
+	}
+	if sampled && !s.checkIndex {
+		g.auditMerge(r, subs, applied, out)
 	}
 	return out, nil
 }
