@@ -30,6 +30,23 @@ export function startEnvPayload(env: Record<string, string> | null | undefined):
   return envPayload(env, cfgNumber(K.START_ENV_BY_REF_MIN_BYTES));
 }
 
+/** A reference needs no env at all, so a /start asks the row for it only when it may be copied. */
+export function startEnvRefMinBytes(): number {
+  const min = cfgNumber(K.START_ENV_BY_REF_MIN_BYTES);
+  return min > 0 ? min : 2 ** 31 - 1; // 0 turns the reference off: every env is read and copied
+}
+
+/**
+ * The env part of a sandbox.start payload from a row read by sandboxes.ts's
+ * sandboxStartRowById, which leaves out an env stored at or over
+ * startEnvRefMinBytes. `envByRef` says it did: that is a reference, not an empty
+ * env. A stored size can be under the raw size (compression), so what the row
+ * did carry is still judged by startEnvPayload.
+ */
+export function startEnvPayloadOfRow(row: { envVars: Record<string, string> | null; envByRef: boolean }): Record<string, unknown> {
+  return row.envByRef ? { [ENV_BY_REF_KEY]: 1 } : startEnvPayload(row.envVars);
+}
+
 /**
  * The env part of a sandbox.create / restore_clone payload. The spawn
  * transaction inserts the sandbox row with this same env before it enqueues

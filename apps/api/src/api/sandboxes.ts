@@ -119,7 +119,7 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { createEnvPayload, startEnvPayload } from '../hostCommandEnv';
+import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
 import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -2507,11 +2507,28 @@ const prepLite = (crossOrg: boolean) => db.select(SANDBOX_LIST_COLUMNS).from(san
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_lite_any' : 'sbx_by_id_lite_org');
 const prepRunning = (crossOrg: boolean) => db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes)
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_running_any' : 'sbx_by_id_running_org');
+/**
+ * /start's row: every column, and env_vars only when it may be copied into the
+ * command. A big env goes by reference (hostCommandEnv.ts), so nothing on this
+ * path uses its value, and the row used to carry it twice. Prod 2026-11-06: one
+ * tenant's env is ~190 KB of incompressible values, and on the control plane's
+ * link 168 KB took 71-133 ms against 30 ms for 1 KB. Its start's `load` was 73 ms
+ * against 16, and `reads` 61 against 28.
+ */
+const START_SANDBOX_COLUMNS = {
+  ...SANDBOX_LIST_COLUMNS,
+  envVars: sqlExpr<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sqlExpr.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`
+    .mapWith(sandboxes.envVars),
+  envByRef: sqlExpr<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sqlExpr.placeholder('envRefMin')}, false)`,
+};
+const prepStart = (crossOrg: boolean) => db.select(START_SANDBOX_COLUMNS).from(sandboxes)
+  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_start_any' : 'sbx_by_id_start_org');
 const sbxByIdQ: {
   full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>;
   lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>>;
   running: Partial<Record<'any' | 'org', ReturnType<typeof prepRunning>>>;
-} = { full: {}, lite: {}, running: {} };
+  start: Partial<Record<'any' | 'org', ReturnType<typeof prepStart>>>;
+} = { full: {}, lite: {}, running: {}, start: {} };
 const byIdParams = (auth: AuthCtx, id: string, crossOrg: boolean) => crossOrg ? { id } : { id, orgId: auth.orgId };
 
 /** Every column, env_vars included. */
@@ -2523,6 +2540,19 @@ export async function sandboxRowById(auth: AuthCtx, id: string): Promise<typeof 
   const crossOrg = isCrossOrgActor(auth);
   const q = sbxByIdQ.full[crossOrg ? 'any' : 'org'] ??= prepFull(crossOrg);
   const [row] = await q.execute(byIdParams(auth, id, crossOrg));
+  return row;
+}
+
+/** /start's row (START_SANDBOX_COLUMNS). */
+async function sandboxStartRowById(auth: AuthCtx, id: string) {
+  const crossOrg = isCrossOrgActor(auth);
+  const envRefMin = startEnvRefMinBytes();
+  if (!canPrepare()) {
+    const [row] = await db.select(START_SANDBOX_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    return row;
+  }
+  const q = sbxByIdQ.start[crossOrg ? 'any' : 'org'] ??= prepStart(crossOrg);
+  const [row] = await q.execute({ ...byIdParams(auth, id, crossOrg), envRefMin });
   return row;
 }
 
@@ -7576,8 +7606,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const creditGateAsked = Date.now();
     const creditGateEarly = auth.orgId && !isCrossOrgActor(auth) ? creditGateBlockReason(auth.orgId) : null;
     creditGateEarly?.catch(() => {}); // a refusal above the gate never reads it
-    const loaded = await loadSbxWithEnv(c);
-    let sbx = loaded.sbx;
+    let sbx = await sandboxStartRowById(auth, id);
     timing.mark('load');
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then start() back to back: the pause is still `stopping`. Let the
@@ -7585,7 +7614,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state === 'stopping') {
       await waitForSandboxTarget(id, 'stopping', 'stopped', RESUME_SETTLE_WAIT_MS);
       invalidateSbx(id);
-      sbx = (await loadSbxWithEnv(c)).sbx;
+      sbx = await sandboxStartRowById(auth, id);
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
@@ -7710,7 +7739,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const earlyNeighbour = earlyHostId && earlyIp ? ipNeighbourActive(earlyHostId, earlyIp) : null;
     earlyNeighbour?.catch(() => {});
     const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost] = await Promise.all([
-      db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
+      db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
       requiredSecretPolicyVForSandbox(id),
       sandboxMountPlacement(id),
       import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
@@ -7719,7 +7748,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
       ? earlyHost : await sourceHostQuery(hostId))[0];
     timing.mark('reads');
-    if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
+    if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
     // A sandbox whose root disk is a volume keeps nothing on its last host:
     // its start is a cold boot of the volume's head, placed like a create.
@@ -8232,7 +8261,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Re-load to pick up a host_id rebind from the unarchive or relocation branch
     // above. Otherwise nothing has written this row since the read beside the
     // claim, and the tombstone re-check below still guards the claim itself.
-    const [fresh] = rowMoved || !taken ? await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1) : [taken];
+    const [fresh] = rowMoved || !taken ? await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, id)).limit(1) : [taken];
     timing.mark('fresh');
     // Resuming re-enters the org resource pool (a stopped box had freed it). Check
     // before re-reserving host capacity. This box is already claimed 'starting' here, so
@@ -8340,7 +8369,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
                  // A big env goes by reference: the poll reads it from the
                  // sandbox row at delivery (hostCommandEnv.ts).
-                 ...startEnvPayload(sbx.envVars),
+                 ...startEnvPayloadOfRow(sbx),
                  // The address the memory image carries. Lets the host refuse an
                  // occupied one before it fetches the snapshot from S3.
                  ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),

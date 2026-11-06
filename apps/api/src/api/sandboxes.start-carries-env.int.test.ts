@@ -21,11 +21,13 @@
 // contract: the agent's half (merge onto the managed settings rather than
 // replace) lives in hosts/host-agent/cmd/host-agent/main.go.
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { randomBytes } from 'node:crypto';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
+import { egressMeter } from '../db/egressMeter';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '';
@@ -168,6 +170,28 @@ describe('a start whose env is big', () => {
     expect(cmd.payload.envVars).toEqual(env);
     expect('envVarsFromSandbox' in cmd.payload).toBe(false);
     expect(cmd.payload).toMatchObject({ runtime: 'microvm', orgId: ORG, sandboxId: id });
+  });
+
+  // Prod 2026-11-06: one tenant's env is ~190 KB, and /start read it twice to do
+  // nothing with it (a reference needs no value). 168 KB took 71-133 ms on the
+  // control plane's link against 30 ms for 1 KB, so its start's `load` was 73 ms
+  // against 16 and `reads` 61 against 28.
+  dbTest('is not read at all: no statement of the start receives it', async () => {
+    // Incompressible, like that tenant's: bigEnv() compresses under the threshold,
+    // so its row carries it and the raw size sends it by reference.
+    const env = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`RAND_${i}`, randomBytes(2_000).toString('hex')]));
+    const id = await stopped(env, 'microvm');
+    const envBytes = Buffer.byteLength(JSON.stringify(env));
+    egressMeter.roll(1_000); // start a clean window
+    const res = await app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+    const window = egressMeter.roll(1_000);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect((await startPayload(id))!.envVarsFromSandbox).toBe(1);
+    expect(window.top.length).toBeGreaterThan(0);
+    for (const s of window.top) expect(s.bytes, s.text).toBeLessThan(envBytes / 2);
+    // The host still gets all of it, from the poll.
+    const cmd = (await deliver()).find((r: any) => r.sandbox_id === id && r.op === 'sandbox.start');
+    expect(cmd.payload.envVars).toEqual(env);
   });
 
   dbTest('when the env cannot be read, that command waits for the next poll and the others go out', async () => {
