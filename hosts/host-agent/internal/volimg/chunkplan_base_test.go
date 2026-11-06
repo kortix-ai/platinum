@@ -2,16 +2,27 @@ package volimg
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// slowRecipes answers each recipe read after a delay, counting how many are
-// in flight at once.
+// quorumWait is how long a read waits for its quorum before it fails the plan.
+// It only ends a plan that will never reach the quorum.
+const quorumWait = 30 * time.Second
+
+// slowRecipes holds every recipe read until quorum of them are in flight at
+// once, then answers after a delay, counting how many are in flight. A plan
+// that reads fewer at a time never reaches the quorum and fails on its first
+// read.
 type slowRecipes struct {
 	*MemStore
 	delay                time.Duration
+	quorum               int64
+	reached              chan struct{}
+	reach                sync.Once
 	gets, inFlight, peak atomic.Int64
 }
 
@@ -21,15 +32,24 @@ func (s *slowRecipes) GetRecipe(ctx context.Context, org, sha string) (*Recipe, 
 	defer s.inFlight.Add(-1)
 	for p := s.peak.Load(); n > p && !s.peak.CompareAndSwap(p, n); p = s.peak.Load() {
 	}
+	if n >= s.quorum {
+		s.reach.Do(func() { close(s.reached) })
+	}
+	select {
+	case <-s.reached:
+	case <-time.After(quorumWait):
+		return nil, fmt.Errorf("%d reads in flight after %s, wanted %d at once", s.peak.Load(), quorumWait, s.quorum)
+	}
 	time.Sleep(s.delay)
 	return s.MemStore.GetRecipe(ctx, org, sha)
 }
 
-// A plan reads the base recipes of the blocks it partly rewrites a bounded
-// number at a time, in a fraction of the time one after another takes, and
-// never reads one for a block it rewrites whole.
+// A plan reads the base recipes of the blocks it partly rewrites a full window
+// at a time and never more, and never reads one for a block it rewrites whole.
+// The window is proved by counting reads in flight, not by timing the plan:
+// a timed bound also measures how busy the machine is.
 func TestPlanReadsBaseRecipesAhead(t *testing.T) {
-	const n, whole, delay = 48, 8, 50 * time.Millisecond // 2 s one at a time
+	const n, whole, delay = 48, 8, 50 * time.Millisecond
 	st := NewMemStore()
 	img := cdcData(3, n*BlockSize)
 	blocks := make([]int64, n)
@@ -49,14 +69,12 @@ func TestPlanReadsBaseRecipesAhead(t *testing.T) {
 	for b := 0; b < n; b++ {
 		copy(img[b*BlockSize:], cdcData(uint64(100+b), UnitSize))
 	}
-	slow := &slowRecipes{MemStore: st, delay: delay}
-	start := time.Now()
+	slow := &slowRecipes{MemStore: st, delay: delay, quorum: min(baseAhead, n-whole), reached: make(chan struct{})}
 	plan, err := PlanChunks(ChunkPlanIn{Blocks: blocks, Read: read,
 		Dirty: func(u int64) bool { return u%unitsPerBlock == 0 || u/unitsPerBlock < whole },
 		Base: func(blk int64) (*Recipe, error) {
 			return slow.GetRecipe(context.Background(), "org", base[blk].String())
 		}})
-	took := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,11 +84,8 @@ func TestPlanReadsBaseRecipesAhead(t *testing.T) {
 	if plan.Stats.Inherited == 0 {
 		t.Fatal("nothing inherited from the base")
 	}
-	if serial := (n - whole) * delay; took > serial/4 {
-		t.Fatalf("plan took %s, one read after another takes %s", took, serial)
-	}
 	if p := slow.peak.Load(); p > baseAhead {
 		t.Fatalf("%d reads in flight, bound is %d", p, baseAhead)
 	}
-	t.Logf("%d base recipes in %s, peak %d reads in flight", n-whole, took, slow.peak.Load())
+	t.Logf("%d base recipes, peak %d reads in flight", n-whole, slow.peak.Load())
 }
