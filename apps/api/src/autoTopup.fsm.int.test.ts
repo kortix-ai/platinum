@@ -26,6 +26,8 @@ const stripeState: any = {
   cancels: [] as any[],
   cancelImpl: null as null | ((id: string) => Promise<any>),
   retrieved: { status: 'requires_action' } as any,
+  invoices: [] as any[],
+  piListThrows: false,
 };
 
 mock.module('./stripe', () => ({
@@ -43,7 +45,15 @@ mock.module('./stripe', () => ({
         if (stripeState.cancelImpl) return stripeState.cancelImpl(id);
         return { id, status: 'canceled' };
       },
-      list: async () => ({ data: [] }),
+      list: async () => {
+        if (stripeState.piListThrows) throw new Error('stripe unavailable');
+        return { data: [] };
+      },
+    },
+    invoices: {
+      list: async () => ({ data: stripeState.invoices, has_more: false }),
+      retrieve: async (id: string) => stripeState.invoices.find((i: any) => i.id === id) ?? { id, status: 'open' },
+      voidInvoice: async (id: string) => ({ id, status: 'void' }),
     },
     paymentMethods: { detach: async (id: string) => ({ id }) },
   }),
@@ -94,6 +104,22 @@ async function reseed() {
   stripeState.cancels = [];
   stripeState.cancelImpl = null;
   stripeState.retrieved = { status: 'requires_action' };
+  stripeState.invoices = [];
+  stripeState.piListThrows = false;
+}
+
+/** An in-flight attempt the CP lost track of `hoursAgo` hours ago. */
+async function strand(mode: 'payment_intent' | 'invoice', hoursAgo: number): Promise<string> {
+  const id = `tua_fsm_${RUN}_${++piSeq}`;
+  await pg!`INSERT INTO topup_attempts (id, org_id, state, trigger_balance_micros, threshold_micros,
+              target_micros, charge_cents, credit_micros, stripe_idempotency_key, payment_method_id,
+              charge_mode, created_at, updated_at)
+            VALUES (${id}, ${ORG}, 'processing', 0, ${10 * M}, ${60 * M}, 5900, ${59 * M},
+                    ${'topup_' + id}, ${CARD_ID}, ${mode},
+                    now() - make_interval(hours => ${hoursAgo}), now() - make_interval(hours => ${hoursAgo}))`;
+  // Off, so the sweep half of the cycle cannot charge: only the reaper acts.
+  await pg!`UPDATE credit_accounts SET auto_topup_enabled = false WHERE org_id = ${ORG}`;
+  return id;
 }
 
 const account = async () =>
@@ -233,4 +259,38 @@ dbTest('a requires_action charge the customer completed meanwhile is granted, no
   expect(a.state).toBe('succeeded');
   expect(a.granted_at).not.toBeNull();
   expect(Number((await account()).balance_micros)).toBe(before + 59 * M);
+});
+
+// ── a wedged in-flight slot has a way out, or pages ───────────────────────
+
+dbTest('an invoice-mode attempt past the key window with NO invoice at Stripe is abandoned, freeing the slot', async () => {
+  await reseed();
+  const id = await strand('invoice', 21);
+  stripeState.invoices = [{ id: 'in_other', status: 'paid', metadata: { topup_attempt_id: 'tua_someone_else' } }];
+  await sweepAutoTopups();
+  expect((await attempt(id)).state).toBe('failed');
+});
+
+dbTest('an invoice-mode attempt past the key window whose invoice WAS paid is settled from it', async () => {
+  await reseed();
+  const id = await strand('invoice', 21);
+  const before = Number((await account()).balance_micros);
+  stripeState.invoices = [{
+    id: `in_fsm_${RUN}_${++piSeq}`, status: 'paid', amount_due: 5900, amount_paid: 5900, currency: 'usd',
+    payment_intent: { id: `pi_fsm_${RUN}_${++piSeq}`, status: 'succeeded' }, metadata: { topup_attempt_id: id },
+  }];
+  await sweepAutoTopups();
+  const a = await attempt(id);
+  expect(a.state).toBe('succeeded');
+  expect(Number((await account()).balance_micros)).toBe(before + 59 * M);
+});
+
+dbTest('an attempt the reaper cannot resolve is left holding the slot AND pages an operator', async () => {
+  await reseed();
+  const id = await strand('payment_intent', 21);
+  stripeState.piListThrows = true;                 // the read-only scan cannot reach Stripe
+  await sweepAutoTopups();
+  expect((await attempt(id)).state).toBe('processing');      // never guessed into "no charge"
+  const audits = (await pg!`SELECT action FROM audit_events WHERE org_id = ${ORG} AND resource_id = ${id}`) as any[];
+  expect(audits.map((r: any) => r.action)).toContain('billing.topup_stuck');
 });

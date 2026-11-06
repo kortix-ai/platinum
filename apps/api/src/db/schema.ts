@@ -3574,7 +3574,9 @@ export const billingOrders = pgTable('billing_orders', {
   quotedCreditMicros: bigint('quoted_credit_micros', { mode: 'number' }).notNull(),
   currency:           text('currency').notNull().default('usd'),
   packSnapshot:       jsonb('pack_snapshot').$type<Record<string, unknown>>().default({}),
-  // 'quoted' | 'paid' | 'granted' | 'refunded' | 'disputed' | 'canceled' | 'expired'
+  // ORDER_STATES in billingOrders.ts: 'quoted' | 'paid' | 'granted' | 'refunded' |
+  // 'disputed' | 'canceled' | 'expired' | 'held' (paid at Stripe, not credited:
+  // an operator must refund or grant).
   state:              text('state').notNull().default('quoted'),
   createdBy:          text('created_by'),
   createdAt:          timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -3582,6 +3584,9 @@ export const billingOrders = pgTable('billing_orders', {
 }, (t) => ({
   orgTimeIdx: index('billing_orders_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
   stateIdx:   index('billing_orders_state_idx').on(t.state),
+  // Added NOT VALID (see its migration).
+  stateCk:    check('billing_orders_state_ck',
+    sql`${t.state} in ('quoted', 'paid', 'granted', 'refunded', 'disputed', 'canceled', 'expired', 'held')`),
 }));
 
 // ── Saved cards ───────────────────────────────────────────────────────────

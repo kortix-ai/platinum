@@ -21,6 +21,7 @@ afterAll(async () => {
   await pg`DELETE FROM topup_attempts WHERE org_id = ${org}`;
   await pg`DELETE FROM billing_invoices WHERE org_id = ${org}`;
   await pg`DELETE FROM billing_refund_requests WHERE org_id = ${org}`;
+  await pg`DELETE FROM billing_orders WHERE org_id = ${org}`;
   await cleanupOrg(pg, org);
   await pg.end();
 });
@@ -51,4 +52,13 @@ dbTest('billing_refund_requests.state refuses an unknown state', async () => {
     VALUES (${id}, ${org}, ${'pi_' + id}, 100, 'usd', ${st}, 'test', ${'k_' + id}, 'admin', now(), now())`;
   expect(await code(ins(`rr_ck_ok_${RUN}`, 'pending'))).toBe('ok');
   expect(await code(ins(`rr_ck_bad_${RUN}`, 'refunded'))).toBe('23514');
+});
+
+dbTest('billing_orders.state accepts every ORDER_STATES value, held included, and refuses anything else', async () => {
+  const { ORDER_STATES } = await import('./billingOrders');
+  const ins = (id: string, st: string) => pg`
+    INSERT INTO billing_orders (id, org_id, pack_id, quoted_charge_cents, quoted_credit_micros, currency, state, created_at, updated_at)
+    VALUES (${id}, ${org}, 'p', 100, 1000000, 'usd', ${st}, now(), now())`;
+  for (const st of ORDER_STATES) expect(await code(ins(`bo_ck_${st}_${RUN}`, st))).toBe('ok');
+  expect(await code(ins(`bo_ck_bad_${RUN}`, 'mismatch'))).toBe('23514');
 });

@@ -48,6 +48,7 @@ import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../
 import { isTopupPaymentIntent, reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
 import { upsertInvoice } from '../billingInvoices';
 import { maybeEvaluateOrg } from '../tierUpgrade';
+import { captureMessage } from '../observability';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
   handleDisputeFundsWithdrawn, handleRefund,
@@ -235,6 +236,38 @@ async function applyPurchaseGrant(
 }
 
 /**
+ * Page an operator about an order Stripe was paid for and we did not credit.
+ * Never throws: the alert must not turn a refused grant into a Stripe retry.
+ */
+function alertOrderHeld(orgId: string, orderId: string, cause: string, detail: Record<string, unknown>): void {
+  try {
+    captureMessage('[billing] a paid order was not credited and is held for an operator', 'error', {
+      alertKey: 'billing.order_held', orgId, orderId, cause, ...detail,
+    });
+  } catch { /* alerting must not fail the webhook */ }
+}
+
+/**
+ * Run the grant; on a PERMANENT error (the one the handler acks 200, so Stripe
+ * never redelivers), move the order to 'held' and page before rethrowing. It
+ * used to stay 'paid' forever: no credit, no retry, and every refund or dispute
+ * of the payment looping on "grant pending".
+ */
+async function grantOrHold<T>(order: { id: string; orgId: string }, grant: () => Promise<T>): Promise<T> {
+  try {
+    return await grant();
+  } catch (e: any) {
+    if (isPermanent(e)) {
+      await markOrderState(order.id, 'held').catch(() => false);
+      alertOrderHeld(order.orgId, order.id, 'grant_permanent_error', {
+        error: String(e?.message ?? e).slice(0, 300), pg_code: e?.code ?? e?.cause?.code ?? null,
+      });
+    }
+    throw e;
+  }
+}
+
+/**
  * Shared grant path for checkout.session.completed (card) and
  * async_payment_succeeded (SEPA/ACH/OXXO once settled). Stripe's contract says
  * these are mutually exclusive per session; the ledger's idempotency key defends
@@ -293,15 +326,22 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         },
         status: 'error',
       });
-      // Terminal: a refused order is no longer owed a grant. Left 'quoted', a
-      // refund of this payment (the operator making the customer whole) read it
-      // as "grant pending" and returned 5xx on every retry for Stripe's 72h.
-      await markOrderState(order.id, 'canceled');
+      // 'held', not 'quoted': a refused order is no longer owed a grant. Left
+      // 'quoted', a refund of this payment (the operator making the customer
+      // whole) read it as "grant pending" and returned 5xx on every retry for
+      // Stripe's 72h. And 'held', not 'canceled': the customer WAS charged, so
+      // this is money an operator has to give back or credit, not a dead quote.
+      // It used to be recorded only as an audit row nobody was paged for.
+      await markOrderState(order.id, 'held');
+      alertOrderHeld(order.orgId, order.id, 'order_mismatch', {
+        checkout_session: s.id, amount: settledAmount, quoted: order.quotedChargeCents,
+        currency: sessionCurrency, quoted_currency: order.currency,
+      });
       return;                                                // 200 — retrying cannot fix a mismatch
     }
 
     await markOrderState(order.id, 'paid');
-    const res = await applyPurchaseGrant({
+    const res = await grantOrHold(order, () => applyPurchaseGrant({
       orgId: order.orgId,
       amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
       // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
@@ -327,7 +367,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         charge_cents: order.quotedChargeCents,
         source_event: event.type,
       },
-    }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
+    }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id }));
     await markOrderState(order.id, 'granted');
     void maybeEvaluateOrg(order.orgId);
     console.log(
