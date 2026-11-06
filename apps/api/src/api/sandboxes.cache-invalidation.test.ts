@@ -43,12 +43,14 @@ function statementAt(start: number): { text: string; end: number } {
 function lifecycleWrites(): Array<{ line: number; end: number; text: string }> {
   const out: Array<{ line: number; end: number; text: string }> = [];
   for (let i = 0; i < LINES.length; i++) {
-    const isWrite =
+    // transitionSandboxState (sandboxState.ts) is a state write by definition.
+    const guarded = /\btransitionSandboxState\(/.test(LINES[i]) && !/^\s*(import|\})/.test(LINES[i]);
+    const isWrite = guarded ||
       LINES[i].includes('db.update(sandboxes)') ||
       /UPDATE\s+\$\{sandboxes\}/.test(LINES[i]);
     if (!isWrite) continue;
     const { text, end } = statementAt(i);
-    if (!LIFECYCLE_FIELD.test(text)) continue;   // name / ports / metadata only
+    if (!guarded && !LIFECYCLE_FIELD.test(text)) continue;   // name / ports / metadata only
     out.push({ line: i + 1, end, text });
     i = end;
   }
