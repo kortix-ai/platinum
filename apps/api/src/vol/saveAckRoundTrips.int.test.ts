@@ -406,14 +406,21 @@ dbTest('small-save acknowledgement latency, before and after, at 10 ms and 15 ms
       const took = performance.now() - t0;
       expect((r.result.body as any).outcome).toBe('fast');
       landed(v, b);
-      return took;
+      return { took, rt: r.rt };
     };
     await one(false); await one(true); // warm
     const before: number[] = [], after: number[] = [];
-    for (let i = 0; i < 9; i++) { before.push(await one(true)); after.push(await one(false)); }
+    for (let i = 0; i < 9; i++) {
+      const [long, short] = [await one(true), await one(false)];
+      // The saving is asserted as a count of round trips. The times go in the
+      // table: they also hold how busy the runner is (a 1.2 ms miss on a 54.8 ms
+      // bound failed the prod deploy of f7ec527c5).
+      expect([long.rt, short.rt]).toEqual([2, 1]);
+      before.push(long.took);
+      after.push(short.took);
+    }
     const [b, a] = [median(before), median(after)];
     table.push(`${ms} ms/round trip: before ${b.toFixed(1)} ms, after ${a.toFixed(1)} ms (${(b - a).toFixed(1)} ms saved)`);
-    expect(a).toBeLessThan(b - ms * 0.5);
   }
   console.log(`[ackrt] claim + submit, median of 9\n${table.join('\n')}`);
 });
