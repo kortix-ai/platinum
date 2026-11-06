@@ -2160,13 +2160,13 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     }
     // A sandbox.create also cold-boots a sandbox that already ran: a root-volume
     // start or resume (sandboxes.ts startRootVolumeSandbox) and a failed boot's
-    // retry on another host. Its root disk and exclusive mounts were re-pointed
-    // by that start (rootVolume.ts repointRootMount), and a fresh create's rows
-    // were just written pending on this host; those open as written. Any other
-    // row (an ordinary mount a stop parked) is re-pointed at head below, like a
-    // start: opened as written it booted the commit of the sandbox's first boot,
-    // on its last host's row, behind every save since.
-    if (op === 'sandbox.create' && (row.mountPath === '/' || row.exclusive || (row.state === 'pending' && row.hostId === hostId))) {
+    // retry on another host. A fresh create's rows, and the root disk and
+    // exclusive mounts such a start re-pointed (rootVolume.ts repointRootMount),
+    // are pending on this host and open as written. Any other row (a mount a
+    // stop parked, or a failed boot's rows on its last host) is re-pointed at
+    // head below, like a start: opened as written it booted the commit of the
+    // sandbox's first boot, on its last host's row, behind every save since.
+    if (op === 'sandbox.create' && row.state === 'pending' && row.hostId === hostId) {
       // A create's mount opens at the head it was prepared on, almost always
       // still the head read above with the volume: a read per mount here was
       // a round trip each, one after another, inside the create's transaction.

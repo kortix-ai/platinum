@@ -562,7 +562,10 @@ export async function replicaPinnedCommits(volumeId: string): Promise<string[]> 
  * mounts it as any private mount (its old replica is closed by the idle reaper).
  */
 export async function nodeBootEntry(tx: Tx, row: typeof volumeMounts.$inferSelect, hostId: string, op: string): Promise<{ share: VolShareMount } | { row: typeof volumeMounts.$inferSelect }> {
-  if (op === 'sandbox.create' && row.replicaId) return { share: volShareMount(row) };
+  // A fresh create's row, written pending on this host with its replica. A
+  // parked row a stop left (a root-volume start's sandbox.create) is placed
+  // again below, like a start's: its replica may be on its last host.
+  if (op === 'sandbox.create' && row.replicaId && row.state === 'pending' && row.hostId === hostId) return { share: volShareMount(row) };
   const r = row.replicaId ? await replicaById(row.replicaId, tx) : null;
   let replicaId: string | null = null;
   let reason: string | null = null;
