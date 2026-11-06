@@ -221,8 +221,19 @@ function makeHandle() {
     select, insert, update,
     delete: () => ({ where: async () => undefined }),
     execute: async (q: any) => {
-      const { text } = render(q);
+      const { text, params } = render(q);
       if (/pg_advisory|lock_timeout/.test(text)) return [];
+      // A user DELETE revokes and bumps inside its tombstone statement, a CTE this
+      // fake cannot run. Do what that statement asks of Postgres and no more, only
+      // if the statement really carries the revoke: the epoch moves once, and only
+      // when a binding was live. The real SQL is proved in sandboxes.delete-commit.int.
+      if (/WITH revoked AS\s*\(\s*UPDATE[\s\S]*SET revoked_at = now\(\)/.test(text)) {
+        const id = params.find((p) => typeof p === 'string' && p.startsWith('sbx_'));
+        const live = store.sandbox_secret_bindings.filter((b) => b.sandboxId === id && b.revokedAt == null);
+        for (const b of live) b.revokedAt = new Date();
+        const row = store.sandboxes.find((r) => r.id === id);
+        if (row && live.length && /secrets_epoch = secrets_epoch \+ CASE WHEN EXISTS/.test(text)) row.secretsEpoch += 1;
+      }
       return execQueue.shift() ?? [];
     },
   };
