@@ -5454,6 +5454,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && (preparedMounts.length || heldMounts.length) ? sandboxMounts(sbxId) : undefined;
     createMountsRead?.catch(() => {}); // judged below, with the same best-effort lookup failure
     await audit(auth, 'sandbox.create', sbxId, c);
+    // Join the full projection before the post phase and later response work:
+    // no read is left racing an early return (for example an exposure error).
+    // Lookup errors are still logged/serialized by createdMounts below.
+    await createMountsRead?.catch(() => {});
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
