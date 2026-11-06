@@ -50,6 +50,13 @@ export const STATUS_DB_MAX = 2;
 export const BILLING_READ_DB_MAX = 2;
 
 /**
+ * Connections of the usage read client (usageReadDb.ts): GET /v1/billing/usage
+ * reads there, never on the request pool. Two, so one org's month-long scan does
+ * not hold up another org's page. Counted in the server budget like the others.
+ */
+export const USAGE_READ_DB_MAX = 2;
+
+/**
  * Connections of the admin panel's analytics client (adminReadDb.ts): the
  * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
  * and billing.json are read there, never on the request pool. One: they

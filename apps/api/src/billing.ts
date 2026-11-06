@@ -1795,7 +1795,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
 // Org-wide breakdown grouped BY sandbox (the thing getOrgUsage never did) —
 // "which of my sandboxes cost what". Ordered by spend, capped so a noisy org
 // can't return 10k rows. Uses bill_sbx_ts_idx (sandbox_id, ts).
-export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200): Promise<any> {
+export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   const lim = Math.min(Math.max(1, limit), 1000);
   // Read one extra group so callers can say that a bounded response is partial
@@ -1806,7 +1806,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   // rows ~30d after soft-delete while these usage rows stay for audit, so
   // s.name is NULL for long-gone sandboxes (the client falls back to the id).
   // org_id exists on BOTH tables, so it must be qualified (be.org_id).
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
@@ -1846,7 +1846,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
 // whitelisted to 'hour' | 'day' — NEVER interpolate raw user input into
 // date_trunc. Returns one point per non-empty bucket (ascending); the client
 // zero-fills gaps so idle hours/days still render on the chart.
-export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day'): Promise<any> {
+export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day', ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const b: 'hour' | 'day' = bucket === 'hour' ? 'hour' : 'day';
   const defaultWindowMs = b === 'hour' ? 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - defaultWindowMs);
@@ -1854,7 +1854,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
   // timezone (prod runs Asia/Kolkata) and emit non-UTC day boundaries the
   // UTC-aligned client gap-fill can't match — so truncate `ts AT TIME ZONE
   // 'UTC'` and hand back a clean ...T..:00:00Z string, bucket-tz-agnostic.
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT to_char(date_trunc(${b}, ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
            -- ram_gib rows store GiB-seconds directly; legacy ram_mb rows store

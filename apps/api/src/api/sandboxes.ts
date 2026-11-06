@@ -464,12 +464,15 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
  * optional mounts whose volume did not resolve (no row), only when there are
  * any. Announces the holds (vol/optionalMounts.ts).
  */
-async function createdMounts(orgId: string, sandboxId: string, held: HeldMount[]) {
+async function createdMounts(
+  orgId: string, sandboxId: string, held: HeldMount[],
+  read?: ReturnType<typeof sandboxMounts>,
+) {
   // The sandbox is committed: a failed volume read must not turn that into a
   // 500 (a retry without an idempotency key would create a second sandbox).
   // The holds are still announced and the unresolved ones still reported.
   let mounts: Awaited<ReturnType<typeof sandboxMounts>> | null = null;
-  try { mounts = await sandboxMounts(sandboxId); } catch (e) {
+  try { mounts = await (read ?? sandboxMounts(sandboxId)); } catch (e) {
     console.warn('[volume_mounts] lookup failed after create', (e as Error)?.message);
   }
   const failures = held.filter((h) => !h.vol).map(serializeUnresolvedHold);
@@ -5442,7 +5445,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
       })().catch(() => {});
     }
+    // A non-waiting create answers from the committed rows now: its mount
+    // projection (including the stale check) needs no audit result, so start
+    // that read beside the audit instead of one round trip after it. Only the
+    // read is early: createdMounts still handles errors and announces holds at
+    // the response below. A waiting create must read AFTER its wait, so the
+    // response reflects the host's mount report rather than a pre-boot view.
+    const createMountsRead = !body.wait && !c.req.query('wait_for_state')
+      && (preparedMounts.length || heldMounts.length) ? sandboxMounts(sbxId) : undefined;
+    createMountsRead?.catch(() => {}); // judged below, with the same best-effort lookup failure
     await audit(auth, 'sandbox.create', sbxId, c);
+    // Join the full projection before the post phase and later response work:
+    // no read is left racing an early return (for example an exposure error).
+    // Lookup errors are still logged/serialized by createdMounts below.
+    await createMountsRead?.catch(() => {});
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
@@ -5517,7 +5533,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
-      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts) : {}),
+      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts, createMountsRead) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns

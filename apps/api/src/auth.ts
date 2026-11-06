@@ -23,6 +23,8 @@ import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
 import { isOrgTombstoned } from './orgTombstone';
+import { getOrgSuspension } from './orgSuspension';
+import { prefetchSandboxRegion } from './crossRegionProxy';
 import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
@@ -246,11 +248,11 @@ export type AuthCtx = {
  * attacker-selectable path, so the reservation bounds accidental starvation
  * (a runaway SDK, a scanner) rather than a targeted attack.
  */
-export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
+export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user', write = false, req?: Request): Promise<AuthCtx | null> {
   if (!token) return null;
   const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_'))
     ? 'internal' : laneHint;
-  return authenticateInner(token, lane);
+  return authenticateInner(token, lane, write, req);
 }
 
 // THE SLOT WRAPS THE DATABASE READ, NOT THE WHOLE CHECK.
@@ -326,7 +328,7 @@ export async function classifyBootstrapToken(token: string): Promise<BootstrapRe
   });
 }
 
-async function authenticateInner(token: string, lane: AuthLane): Promise<AuthCtx | null> {
+async function authenticateInner(token: string, lane: AuthLane, write = false, req?: Request): Promise<AuthCtx | null> {
   // Host bootstrap tokens (`htok_…`). Single-use, short-lived, minted by an
   // admin so a new sandbox host can self-register without the operator
   // SSHing in to paste ADMIN_TOKEN into systemd.
@@ -473,7 +475,17 @@ async function authenticateInner(token: string, lane: AuthLane): Promise<AuthCtx
     // org and are not the tenant's to lose. Cached and fail-open like every
     // other tombstone read (orgTombstone.ts); a dashboard session can still
     // reach the org's read-only export paths.
-    if (!isHostKey && !isCacheKey && await isOrgTombstoned(key.orgId)) return null;
+    //
+    // The reads that come next go out beside it, or each of them waits a round
+    // trip for it, ~14 ms on every request: the suspension gate of a write
+    // (server.ts), which then reads its answer from the memo, and the host-region
+    // read of a sandbox route, which the key has now earned and the gate's own
+    // prefetch finds in flight. The check is awaited all the same.
+    if (!isHostKey && !isCacheKey) {
+      if (req) prefetchSandboxRegion(req);
+      const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
+      if (tombstoned) return null;
+    }
     return {
       orgId: key.orgId,
       apiKeyId: key.id,
@@ -646,7 +658,7 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
   // cookie is also present.
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
   if (bearer) {
-    const a = await authenticate(bearer, lane);
+    const a = await authenticate(bearer, lane, !!rawReq && rawReq.method !== 'GET' && rawReq.method !== 'HEAD', rawReq);
     if (a) {
       // ADMIN_TOKEN bypasses orgScope and has cross-tenant reach; record
       // its use so an incident responder can answer "which IP did what

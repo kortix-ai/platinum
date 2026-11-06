@@ -249,3 +249,7 @@ installed and still enforcing, just no longer reconciled; remove it with
 ## Reporting
 
 Open a security issue at `kortix/platinum` with the prefix `SECURITY:`. We'll respond within 48 h.
+
+## Reporting a vulnerability
+
+Report security issues privately through GitHub: the repository's **Security** tab, **Report a vulnerability** (https://github.com/kortix-ai/platinum/security/advisories/new). Please don't open a public issue. Include what you found, how to reproduce it, and the version or commit you tested.

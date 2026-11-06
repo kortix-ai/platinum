@@ -30,6 +30,8 @@
     "cli",
     "agents",
     "dev-sandbox",
+    "---Self-hosting---",
+    "self-hosting",
     "---API Reference---",
     "api"
   ]

@@ -1,0 +1,20 @@
+{
+  "title": "Self-hosting",
+  "icon": "Server",
+  "defaultOpen": false,
+  "pages": [
+    "index",
+    "installation",
+    "sandbox-hosts",
+    "hardware",
+    "configuration",
+    "domains-tls",
+    "object-storage",
+    "console",
+    "upgrades",
+    "backups",
+    "hardening",
+    "troubleshooting",
+    "building-templates"
+  ]
+}

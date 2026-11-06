@@ -16,10 +16,14 @@ package main
 // blocks punched to holes, as in template_journal.go), checked with e2fsck -fn,
 // and renamed into place. Later creates at that size clone the variant, whose
 // size is already the target, so the grow and the journal are both skipped.
-// A variant costs its template next to nothing: resize2fs on a metadata_csum
-// filesystem leaves the new groups uninitialised (+0-2 MB measured on the twin
-// for 1 GiB -> 40G and 20 GiB -> 40G), and every other block is shared with the
-// template through the reflink.
+// A variant costs its template next to nothing: every block of the template
+// is shared through the reflink, and the grow writes only the new groups'
+// metadata (under 1 MiB for 1.4 GiB -> 40G). Not the new inode tables: resize2fs
+// "zeroes" those with FALLOC_FL_ZERO_RANGE unless it finds
+// /sys/fs/ext4/features/lazy_itable_init, which the guestfs jail (#1871) does
+// not have, and on XFS that allocates them as unshared unwritten extents, 1/64
+// of the added size. The variant punches them back to holes
+// (punchImpliedHoles), which read as the same zeros.
 //
 // A variant can never outlive the template it was grown from: its name carries
 // a hash of the template's identity (inode, size, mtime, manifest sidecars), a
@@ -200,8 +204,25 @@ func prepareVariant(tpl string, diskGb int) (string, error) {
 	if err := os.Truncate(tmp, target); err != nil {
 		return "", err
 	}
-	if out, err := guestFS(tmp, "resize2fs", tmp).combinedOutput(); err != nil {
+	// Zeroed inode tables, always: what the jail already gets (no /sys), now
+	// regardless of where it runs, so the guest never zeroes them itself.
+	// Their zeros are then punched back to holes below.
+	resize := guestFS(tmp, "resize2fs", tmp)
+	resize.Env = []string{"RESIZE2FS_FORCE_ITABLE_INIT=1"}
+	if out, err := resize.combinedOutput(); err != nil {
 		return "", fmt.Errorf("resize2fs: %v: %s", err, lastLine(string(out)))
+	}
+	// resize2fs "zeroes" the new groups' inode tables with FALLOC_FL_ZERO_RANGE:
+	// on XFS that is allocated, unshared, unwritten extents, 1/64 of the added
+	// size at the default inode ratio (609 MiB of a 1.4 GiB template grown to
+	// 40G). A hole reads the same and costs nothing. The whole file, not just
+	// the added tail: with flex_bg, resize2fs puts new groups' inode tables in
+	// free space next to the existing ones, inside the template's old size.
+	// Written blocks, shared or not, are left exactly as they are.
+	if freed, err := punchImpliedHoles(tmp, 0); err != nil {
+		log.Printf("[host-agent] template pregrow: %s keeps its new inode tables as allocated zeros: %v", tmp, err)
+	} else if freed > 0 {
+		log.Printf("[host-agent] template pregrow: %s returned %d MiB of zeroed inode tables to holes", tmp, freed>>20)
 	}
 	if ensureRootfsJournal("template-pregrow", tmp) {
 		if sb, err := readExt4Superblock(tmp); err == nil {

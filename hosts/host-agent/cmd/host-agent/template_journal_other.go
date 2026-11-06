@@ -9,3 +9,7 @@ import "errors"
 func punchZeroBlocks(img string, off, length, blockSize int64) (int64, error) {
 	return 0, errors.New("hole punching is Linux-only")
 }
+
+func punchImpliedHoles(img string, off int64) (int64, error) {
+	return 0, errors.New("hole punching is Linux-only")
+}

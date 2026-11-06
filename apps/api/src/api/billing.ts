@@ -28,6 +28,7 @@ import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { usageReadDb } from '../usageReadDb';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
@@ -1488,16 +1489,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
     const series = c.req.query('series');
     if (series === 'hour' || series === 'day') {
-      return c.json(await getOrgUsageSeries(orgId, since, series));
+      return c.json(await getOrgUsageSeries(orgId, since, series, usageReadDb()));
     }
     if (c.req.query('group') === 'sandbox') {
       const limit = finiteInt(c.req.query('limit'), { min: 1, max: 1000, fallback: undefined });
-      return c.json(await getOrgUsageBySandbox(orgId, since, limit));
+      return c.json(await getOrgUsageBySandbox(orgId, since, limit, usageReadDb()));
     }
     // The roll-up reads this region's database. Money settled in another region
     // is only in the global period rows, so it is added as its own line rather
     // than dropped (see otherRegionsUsageMicros for what it can and cannot cover).
-    const usage = await getOrgUsage(orgId, since);
+    const usage = await getOrgUsage(orgId, since, usageReadDb());
     const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
     if (other > 0) {
       usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
