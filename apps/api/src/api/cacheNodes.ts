@@ -18,7 +18,7 @@ import { isIP } from 'node:net';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { inGlobalHalf, type DbTx } from '../db/global';
 import { apiKeys, cacheNodeBootstrapTokens, cacheNodes } from '../db/schema';
@@ -634,6 +634,16 @@ const PlanBody = z.discriminatedUnion('target_kind', [PlanDeviceBody, PlanDirect
   }
 });
 
+/**
+ * The states an operator edit may start from. 'disabled' is absent: disable
+ * revoked the node's credentials, and only a fresh enrollment brings it back.
+ * Every write that must not touch a disabled node carries this in its WHERE,
+ * because a check on an earlier read loses to a disable that commits in
+ * between: the PATCH below used to write state='ready' over it.
+ */
+export const CACHE_NODE_EDITABLE_STATES = ['registering', 'ready', 'draining'] as const;
+const DISABLED_NODE_ERROR = 'a disabled node has revoked credentials; mint a new enrollment token instead';
+
 const PatchBody = z.object({
   label: z.string().trim().min(1).max(120).optional(),
   weight: z.number().int().min(1).max(10_000).optional(),
@@ -1235,7 +1245,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.weight !== undefined) updates.weight = body.weight;
     if (body.state !== undefined) updates.state = body.state;
     try {
-      const [row] = await db.update(cacheNodes).set(updates).where(eq(cacheNodes.id, id)).returning();
+      const [row] = await db.update(cacheNodes).set(updates)
+        .where(and(eq(cacheNodes.id, id), inArray(cacheNodes.state, [...CACHE_NODE_EDITABLE_STATES]))).returning();
+      // Matched nothing: disabled (or deleted) since the read above.
+      if (!row) return c.json({ error: DISABLED_NODE_ERROR }, 409);
       await audit(c, 'cache_node.updated', { sync: true, resourceType: 'cache_node', resourceId: id,
         metadata: { fields: Object.keys(body) } });
       return c.json(nodeView(row));
@@ -1297,8 +1310,8 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const [row] = await db.update(cacheNodes)
       .set({ capacityBytes: body.capacity_bytes, updatedAt: new Date() })
-      .where(eq(cacheNodes.id, id)).returning();
-    if (!row) return c.json({ error: 'cache node not found' }, 404);
+      .where(and(eq(cacheNodes.id, id), inArray(cacheNodes.state, [...CACHE_NODE_EDITABLE_STATES]))).returning();
+    if (!row) return c.json({ error: DISABLED_NODE_ERROR }, 409);
     await audit(c, 'cache_node.capacity_raised', {
       sync: true, resourceType: 'cache_node', resourceId: id,
       metadata: {

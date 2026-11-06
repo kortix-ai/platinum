@@ -52,6 +52,7 @@ import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { metadataEnteringLost } from './hostState';
+import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
@@ -657,7 +658,7 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
 }
 
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
-const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
+const TERMINAL_STATUS_SQL = HOST_COMMAND_TERMINAL_SQL;
 // 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
 // state='resuming' and enqueue sandbox.clone. Without it here the stuck-transition
 // reaper's JOIN found no driving cmd, so a clone/fork whose completion was lost

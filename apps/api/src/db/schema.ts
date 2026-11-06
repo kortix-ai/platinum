@@ -1324,7 +1324,8 @@ export const sandboxReplicas = pgTable('sandbox_replicas', {
 }));
 
 // Pending commands the host agent should execute. Host agent polls for new rows.
-// Simple queue: one row per command, status transitions: pending → in_progress → done|failed
+// Simple queue: one row per command, status transitions: pending → in_progress → done|failed,
+// and in_progress → pending on a re-queue (hostCommandStatus.ts has the set and the diagram).
 export const hostCommands = pgTable('host_commands', {
   id: text('id').primaryKey(),
   // ON DELETE CASCADE: host_commands is a queue, not an audit log
