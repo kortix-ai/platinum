@@ -830,7 +830,7 @@ class SpillFloor {
     }
     if (this.stop) throw this.stop;
   }
-  /** `bytes` are about to be queued for the disk. Off the write path: the read's answer stops a later buffer. */
+  /** `bytes` were queued for the disk. Off the write path: the read's answer stops a later buffer. */
   note(bytes: number): void {
     if (this.stop) throw this.stop;
     this.since += bytes;
@@ -892,15 +892,19 @@ class Spill {
   }
   private flush(p: number): Promise<void> | undefined {
     if (!this.off[p]) return;
-    this.floor.note(this.off[p]!);
+    const bytes = this.off[p]!;
     const full = this.cur[p]!;
-    const data = full.subarray(0, this.off[p]);
+    const data = full.subarray(0, bytes);
     const n = this.size;
     this.cur[p] = this.spare.pop() ?? Buffer.allocUnsafe(n);
     this.off[p] = 0;
     this.pending.charge(n);
     this.chain[p] = this.chain[p]!.then(() => appendFile(this.files[p]!, data)).finally(() => { this.spare.push(full); this.pending.give(n); });
     this.chain[p]!.catch(() => {}); // surfaced by seal()
+    // Last: a stop thrown here must leave a fresh buffer. Thrown with this one
+    // still full, the next walker's add wrote past its end, and the sweep failed
+    // with that RangeError, not the floor's stop (1 run in 10 of the test below).
+    this.floor.note(bytes);
     return this.pending.settle();
   }
   async seal(): Promise<void> {
