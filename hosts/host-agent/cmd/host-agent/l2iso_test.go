@@ -35,6 +35,8 @@ func newRecorder() *nftRecorder {
 // install swaps the package's exec hooks and restores them on cleanup.
 func (r *nftRecorder) install(t *testing.T) {
 	t.Helper()
+	oldNative := tryNativeTapBindings
+	tryNativeTapBindings = func(string, []tapBindingAdd) error { return fmt.Errorf("exercise nft fallback") }
 	oldNft, oldScript, oldBrif, oldRA := runNft, runNftScript, brifDir, bridgeAcceptRA
 	oldDetect, oldIP, oldUplink := detectIP6Uplink, runIP, guestIP6Uplink
 	bridgeAcceptRA = filepath.Join(t.TempDir(), "accept_ra") // absent: a host with no bridge yet
@@ -64,6 +66,7 @@ func (r *nftRecorder) install(t *testing.T) {
 		return nil, nil
 	}
 	t.Cleanup(func() {
+		tryNativeTapBindings = oldNative
 		runNft, runNftScript, brifDir, bridgeAcceptRA = oldNft, oldScript, oldBrif, oldRA
 		detectIP6Uplink, runIP, guestIP6Uplink = oldDetect, oldIP, oldUplink
 		l2Mu.Lock()

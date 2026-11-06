@@ -296,23 +296,25 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
-	type add struct{ set, val string }
-	var adds []add
+	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
-			adds = append(adds, add{l2iso.SetTapIP, b.IP})
+			adds = append(adds, tapBindingAdd{l2iso.SetTapIP, b.IP})
 		}
 		if b.MAC != "" {
-			adds = append(adds, add{l2iso.SetTapMAC, b.MAC})
+			adds = append(adds, tapBindingAdd{l2iso.SetTapMAC, b.MAC})
 		}
 		// The IPv6 address is derived, never allocated, so it is bound for every
 		// TAP whether or not this guest was given IPv6: an unused binding permits
 		// nothing the guest could not already do with its IPv4 one.
 		if v6, ok := l2iso.GuestIP6(b.IP); ok {
-			adds = append(adds, add{l2iso.SetTapIP6, v6})
+			adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
 		}
 	}
 	if len(adds) == 0 {
+		return
+	}
+	if err := tryNativeTapBindings(tap, adds); err == nil {
 		return
 	}
 	// ONE nft transaction, as teardown does (applyNftDeletes). Every create and
