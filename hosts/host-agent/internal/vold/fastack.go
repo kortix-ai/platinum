@@ -25,7 +25,7 @@ import (
 //   - the L1 file is fsynced and pinned (eviction and disk-pressure reclaim
 //     skip it), and the L2 node is asked to pin its copy too;
 //   - before the control plane hears of the commit, one fsynced marker
-//     (s3pending/c.<commitId>) lists the commit's pending blocks, so a
+//     (s3pending/c.<commitId>, one per try: markerKey) lists the pending blocks, so a
 //     daemon restart or handoff picks the PUTs up again;
 //   - the commit tells the control plane which blocks are pending (and on
 //     which node), and the host reports them flushed as they land, so a
@@ -69,6 +69,7 @@ type fastAckPut struct {
 	org    string
 	sha    string
 	commit string    // "" for a marker of the per-block format
+	key    string    // the commit's marker key (markerKey); "" as commit
 	at     time.Time // when it was queued (the test delay counts from here)
 }
 
@@ -103,8 +104,72 @@ func (d *Daemon) pendingPath(org, sha string) string {
 	return filepath.Join(d.cfg.DataDir, "s3pending", org+"."+sha)
 }
 
-func (d *Daemon) markerPath(commitID string) string {
-	return filepath.Join(d.cfg.DataDir, "s3pending", "c."+commitID)
+// markerPath is the marker of one recorded try of a commit, by its key.
+func (d *Daemon) markerPath(key string) string {
+	return filepath.Join(d.cfg.DataDir, "s3pending", "c."+key)
+}
+
+// Marker keys. Each try of a commit that records pending blocks gets a
+// marker (and, behind the ack, a job file) of its own: the commit id when
+// no other try of it holds one, else <commit>.<n>. A try whose submit
+// failed may leave a job running while the next try records its own; with
+// one key for both, the first job's end removed the second's marker, and
+// a restart in between found nothing to pin or run again. A key is in use
+// from markerKey until its files are gone.
+
+// markerCommit is the commit id of a marker key; ok=false for a key that
+// is not one.
+func markerCommit(key string) (string, bool) {
+	id, n, dotted := strings.Cut(key, ".")
+	if validID(id) != nil {
+		return "", false
+	}
+	if dotted {
+		if v, err := strconv.Atoi(n); err != nil || v <= 0 || strconv.Itoa(v) != n {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+// markerKey takes a key that no marker of this process, or on disk, holds.
+func (d *Daemon) markerKey(commitID string) string {
+	d.markerMu.Lock()
+	defer d.markerMu.Unlock()
+	if d.markerKeys == nil {
+		d.markerKeys = map[string]bool{}
+	}
+	for n := 0; ; n++ {
+		key := commitID
+		if n > 0 {
+			key += "." + strconv.Itoa(n)
+		}
+		if d.markerKeys[key] {
+			continue
+		}
+		if _, err := os.Stat(d.markerPath(key)); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		d.markerKeys[key] = true
+		return key
+	}
+}
+
+// claimMarkerKey marks a key a previous daemon left in use.
+func (d *Daemon) claimMarkerKey(key string) {
+	d.markerMu.Lock()
+	defer d.markerMu.Unlock()
+	if d.markerKeys == nil {
+		d.markerKeys = map[string]bool{}
+	}
+	d.markerKeys[key] = true
+}
+
+// dropMarkerKey frees a key whose files are gone.
+func (d *Daemon) dropMarkerKey(key string) {
+	d.markerMu.Lock()
+	defer d.markerMu.Unlock()
+	delete(d.markerKeys, key)
 }
 
 // fastAckBlock stores one block durably on L1 and on the L2 at the same
@@ -137,20 +202,28 @@ func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []b
 	return node, true
 }
 
-// recordFastAck makes a commit's fast-acked blocks durable as pending. The
-// caller queues their S3 PUTs (trackFastAck) once the control plane has
-// answered the commit: a PUT that landed (a block already in S3 answers at
-// once) and was reported flushed before the commit recorded its pending rows
-// would leave those rows behind for good.
-func (d *Daemon) recordFastAck(commitID, org string, shas []string) error {
+// recordFastAck makes a commit's fast-acked blocks durable as pending, under
+// a marker key of the try's own. The caller queues their S3 PUTs
+// (trackFastAck) once the control plane has answered the commit: a PUT that
+// landed (a block already in S3 answers at once) and was reported flushed
+// before the commit recorded its pending rows would leave those rows behind
+// for good.
+func (d *Daemon) recordFastAck(commitID, org string, shas []string) (string, error) {
 	b, err := json.Marshal(fastAckMarker{Org: org, Shas: shas})
 	if err != nil {
-		return err
+		return "", err
 	}
-	return writeFileSynced(d.markerPath(commitID), b)
+	key := d.markerKey(commitID)
+	if err := writeFileSynced(d.markerPath(key), b); err != nil {
+		_ = os.Remove(d.markerPath(key))
+		d.dropMarkerKey(key)
+		return "", err
+	}
+	return key, nil
 }
 
-func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
+// trackFastAck queues the S3 PUTs of one recorded try (key) of commitID.
+func (d *Daemon) trackFastAck(key, commitID, org string, shas []string) {
 	c := &faCommit{org: org, left: map[string]int{}}
 	for _, s := range shas {
 		c.left[s]++
@@ -159,25 +232,30 @@ func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
 	if d.fa == nil {
 		d.fa = map[string]*faCommit{}
 	}
-	if old := d.fa[commitID]; old != nil {
-		// A retried commit recorded the same blocks again: their pins add up,
-		// and so do the PUTs that release them.
-		for s, n := range c.left {
-			old.left[s] += n
-		}
-	} else {
-		d.fa[commitID] = c
-	}
+	d.fa[key] = c
 	d.faMu.Unlock()
 	go func() {
 		for _, s := range shas {
 			select {
-			case d.s3Queue <- fastAckPut{org: org, sha: s, commit: commitID, at: time.Now()}:
+			case d.s3Queue <- fastAckPut{org: org, sha: s, commit: commitID, key: key, at: time.Now()}:
 			case <-d.ctx.Done():
 				return
 			}
 		}
 	}()
+}
+
+// abandonFastAck lets go of a recorded try the control plane never heard of
+// (its submit was never sent): nothing references its blocks, so the pins
+// and the marker go. A later try pins them again.
+func (d *Daemon) abandonFastAck(key, org string, shas []string) {
+	_ = os.Remove(d.markerPath(key))
+	d.dropMarkerKey(key)
+	until := time.Now().Add(fastAckPinFor)
+	for _, s := range shas {
+		d.l1.Unpin(org, s)
+		go d.releaseL2(org, s, false, until)
+	}
 }
 
 // putPendingNow stores fast-acked blocks in S3 before the commit goes on,
@@ -244,7 +322,15 @@ func (d *Daemon) fastAckLoop() {
 				case <-time.After(wait):
 				}
 			}
+			// Until the PUT lands, L1 and the L2 hold the only copies: a PUT
+			// that keeps failing (an S3 outage) keeps the L2 pin from running
+			// out, as a behind job does (keepBehindPinned).
+			pinnedAt := p.at
 			for attempt := 0; ; attempt++ {
+				if every := behindRepinEvery; every > 0 && d.l2.c != nil && time.Since(pinnedAt) >= every {
+					d.repinShas(d.ctx, p.org, []string{p.sha}, true)
+					pinnedAt = time.Now()
+				}
 				ctx, cancel := context.WithTimeout(d.lane(d.ctx, "fastack"), time.Minute)
 				err := d.putFromL1(ctx, p.org, p.sha)
 				cancel()
@@ -280,25 +366,27 @@ func (d *Daemon) fastDone(p fastAckPut) {
 	d.l1.Unpin(p.org, p.sha)
 	go d.releaseL2(p.org, p.sha, true, time.Time{})
 	d.noteFlushed(p.commit, p.sha)
-	if p.commit == "" {
+	if p.key == "" {
 		_ = os.Remove(d.pendingPath(p.org, p.sha))
 		return
 	}
 	d.faMu.Lock()
-	c := d.fa[p.commit]
+	c := d.fa[p.key]
 	done := false
 	if c != nil {
 		if c.left[p.sha]--; c.left[p.sha] <= 0 {
 			delete(c.left, p.sha)
 		}
 		if len(c.left) == 0 {
-			delete(d.fa, p.commit)
+			delete(d.fa, p.key)
 			done = true
 		}
 	}
 	d.faMu.Unlock()
 	if done {
-		_ = os.Remove(d.markerPath(p.commit))
+		// This try's marker only: another try of the commit has its own.
+		_ = os.Remove(d.markerPath(p.key))
+		d.dropMarkerKey(p.key)
 	}
 }
 
@@ -309,8 +397,8 @@ func pendingPins(dataDir string) [][2]string {
 	ents, _ := os.ReadDir(filepath.Join(dataDir, "s3pending"))
 	for _, e := range ents {
 		name := e.Name()
-		if id, ok := strings.CutPrefix(name, "c."); ok {
-			if validID(id) != nil {
+		if key, ok := strings.CutPrefix(name, "c."); ok {
+			if _, ok := markerCommit(key); !ok {
 				continue
 			}
 			var mk fastAckMarker
@@ -338,8 +426,9 @@ func (d *Daemon) requeueFastAck() {
 	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "s3pending"))
 	for _, e := range ents {
 		name := e.Name()
-		if id, ok := strings.CutPrefix(name, "c."); ok {
-			if validID(id) != nil {
+		if key, ok := strings.CutPrefix(name, "c."); ok {
+			id, ok := markerCommit(key)
+			if !ok {
 				continue
 			}
 			var mk fastAckMarker
@@ -363,17 +452,18 @@ func (d *Daemon) requeueFastAck() {
 			}
 			// The earlier process's L2 pins: held here until stored, as
 			// many times as they will be let go.
+			d.claimMarkerKey(key)
 			for _, s := range shas {
 				d.l2.hold(mk.Org, s)
 			}
 			if mk.Behind {
-				if d.recoverBehind(id, mk, shas) {
+				if d.recoverBehind(key, id, mk, shas) {
 					continue
 				}
 				// No usable job: the blocks go whole, and the files with them.
-				d.dropBehindFiles(id)
+				d.dropBehindFiles(key)
 			}
-			d.trackFastAck(id, mk.Org, shas)
+			d.trackFastAck(key, id, mk.Org, shas)
 			continue
 		}
 		org, sha, ok := strings.Cut(name, ".")

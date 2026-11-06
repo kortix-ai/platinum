@@ -2425,30 +2425,45 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		bjob = m.behindJobFor(st, e, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, behind, idx.Files)
 		idx.Files = nil
 	}
+	// submitSent: this try sent SubmitCommit, so the control plane may hold
+	// its pending rows whatever the answer was.
+	submitSent := false
 	if shas, nodes, node := faSet.list(); len(shas) > 0 {
 		var err error
+		var key string
 		if bjob != nil {
-			err = m.d.recordBehind(bjob, shas)
+			err = m.d.recordBehind(bjob, shas) // a failure leaves no files
 		} else {
-			err = m.d.recordFastAck(e.commitID, org, shas)
+			key, err = m.d.recordFastAck(e.commitID, org, shas)
 		}
 		if err != nil {
 			log.Printf("[vold] %s commit %s: fast-ack marker: %v; storing its %d blocks in S3 first", m.key(), e.commitID, err, len(shas))
-			if bjob != nil {
-				m.d.dropBehindFiles(e.commitID)
-			}
 			if err := m.d.putPendingNow(ctx, org, shas); err != nil {
 				return failIntent(err)
 			}
 		} else {
 			req.PendingBlocks, req.PendingNodes, req.L2Node = shas, nodes, node
 			// The PUTs (or the chunk write) start once SubmitCommit has
-			// answered (or this commit gave up), never before the control
-			// plane recorded the rows.
+			// answered (or this commit gave up after sending it), never
+			// before the control plane recorded the rows. A try that never
+			// sent it has no rows there: its pins and files go, and the
+			// next try records its own.
 			if bjob != nil {
-				defer m.d.trackBehind(bjob, shas)
+				defer func() {
+					if submitSent {
+						m.d.trackBehind(bjob, shas)
+					} else {
+						m.d.abandonBehind(bjob, shas)
+					}
+				}()
 			} else {
-				defer m.d.trackFastAck(e.commitID, org, shas)
+				defer func() {
+					if submitSent {
+						m.d.trackFastAck(key, e.commitID, org, shas)
+					} else {
+						m.d.abandonFastAck(key, org, shas)
+					}
+				}()
 			}
 		}
 	}
@@ -2514,6 +2529,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		return fail(fmt.Errorf("submit commit: %w", context.Cause(ctx)))
 	}
 	intent.submitting.Store(true)
+	submitSent = true
 	resp, err := cp.SubmitCommit(ctx, req)
 	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {
 		var serr error
