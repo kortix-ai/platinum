@@ -35,7 +35,7 @@ import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
-import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
+import { auditRetentionPass } from './auditRetention';
 import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
@@ -2195,23 +2195,17 @@ async function cycle(): Promise<void> {
     // anywhere (default or any override) so a lowered per-org cap is never missed;
     // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
     // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
-    // the 30s statement_timeout. Both statements (auditRetention.ts) are
-    // index-only scans of audit_org_live_time_idx.
+    // the 30s statement_timeout. The candidate scan runs hourly, and both statements
+    // read audit_org_live_time_idx (auditRetention.ts).
     // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
     if (isHomeRegion()) try {
       const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
       const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      const heavy = await db.execute(auditOverCapOrgsQuery(minRows, minAge));
-      let auditReaped = 0;
-      for (const row of heavy as any[]) {
-        const lim = orgLimits(row.org_id);
-        const reaped = await db.execute(auditTrimOrgQuery(row.org_id, lim.auditMaxRows, lim.auditMaxAgeDays));
-        auditReaped += (reaped as any[]).length;
-      }
-      if (auditReaped > 100) {
-        console.log(`[reconciler] purged ${auditReaped} audit_events across ${(heavy as any[]).length} org(s) (per-org rows/age caps)`);
+      const audit = await auditRetentionPass(db, minRows, minAge, orgLimits);
+      if (audit.reaped > 100) {
+        console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
       }
     } catch (e: any) {
       console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
