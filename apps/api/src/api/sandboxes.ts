@@ -23,6 +23,7 @@ import {
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
 import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
+import { pipelinedTransaction } from '../db/pipeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -120,7 +121,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
-import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -10493,7 +10494,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // that has to follow it stays adjacent to it — the 2026-07-30 stale-cache
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
-    const [prev] = await db.transaction(async (tx) => {
+    const [prev] = await pipelinedTransaction(db, async (tx) => {
       const live = await tx.select({ id: sandboxSecretBindings.id })
         .from(sandboxSecretBindings)
         .where(and(
@@ -10535,7 +10536,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // queue sandbox.backup.  The host correctly refuses that delete while the
       // backup is live, but the CP should never admit that collision.
       if (hostId) {
-        await enqueueHostCommand({
+        // Final database work: the unchanged command INSERT carries COMMIT,
+        // instead of waiting a separate round trip. No work may follow it
+        // inside this callback, only the already-captured previous facts.
+        await enqueueDeleteAndCommit({
           destroys: 'user-delete-sandbox',
           hostId,
           sandboxId: id,
@@ -10545,7 +10549,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       return previous;
     });
-    // enqueueHostCommand intentionally does not wake from inside a transaction:
+    // enqueueDeleteAndCommit intentionally leaves the wake to this caller:
     // a host must never be woken before it can see the committed tombstone and
     // command.  Signal only after both are durable.
     const hostId: string | null = prev?.host_id ?? null;

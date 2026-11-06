@@ -262,6 +262,9 @@ const actualPolicy = await import('../hostCommandPolicy');
 mock.module('../hostCommandPolicy', () => ({
   ...actualPolicy,
   enqueueHostCommand: async (a: any) => { enqueued.push(a); return `cmd_${enqueued.length}`; },
+  // This fake transaction snapshots the store; real INSERT+COMMIT atomicity
+  // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
+  enqueueDeleteAndCommit: async (a: any) => { enqueued.push(a); return `cmd_${enqueued.length}`; },
 }));
 const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({

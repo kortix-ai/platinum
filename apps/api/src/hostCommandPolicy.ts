@@ -853,7 +853,7 @@ export function isFreshTapOp(op: string): boolean {
 import { ulid } from 'ulid';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
-import { inOrder } from './db/pipeline';
+import { inOrder, type PipelinedTx } from './db/pipeline';
 import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
@@ -1151,6 +1151,22 @@ export async function enqueueHostCommand<O extends string>(
 ): Promise<string> {
   const args = argsIn as EnqueueArgs;
   return insertCommand(args, await commandRow(args, tx), tx);
+}
+
+/**
+ * The final operation of a user DELETE's top-level pipelined transaction.
+ * Build the normal delete row (including the RW-volume visibility probe),
+ * then send its INSERT and COMMIT together. No wake: the caller signals only
+ * after this resolves. Nothing fallible or database-backed may follow this
+ * inside the callback, and it must never run inside a savepoint.
+ */
+export async function enqueueDeleteAndCommit(
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'phase'>,
+  tx: PipelinedTx,
+): Promise<string> {
+  const command = await commandRow(args, tx);
+  await tx.send([tx.insert(hostCommands).values(command)], { commit: true });
+  return command.id;
 }
 
 /**

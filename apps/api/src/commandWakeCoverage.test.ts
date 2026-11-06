@@ -37,6 +37,9 @@ function transactionalEnqueues(src: string): number[] {
     // `}, tx)` / `}, trx)` — a transaction handed in as the second argument.
     if (/,\s*(tx|trx)\s*\)$/.test(src.slice(i, j).replace(/\s+/g, ' ').trim())) out.push(i);
   }
+  // The explicit delete-only helper commits its transaction itself but still
+  // deliberately does not wake. Its caller owes the same postcommit signal.
+  for (let at = src.indexOf('await enqueueDeleteAndCommit('); at >= 0; at = src.indexOf('await enqueueDeleteAndCommit(', at + 1)) out.push(at);
   return out;
 }
 

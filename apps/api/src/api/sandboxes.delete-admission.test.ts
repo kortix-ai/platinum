@@ -13,7 +13,10 @@ test('DELETE commits its tombstone before publishing sandbox.delete', () => {
   // before this write committed previously let the reconciler enqueue a backup
   // for the same sandbox, which made the host defer delete to avoid deleting a
   // live rootfs.  The command must therefore be inserted through the SAME tx.
-  expect(route).toMatch(/db\.transaction\(async \(tx\) => \{[\s\S]*deleted_at = now\(\)[\s\S]*await enqueueHostCommand\([\s\S]*\}, tx\);/);
+  expect(route).toMatch(/pipelinedTransaction\(db, async \(tx\) => \{[\s\S]*deleted_at = now\(\)[\s\S]*await enqueueDeleteAndCommit\([\s\S]*\}, tx\);/);
+  // The helper commits the entire admission; only returning captured facts may
+  // follow it. A later query or callback would execute outside the transaction.
+  expect(route).toMatch(/await enqueueDeleteAndCommit\([\s\S]*?\}, tx\);\s*\}\s*return previous;\s*\}\);/);
   // And the wake stays OUTSIDE the transaction. A sandbox whose host was
   // removed has none to wake, so the id is read from the row the tombstone
   // returned rather than the possibly-cached sbx.
