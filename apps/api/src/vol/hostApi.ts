@@ -303,6 +303,9 @@ async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob
     else {
       out.jobState = st.state;
       if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
+      // Given up (abandonFailedMergeJob, a fast-ack loss): never retried, so
+      // the host stops following it rather than resubmit it.
+      if (st.state === 'failed' && st.job.supersededAt) out.jobSuperseded = true;
       if (st.state === 'done') {
         const done = await commitById(st.job.sideCommitId);
         const { overwritten, skipped } = splitOverwritten(done?.overwritten);
@@ -1013,6 +1016,9 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
         // A parked job: vold treats the epoch as not on the head, reports the
         // mount unflushed, and resubmits it (contract section 17).
         if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
+        // Given up (abandonFailedMergeJob, a fast-ack loss): never retried, so
+        // vold stops following it rather than resubmit it.
+        if (st.state === 'failed' && st.job.supersededAt) out.jobSuperseded = true;
         if (st.state === 'done') {
           const side = await commitById(st.job.sideCommitId);
           const { overwritten, skipped } = splitOverwritten(side?.overwritten);

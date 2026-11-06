@@ -3247,6 +3247,48 @@ func (m *Mount) pendingJobs() []pendingJob {
 	return append([]pendingJob(nil), m.st.PendingJobs...)
 }
 
+// jobsSweepEvery spaces sweepJobs: one head read per queued job.
+var jobsSweepEvery = time.Minute
+
+// sweepJobs drops every queued side commit the control plane no longer
+// holds pending: merged, unknown to it (or not this mount's), or given up.
+// settleJobs stops at the oldest job still pending or parked, and every job
+// behind it stayed listed, however long ago it landed: a closed mount kept
+// its state and reported tens of merges outstanding that were all done.
+// Nothing is resubmitted here, so a parked job is still followed in order
+// by settleJobs, and it alone keeps the mount unsettled. Callers hold
+// commitMu.
+func (m *Mount) sweepJobs(ctx context.Context) int {
+	cp := m.d.cfg.CP
+	if cp == nil {
+		return 0
+	}
+	n := 0
+	for _, j := range m.pendingJobs() {
+		hr, err := cp.AwaitHead(ctx, m.st.MountID, j.JobID, 0)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return n
+		case err != nil:
+			if st := httpStatus(err); st == 404 || st == 403 {
+				m.dropJob(j.JobID)
+				n++
+			}
+		case hr.JobState == "done":
+			m.dropJob(j.JobID)
+			n++
+		case hr.JobState == "failed" && hr.JobSuperseded:
+			why := hr.JobError
+			if why == "" {
+				why = "merge failed"
+			}
+			_ = m.abandonJobQuietly(j, why+"; the control plane gave the merge up")
+			n++
+		}
+	}
+	return n
+}
+
 func (m *Mount) dropJob(jobID string) {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
@@ -3338,6 +3380,12 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 			why := hr.JobError
 			if why == "" {
 				why = "merge failed"
+			}
+			if hr.JobSuperseded {
+				// Given up on the control plane: a resubmission would land
+				// what an operator abandoned (or blocks that are gone).
+				_ = m.abandonJobQuietly(j, why+"; the control plane gave the merge up")
+				continue
 			}
 			if mine != nil {
 				// A waiter outside commitMu: resubmit under it, unless the
@@ -3989,6 +4037,30 @@ func (m *Mount) loop() {
 		return 5 * time.Second
 	}
 	minInterval := func() time.Duration { return time.Duration(max(m.st.Policy.MinIntervalMs, 0)) * time.Millisecond }
+	// followJobs follows the queued side commits: oldest first, resubmitting
+	// a parked one (settleJobs), then, for a closed mount and at most every
+	// jobsSweepEvery while one of them holds the rest up, every later one too
+	// (sweepJobs). Not for an open one: a sync's merge wait follows its own
+	// jobs and takes each one's result as it lands.
+	var sweepAt time.Time
+	followJobs := func(now time.Time) {
+		if len(m.pendingJobs()) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
+		defer cancel()
+		m.commitMu.Lock()
+		defer m.commitMu.Unlock()
+		if _, err := m.settleJobs(ctx, CommitResult{}, false); err != nil {
+			log.Printf("[vold] %s queued side commits: %v", m.key(), err)
+		}
+		if m.closed.Load() && len(m.pendingJobs()) > 1 && now.After(sweepAt) {
+			sweepAt = now.Add(jobsSweepEvery)
+			if n := m.sweepJobs(ctx); n > 0 {
+				log.Printf("[vold] %s: %d queued side commit(s) behind an unsettled one had landed or were given up; no longer followed", m.key(), n)
+			}
+		}
+	}
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	var flushWake <-chan time.Time
@@ -4108,6 +4180,14 @@ func (m *Mount) loop() {
 			}
 			continue
 		}
+		if m.closed.Load() && now.After(jobsAt) {
+			// A closed mount is retired only once its side commits are on
+			// head (settled, above): they are followed here, whatever else
+			// the loop does, or a commit due on every pass would keep the
+			// mount, and its count of queued merges, on the host for good.
+			jobsAt = now.Add(10 * time.Second)
+			followJobs(now)
+		}
 		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
 			// A drive-log mount's flush gap follows its merges
 			// (driveLogFlushGap): its oldest one is followed as it lands.
@@ -4187,15 +4267,7 @@ func (m *Mount) loop() {
 				// A side commit the control plane parked is resubmitted here
 				// even when nobody waits for it.
 				jobsAt = now.Add(10 * time.Second)
-				if len(m.pendingJobs()) > 0 {
-					ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
-					m.commitMu.Lock()
-					if _, err := m.settleJobs(ctx, CommitResult{}, false); err != nil {
-						log.Printf("[vold] %s queued side commits: %v", m.key(), err)
-					}
-					m.commitMu.Unlock()
-					cancel()
-				}
+				followJobs(now)
 			}
 			continue
 		}

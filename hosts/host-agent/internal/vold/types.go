@@ -586,6 +586,10 @@ type HeadResp struct {
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
 	JobError  string        `json:"jobError,omitempty"`
+	// JobSuperseded: a failed job the control plane gave up (an operator
+	// abandoned it, or the blocks it needed were lost). It is never retried
+	// and never lands, so the mount stops following it.
+	JobSuperseded bool `json:"jobSuperseded,omitempty"`
 	// Unsettled (settled heads only): a merge of the mount's own commits was
 	// still waiting when the wait ran out, so head may not contain them.
 	Unsettled bool `json:"unsettled,omitempty"`
