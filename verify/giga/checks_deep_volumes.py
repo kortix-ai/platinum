@@ -789,9 +789,14 @@ def _persists(ctx, v, tpl):
     must_put(ctx, v, "/while-stopped.txt", b"api-write")
     g.start(ctx, a)
     g.until(lambda: (mount_of(ctx, a, "/data") or {}).get("state") == "mounted", 90, 2, "A's mount back after start")
-    out, rc, _ = ctx.exec(a, "cd /data && sha256sum -c --quiet /root/vol.sha && cat /data/while-stopped.txt", check_rc=False)
-    if rc != 0 or "api-write" not in out:
-        bad.append(f"after stop->start the mount lacks A's data or the newer API write: rc={rc} {out[-120:]!r}")
+    out, rc, _ = ctx.exec(a, "cd /data && sha256sum -c --quiet /root/vol.sha", check_rc=False)
+    if rc != 0:
+        bad.append(f"after stop->start the mount lacks A's data: rc={rc} {out[-120:]!r}")
+    # A memory resume keeps the VM's filesystem, so a write made while stopped comes in through the
+    # mount's drive sync, just after the box is running. Lane 2026-11-06 23:13:58 UTC: running at
+    # .293, a read here at about .499, the sync applied at .708.
+    g.until(lambda: "api-write" in ctx.exec(a, "cat /data/while-stopped.txt", check_rc=False)[0], 15, 0.25,
+            "the API write made while A was stopped reaching its mount")
     ctx.delete(a)
     g.until(lambda: g.state_of(ctx, a) in (None, "deleted"), 120, 2, "A deleted")
     code, vb, _ = ctx.req("GET", f"/v1/volumes/{v}")
