@@ -792,7 +792,134 @@ func (m *Mount) lockBlocks(b0, b1 int64) func() {
 // writeAt writes p at off into the active epoch. A unit written for the first
 // time in this epoch is completed from the layers below when the write covers
 // only part of it; the base is never copied up wholesale.
+//
+// That completion can read the base from S3, which takes minutes when the
+// bucket stalls. It is read before the write takes the write lock or any
+// stripe: held through it, the write lock would queue an epoch switch, and
+// with it every later guest write, behind one slow object. Under the locks
+// the read is used only if the layers below the unit are still the ones it
+// went through; otherwise it is read again, unlocked, a few times before the
+// write falls back to reading under the locks.
 func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
+	for try := 0; ; try++ {
+		pre := m.preReadEdges(ctx, p, off)
+		stale, err := m.writeAtWith(ctx, p, off, pre, try < edgeRereads)
+		if !stale {
+			return err
+		}
+	}
+}
+
+// edgeRereads is how many times a write reads its partial units again,
+// unlocked, when the layers below them changed under the first read (an
+// epoch switch, a commit merged into the base) before it reads them under
+// the locks.
+const edgeRereads = 3
+
+// edgeRead is one partial unit's bytes from the layers below the active
+// epoch, read before writeAt takes its locks.
+type edgeRead struct {
+	u   int64
+	buf []byte
+	err error
+}
+
+// edgeReads are the partial units of one write read through ls. They stand
+// for the layers below the active epoch while ls is still the mount's layer
+// set and no journal replay was stored since: a set is replaced whenever an
+// epoch freezes, merges into the base or the mount retires, and in place a
+// frozen epoch only gains a replay (once) or units a fold or a shield copies
+// in with the bytes the guest already reads there.
+type edgeReads struct {
+	ls      *layerSet
+	replays int
+	r       [2]edgeRead
+	n       int
+}
+
+// storedReplays counts the crash epochs of ls whose journal replay is stored.
+func (ls *layerSet) storedReplays() int {
+	n := 0
+	for _, e := range ls.frozen {
+		if e.crash && e.rp() != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// current: the reads still stand for the layers below ls's active epoch.
+func (e *edgeReads) current(ls *layerSet) bool {
+	return e != nil && e.ls == ls && e.replays == ls.storedReplays()
+}
+
+func (e *edgeReads) get(ls *layerSet, u int64) *edgeRead {
+	if !e.current(ls) {
+		return nil
+	}
+	for i := 0; i < e.n; i++ {
+		if e.r[i].u == u {
+			return &e.r[i]
+		}
+	}
+	return nil
+}
+
+// partialEdges returns the units of [off, end) the write covers only in
+// part: at most the first and the last.
+func partialEdges(off, end int64) (us [2]int64, n int) {
+	u0, u1 := off/UnitSize, (end+UnitSize-1)/UnitSize
+	partial := func(u int64) bool { return u*UnitSize < off || (u+1)*UnitSize > end }
+	if partial(u0) {
+		us[n] = u0
+		n++
+	}
+	if u1-1 != u0 && partial(u1-1) {
+		us[n] = u1 - 1
+		n++
+	}
+	return us, n
+}
+
+// preReadEdges reads, with no lock held, the partial units of a write that
+// the active epoch does not hold yet. nil when there is none.
+func (m *Mount) preReadEdges(ctx context.Context, p []byte, off int64) *edgeReads {
+	end := off + int64(len(p))
+	if len(p) == 0 {
+		return nil
+	}
+	us, n := partialEdges(off, end)
+	if n == 0 {
+		return nil
+	}
+	ls := m.acquire()
+	defer m.release(ls)
+	a := ls.active
+	if a == nil {
+		return nil
+	}
+	var e *edgeReads
+	for i := 0; i < n; i++ {
+		u := us[i]
+		if st := a.bm.state(u); st == unitWritten || st == unitZero {
+			continue
+		}
+		if e == nil {
+			e = &edgeReads{ls: ls, replays: ls.storedReplays()}
+		}
+		buf := make([]byte, UnitSize)
+		err := ls.readAt(ctx, m, buf, u*UnitSize, true)
+		e.r[e.n] = edgeRead{u: u, buf: buf, err: err}
+		e.n++
+	}
+	return e
+}
+
+// writeAtWith is writeAt with the partial units pre read. stale: a partial
+// unit needs the layers below and pre does not stand for them, and retry
+// asked for that to be reported instead of read under the locks; nothing was
+// written.
+func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeReads, retry bool) (stale bool, err error) {
 	m.wmu.RLock()
 	defer m.wmu.RUnlock()
 	m.inflight.Add(1)
@@ -801,9 +928,8 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	defer m.release(ls)
 	a := ls.active
 	if a == nil {
-		return syscall.EROFS
+		return false, syscall.EROFS
 	}
-	m.noteWrite(a)
 	end := off + int64(len(p))
 	u0, u1 := off/UnitSize, (end+UnitSize-1)/UnitSize
 	fast := true
@@ -814,20 +940,40 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 		}
 	}
 	if fast {
+		m.noteWrite(a)
 		_, err := a.ovl.WriteAt(p, off)
 		a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 		m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
-		return err
+		return false, err
 	}
 	unlock := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
 	defer unlock()
 	partial := func(u int64) bool { return u*UnitSize < off || (u+1)*UnitSize > end }
+	// needsBelow: u is completed from the layers below in this write.
+	needsBelow := func(u int64) bool {
+		st := a.bm.state(u)
+		return partial(u) && st != unitWritten && st != unitZero
+	}
+	if retry && !pre.current(ls) {
+		us, n := partialEdges(off, end)
+		for i := 0; i < n; i++ {
+			if needsBelow(us[i]) {
+				return true, nil
+			}
+		}
+	}
+	m.noteWrite(a)
 	// rmw completes a unit this write covers only in part, the first time
 	// the unit is written in this epoch, from the layers below.
 	rmw := func(u int64) error {
 		buf := make([]byte, UnitSize)
 		if a.bm.state(u) != unitZero {
-			if err := ls.readAt(ctx, m, buf, u*UnitSize, true); err != nil {
+			if r := pre.get(ls, u); r != nil {
+				if r.err != nil {
+					return r.err
+				}
+				copy(buf, r.buf)
+			} else if err := ls.readAt(ctx, m, buf, u*UnitSize, true); err != nil {
 				return err
 			}
 		}
@@ -839,25 +985,25 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	mo, me := off, end
 	if partial(u0) && a.bm.state(u0) != unitWritten {
 		if err := rmw(u0); err != nil {
-			return err
+			return false, err
 		}
 		mo = (u0 + 1) * UnitSize
 	}
 	if u1-1 != u0 && partial(u1-1) && a.bm.state(u1-1) != unitWritten {
 		if err := rmw(u1 - 1); err != nil {
-			return err
+			return false, err
 		}
 		me = (u1 - 1) * UnitSize
 	}
 	if me > mo {
 		if _, err := a.ovl.WriteAt(p[mo-off:me-off], mo); err != nil {
-			return err
+			return false, err
 		}
 	}
 	a.bm.setWritten(u0, u1)
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
-	return nil
+	return false, nil
 }
 
 var zeroUnit = make([]byte, UnitSize)
