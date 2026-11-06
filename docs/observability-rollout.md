@@ -10,8 +10,8 @@ Everything ships **dark**: no env set → no-op, so this is opt-in per surface.
 |---|---|---|---|
 | **Error tracking** | panics + hand-picked error paths, tagged by service/host/region | CP, edge, every host-agent | Sentry-compatible DSN (Better Stack) |
 | **Domain alert-cron** | stuck spawns, silent hosts, queue backlog, failed-command bursts, disk-full, and Postgres being unreachable (`db_unreachable`, critical) | CP (systemd timer, every 2 min) | `PT_ALERT_WEBHOOK_URL` (Slack / Better Stack) |
-| **Crash-loop alert** | host-agent unit entering `failed` (crash-looped past the restart limit) | every host (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
-| **Alert-cron failure alert** | the alert-cron run itself entering `failed` (bad `DATABASE_URL`, missing bun, timeout) | CP (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
+| **Crash-loop alert** | host-agent unit entering `failed` (crash-looped past the restart limit) | every host (systemd `OnFailure=`) | Better Stack via `PT_SENTRY_DSN`, plus `PT_ONFAILURE_URL` if set |
+| **Alert-cron failure alert** | the alert-cron run itself entering `failed` (bad `DATABASE_URL`, missing bun, timeout) | CP (systemd `OnFailure=`) | Better Stack via `PT_SENTRY_DSN`, plus `PT_ONFAILURE_URL` if set |
 | **Uptime canary** *(optional)* | "polls are flowing" — coarse fleet-liveness ping | every host-agent, throttled | `PT_HEARTBEAT_URL` (Better Stack heartbeat) |
 
 Per-host *down* detection does **not** need a per-host monitor — the alert-cron
@@ -36,7 +36,7 @@ Host-only (`/etc/platinum/host.env`):
 |---|---|---|
 | `PT_HEARTBEAT_URL` | *(unset → off)* | Better Stack heartbeat URL; coarse fleet canary |
 | `PT_HEARTBEAT_INTERVAL_S` | `30` | throttle; the agent pings at most this often |
-| `PT_ONFAILURE_URL` | *(unset → off)* | Slack/webhook for host-agent crash-loop |
+| `PT_ONFAILURE_URL` | *(unset → off)* | Optional extra Slack/webhook for host-agent crash-loop. Better Stack gets it through `PT_SENTRY_DSN` either way |
 
 Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 
@@ -48,7 +48,7 @@ Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 | `PT_ALERT_QUEUE_BACKLOG_MIN` | `2` | pending command unpicked this long → warning |
 | `PT_ALERT_FAILED_WINDOW_MIN` / `PT_ALERT_FAILED_COUNT` | `5` / `5` | ≥N failed commands in the window → warning |
 | `PT_ALERT_DISK_FULL_PCT` | `90` | `ready` host at ≥N% disk allocation → warning |
-| `PT_ONFAILURE_URL` | lane profile (`/etc/platinum.env`); `alert.env` may override | Slack/webhook for the alert-cron or cas-gc unit entering `failed`. Never leave an empty line in `alert.env`: it loads later and blanks the profile's value |
+| `PT_ONFAILURE_URL` | lane profile (`/etc/platinum.env`); `alert.env` may override | Optional extra Slack/webhook for the alert-cron or cas-gc unit entering `failed`; Better Stack gets it through `PT_SENTRY_DSN` either way. Never leave an empty line in `alert.env`: it loads later and blanks the profile's value |
 
 ### "Nothing is wrong" vs "nothing was measured"
 
@@ -121,7 +121,9 @@ payload instead of posting. `systemctl start platinum-alert-cron.service` runs
 the real timer path once.
 
 **Crash-loop alert.** `sudo systemctl start platinum-host-agent-alert.service`
-posts a test payload to `PT_ONFAILURE_URL`. Confirm the unit parsed correctly
+raises a test event in Better Stack and posts to `PT_ONFAILURE_URL` if set. A failed
+POST only shows as a `curl:` line in that unit's journal, so read it after the test.
+Confirm the unit parsed correctly
 with `systemctl show -p ExecStart --value platinum-host-agent-alert.service` — it
 must call the helper script, **not** an inline `-d "{…}"`. (systemd C-unescapes
 `\"`→`"` in `ExecStart` before `/bin/sh`, which mangles inline JSON into an

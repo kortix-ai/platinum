@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# The unit-failure alert: every OnFailure= unit's only way to say it died.
+#
+# Prod 2026-11-06: PT_ONFAILURE_URL on the CP and every host was a revoked Slack
+# hook, so these alerts were a 404 in the unit's own journal and nobody heard.
+# The script now also raises in Better Stack through PT_SENTRY_DSN. These tests
+# run it against a stand-in curl that records what it was asked to send.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT="$ROOT/infra/scripts/onfailure-alert.sh"
+TMP="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { echo "ok: $*"; }
+
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/hostname" <<'SH'
+#!/bin/sh
+echo testhost
+SH
+# Writes argv, the -K stdin and the body of each call to $CAP/<n>.*, and exits
+# with $CURL_EXIT.
+cat > "$TMP/bin/curl" <<'SH'
+#!/bin/bash
+n=$(( $(ls "$CAP" | grep -c '\.argv$') + 1 ))
+printf '%s\n' "$@" > "$CAP/$n.argv"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -K) cat > "$CAP/$n.config"; shift 2 ;;
+    --data-binary|-d) printf '%s' "$2" > "$CAP/$n.body"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+exit "${CURL_EXIT:-0}"
+SH
+chmod +x "$TMP/bin/hostname" "$TMP/bin/curl"
+
+DSN='https://sekretkey@ingest.example/2597178'
+HOOK='https://hooks.example/services/T/B/hooktoken'
+
+# run_alert <env assignments...> -- <script args...>
+run_alert() {
+  CAP="$TMP/cap"; rm -rf "$CAP"; mkdir -p "$CAP"; export CAP
+  local envs=()
+  while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  shift
+  env -u PT_SENTRY_DSN -u PT_ONFAILURE_URL -u PT_SENTRY_ENV PATH="$TMP/bin:$PATH" ${envs[@]+"${envs[@]}"} sh "$SCRIPT" "$@"
+}
+calls() { ls "$CAP" | grep -c '\.argv$' || true; }
+
+# Better Stack alone: what prod needs now that the webhook is dead.
+run_alert PT_SENTRY_DSN="$DSN" -- platinum-cas-gc
+[ "$(calls)" = 1 ] || fail "DSN only: expected one POST, got $(calls)"
+grep -Fxq 'url = "https://ingest.example/api/2597178/envelope/"' "$CAP/1.config" || fail "envelope URL: $(cat "$CAP/1.config")"
+grep -Fq 'sentry_key=sekretkey' "$CAP/1.config" || fail 'auth header carries the DSN key'
+grep -Fq 'sekretkey' "$CAP/1.argv" && fail 'DSN key leaked into curl argv'
+python3 - "$CAP/1.body" <<'PY' || fail "envelope is not what Better Stack ingests"
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == 3, lines
+head, item, ev = (json.loads(l) for l in lines)
+assert item == {"type": "event"}, item
+assert len(head["event_id"]) == 32 and head["event_id"] == ev["event_id"], (head, ev)
+assert ev["level"] == "error" and ev["environment"] == "production", ev
+assert ev["message"] == "platinum-cas-gc entered failed state on testhost", ev
+assert ev["tags"]["unit"] == "platinum-cas-gc", ev
+assert ev["fingerprint"] == ["onfailure-alert", "platinum-cas-gc", "testhost"], ev
+assert isinstance(ev["timestamp"], int), ev
+PY
+ok 'DSN alone raises one well-formed event, key off argv'
+
+run_alert PT_SENTRY_DSN="$DSN" PT_SENTRY_ENV=dev --
+[ "$(calls)" = 1 ] || fail 'default unit: expected one POST'
+grep -Fq '"environment":"dev"' "$CAP/1.body" || fail 'PT_SENTRY_ENV is honoured'
+grep -Fq 'platinum-host-agent entered failed state' "$CAP/1.body" || fail 'no argument still means the host agent'
+ok 'environment and default unit'
+
+# The webhook alone behaves as it always did.
+run_alert PT_ONFAILURE_URL="$HOOK" -- platinum-edge-proxy
+[ "$(calls)" = 1 ] || fail "webhook only: expected one POST, got $(calls)"
+grep -Fxq "$HOOK" "$CAP/1.argv" || fail 'webhook URL'
+python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); assert b["unit"]=="platinum-edge-proxy" and b["state"]=="failed" and b["host"]=="testhost", b' "$CAP/1.body" \
+  || fail 'webhook body'
+ok 'webhook alone is unchanged'
+
+run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-vol-sweep
+[ "$(calls)" = 2 ] || fail "both: expected two POSTs, got $(calls)"
+ok 'both destinations are told'
+
+run_alert --
+[ "$(calls)" = 0 ] || fail 'neither set: nothing to post'
+ok 'neither set is a no-op'
+
+# The incident this fixes: one destination dead must not cost the other, and a
+# failed POST must not fail the alert unit.
+CURL_EXIT=22 run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc \
+  || fail 'a failed POST failed the alert unit'
+[ "$(calls)" = 2 ] || fail 'a failed first POST skipped the second'
+ok 'failed POSTs neither fail the unit nor skip a destination'
+
+# Each unit that calls the script must load a file the DSN is written to, or the
+# fix above reaches only some of them. /etc/platinum.env on a CP, host.env on a host.
+for unit in "$ROOT"/infra/systemd/*-alert.service; do
+  grep -Fq 'infra/scripts/onfailure-alert.sh' "$unit" || continue
+  grep -Eq '^EnvironmentFile=-?/etc/platinum(\.env|/host\.env)$' "$unit" \
+    || fail "$(basename "$unit") loads no env file that carries PT_SENTRY_DSN"
+done
+ok 'every failure-alert unit can see the DSN'
