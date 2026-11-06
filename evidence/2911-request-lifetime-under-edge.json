@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "request-lifetime-under-edge",
   "pr": 2911,
-  "commit": "cfdeccad76819166c9d4e78af7bba18a532c2c52",
+  "commit": "6bc51fd14fdbbaab04cba1c74f7a55adab8f1667",
   "claim": "Request-pool connections retire at 120-150 s, before PlanetScale's edge closes most of them, so fewer statements are lost and fewer wait for the 5 s hedge.",
   "metrics": [
     {
@@ -62,7 +62,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "cfdeccad76819166c9d4e78af7bba18a532c2c52",
+      "commit": "6bc51fd14fdbbaab04cba1c74f7a55adab8f1667",
       "result": "pass",
       "detail": "lifetimeRetire.int 2/2, poolSizing 9/9, warmOnOpen.int on Postgres 16 with bun 1.4.2, 26 pass in all, tsc clean",
       "source": "local container run; PR checks on this commit"
