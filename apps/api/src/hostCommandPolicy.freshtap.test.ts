@@ -335,7 +335,43 @@ describe('binding-derived transform rules are merged into every fresh-TAP replay
 
 // ── 2. the guarantee: a new op cannot silently forget ───────────────────────
 
+/** Include terminal enqueue helpers and the spawn route's selected enqueue.
+ * enqueueBoot chooses ordinary enqueue or enqueueSpawnAndCommit; both build
+ * their command through the same policy path and must be scanned alike. */
+function enqueuedOps(src: string): string[] {
+  const found = new Set<string>();
+  // An object literal must immediately follow the call. Imports, comments
+  // naming a helper, and computed re-enqueues must not consume a later op.
+  for (const call of src.matchAll(/\b(?:enqueueHostCommand|enqueueSpawnAndCommit|enqueueDeleteAndCommit|enqueueBoot)\s*\(\s*\{/g)) {
+    const m = /\bop:\s*([^,\n]+)/.exec(src.slice(call.index, call.index + 900));
+    if (!m) continue;
+    for (const lit of m[1].match(/'[^']+'|"[^"]+"/g) ?? []) found.add(lit.slice(1, -1));
+  }
+  return [...found];
+}
+
 describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
+  test('the scanner covers direct, terminal and selected enqueues, including unknown ops', () => {
+    for (const helper of ['enqueueHostCommand', 'enqueueSpawnAndCommit', 'enqueueDeleteAndCommit', 'enqueueBoot']) {
+      expect(enqueuedOps(`${helper}({ op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create', payload: {} }, tx)`))
+        .toEqual(['sandbox.restore_clone', 'sandbox.create']);
+      // Do not filter through the classification table: a new, unclassified
+      // operation must reach the exhaustive check and fail there.
+      expect(enqueuedOps(`${helper}({ op: 'sandbox.unclassified_probe', payload: {} }, tx)`))
+        .toEqual(['sandbox.unclassified_probe']);
+      expect(OP_TAP_CLASS['sandbox.unclassified_probe']).toBeUndefined();
+    }
+  });
+
+  test('the scanner ignores bare helper mentions and computed re-enqueues', () => {
+    expect(enqueuedOps(`
+      // enqueueHostCommand prepares the row.
+      import { enqueueSpawnAndCommit } from './hostCommandPolicy';
+      const other = { op: 'rw' };
+      enqueueBoot(existingArgs, tx);
+      enqueueHostCommand({ op: row.op as string, payload: {} }, tx);
+    `)).toEqual([]);
+  });
   test('an UNCLASSIFIED op is treated as fresh-TAP and gets the policy', async () => {
     // The fail-closed default. A superfluous `egress` field is inert on the
     // host (its payload structs ignore unknown JSON keys); a missing one is a
@@ -362,27 +398,16 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
   });
 
   test('every op enqueued anywhere in the source is classified', () => {
-    // THE GUARD. Scans every enqueueHostCommand call site in apps/api/src and
+    // THE GUARD. Scans every enqueue call site in apps/api/src and
     // requires its op to be listed in OP_TAP_CLASS. Adding a new host op — a
     // fresh-TAP one above all — fails here until somebody has decided, in
     // writing, whether it needs the policy.
     const found = new Set<string>();
     for (const file of sources()) {
       const src = readFileSync(file, 'utf8');
-      // Require an object literal after the call. A bare import or mention in a
-      // comment can otherwise consume an unrelated `op:` or `mode: 'rw'` from
-      // the next few hundred bytes and manufacture a host command that does not
-      // exist. Calls through a computed object were already intentionally
-      // skipped below because their operation was classified when first queued.
-      for (const call of src.matchAll(/enqueueHostCommand\s*\(\s*\{/g)) {
-        const i = call.index ?? 0;
-        const m = /\bop:\s*([^,\n]+)/.exec(src.slice(i, i + 900));
-        if (!m) continue;
-        // Handles `op: 'x'` and the ternary form `op: cond ? 'a' : 'b'`.
-        // A computed op (`op: row.op as string`) yields no literal and is
-        // skipped — it re-enqueues an op that was classified when first queued.
-        for (const lit of m[1].match(/'[^']+'|"[^"]+"/g) ?? []) found.add(lit.slice(1, -1));
-      }
+      // Computed re-enqueues have no literal: their operation was classified
+      // when first queued. Literal ternary arms must both remain visible.
+      for (const op of enqueuedOps(src)) found.add(op);
     }
     // The scanner works (a broken one would pass this test vacuously).
     expect(found.size).toBeGreaterThan(20);
