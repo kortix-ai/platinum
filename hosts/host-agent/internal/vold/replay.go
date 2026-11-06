@@ -53,8 +53,9 @@ type FlushReplay struct {
 // replayWalkMax bounds how many generations a replay looks back.
 const replayWalkMax = 32
 
-// sealedChain is one generation a replay sealed, and the link pruning keeps
-// (its seal when the replay took the chain over; 0 for an empty one).
+// sealedChain is one generation a replay sealed, and the link pruning keeps:
+// its seal, whether the chain was taken over or empty (0 only in records an
+// older daemon wrote, which are never pruned).
 type sealedChain struct {
 	Gen  int   `json:"gen"`
 	Keep int64 `json:"keep,omitempty"`
@@ -74,15 +75,17 @@ func replaySource(ctx context.Context, cs volimg.FlushChainStore, org, volumeID 
 		floor = r.Generation - replayWalkMax + 1
 	}
 	for g := r.Generation; g >= floor && g >= 1; g-- {
-		last, err := SealFlushChain(ctx, cs, org, volumeID, r.MountID, g, by)
+		last, seal, err := sealFlushChain(ctx, cs, org, volumeID, r.MountID, g, by)
 		if err != nil {
 			return 0, false, sealed, fmt.Errorf("seal %s g%d: %w", r.MountID, g, err)
 		}
+		// Every prune keeps the seal, an empty chain's too: the generation
+		// may be open on a lost host that never flushed, and without its
+		// seal that host's first flush would be acknowledged.
 		if last != nil {
-			// The seal sits right above the last flush.
-			return g, true, append(sealed, sealedChain{Gen: g, Keep: last.Seq + 1}), nil
+			return g, true, append(sealed, sealedChain{Gen: g, Keep: seal}), nil
 		}
-		sealed = append(sealed, sealedChain{Gen: g})
+		sealed = append(sealed, sealedChain{Gen: g, Keep: seal})
 	}
 	return 0, false, sealed, nil
 }
@@ -121,6 +124,12 @@ func (m *Mount) pruneSealedChains() {
 		defer cancel()
 		done := map[int]bool{}
 		for _, c := range todo {
+			if c.Keep <= 0 {
+				// Recorded without its seal's seq (an older daemon): a prune
+				// with nothing to keep would delete the seal. Leave the chain.
+				done[c.Gen] = true
+				continue
+			}
 			if err := cs.PruneFlushChain(ctx, org, vol, mnt, c.Gen, c.Keep); err != nil {
 				log.Printf("[vold] %s: prune the flush chain of g%d: %v", m.key(), c.Gen, err)
 				continue

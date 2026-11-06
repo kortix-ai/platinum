@@ -89,12 +89,15 @@ type mountState struct {
 	Replayed bool `json:"replayed,omitempty"`
 	// SealedChains are the generations of this mount whose flush chains this
 	// generation's replay sealed. Once a commit of this generation is head
-	// they are pruned (pruneSealedChains): an empty one entirely, the one it
-	// took over down to its seal, which keeps the lost host refused.
+	// they are pruned (pruneSealedChains) down to their seals, an empty one
+	// too: each seal keeps that generation's writer refused.
 	SealedChains []sealedChain `json:"sealedChains,omitempty"`
 	// Synced is set when a closed mount's overlays were made durable: they
 	// survive a host reboot and keep retrying their commit after it.
 	Synced bool `json:"synced,omitempty"`
+	// Fenced: the control plane answered mount_fenced, so this generation is
+	// no longer the writer (markFenced). Kept across a daemon restart.
+	Fenced bool `json:"fenced,omitempty"`
 	// LocalWrites: a read-only mount shown through a guest view (VolMount.View).
 	// Its device takes writes into an overlay that is never committed: a
 	// drive-mode catch-up writes head's files through it. MountedCommit is

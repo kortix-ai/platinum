@@ -269,6 +269,8 @@ type Daemon struct {
 	// No commit or late index starts any more, and the server answers only
 	// version, config and handoff.
 	handoff atomic.Bool
+	// handoffOnce single-flights Handoff.
+	handoffOnce sync.Once
 	// The commit tries and late-index reports in flight (handoff.go).
 	triesMu      sync.Mutex
 	tries        map[*commitTry]struct{}
@@ -1572,6 +1574,10 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	m, err := d.load(dir)
 	if err != nil {
 		return nil, err
+	}
+	if m.st.Fenced {
+		// Fenced before the restart: still not the writer.
+		m.fenced.Store(true)
 	}
 	if rebooted {
 		// A closed mount whose overlays were made durable when it closed:

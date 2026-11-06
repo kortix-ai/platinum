@@ -175,7 +175,16 @@ func (d *Daemon) inFlight() int {
 // that must be quick (a faulted mount's). On return every commit lock is
 // held, and nothing is in flight but what the last-resort cancel could not
 // end: no commit can start before the process exits.
+//
+// It runs once: the handoff RPC and SIGTERM can both call it, and a second
+// call waits for the first (with the first's drain) instead of racing it for
+// the commit locks, cancelling tries the first waits on, and then blocking on
+// the freeze locks the first's Shutdown holds.
 func (d *Daemon) Handoff(drain time.Duration) {
+	d.handoffOnce.Do(func() { d.handOff(drain) })
+}
+
+func (d *Daemon) handOff(drain time.Duration) {
 	t0 := time.Now()
 	// Under triesMu: a late index checks it there (enterIndexReport).
 	d.triesMu.Lock()

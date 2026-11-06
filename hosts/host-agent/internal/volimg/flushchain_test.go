@@ -33,3 +33,32 @@ func TestMemFlushChainIsCreateOnly(t *testing.T) {
 		t.Fatalf("key %s", k)
 	}
 }
+
+// A prune always keeps the chain's seal: one with nothing to keep is refused,
+// so a chain can never be left open to its lost writer's next flush.
+func TestMemPruneFlushChainNeverRemovesTheSeal(t *testing.T) {
+	m, ctx := NewMemStore(), context.Background()
+	for _, s := range []int64{1, 2} {
+		if err := m.PutFlushLink(ctx, "org", "vol", "vm", 3, s, []byte{byte(s)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.PruneFlushChain(ctx, "org", "vol", "vm", 3, 0); !errors.Is(err, ErrPruneWithoutSeal) {
+		t.Fatalf("prune with no seal to keep: %v, want ErrPruneWithoutSeal", err)
+	}
+	if seqs, _ := m.ListFlushLinks(ctx, "org", "vol", "vm", 3); len(seqs) != 2 {
+		t.Fatalf("a refused prune removed links: %v", seqs)
+	}
+	if err := m.PruneFlushChain(ctx, "org", "vol", "vm", 3, 2); err != nil {
+		t.Fatal(err)
+	}
+	if seqs, _ := m.ListFlushLinks(ctx, "org", "vol", "vm", 3); len(seqs) != 1 || seqs[0] != 2 {
+		t.Fatalf("after the prune: %v, want only the seal 2", seqs)
+	}
+	if err := m.DeleteFlushChain(ctx, "org", "vol", "vm", 3); err != nil {
+		t.Fatal(err)
+	}
+	if seqs, _ := m.ListFlushLinks(ctx, "org", "vol", "vm", 3); len(seqs) != 0 {
+		t.Fatalf("a settled generation's delete left %v", seqs)
+	}
+}

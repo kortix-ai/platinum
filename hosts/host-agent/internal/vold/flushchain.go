@@ -137,10 +137,17 @@ func (m *Mount) dropFlushChain() {
 // of its last flush (nil when it has none). It is safe to call again: a
 // chain already sealed returns the same last flush.
 func SealFlushChain(ctx context.Context, cs volimg.FlushChainStore, org, volumeID, mountID string, gen int, by string) (*FlushLink, error) {
+	last, _, err := sealFlushChain(ctx, cs, org, volumeID, mountID, gen, by)
+	return last, err
+}
+
+// sealFlushChain is SealFlushChain that also answers the seal's seq, which
+// any prune of the chain must keep (an empty chain's too).
+func sealFlushChain(ctx context.Context, cs volimg.FlushChainStore, org, volumeID, mountID string, gen int, by string) (last *FlushLink, sealSeq int64, err error) {
 	for attempt := 0; attempt < 8; attempt++ {
 		seqs, err := cs.ListFlushLinks(ctx, org, volumeID, mountID, gen)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		var top int64
 		if len(seqs) > 0 {
@@ -149,14 +156,15 @@ func SealFlushChain(ctx context.Context, cs volimg.FlushChainStore, org, volumeI
 		if top > 0 {
 			raw, err := cs.GetFlushLink(ctx, org, volumeID, mountID, gen, top)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			var l FlushLink
 			if err := json.Unmarshal(raw, &l); err != nil {
-				return nil, fmt.Errorf("flush link %d: %w", top, err)
+				return nil, 0, fmt.Errorf("flush link %d: %w", top, err)
 			}
 			if l.Kind == linkSeal {
-				return lastFlushBelow(ctx, cs, org, volumeID, mountID, gen, top)
+				last, err := lastFlushBelow(ctx, cs, org, volumeID, mountID, gen, top)
+				return last, top, err
 			}
 		}
 		seal, _ := json.Marshal(FlushLink{V: 1, Kind: linkSeal, Seq: top + 1, By: by})
@@ -165,11 +173,12 @@ func SealFlushChain(ctx context.Context, cs volimg.FlushChainStore, org, volumeI
 			continue // the old host flushed once more meanwhile: look again
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		return lastFlushBelow(ctx, cs, org, volumeID, mountID, gen, top+1)
+		last, err := lastFlushBelow(ctx, cs, org, volumeID, mountID, gen, top+1)
+		return last, top + 1, err
 	}
-	return nil, fmt.Errorf("seal flush chain of %s g%d: the writer kept flushing", mountID, gen)
+	return nil, 0, fmt.Errorf("seal flush chain of %s g%d: the writer kept flushing", mountID, gen)
 }
 
 // lastFlushBelow is the newest flush link below seq (nil when none).

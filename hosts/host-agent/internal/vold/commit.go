@@ -224,6 +224,12 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 	if m.reopened.Load() {
 		return CommitResult{}, ErrClosed
 	}
+	// A faulted mount's epochs may hold another mapping's bytes, and a
+	// fenced generation's can never land: neither is committed here,
+	// any more than by runCommit or the loop.
+	if err := m.unwritable(); err != nil {
+		return CommitResult{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return CommitResult{}, err
 	}
@@ -4265,7 +4271,7 @@ func (m *Mount) loop() {
 			// again). Nothing this generation holds can ever land: stop
 			// committing. Once the device is closed (the stale reap kills
 			// the VM and closes it) the overlays go.
-			if m.fenced.CompareAndSwap(false, true) {
+			if m.markFenced() {
 				st := m.snapshotState()
 				m.d.alert("vold.mount_fenced", fmt.Errorf("mount %s generation %d of volume %s was fenced; its unsaved writes are dropped: %w", st.MountID, st.Generation, st.VolumeID, err),
 					map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
@@ -4435,6 +4441,35 @@ func mountFenced(err error) bool {
 
 // Fenced reports whether the control plane fenced this mount generation.
 func (m *Mount) Fenced() bool { return m.fenced.Load() }
+
+// markFenced fences this mount generation, in memory and in state.json, so a
+// restarted daemon keeps refusing its flushes and commits instead of
+// learning it again from the control plane (and alerting again). It reports
+// whether this call fenced it.
+func (m *Mount) markFenced() bool {
+	if !m.fenced.CompareAndSwap(false, true) {
+		return false
+	}
+	m.stMu.Lock()
+	m.st.Fenced = true
+	if err := m.saveStateLocked(); err != nil && !errors.Is(err, ErrClosed) {
+		log.Printf("[vold] %s: persist the fence: %v (held in memory)", m.key(), err)
+	}
+	m.stMu.Unlock()
+	return true
+}
+
+// unwritable is why a flush or a commit of this mount must not run: a
+// memory fault fenced it, or the control plane did. nil when neither.
+func (m *Mount) unwritable() error {
+	if m.faulted.Load() {
+		return errMountFaulted
+	}
+	if m.fenced.Load() {
+		return ErrFenced
+	}
+	return nil
+}
 
 // explicit reports whether a caller asked for this commit (API, helper, pull,
 // final) rather than the cadence noticing dirty data.
@@ -4711,6 +4746,7 @@ func (m *Mount) markClosedLocked() {
 func (m *Mount) reopenLocked(spec MountSpec) error {
 	m.st.Closed = false
 	m.st.Synced = false
+	m.st.Fenced = false // the new Mount is the generation's writer again, as in memory
 	m.st.SandboxID = spec.SandboxID
 	m.st.JailDir = spec.JailDir
 	m.st.MountPath = spec.MountPath

@@ -28,6 +28,11 @@ import (
 //     create its link and returns EIO, so it never acknowledges an fsync the
 //     replay did not see.
 
+// ErrPruneWithoutSeal is a PruneFlushChain with no seal to keep: it would
+// delete the seal, and a chain without one accepts its lost writer's next
+// flush.
+var ErrPruneWithoutSeal = errors.New("prune flush chain: no seal to keep")
+
 // ErrFlushLinkExists is a create-only put that found the key taken: another
 // writer (a replay's seal, or this writer's own earlier attempt) has it.
 var ErrFlushLinkExists = errors.New("flush link exists")
@@ -45,8 +50,9 @@ type FlushChainStore interface {
 	// DeleteFlushChain removes a settled generation's whole chain.
 	DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error
 	// PruneFlushChain removes every object of a generation's chain except the
-	// link at keepSeq (0: keeps nothing). A replay keeps the seal of the chain
-	// it took over, so the lost host stays refused.
+	// link at keepSeq, the chain's seal, so its writer stays refused. It
+	// refuses keepSeq <= 0 (ErrPruneWithoutSeal): only DeleteFlushChain, for
+	// a generation that settled itself, removes a chain whole.
 	PruneFlushChain(ctx context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error
 }
 
@@ -100,11 +106,18 @@ func (s *S3Store) GetFlushCommit(ctx context.Context, org, volumeID, mountID str
 
 // DeleteFlushChain removes every object under the generation's chain.
 func (s *S3Store) DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error {
-	return s.PruneFlushChain(ctx, org, volumeID, mountID, gen, 0)
+	return s.removeFlushChain(ctx, org, volumeID, mountID, gen, 0)
 }
 
 // PruneFlushChain removes every object under the generation's chain but the link at keepSeq.
 func (s *S3Store) PruneFlushChain(ctx context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error {
+	if keepSeq <= 0 {
+		return ErrPruneWithoutSeal
+	}
+	return s.removeFlushChain(ctx, org, volumeID, mountID, gen, keepSeq)
+}
+
+func (s *S3Store) removeFlushChain(ctx context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error {
 	prefix := s.key(flushChainPrefix(org, volumeID, mountID, gen))
 	keep := ""
 	if keepSeq > 0 {
@@ -322,12 +335,21 @@ func (m *MemStore) GetFlushCommit(_ context.Context, org, volumeID, mountID stri
 	return nil, ErrNotFound
 }
 
-func (m *MemStore) DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error {
-	return m.PruneFlushChain(ctx, org, volumeID, mountID, gen, 0)
+func (m *MemStore) DeleteFlushChain(_ context.Context, org, volumeID, mountID string, gen int) error {
+	m.removeFlushChain(org, volumeID, mountID, gen, 0)
+	return nil
 }
 
 // PruneFlushChain removes every object under the generation's chain but the link at keepSeq.
 func (m *MemStore) PruneFlushChain(_ context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error {
+	if keepSeq <= 0 {
+		return ErrPruneWithoutSeal
+	}
+	m.removeFlushChain(org, volumeID, mountID, gen, keepSeq)
+	return nil
+}
+
+func (m *MemStore) removeFlushChain(org, volumeID, mountID string, gen int, keepSeq int64) {
 	prefix := flushChainPrefix(org, volumeID, mountID, gen)
 	keep := ""
 	if keepSeq > 0 {
@@ -340,5 +362,4 @@ func (m *MemStore) PruneFlushChain(_ context.Context, org, volumeID, mountID str
 			delete(m.objs, k)
 		}
 	}
-	return nil
 }

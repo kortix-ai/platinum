@@ -212,6 +212,11 @@ func (d *Daemon) flushHeadPath(mountID string, gen int) string {
 // durableFlush makes every write that completed before it durable at the
 // mount's level. Flushes that arrive while one runs share the next one.
 func (m *Mount) durableFlush(ctx context.Context, level string) error {
+	// A fenced generation's writes can never land and a faulted mount's may
+	// be another mapping's: acknowledging either fsync would be a lie.
+	if err := m.unwritable(); err != nil {
+		return err
+	}
 	f := m.flushState()
 	target := f.started.Load() + 1
 	f.mu.Lock()
