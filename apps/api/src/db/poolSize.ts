@@ -66,6 +66,17 @@ export const ADMIN_READ_DB_MAX = 1;
  */
 export const PREWARM_READ_DB_MAX = 1;
 
+/**
+ * Connections of the chunk catalog's client (vol/catalogDb.ts): claims and reports
+ * run there, never on the request pool. Six: at the 2026-11-06 peak the catalog
+ * held the equivalent of 12, in cold reads, half the request pool. Counted in the
+ * server budget like the others. PT_DB_CATALOG_MAX=0 shares the request pool.
+ */
+export const CATALOG_DB_MAX = (() => {
+  const n = parseInt(process.env.PT_DB_CATALOG_MAX ?? '6', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 6;
+})();
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

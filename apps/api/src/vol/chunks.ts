@@ -56,6 +56,7 @@
 import { and, eq, inArray, lt, sql as dsql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { catalogDb } from './catalogDb';
 import { pipelinedTransaction } from '../db/pipeline';
 import { volumeChunks } from '../db/schema';
 import { ChunkFilters } from './chunkFilter';
@@ -138,13 +139,20 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send:
   // timeout. A statement that times out fails the transaction: the COMMIT
   // behind it never commits anything, and pipelinedTransaction rolls the
   // transaction back and frees the connection (db/pipeline.ts).
-  const work = pipelinedTransaction(db, (tx) =>
-    run(tx, async (queries) => (await tx.send([set, ...queries], { commit: true })).slice(1)));
+  //
+  // A call can wait for a connection past its time (vol/catalogDb.ts). Its caller
+  // has been answered by then, so what it would do is left undone.
+  let ranOut = 0;
+  let began = false;
+  const work = pipelinedTransaction(catalogDb(), async (tx) => {
+    if (ranOut) return fallback;
+    began = true;
+    return run(tx, async (queries) => (await tx.send([set, ...queries], { commit: true })).slice(1));
+  });
   // The work may still settle after the race is lost. A statement it is running
   // is bounded by its statement_timeout and rolls back on it, but a backend
   // waiting for this client's next message is not (db/zombieBackends.ts), so say
   // how a call that ran out ended: its caller has long been answered.
-  let ranOut = 0;
   work.catch((e: any) => {
     if (ranOut) console.warn(`[vol.chunks] a call that ran out failed ${Date.now() - ranOut} ms later: ${e?.code ?? e?.message ?? e}`);
   });
@@ -152,7 +160,9 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send:
     const r = await Promise.race([work, late]);
     if (r === 'late') {
       ranOut = Date.now();
-      s.ms = opts.spendAll === false ? s.ms + Date.now() - t0 : uploadBudgetMs;
+      // A call that never got a connection says the catalog is busy, not that this
+      // upload is costly: it does not spend the upload's budget.
+      if (began) s.ms = opts.spendAll === false ? s.ms + Date.now() - t0 : uploadBudgetMs;
       return fallback;
     }
     s.ms += Date.now() - t0;
