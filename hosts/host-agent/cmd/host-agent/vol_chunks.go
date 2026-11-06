@@ -226,12 +226,12 @@ func (r volCatRef) ref() (volimg.ChunkRef, error) {
 
 // volCatalogClaimTimeout bounds one claim: the catalog is a hint on the
 // commit's path, and a claim that waits longer stores its chunks without it.
-// The control plane answers a claim without the database after 300 ms with no
-// catalog connection (CATALOG_WAIT_MS, apps/api/src/vol/chunks.ts), and a
-// filtered claim of catalogClaimMax chunks that gets one is a few index reads,
-// so a claim slower than this is a control plane that is itself slow, and
-// waiting on it only delays the commit.
-const volCatalogClaimTimeout = 1500 * time.Millisecond
+// It sits just above the control plane's own bound on a claim: at most 300 ms
+// waiting for a catalog connection (CATALOG_WAIT_MS), then at most
+// CATALOG_CALL_MS (3 s) of database time (apps/api/src/vol/chunks.ts). Below
+// that the host gives up on claims the control plane would still answer, and
+// claimFailMax of them in a row turn the catalog off for the rest of the write.
+const volCatalogClaimTimeout = 3500 * time.Millisecond
 
 // volCatalogReportTimeout bounds one Stored report. A report is off the
 // commit's path and one not recorded costs the dedup of every later commit of
