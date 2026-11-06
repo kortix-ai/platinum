@@ -2728,14 +2728,19 @@ export async function sandboxEnvCached(
 const tplCache = new Map<string, { row: any; expires: number }>();
 const TPL_CACHE_TTL_MS = 5000;
 /**
- * Every template column but build_logs, for the template a create resolves.
- * The logs are a build's whole output: ~137 KB of text for a busy template,
- * read on every lookup a create missed the cache with and used by nothing on
- * this path (~34 KB/s of billed PlanetScale egress, prod 2026-11-05, [db.egress]).
+ * Every template column but build_logs and build_spec, for the template a
+ * create resolves. The logs are a build's whole output: ~137 KB of text for a
+ * busy template, read on every lookup a create missed the cache with and used by
+ * nothing on this path (~34 KB/s of billed PlanetScale egress, prod 2026-11-05,
+ * [db.egress]). The spec is the same cost on the create itself: 119 KB for a
+ * VULCAN runner template, whose cache miss took 75 ms at p50 against 17-29 ms for
+ * a template with no spec (prod 2026-11-06). Create needs it only to judge a
+ * removed celld env name, which reads it for that one case.
  * getTableColumns for the same reason as SANDBOX_LIST_COLUMNS: a new column is
- * included without anyone remembering to add it here.
+ * included without anyone remembering to add it here. tplCache holds `any`, so a
+ * caller reading an omitted column gets undefined, not a type error.
  */
-const { buildLogs: _omitBuildLogs, ...TEMPLATE_LOOKUP_COLUMNS } = getTableColumns(templates);
+const { buildLogs: _omitBuildLogs, buildSpec: _omitBuildSpec, ...TEMPLATE_LOOKUP_COLUMNS } = getTableColumns(templates);
 
 async function lookupTemplate(key: string, auth: AuthCtx) {
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
@@ -3859,7 +3864,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // boots, celld exits on every restart, and nothing answers on :8080 — see
     // CELLD_REMOVED_ENV_KEYS. Only for a template whose celld refuses them: a
     // v0.3.0 cell still reads CELLD_VAR_X as env.X.
-    const celldRefused = templateRefusesRemovedCelldEnv(tpl.buildSpec) ? celldRefusedEnvKeys(runtime, raw.envVars) : [];
+    // The lookup leaves the build spec out, so it is read only when a removed name
+    // is actually in question.
+    const removedEnv = celldRefusedEnvKeys(runtime, raw.envVars);
+    const [celldSpec] = removedEnv.length
+      ? await db.select({ buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, tpl.id)).limit(1)
+      : [];
+    const celldRefused = templateRefusesRemovedCelldEnv(celldSpec?.buildSpec) ? removedEnv : [];
     if (celldRefused.length) {
       return c.json({
         error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
