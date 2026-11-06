@@ -149,7 +149,7 @@ import {
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
-import { SecretInputError, bumpSecretsEpoch } from './secrets';
+import { SecretInputError } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
@@ -10543,34 +10543,30 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the security boundary — which is why the delete is not failed if it were
     // to be the only thing to go wrong (it cannot: it is the same transaction).
     //
-    // The bindings are revoked FIRST and the sandbox row moves LAST, so the row
-    // write stays the final statement of the transaction and the invalidateSbx
+    // Revoke and tombstone share one statement: the epoch expression consumes
+    // the revoke CTE's RETURNING rows, so no separate live-binding read is
+    // needed. No live bindings means no epoch bump; many mean exactly one.
+    // The modifying CTE runs to completion even when EXISTS needs just one row.
+    // Both writes roll back with the command if admission fails. The row write
+    // stays the final state statement of the transaction and the invalidateSbx
     // that has to follow it stays adjacent to it — the 2026-07-30 stale-cache
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
     const [prev] = await pipelinedTransaction(db, async (tx) => {
-      const live = await tx.select({ id: sandboxSecretBindings.id })
-        .from(sandboxSecretBindings)
-        .where(and(
-          eq(sandboxSecretBindings.sandboxId, id),
-          sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
-        ));
-      if (live.length) {
-        await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
-          .where(and(
-            eq(sandboxSecretBindings.sandboxId, id),
-            sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
-          ));
-        await bumpSecretsEpoch(tx, [id]);
-      }
       const previous = await tx.execute(sqlExpr`
-        WITH prev AS (
+        WITH revoked AS (
+          UPDATE ${sandboxSecretBindings}
+             SET revoked_at = now()
+           WHERE sandbox_id = ${id} AND revoked_at IS NULL
+          RETURNING id
+        ), prev AS (
           SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
         )
         UPDATE ${sandboxes}
            -- DESTROY(user-delete-sandbox): the owner asked for this one.
            -- A row with no host goes straight to 'deleted': see below.
-           SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now()
+           SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+               secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
          WHERE id = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,
                   (SELECT stopped_at FROM prev) AS prev_stopped_at,
