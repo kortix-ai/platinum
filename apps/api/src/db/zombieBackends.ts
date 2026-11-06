@@ -17,6 +17,10 @@
 // longer than any client ever legitimately takes between Describe and Bind, or
 // idle inside a transaction past what statement_timeout allows a request.
 //
+// A backend whose socket this process saw go away is ended at once
+// (db/lostBackends.ts). This pass is the backstop, and it covers what no client
+// saw: a process that died, a socket that stayed open with nothing on it.
+//
 // Only backends whose application_name starts with platinum-cp (every pool in
 // db/client.ts names itself so): never a migration, an operator's psql, or
 // another service.

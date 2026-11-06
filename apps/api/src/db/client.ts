@@ -7,6 +7,7 @@ import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, publishRequestPoolMax, STATUS_D
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
+import { lostBackendOption } from './lostBackends';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -314,10 +315,14 @@ publishRequestPoolMax(poolMax);
 // driver: the database bills them as egress (db/egressMeter.ts). Counting
 // only: this module prints nothing about it. The [db.egress] lines and the
 // budget alert belong to a process that calls startEgressReporter().
+//
+// lostBackendOption ends the backend behind a socket that went away with work on
+// it, which the database's edge can leave running (db/lostBackends.ts).
 export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
   ...egressOption('req'),
+  ...lostBackendOption(`platinum-cp-${process.pid}`),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
@@ -371,6 +376,7 @@ const controlMax = controlMaxRequested;
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
   ...egressOption('ctl'),
+  ...lostBackendOption(`platinum-cp-ctl-${process.pid}`),
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
