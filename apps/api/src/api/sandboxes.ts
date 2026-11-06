@@ -23,7 +23,7 @@ import {
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
 import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
-import { pipelinedTransaction } from '../db/pipeline';
+import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -4914,18 +4914,38 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // with no mounts, paid that round trip for nothing until this went in.
       const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0;
-      const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, ...(idemKey ? [tx.insert(sandboxIdempotencyKeys).values({
+      const idemWrite = idemKey ? tx.insert(sandboxIdempotencyKeys).values({
         orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
-      })] : [])];
+      }) : null;
+      const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, idemWrite];
       let pendingSpawnWrites: Promise<unknown> | null = null;
+      let pendingMountRows: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
         pendingSpawnWrites = Promise.all(spawnWrites);
         // A racer's 23505 can land while a later statement is being awaited.
         pendingSpawnWrites.catch(() => {});
+      } else if (!attachSet.length && (preparedMounts.length || heldMounts.some((h) => h.vol))) {
+        // Mount INSERTs must follow the sandbox (their FK) and idempotency row
+        // on this connection, not wait for their replies. Lazy builders can be
+        // overtaken by mount work's tx.execute, so dispatch these in wire order.
+        // The watermark/admission were already sent above; drain every reply
+        // and prefer the row batch's own failure to the aborted mount queries.
+        const ordered = inOrder(tx, [sandboxInsert, ...(idemWrite ? [idemWrite] : [])]);
+        const rows = [ordered[0], watermarkWrite, admissionConsume, ...ordered.slice(1)];
+        // Keep Promise.all's original first-error precedence, but join every
+        // sibling before letting that error escape the transaction callback.
+        const first = Promise.all(rows);
+        first.catch(() => {});
+        pendingMountRows = Promise.allSettled(rows).then(() => first);
+        pendingMountRows.catch(() => {});
       } else {
         await Promise.all(spawnWrites);
       }
 
+      let cfg: ReturnType<typeof snapshotConfigForTemplate>;
+      let useRestore = false;
+      let createVisTimeoutS: number | undefined;
+      try {
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
       //
       // ORDER IS LOAD-BEARING AND FAILS SILENTLY IF IT IS WRONG. The `egress`
@@ -5023,7 +5043,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (the always-available fallback). names are only per-org unique
       // (templates_org_name_live_idx); the id is the only safe key.
       const idScoped = !poolCfg?.stateful || poolCfg.templateId === tpl.id;
-      const cfg = (idScoped && poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
+      cfg = (idScoped && poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {
@@ -5033,7 +5053,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // the same host for one jsonb EXISTS is a redundant in-tx round trip;
           // evaluate the identical predicate against the row in hand.
           const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
-          hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg.snapshotName);
+          hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg!.snapshotName);
         } else {
           const presence = await tx.execute(sqlExpr`
             SELECT EXISTS (
@@ -5057,7 +5077,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
-      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
+      useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -5111,7 +5131,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (hosts.ts). A healthy VM, built and then destroyed. Not a slow-host bug
       // to fix on the host: the same clone cost shows up on the create path,
       // which survives it purely because it was budgeted for it.
-      const createVisTimeoutS = tpl.manifestS3Key
+      createVisTimeoutS = tpl.manifestS3Key
         ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
         : undefined;
       timing.mark('w_idem_snap');
@@ -5124,6 +5144,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (tm.ms) { timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer); }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
+      }
+      } finally {
+        // Also on a snapshot/read/check failure before the mount pass finishes:
+        // no row query outlives its transaction callback, and the first row
+        // failure remains authoritative rather than a later 25P02.
+        if (pendingMountRows) await pendingMountRows;
       }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
