@@ -28,15 +28,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The schedule exists to (1) publish results of jobs still queued/running on
+  # the benchmark host, (2) recover label events replaced in the concurrency
+  # queue, and (3) submit a labelled PR's merge commit after it merges. All
+  # three leave a labelled PR whose current candidate lacks a settled
+  # Benchmaxxer status, so this read-only check on a GitHub-hosted runner
+  # decides from the GitHub API alone whether `feedback` needs a CI runner.
+  # It fails open: if the check errors, `feedback` runs.
+  gate:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      work: ${{ steps.check.outputs.work }}
+    steps:
+      - name: Check out trusted controller only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: verify/giga
+      - id: check
+        name: Is any labelled PR's feedback outstanding?
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 verify/giga/pr_benchmark_github.py pending
+
   feedback:
+    needs: gate
     if: >-
-      github.event_name != 'pull_request_target' ||
+      !cancelled() &&
+      (github.event_name != 'schedule' ||
+       needs.gate.result != 'success' || needs.gate.outputs.work == 'true') &&
+      (github.event_name != 'pull_request_target' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        !github.event.pull_request.draft &&
        (contains(github.event.pull_request.labels.*.name, 'test-live') ||
         contains(github.event.pull_request.labels.*.name, 'benchmark')) &&
        (github.event.action != 'labeled' ||
-        github.event.label.name == 'test-live' || github.event.label.name == 'benchmark'))
+        github.event.label.name == 'test-live' || github.event.label.name == 'benchmark')))
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 12
     steps:

@@ -1,5 +1,6 @@
 """Offline controller semantics; synthetic jobs are not live benchmark evidence."""
 import copy
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -622,6 +623,59 @@ class CLITests(unittest.TestCase):
             self.assertIsNone(artifact["error"])
             self.assertEqual(artifact["jobs"][0]["candidate_sha"], SHA)
             self.assertNotIn("runtime-secret-token", json.dumps(artifact))
+
+
+class RefreshDueTests(unittest.TestCase):
+    NOW = datetime(2026, 11, 6, 12, tzinfo=timezone.utc)
+
+    def github(self, pr, statuses=()):
+        github = FakeGitHub([pr])
+        github.open_pulls = [copy.deepcopy(pr)]
+        for sha, mode, state, age in statuses:
+            updated = (self.NOW - timedelta(seconds=age)).isoformat().replace("+00:00", "Z")
+            github.statuses.append((sha, {"context": client.CONTEXTS[mode], "state": state,
+                                          "updated_at": updated}))
+        return github
+
+    def due(self, github):
+        return client.refresh_due(github, REPO, self.NOW)
+
+    def test_settled_terminal_statuses_need_no_refresh(self):
+        github = self.github(pull(), [(SHA, "test-live", "success", 60), (SHA, "benchmark", "failure", client.SETTLE_S)])
+        self.assertIsNone(self.due(github))
+        live = self.github(pull(labels=("test-live",)), [(SHA, "test-live", "error", client.SETTLE_S + 1)])
+        self.assertIsNone(self.due(live))
+
+    def test_missing_pending_or_recent_failure_needs_refresh(self):
+        cases = {"missing": [(SHA, "test-live", "success", 60)],
+                 "pending": [(SHA, "test-live", "pending", 60), (SHA, "benchmark", "pending", 60)],
+                 "failure": [(SHA, "test-live", "failure", 60), (SHA, "benchmark", "failure", 60)],
+                 "error": [(SHA, "test-live", "success", 60), (SHA, "benchmark", "error", 60)]}
+        for state, rows in cases.items():
+            with self.subTest(state=state):
+                self.assertIn(state, self.due(self.github(pull(), rows)))
+
+    def test_merge_commit_without_status_needs_refresh(self):
+        # The pre-merge head is settled, but the post-merge candidate was never submitted.
+        github = self.github(pull(merged=True), [(SHA, "test-live", "success", 60), (SHA, "benchmark", "success", 60)])
+        self.assertIn(MERGE_SHA[:12], self.due(github))
+
+    def test_unadmitted_pulls_are_ignored(self):
+        for pr in (pull(fork=True), pull(draft=True)):
+            with self.subTest(pr=pr["head"]["repo"]["full_name"], draft=pr["draft"]):
+                self.assertIsNone(self.due(self.github(pr)))
+
+    def test_pending_cli_writes_output_and_never_contacts_benchmark_host(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "output"
+            env = {"GITHUB_TOKEN": "runtime-secret-token", "GITHUB_REPOSITORY": REPO,
+                   "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(client, "GitHub", return_value=self.github(pull())), \
+                    patch.object(client.SSHTransport, "call") as transport:
+                self.assertEqual(client.main(["pending"]), 0)
+            transport.assert_not_called()
+            self.assertEqual(output.read_text(), "work=true\n")
 
 
 if __name__ == "__main__":
