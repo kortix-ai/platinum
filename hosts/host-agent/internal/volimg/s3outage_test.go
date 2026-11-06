@@ -53,6 +53,35 @@ func TestShortOutageIsRiddenOut(t *testing.T) {
 			t.Fatalf("GETs = %d, want at most %d", n, limit)
 		}
 	})
+	// The dedup HEAD every block of a commit makes, and BlockLen's ranged
+	// GET of a block's first bytes.
+	t.Run("stat", func(t *testing.T) {
+		st, f := outage(t)
+		oi, ok, err := st.stat(ctx, st.key("blk"))
+		if err != nil || !ok || oi.Size != int64(len(blob)) {
+			t.Fatalf("stat through a 3 s outage = %v, %v, %v", oi.Size, ok, err)
+		}
+		if n := f.heads.Load(); n > limit {
+			t.Fatalf("HEADs = %d, want at most %d", n, limit)
+		}
+	})
+	t.Run("BlockLen", func(t *testing.T) {
+		st, f := outage(t)
+		f.outageUntil.Store(0)
+		sha, _, err := st.Put(ctx, "org", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.gets.Store(0)
+		f.outageUntil.Store(time.Now().Add(3 * time.Second).UnixNano())
+		n, ok, err := st.BlockLen(ctx, "org", sha)
+		if err != nil || !ok || n != int64(len(raw)) {
+			t.Fatalf("BlockLen through a 3 s outage = %d, %v, %v", n, ok, err)
+		}
+		if n := f.gets.Load(); n > limit {
+			t.Fatalf("GETs = %d, want at most %d", n, limit)
+		}
+	})
 	t.Run("put", func(t *testing.T) {
 		st, f := outage(t)
 		if err := st.PutFile(ctx, "idx/other", []byte("other")); err != nil {

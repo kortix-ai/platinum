@@ -2,9 +2,14 @@ package s3
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"syscall"
 	"testing"
 	"time"
 
@@ -108,6 +113,12 @@ func TestServerRoundsPatience(t *testing.T) {
 	}
 	if Rounds(five, 3) != ServerRounds || Rounds(context.DeadlineExceeded, 3) != 3 || Rounds(io.ErrUnexpectedEOF, 3) != ServerRounds {
 		t.Fatal("Rounds misclassifies")
+	}
+	reset := &url.Error{Op: "Put", URL: "https://b/k", Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}
+	badCert := &url.Error{Op: "Put", URL: "https://b/k", Err: x509.UnknownAuthorityError{}}
+	badHost := &url.Error{Op: "Put", URL: "https://b/k", Err: &tls.CertificateVerificationError{Err: x509.HostnameError{}}}
+	if !ServerFailure(reset) || ServerFailure(badCert) || ServerFailure(badHost) || Transient(badCert) {
+		t.Fatal("a connection reset must retry and a refused certificate must fail fast")
 	}
 }
 

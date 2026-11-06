@@ -784,14 +784,18 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 // a failed or timed-out round is tried twice more: a HEAD can stall for
 // seconds, and one stall used to fail a whole upload.
 func (s *S3Store) stat(ctx context.Context, key string) (minio.ObjectInfo, bool, error) {
+	// A HEAD the bucket refused gets pts3.ServerRounds, waited like a GET:
+	// every block of a commit is HEADed, and a short outage must not fail it.
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, 3); attempt++ {
 		oi, ok, err := s.statHedged(ctx, key)
 		if err == nil || ctx.Err() != nil {
 			return oi, ok, err
 		}
 		lastErr = err
-		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+			return minio.ObjectInfo{}, false, err
+		}
 	}
 	return minio.ObjectInfo{}, false, lastErr
 }
@@ -1187,7 +1191,7 @@ func (s *S3Store) BlockLen(ctx context.Context, org, shaHex string) (int64, bool
 	}
 	key := s.key(ObjectKey(org, KindBlocks, shaHex))
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, 3); attempt++ {
 		head, total, mod, ok, err := s.headBytes(ctx, key, 32)
 		if err == nil {
 			if !ok {
@@ -1211,7 +1215,9 @@ func (s *S3Store) BlockLen(ctx context.Context, org, shaHex string) (int64, bool
 			return 0, false, err
 		}
 		lastErr = err
-		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+			return 0, false, err
+		}
 	}
 	return 0, false, lastErr
 }
@@ -1242,6 +1248,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 		return nil, 0, time.Time{}, false, err
 	}
 	body, oi, hdr, err := minio.Core{Client: s.mc}.GetObject(cctx, s.bucket, key, opts)
+	s.noteThrottle(err)
 	if err != nil {
 		if isNoSuchKey(err) {
 			return nil, 0, time.Time{}, false, nil

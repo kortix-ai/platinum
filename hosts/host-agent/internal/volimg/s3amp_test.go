@@ -22,6 +22,7 @@ import (
 type throttlingS3 struct {
 	inner      *fakeS3
 	puts, gets atomic.Int64
+	heads      atomic.Int64 // HEADs answered during an outage
 	// slowDownPuts / slowDownGets: how many more of each get a 503; <0 is all.
 	slowDownPuts, slowDownGets atomic.Int64
 	stallPuts                  atomic.Bool
@@ -41,6 +42,8 @@ func (f *throttlingS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.puts.Add(1)
 		case http.MethodGet:
 			f.gets.Add(1)
+		case http.MethodHead:
+			f.heads.Add(1)
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/xml")

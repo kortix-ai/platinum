@@ -2,6 +2,7 @@ package s3
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
@@ -124,8 +125,18 @@ func Transient(err error) bool {
 		}
 		return retryableCodes[r.Code]
 	}
+	return !tlsFailure(err)
+}
+
+// tlsFailure reports a refused certificate or a TLS handshake that cannot
+// succeed: sending again cannot change the answer, so it fails fast.
+func tlsFailure(err error) bool {
 	var ua x509.UnknownAuthorityError
-	return !errors.As(err, &ua)
+	var ci x509.CertificateInvalidError
+	var hn x509.HostnameError
+	var cv *tls.CertificateVerificationError
+	var rh tls.RecordHeaderError
+	return errors.As(err, &ua) || errors.As(err, &ci) || errors.As(err, &hn) || errors.As(err, &cv) || errors.As(err, &rh)
 }
 
 // Throttled reports a request the bucket refused to slow us down: a 503, a
@@ -155,9 +166,10 @@ const ServerRounds = 6
 // ServerFailure reports a request the bucket or the network refused: a 408,
 // 429, 499 or 5xx, a retryable error code, or a network error. A stall cut
 // by the caller's deadline, a canceled request, a missing key and a local
-// error (bad bytes, a failed write) are not.
+// error (bad bytes, a failed write) are not, and neither is a TLS failure
+// (a refused certificate fails the same way every time).
 func ServerFailure(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || tlsFailure(err) {
 		return false
 	}
 	if r, ok := errorResponse(err); ok && (r.StatusCode != 0 || r.Code != "") {
