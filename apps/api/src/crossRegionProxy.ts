@@ -138,7 +138,8 @@ const regionInflight = new Map<string, Promise<{ region: string | null; exists: 
 
 /**
  * Starts the host-region read for a request sandboxRegionRouter will decide
- * (/v1/sandboxes/sbx_…/<sub>, not a WebSocket upgrade) as soon as the request is
+ * (/v1/sandboxes/sbx_… and anything under it, not a WebSocket upgrade: Hono's
+ * `/:id/*` matches the bare id too) as soon as the request is
  * authenticated, so it overlaps the org gates instead of waiting behind them: on
  * prod each was its own ~14 ms round trip to the database, one after the other.
  * The router's own call then reuses the result (or the error). Single-region
@@ -146,7 +147,7 @@ const regionInflight = new Map<string, Promise<{ region: string | null; exists: 
  */
 export function prefetchSandboxRegion(req: Request): void {
   if (!myDatacenters()) return;
-  const m = /^\/v1\/sandboxes\/([^/]+)\/./.exec(new URL(req.url).pathname);
+  const m = /^\/v1\/sandboxes\/([^/]+)(?:\/.|$)/.exec(new URL(req.url).pathname);
   if (!m || !m[1].startsWith('sbx_') || !isProxyableRequest(req)) return;
   hostRegionOf(m[1]).catch(() => {});
 }
