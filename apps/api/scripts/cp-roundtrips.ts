@@ -779,7 +779,14 @@ async function iteration(kind: Kind, label: string): Promise<Result> {
   clockShift += GAP_MS;
   // Somebody else's identical request in between: process-wide caches are warm.
   const other = await freshTenant();
-  await once(kind, `${label}/other-org`, other, await fixture(other));
+  const otherSbx = await fixture(other);
+  const warmedAt = Date.now();
+  await once(kind, `${label}/other-org`, other, otherSbx);
+  // The measured request starts at the clock that one started at, so a process-wide TTL it found
+  // alive cannot run out before this one reads it. Otherwise the 60 s billing guard probes landed
+  // on 2 of 40 measured deletes, a statement no request of its own causes, and a run failed with
+  // "iterations disagree" whenever the timing lined up.
+  clockShift -= Date.now() - warmedAt;
   return once(kind, label, me, sbx);
 }
 
