@@ -44,7 +44,7 @@
 // progress is kept so the next run resumes where this one stopped.
 
 import { createHash } from 'node:crypto';
-import { appendFile, mkdtemp, open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, readdir, rm, stat, statfs, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHUNK_REC } from './format';
@@ -200,6 +200,8 @@ export type SweepOpts = {
   sliceMs?: number;
   /** Where the pass spill files go (default: the OS temp dir). */
   tmpDir?: string;
+  /** The spill's disk floor: see SpillFloor. Unset: SPILL_MIN_FREE_BYTES, read with statfs every 64 MiB written. */
+  spillDisk?: SpillDiskOpts;
   /** Heads a sliced call measures before it samples instead (default HEAD_SLICED_MAX); the sample is this many. */
   headSampleMax?: number;
   /**
@@ -789,6 +791,56 @@ export async function reapDeadSpills(base: string, self: number = process.pid, b
   return reaped;
 }
 
+// The disk a spill may not take. A spill's size is the walk's, not the disk's: a
+// run over every org writes one record per reachable sha of every volume. Prod
+// 2026-11-06: the first _platform dry run took the 13 GB free on pt-cp's 17 GB
+// root disk, which is also what the upload spool and the journal live on, and
+// stopped only on ENOSPC, minutes after the disk was full. A spill now stops at
+// a floor above the upload spool's own (1 GiB), the way any aborted sweep stops:
+// nothing deleted in this pass, and the spill removed by the sweep's finally.
+const envSpillFloor = Number(process.env.PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES);
+export const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
+const SPILL_FLOOR_CHECK_BYTES = 64 * 2 ** 20;
+
+export type SpillDiskOpts = {
+  minFreeBytes?: number;
+  /** Bytes spilled between two reads of the free space. */
+  checkBytes?: number;
+  freeBytes?: (dir: string) => Promise<number>;
+};
+
+class SpillFloor {
+  private since = 0;
+  private checking = false;
+  private stop: SweepAbort | null = null;
+  private readonly min: number;
+  private readonly every: number;
+  private readonly free: (dir: string) => Promise<number>;
+  constructor(private readonly dir: string, o: SpillDiskOpts = {}) {
+    this.min = o.minFreeBytes ?? SPILL_MIN_FREE_BYTES;
+    this.every = o.checkBytes ?? SPILL_FLOOR_CHECK_BYTES;
+    this.free = o.freeBytes ?? (async (d) => { const s = await statfs(d); return Number(s.bavail) * Number(s.bsize); });
+  }
+  /** Throws when the disk is under the floor. Free space it cannot read is no stop: ENOSPC still is. */
+  async check(): Promise<void> {
+    const free = await this.free(this.dir).catch(() => Infinity);
+    if (free < this.min) {
+      const gib = (n: number) => (n / 2 ** 30).toFixed(1);
+      this.stop = new SweepAbort(`spill stopped at the disk floor: ${gib(free)} GiB free on ${this.dir}, floor ${gib(this.min)} GiB`);
+    }
+    if (this.stop) throw this.stop;
+  }
+  /** `bytes` are about to be queued for the disk. Off the write path: the read's answer stops a later buffer. */
+  note(bytes: number): void {
+    if (this.stop) throw this.stop;
+    this.since += bytes;
+    if (this.since < this.every || this.checking) return;
+    this.since = 0;
+    this.checking = true;
+    void this.check().catch(() => {}).finally(() => { this.checking = false; });
+  }
+}
+
 class Spill {
   private cur: Buffer[] = [];
   private off: number[] = [];
@@ -797,10 +849,10 @@ class Spill {
   private size = CHUNK;
   /** Written buffers, reused: the spill allocates nothing once it is warm. */
   private spare: Buffer[] = [];
-  private constructor(readonly dir: string, private pending: Pool, private meter: Meter) {}
+  private constructor(readonly dir: string, private pending: Pool, private meter: Meter, readonly floor: SpillFloor) {}
   /** A second spill of `parts` files named `name-<i>` inside an open spill's dir (removed with it). */
-  static async within(dir: string, name: string, parts: number, pending: Pool, meter: Meter): Promise<Spill> {
-    const s = new Spill(dir, pending, meter);
+  static async within(dir: string, name: string, parts: number, pending: Pool, meter: Meter, floor: SpillFloor): Promise<Spill> {
+    const s = new Spill(dir, pending, meter, floor);
     s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / parts / REC) * REC));
     for (let p = 0; p < parts; p++) {
       s.files.push(join(dir, `${name}-${p}`));
@@ -812,10 +864,12 @@ class Spill {
     meter.add(parts * s.size);
     return s;
   }
-  static async open(passes: number, pending: Pool, meter: Meter, base?: string): Promise<Spill> {
+  static async open(passes: number, pending: Pool, meter: Meter, base?: string, disk?: SpillDiskOpts): Promise<Spill> {
     const root = base ?? tmpdir();
     await reapDeadSpills(root);
-    const s = new Spill(await mkdtemp(join(root, `${SPILL_PREFIX}${process.pid}-`)), pending, meter);
+    const floor = new SpillFloor(root, disk);
+    await floor.check();
+    const s = new Spill(await mkdtemp(join(root, `${SPILL_PREFIX}${process.pid}-`)), pending, meter, floor);
     // Every pass has a buffer open at once: they share SPILL_OPEN_BYTES.
     s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / passes / REC) * REC));
     for (let p = 0; p < passes; p++) {
@@ -838,6 +892,7 @@ class Spill {
   }
   private flush(p: number): Promise<void> | undefined {
     if (!this.off[p]) return;
+    this.floor.note(this.off[p]!);
     const full = this.cur[p]!;
     const data = full.subarray(0, this.off[p]);
     const n = this.size;
@@ -1244,7 +1299,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const spare: Workspace[] = [];
   const ioPool = new Pool(MAP_READS_BYTES, meter);
   const pending = new Pool(SPILL_PENDING_BYTES, meter);
-  const spill = await Spill.open(passes.length, pending, meter, opts.tmpDir);
+  const spill = await Spill.open(passes.length, pending, meter, opts.tmpDir, opts.spillDisk);
   // Progress lines, for a run that takes days: where it is, how fast, and
   // when it would start over. Only for a named sweep (gc.ts): a handful per
   // org per call, never inside the delete loop.
@@ -1256,7 +1311,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     // shards it already did from the pass spill, but a block in a done shard
     // may name a pack in a shard still to do: resolved from the filtered
     // spill, that pack would lose its only reference and be reclaimed live.
-    const cblk = resolving ? await Spill.within(spill.dir, 'cblk', CBLK_PARTS, pending, meter) : null;
+    const cblk = resolving ? await Spill.within(spill.dir, 'cblk', CBLK_PARTS, pending, meter, spill.floor) : null;
     // The dedup figure (HeadDedup): every block a measured head reaches, by
     // the same partitions as cblk, read beside it when the packs are resolved.
     // Not when an earlier call of this run measured it (progress holds it).
@@ -1265,7 +1320,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     const sliced = opts.sliceMs !== undefined || opts.deadline !== undefined;
     let tally: HeadTally | null = null;
     if (cblk && (!heads || (heads.sample && !sliced))) {
-      try { tally = { hblk: await Spill.within(spill.dir, 'hblk', CBLK_PARTS, pending, meter), chunks: new HeadChunks(), objs: new HeadObjs(), whole: [0, 0], failed: false }; } catch { tally = null; }
+      try { tally = { hblk: await Spill.within(spill.dir, 'hblk', CBLK_PARTS, pending, meter, spill.floor), chunks: new HeadChunks(), objs: new HeadObjs(), whole: [0, 0], failed: false }; } catch { tally = null; }
     }
     let sampled: { heads: number; of: number } | undefined;
     const headSum = { own: { volumes: 0, logical: 0 }, all: { volumes: 0, logical: 0 } };

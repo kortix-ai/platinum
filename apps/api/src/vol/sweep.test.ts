@@ -487,3 +487,55 @@ describe('a spill left by a sweep that died mid-run is removed by the next sweep
     expect(await reapDeadSpills(join(tmpdir(), 'does-not-exist-' + process.pid))).toEqual([]);
   });
 });
+
+// Prod 2026-11-06: a _platform dry run spilled past the 13 GB free on the CP's
+// root disk and stopped only on ENOSPC, with the disk already full.
+describe('a spill stops at its disk floor', () => {
+  const GiB = 2 ** 30;
+  // One pass and ~5 MB of records: buffers of ~1.2 MB fill during the walk. A
+  // smaller walk flushes only at seal, and would not exercise the mid-walk stop.
+  const run = async (spillDisk: { minFreeBytes?: number; checkBytes?: number; freeBytes?: (d: string) => Promise<number> }) => {
+    const got = clone(world(3, 120, 200));
+    const before = [...got.store.keys()].sort();
+    const base = await mkdtemp(join(tmpdir(), 'spill-floor-'));
+    const attempt = sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 1, shardsPerPass: 1, parallel: 4, tmpDir: base, spillDisk });
+    return { got, before, base, attempt };
+  };
+
+  test('a disk already under the floor starts no walk and writes no spill', async () => {
+    const { got, before, base, attempt } = await run({ minFreeBytes: 4 * GiB, freeBytes: async () => GiB });
+    await expect(attempt).rejects.toThrow('spill stopped at the disk floor: 1.0 GiB free');
+    expect([...got.store.keys()].sort()).toEqual(before);
+    expect(await readdir(base)).toEqual([]);
+    await rm(base, { recursive: true, force: true });
+  });
+
+  test('a disk that falls under it mid-walk stops the sweep, deletes nothing and removes the spill', async () => {
+    let reads = 0;
+    const { got, before, base, attempt } = await run({
+      minFreeBytes: 4 * GiB, checkBytes: 1, freeBytes: async () => (++reads > 1 ? GiB : 13 * GiB),
+    });
+    await expect(attempt).rejects.toBeInstanceOf(SweepAbort);
+    expect(reads).toBeGreaterThan(1);
+    expect([...got.store.keys()].sort()).toEqual(before);
+    expect(await readdir(base)).toEqual([]);
+    await rm(base, { recursive: true, force: true });
+  });
+
+  test('above the floor a sweep decides what it decided without one', async () => {
+    const { got, base, attempt } = await run({ minFreeBytes: GiB, checkBytes: 1, freeBytes: async () => 13 * GiB });
+    const out = await attempt;
+    const plain = clone(world(3, 120, 200));
+    const ref = await sweepSharded(fakeIO(plain, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 1, shardsPerPass: 1, parallel: 4 });
+    expect(out.complete).toBe(true);
+    expect([...got.store.keys()].sort()).toEqual([...plain.store.keys()].sort());
+    expect(out.quarantined).toBe(ref.quarantined);
+    await rm(base, { recursive: true, force: true });
+  });
+
+  test('free space it cannot read does not stop a sweep', async () => {
+    const { base, attempt } = await run({ checkBytes: 1, freeBytes: async () => { throw new Error('statfs EIO'); } });
+    expect((await attempt).complete).toBe(true);
+    await rm(base, { recursive: true, force: true });
+  });
+});
