@@ -41,7 +41,7 @@ docker compose logs migrate        # both migration lanes, then "[migrate] done"
 curl https://api.example.com/health
 ```
 
-Use `--version edge` until a release you want exists.
+Check out the same release you run (`git clone --branch vX.Y.Z`), so the compose files match the images. The latest release is `0.1.0`; `edge` follows `main`.
 
 - `setup.sh` writes `.env` (mode 600) and generates every secret once. Re-running
   it keeps them, so it is safe to run again to change a setting. `--force`
