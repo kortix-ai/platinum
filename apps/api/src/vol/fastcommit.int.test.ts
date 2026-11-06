@@ -344,3 +344,35 @@ dbTest('a pending block of a chunked volume is healed by its recipe, one of a fo
   await healStalePending(async (key) => (key.includes('/blocks/') ? { size: 1 } : null));
   expect(await pendingOf(f1.id)).toBe(0);
 });
+
+dbTest('a fast ack loss is claimed and rewound in one transaction: a rewind that dies part way leaves nothing claimed and nothing rewound', async () => {
+  const { submitCommit } = await import('./commits');
+  const { fastAckLost } = await import('./fastack');
+  const v = await volume();
+  const common = { volumeId: v.id, sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, mountId: v.mount, hostId };
+  const c2 = newCommitId();
+  await submitCommit({ ...common, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), pendingBlocks: [fakeSha('c')], l2Node: 'l2-1' });
+  const before = await vrow(v.id);
+  // The rewind's last step (the writer's mounts to lost) fails, as a process
+  // that dies there would leave it: the head must not have moved without the
+  // rest, and the loss must still be there for the next report to find.
+  const fn = `pt_test_fail_lost_${v.id.toLowerCase()}`;
+  await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.volume_id = '${v.id}' AND NEW.state = 'lost' THEN RAISE EXCEPTION 'injected: the rewind died here'; END IF; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON volume_mounts FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  try {
+    await expect(fastAckLost(v.id, hostId, [fakeSha('c')])).rejects.toThrow();
+  } finally {
+    await pg.unsafe(`DROP TRIGGER ${fn} ON volume_mounts`);
+    await pg.unsafe(`DROP FUNCTION ${fn}()`);
+  }
+  expect(await vrow(v.id)).toMatchObject({ head_commit_id: before.head_commit_id, seq: before.seq });
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(1);
+  expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('mounted');
+  // The next report of the same loss rewinds it, once.
+  expect((await fastAckLost(v.id, hostId, [fakeSha('c')])).rewoundTo).toBe(v.head);
+  const after = await vrow(v.id);
+  expect(after.seq).toBe(before.seq + 1);
+  expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('lost');
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+});

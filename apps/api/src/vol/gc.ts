@@ -1716,6 +1716,8 @@ export async function runReapers(): Promise<void> {
          AND m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
+    // And their node replicas, which the mounts query above does not see.
+    await (await import('./nodeReplicas')).fenceLostHostReplicas();
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());

@@ -386,23 +386,44 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
 
 /** A new head (kind `restore`) whose image is a byte copy of `to`. Pending merges land on top of it. */
 export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author: Author): Promise<CommitRecord> {
+  const commitId = await prepareRestore(vol, to);
+  const row = await db.transaction(async (tx: Tx) => {
+    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+    if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    return appendRestore(tx, locked, to, commitId, author);
+  });
+  restored(row);
+  return row;
+}
+
+/**
+ * A restore's S3 half: the restore commit's files, copied from `to` under a
+ * new commit id, before any lock is taken (S3 is slow and can be down). The
+ * id is the restore's until appendRestore lands it; one never appended
+ * leaves unreferenced files only.
+ */
+export async function prepareRestore(vol: VolumeRecord, to: CommitRecord): Promise<string> {
   const s3 = requireS3();
   const commitId = newCommitId();
   await ensureMetaFlushed(to);
   await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to), true);
-  const row = await db.transaction(async (tx: Tx) => {
-    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
-    if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
-    await (await import('./rootVolume')).assertRootRestorable(tx, vol.id);
-    return appendHead(tx, locked, {
-      id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
-      authorKind: author.kind, authorId: author.id, baseId: to.id,
-    });
+  return commitId;
+}
+
+/** A restore's head move, in the caller's transaction, on the volume row it locked FOR UPDATE. */
+export async function appendRestore(tx: Tx, locked: VolumeRecord, to: CommitRecord, commitId: string, author: Author): Promise<CommitRecord> {
+  await (await import('./rootVolume')).assertRootRestorable(tx, locked.id);
+  return appendHead(tx, locked, {
+    id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
+    authorKind: author.kind, authorId: author.id, baseId: to.id,
   });
+}
+
+/** What follows a restore once its transaction committed. */
+export function restored(row: CommitRecord): void {
   void writeCommitJson(row);
-  notifyVol(headKey(vol.id));
-  void scheduleDriveSync(vol.id);
-  return row;
+  notifyVol(headKey(row.volumeId));
+  void scheduleDriveSync(row.volumeId);
 }
 
 /**

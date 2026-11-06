@@ -499,9 +499,13 @@ export async function reapIdleReplicas(): Promise<number> {
   `) as Array<{ id: string }>;
   let n = 0;
   for (const r of idle) if (await releaseReplica(r.id)) n++;
+  // Not to a lost host: it cannot answer, and the close was sent to it again
+  // every ten minutes for good (which also kept the replica reading as a
+  // departing writer). One that comes back is sent it again.
   const stuck = await db.execute(sql`
     SELECT r.id, r.host_id, r.epoch FROM volume_node_replicas r
      WHERE r.closed_at IS NULL AND r.state = 'closing' AND r.updated_at < now() - interval '10 minutes'
+       AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id AND h.state = 'lost')
        AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.host_id = r.host_id AND c.op = ${REPLICA_CLOSE_OP}
          AND c.status IN ('pending', 'in_progress') AND c.payload->>'replicaId' = r.id)
      LIMIT 50
@@ -514,6 +518,31 @@ export async function reapIdleReplicas(): Promise<number> {
     await wake(r.host_id);
   }
   return n;
+}
+
+/**
+ * The open (or opening) replicas of hosts declared lost are fenced: closed,
+ * in the state the replica table keeps for "its epoch may no longer commit".
+ * Their attachments were marked lost with the host's other mounts
+ * (markHostMountsLost): the uncommitted data went with the host, and a node
+ * attachment is never revived when it comes back (hostVolSave), so neither is
+ * its replica; anything it later sends under that epoch is mount_fenced.
+ * Left open, the replica held its (volume, host) slot and, once its
+ * attachments ended, was closed by the idle reaper with a close sent to the
+ * dead host every ten minutes for good. A closing one is left as it is: like
+ * an unflushed mount, its last writes may still be on that host's overlay,
+ * and a host that only reboots drains them.
+ */
+export async function fenceLostHostReplicas(): Promise<number> {
+  const rows = await db.execute(sql`
+    UPDATE volume_node_replicas r SET state = 'fenced', closed_at = now(), updated_at = now()
+      FROM hosts h
+     WHERE h.id = r.host_id AND h.state = 'lost' AND r.closed_at IS NULL AND r.state IN ('opening', 'open')
+    RETURNING r.id, r.volume_id, r.host_id
+  `) as unknown as Array<{ id: string; volume_id: string; host_id: string }>;
+  for (const r of rows) console.warn(`[vol] node replica ${r.id} (volume ${r.volume_id}) fenced: its host ${r.host_id} is lost`);
+  for (const v of new Set(rows.map((r) => r.volume_id))) notifyVol(headKey(v));
+  return rows.length;
 }
 
 /** Live replicas' commits, pinned against retention (vol/gc.ts pinnedCommitIds). */

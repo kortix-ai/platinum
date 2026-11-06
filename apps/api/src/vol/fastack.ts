@@ -247,90 +247,128 @@ export async function onFlushL2Complete(cmd: { id: string; hostId: string; paylo
  * Blocks a fast ack promised are gone from both copies. Park any unmerged
  * side commit that needed them, rewind the head to the newest commit below
  * the first one that needed them, mark the writer's mounts on that volume
- * lost (their devices hold a head that no longer exists), and only then mark
- * the rows lost: if the rewind fails (S3 down), the rows stay pending and the
+ * lost (their devices hold a head that no longer exists), and mark the rows
+ * lost: all in ONE transaction, which is what claims the loss. The claim
+ * used to be its own statement before a rewind of separate statements, given
+ * back only if the rewind threw in this process: a control plane that died
+ * or was deployed in between left the rows lost with the head never rewound,
+ * and every later report found nothing left to claim. Now a rewind that does
+ * not finish (S3 down, a refusal, a crash) leaves the rows pending, and the
  * next reconciler tick finds them missing again and retries it.
  */
 export async function fastAckLost(volumeId: string, fromHostId: string, missing: string[]): Promise<{ rewoundTo: string | null }> {
   const rows = await db.select({ commitId: volumePendingBlocks.commitId, sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
     .where(and(eq(volumePendingBlocks.volumeId, volumeId), eq(volumePendingBlocks.hostId, fromHostId),
       inArray(volumePendingBlocks.sha, missing), isNull(volumePendingBlocks.lostAt)));
-  let commitIds = [...new Set(rows.map((l) => l.commitId))];
-  if (!commitIds.length) return { rewoundTo: null };
-  // Claim the loss: every pending row of those commits is marked lost at one
-  // instant, and only the caller that marked some goes on to rewind. A second
-  // report for the same commits (another command, another node's group, a
-  // retried completion) finds nothing left and rewinds nothing, so commits
-  // acknowledged after the first rewind are never thrown away by a later one.
-  const claimAt = new Date();
-  const claimed = await db.update(volumePendingBlocks).set({ lostAt: claimAt })
-    .where(and(eq(volumePendingBlocks.volumeId, volumeId), inArray(volumePendingBlocks.commitId, commitIds), isNull(volumePendingBlocks.lostAt)))
-    .returning({ commitId: volumePendingBlocks.commitId });
-  commitIds = [...new Set(claimed.map((c) => c.commitId))];
-  if (!commitIds.length) return { rewoundTo: null };
-  try {
-    return await rewindLost(volumeId, fromHostId, commitIds, claimed.length);
-  } catch (e) {
-    // The rewind failed (S3 down): give the rows back so the next report retries it.
-    await db.update(volumePendingBlocks).set({ lostAt: null })
-      .where(and(inArray(volumePendingBlocks.commitId, commitIds), eq(volumePendingBlocks.lostAt, claimAt)));
-    throw e;
+  const asked = [...new Set(rows.map((l) => l.commitId))];
+  if (!asked.length) return { rewoundTo: null };
+  for (let attempt = 0; ; attempt++) {
+    // The restore commit's files are copied from the planned target first,
+    // outside the transaction (S3 is slow and can be down; no lock is held
+    // across it). The transaction plans again under the volume lock and uses
+    // the copy only for the same target; if the head moved meanwhile, it
+    // rolls back and the whole thing is planned again.
+    const plan = await planRewind(db, volumeId, asked);
+    const prepared = plan.target && plan.vol
+      ? { targetId: plan.target.id, commitId: await (await import('./service')).prepareRestore(plan.vol, plan.target) }
+      : null;
+    try {
+      const out = await db.transaction((tx: Tx) => claimAndRewind(tx, volumeId, fromHostId, asked, prepared));
+      if (!out) return { rewoundTo: null };
+      if (out.restore) (await import('./service')).restored(out.restore);
+      for (const m of out.mounts) notifyVol(mountKey(m.id));
+      notifyVol(headKey(volumeId));
+      if (out.rewoundTo) {
+        console.error(`[vol] ALERT fast-acked commit(s) ${out.commitIds.join(',')} of ${volumeId} lost with host ${fromHostId} and L2; head rewound to ${out.rewoundTo} as ${out.restore?.id}`);
+      }
+      captureMessage('volume fast-acked commit lost', 'error', {
+        alertKey: 'vol_fast_ack_lost', volumeId, hostId: fromHostId, commits: out.commitIds.slice(0, 20), blocks: out.lostRows, rewoundTo: out.rewoundTo,
+      });
+      return { rewoundTo: out.rewoundTo };
+    } catch (e) {
+      if (e instanceof Replan && attempt < 2) continue;
+      throw e;
+    }
   }
 }
 
-async function rewindLost(volumeId: string, fromHostId: string, commitIds: string[], lostRows: number): Promise<{ rewoundTo: string | null }> {
-  const commits = await db.select().from(volumeCommits).where(inArray(volumeCommits.id, commitIds));
-  const jobs = await db.select().from(volumeMergeJobs).where(inArray(volumeMergeJobs.sideCommitId, commitIds));
+/** The head moved between the plan and the transaction: the copied restore is for another target. */
+class Replan extends Error {}
+
+type CommitRow = typeof volumeCommits.$inferSelect;
+type RewindPlan = { vol: typeof volumes.$inferSelect | null; target: CommitRow | null; commits: CommitRow[]; jobs: Array<typeof volumeMergeJobs.$inferSelect> };
+
+/**
+ * Where a loss of these commits rewinds the head to: the newest on-head
+ * commit below the lowest head seq that needed them (their own, or the merge
+ * that folded a side commit in), when the head is at or past it.
+ */
+async function planRewind(ex: Tx, volumeId: string, commitIds: string[]): Promise<RewindPlan> {
+  const commits: CommitRow[] = await ex.select().from(volumeCommits).where(inArray(volumeCommits.id, commitIds));
+  const jobs: RewindPlan['jobs'] = await ex.select().from(volumeMergeJobs).where(inArray(volumeMergeJobs.sideCommitId, commitIds));
   const seqs: number[] = [];
   for (const c of commits) {
     if (c.seq !== null) { seqs.push(Number(c.seq)); continue; }
     const job = jobs.find((j) => j.sideCommitId === c.id);
     if (job?.state === 'done' && job.resultCommitId) {
-      const [m] = await db.select({ seq: volumeCommits.seq }).from(volumeCommits).where(eq(volumeCommits.id, job.resultCommitId)).limit(1);
+      const [m] = await ex.select({ seq: volumeCommits.seq }).from(volumeCommits).where(eq(volumeCommits.id, job.resultCommitId)).limit(1);
       if (m?.seq !== null && m?.seq !== undefined) seqs.push(Number(m.seq));
-    } else if (job && job.state !== 'failed') {
+    }
+  }
+  const [vol] = await ex.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  if (!vol || vol.deletedAt || !seqs.length) return { vol: vol ?? null, target: null, commits, jobs };
+  const bad = Math.min(...seqs);
+  const [target] = await ex.select().from(volumeCommits)
+    .where(and(eq(volumeCommits.volumeId, volumeId), eq(volumeCommits.onHead, true), sql`${volumeCommits.seq} < ${bad}`, isNull(volumeCommits.purgedAt)))
+    .orderBy(sql`${volumeCommits.seq} DESC`).limit(1);
+  return { vol, target: target && Number(vol.commitSeq) >= bad ? target : null, commits, jobs };
+}
+
+/**
+ * The claim and the rewind, in the caller's transaction. The volume row lock
+ * first (every head mover's), then the claim: every pending row of those
+ * commits is marked lost at one instant, and only the transaction that marked
+ * some rewinds. A second report for the same commits (another command,
+ * another node's group, a retried completion) finds nothing left and rewinds
+ * nothing, so commits acknowledged after the first rewind are never thrown
+ * away by a later one.
+ */
+async function claimAndRewind(tx: Tx, volumeId: string, fromHostId: string, asked: string[], prepared: { targetId: string; commitId: string } | null) {
+  await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR UPDATE`);
+  const claimed: Array<{ commitId: string }> = await tx.update(volumePendingBlocks).set({ lostAt: new Date() })
+    .where(and(eq(volumePendingBlocks.volumeId, volumeId), inArray(volumePendingBlocks.commitId, asked), isNull(volumePendingBlocks.lostAt)))
+    .returning({ commitId: volumePendingBlocks.commitId });
+  const commitIds = [...new Set(claimed.map((c) => c.commitId))];
+  if (!commitIds.length) return null;
+  const { vol, target, commits, jobs } = await planRewind(tx, volumeId, commitIds);
+  for (const c of commits) {
+    const job = c.seq === null ? jobs.find((j) => j.sideCommitId === c.id) : undefined;
+    if (job && job.state !== 'done' && job.state !== 'failed') {
       // Never merged: it cannot be, its blocks are gone. Parked and marked
       // superseded so it neither pins nor pages as a merge failure; the
       // fast-ack alert is the page.
-      await db.update(volumeMergeJobs).set({ state: 'failed', error: 'fast-acked blocks lost with the writer and the L2 node', finishedAt: new Date(), supersededAt: new Date(), commandId: null })
+      await tx.update(volumeMergeJobs).set({ state: 'failed', error: 'fast-acked blocks lost with the writer and the L2 node', finishedAt: new Date(), supersededAt: new Date(), commandId: null })
         .where(and(eq(volumeMergeJobs.id, job.id), inArray(volumeMergeJobs.state, ['pending', 'running'])));
     }
   }
-  let rewoundTo: string | null = null;
-  let restoreId: string | null = null;
-  const lostFrom = new Date(Math.min(...commits.map((c) => new Date(c.createdAt as any).getTime())));
-  const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
-  if (vol && !vol.deletedAt && seqs.length) {
-    const bad = Math.min(...seqs);
-    const [target] = await db.select().from(volumeCommits)
-      .where(and(eq(volumeCommits.volumeId, volumeId), eq(volumeCommits.onHead, true), sql`${volumeCommits.seq} < ${bad}`, isNull(volumeCommits.purgedAt)))
-      .orderBy(sql`${volumeCommits.seq} DESC`).limit(1);
-    if (target && Number(vol.commitSeq) >= bad) {
-      const { restoreVolume } = await import('./service');
-      const row = await restoreVolume(vol, target, { kind: 'system', id: null });
-      rewoundTo = target.id;
-      restoreId = row.id;
-      console.error(`[vol] ALERT fast-acked commit(s) ${commitIds.join(',')} of ${volumeId} lost with host ${fromHostId} and L2; head rewound to ${target.id} (seq ${target.seq}) as ${row.id}`);
-    }
+  let restore: CommitRow | null = null;
+  if (target && vol) {
+    if (!prepared || prepared.targetId !== target.id) throw new Replan('the rewind target moved');
+    restore = await (await import('./service')).appendRestore(tx, vol, target, prepared.commitId, { kind: 'system', id: null });
   }
   // The writer's mounts hold a head that no longer exists; so does any other
   // mount whose base (or mounted commit) was made from the lost commits on:
   // their next commit would bring the lost blocks' references back.
-  const mounts = await db.update(volumeMounts).set({ state: 'lost', error: 'a fast-acked commit was lost with its writer and the L2 node', updatedAt: new Date() })
+  const lostFrom = new Date(Math.min(...commits.map((c) => new Date(c.createdAt as any).getTime())));
+  const mounts: Array<{ id: string }> = await tx.update(volumeMounts).set({ state: 'lost', error: 'a fast-acked commit was lost with its writer and the L2 node', updatedAt: new Date() })
     .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt),
       sql`${volumeMounts.state} NOT IN ('lost','failed','unmounted')`,
       sql`(${volumeMounts.hostId} = ${fromHostId} OR EXISTS (
         SELECT 1 FROM volume_commits c WHERE c.id IN (${volumeMounts.baseCommitId}, ${volumeMounts.mountedCommitId})
-           AND c.created_at >= ${lostFrom.toISOString()}::timestamptz AND c.id IS DISTINCT FROM ${restoreId}))`))
+           AND c.created_at >= ${lostFrom.toISOString()}::timestamptz AND c.id IS DISTINCT FROM ${restore?.id ?? null}))`))
     .returning({ id: volumeMounts.id });
-  for (const m of mounts) notifyVol(mountKey(m.id));
-  const lost = { length: lostRows };
-  await recomputeDurableSeq(volumeId);
-  notifyVol(headKey(volumeId));
-  captureMessage('volume fast-acked commit lost', 'error', {
-    alertKey: 'vol_fast_ack_lost', volumeId, hostId: fromHostId, commits: commitIds.slice(0, 20), blocks: lost.length, rewoundTo,
-  });
-  return { rewoundTo };
+  await recomputeDurableSeq(volumeId, tx);
+  return { rewoundTo: restore ? target!.id : null, restore, mounts, commitIds, lostRows: claimed.length };
 }
 
 /** A pending row this old is checked against S3 directly (see healStalePending). */
