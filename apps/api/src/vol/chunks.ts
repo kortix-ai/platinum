@@ -190,17 +190,37 @@ export class ChunkRefused extends Error {
   constructor(readonly why: 'missing' | 'denied' | 'format' | 'stale') { super(`chunk catalog refused: ${why}`); }
 }
 
+/**
+ * A conversion of the volume running on this host (vol/convert.ts, op
+ * volume.gateway.convert): it writes the volume's recipes while the volume is
+ * still format 1, through the catalog like any format 2 writer, so its calls
+ * are let in (and dedupe against the org's chunks). One probe of
+ * host_commands_volume_idx, made only when the volume is not already served
+ * as format 2.
+ */
+const convertingSql = (s: ChunkServes) => dsql`EXISTS (SELECT 1 FROM host_commands hc
+  WHERE (hc.payload->>'volumeId') = ${s.volumeId} AND hc.op = 'volume.gateway.convert' AND hc.host_id = ${s.hostId}
+    AND hc.status IN ('pending', 'in_progress') AND hc.finished_at IS NULL)`;
+
+/** Whether a conversion of the volume runs on this host (convertingSql). */
+export async function hostConverting(hostId: string, volumeId: string): Promise<boolean> {
+  const [r] = await db.execute(dsql`SELECT ${convertingSql({ hostId, volumeId })} AS ok`) as unknown as Array<{ ok: boolean }>;
+  return !!r?.ok;
+}
+
+/** The host mounts the volume, holds a node replica of it or is its gateway. */
+const holdsSql = (s: ChunkServes) => dsql`(v.gateway_host_id = ${s.hostId}
+  OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId} AND m.unmounted_at IS NULL)
+  OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL))`;
+
 const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (
-  SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId} AND COALESCE(v.vol_format, 1) >= 2
-     AND (v.gateway_host_id = ${s.hostId}
-          OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId} AND m.unmounted_at IS NULL)
-          OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL)))`;
+  SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId}
+     AND CASE WHEN COALESCE(v.vol_format, 1) >= 2 AND ${holdsSql(s)} THEN true ELSE ${convertingSql(s)} END)`;
 
 /** What judgeServed decides from: the volume row, if any, and how this host stands to it. */
-const standingSql = (s: ChunkServes) => dsql`SELECT v.org_id AS org, COALESCE(v.vol_format, 1)::int AS format,
-  (v.gateway_host_id = ${s.hostId}
-   OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId} AND m.unmounted_at IS NULL)
-   OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL)) AS served
+const standingSql = (s: ChunkServes) => dsql`SELECT v.org_id AS org,
+  (CASE WHEN COALESCE(v.vol_format, 1) >= 2 THEN COALESCE(v.vol_format, 1) WHEN ${convertingSql(s)} THEN 2 ELSE 1 END)::int AS format,
+  CASE WHEN ${holdsSql(s)} THEN true ELSE ${convertingSql(s)} END AS served
   FROM volumes v WHERE v.id = ${s.volumeId}`;
 
 /** Throws ChunkRefused unless the standing row says this host may ask of this org's volume. */

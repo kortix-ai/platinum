@@ -24,7 +24,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -879,10 +879,15 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
       .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
+  // A conversion of the volume running on this host writes its recipes
+  // through the catalog while the volume is still format 1 (chunks.ts
+  // convertingSql): let in, asked only when the answer would be a refusal.
+  let converting: boolean | null = null;
+  const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
   if (vol.gw !== hostId) {
-    if (!m && !(await hostHasReplica(hostId, volumeId))) return deny('this host neither mounts that volume nor is its gateway');
+    if (!m && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
   }
-  if (Number(vol.format ?? 1) < 2) return formatOne;
+  if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
   return { orgId: vol.orgId };
 }

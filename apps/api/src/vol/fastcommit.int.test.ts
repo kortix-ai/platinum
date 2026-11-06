@@ -82,19 +82,23 @@ afterAll(async () => {
 });
 
 /** A volume whose head is one init commit, with a read/write mount on `hostId`. */
-async function volume(format = 1): Promise<{ id: string; head: string; mount: string }> {
+async function volume(format = 1, o: { org?: string; mountPath?: string | null } = {}): Promise<{ id: string; head: string; mount: string }> {
+  const org = o.org ?? orgId;
   const id = newVolumeId();
   const head = newCommitId();
   const mount = newMountId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq, durable_seq)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${otherHost}, ${format}, 1, 1)`;
+             gateway_host_id, vol_format, commit_seq, durable_seq, mount_path)
+           VALUES (${id}, ${org}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${otherHost}, ${format}, 1, 1,
+                   ${o.mountPath === '/' ? '/' : null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${fakeSha('1')}, ${fakeSha('2')}, 1073741824, true)`;
+           VALUES (${head}, ${id}, ${org}, 1, true, 'init', 'system', ${fakeSha('1')}, ${fakeSha('2')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
-  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
-           VALUES (${mount}, ${id}, ${orgId}, ${'sbx_' + mount.slice(3)}, ${hostId}, '/data', 1, ${head}, ${head}, 'mounted')`;
+  if (o.mountPath !== null) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${mount}, ${id}, ${org}, ${'sbx_' + mount.slice(3)}, ${hostId}, ${o.mountPath ?? '/data'}, 1, ${head}, ${head}, 'mounted')`;
+  }
   return { id, head, mount };
 }
 
@@ -221,6 +225,9 @@ dbTest('a silent writer\'s pending blocks are copied from L2 by another host, on
   await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes', region = 'gv-test' WHERE id = ${writer}`;
   // Only hosts in the writer's L2 ring (regional cache on, same region) copy.
   await pg`UPDATE hosts SET regional_cache_enabled = true, region = 'gv-test' WHERE id IN (${hostId}, ${otherHost})`;
+  // This process has seen the fleet's beats for a minute: a stale one is a silent host.
+  await pg`UPDATE hosts SET last_heartbeat = now() WHERE id IN (${hostId}, ${otherHost})`;
+  (await import('./fastack')).__setHeartbeatWatch(Date.now() - 60_000);
   try {
     await reconcileFastAck();
     await reconcileFastAck(); // one in flight per (volume, writer, L2 node)
@@ -375,4 +382,171 @@ dbTest('a fast ack loss is claimed and rewound in one transaction: a rewind that
   expect(after.seq).toBe(before.seq + 1);
   expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('lost');
   expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+});
+
+const rec = async (table: 'volumes' | 'volume_commits', id: string) => {
+  const { db: d } = await import('../db/client');
+  const s = await import('../db/schema');
+  const { eq: eqq } = await import('drizzle-orm');
+  const t = table === 'volumes' ? s.volumes : s.volumeCommits;
+  const [r] = await d.select().from(t as any).where(eqq((t as any).id, id));
+  return r as any;
+};
+
+dbTest('a stale pending row is healed only for the org whose copy is in S3: the same bytes pending for another org stay', async () => {
+  const { submitCommit } = await import('./commits');
+  const { healStalePending } = await import('./fastack');
+  const orgB = await makeOrg(pg);
+  try {
+    const sha = fakeSha('d');
+    const common = { imageSha: fakeSha('3'), indexSha: fakeSha('4'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+    const a = await volume(1);
+    const b = await volume(1, { org: orgB });
+    for (const v of [a, b]) {
+      await submitCommit({ ...common, volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
+      await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+    }
+    // Only org A's copy exists.
+    await healStalePending(async (key) => (key.includes(`/${orgId}/`) && key.includes('/blocks/') ? { size: 1 } : null));
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${a.id}`)[0]!.n).toBe(0);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${b.id} AND lost_at IS NULL`)[0]!.n).toBe(1);
+    expect((await vrow(a.id)).durable).toBe(2);
+    expect((await vrow(b.id)).durable).toBe(1);
+  } finally {
+    await pg`DELETE FROM volume_pending_blocks WHERE org_id = ${orgB}`;
+    for (const v of await pg`SELECT id FROM volumes WHERE org_id = ${orgB}`) {
+      await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v.id}`;
+      await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
+      await pg`DELETE FROM volume_commits WHERE volume_id = ${v.id}`;
+      await pg`DELETE FROM volume_billing_intervals WHERE resource_id = ${v.id}`;
+      await pg`DELETE FROM volumes WHERE id = ${v.id}`;
+    }
+    await cleanupOrg(pg, orgB);
+  }
+});
+
+dbTest('a fast ack lost under a running root disk rewinds: the writer\'s mount goes lost in the same transaction, not a refusal on every tick', async () => {
+  const { submitCommit } = await import('./commits');
+  const { fastAckLost } = await import('./fastack');
+  const v = await volume(1, { mountPath: '/' });
+  const common = { volumeId: v.id, sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, mountId: v.mount, hostId, generation: 1 };
+  const c2 = newCommitId();
+  await submitCommit({ ...common, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), pendingBlocks: [fakeSha('e')], l2Node: 'l2-1' });
+  expect((await fastAckLost(v.id, hostId, [fakeSha('e')])).rewoundTo).toBe(v.head);
+  const after = await vrow(v.id);
+  expect(after.seq).toBe(3);
+  expect((await pg`SELECT kind FROM volume_commits WHERE id = ${after.head_commit_id}`)[0]!.kind).toBe('restore');
+  expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('lost');
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+  // A user's restore under a live root disk is still refused.
+  const { restoreVolume } = await import('./service');
+  const m2 = newMountId();
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${v.mount}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${m2}, ${v.id}, ${orgId}, ${'sbx_' + m2.slice(3)}, ${hostId}, '/', 2, ${after.head_commit_id}, ${after.head_commit_id}, 'mounted')`;
+  await expect(restoreVolume(await rec('volumes', v.id), await rec('volume_commits', v.head), { kind: 'system', id: null } as any)).rejects.toThrow(/root disk/);
+});
+
+dbTest('a fork of a head with blocks still pending is not durable until they are in S3, and a writer\'s report clears every copy', async () => {
+  const { submitCommit } = await import('./commits');
+  const { blocksFlushed } = await import('./fastack');
+  const { forkVolume } = await import('./service');
+  const v = await volume();
+  const c2 = newCommitId();
+  const blocks = [fakeSha('a'), fakeSha('b')];
+  await submitCommit({ volumeId: v.id, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), sizeBytes: 1073741824,
+    logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', mountId: v.mount, hostId, pendingBlocks: blocks, l2Node: 'l2-1' });
+  const author = { kind: 'system', id: null } as any;
+  const fork = await forkVolume(await rec('volumes', v.id), await rec('volume_commits', c2), `fork-${v.id.slice(-12).toLowerCase()}`, author, { root: true });
+  vols.push(fork.id);
+  const f = await vrow(fork.id);
+  expect(f).toMatchObject({ seq: 1, durable: 0 });
+  const rows = await pg`SELECT sha, host_id, l2_node FROM volume_pending_blocks WHERE volume_id = ${fork.id} ORDER BY sha`;
+  expect(rows.map((r: any) => r.sha)).toEqual([...blocks].sort());
+  expect(rows.every((r: any) => r.host_id === hostId && r.l2_node === 'l2-1')).toBe(true);
+  // A fork of the fork carries them too.
+  const fork2 = await forkVolume(await rec('volumes', fork.id), await rec('volume_commits', f.head_commit_id), `fork2-${v.id.slice(-12).toLowerCase()}`, author, { root: true });
+  vols.push(fork2.id);
+  expect((await vrow(fork2.id)).durable).toBe(0);
+  // Another host's report clears none of them; the writer's for the source commit clears every copy.
+  expect(await blocksFlushed(otherHost, blocks, c2)).toBe(0);
+  expect(await blocksFlushed(hostId, blocks, c2)).toBe(6);
+  expect((await vrow(v.id)).durable).toBe(2);
+  expect((await vrow(fork.id)).durable).toBe(1);
+  expect((await vrow(fork2.id)).durable).toBe(1);
+});
+
+dbTest('a stale heartbeat is a silent writer only once this process has seen the fleet\'s beats for 30 s', async () => {
+  const { submitCommit } = await import('./commits');
+  const { reconcileFastAck, __setHeartbeatWatch } = await import('./fastack');
+  const v = await volume();
+  const writer = await makeHost(pg, { state: 'ready' });
+  await submitCommit({ volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, imageSha: fakeSha('a'), indexSha: fakeSha('b'), sizeBytes: 1073741824,
+    logicalBytes: 0, fileCount: 0, authorKind: 'system', hostId: writer, pendingBlocks: [fakeSha('9')], l2Node: 'l2-1' });
+  await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '1 minute' WHERE volume_id = ${v.id}`;
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes', region = 'gv-hb' WHERE id = ${writer}`;
+  await pg`UPDATE hosts SET regional_cache_enabled = true, region = 'gv-hb', last_heartbeat = now() WHERE id IN (${hostId}, ${otherHost})`;
+  const sent = async () => (await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.flush_l2' AND payload->>'volumeId' = ${v.id}`)[0]!.n;
+  try {
+    // A control plane just up (or back from an outage): every last beat is old news.
+    __setHeartbeatWatch(null);
+    const t = Date.now();
+    for (const dt of [0, 10_000, 20_000]) {
+      await reconcileFastAck({ now: t + dt });
+      expect(await sent()).toBe(0);
+    }
+    // A check missed for longer than 30 s starts the count again.
+    for (const dt of [61_000, 71_000, 81_000]) await reconcileFastAck({ now: t + dt });
+    expect(await sent()).toBe(0);
+    await reconcileFastAck({ now: t + 92_000 });
+    expect(await sent()).toBe(1);
+  } finally {
+    __setHeartbeatWatch(null);
+    await pg`UPDATE hosts SET regional_cache_enabled = false WHERE id IN (${hostId}, ${otherHost})`;
+    await pg`DELETE FROM host_commands WHERE payload->>'fromHostId' = ${writer}`;
+    await pg`DELETE FROM volume_pending_blocks WHERE host_id = ${writer}`;
+    await pg`DELETE FROM hosts WHERE id = ${writer}`;
+  }
+});
+
+dbTest('the format flip waits for a mount being created under the volume lock, and sees it', async () => {
+  const { flipVolumeFormat } = await import('./convert');
+  const v = await volume(1, { mountPath: null });
+  const other = intPg();
+  try {
+    const m = newMountId();
+    let flip: Promise<string> | null = null;
+    await other.begin(async (tx: any) => {
+      await tx`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${v.id}`}))`;
+      await tx`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+               VALUES (${m}, ${v.id}, ${orgId}, ${'sbx_' + m.slice(3)}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'pending')`;
+      flip = flipVolumeFormat(v.id, v.head);
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    expect(await flip!).toBe('volume_mounted');
+    expect(Number((await pg`SELECT vol_format FROM volumes WHERE id = ${v.id}`)[0]!.vol_format)).toBe(1);
+  } finally { await other.end(); }
+});
+
+dbTest('a conversion running on a host may use the chunk catalog while the volume is still format 1; no other host may', async () => {
+  const { hostClaimChunks } = await import('./hostApi');
+  const v = await volume(1, { mountPath: null });
+  const conv = await makeHost(pg, { state: 'ready' });
+  const body = (i: number) => ({ volumeId: v.id, upload: `convert-test-${v.id}-${i}`, chunks: [{ sha: hash(new TextEncoder().encode(`${v.id}-${i}`)), raw: 4096 }], gone: [] });
+  const cmd = `hc_${v.id}`;
+  try {
+    expect((await hostClaimChunks(conv, body(1))).status).toBe(403);
+    expect((await hostClaimChunks(otherHost, body(1))).status).toBe(409); // the gateway: format 1
+    await pg`INSERT INTO host_commands (id, host_id, op, payload, status) VALUES (${cmd}, ${conv}, 'volume.gateway.convert',
+             ${pg.json({ volumeId: v.id, orgId })}, 'in_progress')`;
+    expect((await hostClaimChunks(conv, body(2))).status).toBe(200);
+    expect((await hostClaimChunks(conv, body(3))).status).toBe(200); // the remembered org's path
+    expect((await hostClaimChunks(otherHost, body(4))).status).toBe(409);
+    await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
+    expect((await hostClaimChunks(conv, body(5))).status).toBe(403);
+  } finally {
+    await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+    await pg`DELETE FROM host_commands WHERE host_id = ${conv}`;
+    await pg`DELETE FROM hosts WHERE id = ${conv}`;
+  }
 });
