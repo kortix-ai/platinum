@@ -105,8 +105,12 @@ export function applyWarmCap(cap: number): void {
 // warm_min_per_min (5-minute half-life). The file holds statement text with
 // $n placeholders and never a parameter value.
 
-/** One remembered statement, as written to the snapshot. `score` is its decayed use count when written. */
-export type WarmEntry = { signature: string; string: string; types: number[]; score: number; tx: boolean };
+/**
+ * One remembered statement, as written to the snapshot. `score` is its decayed
+ * use count when written, `rank` its slower count (what orders it under the
+ * cap). A snapshot from before `rank` existed has none: it starts from `score`.
+ */
+export type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean };
 
 export const WARM_SNAPSHOT_EVERY_MS = 60_000;
 /** Older than this, a snapshot is ignored: every score in it has decayed by 2^12. */
@@ -128,7 +132,8 @@ export function warmEntries(client: { options?: any }, now = performance.now()):
   const out: WarmEntry[] = [];
   for (const e of warm.seen.values()) {
     const score = e.n * Math.pow(0.5, (now - e.at) / warm.half_life_ms);
-    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, tx: e.tx === true });
+    const rank = (e.rank || e.n) * Math.pow(0.5, (now - e.at) / warm.rank_half_life_ms);
+    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true });
   }
   return out.sort((a, b) => b.score - a.score);
 }
@@ -152,13 +157,15 @@ export function seedWarm(client: { options?: any }, entries: unknown[], ageMs = 
   const warm = client?.options?.warm;
   if (!warm?.seen || !Array.isArray(entries)) return 0;
   const decay = Math.pow(0.5, Math.max(0, ageMs) / warm.half_life_ms);
-  const ok = entries.filter(wellFormed).map((e) => ({ ...e, score: e.score * decay }))
+  const rankDecay = Math.pow(0.5, Math.max(0, ageMs) / warm.rank_half_life_ms);
+  const ok = entries.filter(wellFormed)
+    .map((e) => ({ ...e, score: e.score * decay, rank: (Number.isFinite(e.rank) && e.rank! > 0 ? e.rank! * rankDecay : e.score * decay) }))
     .filter((e) => e.score >= warm.min_score)
     .sort((a, b) => a.score - b.score);
   let added = 0;
   for (const e of ok) {
     if (warm.seen.has(e.signature)) continue;
-    warm.seen.set(e.signature, { signature: e.signature, string: e.string, types: e.types.slice(), n: e.score, at: now, tx: e.tx === true });
+    warm.seen.set(e.signature, { signature: e.signature, string: e.string, types: e.types.slice(), n: e.score, rank: e.rank, at: now, tx: e.tx === true });
     added++;
     if (warm.seen.size > warm.track) warm.seen.delete(warm.seen.keys().next().value);
   }

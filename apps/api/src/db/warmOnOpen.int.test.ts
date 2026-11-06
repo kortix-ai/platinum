@@ -431,6 +431,54 @@ run('a statement used above warm_max_per_min is left to warm itself; one inside 
   }
 }, 30_000);
 
+// More transaction statements are in use than the cap holds, so the order among
+// them decides which stay warm. By the last few minutes' use, a pause in one
+// tenant's traffic dropped the create's statements (prod 2026-11-06 02:40:
+// same-org create 500 -> 650 ms, all of it inside the transaction).
+run('with a tight cap, the transaction statement used most over hours beats one busy for a few minutes', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = postgres(proxied, {
+    max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: 1, warm_min_per_min: 0, onwarm: (s: Warm) => warms.push(s),
+  } as any);
+  try {
+    const p = await pid(sql);
+    await sql.begin(async (tx) => {
+      await tx`select id from warm_probe where v = ${'steady'}`;
+      await tx`select v from warm_probe where id = ${1}`;
+    });
+    const entry = (like: string) => [...(sql as any).options.warm.seen.values()].find((e: any) => e.string.includes(like));
+    Object.assign(entry('where v = $1'), { n: 8, rank: 400 }); // quiet now, the create's insert
+    Object.assign(entry('where id = $1'), { n: 40, rank: 40 }); // a burst in the last minutes
+    await recycle(sql, p);
+    expect(warms.length).toBe(1);
+    expect(warms[0].sent).toBe(1);
+    expect(warms[0].eligible).toBe(2);
+    expect(await preparedOn(sql, 'select id from warm_probe where v = $1')).toBe(true);
+    expect(await preparedOn(sql, 'select v from warm_probe where id = $1')).toBe(false);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
+run('the long-run rank keeps counting while the use rate decays', async () => {
+  await seed();
+  const sql = postgres(proxied, {
+    max: 1, ssl: false, prepare: true, onnotice: () => {}, warm_statements: 8, warm_min_per_min: 0,
+  } as any);
+  try {
+    const warm = (sql as any).options.warm;
+    warm.half_life_ms = 1; // the rate forgets between statements; the rank must not
+    for (let i = 0; i < 6; i++) await sql`select v from warm_probe where id = ${1}`;
+    const e = [...warm.seen.values()].find((x: any) => x.string.includes('where id = $1')) as any;
+    expect(e.n).toBeLessThan(2);
+    expect(e.rank).toBeGreaterThan(5);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
 run('with a tight cap, a statement run inside a transaction is warmed before a busier one outside', async () => {
   await seed();
   const warms: Warm[] = [];

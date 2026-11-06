@@ -49,7 +49,7 @@ import { seedWarm, seedWarmFromSnapshot, warmEntries, warmSnapshotPath, writeWar
 const HALF = 300_000;
 /** A client shaped like postgres() with warm options (index.js), min_score at 1/min. */
 function fakeClient(max = 64, track = 8 * 64) {
-  return { options: { warm: { max, track, half_life_ms: HALF, min_score: 5 / Math.LN2, max_score: 30 * 5 / Math.LN2, seen: new Map<string, any>() } } };
+  return { options: { warm: { max, track, half_life_ms: HALF, rank_half_life_ms: 24 * HALF, min_score: 5 / Math.LN2, max_score: 30 * 5 / Math.LN2, seen: new Map<string, any>() } } };
 }
 const entry = (text: string, score: number, types = [25], tx = false) =>
   ({ signature: types.join(',') + text, string: text, types, score, tx });
@@ -86,6 +86,19 @@ test('scores decay by the snapshot\'s age; one decayed below the warm threshold 
   // Two half-lives: 8x -> 2x stays (above 1/min), 3x -> 0.75x does not.
   expect([...c.options.warm.seen.values()].map((e) => [e.string, Math.round(e.n / min * 100) / 100]))
     .toEqual([['select a from t where id = $1', 2]]);
+});
+
+test('a statement\'s long-run rank survives a swap; a snapshot from before it existed starts from its score', () => {
+  const c = fakeClient();
+  const min = c.options.warm.min_score;
+  const old = entry('select a from t where id = $1', min * 8);
+  const ranked = { ...entry('select b from t where id = $1', min * 8), rank: min * 100 };
+  seedWarm(c, [old, ranked], 0);
+  const by = (sql: string) => [...c.options.warm.seen.values()].find((e: any) => e.string === sql) as any;
+  expect(by(old.string).rank).toBe(old.score);
+  expect(by(ranked.string).rank).toBe(ranked.rank);
+  const written = warmEntries(c).find((e) => e.string === ranked.string)!;
+  expect(written.rank).toBeGreaterThan(written.score);
 });
 
 test('a statement the new process already ran keeps its own count', () => {
