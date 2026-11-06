@@ -75,6 +75,16 @@ export const PENDING_TAKEOVER_MS = 2 * 60_000;
 export const PENDING_REAP_MS = 24 * 3_600_000;
 /** One catalog call's database time (statement_timeout) and, plus a second, its wall-clock bound. */
 export const CATALOG_CALL_MS = 3_000;
+/**
+ * How long a claim waits for a catalog connection (vol/catalogDb.ts) before it
+ * answers without the database. A claim is on the commit's path: with every
+ * connection busy (prod 2026-11-06) claims waited out their whole wall-clock
+ * bound, and small saves took 4.0-4.6 s for an answer that said nothing. One
+ * not answered costs the dedup of its batch (its chunks are stored again),
+ * never data. Reports keep their own time: one not recorded costs the dedup
+ * of every later commit of its chunks.
+ */
+export const CATALOG_WAIT_MS = 300;
 /** Catalog time one upload may spend per CATALOG_BUDGET_WINDOW_MS on this process; past it the catalog answers without the database. */
 export const CATALOG_UPLOAD_BUDGET_MS = 20_000;
 export const CATALOG_BUDGET_WINDOW_MS = 3_600_000;
@@ -123,16 +133,21 @@ const isTimeout = (e: unknown) => {
  * statement; `slackMs` past the statement time), and charged to the upload.
  * A call that runs out answers `fallback` and spends the rest of the budget,
  * so the upload's next calls answer at once (`spendAll: false`: only the
- * time it took).
+ * time it took). With `waitMs`, a call that has no connection by then
+ * answers `fallback` at once, and spends nothing.
  */
-async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send: (queries: any[]) => Promise<any[]>) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean } = {}): Promise<T> {
+async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send: (queries: any[]) => Promise<any[]>) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean; waitMs?: number } = {}): Promise<T> {
   const t0 = Date.now();
   const left = catalogBudgetLeft(upload, t0);
   if (left <= 0) return fallback;
   const callMs = Math.max(100, Math.min(opts.callMs ?? CATALOG_CALL_MS, left));
   const s = spendOf(upload, t0);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<'late'>((res) => { timer = setTimeout(() => res('late'), callMs + (opts.slackMs ?? 1_000)); });
+  let waited: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'late'>((res) => {
+    timer = setTimeout(() => res('late'), callMs + (opts.slackMs ?? 1_000));
+    if (opts.waitMs != null) waited = setTimeout(() => { if (!began) res('late'); }, opts.waitMs);
+  });
   const set = dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`;
   // BEGIN, the SET and the call's statements, and COMMIT, go in one round
   // trip: the server runs the SET before the statements, so they run under the
@@ -173,6 +188,7 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send:
     return fallback;
   } finally {
     clearTimeout(timer);
+    clearTimeout(waited);
   }
 }
 
@@ -283,6 +299,19 @@ export const chunkFilter = new ChunkFilters({
        WHERE ctid >= ${`(${from},0)`}::tid AND ctid < ${`(${to},0)`}::tid
          AND org_id = ANY(${textArray(orgIds)}::text[])`;
   },
+  // The planner's most common org ids and their share of the table's rows:
+  // a large org is one of them.
+  async sizes(orgIds) {
+    const sqlControl = await ctl();
+    const rows = await sqlControl<{ o: string; f: number }[]>`
+      SELECT v AS o, f * GREATEST(c.reltuples, 0) AS f
+        FROM pg_stats s
+        CROSS JOIN LATERAL unnest(s.most_common_vals::text::text[], s.most_common_freqs) AS m(v, f)
+        JOIN pg_class c ON c.oid = 'volume_chunks'::regclass
+       WHERE s.schemaname = current_schema() AND s.tablename = 'volume_chunks' AND s.attname = 'org_id'
+         AND v = ANY(${textArray(orgIds)}::text[])`;
+    return new Map(rows.map((r) => [r.o, Math.round(Number(r.f))]));
+  },
 }, { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '') : null });
 
 /** Catalog calls counted since the last catalog line. */
@@ -332,7 +361,7 @@ function count(add: Partial<Omit<typeof tally, 'since'>>): void {
  * (all of them until it is read); the rest are new, so mine. Nothing is
  * written but the gone rows' delete.
  */
-export async function claimChunks(orgId: string, upload: string, chunks: Array<{ sha: string; raw: number }>, gone: string[], opts: { callMs?: number; serves?: ChunkServes } = {}): Promise<ChunkAnswer[]> {
+export async function claimChunks(orgId: string, upload: string, chunks: Array<{ sha: string; raw: number }>, gone: string[], opts: { callMs?: number; waitMs?: number; serves?: ChunkServes } = {}): Promise<ChunkAnswer[]> {
   const serves = opts.serves;
   const goneSet = [...new Set(gone)];
   if (!chunks.length && !goneSet.length) return [];
@@ -360,7 +389,7 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
     if (serves) judgeServed(orgId, answers.shift());
     const dropped: string[] = goneSet.length ? answers.shift().map((r: { sha: string }) => r.sha) : [];
     return { rows: probe.length ? answers[0] as Row[] : [], dropped };
-  }, opts);
+  }, { callMs: opts.callMs, waitMs: opts.waitMs ?? CATALOG_WAIT_MS });
   const filtered = hits != null;
   if (!got) {
     if (serves) await assertServed(orgId, serves); // out of time: no statement of it answered
