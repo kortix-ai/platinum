@@ -70,8 +70,19 @@ const isDoomed = (s: string) => s === 'deleted' || s === 'lost' || /fail|error/i
 export const WAIT_POLL_START_MS = 150;
 export const WAIT_POLL_MAX_MS = 1500;
 export const nextWaitPoll = (ms: number) => Math.min(WAIT_POLL_MAX_MS, Math.round(ms * 1.6));
-export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number,
-  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
+//
+// As in the SDK's waitState: `paused` is the `stopped` the API reports, and with
+// `failFastSettled` (`pt sandbox wait`) a wait for running on a box settled
+// stopped or archived fails at once — it will not start by itself.
+export const SANDBOX_STATES = [
+  'pending', 'provisioning', 'starting', 'running', 'stopping', 'stopped', 'resuming', 'restoring', 'migrating',
+  'archiving', 'archived', 'unarchiving', 'failed-provision', 'failed-start', 'lost', 'deleted',
+] as const;
+export const waitTarget = (s: string) => (s === 'paused' ? 'stopped' : s);
+export async function waitFor(ctx: Ctx, id: string, wanted: string, timeoutMs: number,
+  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms)),
+  opts: { failFastSettled?: boolean } = {}): Promise<any> {
+  const state = waitTarget(wanted);
   const deadline = Date.now() + timeoutMs;
   const sp = spinner(`waiting for ${id} → ${state}`);
   let step = WAIT_POLL_START_MS;
@@ -80,6 +91,9 @@ export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: nu
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
       if (sb.state === state) return sb;
       if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
+      if (opts.failFastSettled && state === 'running' && (sb.state === 'stopped' || sb.state === 'archived')) {
+        throw new CliError(`sandbox ${id} is ${sb.state}, not starting`, `start it first: \`pt sandbox start ${id}\``);
+      }
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
       await sleep(step);
@@ -424,7 +438,11 @@ const waitCmd = defineCommand({
   meta: { name: 'wait', description: 'Block until a sandbox reaches a state.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, state: { type: 'string', description: 'Target state (default running)' }, timeout: { type: 'string', description: 'Seconds (default 120)' } },
   run: handler(async (ctx, args) => {
-    const sb = await waitFor(ctx, String(args.id), (args.state as string) || 'running', Number(args.timeout || 120) * 1000);
+    const wanted = (args.state as string) || 'running';
+    if (!(SANDBOX_STATES as readonly string[]).includes(waitTarget(wanted))) {
+      throw new CliError(`unknown state: ${wanted}`, `one of: ${SANDBOX_STATES.join(', ')} (or paused)`);
+    }
+    const sb = await waitFor(ctx, String(args.id), wanted, Number(args.timeout || 120) * 1000, undefined, { failFastSettled: true });
     note(ctx, paint.green('✓') + ` ${sb.id} is ${sb.state}`);
   }),
 });

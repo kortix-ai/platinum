@@ -52,14 +52,17 @@ export const DEFAULT_TAG = 'mcp_default';
 export const EPHEMERAL_ARCHIVE_DAYS = 7;
 export const EPHEMERAL_DELETE_DAYS = 30;
 
-/** States a default box can be reused from: running now, resumable, or in
- *  flight toward one of those. A box mid-transition (provisioning, stopping,
- *  archiving, migrating...) is still THE default box; skipping it would
- *  create a second, billed one beside it. Only failed/lost/deleted are out. */
-const REUSABLE = new Set([
-  'running', 'pending', 'provisioning', 'starting', 'resuming', 'restoring', 'migrating', 'unarchiving',
-  'stopping', 'stopped', 'archiving', 'archived',
-]);
+/** Can a default box be reused from this state? Every state but the dead
+ *  ones: running now, resumable, or in flight toward one of those. A box
+ *  mid-transition (provisioning, stopping, archiving, migrating...) is still
+ *  THE default box; skipping it would create a second, billed one beside it.
+ *
+ *  A denylist on purpose: a state this build does not know (one the API adds
+ *  later) is read as "in use, wait for it" — the tool call's recovery waits it
+ *  out — never as "gone", which would spawn a second billed box beside it.
+ *  Only failed-* (failed-provision, failed-start), lost and deleted are out. */
+const reusable = (state: string) =>
+  !(state.startsWith('failed') || state === 'lost' || state === 'deleted');
 
 /** Will this discovered box ever go away on its own?
  *
@@ -67,7 +70,7 @@ const REUSABLE = new Set([
  *  native API: `PATCH /v1/sandboxes/:id` accepts `name` and nothing else, and
  *  no other native route writes it — so a box created without a delete window
  *  can never be given one. Every default box a pre-fix build of this server
- *  created is in exactly that state, and `archived` is a REUSABLE state, so
+ *  created is in exactly that state, and `archived` is a reusable state, so
  *  without this gate the tagged scan re-adopts that same leaked box forever and
  *  the description promising it self-deletes stays a lie for the one population
  *  the promise was written for.
@@ -129,7 +132,7 @@ export class DefaultSandboxManager {
   private async getIfUsable(id: string): Promise<SandboxState | undefined> {
     try {
       const s = await this.client.sandboxes.get(id);
-      if (!s.deletedAt && REUSABLE.has(s.state) && isDefault(s) && selfDeleting(s)) return s;
+      if (!s.deletedAt && reusable(s.state) && isDefault(s) && selfDeleting(s)) return s;
       return undefined;
     } catch (e) {
       // 404 = reaped; any other error = fall back to a scan rather than trust the hint.
@@ -153,7 +156,7 @@ export class DefaultSandboxManager {
     for (let p = 0; p < MAX_PAGES; p++) {
       const page = await this.client.sandboxes.list({ limit: PAGE, offset });
       for (const r of page.rows) {
-        if (!isDefault(r) || !REUSABLE.has(r.state) || !selfDeleting(r)) continue;
+        if (!isDefault(r) || !reusable(r.state) || !selfDeleting(r)) continue;
         const better = !best
           || dormant(r.state) < dormant(best.state)
           || (dormant(r.state) === dormant(best.state)

@@ -2105,11 +2105,8 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
     """Turn one SSE frame into a ProcessEvent, or None for a frame with nothing
     for the caller in it (a keepalive, a malformed payload).
 
-    ``error`` is deliberately NOT mapped here: the stream loops treat it as a
-    broken connection and reconnect from the last offset, which is the whole
-    point of an offset-addressed protocol — the control plane emits it when it
-    loses contact with the guest, and a guest that comes back mid-build should
-    not cost the caller the rest of the log."""
+    ``error`` is deliberately NOT mapped here: it is not an event for the
+    caller's loop but a failure, raised by _ProcStreamer.on_frame."""
     if event not in ("stdout", "stderr", "exit", "end"):
         return None
     try:
@@ -2138,8 +2135,8 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
 
 def _sse_error_frame(event: str, data: str) -> Optional[str]:
     """The control plane's ``error`` frame, as a message — None for every other
-    frame. Split out from _to_process_event because the two stream loops need to
-    act on it (reconnect) rather than hand it to the caller."""
+    frame. Split out from _to_process_event because the stream loops raise it
+    rather than hand it to the caller."""
     if event != "error":
         return None
     try:
@@ -2203,7 +2200,8 @@ def _normalize_proc_cmd(cmd: Union[str, List[str]]) -> List[str]:
     return ["sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
 
 
-# Client-side reconnect budget for stream(). Five is enough to ride out a
+# Client-side reconnect budget for stream(), the same as the TS SDK's
+# (STREAM_RECONNECTS, with the same reset rule). Five is enough to ride out a
 # resume rebinding the guest's vsock listener or a proxy dropping an idle
 # connection, and small enough that a genuinely dead guest surfaces in seconds
 # instead of retrying forever. The budget RESETS whenever a connection produced
@@ -2266,13 +2264,16 @@ class _ProcStreamer:
         ``skip``   nothing for the caller (a keepalive, a malformed payload);
         ``yield``  hand this event over and keep reading;
         ``final``  hand this event over and RETURN — the process exited;
-        ``break``  this connection is finished (capped, or the control plane
-                   reported it lost contact); the loop resumes from the offsets.
+        ``break``  this connection is finished (capped); the loop resumes from
+                   the offsets.
+
+        A server ``error`` frame raises PlatinumError ``process_stream_error``,
+        as in the TS SDK: the control plane already retried its guest before
+        saying so, and the caller's tail is now incomplete.
         """
         err = _sse_error_frame(*frame)
         if err is not None:
-            self._error = err
-            return ("break", None)
+            raise PlatinumError(0, {"error": err}, f"process stream failed: {err}", "process_stream_error")
         ev = _to_process_event(*frame)
         if ev is None:
             return ("skip", None)

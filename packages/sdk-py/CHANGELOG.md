@@ -12,6 +12,12 @@
 - Mount reads carry `stale` (the volume has a commit the mount did not write and does not show) and
   `durability` (`"commit"` today).
 
+### Changed
+- `Process.stream()` (sync and async) raises `PlatinumError` with code `process_stream_error` on
+  the control plane's `error` frame, as the TS SDK does, instead of reconnecting: the control
+  plane already retried its guest before sending it. A spent reconnect budget still raises
+  `PlatinumConnectionError`.
+
 ### Fixed
 - A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
   https (http only for loopback or an `http://` API you configured), carries no credentials, and

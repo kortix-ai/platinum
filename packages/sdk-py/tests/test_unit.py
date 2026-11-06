@@ -1974,9 +1974,10 @@ def test_async_process_stream_stops_when_the_caller_stops():
     assert len(calls) == 1
 
 
-def test_process_stream_gives_up_after_the_reconnect_budget():
-    """The control plane's `error` frame is a lost-contact report, so it is
-    retried like a dropped socket — but not forever."""
+def test_process_stream_raises_the_servers_error_frame():
+    """The control plane's `error` frame comes after it retried the guest
+    itself: raised at once (`process_stream_error`), as in the TS SDK, never
+    retried and never a quiet end."""
     calls = []
 
     def handler(req):
@@ -1984,9 +1985,24 @@ def test_process_stream_gives_up_after_the_reconnect_budget():
         return httpx.Response(200, content=sse(
             ("error", {"type": "error", "error": "lost contact with the in-VM agent"})))
 
+    with pytest.raises(PlatinumError) as ei:
+        list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=5))
+    assert ei.value.code == "process_stream_error"
+    assert "lost contact" in str(ei.value)
+    assert len(calls) == 1
+
+
+def test_process_stream_gives_up_after_the_reconnect_budget():
+    """A stream that keeps dropping empty raises once the budget is spent."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse())
+
     with pytest.raises(PlatinumConnectionError) as ei:
         list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
-    assert "lost contact" in str(ei.value)
+    assert "kept dropping" in str(ei.value)
     assert len(calls) == 1
 
 

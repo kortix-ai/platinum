@@ -1,5 +1,15 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Fixed
+- `pt sandbox wait` on a stopped or archived sandbox fails at once (start it first) instead of
+  spinning to `--timeout`, as the SDK's `waitState` does. `--state paused` waits for the `stopped`
+  the API reports, and an unknown `--state` is refused with the list of states.
+- `pt box` wake: a `lost` or `failed-provision` box fails at once instead of after 180 s; a box
+  that is stopping, archiving or migrating is waited out and then started, instead of always
+  failing with "still archiving".
+
 ## 0.7.0
 
 ### Added

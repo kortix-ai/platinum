@@ -7,7 +7,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
   Platinum, Sandbox, ProcessHandle, isManagedProcessesUnsupported,
-  PlatinumError, PlatinumTimeoutError, NotFoundError, ConflictError,
+  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, NotFoundError, ConflictError,
   type ProcessStreamEvent,
 } from '../src/index.js';
 
@@ -464,12 +464,46 @@ describe('process.stream', () => {
     expect(calls).toHaveLength(1);
   });
 
-  test('the retry budget is finite — a permanently dead stream ends, it does not spin', async () => {
+  // Same outcome as the Python SDK for the same frames: a spent budget raises,
+  // it never ends the iterator quietly (the tail is incomplete).
+  test('the retry budget is finite — a permanently dead stream throws, it does not spin or end quietly', async () => {
     const { sbx, calls } = sandbox(() => sse());   // connects, yields nothing, closes
-    const events = await collect(new ProcessHandle(sbx.client, 'sbx_1', PROC.handle)
-      .stream({ maxReconnects: 2, reconnectDelayMs: 1 }));
-    expect(events.map((e) => e.type)).toEqual(['reconnect', 'reconnect', 'end']);
+    const seen: string[] = [];
+    let err: unknown;
+    try {
+      for await (const e of new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).stream({ maxReconnects: 2, reconnectDelayMs: 1 })) seen.push(e.type);
+    } catch (e) { err = e; }
+    expect(seen).toEqual(['reconnect', 'reconnect']);
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(String((err as Error).message)).toContain('kept dropping (2 reconnects');
     expect(calls).toHaveLength(3);
+  });
+
+  test('an instant, empty `end` spends the budget (a fake cap is not a continuation)', async () => {
+    const { sbx, calls } = sandbox(() => sse(frame('end', { type: 'end', reason: 'max_duration', stdout_offset: 0, stderr_offset: 0 })));
+    let err: unknown;
+    try { await collect(new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).stream({ maxReconnects: 2, reconnectDelayMs: 1 })); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(String((err as Error).message)).toContain('capped the connection with no output');
+    expect(calls).toHaveLength(3);
+  });
+
+  test('a connection that delivered output clears the budget', async () => {
+    let n = 0;
+    const { sbx } = sandbox(() => {
+      n++;
+      if (n === 6) return sse(frame('exit', { type: 'exit', exit_code: 0, stdout_offset: 3, stderr_offset: 0 }));
+      // Every other connection delivers a byte, then drops.
+      return n % 2 === 0 ? sse(frame('stdout', { type: 'stdout', data: b64('x'), encoding: 'base64', offset: n })) : sse();
+    });
+    const events = await collect(new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).stream({ maxReconnects: 1, reconnectDelayMs: 1 }));
+    expect(events.at(-1)?.type).toBe('exit');
+  });
+
+  test('reconnect: false still ends a lone connection with `end`', async () => {
+    const { sbx } = sandbox(() => sse());
+    const events = await collect(new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).stream({ reconnect: false }));
+    expect(events.map((e) => e.type)).toEqual(['end']);
   });
 
   test('a 404 on resume is an answer, not a blip — it throws instead of retrying', async () => {

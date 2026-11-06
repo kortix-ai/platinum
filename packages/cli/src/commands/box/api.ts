@@ -135,23 +135,47 @@ export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX
   return box;
 }
 
+// The API's sandbox states, as the box commands read them (the same split as
+// ptxp's BoxState): waiting will not run a dead box, a start runs a startable
+// one, and a settling one gets where it is going by itself. Stopping and
+// archiving settle asleep, so a wake waits them out and then starts the box.
+export const DEAD_STATES = ['failed-provision', 'lost', 'deleted'];
+export const STARTABLE_STATES = ['stopped', 'archived', 'failed-start'];
+export const FALLING_ASLEEP_STATES = ['stopping', 'archiving'];
+/** Settles where it was (running, or stopped): waited out like a stop, then started if it is asleep. */
+const MIGRATING = 'migrating';
+
+const dead = (b: Box) => new CliError(`box ${b.name} is ${b.state}: ${b.raw?.error ?? b.raw?.errorMessage ?? b.raw?.error_message ?? ''}`.trim());
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Until running. A dead box, or a start that failed, fails at once. */
 export async function waitRunning(ctx: Ctx, id: string, timeoutMs = 180_000): Promise<Box> {
   const t0 = Date.now();
   for (;;) {
     const b = await getBox(ctx, id);
     if (b.state === 'running') return b;
-    if (['failed', 'failed-start', 'deleted', 'error'].includes(b.state)) throw new CliError(`box ${b.name} is ${b.state}: ${b.raw?.error ?? b.raw?.errorMessage ?? b.raw?.error_message ?? ''}`.trim());
+    if (DEAD_STATES.includes(b.state) || b.state === 'failed-start') throw dead(b);
     if (Date.now() - t0 > timeoutMs) throw new CliError(`box ${b.name} is still ${b.state} after ${timeoutMs / 1000}s`);
-    await new Promise((r) => setTimeout(r, 1000));
+    await sleep(1000);
   }
 }
 
-/** A box that is running: started (or resumed) when it slept. */
-export async function wake(ctx: Ctx, box: Box): Promise<Box> {
+/** A box that is running: started when it slept. One stopping, archiving or
+ *  migrating is waited out first (up to `settleMs`), then started. */
+export async function wake(ctx: Ctx, box: Box, settleMs = 600_000): Promise<Box> {
   if (box.state === 'running') return box;
-  if (box.state === 'paused') await ctx.client.post(`/v1/sandboxes/${box.id}/resume`, {});
-  else if (['stopped', 'archived', 'failed-start'].includes(box.state)) await ctx.client.post(`/v1/sandboxes/${box.id}/start`, {});
-  return waitRunning(ctx, box.id);
+  if (DEAD_STATES.includes(box.state)) throw dead(box);
+  let b = box;
+  const t0 = Date.now();
+  while (FALLING_ASLEEP_STATES.includes(b.state) || b.state === MIGRATING) {
+    if (Date.now() - t0 > settleMs) throw new CliError(`box ${b.name} is still ${b.state} after ${settleMs / 1000}s`);
+    await sleep(1000);
+    b = await getBox(ctx, b.id);
+  }
+  if (b.state === 'running') return b;
+  if (DEAD_STATES.includes(b.state)) throw dead(b);
+  if (STARTABLE_STATES.includes(b.state)) await ctx.client.post(`/v1/sandboxes/${b.id}/start`, {});
+  return waitRunning(ctx, b.id);
 }
 
 export interface ExecResult { code: number; stdout: string; stderr: string }

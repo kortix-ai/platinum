@@ -13,6 +13,14 @@
 - `VolumeMount.stale` (the volume has a commit the mount did not write and does not show) and
   `VolumeMount.durability` (`'commit'` today).
 
+### Changed
+- `process.stream()` ends the same way as the Python SDK for the same frames. A spent reconnect
+  budget now throws `PlatinumConnectionError` ("kept dropping …") instead of yielding a quiet
+  `end` event; `end` is only the outcome of a `reconnect: false` stream. The default
+  `maxReconnects` is 5 (was 10), reset by a connection that delivered output or that the server
+  capped after at least 1 s; an instant, empty `end` now spends the budget. A server `error`
+  frame still throws `PlatinumError` `process_stream_error`.
+
 ### Fixed
 - Managed-process `stream()` accepts SSE CRLF and CR line endings as well as LF,
   including CRLF split across reads. Valid streams no longer lose stdout,

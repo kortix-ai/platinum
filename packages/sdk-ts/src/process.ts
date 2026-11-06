@@ -168,8 +168,10 @@ export type ProcessStreamEvent =
    *  and is resuming from these offsets. No bytes are lost across it: the
    *  reconnect asks for exactly the next byte. */
   | { type: 'reconnect'; attempt: number; reason: 'max_duration' | 'disconnected'; stdout_offset: number; stderr_offset: number; error?: string }
-  /** The stream stopped without the process exiting, and the SDK is not
-   *  resuming (reconnect disabled, or the attempt budget is spent). Terminal. */
+  /** The single connection of a `reconnect: false` stream ended without the
+   *  process exiting. Terminal. With reconnect on, a spent attempt budget
+   *  throws PlatinumConnectionError instead (the tail is incomplete), and a
+   *  server `error` frame throws PlatinumError `process_stream_error`. */
   | { type: 'end'; reason: string; stdout_offset: number; stderr_offset: number };
 
 /** `start()` arguments. `cmd` is argv (`['npm','run','dev']`, direct execve) or
@@ -234,9 +236,11 @@ export interface ProcessStreamOptions {
   /** Resume after a dropped connection. Default true. Set false to get a single
    *  connection whose loss ends the iterator with an `end` event. */
   reconnect?: boolean;
-  /** Consecutive failed resumes before giving up. Default 10. Reset to zero by
-   *  any event that arrives, so a stream that flaps for hours but keeps
-   *  delivering output is never abandoned. */
+  /** Consecutive failed connections before giving up with
+   *  PlatinumConnectionError. Default 5 (the Python SDK's). Reset to zero by a
+   *  connection that delivered output, or that the server capped after it
+   *  lived at least 1 s, so a stream that flaps for hours but keeps delivering
+   *  output is never abandoned; an instant, empty `end` counts as a failure. */
   maxReconnects?: number;
   /** First backoff step, doubling to 5 s. Default 250 ms. */
   reconnectDelayMs?: number;
@@ -275,6 +279,13 @@ const STREAM_MIN_SECONDS = 5;
 // to catch a connection that stalled without either side noticing.
 const STREAM_GRACE_MS = 30_000;
 const RECONNECT_MAX_DELAY_MS = 5_000;
+// The reconnect budget and the reset rule are the Python SDK's
+// (_PROC_STREAM_RECONNECTS, _PROC_STREAM_MIN_CAP_SECONDS): the same frames end
+// the same way in both.
+const STREAM_RECONNECTS = 5;
+// How long a connection has to have lived for an empty `end` to be believed as
+// the server's duration cap rather than charged to the budget.
+const STREAM_MIN_CAP_MS = 1_000;
 
 // Base64 without Buffer or atob/btoa. `Buffer` does not exist in browsers and
 // atob/btoa go through a latin1 string, which is a needless copy for binary
@@ -716,7 +727,7 @@ export class ProcessHandle {
   private async *_stream(opts?: ProcessStreamOptions): AsyncGenerator<ProcessStreamEvent, void, unknown> {
     const maxSeconds = Math.max(STREAM_MIN_SECONDS, Math.min(opts?.maxSeconds ?? STREAM_MAX_SECONDS, STREAM_MAX_SECONDS));
     const wantReconnect = opts?.reconnect !== false;
-    const maxReconnects = opts?.maxReconnects ?? 10;
+    const maxReconnects = opts?.maxReconnects ?? STREAM_RECONNECTS;
     const baseDelay = opts?.reconnectDelayMs ?? 250;
     let stdoutOffset = Math.max(0, Math.trunc(opts?.stdoutOffset ?? 0));
     let stderrOffset = Math.max(0, Math.trunc(opts?.stderrOffset ?? 0));
@@ -733,6 +744,9 @@ export class ProcessHandle {
       if (opts?.signal?.aborted) return;
       let reason: 'max_duration' | 'disconnected' | null = null;
       let error: string | undefined;
+      // "This connection DELIVERED something": what clears the budget and what
+      // makes a duration cap believable. Same rule as the Python SDK.
+      let progressed = false;
 
       // `yield*` would hide the connection's outcome, so the inner reader hands
       // back a verdict and this loop owns every decision about continuing.
@@ -740,8 +754,8 @@ export class ProcessHandle {
       const conn = this._connect(stdoutOffset, stderrOffset, maxSeconds, opts?.signal);
       try {
         for await (const frame of conn) {
-          failures = 0;
           if (frame.event === 'stdout' || frame.event === 'stderr') {
+            progressed = true;
             const isOut = frame.event === 'stdout';
             const dropped = num(frame.data?.dropped);
             const offset = num(frame.data?.offset);
@@ -816,11 +830,17 @@ export class ProcessHandle {
       // a reconnect nobody asked for.
       if (opts?.signal?.aborted) return;
 
-      // A clean `end` is a continuation, not a failure — only genuine drops
-      // spend the attempt budget, so a stream that runs for days across many
-      // `max_seconds` boundaries never exhausts it.
-      if (reason === 'disconnected') failures++;
-      if (!wantReconnect || (reason === 'disconnected' && failures > maxReconnects)) {
+      // A believable cap (`end` after output, or after the connection lived
+      // STREAM_MIN_CAP_MS) is a continuation, not a failure, so a stream that
+      // runs for days across many `max_seconds` boundaries never exhausts the
+      // budget; any connection that delivered output clears it. A drop, or an
+      // `end` that came back instantly and empty (a misconfigured cap, a proxy
+      // synthesizing the frame), spends it.
+      const elapsed = Date.now() - startedAt;
+      const cappedOk = reason === 'max_duration' && (progressed || elapsed >= STREAM_MIN_CAP_MS);
+      if (progressed || cappedOk) failures = 0;
+      else failures++;
+      if (!wantReconnect) {
         yield {
           type: 'end',
           reason: reason === 'max_duration' ? 'max_duration' : (error ?? 'disconnected'),
@@ -828,6 +848,13 @@ export class ProcessHandle {
           stderr_offset: stderrOffset,
         };
         return;
+      }
+      if (failures > maxReconnects) {
+        // Thrown, never a quiet `end`: the caller's tail is incomplete and the
+        // process may still be running.
+        const why = error ?? (reason === 'max_duration' ? 'the server capped the connection with no output' : 'the stream ended without an exit event');
+        throw new PlatinumConnectionError(undefined,
+          `GET ${this.path}/stream kept dropping (${maxReconnects} reconnects from stdout_offset=${stdoutOffset}): ${why}`);
       }
       yield {
         type: 'reconnect',
@@ -837,9 +864,11 @@ export class ProcessHandle {
         stderr_offset: stderrOffset,
         ...(error !== undefined ? { error } : {}),
       };
-      if (reason === 'disconnected') {
+      // Back off only after a connection that produced nothing; one that
+      // delivered output and dropped is resumed at once.
+      if (failures > 0) {
         await sleep(Math.min(baseDelay * Math.pow(2, failures - 1), RECONNECT_MAX_DELAY_MS));
-      } else if (Date.now() - startedAt < 1000) {
+      } else if (reason === 'max_duration' && elapsed < STREAM_MIN_CAP_MS) {
         // A `max_duration` end is a continuation and costs no backoff — but only
         // because it arrives after minutes. One that comes back instantly (a
         // misconfigured cap, a proxy synthesizing the frame) would otherwise turn
