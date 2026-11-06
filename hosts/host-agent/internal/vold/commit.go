@@ -2628,9 +2628,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		res.Finished = done
 	}
 	if chunked && !useBehind {
-		log.Printf("[vold] %s commit %s chunked: recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B catalogErrors=%d plan=%dms wait=%dms chunks=%s",
+		log.Printf("[vold] %s commit %s chunked: recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B catalogErrors=%d plan=%dms (blocked=%dms drain=%dms) catalog=claims:%dms,reg:%dms,polls:%dms,reports:%dms wait=%dms chunks=%s",
 			m.key(), e.commitID, chunkRes.Recipes, chunkRes.RawBlocks, chunkRes.Packs, chunkRes.NewChunks, chunkRes.NewBytes, chunkRes.DedupChunks,
-			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))
+			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.PlanBlockedMs, chunkRes.PlanDrainMs,
+			chunkRes.ClaimsMs, chunkRes.RegMs, chunkRes.PollsMs, chunkRes.ReportsMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))
 	}
 	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_frag=%d l1_dropped=%d l1_demoted=%d",
 		m.key(), e.commitID, resp.Outcome, len(dirty), stats.UploadedBlocks, nReused.Load(), len(req.PendingBlocks), len(meta),

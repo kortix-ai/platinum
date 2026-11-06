@@ -182,6 +182,9 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
 		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
 		PlanMs: res.PlanDur.Milliseconds(), WaitMs: res.WaitDur.Milliseconds(),
+		PlanBlockedMs: res.PlanBlocked.Milliseconds(), PlanDrainMs: res.PlanDrain.Milliseconds(),
+		ClaimsMs: res.CatalogClaims.Milliseconds(), RegMs: res.CatalogReg.Milliseconds(),
+		PollsMs: res.CatalogPolls.Milliseconds(), ReportsMs: res.CatalogReports.Milliseconds(),
 	}, err
 }
 

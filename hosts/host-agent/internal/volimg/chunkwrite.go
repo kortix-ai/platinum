@@ -130,7 +130,17 @@ type ChunkedResult struct {
 	CatalogErrors int
 	PlanDur       time.Duration
 	WaitDur       time.Duration
-	TotalDur      time.Duration
+	// Where PlanDur went: the planner held up handing batches to the
+	// flusher (its queue full, or the host's flush memory spent), and
+	// waiting at the end for the batches still queued to resolve. The rest
+	// is the planner's own reading and cutting.
+	PlanBlocked, PlanDrain time.Duration
+	// Wall time with a catalog call in flight, per lane (claims on the
+	// planner's path, registrations beside it, polls for pending chunks),
+	// and the summed time of the Stored reports.
+	CatalogClaims, CatalogReg, CatalogPolls, CatalogReports time.Duration
+
+	TotalDur time.Duration
 	// Stored are the chunks this write stored, set even when it fails: the
 	// next try of the commit passes them back as Known. Empty with OnStored.
 	Stored []ChunkRef
@@ -396,6 +406,8 @@ type chunkWriter struct {
 	storedFails atomic.Int64
 	// storedSpent: nanoseconds spent in Stored reports, across uploads.
 	storedSpent atomic.Int64
+	// planBlocked: nanoseconds the planner waited to hand a batch off.
+	planBlocked atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
 }
@@ -557,6 +569,9 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	cw.res.Stored = cw.stored
 	cw.catErrsReturned.Store(cw.catErrs.Load())
 	cw.res.CatalogErrors = int(cw.catErrsReturned.Load())
+	l := cw.lanes()
+	cw.res.CatalogClaims, cw.res.CatalogReg, cw.res.CatalogPolls = l.plan.spentNow(), l.reg.spentNow(), l.poll.spentNow()
+	cw.res.CatalogReports = time.Duration(cw.storedSpent.Load())
 	return cw.res, err
 }
 
@@ -677,8 +692,11 @@ func (cw *chunkWriter) write(t0 time.Time) (err error) {
 	}
 	// The batches handed off are resolved before the plan is final: the
 	// planning that remains was waiting on them.
+	tDrain := time.Now()
 	stopFlusher()
+	cw.res.PlanDrain = time.Since(tDrain)
 	cw.res.PlanDur = time.Since(t0)
+	cw.res.PlanBlocked = time.Duration(cw.planBlocked.Load())
 	if err != nil {
 		return err
 	}
@@ -738,6 +756,8 @@ func (cw *chunkWriter) handOff() error {
 	// Waiting on the host's other writers is not a stall of this one: the
 	// wait is bracketed by progress.
 	Progressed(cw.ctx)
+	t0 := time.Now()
+	defer func() { cw.planBlocked.Add(int64(time.Since(t0))) }()
 	if _, err := flushMem.acquire(cw.ctx, mem, func() int64 { return flushMemMax }); err != nil {
 		cw.upFail(err)
 		return err
@@ -1068,6 +1088,13 @@ type claimLane struct {
 	spent              time.Duration
 	logged             bool
 	wake               chan struct{} // closed, and replaced, when a claim ends
+}
+
+// spentNow is the lane's wall time with a call in flight so far.
+func (l *claimLane) spentNow() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.spentLocked()
 }
 
 func (l *claimLane) spentLocked() time.Duration {

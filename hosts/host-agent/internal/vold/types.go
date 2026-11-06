@@ -1010,6 +1010,10 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
+	// PlanMs split: blocked handing batches off, draining them at the end;
+	// catalog wall time per lane and the summed reports.
+	PlanBlockedMs, PlanDrainMs          int64
+	ClaimsMs, RegMs, PollsMs, ReportsMs int64
 	// Placed (Whole): each block stored as one whole-block chunk, by block.
 	Placed map[int64]ChunkRef
 	// Seeded (Seed): each checked recipe, encoded, by block.
