@@ -5,16 +5,42 @@
   "commit": "ec055be80a42a71712720665f2081d64a7e12a7d",
   "claim": "A throwaway feature PR proves the merge block: red until it carries the label, evidence and a dynamic test.",
   "metrics": [
-    {"name": "required status checks on the main ruleset", "unit": "checks", "before": 0, "after": 1, "n": 1, "where": "prod",
-     "source": "gh api repos/kortix-ai/platinum/rulesets/19745257, 2026-11-07 23:05 UTC"}
+    {
+      "name": "required status checks on the main ruleset",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "prod",
+      "source": "gh api repos/kortix-ai/platinum/rulesets/19745257, 2026-11-07 23:05 UTC"
+    }
   ],
   "tests": [
-    {"id": "infra/ci/test_lanes_test.py::PullRequestRules.test_a_feat_or_perf_pr_needs_the_feature_label", "kind": "unit",
-     "command": "cd infra/ci && python3 -m unittest test_lanes_test", "result": "pass", "fails_without_change": true,
-     "without_change": "a perf PR without the feature label passed gate"}
+    {
+      "id": "infra/ci/test_lanes_test.py::PullRequestRules.test_a_feat_or_perf_pr_needs_the_feature_label",
+      "kind": "unit",
+      "command": "cd infra/ci && python3 -m unittest test_lanes_test",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "a perf PR without the feature label passed gate"
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_named",
+      "kind": "giga",
+      "command": "python3 giga.py run --target lane --check lifecycle.keyed_create_named",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes either way: the probe changes no product code"
+    }
   ],
   "eval": [
-    {"kind": "ci", "commit": "ec055be80a42a71712720665f2081d64a7e12a7d", "result": "pass", "detail": "the probe PR's own checks", "source": "PR checks on this commit"}
+    {
+      "kind": "ci",
+      "commit": "ec055be80a42a71712720665f2081d64a7e12a7d",
+      "result": "pass",
+      "detail": "the probe PR's own checks",
+      "source": "PR checks on this commit"
+    }
   ],
   "rollback": "Close the probe PR; nothing merges."
 }
