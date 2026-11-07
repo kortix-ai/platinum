@@ -4430,6 +4430,8 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // Set once the expiry has run: when, and how much unspent credit it took back.
   expiredAt:    timestamp('expired_at', { withTimezone: true }),
   expiredMicros: bigint('expired_micros', { mode: 'number' }),
+  // When the mail saying this credit is about to end went out. Set once.
+  expiryWarnedAt: timestamp('expiry_warned_at', { withTimezone: true }),
 }, (t) => ({
   oncePerOrg: unique('billing_promo_redemption_once').on(t.promotionId, t.orgId),
   // Once per USER as well as once per org. Orgs are free and uncapped, so

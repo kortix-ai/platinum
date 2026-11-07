@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -222,12 +224,52 @@ func (r volCatRef) ref() (volimg.ChunkRef, error) {
 	return volimg.ChunkRef{Sha: sha, Pack: pack, Off: r.Off, Stored: r.Stored, FrameRaw: r.FrameRaw, At: r.At, Raw: r.Raw}, nil
 }
 
-// volCatalogTimeout bounds one catalog call: the catalog is a hint, and a
-// commit that waits longer stores its chunks without it. A call carries at
-// most volimg's catalogClaimMax chunks (or volCatalogStoredMax refs), which a
-// healthy catalog answers in well under a second; the control plane bounds
-// its own work per call to 3 s (apps/api/src/vol/chunks.ts).
-const volCatalogTimeout = 5 * time.Second
+// volCatalogClaimTimeout bounds one claim: the catalog is a hint on the
+// commit's path, and a claim that waits longer stores its chunks without it.
+// It sits just above the control plane's own bound on a claim: at most 300 ms
+// waiting for a catalog connection (CATALOG_WAIT_MS), then at most
+// CATALOG_CALL_MS (3 s) of database time (apps/api/src/vol/chunks.ts). Below
+// that the host gives up on claims the control plane would still answer, and
+// claimFailMax of them in a row turn the catalog off for the rest of the write.
+const volCatalogClaimTimeout = 3500 * time.Millisecond
+
+// volCatalogReportTimeout bounds one Stored report. A report is off the
+// commit's path and one not recorded costs the dedup of every later commit of
+// its chunks, so it gets the control plane's whole per-call bound
+// (CATALOG_CALL_MS + 1 s) with room for transport; the writer's catalogBudget
+// still bounds the total.
+const volCatalogReportTimeout = 8 * time.Second
+
+// Catalog calls that timed out since start. A timeout costs dedup, never
+// data, so the commit goes on; these and volCatalogNoteTimeout's log keep it
+// from being silent.
+var volCatalogClaimTimeouts, volCatalogReportTimeouts atomic.Int64
+
+var volCatalogTimeoutLogAt atomic.Int64 // unix nanos of the last timeout line
+
+// volCatalogNoteTimeout counts a call that err ended by its own timeout (not
+// by the caller's context) and logs the running totals at most once a minute.
+func volCatalogNoteTimeout(ctx context.Context, what string, err error, n *atomic.Int64) {
+	if err == nil || ctx.Err() != nil || !volIsTimeout(err) {
+		return
+	}
+	n.Add(1)
+	now := time.Now().UnixNano()
+	last := volCatalogTimeoutLogAt.Load()
+	if now-last < int64(time.Minute) || !volCatalogTimeoutLogAt.CompareAndSwap(last, now) {
+		return
+	}
+	log.Printf("[host-agent] vol chunk catalog: %s timed out (%v); dedup hints skipped, chunks stored without them. timeouts since start: claims=%d reports=%d",
+		what, err, volCatalogClaimTimeouts.Load(), volCatalogReportTimeouts.Load())
+}
+
+func volIsTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 // volCatalogStoredMax: refs per Stored report (a pack holds ~500).
 const volCatalogStoredMax = 512
@@ -252,7 +294,8 @@ func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chu
 			Ref   *volCatRef `json:"ref"`
 		} `json:"chunks"`
 	}
-	if err := volPost(ctx, volPath("chunks/claim"), body, &out, volCatalogTimeout); err != nil {
+	if err := volPost(ctx, volPath("chunks/claim"), body, &out, volCatalogClaimTimeout); err != nil {
+		volCatalogNoteTimeout(ctx, "claim", err, &volCatalogClaimTimeouts)
 		return nil, err
 	}
 	res := make([]volimg.CatalogEntry, 0, len(out.Chunks))
@@ -286,7 +329,8 @@ func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, re
 		for i, r := range refs[:n] {
 			body.Refs[i] = volCatRefOf(r)
 		}
-		if err := volPost(ctx, volPath("chunks/stored"), body, nil, volCatalogTimeout); err != nil {
+		if err := volPost(ctx, volPath("chunks/stored"), body, nil, volCatalogReportTimeout); err != nil {
+			volCatalogNoteTimeout(ctx, "report", err, &volCatalogReportTimeouts)
 			return err
 		}
 		refs = refs[n:]

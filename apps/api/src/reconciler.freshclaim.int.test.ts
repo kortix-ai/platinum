@@ -53,3 +53,20 @@ dbTest('fresh claim preserves the hand-off, stale claim reverts the exact produc
   expect(await revertStaleStartWithoutCommand(fresh)).toBe(true);
   expect((await pg!`SELECT state FROM sandboxes WHERE id = ${ID}`)[0]?.state).toBe('stopped');
 });
+
+// PROD 2026-11-06 22:34:17: claimed at .358025, start command created at .378003,
+// and in between this pass reverted the row. Its statement began before the claim
+// and took its snapshot after the claim committed, so the claim was newer than the
+// statement's NOW(). A timestamp ahead of NOW() puts a row in exactly that position.
+dbTest('a claim newer than the statement\'s own NOW() is fresh, not stale', async () => {
+  await pg!`UPDATE sandboxes SET state = 'starting', error_message = NULL,
+                                 lifecycle_claimed_at = NOW() + INTERVAL '1 minute'
+             WHERE id = ${ID}`;
+
+  const [row] = await selectStuckTransitionRows(ID);
+
+  expect(row?.claim_fresh).toBe(true);
+  expect(await revertStaleStartWithoutCommand(row)).toBe(false);
+  const [left] = await pg!`SELECT state, error_message FROM sandboxes WHERE id = ${ID}`;
+  expect(left).toEqual({ state: 'starting', error_message: null });
+});

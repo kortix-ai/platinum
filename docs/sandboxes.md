@@ -90,7 +90,7 @@ Three timers decide when a sandbox auto-stops, auto-archives, and auto-deletes:
 |---|---|---|
 | `auto_stop_minutes` | `0` (never) | idle → stop |
 | `auto_archive_days` | `7` | stopped → archive |
-| `auto_delete_days` | `0` (never) | stopped → delete |
+| `auto_delete_days` | `0` (never) | archived → delete |
 
 Pass any of them at create to override the default. `0` disables that timer. The server ignores a `type` field (`persistent` / `ephemeral`), so for a short-lived sandbox set the timers yourself, for example `auto_stop_minutes: 15, auto_delete_days: 30`.
 

@@ -965,6 +965,7 @@ export interface EnqueueArgs {
   // sequential read on every create, inside the spawn transaction (which the
   // status page's create time includes, host_commands.created_at being its
   // start).
+  createBootSnapshot?: import('./vol/mounts').CreateBootSnapshot;
   replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
   // Told how long each read and the INSERT took (ms), so the create path can
   // break its enqueue down in [create-timing] (createPhaseClock charge()):
@@ -1155,8 +1156,8 @@ export async function enqueueHostCommand<O extends string>(
 
 /**
  * The final operation of a user DELETE's top-level pipelined transaction.
- * Build the normal delete row (including the RW-volume visibility probe),
- * then send its INSERT and COMMIT together. No wake: the caller signals only
+ * Build the normal delete row, evaluating its RW-volume allowance inside the
+ * final INSERT instead of waiting a separate probe. No wake: the caller signals only
  * after this resolves. Nothing fallible or database-backed may follow this
  * inside the callback, and it must never run inside a savepoint.
  */
@@ -1164,8 +1165,44 @@ export async function enqueueDeleteAndCommit(
   args: Omit<EnqueueIn<'sandbox.delete'>, 'phase'>,
   tx: PipelinedTx,
 ): Promise<string> {
-  const command = await commandRow(args, tx);
-  await tx.send([tx.insert(hostCommands).values(command)], { commit: true });
+  const baseline = policyFor(args.op).visibilityTimeoutS;
+  // Only this terminal path folds the unlocked mount probe into its write.
+  // The tombstone has already completed, so neither its billing snapshot nor
+  // the secret epoch's lock boundary moves. A later ordinary INSERT snapshot
+  // answers the same live-RW question; no mount-row lock is introduced.
+  // Giving commandRow an explicit timeout suppresses its separate probe.
+  const command = await commandRow({ ...args, visibilityTimeoutS: args.visibilityTimeoutS ?? baseline }, tx);
+  const visibilityTimeoutS = args.visibilityTimeoutS === undefined && args.sandboxId
+    ? sql`${baseline} + CASE WHEN EXISTS (
+        SELECT 1 FROM volume_mounts
+         WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL
+           AND read_only IS NOT TRUE
+      ) THEN ${VOL_FLUSH_EXTRA_S} ELSE 0 END`
+    : command.visibilityTimeoutS;
+  await tx.send([tx.insert(hostCommands).values({ ...command, visibilityTimeoutS })], { commit: true });
+  return command.id;
+}
+
+/**
+ * Terminal boot enqueue for a spawn whose other writes have finished. The
+ * normal policy/mount/scratch reads still run before the committing batch.
+ * `dispatchingCommit` fences connection-drop retries before COMMIT can reach
+ * the server: losing its answer must not create a second sandbox on retry.
+ * No wake here; the route signals only after the transaction resolves.
+ */
+export async function enqueueSpawnAndCommit(
+  args: EnqueueIn<'sandbox.create' | 'sandbox.restore_clone'>,
+  tx: PipelinedTx,
+  dispatchingCommit: () => void,
+): Promise<string> {
+  const command = await commandRow(args as EnqueueArgs, tx);
+  const insert = tx.insert(hostCommands).values(command);
+  const t = performance.now();
+  dispatchingCommit();
+  await tx.send([insert], { commit: true });
+  // The create clock's insert phase now includes the overlapped COMMIT.
+  // The only caller supplies a synchronous in-memory timing accumulator.
+  args.phase?.('enq_insert', performance.now() - t);
   return command.id;
 }
 
@@ -1224,7 +1261,9 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   // (cp-roundtrips create_mounts, prod 2026-11-03). Every failure there rolls
   // the whole spawn back, the move with it. Any other caller keeps the move
   // after the reads that can refuse the command.
-  const scratchEarly = scratchWanted && tx && args.replayKnown ? scratchMove() : null;
+  const scratchEarly = scratchWanted && tx && args.replayKnown
+    ? args.createBootSnapshot ? Promise.resolve(args.createBootSnapshot.scratch) : scratchMove()
+    : null;
   scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
@@ -1245,7 +1284,7 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true));
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined));
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
   }

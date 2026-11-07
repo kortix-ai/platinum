@@ -35,13 +35,14 @@
 // with it does not belong outside this transaction.
 
 import { db } from './db/client';
+import { pipelinedTransaction } from './db/pipeline';
 import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
-import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
+import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
-import { shipKeys, recordSettlementRows, nudgeSettlementShipper } from './billingSettlementShip';
+import { shipKeys, recordSettlementRows, settlementBatch, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { BILLABLE_COMPUTE_STATES } from './sandboxState';
@@ -564,14 +565,12 @@ export async function finalizeInterval(args: {
     // transition takes its exclusive counterpart first, so an old generation
     // cannot claim after the transition commits and the two paths cannot invert
     // their lock order.
-    // Three reads that used to be four sequential round trips: the advisory
-    // lock (inside lockBillingConfig, awaited first there), the watermark row
-    // under FOR UPDATE, and the liveness check. Started together they are
-    // pipelined on the transaction's connection in exactly this send order —
-    // lock first, then the two row reads, then lockBillingConfig's config
-    // reads once the lock resolves — so every read still executes after the
-    // lock is held. If the lock is not granted the two row reads were wasted
-    // and the transaction ends; nothing was written.
+    // The advisory lock and its two config reads (lockBillingConfig's raw
+    // batch), then the watermark FOR UPDATE and liveness check share a flight
+    // on the transaction's one connection. The lock still executes first. If
+    // its try-lock is denied the reads were wasted and nothing is written.
+    // The boundary is re-read AGAIN below, after the watermark lock: this
+    // generation snapshot cannot replace that cutover fence.
     const [generation, wmRows, aliveRows] = await Promise.all([
       lockBillingConfig(tx, 'try-shared'),
       tx.execute(sql`
@@ -996,16 +995,32 @@ export async function finalizeInterval(args: {
     // them. Both helpers are joined before returning (and committing).
     // On any failure join both, then prefer the close's error over an aborted
     // outbox statement, so a caller's SAVEPOINT can roll the whole flush back.
-    const closing = closeKinds.length
-      ? closeOpenSegments(tx, terminal ? 'delete' : 'stop',
-        { sandboxIds: [spec.sandboxId], kinds: closeKinds })
-      : Promise.resolve(0);
-    const [closed, recorded] = await Promise.allSettled([
-      closing, recordSettlementRows(tx, owedRows),
-    ]);
-    if (closed.status === 'rejected') throw closed.reason;
-    if (recorded.status === 'rejected') throw recorded.reason;
-    const keys = recorded.value;
+    let keys: string[];
+    if (!args.tx) {
+      // Only the transaction OWNER may end it here. All segment-plan checks
+      // have succeeded and no helper queries remain. Prebuild the unchanged
+      // final SQL and carry COMMIT in its flight; send drains every answer and
+      // refuses an aborted COMMIT. No transaction work may follow this batch.
+      const close = closeKinds.length
+        ? closeOpenSegmentsQuery(terminal ? 'delete' : 'stop',
+          { sandboxIds: [spec.sandboxId], kinds: closeKinds }) : null;
+      const batch = settlementBatch(owedRows);
+      keys = batch.keys;
+      await tx.send([...(close ? [close] : []), ...batch.queries], { commit: true });
+    } else {
+      // A caller retains its SAVEPOINT and owns the eventual outer COMMIT,
+      // even when its transaction happens to have a send method of its own.
+      const closing = closeKinds.length
+        ? closeOpenSegments(tx, terminal ? 'delete' : 'stop',
+          { sandboxIds: [spec.sandboxId], kinds: closeKinds })
+        : Promise.resolve(0);
+      const [closed, recorded] = await Promise.allSettled([
+        closing, recordSettlementRows(tx, owedRows),
+      ]);
+      if (closed.status === 'rejected') throw closed.reason;
+      if (recorded.status === 'rejected') throw recorded.reason;
+      keys = recorded.value;
+    }
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros: 0, debited: false,
@@ -1016,7 +1031,7 @@ export async function finalizeInterval(args: {
   };
 
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
-  const result = await (args.tx ? args.tx.transaction(run) : db.transaction(run));
+  const result = await (args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
   if (!result.settlement) return result;
   if (args.tx || args.shipLater) {
     // Inside a caller's transaction the outbox row is not visible until that

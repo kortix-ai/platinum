@@ -18,7 +18,8 @@
 import { sql } from 'drizzle-orm';
 import { startQuery } from '../db/startQuery';
 import { VolConflict } from './commits';
-import { holdFor, insertMountRows, specOfPrepared, type HeldMount, type PreparedMount } from './mounts';
+import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
+import { scratchForCommand } from '../scratchDisk';
 import { assertSingleWriter } from './rootVolume';
 
 type Tx = any;
@@ -40,7 +41,7 @@ export const volumeLocked = (): VolConflict =>
   new VolConflict(503, VOLUME_LOCKED, 'a volume this sandbox mounts is locked by another operation; retry shortly', { retry_after: 2 });
 
 /** ms: insert is the combined INSERT/check pass; writer overlaps it (queue-to-check completion), not an additive phase. The rest is lock_timeout/savepoints. */
-export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number } };
+export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number }; bootSnapshot?: CreateBootSnapshot };
 
 export async function writeCreateMounts(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId: string | null | undefined,
@@ -61,20 +62,41 @@ export async function writeCreateMounts(
   // INSERTs and writer checks now share the pass: insert includes both;
   // writer measures the overlapping checks, not an additional serial wait.
   const ms = { insert: 0, writer: 0 };
+  let bootSnapshot: CreateBootSnapshot | undefined;
   const pass = async (mounts: PreparedMount[], heldRows: HeldMount[], tx2: Tx) => {
     const t0 = performance.now();
+    let data: CreateBootSnapshot['data'] | undefined;
+    let scratch: CreateBootSnapshot['scratch'] = null;
     await insertMountRows(tx2, sandboxId, orgId, hostId, mounts, templateId, heldRows, async () => {
       const t1 = performance.now();
-      try { await assertSingleWriter(tx2, mounts, sandboxId); }
+      try {
+        // The narrow shared path queues only SQL checks synchronously. Root,
+        // exclusive and ownership-changing mounts keep the original later read:
+        // their async helpers can still be issuing writes after this callback.
+        const simple = mounts.every((p) => !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
+        await assertSingleWriter(tx2, mounts, sandboxId, simple ? async () => {
+          // The same command preparation also moves/reads scratch. Send both
+          // behind checks: leaving either at enqueue retains its reply barrier.
+          const results = await Promise.allSettled([
+            scratchForCommand(tx2, sandboxId, hostId), bootReads(tx2, sandboxId, hostId),
+          ]);
+          for (const r of results) if (r.status === 'rejected') throw r.reason;
+          scratch = (results[0] as PromiseFulfilledResult<CreateBootSnapshot['scratch']>).value;
+          data = (results[1] as PromiseFulfilledResult<CreateBootSnapshot['data']>).value;
+        } : undefined);
+      }
       finally { ms.writer += performance.now() - t1; }
     });
+    // Only a wholly successful pass publishes its snapshot; timed-out optional
+    // passes are rolled back and their snapshots are discarded.
+    bootSnapshot = data ? { sandboxId, hostId, data, scratch } : undefined;
     ms.insert += performance.now() - t0;
   };
   const optional = prepared.filter((p) => p.optional);
   if (!optional.length) {
     try { await pass(prepared, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
     await restore();
-    return { prepared, held, ms };
+    return { prepared, held, ms, bootSnapshot };
   }
 
   // The pass in a savepoint, so a lock timeout leaves the transaction usable
@@ -87,7 +109,7 @@ export async function writeCreateMounts(
   try {
     await tx.transaction((sp: Tx) => pass(prepared, held, sp));
     await restore();
-    return { prepared, held, ms };
+    return { prepared, held, ms, bootSnapshot };
   } catch (e) {
     if (!isLockTimeout(e)) throw e;
   }

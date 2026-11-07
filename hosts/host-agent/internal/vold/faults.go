@@ -107,6 +107,7 @@ func (m *Mount) Wedge(why string) bool {
 	}
 	err := fmt.Errorf("%s: fenced, its I/O now fails: %s", m.key(), why)
 	s := err.Error()
+	m.wedgeMsg.Store(&s)
 	m.lastErr.Store(&s)
 	log.Printf("[vold] %v", err)
 	if m.d != nil {
@@ -139,7 +140,10 @@ func (m *Mount) liftWedgeWhenFree(msg *string, every time.Duration) {
 			return
 		case <-t.C:
 		}
-		if !m.wedged.Load() || m.closed.Load() || m.superseded.Load() {
+		// A closed mount is still watched: its device is gone, but a fence
+		// left on it lists it as fenced in every heartbeat (a kept view).
+		// A retired one is listed nowhere.
+		if !m.wedged.Load() || m.superseded.Load() || m.gone.Load() {
 			return
 		}
 		if !m.stMu.TryLock() {
@@ -155,6 +159,19 @@ func (m *Mount) liftWedgeWhenFree(msg *string, every time.Duration) {
 			log.Printf("[vold] %s: its state lock is free again; the fence is lifted and its I/O is served", m.key())
 		}
 		return
+	}
+}
+
+// unwedgeClosed lifts the fence of a mount that has just closed with its
+// state lock taken: its device is stopped, so there is no I/O left to fail,
+// and the lock that fenced it was free. Left on, a closed generation (a view
+// kept for a resume) is listed as fenced for as long as it is held.
+func (m *Mount) unwedgeClosed() {
+	if m.wedged.CompareAndSwap(true, false) {
+		if p := m.wedgeMsg.Load(); p != nil {
+			m.lastErr.CompareAndSwap(p, nil)
+		}
+		log.Printf("[vold] %s: closed with its state lock free; the fence is lifted", m.key())
 	}
 }
 

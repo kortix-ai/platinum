@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
-import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
+import { auditOverCapOrgsQuery, auditRetentionPass, auditTrimOrgQuery } from './auditRetention';
 
 const MIGRATION = readFileSync(join(import.meta.dir, '../migrations/2026-11-03-audit-org-live-time-index.sql'), 'utf8');
 const RETAINED = `action <> 'auth.admin_token_used'`;
@@ -131,5 +131,32 @@ describe('the audit retention', () => {
         FROM audit_events WHERE id LIKE ${prefix + '%'}` as any[];
     expect(left).toEqual({ kept: CAP, tokens: TOKEN_ROWS, platform: expect.any(Number) });
     expect(left.platform).toBeGreaterThan(0);
+  });
+
+  dbTest('a pass trims through the real statements; the tick after it sends none', async () => {
+    const executed: string[] = [];
+    const ex = {
+      execute: async (query: any) => {
+        const q = dialect.sqlToQuery(query);
+        executed.push(q.sql);
+        return await pg!.unsafe(q.sql, q.params as any[]) as unknown;
+      },
+    };
+    // Only this org is over a cap it can reach: other tests' rows stay put.
+    const limitsOf = (id: string) => (id === orgId
+      ? { auditMaxRows: CAP - 100, auditMaxAgeDays: 90 }
+      : { auditMaxRows: 1_000_000_000, auditMaxAgeDays: 100_000 });
+    const state = { lastScanAt: 0, backlog: [] };
+    const now = Date.now();
+
+    const first = await auditRetentionPass(ex, CAP - 100, 90, limitsOf, { now, state });
+    expect(first.scanned).toBe(true);
+    expect(first.reaped).toBe(100);
+    expect(state.backlog).toEqual([]);
+
+    executed.length = 0;
+    const second = await auditRetentionPass(ex, CAP - 100, 90, limitsOf, { now: now + 5 * 60_000, state });
+    expect(second).toEqual({ scanned: false, orgs: 0, reaped: 0 });
+    expect(executed).toEqual([]);
   });
 });

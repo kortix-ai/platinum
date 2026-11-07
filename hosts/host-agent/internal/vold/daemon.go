@@ -663,6 +663,9 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 			}
 		}
 	}
+	if serr == nil {
+		m.resumeFlushChainSoon() // a reopen of a generation that may have flushed
+	}
 	m.startLoop()
 	if serr != nil && traceable(spec) {
 		m.startBootTrace()
@@ -1611,6 +1614,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	d.mu.Lock()
 	d.mounts[m.key()] = m
 	d.mu.Unlock()
+	m.resumeFlushChainSoon()
 	m.startLoop()
 	return m, nil
 }

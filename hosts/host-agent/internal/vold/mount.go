@@ -132,11 +132,16 @@ type pendingJob struct {
 
 // MountStats is a mount's live counters.
 type MountStats struct {
-	MountID       string    `json:"mountId"`
-	Generation    int       `json:"generation"`
-	SandboxID     string    `json:"sandboxId"`
-	ReadOnly      bool      `json:"readOnly"`
-	DirtyBytes    int64     `json:"dirtyBytes"`
+	MountID    string `json:"mountId"`
+	Generation int    `json:"generation"`
+	SandboxID  string `json:"sandboxId"`
+	ReadOnly   bool   `json:"readOnly"`
+	// DirtyBytes: what a commit still has to take (0 for a clean mount).
+	DirtyBytes int64 `json:"dirtyBytes"`
+	// NoiseBytes: the last thaw's superblock bookkeeping a clean mount
+	// holds, which no commit takes (onlyThawNoise) and DirtyBytes leaves
+	// out. A stop's late-write check still counts it.
+	NoiseBytes    int64     `json:"noiseBytes,omitempty"`
 	Epochs        int       `json:"epochs"`
 	PendingEpochs int       `json:"pendingEpochs"`
 	BaseCommitID  string    `json:"baseCommitId"`
@@ -317,6 +322,8 @@ type Mount struct {
 	// held for minutes (Wedge). It fails every new request with EIO until it
 	// closes; the host's other mounts, and the daemon, serve on.
 	wedged atomic.Bool
+	// wedgeMsg: the error Wedge set, cleared from lastErr with the fence.
+	wedgeMsg atomic.Pointer[string]
 	// volGone: the control plane answered a commit of this still-open mount
 	// with volume_not_found (the volume was deleted). Like fenced, nothing
 	// it holds can ever land: it commits nothing more and is retired once
@@ -604,6 +611,12 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		Device: m.device,
 		// A faulted mount's epoch files are not read again (notePanic).
 		Clean: !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise()),
+	}
+	if s.Clean && s.DirtyBytes > 0 {
+		// Thaw noise only: counted, it read as unsaved bytes that never
+		// drain on every surface that shows them (the heartbeat's volSave,
+		// a guest's vol.status), and a commit asked for them answers noop.
+		s.NoiseBytes, s.DirtyBytes = s.DirtyBytes, 0
 	}
 	if e := m.lastErr.Load(); e != nil {
 		s.LastError = *e

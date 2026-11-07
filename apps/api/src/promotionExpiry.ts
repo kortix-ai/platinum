@@ -21,6 +21,9 @@
 import { sql } from 'drizzle-orm';
 import { dbGlobal } from './db/global';
 import { applyCreditAdjustment } from './credits';
+import { billingContactEmails, manageUrl } from './billingNotify';
+import { sendEmail } from './email/client';
+import { renderBalanceEmail } from './email/templates/balance';
 
 // Usage that ran before expires_at settles in batches, a little after it. The
 // sweep waits this long so that usage is already on the ledger and counts as
@@ -28,6 +31,9 @@ import { applyCreditAdjustment } from './credits';
 export const EXPIRY_GRACE_MS = 15 * 60_000;
 const SWEEP_EVERY_MS = 5 * 60_000;
 const BATCH = 200;
+/** The warning goes out this long before the end, for credit that lived longer than the minimum. */
+export const WARN_BEFORE_SECONDS = 24 * 3600;
+export const WARN_MIN_LIFE_SECONDS = 2 * 86_400;
 
 /** What is left of a promotion grant, as the take-back counts it (see the header). */
 export function unspentPromoMicros(creditMicros: number, usageSinceMicros: number, balanceMicros: number): number {
@@ -106,6 +112,55 @@ export async function expireDuePromotions(opts: { graceMs?: number; limit?: numb
 }
 
 /**
+ * The day-before mail. Going from $100 to $0 at expiry never crosses the
+ * low-credit line, so this is the only warning a promo user gets. Once per
+ * claim: the row is claimed before the mail goes, so a failed send is not
+ * retried and two passes cannot both send. Credit with little life to begin
+ * with gets no warning, and neither does credit already spent.
+ */
+export async function warnExpiringPromotions(opts: { limit?: number } = {}): Promise<{ warned: number }> {
+  const due = await dbGlobal.execute(sql`
+    SELECT r.id, r.org_id, r.amount_micros, r.redeemed_at, r.expires_at
+      FROM billing_promotion_redemptions r
+     WHERE r.expired_at IS NULL AND r.expiry_warned_at IS NULL
+       AND r.expires_at > now() AND r.expires_at <= now() + ${WARN_BEFORE_SECONDS} * interval '1 second'
+       AND r.expires_at - r.redeemed_at > ${WARN_MIN_LIFE_SECONDS} * interval '1 second'
+     ORDER BY r.expires_at
+     LIMIT ${opts.limit ?? BATCH}
+  `) as any[];
+  let warned = 0;
+  for (const r of due) {
+    try {
+      const [claimed] = await dbGlobal.execute(sql`
+        UPDATE billing_promotion_redemptions SET expiry_warned_at = now()
+         WHERE id = ${r.id} AND expiry_warned_at IS NULL RETURNING id
+      `) as any[];
+      if (!claimed) continue;
+      const [acct] = await dbGlobal.execute(sql`SELECT balance_micros FROM credit_accounts WHERE org_id = ${r.org_id}`) as any[];
+      const [u] = await dbGlobal.execute(sql`
+        SELECT COALESCE(-SUM(amount_micros), 0)::bigint AS spent
+          FROM credit_ledger
+         WHERE org_id = ${r.org_id} AND type = 'usage' AND created_at >= ${new Date(r.redeemed_at).toISOString()}::timestamptz
+      `) as any[];
+      const left = unspentPromoMicros(Number(r.amount_micros), Number(u?.spent ?? 0), Number(acct?.balance_micros ?? 0));
+      if (left <= 0) continue;
+      for (const to of await billingContactEmails(r.org_id)) {
+        const m = renderBalanceEmail({
+          kind: 'promo_expiring', balanceUsd: left / 1_000_000, expiresIso: new Date(r.expires_at).toISOString(),
+          manageUrl: manageUrl(), recipientEmail: to,
+        });
+        await sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'billing-balance' }).catch(() => {});
+      }
+      warned++;
+    } catch (e: any) {
+      console.error(`[promo-expiry] warn redemption=${r.id} failed: ${e?.message ?? e}`);
+    }
+  }
+  if (warned) console.log(`[promo-expiry] warned=${warned}`);
+  return { warned };
+}
+
+/**
  * The sweep, every 5 minutes, on the GLOBAL leader only (the tables are global;
  * two leaders would each lock a row and the second would skip it, but one is
  * the contract). Same shape as startBoundarySentinel: the predicate is asked
@@ -116,7 +171,8 @@ export function startPromotionExpiry(isLeader: () => boolean): void {
   setInterval(() => {
     if (running || !isLeader()) return;
     running = true;
-    expireDuePromotions()
+    warnExpiringPromotions()
+      .then(() => expireDuePromotions())
       .catch((e) => console.error(`[promo-expiry] pass failed: ${e?.message ?? e}`))
       .finally(() => { running = false; });
   }, SWEEP_EVERY_MS).unref();

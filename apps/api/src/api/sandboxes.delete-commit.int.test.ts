@@ -29,22 +29,44 @@ beforeAll(async () => {
   org = await makeOrg(pg);
   host = await makeHost(pg, { state: 'ready' });
   tpl = await makeTemplate(pg);
-  await pg.unsafe(`CREATE TABLE ${blocked} (id text PRIMARY KEY)`);
+  await pg.unsafe(`CREATE TABLE ${blocked} (id text PRIMARY KEY, phase text NOT NULL DEFAULT 'commit')`);
   await pg.unsafe(`CREATE FUNCTION ${guard}() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-      IF EXISTS (SELECT 1 FROM ${blocked} WHERE id = NEW.sandbox_id) THEN
+      IF EXISTS (SELECT 1 FROM ${blocked} WHERE id = NEW.sandbox_id AND phase = 'commit') THEN
         RAISE EXCEPTION 'delete commit rejected by test';
       END IF;
       RETURN NEW;
     END $$`);
   await pg.unsafe(`CREATE CONSTRAINT TRIGGER ${guard} AFTER INSERT ON host_commands
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${guard}()`);
+  await pg.unsafe(`CREATE FUNCTION ${guard}_revoke() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM ${blocked} WHERE id = NEW.sandbox_id AND phase = 'revoke') THEN
+        RAISE EXCEPTION 'binding revoke rejected by test';
+      END IF;
+      RETURN NEW;
+    END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${guard}_revoke BEFORE UPDATE ON sandbox_secret_bindings
+    FOR EACH ROW EXECUTE FUNCTION ${guard}_revoke()`);
+  await pg.unsafe(`CREATE FUNCTION ${guard}_tombstone() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM ${blocked} WHERE id = NEW.id AND phase = 'tombstone') THEN
+        RAISE EXCEPTION 'tombstone rejected by test';
+      END IF;
+      RETURN NEW;
+    END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${guard}_tombstone BEFORE UPDATE ON sandboxes
+    FOR EACH ROW EXECUTE FUNCTION ${guard}_tombstone()`);
 });
 afterAll(async () => {
   setRemoteWakeHook(null);
   if (!DB_READY) return pg.end();
   await pg.unsafe(`DROP TRIGGER IF EXISTS ${guard} ON host_commands`);
   await pg.unsafe(`DROP FUNCTION IF EXISTS ${guard}()`);
+  await pg.unsafe(`DROP TRIGGER IF EXISTS ${guard}_revoke ON sandbox_secret_bindings`);
+  await pg.unsafe(`DROP FUNCTION IF EXISTS ${guard}_revoke()`);
+  await pg.unsafe(`DROP TRIGGER IF EXISTS ${guard}_tombstone ON sandboxes`);
+  await pg.unsafe(`DROP FUNCTION IF EXISTS ${guard}_tombstone()`);
   await pg.unsafe(`DROP TABLE IF EXISTS ${blocked}`);
   await flushAudit();
   for (const id of ids) {
@@ -144,3 +166,71 @@ dbTest('deferred command failure at COMMIT rolls back the entire delete and neve
     expect((await facts(id)).commands).toBe(1);
   } finally { setRemoteWakeHook(null); }
 });
+
+// The tombstone consumes the revoke's RETURNING rows, not a separate, stale
+// SELECT. Empty/already-revoked sets do not change the epoch; many live rows
+// change it once, and a failure on either write undoes both.
+dbTest('no bindings and already-revoked bindings leave the epoch unchanged', async () => {
+  for (const empty of [true, false]) {
+    const id = await fixture(true);
+    if (empty) await pg`DELETE FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
+    else await pg`UPDATE sandbox_secret_bindings SET revoked_at = '2026-01-01' WHERE sandbox_id = ${id}`;
+    await pg`UPDATE sandboxes SET secrets_epoch = 7 WHERE id = ${id}`;
+    const before = await pg`SELECT revoked_at FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
+    const res = await del(id);
+    expect(res.status, await res.clone().text()).toBe(200);
+    const r = await facts(id);
+    expect(r.deleted_at).not.toBeNull();
+    expect(Number(r.secrets_epoch)).toBe(7);
+    expect(r.live).toBe(0);
+    expect(r.commands).toBe(1);
+    expect([...(await pg`SELECT revoked_at FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`)]).toEqual([...before]);
+  }
+});
+
+dbTest('mixed live and revoked bindings revoke only live rows and bump the epoch once', async () => {
+  const id = await fixture(true);
+  await pg`INSERT INTO sandbox_secret_bindings (id, sandbox_id, org_id, secret_id, env_name, placeholder)
+    SELECT ${`sb_${ulid()}`}, sandbox_id, org_id, secret_id, 'second', ${`pt_secret_${ulid()}`}
+    FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
+  const old = `sb_${ulid()}`;
+  await pg`INSERT INTO sandbox_secret_bindings (id, sandbox_id, org_id, secret_id, env_name, placeholder, revoked_at)
+    SELECT ${old}, sandbox_id, org_id, secret_id, 'old', ${`pt_secret_${ulid()}`}, '2026-01-01'::timestamptz
+    FROM sandbox_secret_bindings WHERE sandbox_id = ${id} LIMIT 1`;
+  await pg`UPDATE sandboxes SET secrets_epoch = 9 WHERE id = ${id}`;
+  expect((await del(id)).status).toBe(200);
+  const r = await facts(id);
+  expect(Number(r.secrets_epoch)).toBe(10);
+  expect(r.live).toBe(0);
+  const rows = await pg`SELECT revoked_at FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
+  expect(rows.length).toBe(3);
+  expect(rows.every((r) => r.revoked_at != null)).toBe(true);
+  const [prior] = await pg`SELECT revoked_at FROM sandbox_secret_bindings WHERE id = ${old}`;
+  expect(new Date(prior!.revoked_at).toISOString()).toBe('2026-01-01T00:00:00.000Z');
+});
+
+for (const phase of ['revoke', 'tombstone']) {
+  dbTest(`${phase} failure rolls back bindings, epoch, tombstone and command; retry succeeds`, async () => {
+    const id = await fixture(true);
+    await pg.unsafe(`INSERT INTO ${blocked} (id, phase) VALUES ($1, $2)`, [id, phase]);
+    let wakes = 0;
+    setRemoteWakeHook(() => { wakes++; });
+    try {
+      const res = await del(id);
+      expect(res.status).toBe(500);
+      expect(await res.text()).toContain(phase === 'revoke' ? 'binding revoke rejected by test' : 'tombstone rejected by test');
+      const r = await facts(id);
+      expect(r.state).toBe('stopped');
+      expect(r.deleted_at).toBeNull();
+      expect(Number(r.secrets_epoch)).toBe(0);
+      expect(r.live).toBe(1);
+      expect(r.commands).toBe(0);
+      expect(wakes).toBe(0);
+      const [a] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE action = 'sandbox.delete' AND resource_id = ${id}`;
+      expect(a!.n).toBe(0);
+      await pg.unsafe(`DELETE FROM ${blocked} WHERE id = $1`, [id]);
+      expect((await del(id)).status).toBe(200);
+      expect((await facts(id)).commands).toBe(1);
+    } finally { setRemoteWakeHook(null); }
+  });
+}

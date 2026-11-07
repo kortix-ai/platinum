@@ -75,16 +75,31 @@ A template build bills the run time of its final attempt. Time in the build queu
 
 ## Zero balance
 
-Usage debits the org balance. At **balance ≤ 0**:
+Usage debits the org balance, and the balance can go below $0. At **balance ≤ 0**:
 
 | Surface | What happens |
 |---|---|
 | New compute — create, start, resume, restore, restore-from-backup, clone, fork | `402 insufficient_credits` |
 | New volume data — create, fork, write, upload, copy | `402 insufficient_credits`; reading and deleting volumes still work |
 | New sandbox copies — memory snapshot, backup | `402 insufficient_credits`; a sandbox that boots from a volume can still save its root disk with `/backup` |
-| Running sandboxes | 60-minute grace period; then auto-**stopped** (never deleted) |
+| Running sandboxes | A 60-minute grace period starts when the balance goes below $0. Then they are auto-**stopped** (never deleted) |
 | Stopped sandboxes | Platinum keeps the disk. After the balance is positive, call `/start` or `/resume`. Credits alone do not restart them. |
 | Preview URLs | Traffic to an exposed port does not restart a stopped sandbox |
+
+Platinum emails the org once when the balance reaches $0.
+
+### Your data at zero
+
+Platinum never deletes data because a balance ran out.
+
+- A stopped sandbox keeps its disk. After 7 days it is archived, at the lower archived rate, unless you set `auto_archive_days`.
+- Disks, snapshots and volumes keep billing, so the balance can stay below $0.
+- Add enough credit to bring the balance above $0, then call `/start` or `/resume`.
+- An `auto_delete_days` timer you set still applies: it deletes an archived sandbox even at a negative balance. See [Sandboxes](sandboxes.md).
+
+### Promo credit
+
+Promo credit lasts as long as its campaign says, counted from the claim. Usage spends it first. When it ends, Platinum removes what is left of it, up to 20 minutes later. Credit you paid for is never removed. If the balance is then $0, this section applies.
 
 ## Add credits
 

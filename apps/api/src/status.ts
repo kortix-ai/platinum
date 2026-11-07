@@ -423,6 +423,26 @@ export function staleWhileRevalidate<T>(
 const getPerformance = staleWhileRevalidate('performance', () => queryPerformance());
 const getVolumes = staleWhileRevalidate('volumes', () => queryVolumes());
 
+/** Every component's 90 days. They move a minute at a time: the bars need no fresher than this. */
+export async function queryUptime(): Promise<Record<string, Awaited<ReturnType<typeof getUptime>>>> {
+  const keys = ['api', 'provisioning', 'compute'];
+  return Object.fromEntries(await Promise.all(keys.map(async (k) => [k, await getUptime(k)] as const)));
+}
+const getUptimes = staleWhileRevalidate('uptime', () => queryUptime());
+
+// What the 60 s sampler read last. Prod 2026-11-06: /status.json is opened a few
+// times an hour, so its 15 s cache had nearly always expired and the visitor
+// paid for the component and uptime reads: p50 1.3 s, p95 4.4 s, max 8.9 s over
+// 27 calls, while the sampler was reading the same components every minute. A
+// visitor now gets the sampler's reading. Past the limit (a process that does not
+// sample, or a sampler that stopped) the page reads them itself, so it cannot
+// keep showing a stale "operational" through an outage.
+const SAMPLED_MAX_AGE_MS = 90_000;
+let sampled: { at: number; components: Component[] } | null = null;
+export function noteSampledComponents(components: Component[]): void {
+  sampled = { at: Date.now(), components };
+}
+
 /** Loads the 10-minute caches now, so a colour that just started serves the
  *  performance and volume sections from its first request on (a cold one
  *  served `performance: null` until its first load landed, and the deploy's
@@ -432,7 +452,7 @@ let warming: Promise<void> | null = null;
 export function warmStatusCaches(): Promise<void> {
   warming ??= (async () => {
     for (let i = 0; i < 10 && !warm; i++) {
-      const [p, v] = await Promise.all([getPerformance(), getVolumes()]);
+      const [p, v] = await Promise.all([getPerformance(), getVolumes(), getUptimes()]);
       warm = p != null && v != null;
       if (!warm) await Bun.sleep(3_000);
     }
@@ -450,9 +470,10 @@ let cache: { at: number; data: any } | null = null;
 const CACHE_MS = 15_000;
 export async function getStatus(): Promise<any> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.data;
-  const components = await computeComponents();
-  const withUptime = await Promise.all(components.map(async (c) => ({ ...c, ...(await getUptime(c.key)) })));
-  const [performance, volumes] = await Promise.all([getPerformance(), getVolumes()]);
+  const components = sampled && Date.now() - sampled.at <= SAMPLED_MAX_AGE_MS
+    ? sampled.components : await computeComponents();
+  const [uptimes, performance, volumes] = await Promise.all([getUptimes(), getPerformance(), getVolumes()]);
+  const withUptime = components.map((c) => ({ ...c, ...(uptimes?.[c.key] ?? { uptime_pct: null, days: [] }) }));
   const data = {
     updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
     performance, volumes,
@@ -590,6 +611,7 @@ export function startStatusSampler(): void {
     while (true) {
       try {
         const comps = await computeComponents();
+        noteSampledComponents(comps);
         const at = new Date().toISOString();
         const values = comps.map((c) => sql`(${c.key}, ${c.status}, ${at}::timestamptz)`);
         await db.execute(sql`INSERT INTO status_samples (component, status, ts) VALUES ${sql.join(values, sql`, `)} ON CONFLICT DO NOTHING`);

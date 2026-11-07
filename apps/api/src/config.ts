@@ -2765,27 +2765,35 @@ export async function lockBillingConfig(
   tx: { execute: (q: any) => Promise<any> },
   lockMode: 'exclusive' | 'shared' | 'try-shared' = 'exclusive',
 ): Promise<BoundaryNow | null> {
-  if (lockMode === 'try-shared') {
-    const rows = await tx.execute(sql`
-      SELECT pg_try_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK})) AS ok
-    `) as unknown as Array<{ ok: boolean }>;
-    if (!rows[0]?.ok) return null;
-  } else await tx.execute(lockMode === 'shared'
-    ? sql`SELECT pg_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK}))`
-    : sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
-  // Both reads happen AFTER the lock is held (the awaits above), and they do
-  // not depend on each other, so they are issued together: on postgres.js
-  // they share one round trip on the transaction's connection. Same rows,
-  // same lock, one fewer wait on the critical path of every stop and delete.
-  const [rows, mrows] = await Promise.all([
+  // All three are raw tx.execute statements: starting them in this order
+  // pipelines them on the transaction's ONE connection, lock first. Keep the
+  // reads as separate statements: in READ COMMITTED each takes its snapshot
+  // when it executes, AFTER a blocking lock has seen its prior owner commit.
+  // Putting the lock and the reads in one SELECT/CTE would read a pre-wait
+  // snapshot. No caller may move these reads onto a different connection.
+  const settled = await Promise.allSettled([
+    tx.execute(lockMode === 'try-shared'
+      ? sql`SELECT pg_try_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK})) AS ok`
+      : lockMode === 'shared'
+        ? sql`SELECT pg_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK}))`
+        : sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`),
     tx.execute(sql`
       SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
-    `) as unknown as Promise<Array<{ txt: string | null; updated_at: unknown }>>,
+    `),
     tx.execute(sql`
       SELECT key, value #>> '{}' AS txt FROM app_config
        WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
-    `) as unknown as Promise<Array<{ key: string; txt: string | null }>>,
+    `),
   ]);
+  // Drain even on failure (and failed try-lock), before the caller can roll
+  // back/reuse the connection. Preserve the first SQL error, not a subsequent
+  // 25P02, including when a speculative read failed after a denied try-lock.
+  const failed = settled.find((r) => r.status === 'rejected');
+  if (failed?.status === 'rejected') throw failed.reason;
+  const [locked, rows, mrows] = settled.map((r) => (r as PromiseFulfilledResult<any>).value);
+  // These reads were unprotected if the try-lock failed. Discard them without
+  // interpreting a boundary or mode from a generation we do not own.
+  if (lockMode === 'try-shared' && !locked[0]?.ok) return null;
   const r = rows[0];
   // `value` is jsonb and the extraction is bare or quoted depending on which
   // driver wrote the row -- drizzle binds the parameter as text, postgres.js

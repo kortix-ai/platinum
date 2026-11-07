@@ -43,8 +43,8 @@ func TestPauseLateWritesShowAsDirtyAfterTheFlush(t *testing.T) {
 			if len(m.ls.Load().frozen) != 0 {
 				t.Fatal("the paused epoch is still frozen after the flush")
 			}
-			if dirty := m.Info().DirtyBytes; (dirty > 0) != c.wantDirty {
-				t.Fatalf("DirtyBytes = %d after the flush, want dirty %v", dirty, c.wantDirty)
+			if mi := m.Info(); (mi.DirtyBytes+mi.NoiseBytes > 0) != c.wantDirty {
+				t.Fatalf("DirtyBytes %d + NoiseBytes %d after the flush, want dirty %v", mi.DirtyBytes, mi.NoiseBytes, c.wantDirty)
 			}
 			if got := m.isClean(); got != c.wantClean {
 				t.Fatalf("isClean = %v, want %v", got, c.wantClean)

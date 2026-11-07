@@ -381,7 +381,7 @@ export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: T
  * refuse a plain mount of a volume some sandbox boots from. Then hand the
  * volumes made for this sandbox to it.
  */
-export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string): Promise<void> {
+export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string, afterQueued?: () => Promise<void>): Promise<void> {
   const { assertNothingMovesHead } = await import('./mounts');
   // ONE ROUND TRIP, not one per statement. Everything below is sent before any
   // answer is read: a transaction's one connection runs statements in the order
@@ -460,6 +460,12 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   }
   // A lock that failed (a timeout, a deadlock) fails every statement after it;
   // its own error is the one to report.
+  // A create may send its locking mount snapshot behind these checks, on
+  // this same connection. Join it even when a lock/check refuses the pass:
+  // no work may escape the savepoint that owns it.
+  const tail = afterQueued?.();
+  tail?.catch(() => {});
+  try {
   await Promise.all(locks);
   for (let i = 0; i < prepared.length; i++) {
     const [row] = await live[i];
@@ -480,6 +486,10 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     if (heads[i]) await heads[i];
   }
   await Promise.all(sent);
+  if (tail) await tail;
+  } finally {
+    await Promise.allSettled([...sent, ...(tail ? [tail] : [])]);
+  }
 }
 
 /**

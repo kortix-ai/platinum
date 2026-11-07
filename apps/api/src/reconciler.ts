@@ -35,7 +35,7 @@ import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
-import { auditOverCapOrgsQuery, auditTrimOrgQuery } from './auditRetention';
+import { auditRetentionPass } from './auditRetention';
 import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
@@ -149,6 +149,7 @@ async function settleTransition(args: {
   }
 }
 
+const REAP_NEGATIVE_MS = 30_000;
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 // The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
@@ -1173,6 +1174,23 @@ export function startReconciler(): void {
       await Bun.sleep(CYCLE_MS);
     }
   })();
+  // Negative-balance reaper (billing enforcement), on its own clock: the cycle
+  // has some 30 steps before this one that can throw, and one that throws every
+  // time would leave unpaid boxes running. Orgs whose prepaid balance has been
+  // below zero longer than the grace window get their running sandboxes STOPPED —
+  // never deleted: disk is kept, and /start works again the moment the balance
+  // recovers (the spend gate 402s until then). Grace exists because debits land
+  // on the 60s sampler cadence — a box legitimately runs a little past $0 before
+  // its debit posts. Internal orgs, pool VMs, and the builder org are exempt; the
+  // allowlist scopes pilot rollouts. Same stop mechanics as auto-stop (UPDATE →
+  // 'stopping' + sandbox.stop).
+  (async () => {
+    while (true) {
+      try { await reapNegativeBalances(); }
+      catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e?.message ?? e}`); }
+      await Bun.sleep(REAP_NEGATIVE_MS);
+    }
+  })();
   // The build queue drains on its own clock, not after the whole cycle: in prod
   // one cycle ran ~80 s, so a build queued behind a full host waited that long
   // for the move (2026-10-25). One cheap query over pending builds; every move
@@ -2195,23 +2213,17 @@ async function cycle(): Promise<void> {
     // anywhere (default or any override) so a lowered per-org cap is never missed;
     // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
     // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
-    // the 30s statement_timeout. Both statements (auditRetention.ts) are
-    // index-only scans of audit_org_live_time_idx.
+    // the 30s statement_timeout. The candidate scan runs hourly, and both statements
+    // read audit_org_live_time_idx (auditRetention.ts).
     // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
     if (isHomeRegion()) try {
       const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
       const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      const heavy = await db.execute(auditOverCapOrgsQuery(minRows, minAge));
-      let auditReaped = 0;
-      for (const row of heavy as any[]) {
-        const lim = orgLimits(row.org_id);
-        const reaped = await db.execute(auditTrimOrgQuery(row.org_id, lim.auditMaxRows, lim.auditMaxAgeDays));
-        auditReaped += (reaped as any[]).length;
-      }
-      if (auditReaped > 100) {
-        console.log(`[reconciler] purged ${auditReaped} audit_events across ${(heavy as any[]).length} org(s) (per-org rows/age caps)`);
+      const audit = await auditRetentionPass(db, minRows, minAge, orgLimits);
+      if (audit.reaped > 100) {
+        console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
       }
     } catch (e: any) {
       console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
@@ -2370,20 +2382,6 @@ async function cycle(): Promise<void> {
   await reapNeverUsedTemplates();
   await reapSupersededTemplates();
   await enforceAutoDelete();
-
-  // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
-  // balance has been below zero longer than the grace window get their running
-  // sandboxes STOPPED — never deleted: disk is kept, and /start works again
-  // the moment the balance recovers (the spend gate 402s until then). Grace
-  // exists because debits land on the 60s sampler cadence — a box legitimately
-  // runs a little past $0 before its debit posts. Internal orgs, pool VMs, and
-  // the builder org are exempt; the allowlist scopes pilot rollouts. Same
-  // stop mechanics as auto-stop above (UPDATE → 'stopping' + sandbox.stop).
-  // try/catch so a reaper failure (bad allowlist value, missing column on a
-  // drifted env) can never starve the later cycle steps — 3.55 disk-pressure
-  // and step 4 capacity self-heal run every cycle no matter what.
-  try { await reapNegativeBalances(); }
-  catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
 
   // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has
   // elapsed gets its running sandboxes STOPPED, on exactly the same terms as the
@@ -4931,8 +4929,14 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            -- /start keeps the claim for a copy that outlives the inline wait
            -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
            -- nothing else would explain a claim older than the grace.
+           -- No upper bound. NOW() is when this statement began and its snapshot
+           -- comes after planning, so a claim can be visible here with a later
+           -- timestamp than NOW(). That is the freshest claim there is: read as
+           -- stale, it reverted a start 20 ms before its command landed. PROD
+           -- 2026-11-06 22:34:17, sbx_01M6SFYS1HFJ6KR7ZTHRE6GKXC: the host
+           -- finished the start, the row said stopped, /start hung for 30 s.
            ((s.lifecycle_claimed_at IS NOT NULL
-             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW())
+             AND s.lifecycle_claimed_at >= NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL)
             OR (s.lifecycle_claimed_at IS NOT NULL AND EXISTS (
                   SELECT 1 FROM ${hostCommands} f
                    WHERE f.sandbox_id = s.id AND f.op = 'sandbox.fetch_snap'

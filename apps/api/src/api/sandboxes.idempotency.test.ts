@@ -93,7 +93,7 @@ mock.module('../scheduler', () => ({
 }));
 
 const actualPolicy = await import('../hostCommandPolicy');
-mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => undefined }));
+mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => undefined, enqueueSpawnAndCommit: async (_a: any, _tx: any, dispatched: () => void) => { dispatched(); return 'cmd_idem'; } }));
 
 mock.module('../billingGate', () => ({
   // creditGateBlockReason is what the spawn paths call now: it returns

@@ -23,7 +23,7 @@ import {
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
 import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
-import { pipelinedTransaction } from '../db/pipeline';
+import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -121,7 +121,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteAndCommit, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -149,7 +149,7 @@ import {
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
-import { SecretInputError, bumpSecretsEpoch } from './secrets';
+import { SecretInputError } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
@@ -1555,6 +1555,21 @@ const cannotRestoreOn = (image: CpuFeatures | null, hostMetadata: unknown) =>
  * relocation wrote 'stopped' unconditionally).
  */
 type StartClaim = { state: 'starting' | 'unarchiving'; token: string };
+
+/**
+ * The row's state while this request's claim still stands. An archived box's
+ * claim lands on 'unarchiving', and reconcileStuckArchive moves a finished
+ * restore to 'stopped' without touching the claim. Lane 2026-11-07 00:25:43: the
+ * host finished the restore at .445, the reconciler moved the row at .544, /start
+ * looked at .596 and told the owner of a healthy box 404 sandbox_not_found.
+ * The token is what says the claim is ours: a new claim stamps a new one, and a
+ * delete sets deleted_at. A failed archive and a resume migrate rollback do put a
+ * row back on 'stopped' without a stamp; both leave the bytes local, so starting
+ * it from there is safe.
+ */
+function startClaimHeld(claim: StartClaim) {
+  return claim.state === 'unarchiving' ? sqlExpr`state IN ('unarchiving', 'stopped')` : sqlExpr`state = ${claim.state}`;
+}
 
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
 async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
@@ -4570,15 +4585,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (the PlanetScale idle close, ~10 an hour) inside this transaction and
     // answered 503 'database connection reset, retry' after 549 ms; 8 user
     // creates in 6 h. A drop once the body has returned may have committed
-    // (only COMMIT's answer was lost), so that one still answers 503.
+    // (only COMMIT's answer was lost), so that one still answers 503. The
+    // terminal enqueue can send COMMIT before the body returns: fence retries
+    // at that dispatch too, not just at callback completion.
     let spawnBodyDone = false;
+    let spawnCommitDispatched = false;
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
+      spawnCommitDispatched = false;
       const r = await fn(...a);
       spawnBodyDone = true;
       return r;
     };
-    await withSpawnSlot(() => withRetry(() => db.transaction(spawnBody(async (tx) => {
+    await withSpawnSlot(() => withRetry(() => pipelinedTransaction(db, spawnBody(async (tx: any) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
@@ -4910,18 +4929,42 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // with no mounts, paid that round trip for nothing until this went in.
       const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0;
-      const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, ...(idemKey ? [tx.insert(sandboxIdempotencyKeys).values({
+      const idemWrite = idemKey ? tx.insert(sandboxIdempotencyKeys).values({
         orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
-      })] : [])];
+      }) : null;
+      const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, idemWrite];
       let pendingSpawnWrites: Promise<unknown> | null = null;
+      let pendingMountRows: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
         pendingSpawnWrites = Promise.all(spawnWrites);
         // A racer's 23505 can land while a later statement is being awaited.
         pendingSpawnWrites.catch(() => {});
+      } else if (!attachSet.length && (preparedMounts.length || heldMounts.some((h) => h.vol))) {
+        // Mount INSERTs must follow the sandbox (their FK) and idempotency row
+        // on this connection, not wait for their replies. Lazy builders can be
+        // overtaken by mount work's tx.execute, so dispatch these in wire order.
+        // Only the watermark was already sent above. Dispatch the lazy admission
+        // DELETE exactly once with the row batch; rows must contain only
+        // dispatched promises, since both joins below observe each entry.
+        // Drain every reply and prefer row failure to aborted mount queries.
+        const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
+        // Keep Promise.all's original first-error precedence, but join every
+        // sibling before letting that error escape the transaction callback.
+        const first = Promise.all(rows);
+        first.catch(() => {});
+        pendingMountRows = Promise.allSettled(rows).then(() => first);
+        pendingMountRows.catch(() => {});
       } else {
         await Promise.all(spawnWrites);
       }
 
+      let cfg: ReturnType<typeof snapshotConfigForTemplate>;
+      let useRestore = false;
+      const createVisTimeoutS = tpl.manifestS3Key
+        ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
+        : undefined;
+      try {
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
       //
       // ORDER IS LOAD-BEARING AND FAILS SILENTLY IF IT IS WRONG. The `egress`
@@ -5019,7 +5062,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (the always-available fallback). names are only per-org unique
       // (templates_org_name_live_idx); the id is the only safe key.
       const idScoped = !poolCfg?.stateful || poolCfg.templateId === tpl.id;
-      const cfg = (idScoped && poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
+      cfg = (idScoped && poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {
@@ -5029,7 +5072,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // the same host for one jsonb EXISTS is a redundant in-tx round trip;
           // evaluate the identical predicate against the row in hand.
           const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
-          hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg.snapshotName);
+          hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg!.snapshotName);
         } else {
           const presence = await tx.execute(sqlExpr`
             SELECT EXISTS (
@@ -5053,7 +5096,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
-      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
+      useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -5107,9 +5150,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (hosts.ts). A healthy VM, built and then destroyed. Not a slow-host bug
       // to fix on the host: the same clone cost shows up on the create path,
       // which survives it purely because it was budgeted for it.
-      const createVisTimeoutS = tpl.manifestS3Key
-        ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
-        : undefined;
       timing.mark('w_idem_snap');
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
@@ -5120,6 +5160,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (tm.ms) { timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer); }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
+      }
+      } finally {
+        // Also on a snapshot/read/check failure before the mount pass finishes:
+        // no row query outlives its transaction callback, and the first row
+        // failure remains authoritative rather than a later 25P02.
+        if (pendingMountRows) await pendingMountRows;
       }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
@@ -5139,7 +5185,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const egressWire = attachSet.length
         ? await effectivePolicy(tx, sbxId, netPolicy)
         : netPolicy;
-      const enqueueWrite = enqueueHostCommand({
+      // The collapsed plain path already overlaps its deferred writes with the
+      // INSERT. Keep its automatic COMMIT rather than adding a wait in front
+      // of that overlap. All other paths have finished their writes: their
+      // final command INSERT can carry COMMIT in the same round trip.
+      const enqueueBoot = pendingSpawnWrites ? enqueueHostCommand
+        : (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
+          enqueueSpawnAndCommit(args, t, () => { spawnCommitDispatched = true; });
+      const enqueueWrite = enqueueBoot({
         hostId: placement.hostId,
         sandboxId: sbxId,
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
@@ -5195,6 +5248,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // this first boot: the host copies that sandbox's file when it
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
+        createBootSnapshot: tm.bootSnapshot,
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
           hasVolMounts: tm.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
         // Breaks the enqueue's wait (below, before 'writes') into its reads.
@@ -5212,7 +5266,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
-    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && isTransientDbConnectionError(e)) }));
+    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e)) }));
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.
@@ -8435,7 +8489,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const stillOurs = await db.execute(sqlExpr`
       UPDATE ${sandboxes}
          SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state = ${claim.state} AND deleted_at IS NULL
+       WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
          AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
        RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`);
     timing.mark('owned');
@@ -10106,7 +10160,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const stillOurs = await db.execute(sqlExpr`
       UPDATE ${sandboxes}
          SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state = ${claim.state} AND deleted_at IS NULL
+       WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
          AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
        RETURNING id`);
     if (!(stillOurs as any[]).length) {
@@ -10505,34 +10559,30 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the security boundary — which is why the delete is not failed if it were
     // to be the only thing to go wrong (it cannot: it is the same transaction).
     //
-    // The bindings are revoked FIRST and the sandbox row moves LAST, so the row
-    // write stays the final statement of the transaction and the invalidateSbx
+    // Revoke and tombstone share one statement: the epoch expression consumes
+    // the revoke CTE's RETURNING rows, so no separate live-binding read is
+    // needed. No live bindings means no epoch bump; many mean exactly one.
+    // The modifying CTE runs to completion even when EXISTS needs just one row.
+    // Both writes roll back with the command if admission fails. The row write
+    // stays the final state statement of the transaction and the invalidateSbx
     // that has to follow it stays adjacent to it — the 2026-07-30 stale-cache
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
     const [prev] = await pipelinedTransaction(db, async (tx) => {
-      const live = await tx.select({ id: sandboxSecretBindings.id })
-        .from(sandboxSecretBindings)
-        .where(and(
-          eq(sandboxSecretBindings.sandboxId, id),
-          sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
-        ));
-      if (live.length) {
-        await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
-          .where(and(
-            eq(sandboxSecretBindings.sandboxId, id),
-            sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
-          ));
-        await bumpSecretsEpoch(tx, [id]);
-      }
       const previous = await tx.execute(sqlExpr`
-        WITH prev AS (
+        WITH revoked AS (
+          UPDATE ${sandboxSecretBindings}
+             SET revoked_at = now()
+           WHERE sandbox_id = ${id} AND revoked_at IS NULL
+          RETURNING id
+        ), prev AS (
           SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
         )
         UPDATE ${sandboxes}
            -- DESTROY(user-delete-sandbox): the owner asked for this one.
            -- A row with no host goes straight to 'deleted': see below.
-           SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now()
+           SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+               secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
          WHERE id = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,
                   (SELECT stopped_at FROM prev) AS prev_stopped_at,

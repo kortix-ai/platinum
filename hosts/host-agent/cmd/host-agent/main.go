@@ -2799,6 +2799,7 @@ func runTemplateMaterializeCommand(
 
 func handle(ctx context.Context, c hostCommand) {
 	t0 := time.Now()
+	ctx = withVolCmdDeadline(ctx, c)
 	sbxLabel := ""
 	if c.SandboxID != nil {
 		sbxLabel = *c.SandboxID

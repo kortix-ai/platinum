@@ -319,14 +319,45 @@ func volMayLeaveOut(m vold.VolMount, degrade bool) bool {
 // the boot; optional, it is left out.
 var volPrepareBootMax = 2 * time.Minute
 
-// volReopenBootMax bounds the open of an unflushed generation (Reopen)
-// instead: the daemon first waits out the commit in flight on it (quiesce),
-// and a final commit of a 100 GB volume runs far past volPrepareBootMax. A
-// boot failed for it was a start refused for a wait that would have ended.
-var volReopenBootMax = 2 * time.Hour
+// The open of an unflushed generation (Reopen) is bounded by the command that
+// boots it instead: the daemon first waits out the commit in flight on it
+// (quiesce), and a final commit of a large volume runs far past
+// volPrepareBootMax. A boot failed for it was a start refused for a wait that
+// would have ended. It must still end inside the command's life on the control
+// plane: a reaped command's VM must not boot late, after the control plane has
+// failed it and moved on. So it ends volReopenBootMargin before the command's
+// reaper deadline (volCmdDeadline): 13 minutes of a 900 s sandbox.restore,
+// 38 of a 2400 s sandbox.create. A cold start bounds its own opens at 2
+// minutes (pause.go).
+const volReopenBootMargin = 2 * time.Minute
+
+// volReopenBootMax bounds a reopen when the command carries no deadline (an
+// older control plane, or a call outside a command): the shortest op that
+// boots under the agent's context, sandbox.restore (900 s), less the margin.
+var volReopenBootMax = 13 * time.Minute
+
+type volCmdDeadlineKey struct{}
+
+// withVolCmdDeadline records c's reaper deadline in ctx for a boot's reopens
+// (volReopenDeadline), measured from receipt as offloadUploadDeadline is. It
+// is a value, not a deadline on ctx: nothing else the command does is cut.
+func withVolCmdDeadline(ctx context.Context, c hostCommand) context.Context {
+	if c.VisibilityTimeoutS == nil || *c.VisibilityTimeoutS <= 0 || c.receivedAt.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, volCmdDeadlineKey{}, c.receivedAt.Add(time.Duration(*c.VisibilityTimeoutS)*time.Second))
+}
+
+// volReopenDeadline: when a boot's reopens give up.
+func volReopenDeadline(ctx context.Context, now time.Time) time.Time {
+	if dl, ok := ctx.Value(volCmdDeadlineKey{}).(time.Time); ok {
+		return dl.Add(-volReopenBootMargin)
+	}
+	return now.Add(volReopenBootMax)
+}
 
 func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
-	rctx, rcancel := context.WithTimeout(ctx, volReopenBootMax)
+	rctx, rcancel := context.WithDeadline(ctx, volReopenDeadline(ctx, time.Now()))
 	defer rcancel()
 	ctx, cancel := context.WithTimeout(ctx, volPrepareBootMax)
 	defer cancel()
@@ -2377,10 +2408,13 @@ func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref v
 		log.Printf("[host-agent] %s: volume %s after its final commit at stop: %v; its memory image is not portable", s.sandboxID, m.MountID, err)
 		return ref, true, true
 	}
-	if cur.DirtyBytes == 0 {
+	// The thaw's superblock bookkeeping counts too (NoiseBytes): the memory
+	// image holds the superblock as the guest last wrote it.
+	late := cur.DirtyBytes + cur.NoiseBytes
+	if late == 0 {
 		return ref, false, true
 	}
-	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, cur.DirtyBytes)
+	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, late)
 	// The pause freeze still holds the mount's freeze lock, and a commit
 	// takes no epoch while it does: it would answer at ref with the writes
 	// still pending. So a thaw that failed leaves them to the closed mount.

@@ -342,3 +342,36 @@ func TestVolRootReportedWhileTheGuestBoots(t *testing.T) {
 		}
 	})
 }
+
+// A boot's reopen ends a margin before its command's reaper deadline, sized
+// by the command (a create waits far longer than a restore), and falls back
+// to the shortest such command's when it carries none.
+func TestVolReopenDeadlineFollowsTheCommand(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		op   string
+		visS int64
+		want time.Duration
+	}{
+		{"sandbox.restore", 900, 13 * time.Minute},
+		{"sandbox.create", 2400, 38 * time.Minute},
+		{"sandbox.restore_from_backup", 1800, 28 * time.Minute},
+	} {
+		v := c.visS
+		ctx := withVolCmdDeadline(context.Background(), hostCommand{Op: c.op, VisibilityTimeoutS: &v, receivedAt: now})
+		if got := volReopenDeadline(ctx, now).Sub(now); got != c.want {
+			t.Errorf("%s: reopen bound %s, want %s", c.op, got, c.want)
+		}
+	}
+	// Measured from receipt: time already spent comes off it.
+	v := int64(900)
+	ctx := withVolCmdDeadline(context.Background(), hostCommand{VisibilityTimeoutS: &v, receivedAt: now.Add(-5 * time.Minute)})
+	if got := volReopenDeadline(ctx, now).Sub(now); got != 8*time.Minute {
+		t.Errorf("after 5 min: %s, want 8m", got)
+	}
+	for _, c := range []hostCommand{{}, {VisibilityTimeoutS: &v}} {
+		if got := volReopenDeadline(withVolCmdDeadline(context.Background(), c), now).Sub(now); got != volReopenBootMax {
+			t.Errorf("no deadline (%+v): %s, want %s", c, got, volReopenBootMax)
+		}
+	}
+}

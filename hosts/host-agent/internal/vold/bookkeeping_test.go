@@ -455,9 +455,17 @@ func TestThawBookkeepingReportsNoDirtyBytes(t *testing.T) {
 	if r := last(); r.State != "mounted" || r.DirtyBytes != 0 {
 		t.Fatalf("a mount holding only the thaw's bookkeeping reports %s with %d dirty bytes, want mounted with 0", r.State, r.DirtyBytes)
 	}
+	// Every other surface (the heartbeat's volSave for a mount with an
+	// RPO, a guest's vol.status, the daemon's mount list) reads Stats.
+	if s := m.Stats(); s.DirtyBytes != 0 || s.NoiseBytes <= 0 || !s.Clean {
+		t.Fatalf("stats of a mount holding only the thaw's bookkeeping: dirty %d noise %d clean %v, want 0, >0, true", s.DirtyBytes, s.NoiseBytes, s.Clean)
+	}
 
 	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
 	if r := last(); r.State != "mounted" || r.DirtyBytes <= 0 {
 		t.Fatalf("a real write reports %s with %d dirty bytes, want them counted", r.State, r.DirtyBytes)
+	}
+	if s := m.Stats(); s.DirtyBytes <= 0 || s.NoiseBytes != 0 {
+		t.Fatalf("stats after a real write: dirty %d noise %d, want the write counted as dirty", s.DirtyBytes, s.NoiseBytes)
 	}
 }

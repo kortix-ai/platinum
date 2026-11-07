@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
   alertRegion, alertFingerprint,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -499,6 +499,8 @@ const CHECK_KEYS = [
   'volSweepAbortedDetail',
   // The capacity plan the region leader stores (capacitySampler.ts, 2026-11-02).
   'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
+  // A volume mount its host fenced (2026-11-07).
+  'volFencedMounts', 'volFencedMountsLong',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1245,6 +1247,8 @@ describe('volumes v1 alerts', () => {
   // on its own with every other metric healthy.
   const cases: Array<[Partial<Metrics>, string | null]> = [
     [{ volUnflushedStale: 1 }, 'vol_unflushed'],
+    [{ volFencedMounts: 1 }, 'vol_mount_fenced'],
+    [{ volFencedMounts: 2, volFencedMountsLong: 1 }, 'vol_mount_fenced'],
     [{ volLiveSaveStalled: 1 }, 'vol_live_save_stalled'],
     // M0: past the RPO a warning; past five times it, the commit path is down.
     [{ volRpoBreached: 2 }, 'vol_rpo_breach'],
@@ -1279,6 +1283,13 @@ describe('volumes v1 alerts', () => {
       expect(evaluate({ ...zero, ...delta } as Metrics, cfg).map((a) => a.key)).toEqual(key ? [key] : []);
     });
   }
+  test('a fenced mount is a warning on sight and critical once it has held past VOL_FENCED_CRIT_MIN', () => {
+    const [seen] = evaluate({ ...zero, volFencedMounts: 1 } as Metrics, cfg);
+    expect(seen!.severity).toBe('warning');
+    const [held] = evaluate({ ...zero, volFencedMounts: 2, volFencedMountsLong: 1 } as Metrics, cfg);
+    expect(held!.severity).toBe('critical');
+    expect(held!.message).toContain(`1 for over ${VOL_FENCED_CRIT_MIN}m`);
+  });
   test('a paused sweep\'s pages say it is paused, by whom, and how to undo it', () => {
     const detail = 'set by admin at 2026-10-31 01:44 UTC';
     const [stale] = evaluate({ ...zero, volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 } as Metrics,

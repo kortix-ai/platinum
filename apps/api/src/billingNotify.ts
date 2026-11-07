@@ -480,7 +480,7 @@ async function clearNotification(orgId: string, kind: BalanceNotifyKind): Promis
 // ── delivery ────────────────────────────────────────────────────────────────
 
 // The dashboard hash-routes its tabs; the balance/top-up panel is under Billing.
-const manageUrl = () => `${appBaseUrl()}/dashboard#billing`;
+export const manageUrl = () => `${appBaseUrl()}/dashboard#billing`;
 
 /**
  * Owner/admin emails for an org. Deliberately NOT every member: this mail asks

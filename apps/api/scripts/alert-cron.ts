@@ -480,6 +480,10 @@ export interface Metrics {
   guestUnreachable: number;
   /** Cloud Hypervisors killed or dying that have not exited after 60 s, fleet-wide (hosts.metadata.chStuckExits). */
   chStuckExits: number;
+  /** Volume mounts their host fenced (I/O failing, state lock held for minutes), from fresh heartbeats' volUnflushed. */
+  volFencedMounts?: number;
+  /** Of those, fenced for longer than volFencedCritMin (fencedSince, stamped by the control plane). */
+  volFencedMountsLong?: number;
   // The capacity plan (capacityPlan.ts), stored by this region's leader every 5
   // minutes in region_state 'capacity.plan'. Prod 2026-11-02: the fleet's 7-day
   // peak passed what it could place and nothing said "buy a host"; one org's
@@ -1808,6 +1812,20 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     ['capacityDetail', sql`SELECT COALESCE((SELECT string_agg((p->>'region') || ': ' || left(p->'buy'->>'summary', 400), '; ')
           FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p
          WHERE key = 'capacity.plan' AND p->>'status' IN ('buy', 'critical')), '')::text AS n`],
+    // A mount its host fenced (vold Mount.Wedge): its sandbox sees a failed
+    // disk. Listed in the heartbeat's volUnflushed whatever it holds; a stale
+    // heartbeat is host_silent's.
+    ['volFencedMounts', sql`SELECT count(*)::int AS n FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'volUnflushed') = 'array' THEN h.metadata->'volUnflushed' ELSE '[]'::jsonb END) e
+        WHERE jsonb_typeof(h.metadata->'volUnflushed') = 'array' AND h.state <> 'gone'
+          AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true'`],
+    // A fence usually lifts by itself within a minute or two; one still on
+    // past VOL_FENCED_CRIT_MIN is past the host's own handoff (volWedgedMax).
+    // An entry without fencedSince (a control plane before it) is not long.
+    ['volFencedMountsLong', sql`SELECT count(*)::int AS n FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'volUnflushed') = 'array' THEN h.metadata->'volUnflushed' ELSE '[]'::jsonb END) e
+        WHERE jsonb_typeof(h.metadata->'volUnflushed') = 'array' AND h.state <> 'gone'
+          AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true'
+          AND e->>'fencedSince' IS NOT NULL
+          AND (e->>'fencedSince')::timestamptz < now() - make_interval(mins => ${VOL_FENCED_CRIT_MIN})`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
@@ -2042,6 +2060,9 @@ export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepS
   if (m.volSweepStaleSec > ceiling) return `is past its ${Math.round(ceiling / 3600)}h ceiling for ${m.volSweepVolumes} live volumes though still advancing (restarting or too slow)`;
   return null;
 }
+
+/** Minutes a fenced mount may stay fenced before vol_mount_fenced pages critical: the host's own handoff bound (volWedgedMax, vol_liveness.go). */
+export const VOL_FENCED_CRIT_MIN = 10;
 
 export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = '', capacityDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
@@ -2361,6 +2382,16 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.state, m.dirty_bytes, m.last_commit_at, m.error FROM volume_mounts m `
         + `WHERE m.unmounted_at IS NULL AND m.state IN ('mounted','unflushed') AND (m.mount_path = '/' OR m.exclusive) AND m.dirty_bytes > ${VOL_THAW_NOISE_BYTES} `
         + `ORDER BY COALESCE(m.last_commit_at, m.created_at)` });
+  if ((m.volFencedMounts ?? 0) > 0) {
+    // Warning on sight: most fences lift once the slow state write ends.
+    // Critical once one has held past VOL_FENCED_CRIT_MIN.
+    const long = m.volFencedMountsLong ?? 0;
+    alerts.push({ key: 'vol_mount_fenced', severity: long > 0 ? 'critical' : 'warning', count: m.volFencedMounts!,
+      message: `${m.volFencedMounts} volume mount(s) fenced by their host${long > 0 ? `, ${long} for over ${VOL_FENCED_CRIT_MIN}m` : ''}: the mount's state lock stayed held for minutes, so its I/O fails `
+        + `(the sandbox sees a failed disk) while the daemon serves every other mount. The fence lifts once the lock frees; one still stuck `
+        + `10 minutes later hands the daemon off. SELECT h.id, e FROM hosts h, jsonb_array_elements(h.metadata->'volUnflushed') e `
+        + `WHERE jsonb_typeof(h.metadata->'volUnflushed') = 'array' AND e->>'fenced' = 'true'` });
+  }
   if (m.volUnflushedStale > 0)
     alerts.push({ key: 'vol_unflushed', severity: 'critical', count: m.volUnflushedStale,
       message: `${m.volUnflushedStale} volume mount(s) unflushed for over ${cfg.volUnflushedMin}m: their final commit keeps failing and the `

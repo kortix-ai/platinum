@@ -2022,6 +2022,12 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Prom
 }
 
 
+/** A snapshot belongs only to the successful create pass on this transaction. */
+export type CreateBootSnapshot = {
+  sandboxId: string; hostId: string; data: Awaited<ReturnType<typeof bootReads>>;
+  scratch: { sizeGb: number } | null;
+};
+
 /** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
 export const VOL_V_RESTORE_MOUNTS = 4;
 
@@ -2033,7 +2039,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   if (!boot) {
     // One narrow read: the overwhelming majority of sandboxes have no
     // mounts, and for them this is the only query (an index probe).
@@ -2049,7 +2055,10 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // its sub_path mounts, at the head and at the commit each mount served last
   // (subimagesOfSandbox): read per drive, one after another, they were a round
   // trip each inside every start and create of a box with folder drives.
-  const { rows, volV, modes, sbx: sbxRow, subimages } = await bootReads(ex, sandboxId, hostId);
+  if (createSnapshot && (op !== 'sandbox.create' || createSnapshot.sandboxId !== sandboxId || createSnapshot.hostId !== hostId)) {
+    throw new Error('boot snapshot does not belong to this create');
+  }
+  const { rows, volV, modes, sbx: sbxRow, subimages } = createSnapshot?.data ?? await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
@@ -2158,7 +2167,15 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       out.push(vm); privateDisks++;
       continue;
     }
-    if (op === 'sandbox.create') {
+    // A sandbox.create also cold-boots a sandbox that already ran: a root-volume
+    // start or resume (sandboxes.ts startRootVolumeSandbox) and a failed boot's
+    // retry on another host. A fresh create's rows, and the root disk and
+    // exclusive mounts such a start re-pointed (rootVolume.ts repointRootMount),
+    // are pending on this host and open as written. Any other row (a mount a
+    // stop parked, or a failed boot's rows on its last host) is re-pointed at
+    // head below, like a start: opened as written it booted the commit of the
+    // sandbox's first boot, on its last host's row, behind every save since.
+    if (op === 'sandbox.create' && row.state === 'pending' && row.hostId === hostId) {
       // A create's mount opens at the head it was prepared on, almost always
       // still the head read above with the volume: a read per mount here was
       // a round trip each, one after another, inside the create's transaction.

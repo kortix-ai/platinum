@@ -7,7 +7,7 @@
 // detail into a failed boot. So the fallbacks past the cap are created parked
 // (still asking for node) and the create answers 201; mounts that ASKED to be
 // private past the cap stay the caller's error (403).
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -16,6 +16,12 @@ import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { GUEST_VOL_CAP } from '../vol/mounts';
 import { sandboxesRoute } from './sandboxes';
+import * as hostCommandPolicy from '../hostCommandPolicy';
+import { sql } from 'drizzle-orm';
+import * as commandWake from '../commandWake';
+import * as pipeline from '../db/pipeline';
+import * as createMounts from '../vol/createMounts';
+import * as inflightGate from '../spawnInflightGate';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', VOL = '';
@@ -29,8 +35,8 @@ app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKe
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 
-const create = (volumes: Record<string, unknown>) => app.request('/v1/sandboxes', {
-  method: 'POST', headers: { 'content-type': 'application/json' },
+const create = (volumes: Record<string, unknown>, idemKey?: string) => app.request('/v1/sandboxes', {
+  method: 'POST', headers: { 'content-type': 'application/json', ...(idemKey ? { 'Idempotency-Key': idemKey } : {}) },
   body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes }),
 });
 const mounts = (n: number, prefix: string, extra: Record<string, unknown> = {}) =>
@@ -65,6 +71,7 @@ afterAll(async () => {
   await pg`DELETE FROM volume_mounts WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
+  await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM volume_commits WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM volumes WHERE org_id = ${ORG}`.catch(() => {});
@@ -150,4 +157,189 @@ dbTest('share_fallback "refuse" on an optional node mount while node share is of
   expect(rows.map((r) => r.mount_path)).toContain('/req');
   const [cmd] = await pg!`SELECT payload FROM host_commands WHERE sandbox_id = ${body.id} AND op = 'sandbox.create'` as any[];
   expect((cmd?.payload?.volMounts ?? []).map((m: any) => m.mountPath)).toEqual(['/req']);
+});
+
+
+dbTest('terminal mounted enqueue: failed final batch rolls back mount, sandbox and watermark together', async () => {
+  const counts = async () => (await pg!`SELECT
+    (SELECT count(*)::int FROM sandboxes WHERE org_id = ${ORG}) AS s,
+    (SELECT count(*)::int FROM volume_mounts WHERE org_id = ${ORG}) AS m,
+    (SELECT count(*)::int FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})) AS w,
+    (SELECT count(*)::int FROM host_commands WHERE host_id = ${HOST}) AS c`)[0];
+  const before = await counts();
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+    calls++;
+    const send = tx.send.bind(tx);
+    tx.send = (queries, opts) => send([sql`SELECT 1/0`, ...queries], opts);
+    return orig(args, tx, dispatched);
+  });
+  let res: Response;
+  try { res = await create(mounts(1, 'atomic')); } finally { spy.mockRestore(); }
+  expect(res.status).toBeGreaterThanOrEqual(500);
+  expect(calls).toBe(1);
+  expect(await counts()).toEqual(before);
+});
+
+dbTest('terminal mounted enqueue: rows become visible together only after the final batch', async () => {
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  const wake = spyOn(commandWake, 'wakeHost').mockImplementation(() => {});
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+    calls++;
+    expect(wake).not.toHaveBeenCalled();
+    expect(await pg!`SELECT id FROM sandboxes WHERE id = ${args.sandboxId!}`).toHaveLength(0);
+    const id = await orig(args, tx, dispatched);
+    expect(await pg!`SELECT id FROM sandboxes WHERE id = ${args.sandboxId!}`).toHaveLength(1);
+    expect(await pg!`SELECT sandbox_id FROM sandbox_billing_watermark WHERE sandbox_id = ${args.sandboxId!}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM volume_mounts WHERE sandbox_id = ${args.sandboxId!}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM host_commands WHERE id = ${id}`).toHaveLength(1);
+    expect(wake).not.toHaveBeenCalled();
+    return id;
+  });
+  let res: Response;
+  try {
+    res = await create(mounts(1, 'atomic'));
+    expect(wake.mock.calls.filter(([host]) => host === HOST)).toHaveLength(1);
+  } finally { spy.mockRestore(); wake.mockRestore(); }
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(calls).toBe(1);
+});
+
+// A mounted create can queue its mount work before the sandbox INSERT's
+// reply, but the database must execute that INSERT before the mount FK.
+dbTest('mounted row pipeline dispatches the mount pass before joining row replies', async () => {
+  const order = pipeline.inOrder, write = createMounts.writeCreateMounts;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let reached!: () => void;
+  const mounted = new Promise<void>((r) => { reached = r; });
+  let delayed = false;
+  const queued = spyOn(pipeline, 'inOrder').mockImplementation((tx, queries) => {
+    const sent = order(tx, queries);
+    // The first ordered batch is the sandbox row. The mount pass has its
+    // own ordered batch; do not hold that one behind the same gate.
+    if (delayed) return sent;
+    delayed = true;
+    return sent.map((p) => p.then(async (rows) => { await gate; return rows; }));
+  });
+  const pass = spyOn(createMounts, 'writeCreateMounts').mockImplementation(async (...args) => {
+    reached();
+    // This SELECT travels after the queued sandbox INSERT, and reads it on
+    // the same connection, before the caller has received its delayed reply.
+    const rows = await args[0].execute(sql`SELECT id FROM sandboxes WHERE id = ${args[1]}`);
+    expect(rows).toHaveLength(1);
+    expect(await pg!`SELECT id FROM sandboxes WHERE id = ${args[1]}`).toHaveLength(0);
+    return write(...args);
+  });
+  const pending = create(mounts(1, 'rowpipe'));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([mounted, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('mount pass waited for the held row reply')), 3000);
+    })]);
+  } finally {
+    clearTimeout(timer); release(); queued.mockRestore(); pass.mockRestore();
+  }
+  const res = await pending;
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(delayed).toBe(true);
+});
+
+dbTest('pipelined row and mount SQL failures keep their original error, drain and roll back', async () => {
+  const counts = async () => (await pg!`SELECT
+    (SELECT count(*)::int FROM sandboxes WHERE org_id = ${ORG}) AS s,
+    (SELECT count(*)::int FROM volume_mounts WHERE org_id = ${ORG}) AS m,
+    (SELECT count(*)::int FROM host_commands WHERE host_id = ${HOST}) AS c,
+    (SELECT count(*)::int FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})) AS w`)[0];
+  for (const table of ['sandboxes', 'sandbox_billing_watermark', 'sandbox_idempotency_keys', 'volume_mounts']) {
+    const before = await counts();
+    // Only this suite's org: no ambient fixtures can be broken by the probe.
+    const predicate = table !== 'sandbox_billing_watermark'
+      ? `NEW.org_id = '${ORG}'`
+      : `EXISTS (SELECT 1 FROM sandboxes WHERE id = NEW.sandbox_id AND org_id = '${ORG}')`;
+    await pg!.unsafe(`CREATE OR REPLACE FUNCTION x14_row_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF ${predicate} THEN RAISE EXCEPTION 'x14 original row failure' USING ERRCODE = '23514'; END IF; RETURN NEW; END $$`);
+    await pg!.unsafe(`CREATE TRIGGER x14_row_failure BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION x14_row_failure()`);
+    try {
+      const res = await create(mounts(1, 'rowfail', { required: false }), `rowfail-${table}`);
+      expect(res.status).toBe(500);
+      expect(await res.text()).toContain('x14 original row failure');
+      expect(await counts()).toEqual(before);
+    } finally {
+      await pg!.unsafe(`DROP TRIGGER x14_row_failure ON ${table}`);
+      await pg!.unsafe('DROP FUNCTION x14_row_failure()');
+    }
+    // A later create succeeds on the same request pool; no failed transaction
+    // or outstanding row reply escaped the callback.
+    const next = await create(mounts(1, 'rowrecover'));
+    expect(next.status, await next.clone().text()).toBe(201);
+  }
+});
+
+
+dbTest('a mounted idempotency key is atomic with its mounts and a replay makes no second box', async () => {
+  // Prior cases have no fake host; finish their provisioning for this org's
+  // admission count, without changing a limit or any ambient sandbox.
+  await pg!`UPDATE sandboxes SET state = 'running' WHERE org_id = ${ORG} AND state = 'provisioning'`;
+  const spec = mounts(1, 'idemrow', { required: false });
+  const key = `mounted-row-${Date.now()}`;
+  const first = await create(spec, key);
+  expect(first.status, await first.clone().text()).toBe(201);
+  const id = (await first.json() as any).id;
+  const [record] = await pg!`SELECT sandbox_id FROM sandbox_idempotency_keys WHERE org_id = ${ORG} AND key = ${key}`;
+  expect(record.sandbox_id).toBe(id);
+  const replay = await create(spec, key);
+  expect(replay.status, await replay.clone().text()).toBe(200);
+  expect((await replay.json() as any).id).toBe(id);
+  expect(await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.create'`).toHaveLength(1);
+  expect(await pg!`SELECT id FROM volume_mounts WHERE sandbox_id = ${id}`).toHaveLength(1);
+});
+
+
+// Count DELETE statements, not affected rows: a repeated lazy DELETE matches
+// zero rows and is otherwise invisible to assertions on the final state.
+dbTest('a mounted create consumes its in-flight admission with exactly one DELETE', async () => {
+  await pg!`UPDATE sandboxes SET state = 'running' WHERE org_id = ${ORG} AND state = 'provisioning'`;
+  const key = K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS;
+  const before = await pg!`SELECT value FROM app_config WHERE key = ${key}`;
+  await setConfig(key, true, 'mounted-admission-once.int');
+  await pg!`CREATE TABLE mounted_admission_delete_probe (n int)`;
+  await pg!`CREATE FUNCTION mounted_admission_delete_probe() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO mounted_admission_delete_probe VALUES (1); RETURN NULL; END $$`;
+  await pg!`CREATE TRIGGER mounted_admission_delete_probe AFTER DELETE ON sandbox_spawn_admissions
+    FOR EACH STATEMENT EXECUTE FUNCTION mounted_admission_delete_probe()`;
+  const admit = inflightGate.admitInflight;
+  let admissionId: string | null = null;
+  const spy = spyOn(inflightGate, 'admitInflight').mockImplementation(async (...args) => {
+    const result = await admit(...args);
+    expect(result.admitted).toBe(true);
+    if (result.admitted) {
+      expect(result.gated).toBe(true);
+      admissionId = result.id;
+      // Admission also prunes expired rows; count only the create transaction.
+      await pg!`TRUNCATE mounted_admission_delete_probe`;
+      expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE id = ${result.id}`).toHaveLength(1);
+    }
+    return result;
+  });
+  try {
+    const res = await create(mounts(1, 'admission-once'), `admission-once-${Date.now()}`);
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(admissionId).not.toBeNull();
+    const id = (await res.json() as any).id;
+    expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE id = ${admissionId}`).toHaveLength(0);
+    expect(await pg!`SELECT n FROM mounted_admission_delete_probe`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM volume_mounts WHERE sandbox_id = ${id}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.create'`).toHaveLength(1);
+  } finally {
+    spy.mockRestore();
+    await pg!`DROP TRIGGER mounted_admission_delete_probe ON sandbox_spawn_admissions`;
+    await pg!`DROP FUNCTION mounted_admission_delete_probe()`;
+    await pg!`DROP TABLE mounted_admission_delete_probe`;
+    if (before.length) await setConfig(key, before[0]!.value, 'mounted-admission-once.int');
+    else { await pg!`DELETE FROM app_config WHERE key = ${key}`; }
+  }
 });

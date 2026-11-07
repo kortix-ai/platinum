@@ -21,7 +21,7 @@ import {
   redeemPromotion, publicPromotionPreview, promoGuardsReady,
   PromotionUnavailableError, PromotionRefusedError,
 } from './promotions';
-import { expireRedemption, expireDuePromotions } from './promotionExpiry';
+import { expireRedemption, expireDuePromotions, warnExpiringPromotions } from './promotionExpiry';
 import { useCredits, applyCreditAdjustment } from './credits';
 import { inferencePaidFor, _resetInferencePaidCache } from './inferencePaid';
 import { K, setConfig, resetConfig } from './config';
@@ -155,6 +155,39 @@ dbTest('the public preview answers only for a public code, and never names the c
   expect(Object.keys(p!).sort()).toEqual(['code', 'credit_ttl_seconds', 'credit_usd', 'ends_at', 'starts_at', 'status']);
   expect(await publicPromotionPreview(priv)).toBeNull();
   expect(await publicPromotionPreview(code('NONE'))).toBeNull();
+});
+
+dbTest('the day-before mail goes out once, and only for long-lived credit with money left', async () => {
+  const c = code('WN'); await promo({ code: c, ttlS: 7 * 86_400, isPublic: true });
+  const claim = async (label: string) => {
+    const o = await org(); await redeemPromotion({ code: c, orgId: o, actorUserId: await user(mail(label)) });
+    return o;
+  };
+  const warnedAt = async (o: string) =>
+    (await pg!`SELECT expiry_warned_at FROM billing_promotion_redemptions WHERE org_id = ${o}`)[0]?.expiry_warned_at ?? null;
+  const set = (o: string, redeemedDaysAgo: number, endsInHours: number) => pg!`
+    UPDATE billing_promotion_redemptions
+       SET redeemed_at = now() - ${redeemedDaysAgo} * interval '1 day', expires_at = now() + ${endsInHours} * interval '1 hour'
+     WHERE org_id = ${o}`;
+
+  const due = await claim('wdue');       await set(due, 6, 12);
+  const spent = await claim('wspent');   await set(spent, 6, 12);
+  await useCredits({ orgId: spent, amountMicros: 100 * USD, idempotencyKey: `test-usage:${spent}:1` });
+  const notYet = await claim('wlater');  await set(notYet, 3, 72);
+  const short = await claim('wshort');   await set(short, 1, 12);
+  const over = await claim('wover');     await set(over, 7, -1);
+
+  const first = await warnExpiringPromotions({ limit: 200 });
+  expect(first.warned).toBe(1);
+  expect(await warnedAt(due)).not.toBeNull();
+  expect(await warnedAt(spent)).not.toBeNull();   // claimed, so it is never looked at again, and no mail: nothing is left
+  expect(await warnedAt(notYet)).toBeNull();
+  expect(await warnedAt(short)).toBeNull();
+  expect(await warnedAt(over)).toBeNull();
+
+  expect((await warnExpiringPromotions({ limit: 200 })).warned).toBe(0);
+  await pg!`UPDATE billing_promotion_redemptions SET expires_at = now() + interval '1 hour' WHERE org_id = ${notYet}`;
+  expect((await warnExpiringPromotions({ limit: 200 })).warned).toBe(1);
 });
 
 dbTest('expiry takes back exactly the unspent promo, never cash, and only once', async () => {

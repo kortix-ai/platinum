@@ -1193,9 +1193,23 @@ export async function hostExtendMerge(hostId: string, commandId: string, raw: un
  * The heartbeat's volUnflushed, cleaned for hosts.metadata: at most 256
  * entries of known fields, anything malformed dropped. Unflushed data lives
  * only on that host's disk, so this is what an operator reads before
- * draining or replacing it.
+ * draining or replacing it. `fenced`: the host fenced the mount (its I/O
+ * fails, its state lock held for minutes), so its sandbox has a dead disk
+ * whatever else the entry says; counted by the vol metrics and alert-cron.
+ * `fencedSince`: when this control plane first saw that generation fenced,
+ * carried over from `prev` (the host's stored list) while it stays fenced, so
+ * a fence that persists is told from one that lifts on its own.
  */
-export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>> {
+export function volUnflushedList(raw: unknown[], prev?: unknown, now: Date = new Date()): Array<Record<string, unknown>> {
+  const since = new Map<string, string>();
+  if (Array.isArray(prev)) {
+    for (const p of prev) {
+      const q = p as Record<string, unknown> | null;
+      if (q?.fenced === true && typeof q.fencedSince === 'string' && Number.isFinite(Date.parse(q.fencedSince))) {
+        since.set(`${q.mountId}/${q.generation}`, q.fencedSince);
+      }
+    }
+  }
   const out: Array<Record<string, unknown>> = [];
   for (const e of raw) {
     if (out.length >= 256) break;
@@ -1207,6 +1221,9 @@ export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>>
       mountId: r.mountId, generation: n(r.generation), sandboxId: typeof r.sandboxId === 'string' ? r.sandboxId.slice(0, 64) : null,
       dirtyBytes: n(r.dirtyBytes), pendingJobs: n(r.pendingJobs), closed: r.closed === true,
       error: typeof r.error === 'string' ? r.error.slice(0, 300) : null,
+      ...(r.fenced === true
+        ? { fenced: true, fencedSince: since.get(`${r.mountId}/${n(r.generation)}`) ?? now.toISOString() }
+        : {}),
     });
   }
   return out;

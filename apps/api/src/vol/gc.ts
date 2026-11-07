@@ -2407,6 +2407,9 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT count(*)::int FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL) AS volumes,
       (SELECT COALESCE(sum(jsonb_array_length(metadata->'volUnflushed')), 0)::int FROM hosts
         WHERE state <> 'gone' AND jsonb_typeof(metadata->'volUnflushed') = 'array') AS host_unflushed,
+      (SELECT count(*)::int FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'volUnflushed') = 'array' THEN h.metadata->'volUnflushed' ELSE '[]'::jsonb END) e
+        WHERE h.state <> 'gone' AND jsonb_typeof(h.metadata->'volUnflushed') = 'array'
+          AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true') AS host_fenced,
       (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_commits WHERE meta_flushed = false) AS meta_oldest_s,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
@@ -2425,6 +2428,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_mounts_unflushed_oldest_age_s', 'Age of the oldest unflushed mount; its data is lost if that host dies', Number(r?.unflushed_oldest_s ?? 0)),
     ...g('aec_vol_mounts_dirty_commit_age_s', 'Oldest time since the last commit of a dirty read/write mount (commit lag)', Number(r?.dirty_commit_age_s ?? 0)),
     ...g('aec_vol_host_unflushed_generations', 'Mount generations the hosts themselves report as holding data not yet on their volume', Number(r?.host_unflushed ?? 0)),
+    ...g('aec_vol_host_fenced_mounts', 'Mounts their host fenced for a state lock held for minutes: their I/O fails until the fence lifts or the daemon is handed off', Number(r?.host_fenced ?? 0)),
     ...g('aec_vol_overlay_bytes', 'Bytes in read/write mount overlays across hosts (grows while S3 is unreachable)', Number(r?.overlay_bytes ?? 0)),
     ...g('aec_vol_merge_backlog', 'Merge jobs pending or running', Number(r?.merge_backlog ?? 0)),
     ...g('aec_vol_merge_oldest_age_s', 'Age of the oldest merge job not yet merged', Number(r?.merge_oldest_s ?? 0)),

@@ -327,3 +327,50 @@ func TestWedgeLiftsOnceTheStateLockIsFree(t *testing.T) {
 		t.Fatalf("the fence's error stayed: %s", *e)
 	}
 }
+
+// A fenced mount that closes does not stay fenced: Close lifts the fence once
+// it has the state lock (its device is stopped by then), and a mount fenced
+// while already closed lifts once the lock is free, as an open one does.
+// Left on, a kept view was listed as fenced for as long as it was held.
+func TestClosedMountDropsItsFence(t *testing.T) {
+	prev := wedgePoll
+	wedgePoll = 10 * time.Millisecond
+	t.Cleanup(func() { wedgePoll = prev })
+
+	m := newTestMount(t, 4*BlockSize)
+	m.stMu.Lock()
+	if !m.Wedge("held its state lock for 5m0s") {
+		m.stMu.Unlock()
+		t.Fatal("not fenced")
+	}
+	// Close marks the mount closed before it takes the state lock.
+	m.closed.Store(true)
+	time.Sleep(50 * time.Millisecond)
+	m.stMu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for m.wedged.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("a closed mount kept its fence after its state lock was freed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if e := m.lastErr.Load(); e != nil {
+		t.Fatalf("the fence's error stayed: %s", *e)
+	}
+
+	// Close's own lift, before the watcher comes round.
+	wedgePoll = time.Hour
+	c := newTestMount(t, 4*BlockSize)
+	if !c.Wedge("held its state lock for 5m0s") {
+		t.Fatal("not fenced")
+	}
+	c.closed.Store(true)
+	c.stMu.Lock()
+	c.markClosedLocked()
+	c.stMu.Unlock()
+	c.unwedgeClosed()
+	st, _, _ := c.stats(false)
+	if st.Wedged || st.LastError != "" {
+		t.Fatalf("a closed mount's stats still fenced: wedged=%v err=%q", st.Wedged, st.LastError)
+	}
+}
