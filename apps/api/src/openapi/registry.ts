@@ -754,7 +754,7 @@ export const COMPONENTS: Record<string, JSON> = {
           type: 'object',
           properties: {
             logical_bytes: { type: 'integer' }, free_bytes: { type: 'integer', description: 'size_bytes - logical_bytes; the filesystem keeps some of it for metadata.' },
-            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations.' },
+            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.' },
             file_count: { type: 'integer' },
           },
           required: ['logical_bytes', 'free_bytes', 'stored_bytes', 'file_count'],

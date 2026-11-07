@@ -4329,9 +4329,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (superseded) void deleteSupersededTarball(superseded);
     // A hot attach's completion is its mount's mounted report (the host
     // sends no other): the row is mounted before the attach waiting on this
-    // command re-reads it, or the caller is answered a pending mount.
-    const mountDone = origCmd?.op === 'volume.mount';
-    if (mountDone) await onVolCommandComplete(origCmd, body, null);
+    // command re-reads it, or the caller is answered a pending mount. A
+    // conversion's completion flips the volume's format the same way: an
+    // admin convert that waited on it read vol_format 1 before the flip.
+    const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert';
+    if (volFirst) await onVolCommandComplete(origCmd, body, null);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
@@ -4357,7 +4359,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // volume.* commands update their rows. After the commit, never blocking it.
     // A boot op's result may carry the guest's caps (template volume support);
     // a delete's, the mounts its host closed unflushed.
-    if (!mountDone && (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
+    if (!volFirst && (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
         || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true
         || Array.isArray((body.result as any)?.volUnflushed))) {
       void onVolCommandComplete(origCmd, body,

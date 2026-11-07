@@ -2060,7 +2060,7 @@ export interface components {
                 logical_bytes: number;
                 /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
                 free_bytes: number;
-                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. */
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. */
                 stored_bytes: number;
                 file_count: number;
             };

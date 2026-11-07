@@ -2738,7 +2738,7 @@
                   },
                   "stored_bytes": {
                     "type": "integer",
-                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations."
+                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion."
                   },
                   "file_count": {
                     "type": "integer"
