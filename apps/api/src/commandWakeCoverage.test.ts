@@ -89,6 +89,12 @@ describe('post-commit wake coverage', () => {
     const src = readFileSync(join(import.meta.dir, 'hostCommandPolicy.ts'), 'utf8');
     // The whole scheme rests on this one line.
     expect(src).toContain('if (!tx) wakeHost(');
-    expect(src).not.toMatch(/^\s*wakeHost\(args\.hostId\);\s*$/m);
+    // One bare wake is allowed: insertStartIfClaim's statement autocommits on
+    // db, never a caller's transaction, so its row is visible when it fires.
+    expect(src.match(/^\s*wakeHost\(args\.hostId\);\s*$/gm) ?? []).toHaveLength(1);
+    const fenced = src.slice(src.indexOf('insertStartIfClaim: async'));
+    const beforeWake = fenced.slice(0, fenced.indexOf('wakeHost(args.hostId);'));
+    expect(beforeWake).toContain('await db.execute(sql`');
+    expect(beforeWake).not.toContain('tx.execute');
   });
 });
