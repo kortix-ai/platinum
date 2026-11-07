@@ -2022,6 +2022,12 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Prom
 }
 
 
+/** A snapshot belongs only to the successful create pass on this transaction. */
+export type CreateBootSnapshot = {
+  sandboxId: string; hostId: string; data: Awaited<ReturnType<typeof bootReads>>;
+  scratch: { sizeGb: number } | null;
+};
+
 /** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
 export const VOL_V_RESTORE_MOUNTS = 4;
 
@@ -2033,7 +2039,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   if (!boot) {
     // One narrow read: the overwhelming majority of sandboxes have no
     // mounts, and for them this is the only query (an index probe).
@@ -2049,7 +2055,10 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // its sub_path mounts, at the head and at the commit each mount served last
   // (subimagesOfSandbox): read per drive, one after another, they were a round
   // trip each inside every start and create of a box with folder drives.
-  const { rows, volV, modes, sbx: sbxRow, subimages } = await bootReads(ex, sandboxId, hostId);
+  if (createSnapshot && (op !== 'sandbox.create' || createSnapshot.sandboxId !== sandboxId || createSnapshot.hostId !== hostId)) {
+    throw new Error('boot snapshot does not belong to this create');
+  }
+  const { rows, volV, modes, sbx: sbxRow, subimages } = createSnapshot?.data ?? await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:

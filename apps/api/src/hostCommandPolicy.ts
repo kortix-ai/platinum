@@ -965,6 +965,7 @@ export interface EnqueueArgs {
   // sequential read on every create, inside the spawn transaction (which the
   // status page's create time includes, host_commands.created_at being its
   // start).
+  createBootSnapshot?: import('./vol/mounts').CreateBootSnapshot;
   replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
   // Told how long each read and the INSERT took (ms), so the create path can
   // break its enqueue down in [create-timing] (createPhaseClock charge()):
@@ -1260,7 +1261,9 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   // (cp-roundtrips create_mounts, prod 2026-11-03). Every failure there rolls
   // the whole spawn back, the move with it. Any other caller keeps the move
   // after the reads that can refuse the command.
-  const scratchEarly = scratchWanted && tx && args.replayKnown ? scratchMove() : null;
+  const scratchEarly = scratchWanted && tx && args.replayKnown
+    ? args.createBootSnapshot ? Promise.resolve(args.createBootSnapshot.scratch) : scratchMove()
+    : null;
   scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
@@ -1281,7 +1284,7 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true));
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined));
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
   }

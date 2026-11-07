@@ -5248,6 +5248,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // this first boot: the host copies that sandbox's file when it
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
+        createBootSnapshot: tm.bootSnapshot,
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
           hasVolMounts: tm.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
         // Breaks the enqueue's wait (below, before 'writes') into its reads.

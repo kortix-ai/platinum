@@ -133,3 +133,116 @@ dbTest('a sole root/exclusive mount succeeds and retains its own newly inserted 
     expect(await count(s)).toBe(1);
   }
 });
+
+// The create snapshot is a transaction-local value, not a cache. It travels
+// behind queued checks while their replies are still held, and is read once.
+dbTest('create captures its boot snapshot behind writer checks and reuses it at enqueue', async () => {
+  const { enqueueHostCommand } = await import('../hostCommandPolicy');
+  const s = await box(), p = await mount();
+  let reads = 0, scratchReads = 0, checksSent = false, release!: () => void, snapshotSent!: () => void;
+  const heldReply = new Promise<void>((r) => { release = r; });
+  const dispatched = new Promise<void>((r) => { snapshotSent = r; });
+  try {
+    await db.transaction(async (tx) => {
+      const wrapped = new Proxy(tx, { get(target, prop, receiver) {
+        if (prop !== 'execute') return Reflect.get(target, prop, receiver);
+        return (query: any) => {
+          const text = (tx as any).dialect.sqlToQuery(query).sql;
+          const result = tx.execute(query);
+          if (text.includes('SELECT deleted_at FROM volumes')) {
+            checksSent = true;
+            return Promise.resolve(result).then(async (rows) => { await heldReply; return rows; });
+          }
+          if (text.includes('UPDATE sandbox_scratch_disks')) { expect(checksSent).toBe(true); scratchReads++; }
+          if (text.includes('AS mounts,')) {
+            expect(checksSent).toBe(true); reads++; snapshotSent();
+          }
+          return result;
+        };
+      }});
+      const pending = writeCreateMounts(wrapped, s, org, host, [p], tpl, [], false);
+      try {
+        await Promise.race([dispatched, Bun.sleep(2000).then(() => { throw new Error('snapshot not dispatched beside held check reply'); })]);
+        expect(scratchReads).toBe(1);
+      } finally { release(); await pending.catch(() => {}); }
+      const result = await pending;
+      expect(result.bootSnapshot?.data.rows.map((m) => m.mountPath)).toEqual(['/work']);
+      expect(result.bootSnapshot?.data.rows[0]?.createdAt).toBeInstanceOf(Date);
+      await enqueueHostCommand({ hostId: host, sandboxId: s, op: 'sandbox.create', payload: {},
+        createBootSnapshot: result.bootSnapshot,
+        replayKnown: { metadata: {}, hasLiveSecrets: false, hasVolMounts: true, secretPolicyV: 0 },
+      }, wrapped);
+      expect(reads).toBe(1); expect(scratchReads).toBe(1);
+    });
+    const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${s}`;
+    expect(cmd!.payload.volMounts.map((m: any) => m.mountPath)).toEqual(['/work']);
+  } finally { release(); await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`; }
+});
+
+dbTest('a boot snapshot failure rolls back its rows and the connection remains reusable', async () => {
+  for (const failedSql of ['AS mounts,', 'UPDATE sandbox_scratch_disks']) {
+  const s = await box(), p = await mount();
+  const err = await errorOf(db.transaction(async (tx) => {
+    const wrapped = new Proxy(tx, { get(target, prop, receiver) {
+      if (prop !== 'execute') return Reflect.get(target, prop, receiver);
+      return (query: any) => tx.execute((tx as any).dialect.sqlToQuery(query).sql.includes(failedSql) ? sql`SELECT 1 / 0` : query);
+    }});
+    await writeCreateMounts(wrapped, s, org, host, [p], tpl, [], false);
+  }));
+  expect(err?.code).toBe('22012'); expect(await count(s)).toBe(0);
+  const ok = await db.transaction((tx) => writeCreateMounts(tx, s, org, host, [p], tpl, [], false));
+  expect(ok.bootSnapshot?.data.rows).toHaveLength(1);
+  }
+});
+
+dbTest('only the successful optional pass publishes its snapshot, with held rows', async () => {
+  const s = await box(), p = { ...await mount('/a'), optional: true }, h = held(await mount('/held'));
+  const r = await db.transaction((tx) => writeCreateMounts(tx, s, org, host, [p], tpl, [h], false));
+  expect(r.bootSnapshot?.data.rows.map((m) => m.mountPath)).toEqual(['/a', '/held']);
+  expect(r.bootSnapshot?.data.rows.find((m) => m.mountPath === '/held')?.retryAt).toBeInstanceOf(Date);
+  const { volMountsForCommand } = await import('./mounts');
+  await expect(volMountsForCommand(db, 'wrong_box', host, 'sandbox.create', true, r.bootSnapshot)).rejects.toThrow('does not belong');
+  await expect(volMountsForCommand(db, s, host, 'sandbox.start', true, r.bootSnapshot)).rejects.toThrow('does not belong');
+});
+
+dbTest('root, exclusive and ownership-changing sets keep the later enqueue snapshot', async () => {
+  for (const mode of ['root', 'exclusive', 'ownership', 'unknown']) {
+    const s = await box(), p = await mount(mode === 'root' ? '/' : '/work');
+    if (mode === 'exclusive') p.exclusive = true;
+    if (mode === 'ownership') p.vol.deleteWithSandbox = true;
+    if (mode === 'unknown') delete (p.vol as any).deleteWithSandbox;
+    const r = await db.transaction((tx) => writeCreateMounts(tx, s, org, host, [p], tpl, [], false));
+    expect(r.bootSnapshot).toBeUndefined();
+  }
+});
+
+dbTest('a writer refusal wins over a queued snapshot SQL failure and drains its scope', async () => {
+  const s = await box(), p = await mount();
+  await pg`UPDATE volumes SET deleted_at = now() WHERE id = ${p.vol.id}`;
+  const err = await errorOf(db.transaction(async (tx) => {
+    const wrapped = new Proxy(tx, { get(target, prop, receiver) {
+      if (prop !== 'execute') return Reflect.get(target, prop, receiver);
+      return (query: any) => tx.execute((tx as any).dialect.sqlToQuery(query).sql.includes('AS mounts,') ? sql`SELECT 1 / 0` : query);
+    }});
+    await writeCreateMounts(wrapped, s, org, host, [p], tpl, [], false);
+  }));
+  expect(err?.code).toBe('volume_not_found'); expect(await count(s)).toBe(0);
+  await pg`UPDATE volumes SET deleted_at = NULL WHERE id = ${p.vol.id}`;
+  await db.transaction((tx) => writeCreateMounts(tx, s, org, host, [p], tpl, [], false));
+  expect(await count(s)).toBe(1);
+});
+
+dbTest('optional lock timeout discards its snapshot before recovery adds held rows', async () => {
+  const s = await box(), good = await mount('/good'), blocked = { ...await mount('/blocked'), optional: true };
+  const blocker = await pg.reserve();
+  try {
+    await blocker`BEGIN`;
+    await blocker`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${blocked.vol.id}`}))`;
+    const r = await db.transaction((tx) => writeCreateMounts(tx, s, org, host, [good, blocked], tpl, [], false));
+    expect(r.bootSnapshot).toBeUndefined();
+    expect(r.prepared.map((p) => p.mountPath)).toEqual(['/good']);
+    expect(r.held.map((h) => h.spec.mountPath)).toContain('/blocked');
+    const rows = await pg`SELECT mount_path, retry_at FROM volume_mounts WHERE sandbox_id = ${s} ORDER BY mount_path`;
+    expect(rows).toHaveLength(2); expect(rows[0]!.retry_at).not.toBeNull();
+  } finally { await blocker`ROLLBACK`; blocker.release(); }
+});
