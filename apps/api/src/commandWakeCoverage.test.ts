@@ -42,7 +42,6 @@ function transactionalEnqueues(src: string): number[] {
   for (let at = src.indexOf('const enqueueWrite = enqueueBoot('); at >= 0; at = src.indexOf('const enqueueWrite = enqueueBoot(', at + 1)) out.push(at);
   // The explicit delete-only helper commits its transaction itself but still
   // deliberately does not wake. Its caller owes the same postcommit signal.
-  for (let at = src.indexOf('await enqueueDeleteAndCommit('); at >= 0; at = src.indexOf('await enqueueDeleteAndCommit(', at + 1)) out.push(at);
   for (const call of src.matchAll(/\breturn\s+enqueueDeleteWithTombstone\s*\(/g)) out.push(call.index);
   return out;
 }

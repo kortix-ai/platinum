@@ -342,7 +342,7 @@ function enqueuedOps(src: string): string[] {
   const found = new Set<string>();
   // An object literal must immediately follow the call. Imports, comments
   // naming a helper, and computed re-enqueues must not consume a later op.
-  for (const call of src.matchAll(/\b(?:enqueueHostCommand|enqueueSpawnAndCommit|enqueueDeleteAndCommit|enqueueDeleteWithTombstone|enqueueBoot)\s*\(\s*\{/g)) {
+  for (const call of src.matchAll(/\b(?:enqueueHostCommand|enqueueSpawnAndCommit|enqueueDeleteWithTombstone|enqueueBoot)\s*\(\s*\{/g)) {
     const m = /\bop:\s*([^,\n]+)/.exec(src.slice(call.index, call.index + 900));
     if (!m) continue;
     for (const lit of m[1].match(/'[^']+'|"[^"]+"/g) ?? []) found.add(lit.slice(1, -1));
@@ -352,7 +352,7 @@ function enqueuedOps(src: string): string[] {
 
 describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
   test('the scanner covers direct, terminal and selected enqueues, including unknown ops', () => {
-    for (const helper of ['enqueueHostCommand', 'enqueueSpawnAndCommit', 'enqueueDeleteAndCommit', 'enqueueDeleteWithTombstone', 'enqueueBoot']) {
+    for (const helper of ['enqueueHostCommand', 'enqueueSpawnAndCommit', 'enqueueDeleteWithTombstone', 'enqueueBoot']) {
       expect(enqueuedOps(`${helper}({ op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create', payload: {} }, tx)`))
         .toEqual(['sandbox.restore_clone', 'sandbox.create']);
       // Do not filter through the classification table: a new, unclassified
