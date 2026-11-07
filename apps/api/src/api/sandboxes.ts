@@ -4660,7 +4660,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // The placed host's row and the name-collision check are independent, so
       // they go out together on the transaction's connection (pipelined): one
       // round-trip latency instead of two, inside the per-org spawn lock.
-      const placedReads = (hostId: string) => Promise.all([
+      const placedReads = async (hostId: string) => {
+        const reads = await Promise.allSettled([
         tx.select({
           region: hosts.region,
           // Create consumes only policy support and warm-snapshot presence.
@@ -4679,10 +4680,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               sqlExpr`deleted_at IS NULL`,
             )).limit(1)
           : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
-      ]);
+        ]);
+        // A name failure must not release the transaction while its host-facts
+        // reply is still pending (or vice versa). Keep host-before-name errors.
+        if (reads[0].status === 'rejected') throw reads[0].reason;
+        if (reads[1].status === 'rejected') throw reads[1].reason;
+        return [reads[0].value, reads[1].value] as const;
+      };
       // An already reserved host is known before the keyed lookup. With no
-      // spawn lock or name check, BOTH placement reads can ride behind that
-      // lookup: moving only the CID probe leaves the host-facts reply barrier.
+      // spawn lock, CID, host facts and the optional name precheck can ride
+      // behind that lookup as ordered statements. The partial unique index
+      // still arbitrates concurrent names, just as on the late-read path.
       // Results belong to this attempt, never a cached host capability claim.
       let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
       try {
@@ -4746,7 +4754,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // inOrder hands it to postgres-js synchronously, unlike a lazy
           // builder's .then(), so the original lookup stays first on the wire.
           let keyRead: PromiseLike<any> = keyQuery;
-          if (early && skipSpawnLock && !body.name) {
+          if (early && skipSpawnLock) {
             [keyRead] = inOrder(tx, [keyQuery]);
             earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
             // Says in [create-timing] that this create took this path: a keyed
