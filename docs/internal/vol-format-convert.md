@@ -56,10 +56,10 @@ the sha of its bytes whichever way it is stored. So converting never touches a c
 
 ## Root disks
 
-A new root disk takes the org's format for a new volume, at most 2, while the L2 and fast ack
-are on (vol/rootVolume.ts `rootVolumeFormat`); with either off, or with no host that reads
-chunked blocks, it is format 1. Forks inherit the source's format (vol/service.ts `forkVolume`),
-and a root disk that exists keeps its format. A format 2 root keeps the fast ack and the RPO of a
+Every new volume is format 2 (vol/service.ts `NEW_VOLUME_FORMAT`): data volumes, temporary
+ones, root disks and forks, whatever the flags, the org's override or the source's format. A
+fork of a format 1 volume is format 2 from its first commit, its head sharing the source's whole
+blocks as a flipped volume does. A volume that exists keeps its format until it is converted. A format 2 root keeps the fast ack and the RPO of a
 format 1 root, and its host saves it when its file index cannot be built (vold `softIndexOK`).
 Existing format 1 roots are refused here unless `allow_root`: the flip needs the box stopped, and
 converting one is a decision of its own.
