@@ -150,6 +150,17 @@ export function warmSnapshotPath(env: Record<string, string | undefined> = proce
   return dir ? `${dir.replace(/\/+$/, '')}/db-warm.json` : null;
 }
 
+// A pinned statement stays eligible on its long-run rank, not its rate: the
+// driver (connection.js warmList) warms it while its rank is at least
+// warm.pin_min_rank. Kortix's mounted creates ran about 0.5 a minute on
+// 2026-11-07, under min_score's 1 a minute, so the volume_mounts insert and the
+// lock_timeout set (ranks 373-378 of 388, both pinned) were cold on every
+// recycled connection: wm_insert p50 222 ms on prod against 29 warm on the lane.
+// The snapshot and the seed must keep them too, or a swap drops them.
+function eligible(warm: any, score: number, rank: number, pin: boolean): boolean {
+  return score >= warm.min_score || (pin && Number.isFinite(warm.pin_min_rank) && rank >= warm.pin_min_rank);
+}
+
 /** The statements a client remembers whose score is still warm-eligible, highest score first. */
 export function warmEntries(client: { options?: any }, now = performance.now()): WarmEntry[] {
   const warm = client?.options?.warm;
@@ -158,7 +169,7 @@ export function warmEntries(client: { options?: any }, now = performance.now()):
   for (const e of warm.seen.values()) {
     const score = e.n * Math.pow(0.5, (now - e.at) / warm.half_life_ms);
     const rank = (e.rank || e.n) * Math.pow(0.5, (now - e.at) / warm.rank_half_life_ms);
-    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true, pin: e.pin === true });
+    if (eligible(warm, score, rank, e.pin === true)) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true, pin: e.pin === true });
   }
   return out.sort((a, b) => b.score - a.score);
 }
@@ -185,7 +196,7 @@ export function seedWarm(client: { options?: any }, entries: unknown[], ageMs = 
   const rankDecay = Math.pow(0.5, Math.max(0, ageMs) / warm.rank_half_life_ms);
   const ok = entries.filter(wellFormed)
     .map((e) => ({ ...e, score: e.score * decay, rank: (Number.isFinite(e.rank) && e.rank! > 0 ? e.rank! * rankDecay : e.score * decay) }))
-    .filter((e) => e.score >= warm.min_score)
+    .filter((e) => eligible(warm, e.score, e.rank, e.pin === true))
     .sort((a, b) => a.score - b.score);
   let added = 0;
   for (const e of ok) {

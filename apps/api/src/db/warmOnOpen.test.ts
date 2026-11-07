@@ -123,6 +123,19 @@ test('a pin survives a swap', () => {
   expect(warmEntries(c).find((e) => e.string === pinned.string)!.pin).toBe(true);
 });
 
+test('a pinned statement under the rate floor stays in the snapshot and the seed on its rank; an unpinned one does not', () => {
+  const c = fakeClient();
+  const warm = c.options.warm as { pin_min_rank?: number };
+  warm.pin_min_rank = 0.5;
+  const rare = c.options.warm.min_score / 4;   // about one use in the last minutes
+  const pinned = { ...entry('insert into m (id) values ($1)', rare, [25], true), rank: 3, pin: true };
+  const plain = { ...entry('select q from t where id = $1', rare), rank: 3 };
+  expect(seedWarm(c, [pinned, plain], 0)).toBe(1);
+  expect(warmEntries(c).map((e) => e.string)).toEqual([pinned.string]);
+  delete warm.pin_min_rank;                       // an old driver build: the rate floor alone, as before
+  expect(warmEntries(c)).toEqual([]);
+});
+
 test('a statement the new process already ran keeps its own count', () => {
   const c = fakeClient();
   const mine = entry('select v from t where id = $1', 40);
