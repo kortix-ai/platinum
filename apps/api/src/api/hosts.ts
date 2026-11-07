@@ -3364,8 +3364,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && body.sandboxStateUpdate?.state === 'stopped'
       && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
     // A boot's mounted reports, carried by its completion (host vol_carry.go)
-    // instead of sent one round trip each before it.
+    // instead of sent one round trip each before it. The answer says they
+    // were handled (applied, or rightly left alone): a host that does not
+    // hear it sends them on their own, as an older control plane needs.
     const carried = carriedMountReports(origCmd?.op, body);
+    const carryAck = carried.length ? { volMountedHandled: true } : {};
     if (origCmd?.finishedAt && !lateStop) {
       // A delete the CP timed out still closed its mounts: the ones it left
       // unflushed are draining, and their rows must say so before a reaper
@@ -3374,10 +3377,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await markUnflushedOnDelete(hostId, origCmd.sandboxId, (body.result as any).volUnflushed)
           .catch((e) => console.warn(`[commands] late ${origCmd.id} volUnflushed: ${e?.message ?? e}`));
       }
-      // Sent on their own, they would have landed whatever became of the
-      // command; carried, they land with its late completion all the same.
-      if (carried.length) await applyCarriedMountReports(hostId, carried);
-      return c.json({ ok: true, duplicate: true });
+      // A resent completion of a boot that ran: its reports land now if the
+      // first copy's did not (only on rows still pending). A command the
+      // control plane already failed (reaped) gets none: its mounts were
+      // parked, and a mounted report would bring them back.
+      if (carried.length && origCmd.status === 'done') await applyCarriedMountReports(hostId, carried);
+      return c.json({ ok: true, duplicate: true, ...carryAck });
     }
     if (lateStop) {
       console.warn(`[commands] late completion for finalized ${origCmd!.op} ${origCmd!.id} (${origCmd!.status} at ` +
@@ -3479,10 +3484,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         body.sandboxStateUpdate = undefined;
       }
     }
-    // The carried reports go out now, beside the finalize below (they touch
-    // only their own mount rows), and are awaited before anyone waiting on
-    // this boot is woken. A state update refused above carries none.
-    const carriedApplied = carried.length && body.sandboxStateUpdate ? applyCarriedMountReports(hostId, carried) : null;
+    // The carried reports land before the finalize below commits the boot's
+    // running state, as a report sent first did: no reader, on this process
+    // or another, sees the sandbox running with its mounts still pending. A
+    // state update refused above carries none.
+    if (carried.length && body.sandboxStateUpdate) await applyCarriedMountReports(hostId, carried);
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
@@ -3665,7 +3671,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A concurrent completion may have finalized or already rotated the old
       // id after our initial read. Acknowledge that stale report without waking
       // the host or moving an owner fence a second time.
-      if (!rotated && !staleSnapshotStartCompletion && !restoreFallbackDeclined) return c.json({ ok: true, duplicate: true });
+      if (!rotated && !staleSnapshotStartCompletion && !restoreFallbackDeclined) return c.json({ ok: true, duplicate: true, ...carryAck });
       if (!rotated && restoreFallbackDeclined) {
         console.warn(`[hosts] declined cold-boot fallback for ${body.commandId} (${origCmd!.sandboxId}): sandbox deleted or no longer provisioning here`);
       } else if (!rotated) {
@@ -4333,7 +4339,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         webhookSbxRow = { orgId: appliedState[0].orgId };
       }
     });
-    if (duplicateRace) return c.json({ ok: true, duplicate: true });
+    if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });
     // (Assigned inside the transaction callback, which narrowing cannot see.)
     const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
     if (superseded) void deleteSupersededTarball(superseded);
@@ -4344,7 +4350,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // admin convert that waited on it read vol_format 1 before the flip.
     const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert';
     if (volFirst) await onVolCommandComplete(origCmd, body, null);
-    if (carriedApplied) await carriedApplied;
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
@@ -4881,7 +4886,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    return c.json({ ok: true });
+    return c.json({ ok: true, ...carryAck });
   })
 
   // Incremental BUILD-LOG STREAM (2026-07-22). The host-agent POSTs build output

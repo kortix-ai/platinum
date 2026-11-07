@@ -1211,13 +1211,15 @@ export function carriedMountReports(op: string | undefined, body: { status: stri
 
 /**
  * Applies carried mounted reports as hostReportMount would have, all at once
- * (each touches only its own row). The completion awaits this before it wakes
- * the boot's waiters, so a create or start answers with its mounts mounted.
+ * (each touches only its own row), but only to rows still pending: a carried
+ * report can arrive late (a completion resent for up to 30 minutes), and a
+ * row a stop or a reaper parked since must stay parked. The completion awaits
+ * this before it commits the boot's running state.
  */
 export async function applyCarriedMountReports(hostId: string, reports: CarriedMountReport[]): Promise<void> {
   await Promise.all(reports.map(async ({ mountId, ...r }) => {
     try {
-      await reportMount(hostId, mountId, r);
+      await reportMount(hostId, mountId, r, { onlyPending: true });
     } catch (e: any) {
       console.warn(`[vol] carried mounted report of ${mountId} on ${hostId}: ${e?.message ?? e}`);
     }

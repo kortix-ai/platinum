@@ -2852,8 +2852,7 @@ func handle(ctx context.Context, c hostCommand) {
 		stateUpdate map[string]any
 		// Set by a boot that carries its mounted volume reports in this
 		// completion (vol_carry.go); taken after the switch.
-		volCarryTake    func() []volCarriedReport
-		volCarrySandbox string
+		volCarryTake func() volCarriedSet
 	)
 	switch c.Op {
 	case "sandbox.create":
@@ -2910,9 +2909,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Scratch *scratchSpec `json:"scratch,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.VolReportsInDone && len(p.VolMounts) > 0 {
-			volCarryTake, volCarrySandbox = volCarryReports(p.SandboxID), p.SandboxID
-		}
 		// A redelivered create (agent restart, or past inflightCmds' grace)
 		// for a sandbox already running here reports it, and builds nothing
 		// over it: see create_admit.go.
@@ -2925,6 +2921,11 @@ func handle(ctx context.Context, c hostCommand) {
 		if admission.verdict == createRefused {
 			errMsg = "sandbox.create refused: " + admission.reason
 			break
+		}
+		// Armed only for a create that goes on: a redelivered or refused one
+		// reports nothing of its own.
+		if p.VolReportsInDone && len(p.VolMounts) > 0 {
+			volCarryTake = volCarryReports(p.SandboxID)
 		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -4812,7 +4813,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if p.VolReportsInDone {
-			volCarryTake, volCarrySandbox = volCarryReports(p.SandboxID), p.SandboxID
+			volCarryTake = volCarryReports(p.SandboxID)
 		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
@@ -5488,8 +5489,9 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg = "unknown op: " + c.Op
 	}
 	// A boot's mounted volume reports, carried by this completion (vol_carry.go).
+	var volCarriedOut *volCarriedSet
 	if volCarryTake != nil {
-		result = volCarryResult(volCarrySandbox, result, errMsg == "" && stateUpdate["state"] == "running", volCarryTake)
+		result, volCarriedOut = volCarryResult(volCarryTake(), result, errMsg == "" && stateUpdate["state"] == "running")
 	}
 
 	status := "done"
@@ -5577,8 +5579,13 @@ func handle(ctx context.Context, c hostCommand) {
 	// thinking the command is still executing → visibility-timeout failure +
 	// reconciler reaping a VM that's actually FINE. The complete endpoint is
 	// idempotent (first-write-wins), so retrying is safe.
+	// volMountedHandled: the control plane applied the mounted reports this
+	// completion carries (vol_carry.go); an older one does not say so.
+	var ack struct {
+		VolMountedHandled bool `json:"volMountedHandled"`
+	}
 	post := func() error {
-		return postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
+		return postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, &ack)
 	}
 	// Once the CP has the new state, a cell's peers learn it on this host's
 	// next beat: ask for that beat now (beatEarlyForCell). A no-op for every
@@ -5602,6 +5609,7 @@ func handle(ctx context.Context, c hostCommand) {
 	}
 	if cerr == nil {
 		delivered()
+		volCarryDelivered(volCarriedOut, ack.VolMountedHandled, true)
 	} else {
 		// The control plane is down for longer than the retries above (a
 		// restart): keep resending in the background. A completion that
@@ -5613,9 +5621,11 @@ func handle(ctx context.Context, c hostCommand) {
 		go func() {
 			if err := redeliverCompletion(post, completeRedeliverFor, time.Sleep); err != nil {
 				log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, err)
+				volCarryDelivered(volCarriedOut, false, false)
 			} else {
 				log.Printf("[host-agent] complete delivered late cmd=%s op=%s", c.ID, c.Op)
 				delivered()
+				volCarryDelivered(volCarriedOut, ack.VolMountedHandled, false)
 			}
 		}()
 	}

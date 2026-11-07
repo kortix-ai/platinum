@@ -90,12 +90,19 @@ for (const op of ['sandbox.start', 'sandbox.create'] as const) {
   dbTest(`a ${op} that ends running answers once its carried mounted reports have landed`, async () => {
     const { sbx, mountId, cmdId } = await booting(op);
     const t0 = performance.now();
-    const res = await post(`/internal/hosts/${HOST}/commands/complete`, {
+    const pending = post(`/internal/hosts/${HOST}/commands/complete`, {
       commandId: cmdId, status: 'done', errorMessage: '',
       result: { ok: true, volMounted: [mounted(mountId)] },
       sandboxStateUpdate: { sandboxId: sbx, state: 'running', internalIp: '10.42.0.9' },
     });
+    // Mid-way through the slow mounted write, another reader (another
+    // control plane process, say) must not see the box running yet.
+    await Bun.sleep(150);
+    const [mid] = await pg`SELECT state FROM sandboxes WHERE id = ${sbx}`;
+    expect(mid.state).not.toBe('running');
+    const res = await pending;
     expect(res.status).toBe(200);
+    expect(((await res.json()) as any).volMountedHandled).toBe(true);
     expect(performance.now() - t0).toBeGreaterThanOrEqual(290); // waited out the slow mounted write
     const [row] = await pg`SELECT state, device_id, serial, generation, mounted_commit_id FROM volume_mounts WHERE id = ${mountId}`;
     expect(row).toMatchObject({ state: 'mounted', device_id: 'vol-vm-g1', serial: 'pv-carried', generation: 1, mounted_commit_id: HEAD });
@@ -125,3 +132,30 @@ dbTest('only well-formed mounted reports of a running boot op are carried', () =
   expect(carriedMountReports('sandbox.start', { ...ok, status: 'failed' })).toEqual([]);
   expect(carriedMountReports('sandbox.start', { ...ok, result: { volMounted: [{ ...mounted('vm_b'), state: 'unmounted' }, { state: 'mounted' }, 'x'] } })).toEqual([]);
 });
+
+// A completion is resent for up to 30 minutes. A late copy must not bring
+// back a mount the control plane parked since (a stop), nor one of a boot it
+// already failed (the reaper).
+dbTest('a resent completion leaves a parked mount parked', async () => {
+  const { sbx, mountId, cmdId } = await booting('sandbox.start');
+  const body = { commandId: cmdId, status: 'done', errorMessage: '', result: { volMounted: [mounted(mountId)] },
+    sandboxStateUpdate: { sandboxId: sbx, state: 'running' } };
+  expect((await post(`/internal/hosts/${HOST}/commands/complete`, body)).status).toBe(200);
+  await pg`UPDATE volume_mounts SET state = 'parked', device_id = NULL WHERE id = ${mountId}`;
+  const res = await post(`/internal/hosts/${HOST}/commands/complete`, body);
+  expect(((await res.json()) as any)).toMatchObject({ duplicate: true, volMountedHandled: true });
+  const [row] = await pg`SELECT state, device_id FROM volume_mounts WHERE id = ${mountId}`;
+  expect(row).toMatchObject({ state: 'parked', device_id: null });
+}, 30_000);
+
+dbTest('a late completion of a reaped boot applies nothing', async () => {
+  const { sbx, mountId, cmdId } = await booting('sandbox.create');
+  await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${cmdId}`;
+  const res = await post(`/internal/hosts/${HOST}/commands/complete`, {
+    commandId: cmdId, status: 'done', errorMessage: '', result: { volMounted: [mounted(mountId)] },
+    sandboxStateUpdate: { sandboxId: sbx, state: 'running' },
+  });
+  expect(((await res.json()) as any)).toMatchObject({ duplicate: true, volMountedHandled: true });
+  const [row] = await pg`SELECT state, device_id FROM volume_mounts WHERE id = ${mountId}`;
+  expect(row).toMatchObject({ state: 'pending', device_id: null });
+}, 30_000);
