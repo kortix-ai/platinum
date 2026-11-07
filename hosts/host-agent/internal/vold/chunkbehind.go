@@ -273,12 +273,13 @@ var statDataDisk = func(dir string) (total, avail int64, err error) {
 	return int64(st.Blocks) * st.Bsize, int64(st.Bavail) * st.Bsize, nil
 }
 
-// behindUsed is the host's unsaved bytes and those commits admitted.
+// behindUsed is the host's unsaved bytes and those commits admitted, a
+// format 1 fast ack's included.
 func (d *Daemon) behindUsed() int64 {
 	s := &d.behindS
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.bytes + s.reserved
+	return s.bytes + s.reserved + d.faUnsaved.Load()
 }
 
 // behindReserve admits up to want blocks of a commit behind the ack: what
@@ -293,8 +294,8 @@ func (m *Mount) behindReserve(want int) (n int, release func()) {
 	linger := m.d.lingerBytes()
 	s := &m.d.behindS
 	s.mu.Lock()
-	host := s.bytes + s.reserved + max(m.d.stagedBytes.Load()-mine, 0) + linger
-	room := min(mountMax-m.behind.bytes.Load()-m.behind.reserved.Load(), hostMax-host)
+	host := s.bytes + s.reserved + m.d.faUnsaved.Load() + max(m.d.stagedBytes.Load()-mine, 0) + linger
+	room := min(mountMax-m.behind.bytes.Load()-m.behind.reserved.Load()-m.faUnsaved.Load(), hostMax-host)
 	n = int(max(min(room/BlockSize, int64(behindMaxBlocks), int64(want)), 0))
 	b := int64(n) * BlockSize
 	s.reserved += b

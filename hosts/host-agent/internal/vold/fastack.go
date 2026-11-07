@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -45,6 +46,16 @@ type fastAckSet struct {
 	mu    sync.Mutex
 	shas  []string
 	nodes []string
+	// limited: a format 1 commit's set, which takes no more blocks than
+	// the unsaved bounds admitted (room).
+	limited bool
+	room    atomic.Int64
+}
+
+// admit takes one block's room: false sends the block to S3 before the
+// ack instead.
+func (f *fastAckSet) admit() bool {
+	return !f.limited || f.room.Add(-1) >= 0
 }
 
 func (f *fastAckSet) add(sha, node string) {
@@ -90,6 +101,9 @@ var fastAckS3Delay = func() time.Duration {
 type faCommit struct {
 	org  string
 	left map[string]int
+	// m is the mount whose unsaved bytes they count in (nil after a
+	// restart: the host's only).
+	m *Mount
 }
 
 // fastAckMarker is the s3pending/c.<commitId> file.
@@ -224,28 +238,69 @@ func (d *Daemon) recordFastAck(commitID, org string, shas []string) (string, err
 	return key, nil
 }
 
-// trackFastAck queues the S3 PUTs of one recorded try (key) of commitID.
-func (d *Daemon) trackFastAck(key, commitID, org string, shas []string) {
-	c := &faCommit{org: org, left: map[string]int{}}
+// trackFastAck queues the S3 PUTs of one recorded try (key) of commitID,
+// and counts its blocks in the host's (and m's) unsaved bytes until each
+// one's PUT lands (fastDone). The PUTs wait in faBacklog, not in a sender
+// per commit: under a long S3 outage, s3Queue stays full.
+func (d *Daemon) trackFastAck(key, commitID, org string, shas []string, m *Mount) {
+	c := &faCommit{org: org, left: map[string]int{}, m: m}
 	for _, s := range shas {
 		c.left[s]++
 	}
+	b := int64(len(shas)) * BlockSize
+	d.faUnsaved.Add(b)
+	if m != nil {
+		m.faUnsaved.Add(b)
+	}
+	now := time.Now()
 	d.faMu.Lock()
 	if d.fa == nil {
 		d.fa = map[string]*faCommit{}
 	}
 	d.fa[key] = c
+	for _, s := range shas {
+		d.faBacklog = append(d.faBacklog, fastAckPut{org: org, sha: s, commit: commitID, key: key, at: now})
+	}
+	if d.faWake == nil {
+		d.faWake = make(chan struct{}, 1)
+	}
+	wake := d.faWake
 	d.faMu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+	if d.faFeedOn.CompareAndSwap(false, true) {
+		go d.feedFastAck(wake)
+	}
 	d.startFastAckPins()
-	go func() {
-		for _, s := range shas {
+}
+
+// feedFastAck moves the tracked PUTs from faBacklog into s3Queue, in order:
+// the one goroutine that waits on a full queue.
+func (d *Daemon) feedFastAck(wake chan struct{}) {
+	for {
+		d.faMu.Lock()
+		if len(d.faBacklog) == 0 {
+			d.faBacklog = nil
+			d.faMu.Unlock()
 			select {
-			case d.s3Queue <- fastAckPut{org: org, sha: s, commit: commitID, key: key, at: time.Now()}:
+			case <-wake:
+				continue
 			case <-d.ctx.Done():
 				return
 			}
 		}
-	}()
+		p := d.faBacklog[0]
+		d.faBacklog[0] = fastAckPut{}
+		d.faBacklog = d.faBacklog[1:]
+		d.faMu.Unlock()
+		select {
+		case d.s3Queue <- p:
+		case <-d.ctx.Done():
+			return
+		}
+	}
 }
 
 // startFastAckPins starts keepFastAckPinned once per daemon, with the
@@ -421,6 +476,10 @@ func (d *Daemon) fastDone(p fastAckPut) {
 	c := d.fa[p.key]
 	done := false
 	if c != nil {
+		d.faUnsaved.Add(-BlockSize)
+		if c.m != nil {
+			c.m.faUnsaved.Add(-BlockSize)
+		}
 		if c.left[p.sha]--; c.left[p.sha] <= 0 {
 			delete(c.left, p.sha)
 		}
@@ -510,7 +569,7 @@ func (d *Daemon) requeueFastAck() {
 				// No usable job: the blocks go whole, and the files with them.
 				d.dropBehindFiles(key)
 			}
-			d.trackFastAck(key, id, mk.Org, shas)
+			d.trackFastAck(key, id, mk.Org, shas, nil)
 			continue
 		}
 		org, sha, ok := strings.Cut(name, ".")

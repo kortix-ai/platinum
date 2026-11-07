@@ -215,6 +215,15 @@ type Daemon struct {
 	// blocks not yet reported (fastack.go).
 	faMu sync.Mutex
 	fa   map[string]*faCommit // by marker key
+	// faBacklog: fast-acked PUTs waiting for room in s3Queue, fed to it by
+	// one goroutine (feedFastAck), under faMu; faWake wakes it.
+	faBacklog []fastAckPut
+	faWake    chan struct{}
+	faFeedOn  atomic.Bool
+	// faUnsaved: the host's fast-acked format 1 bytes still waiting for S3,
+	// counted in the format 2 bounds (behindBounds): both are pinned on the
+	// same data disk.
+	faUnsaved atomic.Int64
 	// markerKeys are the marker keys in use in this process (markerKey):
 	// each try of a commit that records a marker gets its own.
 	markerMu   sync.Mutex

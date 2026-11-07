@@ -410,6 +410,9 @@ type Mount struct {
 	wb    mountWB
 	// behind: this mount's acknowledged, unsaved format 2 bytes (chunkbehind.go).
 	behind behindGate
+	// faUnsaved: this mount's fast-acked format 1 bytes still waiting for
+	// S3 (fastack.go), counted in the same bounds.
+	faUnsaved atomic.Int64
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.

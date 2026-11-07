@@ -216,8 +216,8 @@ func TestFastAckQueuedBlocksKeepTheirL2Pins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.trackFastAck(keyA, "vc_fa_qa", "org", shas[:3])
-	d.trackFastAck(keyB, "vc_fa_qb", "org", shas[3:])
+	d.trackFastAck(keyA, "vc_fa_qa", "org", shas[:3], nil)
+	d.trackFastAck(keyB, "vc_fa_qb", "org", shas[3:], nil)
 	// The node loses one block meanwhile: it is written to it again.
 	l2.mu.Lock()
 	delete(l2.m, regionalcache.VolKey("org", shas[4]))
@@ -330,7 +330,7 @@ func TestFastAckPutExtendsTheL2PinWhileItRetries(t *testing.T) {
 	}
 	go d.fastAckLoop()
 	go d.flushedLoop()
-	d.trackFastAck(key, "vc_fa_pin", "org", []string{sha})
+	d.trackFastAck(key, "vc_fa_pin", "org", []string{sha}, nil)
 	eventually(t, "the L2 pin extended while the PUT fails", func() bool {
 		u, ok := l2.pinned("org", sha)
 		return ok && time.Until(u) > 30*time.Minute

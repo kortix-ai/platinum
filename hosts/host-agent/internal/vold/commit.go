@@ -1972,6 +1972,23 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	keep := m.composeKeep(e, dirty, chunked)
 	var uploaded atomic.Int64
 	fa := &fastAckSet{}
+	if fastAck {
+		// A format 1 fast ack pins its blocks on L1 until their PUTs land:
+		// under the same unsaved bounds as a format 2 commit behind its ack
+		// (the data disk's free space included), or a long S3 outage fills
+		// the disk every mount of the host writes to. What does not fit is
+		// stored before the ack. Reserved until trackFastAck (deferred
+		// below, so it runs first) counts the blocks, or the try gave up.
+		room, unreserve := m.behindReserve(len(dirty))
+		defer unreserve()
+		fa.limited = true
+		fa.room.Store(int64(room))
+		if room < len(dirty) {
+			mountMax, hostMax := m.d.behindBounds()
+			log.Printf("[vold] %s commit %s: %d of %d dirty blocks may be fast-acked (unsaved: mount %d of %d MiB, host %d of %d MiB); the rest are stored before the ack",
+				m.key(), e.commitID, room, len(dirty), (m.behind.bytes.Load()+m.faUnsaved.Load())>>20, mountMax>>20, m.d.behindUsed()>>20, hostMax>>20)
+		}
+	}
 	indexSha := st.BaseRef.IndexSha
 	var logical, files int64
 	var wg sync.WaitGroup
@@ -2459,7 +2476,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			} else {
 				defer func() {
 					if submitSent {
-						m.d.trackFastAck(key, e.commitID, org, shas)
+						m.d.trackFastAck(key, e.commitID, org, shas, m)
 					} else {
 						m.d.abandonFastAck(key, org, shas)
 					}
@@ -3084,7 +3101,7 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 			return false, fmt.Errorf("block %d changed while frozen", blk)
 		}
 	}
-	if fastAck && fa != nil {
+	if fastAck && fa != nil && fa.admit() {
 		if node, ok := m.d.fastAckBlock(ctx, org, h, buf); ok {
 			fa.add(h, node)
 			return true, nil
