@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cas-zstd-decoder",
+  "pr": 3048,
+  "commit": "a5e36d0e010948c83ffdd5f846c5b95b6318cf70",
+  "claim": "CAS restores decompress up to 16 chunks at once instead of one per host: the same cold restore on a lane host fell from 6.1 s to 2.0 s.",
+  "metrics": [
+    {
+      "name": "prod: decode and verify per fetched chunk",
+      "unit": "ms",
+      "before": 44.9,
+      "n": 1040130,
+      "where": "prod",
+      "window": "2026-11-07T18:09Z/2026-11-07T18:37Z",
+      "source": "[resume-timing] tiers from 6 EU hosts, 225 cas_tiered restores; fastest 5% under 5 ms; s3_get flat at 50-55 ms from 5 to 64 fetches in flight"
+    },
+    {
+      "name": "lane: cold restore through CAS, about 2,700 chunks fetched",
+      "unit": "ms",
+      "before": 6100,
+      "after": 2012,
+      "n": 2,
+      "where": "lane",
+      "source": "giga startkind.resume.remote_decode, fetch_total p50 on 2026-11-07: 1 run before, 2 runs after with host-agent built from this commit, then restored"
+    },
+    {
+      "name": "lane: decode and verify per fetched chunk in that restore",
+      "unit": "ms",
+      "before": 106.7,
+      "after": 4.1,
+      "n": 2,
+      "where": "lane",
+      "source": "same runs, [resume-timing] tiers decode; memory_materialize 5,633 to about 1,590 ms; first command 6,645 and 5,820 ms to 2,083-2,463 ms"
+    },
+    {
+      "name": "lane: real chunks decoded per second at a fan-out of 64",
+      "unit": "chunks/s",
+      "before": 888,
+      "after": 13489,
+      "n": 6000,
+      "where": "lane",
+      "source": "throwaway test over 800 cached 1 MiB chunks on 62.210.216.178, EPYC 8324P, ratio 0.40; decode alone 1.31 ms, sha256 0.72 ms"
+    },
+    {
+      "name": "local: synthetic chunks decoded per second at a fan-out of 64",
+      "unit": "chunks/s",
+      "before": 3217,
+      "after": 8995,
+      "n": 3000,
+      "where": "local",
+      "source": "BenchmarkDecodeChunkFanout on an Apple M2"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/codec_parallel_test.go::TestDecodeChunkRunsInParallel",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./internal/cas/ -run TestDecodeChunkRunsInParallel -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "4 parallel decoders took 1.00 of the serial wall time"
+    },
+    {
+      "id": "verify/giga/checks_startkind.py::startkind.resume.remote_decode",
+      "kind": "giga",
+      "command": "python3 giga.py run --target lane --check startkind.resume.remote_decode --cost destructive --parallel 1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "106.7 ms per decoded chunk over 2726.5 chunks (over 10 ms)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "a5e36d0e010948c83ffdd5f846c5b95b6318cf70",
+      "result": "pass",
+      "detail": "23 of 23 required PR checks on this commit, including go (hosts/host-agent)",
+      "source": "PR checks on this commit"
+    },
+    {
+      "kind": "giga",
+      "commit": "a5e36d0e010948c83ffdd5f846c5b95b6318cf70",
+      "result": "pass",
+      "detail": "2 of 2 runs on both lane hosts with host-agent built from this commit; the same check failed once on 9a2a9a14f",
+      "source": "bench runs kk-decode-base and kk-decode-after-1, -2, /tmp/kk-ra-*.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the gain on a real prod restore",
+      "why": "It needs a prod host roll. Prod holds fetch slots 100 ms today against about 56 ms after, which predicts about 1.8 times the host rate; the lane gained 3 times on a quiet host. Read decode mean and MB/s per restore after the roll."
+    }
+  ],
+  "rollback": "Revert the PR and roll hosts: decodes go back to one at a time. No schema or config change."
+}
