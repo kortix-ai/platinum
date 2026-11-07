@@ -24,6 +24,7 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
+import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -5513,6 +5514,15 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       .finally(() => { setAddCardBusy(false); setCardPage(0); loadAccount(); loadCards(0); onCardsChanged?.(); });
   }, [api, canManage]);
 
+  // Claimed promo credit that has an end date still ahead.
+  const [promoEnds, setPromoEnds] = useState([]);
+  const loadPromoEnds = useCallback(() => {
+    api.get('/v1/billing/promotions/redemptions', { quiet: true })
+      .then(r => setPromoEnds(activePromoCredit(r?.redemptions)))
+      .catch(() => {});
+  }, [api]);
+  useEffect(() => { loadPromoEnds(); }, [loadPromoEnds]);
+
   // Redeem a promo code for one-time account credit. Uppercase + trim before
   // sending (the server's codes are case-insensitive-by-convention but stored
   // uppercase) — { quiet: true } suppresses useApi's generic toast so the
@@ -5526,6 +5536,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
       setPromoCode('');
       refresh();   // pulls the new balance
+      loadPromoEnds();
       window.dispatchEvent(new Event(BALANCE_CHANGED));   // and clears the out-of-credits banner now
       setLedgerKey(k => k + 1);   // and the new row into Activity
     } catch (e) {
@@ -6018,6 +6029,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
             h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
           ),
         )),
+    // Promo credit ends on a date, and nothing else in the product says so.
+    promoEnds.map(r => h('div', { key: r.id, className: 'text-[12px] text-zinc-400 mt-3' },
+      '$' + fmtUsd(r.amount_usd) + ' promo credit ends ' + fmtDate(r.expires_at) + '. Whatever is left then is removed.')),
     // ── promotional code (owner/admin only, like add-credits).
     canManage && account?.promotions_available !== false && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
       !promoOpen && !promoErr

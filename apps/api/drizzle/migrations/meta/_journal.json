@@ -1191,6 +1191,13 @@
       "when": 1793984860213,
       "tag": "0178_billing_orders_state_check",
       "breakpoints": true
+    },
+    {
+      "idx": 179,
+      "version": "7",
+      "when": 1794009987712,
+      "tag": "0179_promo_expiry_warned",
+      "breakpoints": true
     }
   ]
 }

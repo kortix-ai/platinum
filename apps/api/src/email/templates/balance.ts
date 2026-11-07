@@ -12,6 +12,10 @@
 //                        now, and running ones are STOPPED (never deleted, disk
 //                        kept) once the negative-grace window expires — so this
 //                        mail carries the deadline.
+//   promo_expiring     — promo credit ends within a day, sent once per claim by
+//                        promotionExpiry.ts. Going from $100 to $0 at expiry
+//                        never crosses the low-credit line, so without this
+//                        the first thing a promo user hears is "out of credits".
 //   topup_paused       — auto top-up stopped charging the saved card: a decline,
 //                        a card that needs authentication, or the daily limit.
 //                        Sent by autoTopup.ts when the pause is recorded, so an
@@ -36,6 +40,14 @@ export type BalanceEmailProps =
       graceMinutes: number;
       /** negative_since + graceMinutes, ISO. Null when the clock hasn't started. */
       graceDeadlineIso: string | null;
+      manageUrl: string;
+      recipientEmail: string;
+    }
+  | {
+      kind: 'promo_expiring';
+      /** What is left of the promo credit, not the whole balance. */
+      balanceUsd: number;
+      expiresIso: string;
       manageUrl: string;
       recipientEmail: string;
     }
@@ -104,6 +116,7 @@ const SEV = {
   amber: { color: '#fde08a', tint: '#343024', rgb: '245,158,11', glyph: '◔', label: 'Low credits' },
   block: { color: '#dc2626', tint: '#2f1214', rgb: '220,38,38',  glyph: '⊘', label: 'Credits exhausted' },
   paused: { color: '#fde08a', tint: '#343024', rgb: '245,158,11', glyph: '‖', label: 'Auto top-up paused' },
+  promo: { color: '#fde08a', tint: '#343024', rgb: '245,158,11', glyph: '◔', label: 'Promo credit left' },
 } satisfies Record<string, Sev>;
 
 /** What each pause means and what, if anything, the customer has to do. */
@@ -137,15 +150,16 @@ function pausedCopy(p: Extract<BalanceEmailProps, { kind: 'topup_paused' }>): { 
 export function renderBalanceEmail(p: BalanceEmailProps): { subject: string; html: string; text: string } {
   const exhausted = p.kind === 'credits_exhausted';
   const paused = p.kind === 'topup_paused' ? pausedCopy(p) : null;
-  const s = exhausted ? SEV.block : paused ? SEV.paused : SEV.amber;
+  const promo = p.kind === 'promo_expiring' ? p : null;
+  const s = exhausted ? SEV.block : paused ? SEV.paused : promo ? SEV.promo : SEV.amber;
 
-  const subject = paused ? paused.subject : exhausted
+  const subject = paused ? paused.subject : promo ? `Your promo credit ends ${stampUtc(promo.expiresIso)}` : exhausted
     ? 'Out of credits — new sandboxes are blocked'
     : `Low credits — ${usd(p.balanceUsd)} remaining`;
 
-  const heading = paused ? paused.heading : exhausted ? 'Your credit balance is exhausted' : 'Your credit balance is running low';
+  const heading = paused ? paused.heading : promo ? 'Your promo credit is ending' : exhausted ? 'Your credit balance is exhausted' : 'Your credit balance is running low';
 
-  const eyebrow = paused ? 'Auto top-up' : exhausted ? 'Credits exhausted' : 'Low credits';
+  const eyebrow = paused ? 'Auto top-up' : promo ? 'Promo credit' : exhausted ? 'Credits exhausted' : 'Low credits';
   const ctaLabel = paused ? paused.cta : 'Add credits';
 
   // What happens next, in plain terms. The stop/delete distinction is the single
@@ -157,7 +171,9 @@ export function renderBalanceEmail(p: BalanceEmailProps): { subject: string; htm
         : `Running sandboxes are <span style="color:${C.text};">stopped</span> once the ${esc(humanMinutes(p.graceMinutes))} grace window from going negative expires.`)
     : '';
 
-  const body = paused ? paused.body : p.kind === 'credits_exhausted'
+  const body = paused ? paused.body : promo
+    ? `About <span style="color:${C.text};">${usd(promo.balanceUsd)}</span> of your promo credit is left. It ends on <span style="color:${C.text};">${esc(stampUtc(promo.expiresIso))}</span>, and whatever is left then is removed. Credit you paid for stays. Add credits before then to keep your sandboxes running.`
+    : p.kind === 'credits_exhausted'
     ? `Your balance is <span style="color:${C.text};">${usd(p.balanceUsd)}</span>. New sandboxes, starts, resumes, clones and forks are refused until you add credits. ${graceLine}`
     : p.kind === 'balance_low' ? `Your balance is <span style="color:${C.text};">${usd(p.balanceUsd)}</span>, below the <span style="color:${C.text};">${usd(p.thresholdUsd)}</span> low-credit threshold. Nothing is blocked yet — at ${usd(0)} new sandboxes are refused and running ones are stopped after a grace window.` : '';
 
@@ -170,7 +186,9 @@ export function renderBalanceEmail(p: BalanceEmailProps): { subject: string; htm
 
   // Preview line — the balance and what it means, since the subject already
   // carries the headline.
-  const preview = paused ? paused.preview : p.kind === 'credits_exhausted'
+  const preview = paused ? paused.preview : promo
+    ? `About ${usd(promo.balanceUsd)} of your promo credit is left. It ends ${stampUtc(promo.expiresIso)}.`
+    : p.kind === 'credits_exhausted'
     ? `Balance ${usd(p.balanceUsd)}. Running sandboxes are stopped after the grace window, never deleted, and the disk is kept.`
     : p.kind === 'balance_low' ? `Balance ${usd(p.balanceUsd)}, below your ${usd(p.thresholdUsd)} low-credit threshold. Nothing is blocked yet; at ${usd(0)} new sandboxes are refused.` : '';
 
