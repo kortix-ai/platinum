@@ -64,6 +64,10 @@ type PrewarmReq struct {
 	// file data only when they are at most openWholeBlocks. Never sent over
 	// the API.
 	Open bool `json:"-"`
+	// Covered: how many blocks the boot trace beside an Open prefetch
+	// already fetches as its boot set. The data phase is left out when that
+	// is at least half of the data blocks.
+	Covered int `json:"-"`
 	// slotDone gives back the host slot the prewarm runs on (Prewarm sets it).
 	slotDone func()
 }
@@ -483,7 +487,8 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		if plan.data != nil {
 			data, fits = plan.data(openWholeBlocks)
 		}
-		if rest := pick(data); !fits || len(seen) > openWholeBlocks {
+		if rest := pick(data); !fits || len(seen) > openWholeBlocks || 2*req.Covered >= len(seen) {
+			// Too much data, or the boot trace beside already covers most.
 			skip.Add(int64(len(rest)))
 			res.Whole = false
 		} else {

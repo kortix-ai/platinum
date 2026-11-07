@@ -13,12 +13,12 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// A format 2 mount with no stable boot trace prefetches its image when it is
-// small, and the guest's reads of it are hits: with no trace, with a trace
-// of one mount, and beside the recent blocks of a trace that has no stable
-// entry. A large image gets its metadata only, a mount whose policy
-// prewarms leaves it to the prewarm, and a stable trace's plan is all a
-// mount fetches.
+// A fresh format 2 mount prefetches its image when it is small, and the
+// guest's reads of it are hits: with no trace, with a trace of one mount,
+// beside a trace's recent blocks, and beside a boot set too small to stand
+// for the walk. A large image gets its metadata only, a mount whose policy
+// prewarms leaves it to the prewarm, and a boot set covering half the data
+// is all a mount fetches.
 func TestOpenPrefetchWithoutTrace(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -30,7 +30,11 @@ func TestOpenPrefetchWithoutTrace(t *testing.T) {
 		{"no trace", nil, 1024, false, 24},
 		{"nothing stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 1}, {Blk: 9, Seen: 1}}}, 1024, false, 24},
 		{"recent and nothing stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 1}}, Recent: []int64{20, 21}}, 1024, false, 24},
-		{"stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 0b11}, {Blk: 9, Seen: 0b11}}}, 1024, false, 2},
+		// A lineage's trace: a small stable boot set (the empty
+		// filesystem's metadata) does not stand for the walk.
+		{"small stable boot set", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 0b11}, {Blk: 9, Seen: 0b11}}}, 1024, false, 24},
+		// A boot set of at least half the data: the trace knows the walk.
+		{"covering boot set", &bootTraceDoc{Entries: coveringTrace(13)}, 1024, false, 13},
 		{"large image", nil, 8, false, 1}, // not ext4: block 0 only
 		{"policy prewarms", nil, 1024, true, 0},
 	} {
@@ -62,6 +66,15 @@ func TestOpenPrefetchWithoutTrace(t *testing.T) {
 			}
 		})
 	}
+}
+
+// coveringTrace is a trace whose boot set is blocks 0..n-1.
+func coveringTrace(n int) []traceEntry {
+	es := make([]traceEntry, n)
+	for i := range es {
+		es[i] = traceEntry{Blk: int64(i), Seen: 0b11}
+	}
+	return es
 }
 
 // An open prefetch's data phase waits while a read on the host waits on a
