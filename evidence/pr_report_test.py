@@ -372,6 +372,34 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("✅ PASS · 209/210 dynamic · latency 1/1 steady · release `6758f8861` carrying this PR", md)
         self.assertIn("xychart-beta", md.split("<details>")[0])
 
+    def test_the_prs_own_dynamic_test_is_read_from_the_release_gate(self):
+        # The stage that blocks: the release gate ran this PR's named check on the lane. A gate that
+        # carried the PR and did not pass (or never ran) its check turns the report red.
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        doc["tests"] = list(doc.get("tests") or []) + [{"id": "verify/giga/checks_startkind.py::startkind.resume.remote_decode", "kind": "giga"}]
+        def gate(row):
+            g = pr_report.gate_eval(GATE_METRICS)
+            g["checks"] = {"startkind.resume.remote_decode": row} if row else {}
+            return g
+        ok = {"check": "startkind.resume.remote_decode", "status": "pass", "timings": {"resume_decode_ttfc": [2501.6, 2413.2]},
+              "metrics": {"resume_decode_host_p50": {"fetch_decode_ms": 3.4, "fetch_decoded_chunks": 2650.0}}}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(ok)])
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+        self.assertIn("dynamic test PASS", md.splitlines()[1])
+        self.assertIn("| `startkind.resume.remote_decode` | ✅ PASS | resume_decode_ttfc 2,501.6 · fetch_decode_ms 3.4", md)
+        for row, word in ((dict(ok, status="fail"), "❌ FAIL"), (dict(ok, status="skip"), "❌ SKIPPED"), (None, "❌ NOT RUN")):
+            md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(row)])
+            self.assertTrue(md.splitlines()[1].startswith("## ❌"), (word, md.splitlines()[1]))
+            self.assertIn(word, md)
+        # Before any gate carried it, the test is listed as waiting, not as a pass.
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertIn("⏳ no gate yet", md)
+
+    def test_a_feature_without_a_dynamic_test_says_so(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertIn("**No dynamic test**", md)
+
     def test_without_one_the_report_still_says_no_gate_run(self):
         doc = {k: v for k, v in DOC.items() if k != "eval"}
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")

@@ -235,6 +235,59 @@ def verdict(needs):
     return not problems, problems, proven
 
 
+# A pull request whose title says it adds or speeds up something is a feature: it carries the
+# `feature` label, so feature-evidence runs and demands its before/after metrics and dynamic test.
+FEATURE_TITLE = __import__("re").compile(r"^(feat|perf)(\([^)]*\))?!?:")
+
+
+def pr_rules(title, labels):
+    """What a pull request must carry before its suite counts: admission and, for a feature, the label.
+    `gate` is the merge-blocking check, and a check that never runs reads as green to GitHub, so an
+    unadmitted PR is red here instead of skipped."""
+    labels = set(labels or [])
+    problems = []
+    if "ready-for-test" not in labels:
+        problems.append("not admitted: label ready-for-test so the suite runs; a PR whose suite never ran cannot merge")
+    if FEATURE_TITLE.match(title or "") and "feature" not in labels:
+        problems.append("a feat or perf PR is a feature: label it `feature` and commit evidence/<pr>-<slug>.json with "
+                        "before/after metrics and a dynamic test (evidence/README.md)")
+    return problems
+
+
+def prior_suite(repo, sha, token, this_run):
+    """The `gate` conclusion of the newest other tests.yml run on this commit that ran the suite (its
+    `changes` job succeeded), or None. A label event after the suite skips `changes`; its gate must
+    repeat that suite's verdict, not report green over a red suite."""
+    def get(path):
+        req = urllib.request.Request(f"https://api.github.com{path}", headers={
+            "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    runs = get(f"/repos/{repo}/actions/runs?head_sha={urllib.parse.quote(sha)}&event=pull_request&per_page=50").get("workflow_runs") or []
+    for run in sorted(runs, key=lambda r: r.get("created_at") or "", reverse=True):
+        if str(run.get("id")) == str(this_run) or not str(run.get("path") or "").endswith("/tests.yml"):
+            continue
+        jobs = {j.get("name"): j for j in get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs") or []}
+        if (jobs.get("changes") or {}).get("conclusion") == "success" and (jobs.get("gate") or {}).get("status") == "completed":
+            return jobs["gate"].get("conclusion")
+    return None
+
+
+def pr_verdict(needs, title, labels, prior):
+    """verdict() for a pull_request event: the suite, the PR's own rules, and on an event that did not
+    run the suite, the verdict of the run that did. prior: a callable returning that run's gate."""
+    ok, problems, proven = verdict(needs)
+    problems = list(problems) + pr_rules(title, labels)
+    if (needs.get("changes") or {}).get("result") == "skipped" and "ready-for-test" in set(labels or []):
+        try:
+            last = prior()
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            last = f"unreadable ({e.__class__.__name__})"
+        if last != "success":
+            problems.append(f"the suite has not passed on this commit (its last gate: {last or 'none yet'})")
+    return not problems, problems, proven
+
+
 def changed_files(base):
     if not base or set(base) == {"0"}:
         return None
@@ -282,7 +335,14 @@ def main(argv=None):
         return 0
     if a.mode == "verdict":
         # Always exits 0: the gate uploads proofs and posts the report before it fails.
-        ok, problems, proven = verdict(json.loads(os.environ.get("NEEDS") or "{}"))
+        needs = json.loads(os.environ.get("NEEDS") or "{}")
+        if os.environ.get("PR_LABELS"):  # a pull_request event: tests.yml passes the PR's title and labels
+            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+            ok, problems, proven = pr_verdict(
+                needs, os.environ.get("PR_TITLE", ""), json.loads(os.environ["PR_LABELS"]),
+                lambda: prior_suite(a.repo, os.environ.get("PR_HEAD_SHA", ""), token, os.environ.get("GITHUB_RUN_ID", "")))
+        else:
+            ok, problems, proven = verdict(needs)
         for p in problems:
             print(f"::error::{p}")
         lines = [f"ok={'true' if ok else 'false'}"] + [f"prove_{lane}=true" for lane in proven]

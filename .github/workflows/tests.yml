@@ -820,7 +820,10 @@ jobs:
   # in one red-or-green `gate`; skipped only when nothing was admitted.
   gate:
     needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, native-runtime, sdk, mcp, cli, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
-    if: ${{ always() && (needs.changes.result != 'skipped' || needs.feature-evidence.result != 'skipped') }}
+    # Every non-draft PR event decides: `gate` is the check the main ruleset requires, and a check
+    # that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
+    # `feature` label, and a label event over a red suite are all red here (test_lanes.py pr_verdict).
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
@@ -836,6 +839,10 @@ jobs:
         id: verdict
         env:
           NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 infra/ci/test_lanes.py verdict --suite tests
       - name: proof record
         run: |

@@ -26,6 +26,10 @@ GATE_RUN = re.compile(r"^[0-9a-f]{12}-\d{8}T\d{6}Z$")
 # live API. The pre-prod gate runs the release's own verify/giga on the load lane and the release-gate
 # comment reports it on every PR in the release. Evidence before this PR is grandfathered.
 DYNAMIC_FROM_PR = 2685
+# From this PR on the dynamic test is not optional and the effect is shown: no "dynamic test" waiver
+# in not_measured, and at least one metric measured both before AND after. The release gate's
+# Features check then fails a release whose feature's dynamic test did not pass on the lane.
+STRICT_FROM_PR = 3058
 # A registered check: @check(id, category, kind="correctness", cost=...) in a verify/giga/checks_*.py module
 # (giga.py imports every one; the gate runs the correctness checks of every cost on the lane).
 GIGA_FILE = re.compile(r"verify/giga/checks_[\w-]+\.py")
@@ -270,11 +274,16 @@ def check_doc(doc, name="evidence", *, git=False):
         dynamic = [t for t in tests if isinstance(t, dict) and t.get("kind") == "giga" and GIGA_FILE.search(str(t.get("id", "")))]
         waived = isinstance(gaps, list) and any(
             isinstance(g, dict) and str(g.get("what", "")).strip().lower().startswith("dynamic test") for g in gaps)
-        if not dynamic and not waived:
+        strict = pr >= STRICT_FROM_PR
+        if not dynamic and (strict or not waived):
             r.err("tests", "a feature needs a dynamic test: a tests[] entry with kind \"giga\" whose id names its check "
                            "(@check(id, category, kind=\"correctness\", cost=...)) as verify/giga/checks_<area>.py::<check id> "
-                           "(the pre-prod gate runs the release's own correctness checks on the lane), "
-                           "or a not_measured entry whose what starts with \"dynamic test\" and says why none is possible")
+                           "(the pre-prod gate runs the release's own correctness checks on the lane and fails the release "
+                           "if it does not pass)"
+                           + ("" if strict else ", or a not_measured entry whose what starts with \"dynamic test\" and says why none is possible"))
+        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        if strict and not any(isinstance(m, dict) and num(m.get("before")) and num(m.get("after")) for m in doc.get("metrics") or []):
+            r.err("metrics", "a feature shows its effect: at least one metric with both before and after, measured, not estimated")
     links = doc.get("links", [])
     if not isinstance(links, list) or not all(isinstance(x, str) and x.strip() for x in links):
         r.err("links", "must be a list of non-empty strings (URLs or repo paths)")

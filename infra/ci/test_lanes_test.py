@@ -232,3 +232,45 @@ class Wiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PullRequestRules(unittest.TestCase):
+    """`gate` blocks the merge, and GitHub reads a skipped check as green: so every PR event decides."""
+    def needs(self, changes="success", **results):
+        n = {"changes": {"result": changes, "outputs": {"lanes": json.dumps({"api": ["api-unit"]}), "api": "true"}},
+             "feature-evidence": {"result": "skipped"}, "api-unit": {"result": "success"}}
+        if changes == "skipped":
+            n["api-unit"] = {"result": "skipped"}
+        for j, r in results.items():
+            n[j.replace("_", "-")] = {"result": r}
+        return n
+
+    def test_an_unadmitted_pr_is_red_not_skipped(self):
+        ok, problems, _ = tl.pr_verdict(self.needs("skipped"), "fix(x): y", [], lambda: None)
+        self.assertFalse(ok)
+        self.assertIn("not admitted", problems[0])
+
+    def test_a_feat_or_perf_pr_needs_the_feature_label(self):
+        for title in ("feat(api): a", "perf(cas): b", "perf: c", "feat(x)!: d"):
+            ok, problems, _ = tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None)
+            self.assertFalse(ok, title)
+            self.assertTrue(any("label it `feature`" in p for p in problems), title)
+        for title in ("fix(api): a", "test(giga): b", "docs: c", "evidence: d", "featured(x): e"):
+            self.assertTrue(tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None)[0], title)
+        self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "perf(cas): b", ["ready-for-test", "feature"], lambda: None)[0])
+
+    def test_a_label_event_repeats_the_suite_verdict_instead_of_greening_over_it(self):
+        labels = ["ready-for-test", "feature"]
+        quiet = self.needs("skipped", feature_evidence="success")   # adding `feature` after the suite ran
+        self.assertTrue(tl.pr_verdict(quiet, "perf(x): y", labels, lambda: "success")[0])
+        ok, problems, _ = tl.pr_verdict(quiet, "perf(x): y", labels, lambda: "failure")
+        self.assertFalse(ok)
+        self.assertIn("last gate: failure", problems[-1])
+        self.assertFalse(tl.pr_verdict(quiet, "perf(x): y", labels, lambda: None)[0])   # still running: not yet
+        def boom():
+            raise tl.urllib.error.URLError("down")
+        self.assertFalse(tl.pr_verdict(quiet, "perf(x): y", labels, boom)[0])          # unreadable: not a pass
+
+    def test_a_feature_pr_with_red_evidence_is_red(self):
+        self.assertFalse(tl.pr_verdict(self.needs(feature_evidence="failure"), "feat(x): y", ["ready-for-test", "feature"], lambda: None)[0])
+

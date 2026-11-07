@@ -459,6 +459,57 @@ def measured_latency(gate):
     return {k: r for k, r in (gate.get("latency_p50_ms") or {}).items() if isinstance(r, dict) and r.get("candidate")}
 
 
+GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
+
+
+def gate_checks(run_dir):
+    """Every check a gate run reported (giga.jsonl, then giga-full.jsonl): {check: row}."""
+    out = {}
+    for name in ("giga.jsonl", "giga-full.jsonl"):
+        try:
+            with open(os.path.join(run_dir, name)) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and r.get("check"):
+                        out[r["check"]] = r
+        except OSError:
+            continue
+    return out
+
+
+def _measured(row):
+    """A few numbers a dynamic test recorded: its timings' median and its metrics, one level deep."""
+    nums = []
+    for k, v in (row.get("timings") or {}).items():
+        if isinstance(v, list) and v and all(isinstance(x, (int, float)) for x in v):
+            nums.append((k, sorted(v)[len(v) // 2]))
+    for k, v in (row.get("metrics") or {}).items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            nums.append((k, v))
+        elif isinstance(v, dict):
+            nums += [(f"{k2}", v2) for k2, v2 in v.items() if isinstance(v2, (int, float)) and not isinstance(v2, bool)]
+    return " · ".join(f"{k} {_n(round(v, 1) if isinstance(v, float) else v)}" for k, v in nums[:4])
+
+
+def dynamic_results(docs, gates):
+    """This PR's dynamic tests and what the release gate saw for each: [(check, status, measured)].
+    status: pass/fail/error/skip, 'not run' (the gate carried the PR and never ran it), or None (no gate yet)."""
+    checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
+    out = []
+    for _, d, _ in docs:
+        for t in d.get("tests") or []:
+            m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+            if not m:
+                continue
+            row = (checks or {}).get(m.group(1))
+            status = None if checks is None else (row.get("status") if row else "not run")
+            out.append((m.group(1), status, _measured(row) if row else ""))
+    return out
+
+
 def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
@@ -472,10 +523,15 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
     ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
     gate_ok = all(g.get("verdict") == "PASS" for g in gates)
+    dyn = dynamic_results(docs, gates)
+    dyn_bad = [c for c, st, _ in dyn if st is not None and st != "pass"]
+    gate_ok = gate_ok and not dyn_bad
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
     ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
     gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
+    if dyn and any(st is not None for _, st, _ in dyn):
+        gt += f" · dynamic test{'s' if len(dyn) > 1 else ''} " + ("PASS" if not dyn_bad else f"FAIL ({', '.join(dyn_bad[:2])})")
     if live:
         gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
     if s["pending"]:
@@ -521,6 +577,13 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
               f"| {ci_cell} | {ev_cell} | {gate_cell} | {live_cell} |", ""]
     else:
         L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
+    # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
+    if dyn:
+        icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ no gate yet"}
+        L += ["| Dynamic test (this PR) | Release gate | Measured on the lane |", "|---|---|---|"]
+        L += [f"| `{_cell(c, 70)}` | {icon_of.get(st, st)} | {_cell(m, 120) or '—'} |" for c, st, m in dyn] + [""]
+    elif feature:
+        L += ["**No dynamic test**: a feature names its verify/giga check in its evidence, and the release gate must pass it.", ""]
     # The panel.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
@@ -641,6 +704,7 @@ def main(argv=None):
         mine = pr.get("merge_commit_sha") if pr.get("merged_at") else pr["head"]["sha"]
         if not g.get("commit") or not gh.contains(g["commit"], mine):
             sys.exit(f"pr-report: gate {path} ({str(g.get('commit'))[:9]}) does not contain PR #{a.pr} ({mine[:9]})")
+        g["checks"] = gate_checks(os.path.dirname(os.path.abspath(path)))
         release_gates.append(g)
     live = None
     if a.live:
