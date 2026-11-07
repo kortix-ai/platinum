@@ -191,6 +191,31 @@ dbTest('subpath joins are exact-key, typed and fall back on a snapshot miss', as
   }
 });
 
+dbTest('a folder image of an older commit never answers for the head', async () => {
+  const { v, h: old } = await fixture();
+  const head = await commit(v, 2);
+  await pg`UPDATE volumes SET head_commit_id = ${head}, commit_seq = 2 WHERE id = ${v}`;
+  const image = (commitId: string, a: string, b: string, size: number) => pg`INSERT INTO volume_subimages
+    (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes)
+    VALUES (${v}, ${commitId}, 'folder', ${a.repeat(64)}, ${b.repeat(64)}, ${size})`;
+  await image(old, 'a', 'b', 111);
+  const dir = spyOn(files, 'ensureDir').mockImplementation(async (vol) => vol);
+  // The head's own image lands after the snapshot, so only the fallback finds it.
+  const reads = observe(async () => { await image(head, 'c', 'd', 222); });
+  try {
+    const p = await prepare(v, { subdir: 'folder' });
+    expect(p.commit).toEqual({ commitId: head, imageSha: 'c'.repeat(64), indexSha: 'd'.repeat(64), sizeBytes: 222, subPath: 'folder' });
+    expect(reads.subimages()).toBe(1);
+  } finally { reads.restore(); dir.mockRestore(); }
+});
+
+dbTest('an exclusive holder that already unmounted does not refuse', async () => {
+  const { v, h } = await fixture();
+  const m = await holder(v, h, '/work', true);
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${m}`;
+  expect((await prepare(v, { exclusive: true })).commit.commitId).toBe(h);
+});
+
 dbTest('a directory creation that advances head discards the old joined image', async () => {
   const { v, h } = await fixture(), next = await commit(v, 2);
   for (const [id, sha] of [[h, 'a'], [next, 'b']]) {
