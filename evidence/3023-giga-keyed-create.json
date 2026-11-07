@@ -46,7 +46,7 @@
     {
       "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_replay",
       "kind": "giga",
-      "command": "giga.py run --target lane --check <id> --cost light,heavy --parallel 1",
+      "command": "giga.py run --target lane --check lifecycle.keyed_create_replay --cost light,heavy --parallel 1",
       "result": "pass",
       "fails_without_change": false,
       "without_change": "contract checks: they pass before #3021 too, so they guard the behaviour, and keyed_wave shows the path"
@@ -54,7 +54,7 @@
     {
       "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_race",
       "kind": "giga",
-      "command": "giga.py run --target lane --check <id> --cost light,heavy --parallel 1",
+      "command": "giga.py run --target lane --check lifecycle.keyed_create_race --cost light,heavy --parallel 1",
       "result": "pass",
       "fails_without_change": false,
       "without_change": "contract checks: they pass before #3021 too, so they guard the behaviour, and keyed_wave shows the path"
@@ -62,7 +62,7 @@
     {
       "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_mounted",
       "kind": "giga",
-      "command": "giga.py run --target lane --check <id> --cost light,heavy --parallel 1",
+      "command": "giga.py run --target lane --check volume.deep.keyed_create_mounted --cost light,heavy --parallel 1",
       "result": "pass",
       "fails_without_change": false,
       "without_change": "contract checks: they pass before #3021 too, so they guard the behaviour, and keyed_wave shows the path"
