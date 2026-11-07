@@ -5,10 +5,11 @@ A keyed create takes its own path on the wire: the reserved host's CID probe and
 facts go out behind the key lookup (#3021). It takes that path only with no `name`
 in the body, a token that is not an admin's and a template not pinned to a host, so
 these bodies carry no name. A mounted create by template id sends its caps and
-routing reads early (#3025), so the mounted body names the template by id. A pass
-here does not prove either path ran: the `keyed_sandbox` metric names the box, and
-its [create-timing] line on the control plane says what it did (keyed_wave,
-mount_wave, route_wave).
+routing reads early (#3025), and one by volume id too opens the whole mount in
+that wave (#3041), so the mounted body names both by id. A pass here does not prove
+any of these paths ran: the `keyed_sandbox` metric names the box, and its
+[create-timing] line on the control plane says what it did (keyed_wave, mount_wave,
+route_wave, opening_wave).
 """
 from __future__ import annotations
 
@@ -99,10 +100,10 @@ def keyed_create_mounted(ctx):
     with _VOL:
         vols = Vols(ctx)
         try:
-            v, _ = vols.make("keyed")
+            v, made = vols.make("keyed")
             must_put(ctx, v, "/users/42/seed.txt", b"keyed-seed")
             key = key_for("mount")
-            body = ctx.create_body(template=tid, volumes={"/data": {"volume": v, "subdir": "/users/42"}})
+            body = ctx.create_body(template=tid, volumes={"/data": {"volume": made["id"], "subdir": "/users/42"}})
             a = first(ctx, body, key)
             out, _, _ = ctx.exec(a, "cat /data/seed.txt")
             if out.strip() != "keyed-seed":

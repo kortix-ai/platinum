@@ -3660,6 +3660,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const read = openingVolumeAffinity(auth.orgId, routingSpecs, resolvedVolumes)!;
         read.catch(() => {});
         openingAffinity = { ids, read };
+        // route_wave does not say this: it marks a read by name too.
+        timing.charge('opening_wave', 0);
       } else {
         for (const s of routingSpecs) {
           if (resolvedVolumes.has(s.volume)) continue;

@@ -74,7 +74,7 @@ dbTest('[create-timing] says which of the two early reads went out', async () =>
   const marks = async (template: string) => {
     seen.length = 0;
     await create(mounted(template));
-    return seen.filter((n) => n === 'mount_wave' || n === 'route_wave');
+    return seen.filter((n) => n === 'mount_wave' || n === 'route_wave' || n === 'opening_wave');
   };
   try {
     expect(await marks(tpl)).toEqual(['mount_wave', 'route_wave']);
@@ -83,6 +83,9 @@ dbTest('[create-timing] says which of the two early reads went out', async () =>
     regional.mockReturnValue(true);
     expect(await marks(await template('wave-by-name'))).toEqual(['mount_wave', 'route_wave']);
     expect(await marks('wave-by-name')).toEqual([]);
+    seen.length = 0;
+    await create({ ...mounted(tpl), volumes: { '/a': { volume: newVolumeId() } } });
+    expect(seen.filter((n) => n.endsWith('_wave'))).toEqual(['mount_wave', 'route_wave', 'opening_wave']);
   } finally { clock.mockRestore(); caps.mockRestore(); resolve.mockRestore(); regional.mockRestore(); }
 });
 
