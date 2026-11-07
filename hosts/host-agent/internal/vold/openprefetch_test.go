@@ -68,6 +68,9 @@ func TestOpenPrefetchWithoutTrace(t *testing.T) {
 // fetch, and it has given its trace slot back by then; it runs on a slot of
 // its own.
 func TestOpenPrefetchDataStepsAside(t *testing.T) {
+	old := openYieldMax
+	openYieldMax = 0 // as long as a read waits
+	t.Cleanup(func() { openYieldMax = old })
 	st := newLatStore(time.Millisecond, 64)
 	m, _, _ := traceMount(t, 24, st, st.putter())
 	m.st.Policy.Format = FormatChunked
@@ -192,5 +195,24 @@ func TestOpenWorkers(t *testing.T) {
 		if got := openWorkers(); got != tc.want {
 			t.Fatalf("batch memory %d: %d workers, want %d", tc.mem, got, tc.want)
 		}
+	}
+}
+
+// A data phase steps aside for at most openYieldMax a batch: a read that
+// keeps waiting (the opening guest's own walk) slows it, never stops it.
+func TestOpenPrefetchYieldIsBounded(t *testing.T) {
+	old := openYieldMax
+	openYieldMax = 5 * time.Millisecond
+	t.Cleanup(func() { openYieldMax = old })
+	st := newLatStore(time.Millisecond, 64)
+	m, _, _ := traceMount(t, 24, st, st.putter())
+	m.st.Policy.Format = FormatChunked
+	m.d.l1.Waiting.Store(1)
+	t.Cleanup(func() { m.d.l1.Waiting.Store(0) })
+	m.startBootTrace()
+	waitTrace(t, "the prefetch", func() bool { return st.gets.Load() >= 24 })
+	m.trace.wg.Wait()
+	if n := st.gets.Load(); n != 24 {
+		t.Fatalf("%d store reads, want 24", n)
 	}
 }

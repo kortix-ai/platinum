@@ -80,6 +80,15 @@ var (
 // read still waits on a fetch.
 const openYieldPoll = 2 * time.Millisecond
 
+// openYieldMax bounds how long one batch of an open prefetch's data phase
+// waits for the waiting reads (0: as long as any waits; negative: never).
+// Bounded, because the reads waiting are mostly the opening guest's own: a
+// cold walk waits on a fetch nearly all the time, and a data phase that
+// stood aside as long as any read waited fetched next to nothing (an aged
+// 267 MB tree: 4.3 s first walk, against 1.1 s with 20 ms and 8.3 s with no
+// prefetch at all).
+var openYieldMax = 20 * time.Millisecond
+
 // openWorkers is how many batches an open prefetch has in flight: a quarter
 // of the host's batch memory (each batch holds two blocks' worth per block),
 // at most prewarmParallel and at least one.
@@ -326,7 +335,8 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 							}
 						}
 					}
-					for yield && d.l1.Waiting.Load() > 0 && ctx.Err() == nil {
+					for waited := time.Duration(0); yield && openYieldMax >= 0 && d.l1.Waiting.Load() > 0 && ctx.Err() == nil &&
+						(openYieldMax == 0 || waited < openYieldMax); waited += openYieldPoll {
 						select {
 						case <-ctx.Done():
 						case <-time.After(openYieldPoll):

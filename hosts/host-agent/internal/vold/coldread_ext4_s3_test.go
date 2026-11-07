@@ -358,6 +358,15 @@ func TestColdReadExt4Tree(t *testing.T) {
 		fmt.Sscan(v, &batchMiB)
 	}
 	volimg.SetBatchMemory(batchMiB << 20)
+	// PT_COLDREAD_YIELD_MS: how long an open prefetch's batch waits for
+	// waiting reads (openYieldMax; -1 never).
+	if v := os.Getenv("PT_COLDREAD_YIELD_MS"); v != "" {
+		var ms int64
+		fmt.Sscan(v, &ms)
+		old := openYieldMax
+		openYieldMax = time.Duration(ms) * time.Millisecond
+		defer func() { openYieldMax = old }()
+	}
 	start := time.Now()
 	f := buildFixtureFrom(t, mc, bucket, nblk, func(b int, buf []byte, cuts []int) bool {
 		if err := fileRead(int64(b)*BlockSize, buf); err != nil {
