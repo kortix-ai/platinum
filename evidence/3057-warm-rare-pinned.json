@@ -49,6 +49,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "seedWarm keeps 0 of the 2 entries"
+    },
+    {
+      "id": "apps/api/src/db/warmOnOpen.int.test.ts::a rare pinned transaction survives a swap: the seeded client runs it warm on its first connection",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/db/warmOnOpen.int.test.ts (DATABASE_URL set to a local Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "warmEntries keeps 0 entries with either the driver or warmOnOpen.ts from main"
     }
   ],
   "eval": [
@@ -56,7 +64,7 @@
       "kind": "ci",
       "commit": "5fae7491b424ee1c546ded1b9d37cfa54aff86e5",
       "result": "pass",
-      "detail": "16 of 16 warmOnOpen integration tests on Postgres 16 and 15 of 15 unit tests locally; tsc --noEmit clean; the patch applies to a pristine postgres@3.4.9",
+      "detail": "17 of 17 warmOnOpen integration tests on Postgres 16 and 15 of 15 unit tests locally; tsc --noEmit clean; the patch applies to a pristine postgres@3.4.9",
       "source": "local run; PR checks on this commit"
     }
   ],
