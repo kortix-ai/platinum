@@ -10,6 +10,10 @@ that wave (#3041), so the mounted body names both by id. A pass here does not pr
 any of these paths ran: the `keyed_sandbox` metric names the box, and its
 [create-timing] line on the control plane says what it did (keyed_wave, mount_wave,
 route_wave, opening_wave).
+
+The `named` checks send the shape Kortix sends: a key, a `name` and a template by
+name. Prod had 0 of 93 such creates in keyed_wave on 2026-11-07, so the checks above
+never covered that traffic. Both shapes are valid and both stay tested.
 """
 from __future__ import annotations
 
@@ -45,6 +49,14 @@ def same_box(ctx, body, key, sid):
     code, b, _ = post(ctx, body, key)
     if code != 200 or not isinstance(b, dict) or b.get("id") != sid:
         raise Fail(f"replay -> HTTP {code}, id {(b or {}).get('id')!r}, wanted 200 and {sid}: {str(b)[:160]}")
+
+
+def box_name():
+    return f"giga-keyed-{uuid.uuid4().hex[:10]}"
+
+
+def name_refused(code, b):
+    return code == 409 and isinstance(b, dict) and b.get("code") == "name_taken"
 
 
 def alive(ctx, sid):
@@ -90,6 +102,73 @@ def keyed_create_race(ctx):
     ctx.wait_state(sid, {"running"}, timeout=180)
     alive(ctx, sid)
     ctx.delete(sid)
+
+
+@check("lifecycle.keyed_create_named", "lifecycle")
+def keyed_create_named(ctx):
+    """A keyed create with a name and a template by name makes a working box and replays to it; the
+    key with another body is refused 422; another key with that name is refused 409 name_taken."""
+    key = key_for("named")
+    body = ctx.create_body(name=box_name())
+    sid = first(ctx, body, key)
+    alive(ctx, sid)
+    same_box(ctx, body, key, sid)
+    other = {**body, "metadata": {**body["metadata"], "other_body": "1"}}
+    code, b, _ = post(ctx, other, key)
+    if code != 422 or (b or {}).get("code") != "idempotency_key_reused":
+        raise Fail(f"same key, other body -> HTTP {code}: {str(b)[:160]}")
+    code, b, _ = post(ctx, body, key_for("named-other"))
+    if not name_refused(code, b):
+        if isinstance(b, dict) and b.get("id"):
+            ctx.adopt(b["id"])
+        raise Fail(f"another key with a taken name -> HTTP {code}: {str(b)[:160]}")
+    ctx.delete(sid)
+
+
+@check("lifecycle.keyed_create_named_race", "lifecycle")
+def keyed_create_named_race(ctx):
+    """Six creates of one name under six keys make one box: one caller gets it and five are refused
+    409 name_taken. The unique index decides this race; the keyed path's name read does not."""
+    body = ctx.create_body(name=box_name())
+    keys = [key_for("named-race") for _ in range(6)]
+    ctx.reserve()
+    with cf.ThreadPoolExecutor(6) as ex:
+        answers = list(ex.map(lambda k: post(ctx, body, k), keys))
+    ids = {b.get("id") for _, b, _ in answers if isinstance(b, dict) and b.get("id")}
+    for sid in ids:
+        ctx.adopt(sid)  # a second box, if the race made one, must not leak
+    if len(ids) != 1:
+        raise Fail(f"six racing creates of one name made {len(ids)} boxes: {sorted(ids)}")
+    refused = sum(1 for code, b, _ in answers if name_refused(code, b))
+    if refused != 5:
+        raise Fail(f"{refused} of 5 losers were refused name_taken: {[(c, str(b)[:80]) for c, b, _ in answers]}")
+    sid = next(iter(ids))
+    ctx.metric("keyed_sandbox", sid)
+    ctx.wait_state(sid, {"running"}, timeout=180)
+    alive(ctx, sid)
+    ctx.delete(sid)
+
+
+@check("volume.deep.keyed_create_named_mounted", "volume", cost="heavy")
+def keyed_create_named_mounted(ctx):
+    """A keyed, named create by template name with a sub-path mount sees the folder and replays to
+    the same box."""
+    _, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _, made = vols.make("keyed-named")
+            must_put(ctx, made["name"], "/users/42/seed.txt", b"keyed-seed")
+            key = key_for("named-mount")
+            body = ctx.create_body(template=tpl, name=box_name(),
+                                   volumes={"/data": {"volume": made["id"], "subdir": "/users/42"}})
+            sid = first(ctx, body, key)
+            out, _, _ = ctx.exec(sid, "cat /data/seed.txt")
+            if out.strip() != "keyed-seed":
+                raise Fail(f"the keyed box reads {out.strip()!r} at its sub-path mount")
+            same_box(ctx, body, key, sid)
+        finally:
+            vols.cleanup()
 
 
 @check("volume.deep.keyed_create_mounted", "volume", cost="heavy")
