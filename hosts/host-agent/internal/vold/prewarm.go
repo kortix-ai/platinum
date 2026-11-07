@@ -32,6 +32,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // PrewarmReq is POST /v1/prewarm's body.
@@ -56,11 +58,34 @@ type PrewarmReq struct {
 	// the first one that finds a read waiting skips itself and all after
 	// it, so they never compete with what a guest is blocked on.
 	BootBlocks int `json:"-"`
-	// Open: the prefetch of a mount that has no boot trace to follow
+	// Open: the prefetch of a mount that has no stable boot trace to follow
 	// (boottrace.go prefetchOpen). The metadata and directories as a
-	// prewarm takes them, then the rest of the image only when all of it
-	// is at most openWholeBlocks. Never sent over the API.
+	// prewarm takes them (at most openMetaBlocks), then the blocks holding
+	// file data only when they are at most openWholeBlocks. Never sent over
+	// the API.
 	Open bool `json:"-"`
+	// slotDone gives back the host slot the prewarm runs on (Prewarm sets it).
+	slotDone func()
+}
+
+var (
+	// openMetaBlocks bounds an open prefetch's metadata and directories.
+	openMetaBlocks = 512
+	// openRestSlots bounds the open prefetches fetching file data at once
+	// on the host.
+	openRestSlots = make(chan struct{}, 2)
+)
+
+// openYieldPoll is how often an open prefetch's data phase checks whether a
+// read still waits on a fetch.
+const openYieldPoll = 2 * time.Millisecond
+
+// openWorkers is how many batches an open prefetch has in flight: a quarter
+// of the host's batch memory (each batch holds two blocks' worth per block),
+// at most prewarmParallel and at least one.
+func openWorkers() int {
+	per := int64(batchBlocks) * 2 * BlockSize
+	return int(min(max(volimg.BatchMemory()/4/per, 1), int64(max(1, prewarmParallel))))
 }
 
 // PrewarmResult says what a prewarm did.
@@ -81,6 +106,8 @@ type PrewarmResult struct {
 	DirMs     int64 `json:"dirMs"`  // until every directory block was local too (-1: some never was)
 	ElapsedMs int64 `json:"elapsedMs"`
 	Joined    bool  `json:"joined,omitempty"`
+	// Whole: an open's prefetch took the image's data blocks (they fit).
+	Whole bool `json:"-"`
 }
 
 type prewarmCall struct {
@@ -133,8 +160,14 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	}
 	key := fmt.Sprintf("%p|%s|%s", d, req.OrgID, req.Commit.ImageSha)
 	slots := prewarmSlots
-	if req.Blocks != nil || req.Open {
+	switch {
+	case req.Blocks != nil:
 		key += "|trace"
+		slots = traceSlots
+	case req.Open:
+		// Its own key: it runs beside a trace's prefetch of the same image
+		// (a trace with recent blocks and nothing stable).
+		key += "|open"
 		slots = traceSlots
 	}
 	c := &prewarmCall{done: make(chan struct{})}
@@ -155,7 +188,11 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	}()
 	select {
 	case slots <- struct{}{}:
-		defer func() { <-slots }()
+		// An open's prefetch gives its slot back before its data phase
+		// (prewarm), so the trace prefetches it would hold up go first.
+		var once sync.Once
+		req.slotDone = func() { once.Do(func() { <-slots }) }
+		defer req.slotDone()
 	case <-ctx.Done():
 		c.err = ctx.Err()
 		return PrewarmResult{}, c.err
@@ -176,6 +213,9 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 type prewarmPlan struct {
 	meta []int64
 	dirs func() []int64
+	// data: the blocks holding file data (in use, not the journal's),
+	// sorted, and false when they are more than limit (ext4 only).
+	data func(limit int) ([]int64, bool)
 }
 
 func (d *Daemon) prewarmPlanFor(ctx context.Context, req PrewarmReq, m *ImageMap) prewarmPlan {
@@ -193,6 +233,15 @@ func (d *Daemon) prewarmPlanFor(ctx context.Context, req PrewarmReq, m *ImageMap
 			log.Printf("[vold] prewarm %s: directory scan: %v", req.VolumeID, err)
 		}
 		return blks
+	}, data: func(limit int) ([]int64, bool) {
+		blks, ok, err := g.dataBlocks(ctx, read, limit)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[vold] prewarm %s: block bitmaps: %v", req.VolumeID, err)
+			}
+			return nil, false
+		}
+		return blks, ok
 	}}
 }
 
@@ -250,12 +299,19 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	// ends, and gives back its slot, as soon as the boot set is in.
 	var tailOff atomic.Bool
 	bb := d.batcher(req.Format, req.L2)
-	// run fetches order with prewarmParallel workers and returns once every
-	// block is local, failed or skipped. It reports whether all are local.
-	run := func(order []pickedBlock) bool {
+	// An open's prefetch holds a small share of the host's batch memory, so
+	// it never takes what other mounts' readahead needs.
+	workers := max(1, prewarmParallel)
+	if req.Open {
+		workers = openWorkers()
+	}
+	// run fetches order with workers workers and returns once every block
+	// is local, failed or skipped. It reports whether all are local. With
+	// yield, a worker waits while any read on the host waits on a fetch.
+	run := func(order []pickedBlock, yield bool) bool {
 		var next, done atomic.Int64
 		var wg sync.WaitGroup
-		for w := 0; w < min(max(1, prewarmParallel), max(1, len(order))); w++ {
+		for w := 0; w < min(workers, max(1, len(order))); w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -268,6 +324,12 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 							case <-ctx.Done():
 							case <-time.After(traceUploadPoll):
 							}
+						}
+					}
+					for yield && d.l1.Waiting.Load() > 0 && ctx.Err() == nil {
+						select {
+						case <-ctx.Done():
+						case <-time.After(openYieldPoll):
 						}
 					}
 					// A format 2 image is read in batches: the recipes of
@@ -359,7 +421,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	}
 
 	if req.Blocks != nil {
-		run(pick(req.Blocks))
+		run(pick(req.Blocks), false)
 		res.Blocks = len(seen)
 		res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
 		res.FetchedBytes = fetchedBytes.Load()
@@ -368,34 +430,61 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return res, ctx.Err()
 	}
 	plan := d.prewarmPlanFor(ctx, req, m)
-	meta := pick(plan.meta)
+	// An open's metadata and directories are capped (openMetaBlocks): a
+	// huge filesystem's inode tables are more than a first walk reads.
+	metaCap := len(m.Blocks)
+	if req.Open {
+		metaCap = openMetaBlocks
+	}
+	meta := pick(plan.meta[:min(len(plan.meta), metaCap)])
 	res.MetaBlocks = len(meta)
 	res.MetaMs, res.DirMs = -1, -1
-	metaOK := run(meta)
+	metaOK := run(meta, false)
 	if metaOK {
 		res.MetaMs = time.Since(start).Milliseconds()
 	}
-	if plan.dirs != nil && !stop.Load() && ctx.Err() == nil {
-		dirs := pick(plan.dirs())
+	if plan.dirs != nil && !stop.Load() && ctx.Err() == nil && len(meta) < metaCap {
+		ds := plan.dirs()
+		dirs := pick(ds[:min(len(ds), metaCap-len(meta))])
 		res.DirBlocks = len(dirs)
-		if run(dirs) && metaOK {
+		if run(dirs, false) && metaOK {
 			res.DirMs = time.Since(start).Milliseconds()
 		}
 	} else if plan.dirs == nil && metaOK {
 		res.DirMs = res.MetaMs
 	}
-	// The rest of the image, in ascending order. An open's prefetch takes
-	// it only when the whole image is small enough (openWholeBlocks): past
-	// that, which of its blocks the guest will read is anyone's guess until
-	// a trace says.
 	all := make([]int64, len(m.Blocks))
 	for i := range all {
 		all[i] = int64(i)
 	}
-	if rest := pick(all); !req.Open || len(seen) <= openWholeBlocks {
-		run(rest)
-	} else {
-		skip.Add(int64(len(rest)))
+	if !req.Open {
+		run(pick(all), false) // the rest of the image, in ascending order
+	} else if !stop.Load() && ctx.Err() == nil {
+		// An open's rest: the blocks holding file data (ext4: a block in use
+		// that is not the journal's; other images: every non-zero block),
+		// only when they are at most openWholeBlocks. Past that, which of
+		// them the guest reads is anyone's guess until a trace says. It runs
+		// on the host's open-rest slots, not the trace's, and steps aside
+		// while any read on the host waits on a fetch.
+		if req.slotDone != nil {
+			req.slotDone()
+		}
+		data, fits := all, true
+		if plan.data != nil {
+			data, fits = plan.data(openWholeBlocks)
+		}
+		if rest := pick(data); !fits || len(seen) > openWholeBlocks {
+			skip.Add(int64(len(rest)))
+			res.Whole = false
+		} else {
+			res.Whole = true
+			select {
+			case openRestSlots <- struct{}{}:
+				run(rest, true)
+				<-openRestSlots
+			case <-ctx.Done():
+			}
+		}
 	}
 	res.Blocks = len(seen)
 	res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())

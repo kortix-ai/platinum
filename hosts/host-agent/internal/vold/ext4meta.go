@@ -26,6 +26,7 @@ const (
 	ext4IncompatMetaBG  = 0x10
 	ext4IncompatRecover = 0x4
 	ext4BGInodeUninit   = 0x1
+	ext4BGBlockUninit   = 0x2
 	ext4MaxMetaBlocks   = 1 << 16 // 64 GiB of metadata blocks: never in practice
 	// The image is written by the guest, so the geometry is untrusted: a
 	// filesystem with more groups or a larger descriptor table than these
@@ -53,6 +54,10 @@ const (
 type ext4Group struct {
 	blockBitmap, inodeBitmap, inodeTable int64
 	usedInodes                           int64 // 0 when the group's inodes are uninitialised
+	// blockUninit: the group's block bitmap is not initialised on disk
+	// (EXT4_BG_BLOCK_UNINIT): no block of the group is in use but its own
+	// metadata.
+	blockUninit bool
 }
 
 // ext4Geom is a filesystem's layout as its superblock and group descriptors
@@ -64,6 +69,12 @@ type ext4Geom struct {
 	gdtOff    int64
 	gdtLen    int64
 	groups    []ext4Group
+	first     int64 // the first data block (group 0 starts there)
+	perGroup  int64 // blocks per group
+	// journal: the internal journal's extents, in filesystem blocks, from
+	// the superblock's copy of the journal inode's extent root (none when
+	// that copy is absent or is not a single-level extent tree).
+	journal [][2]int64 // {start, length}
 }
 
 // readExt4Geom parses the superblock and the descriptor table. read reads
@@ -118,7 +129,23 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	if ic := int64(le32(sb, 0x00)); ic != groups*inodesPerGroup {
 		return nil, fmt.Errorf("ext4: inode count %d is not %d groups of %d", ic, groups, inodesPerGroup)
 	}
-	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize}
+	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize, first: first, perGroup: perGroup}
+	// s_jnl_backup_type 1 (EXT3_JNL_BACKUP_BLOCKS): s_jnl_blocks holds the
+	// journal inode's i_block, here an extent root.
+	if sb[0xFD] == 1 && le32(sb, 0xE0) != 0 {
+		root := sb[0x10C : 0x10C+60]
+		if le16(root, 0) == ext4ExtentMagic && le16(root, 6) == 0 {
+			for k := 0; k < min(int(le16(root, 2)), 4); k++ {
+				e := root[12+12*k:]
+				n := int64(le16(e, 4))
+				if n > 32768 {
+					n -= 32768
+				}
+				start := int64(le16(e, 6))<<32 | int64(le32(e, 8))
+				g.journal = append(g.journal, [2]int64{start, n})
+			}
+		}
+	}
 	if g.gdtOff+g.gdtLen > size {
 		return nil, fmt.Errorf("ext4: descriptors past the image")
 	}
@@ -137,7 +164,7 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 			it |= le32(e, 0x28) << 32
 			unused |= int64(le16(e, 0x32)) << 16
 		}
-		gr := ext4Group{blockBitmap: int64(bb), inodeBitmap: int64(ib), inodeTable: int64(it)}
+		gr := ext4Group{blockBitmap: int64(bb), inodeBitmap: int64(ib), inodeTable: int64(it), blockUninit: le16(e, 0x12)&ext4BGBlockUninit != 0}
 		if le16(e, 0x12)&ext4BGInodeUninit == 0 {
 			gr.usedInodes = min(max(inodesPerGroup-unused, 0), inodesPerGroup)
 		}
@@ -188,6 +215,67 @@ func (g *ext4Geom) tableBlocks() []int64 {
 		s.addRange(g.size, gr.inodeTable*g.bs, gr.usedInodes*g.inodeSize)
 	}
 	return s.sorted()
+}
+
+// dataBlocks returns the image blocks holding at least one filesystem block
+// in use (by the groups' block bitmaps) other than the internal journal's,
+// sorted: what a read of every file can touch. It reads one bitmap per
+// group, so call it once the bitmaps are local (metaBlocks has them). A
+// group whose bitmap is uninitialised holds only its own metadata, which
+// metaBlocks has too. Past limit blocks it stops and reports false.
+func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte) error, limit int) ([]int64, bool, error) {
+	fsBlocks := g.size / g.bs
+	perImg := BlockSize / g.bs // filesystem blocks per image block
+	if perImg < 1 {
+		return nil, false, fmt.Errorf("ext4: block size %d", g.bs)
+	}
+	set := blockSet{}
+	bm := make([]byte, g.bs)
+	for i, gr := range g.groups {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		start := g.first + int64(i)*g.perGroup
+		n := min(g.perGroup, fsBlocks-start)
+		if gr.blockUninit || n <= 0 || gr.blockBitmap <= 0 || (gr.blockBitmap+1)*g.bs > g.size {
+			continue
+		}
+		if err := read(gr.blockBitmap*g.bs, bm); err != nil {
+			return nil, false, err
+		}
+		for j := int64(0); j < n; j++ {
+			if j&7 == 0 && bm[j>>3] == 0 {
+				j += 7
+				continue
+			}
+			if bm[j>>3]&(1<<(j&7)) == 0 {
+				continue
+			}
+			fsb := start + j
+			if end, in := g.inJournal(fsb); in {
+				j = end - start - 1
+				continue
+			}
+			ib := fsb / perImg
+			set[ib] = true
+			if len(set) > limit {
+				return nil, false, nil
+			}
+			j = (ib+1)*perImg - start - 1 // the rest of this image block
+		}
+	}
+	return set.sorted(), true, nil
+}
+
+// inJournal reports whether filesystem block fsb is the journal's, and where
+// its extent ends.
+func (g *ext4Geom) inJournal(fsb int64) (int64, bool) {
+	for _, e := range g.journal {
+		if fsb >= e[0] && fsb < e[0]+e[1] {
+			return e[0] + e[1], true
+		}
+	}
+	return 0, false
 }
 
 // dirBlocks scans the used inode tables for directories and returns the

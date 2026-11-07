@@ -351,7 +351,13 @@ func TestColdReadExt4Tree(t *testing.T) {
 	t.Logf("image: %d blocks, %d dirs, %d files, %.0f MB of file data", nblk, direct.dirs, direct.files, float64(direct.bytes)/1e6)
 
 	mc, tr, bucket := newColdClient(t)
-	volimg.SetBatchMemory(2 << 30)
+	// The host's batch memory: L1/16 within 64..512 MiB; a prod host's
+	// cache puts it at 512 MiB (PT_COLDREAD_BATCH_MIB).
+	batchMiB := int64(512)
+	if v := os.Getenv("PT_COLDREAD_BATCH_MIB"); v != "" {
+		fmt.Sscan(v, &batchMiB)
+	}
+	volimg.SetBatchMemory(batchMiB << 20)
 	start := time.Now()
 	f := buildFixtureFrom(t, mc, bucket, nblk, func(b int, buf []byte, cuts []int) bool {
 		if err := fileRead(int64(b)*BlockSize, buf); err != nil {
