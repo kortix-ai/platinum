@@ -1562,8 +1562,10 @@ type StartClaim = { state: 'starting' | 'unarchiving'; token: string };
  * restore to 'stopped' without touching the claim. Lane 2026-11-07 00:25:43: the
  * host finished the restore at .445, the reconciler moved the row at .544, /start
  * looked at .596 and told the owner of a healthy box 404 sandbox_not_found.
- * The token is what says the claim is ours: any other claim stamps a new one, and
- * a delete sets deleted_at.
+ * The token is what says the claim is ours: a new claim stamps a new one, and a
+ * delete sets deleted_at. A failed archive and a resume migrate rollback do put a
+ * row back on 'stopped' without a stamp; both leave the bytes local, so starting
+ * it from there is safe.
  */
 function startClaimHeld(claim: StartClaim) {
   return claim.state === 'unarchiving' ? sqlExpr`state IN ('unarchiving', 'stopped')` : sqlExpr`state = ${claim.state}`;
