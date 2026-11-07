@@ -5571,7 +5571,10 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /** @description Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one. */
+                    command_id?: string;
+                };
             };
         };
         responses: {
@@ -5589,6 +5592,19 @@ export interface operations {
                     };
                 };
             };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        command_id: string;
+                        /** @enum {string} */
+                        state?: "running";
+                    };
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
@@ -5598,6 +5614,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5863,6 +5888,8 @@ export interface operations {
                 "application/json": {
                     /** @description Commit only this mount (default: every read/write mount in a running sandbox). */
                     mount_id?: string;
+                    /** @description Poll the commits a 202 of this volume named instead of starting new ones. */
+                    command_ids?: string[];
                 };
             };
         };
@@ -5886,12 +5913,39 @@ export interface operations {
                     };
                 };
             };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        state?: "running";
+                        command_ids: string[];
+                        commits?: {
+                            mount_id?: string;
+                            sandbox_id?: string;
+                            command_id?: string;
+                        }[];
+                    };
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

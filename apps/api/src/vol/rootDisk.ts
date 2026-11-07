@@ -30,7 +30,7 @@
 //   }
 // and `warning.code` "unsaved_age" when unsaved_age_s passes vol.rpo_warn_s.
 
-import { and, eq, inArray, isNull, like } from 'drizzle-orm';
+import { and, eq, inArray, isNull, like, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { ATTACHED_MOUNT_STATES } from './volumeMountState';
 import { hosts, sandboxes, volumeMounts } from '../db/schema';
@@ -289,14 +289,18 @@ const ROOT_COLUMNS = {
  * root volume are absent from the map; callers answer null for them.
  */
 export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, RootDisk>> {
-  const out = new Map<string, RootDisk>();
   const ids = [...new Set(sandboxIds.filter(Boolean))];
-  if (!ids.length) return out;
+  if (!ids.length) return new Map<string, RootDisk>();
   const rows = await db.select({ ...ROOT_COLUMNS, orgId: sandboxes.orgId, diskGb: sandboxes.diskGb, metadata: sandboxes.metadata })
     .from(volumeMounts)
     .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt)));
+  return rootDisksFromRows(rows);
+}
+
+export function rootDisksFromRows(rows: RootPageRow[]): Map<string, RootDisk> {
+  const out = new Map<string, RootDisk>();
   const { warnS, targetS } = volRpoLimits();
   for (const r of rows) {
     const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;
@@ -348,6 +352,11 @@ export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<s
     .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
+  return workDisksFromRows(rows);
+}
+
+export function workDisksFromRows(rows: WorkPageRow[]): Map<string, WorkDisk> {
+  const out = new Map<string, WorkDisk>();
   rows.sort((a: any, b: any) => (a.path === '/work' ? -1 : b.path === '/work' ? 1 : String(a.path).localeCompare(String(b.path))));
   const { warnS, targetS } = volRpoLimits();
   for (const r of rows) {
@@ -381,6 +390,11 @@ export async function homeDisksFor(sandboxIds: readonly string[]): Promise<Map<s
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.readOnly, false), eq(volumeMounts.subPath, ''),
       like(volumeMounts.mountPath, '/home%'), isNull(volumeMounts.unmountedAt)));
+  return homeDisksFromRows(rows);
+}
+
+export function homeDisksFromRows(rows: WorkPageRow[]): Map<string, WorkDisk> {
+  const out = new Map<string, WorkDisk>();
   rows.sort((a: any, b: any) => (a.path === '/home/dev' ? -1 : b.path === '/home/dev' ? 1 : String(a.path).localeCompare(String(b.path))));
   const { warnS, targetS } = volRpoLimits();
   for (const r of rows) {
@@ -394,4 +408,26 @@ export async function homeDisksFor(sandboxIds: readonly string[]): Promise<Map<s
 /** `home_disk` for one sandbox. */
 export async function homeDiskFor(sandboxId: string): Promise<WorkDisk | null> {
   return (await homeDisksFor([sandboxId])).get(sandboxId) ?? null;
+}
+
+// LIST uses the same row inputs/renderers, correlated only to its bounded page.
+// Arrays retain every candidate so work/home selection stays in the same JS sort.
+type RootPageRow = RootMountLike & RootSandboxLike & { sandboxId: string | null };
+type WorkPageRow = RootMountLike & { sandboxId: string | null; orgId: string; path: string; exclusive?: boolean };
+export function pageDiskColumns() {
+  const inputs = { ...ROOT_COLUMNS, orgId: sql<string>`${sandboxes.orgId}` };
+  // SQL aliases are required: json_agg uses database column labels, not
+  // Drizzle's result mapper (which does not run inside JSON).
+  const aliasedRows = (predicate: SQL) => {
+    const columns = { ...inputs, path: volumeMounts.mountPath, exclusive: volumeMounts.exclusive };
+    const projection = Object.fromEntries(Object.entries(columns).map(([key, value]) => [key, sql`${value}`.as(key)]));
+    return db.select(projection).from(volumeMounts).leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+      .where(and(eq(volumeMounts.sandboxId, sandboxes.id), isNull(volumeMounts.unmountedAt), predicate));
+  };
+  const json = <T>(query: ReturnType<typeof aliasedRows>) => sql<T[]>`(SELECT coalesce(json_agg(annotation), '[]'::json) FROM (${query}) annotation)`;
+  return {
+    __rootInputs: json<Omit<RootPageRow, 'diskGb' | 'metadata'>>(aliasedRows(eq(volumeMounts.mountPath, '/'))),
+    __workInputs: json<WorkPageRow>(aliasedRows(eq(volumeMounts.exclusive, true))),
+    __homeInputs: json<WorkPageRow>(aliasedRows(and(eq(volumeMounts.readOnly, false), eq(volumeMounts.subPath, ''), like(volumeMounts.mountPath, '/home%'))!)),
+  };
 }

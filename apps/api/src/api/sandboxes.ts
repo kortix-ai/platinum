@@ -132,9 +132,9 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
-import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
+import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, pageDiskColumns, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
 import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
-import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
+import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows, type ScratchPageRow } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
@@ -354,6 +354,21 @@ const SANDBOX_INVENTORY_COLUMNS = {
   createdAt: sqlExpr<string>`to_char(${sandboxes.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
 };
 
+// Correlated projections run only for the returned page IDs, never OFFSET rows.
+// A failed projection retries the original page and independently safe lookups.
+function pageAnnotations() {
+  return {
+    ...pageDiskColumns(),
+    __templateInput: sqlExpr<{ name: string; defaultCpu: number | null; defaultRamMb: number | null } | null>`(
+      SELECT json_build_object('name', t.name, 'defaultCpu', t.default_cpu, 'defaultRamMb', t.default_ram_mb)
+      FROM templates t WHERE t.id = ${sandboxes.templateId})`,
+    __scratchInputs: sqlExpr<ScratchPageRow[]>`(SELECT coalesce(json_agg(d), '[]'::json) FROM (
+      SELECT id, size_gb, allocated_bytes, host_id, state FROM sandbox_scratch_disks
+      WHERE id = "sandboxes"."id" AND "sandboxes"."id" ~ '^sbx_[A-Za-z0-9]+$' AND state <> 'deleted'
+    ) d)`,
+  };
+}
+
 /**
  * One page of an org's sandbox list: the OFFSET walks only the ids (an
  * index-only scan of sandboxes_org_created_idx), and the wide columns are read
@@ -363,13 +378,13 @@ const SANDBOX_INVENTORY_COLUMNS = {
  * statement timeout (503); at offset 5,000 the wide read was 1,666-2,429 ms
  * (3,915 buffers from disk), this shape 3.3 ms (5).
  */
-export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false) {
+export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false, annotated = false) {
   const page = sqlExpr`(
     SELECT id FROM sandboxes WHERE ${where}
      ORDER BY created_at DESC, id DESC
      LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(withTotal ? { ...SANDBOX_INVENTORY_COLUMNS, listTotal: listTotalColumn(where) } : SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+  return connection.select({ ...SANDBOX_INVENTORY_COLUMNS, ...(withTotal ? { listTotal: listTotalColumn(where) } : {}), ...(annotated ? pageAnnotations() : {}) }).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
@@ -383,7 +398,7 @@ export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, l
 const listTotalColumn = (where: SQL) => sqlExpr<number>`(SELECT count(*)::int FROM sandboxes WHERE ${where})`.mapWith(Number);
 
 /** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
-export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false) {
+export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false, annotated = false) {
   const page = sqlExpr`(
     WITH child_keys AS MATERIALIZED (
       SELECT id, created_at FROM sandboxes WHERE ${where}
@@ -391,7 +406,7 @@ export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: S
     SELECT id FROM child_keys ORDER BY created_at DESC, id DESC
     LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(withTotal ? { ...SANDBOX_INVENTORY_COLUMNS, listTotal: listTotalColumn(where) } : SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
+  return connection.select({ ...SANDBOX_INVENTORY_COLUMNS, ...(withTotal ? { listTotal: listTotalColumn(where) } : {}), ...(annotated ? pageAnnotations() : {}) }).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
@@ -5702,10 +5717,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
     const childPage = !adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null';
+    let annotated = true;
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
       const rows = await (childPage
-        ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
-        : sandboxPage(connection, where!, prefix, peers.length ? 0 : offset));
+        ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset, false, annotated)
+        : sandboxPage(connection, where!, prefix, peers.length ? 0 : offset, false, annotated));
       const total = paginated
         ? (await connection.execute<{ count: number }>(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`))[0].count
         : 0;
@@ -5723,39 +5739,75 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const pageOffset = peers.length ? 0 : offset;
     const readPageWithTotal = async (): Promise<{ rows: any[]; total: number }> => {
       const rows = await (childPage
-        ? sandboxChildPage(db, where!, prefix, pageOffset, true)
-        : sandboxPage(db, where!, prefix, pageOffset, true)) as any[];
+        ? sandboxChildPage(db, where!, prefix, pageOffset, true, annotated)
+        : sandboxPage(db, where!, prefix, pageOffset, true, annotated)) as any[];
       if (!rows.length && pageOffset === 0) return { rows, total: 0 };
       if (!rows.length) return db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' });
       const total = Number(rows[0].listTotal);
       for (const r of rows) delete r.listTotal;
       return { rows, total };
     };
-    const { rows, total: localTotal } = paginated ? await readPageWithTotal() : await readLocalPage(db);
-    // The page's lookups each read only the page's rows, so they go out
-    // together, one round trip instead of three in a row: the template name
-    // for the UI (one batched lookup for the local page or regional prefix),
-    // root_disk/work_disk/home_disk (vol/rootDisk.ts) and scratch_disk.
+    let page;
+    try { page = paginated ? await readPageWithTotal() : await readLocalPage(db); }
+    catch (e) {
+      // Annotation errors must not hide the inventory or suppress healthy disks.
+      // No transaction was left open here: any empty-page transaction rolled back.
+      console.warn('[sandbox_list] page annotations failed; retrying plain page', (e as Error)?.message);
+      annotated = false;
+      page = paginated ? await readPageWithTotal() : await readLocalPage(db);
+    }
+    const { rows, total: localTotal } = page;
+    // The source statement carries only the bounded page's annotation inputs.
+    // The plain-page error fallback retains the independent legacy lookups.
     const tplIds = [...new Set((rows as any[]).map((r) => r.templateId).filter((v): v is string => !!v))];
     const base = (rows as any[]).map(withPublicRegion) as any[];
-    const [tpls, rooted, scratched] = await Promise.all([
-      tplIds.length
-        ? db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds))
-        : Promise.resolve(null),
-      withRootDisks(base),
-      withScratchDisks(base),
-    ]);
-    const tplById = new Map((tpls ?? []).map((t) => [t.id, t]));
-    const out = rooted.map((r: any, i: number) => {
-      const row: any = { ...r, scratch_disk: scratched[i]!.scratch_disk };
-      if (tpls) {
-        const t = tplById.get(row.templateId);
-        row.templateName = t?.name ?? null;
-        // Not a response field: liveLimits below reads it and drops it.
-        row.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
-      }
-      return row;
-    });
+    let out: any[];
+    if (annotated) {
+      const hasTemplates = tplIds.length > 0;
+      // Legacy helpers isolate rendering failures per annotation type across
+      // the page too (e.g. a scratch expiry outside JS's Date range).
+      const safe = <T>(name: string, render: () => Map<string, T>): Map<string, T> => {
+        try { return render(); } catch (e) {
+          console.warn(`[${name}_disk] lookup failed`, (e as Error)?.message);
+          return new Map();
+        }
+      };
+      const roots = safe('root', () => rootDisksFromRows(base.flatMap(r => r.__rootInputs.map((m: any) => ({ ...m, diskGb: r.diskGb, metadata: r.metadata })))));
+      const work = safe('work', () => workDisksFromRows(base.flatMap(r => r.__workInputs)));
+      const home = safe('home', () => homeDisksFromRows(base.flatMap(r => r.__homeInputs)));
+      const scratch = safe('scratch', () => scratchDisksFromRows(base, base.flatMap(r => r.__scratchInputs)));
+      out = base.map((r: any) => {
+        const { __rootInputs, __workInputs, __homeInputs, __scratchInputs, __templateInput: t, ...row } = r;
+        row.root_disk = roots.get(row.id) ?? null;
+        row.work_disk = work.get(row.id) ?? null;
+        row.home_disk = home.get(row.id) ?? null;
+        row.scratch_disk = scratch.get(row.id) ?? null;
+        if (hasTemplates) {
+          row.templateName = t?.name ?? null;
+          row.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
+        }
+        return row;
+      });
+    } else {
+      const [tpls, rooted, scratched] = await Promise.all([
+        tplIds.length
+          ? db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds))
+          : Promise.resolve(null),
+        withRootDisks(base),
+        withScratchDisks(base),
+      ]);
+      const tplById = new Map((tpls ?? []).map((t) => [t.id, t]));
+      out = rooted.map((r: any, i: number) => {
+        const row: any = { ...r, scratch_disk: scratched[i]!.scratch_disk };
+        if (tpls) {
+          const t = tplById.get(row.templateId);
+          row.templateName = t?.name ?? null;
+          // Not a response field: liveLimits below reads it and drops it.
+          row.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
+        }
+        return row;
+      });
+    }
     // live_resize: pure, from each row's own metadata (liveResize.ts), held to
     // what /resize would accept for it (liveLimits).
     { const { liveResizeView } = await import('../liveResize');

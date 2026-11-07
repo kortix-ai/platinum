@@ -1075,7 +1075,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
-  'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' } } },
+  'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
   'POST /v1/volumes/{v}/files/upload': {
@@ -1113,7 +1113,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     required: ['volume'],
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true }, command_id: { type: 'string', description: 'Poll a commit this mount already started (the command_id of its 202) instead of starting one.' } } },
-  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: {} },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: { command_id: { type: 'string', description: 'Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one.' } } },
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
     description: 'Clone the latest or selected sandbox snapshot.',
@@ -1654,7 +1654,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '404': ref('ApiError'),
   },
-  'POST /v1/volumes/{v}/commit': { '200': { type: 'object', properties: { commit_id: { type: 'string', description: 'The head commit that holds every commit below: wait on it.' }, head_commit_id: { type: 'string' }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, commit_id: { type: 'string' }, outcome: { type: 'string' } } } } }, required: ['commit_id', 'head_commit_id', 'commits'] } },
+  'POST /v1/volumes/{v}/commit': {
+    '200': { type: 'object', properties: { commit_id: { type: 'string', description: 'The head commit that holds every commit below: wait on it.' }, head_commit_id: { type: 'string' }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, commit_id: { type: 'string' }, outcome: { type: 'string' } } } } }, required: ['commit_id', 'head_commit_id', 'commits'] },
+    '202': { type: 'object', description: 'A commit is still running: POST again with these command_ids to keep waiting. Answered only to a request that sends Prefer: respond-async; others are held up to 55 s, then get the retryable 503 commit_failed (with command_ids).', properties: { state: { type: 'string', enum: ['running'] }, command_ids: { type: 'array', items: { type: 'string' } }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, command_id: { type: 'string' } } } } }, required: ['command_ids'] },
+    '503': ref('ApiError'),
+  },
   'GET /v1/volumes/{v}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
   'GET /v1/volumes/{v}/mounts/{mount}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
   'GET /v1/volumes/{v}/commits': {
@@ -1744,7 +1748,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {
     '200': ref('CommitResult'),
-    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others get the retryable 503 commit_failed.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
+    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed (with command_id).', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
     '409': ref('ApiError'), '503': ref('ApiError'),
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': {
@@ -1756,7 +1760,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       },
       required: ['commit', 'head_commit_id', 'mounted_commit_id', 'generation'],
     },
-    '409': ref('ApiError'),
+    '202': { type: 'object', description: 'The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed (with command_id). A pull sent while the mount is already pulling waits on that pull.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
+    '409': ref('ApiError'), '503': ref('ApiError'),
   },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },

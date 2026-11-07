@@ -74,6 +74,8 @@ _LONG_CALL_S = 180.0
 _COMMIT_WAIT_BUDGET_S = 15 * 60.0
 #: Seconds one commit request asks the server to wait before it answers 202 (the server caps it).
 _COMMIT_POLL_WAIT_S = 20
+#: One publish request: a server that does not answer 202 holds it up to 55 s.
+_PUBLISH_CALL_S = 70.0
 
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
@@ -759,12 +761,28 @@ class Volume(_VolumeBase):
         return dict(self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
     # ── publish and wait (handoffs between sandboxes) ──
-    def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
+    def commit(self, *, mount_id: Optional[str] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit every read/write mount of this volume in a running sandbox (or
         only ``mount_id``) and wait for the merges. ``commit_id`` in the answer is
-        the head that holds them all: a reader passes it to :meth:`wait_for`."""
-        body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
-        r = self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+        the head that holds them all: a reader passes it to :meth:`wait_for`. A
+        commit still running is polled until it lands, for up to ``timeout``
+        seconds (default 15 min) in all; past that a :class:`PlatinumTimeoutError`
+        names its ``command_ids``, and the commits carry on. ``commit_failed`` is
+        retried a few times first."""
+        path = f"{self._base}/commit"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_ids: Optional[List[str]] = None
+            while True:
+                body, headers = _publish_poll(deadline, command_ids, mount_id, path)
+                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_ids = out.get("command_ids") or command_ids
+
+        r = dict(_sync_commit_retry(attempt))
         if r.get("head_commit_id"):
             self._data["head_commit_id"] = r["head_commit_id"]
         return dict(r)
@@ -1138,6 +1156,37 @@ def _commit_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple
     return body, {"prefer": f"respond-async, wait={wait_s}"}
 
 
+def _pull_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next pull request: its body and its ``Prefer`` header. A 202 is the
+    pull still running, asked about again by its id; a retry after a
+    ``commit_failed`` starts over without one (the server joins a pull still
+    running on the mount)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_id": command_id},
+            f"POST {path}: the pull is still running after the caller's timeout "
+            f"(command {command_id}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"command_id": command_id} if command_id else {}
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
+def _publish_poll(deadline: float, command_ids: Optional[List[str]], mount_id: Optional[str],
+                  path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next publish request: its body and its ``Prefer`` header. A 202 is a
+    commit still running, asked about again by the ids it named."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_ids": command_ids},
+            f"POST {path}: a commit is still running after the caller's timeout "
+            f"(commands {', '.join(command_ids or [])}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"command_ids": command_ids} if command_ids else ({"mount_id": mount_id} if mount_id else {})
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
 def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
     attempt = 0
     while True:
@@ -1274,12 +1323,27 @@ class SandboxVolume:
 
         return dict(_sync_commit_retry(attempt))
 
-    def pull(self) -> Dict[str, Any]:
+    def pull(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit pending changes, then switch the mount to the latest head.
-        Raises :class:`VolumeBusyError` (with ``holders``) while a process holds
-        a file open on it."""
-        return dict(_sync_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+        A pull still running is polled until it lands, for up to ``timeout``
+        seconds (default 15 min) in all; past that a
+        :class:`PlatinumTimeoutError` names its ``command_id``, and the pull
+        carries on. Raises :class:`VolumeBusyError` (with ``holders``) while a
+        process holds a file open on it."""
+        path = f"{self._base}/pull"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _pull_poll(deadline, command_id, path)
+                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(_sync_commit_retry(attempt))
 
     def detach(self, *, commit: bool = True) -> Dict[str, Any]:
         """Unmount, committing first unless ``commit=False``."""
@@ -1435,9 +1499,21 @@ class AsyncVolume(_VolumeBase):
     async def health(self, *, probe: bool = True) -> Dict[str, Any]:
         return dict(await self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
-    async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
-        r = await self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+    async def commit(self, *, mount_id: Optional[str] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+        path = f"{self._base}/commit"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_ids: Optional[List[str]] = None
+            while True:
+                body, headers = _publish_poll(deadline, command_ids, mount_id, path)
+                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_ids = out.get("command_ids") or command_ids
+
+        r = dict(await _async_commit_retry(attempt))
         if r.get("head_commit_id"):
             self._data["head_commit_id"] = r["head_commit_id"]
         return dict(r)
@@ -1846,9 +1922,21 @@ class AsyncSandboxVolume(SandboxVolume):
 
         return dict(await _async_commit_retry(attempt))
 
-    async def pull(self) -> Dict[str, Any]:  # type: ignore[override]
-        return dict(await _async_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+    async def pull(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
+        path = f"{self._base}/pull"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _pull_poll(deadline, command_id, path)
+                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(await _async_commit_retry(attempt))
 
     async def detach(self, *, commit: bool = True) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},
