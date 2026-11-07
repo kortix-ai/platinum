@@ -29,6 +29,7 @@
 
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
+import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
 import { isHomeRegion } from './cpRegion';
@@ -3277,6 +3278,13 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * at the 30 s statement_timeout. Both ran every 5 minutes, against a 2.7 GB
  * table, on a small DB instance. Alone, this query takes 1.5 s cold. An array
  * of known length plans as primary-key lookups.
+ *
+ * It reads on the billing loops' client, not on the reconciler's. It walks both
+ * indexes whole, so it grows with the ledger: prod 2026-11-07, 69,741 open
+ * watermarks and 249,652 ledger rows for one answer, 8.8 s, nearly all of it
+ * disk reads. That was 10 of the 19 hedges in 3 hours, and reconciler statements
+ * queued behind it for 5 s. Same database and same rows, so nothing changes in
+ * what it finds.
  */
 const DELETED_OPEN_WATERMARKS = sql`
   SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
@@ -3291,7 +3299,7 @@ const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   let cand: string[] = [];
   try {
-    cand = ((await db.execute(DELETED_OPEN_WATERMARKS)) as any[]).map((r) => r.sandbox_id as string);
+    cand = ((await billingReadDb().execute(DELETED_OPEN_WATERMARKS)) as any[]).map((r) => r.sandbox_id as string);
   } catch (e: any) { console.warn(`[reconciler] watermark close candidates err: ${e.message}`); }
 
   if (cand.length > 0) try {

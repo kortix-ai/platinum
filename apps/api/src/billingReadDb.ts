@@ -1,6 +1,8 @@
 // The billing loops' own read client: the sampler's per-minute candidate scan
-// (billing.ts sampleUptime) and the post-cutover sentinel's checks
-// (billingCutover.ts startBoundarySentinel) read here, never on the request pool.
+// (billing.ts sampleUptime), the post-cutover sentinel's checks
+// (billingCutover.ts startBoundarySentinel) and the watermark close-out's
+// candidate scan (reconciler.ts DELETED_OPEN_WATERMARKS) read here, never on the
+// request pool or the reconciler's.
 //
 // postgres.js puts a new statement on a BUSY connection once every connection
 // in the pool is in use, so a slow read on the request pool holds up the
