@@ -367,3 +367,32 @@ dbTest('a pull that failed keeps its error code, and a queued merge is waited on
   expect((await r.json() as any).commit).toMatchObject({ commit_id: side, outcome: 'queued' });
   expect(Date.now() - t).toBeLessThan(1_000 + COMMIT_HOLDS.mergeGraceMs + 3_000);
 }, 90_000);
+
+// The host's pull command is done before its completion moves the mount out
+// of 'pulling'. A pull sent in between must not be handed the finished pull:
+// its commit holds nothing written since.
+dbTest('a finished pull is never joined: a new pull starts once the mount settles, or the answer is a retryable 503', async () => {
+  const sbx = await mountedSandbox();
+  const a = (await (await pull(sbx, {}, ASYNC)).json() as any).command_id;
+  await finish(a, 'done', { mountedCommitId: head, generation: 2 });
+
+  // The mount stays 'pulling': retryable, and no second pull and no stale 200.
+  const stuck = await pull(sbx, {}, ASYNC);
+  expect(stuck.status).toBe(503);
+  expect(await stuck.json()).toMatchObject({ code: 'commit_failed', retryable: true });
+  expect((await pullCommands(sbx)).length).toBe(1);
+
+  // The completion lands during the wait: a new pull starts.
+  setTimeout(() => { void pg`UPDATE volume_mounts SET state = 'mounted', generation = 2 WHERE sandbox_id = ${sbx}`.execute(); }, 200);
+  const next = await pull(sbx, {}, { prefer: 'respond-async, wait=3' });
+  expect(next.status).toBe(202);
+  const b = (await next.json() as any).command_id;
+  expect(b).not.toBe(a);
+  expect((await pullCommands(sbx)).length).toBe(2);
+
+  // A poll that asks not to wait still reads the command once.
+  await finishPull(sbx, b, { generation: 3 });
+  const now = await pull(sbx, { command_id: b }, { prefer: 'respond-async, wait=0' });
+  expect(now.status).toBe(200);
+  expect((await now.json() as any).generation).toBe(3);
+}, 90_000);

@@ -1539,7 +1539,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // COMMIT_MERGE_GRACE_MS past it: the whole answer stays inside the edge's
     // budget (COMMIT_HOLDS).
     const deadline = Date.now() + pref.waitMs;
-    const cmd = pref.async ? await waitForCommand(cmdId, pref.waitMs) : await holdingRequest(c, () => waitForCommand(cmdId, pref.waitMs));
+    const cmd = pref.async ? await commandWithin(cmdId, pref.waitMs) : await holdingRequest(c, () => waitForCommand(cmdId, pref.waitMs));
     if (!cmd) {
       if (pref.async) return running(cmdId);
       throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
@@ -1571,47 +1571,64 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const hold = <T>(wait: () => Promise<T>): Promise<T> => (pref.async ? wait() : holdingRequest(c, wait));
     return hold(async () => {
       let cmdId: string;
-      let fresh: { headId: string; mountedId: string } | null = null;
+      let fresh: { headId: string; mountedId: string; generation: number } | null = null;
+      let joinedId: string | null = null;
       if (body.command_id !== undefined) {
         // A poll of a pull this mount already started: answer for that command.
         if (typeof body.command_id !== 'string') return err(c, 400, 'bad_request', 'command_id must be a string');
         const own = await mountPullCommand(sbx.id, m.id, body.command_id);
         if (!own) return err(c, 404, 'not_found', `no pull ${JSON.stringify(body.command_id)} on this mount`);
-        cmdId = own;
-      } else if (m.state === 'pulling' && sbx.state === 'running') {
-        // A pull still running on this mount (a retry of one whose answer was
-        // lost, or a second caller): wait on that one instead of refusing.
-        const inflight = await mountPullCommand(sbx.id, m.id);
-        if (!inflight) throw new VolConflict(409, 'mount_state_changed', 'the mount is pulling; retry', { retryable: true });
-        cmdId = inflight;
+        cmdId = own.id;
       } else {
-        if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
-        if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
-        if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
-        if (m.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
-        if (m.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');
-        const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
-        const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
-        if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');
-        let headRef = refOf(head);
-        if (m.subPath) {
-          const derived = await ensureSubimage(vol, head, m.subPath, Math.min(MOUNT_WAIT_MS, left()));
-          if (!derived) throw new VolConflict(503, 'unavailable', 'the head is still being prepared for this sub_path mount', { retry_after: 2 });
-          headRef = derived;
+        let cur = m;
+        if (cur.state === 'pulling' && sbx.state === 'running') {
+          // A pull still running on this mount (a retry of one whose answer
+          // was lost, or a second caller): wait on that one instead of
+          // refusing. One already finished is never joined: its commit holds
+          // nothing written since. Its completion moves the mount out of
+          // 'pulling' just after the command row; give that a moment, then
+          // start a new pull.
+          const latest = await mountPullCommand(sbx.id, m.id);
+          if (latest && latest.status !== 'done' && latest.status !== 'failed') joinedId = latest.id;
+          else {
+            const after = await waitUntil(mountKey(m.id), Math.min(2_000, left()), async () => {
+              const row = await findSandboxMount(sbx.id, m.id);
+              return row && row.state !== 'pulling' ? row : null;
+            });
+            if (!after) throw new VolConflict(503, 'commit_failed', 'the mount is finishing its last pull; retry', { retryable: true, retry_after: 1 });
+            cur = after;
+          }
         }
-        // Only a mount still as read (mounted, on the sandbox's host, at that
-        // generation) is pulled. One a stop, detach or start moved meanwhile was
-        // sent a pull all the same, whose completion then wrote over the move.
-        cmdId = await db.transaction(async (tx: any) => {
-          const took = await guardedMountUpdate(tx, m.id, ['mounted'], { state: 'pulling', updatedAt: new Date() }, { hostId: m.hostId, generation: Number(m.generation) });
-          if (!took.length) throw new VolConflict(409, 'mount_state_changed', 'the mount changed state while the pull was starting; retry', { retryable: true });
-          return enqueueTx(sbx.hostId!, sbx.id, 'volume.pull', { sandboxId: sbx.id, mountId: m.id, head: headRef }, tx);
-        });
-        wakeHost(sbx.hostId);
-        await audit(c, 'sandbox.volume.pull', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, head: head.id, command_id: cmdId } });
-        fresh = { headId: head.id, mountedId: headRef.commitId };
+        if (joinedId) cmdId = joinedId;
+        else {
+          if (cur.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+          if (cur.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
+          if (sbx.state !== 'running' || !sbx.hostId || cur.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+          if (cur.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
+          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');
+          const [vol] = await db.select().from(volumes).where(eq(volumes.id, cur.volumeId)).limit(1);
+          const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+          if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');
+          let headRef = refOf(head);
+          if (cur.subPath) {
+            const derived = await ensureSubimage(vol, head, cur.subPath, Math.min(MOUNT_WAIT_MS, left()));
+            if (!derived) throw new VolConflict(503, 'unavailable', 'the head is still being prepared for this sub_path mount', { retry_after: 2 });
+            headRef = derived;
+          }
+          // Only a mount still as read (mounted, on the sandbox's host, at that
+          // generation) is pulled. One a stop, detach or start moved meanwhile was
+          // sent a pull all the same, whose completion then wrote over the move.
+          cmdId = await db.transaction(async (tx: any) => {
+            const took = await guardedMountUpdate(tx, cur.id, ['mounted'], { state: 'pulling', updatedAt: new Date() }, { hostId: cur.hostId, generation: Number(cur.generation) });
+            if (!took.length) throw new VolConflict(409, 'mount_state_changed', 'the mount changed state while the pull was starting; retry', { retryable: true });
+            return enqueueTx(sbx.hostId!, sbx.id, 'volume.pull', { sandboxId: sbx.id, mountId: cur.id, head: headRef }, tx);
+          });
+          wakeHost(sbx.hostId);
+          await audit(c, 'sandbox.volume.pull', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: cur.id, head: head.id, command_id: cmdId } });
+          fresh = { headId: head.id, mountedId: headRef.commitId, generation: Number(cur.generation) };
+        }
       }
-      const cmd = await waitForCommand(cmdId, left());
+      const cmd = await commandWithin(cmdId, left());
       if (!cmd) {
         if (pref.async) return running(cmdId);
         throw new VolConflict(503, 'commit_failed', 'the pull is still running; poll it with its command_id', { retryable: true, command_id: cmdId });
@@ -1628,7 +1645,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return c.json({
         commit, head_commit_id: (await currentHead(m.volumeId)) ?? fresh?.headId ?? asked,
         mounted_commit_id: r.mountedCommitId ?? fresh?.mountedId ?? asked,
-        generation: Number(r.generation ?? (fresh ? Number(m.generation) + 1 : settled?.g ?? m.generation)),
+        generation: Number(r.generation ?? (fresh ? fresh.generation + 1 : settled?.g ?? m.generation)),
       });
     });
   }));
@@ -1637,11 +1654,21 @@ export const sandboxVolumesRoute = new Hono<Env>()
  * The pull command `id` of this mount's sandbox, or with no id the mount's
  * latest pull: the one a mount in 'pulling' is waiting on.
  */
-async function mountPullCommand(sandboxId: string, mountId: string, id?: string): Promise<string | null> {
-  const [row] = await db.select({ id: hostCommands.id }).from(hostCommands)
+async function mountPullCommand(sandboxId: string, mountId: string, id?: string): Promise<{ id: string; status: string } | null> {
+  const [row] = await db.select({ id: hostCommands.id, status: hostCommands.status }).from(hostCommands)
     .where(and(id ? eq(hostCommands.id, id) : undefined, eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'volume.pull'),
       sql`${hostCommands.payload}->>'mountId' = ${mountId}`))
     .orderBy(desc(hostCommands.createdAt)).limit(1);
-  return row?.id ?? null;
+  return row ?? null;
+}
+
+/**
+ * waitForCommand, except that a wait of 0 (`Prefer: respond-async, wait=0`)
+ * still reads the command once: a poll of one that has finished answers it.
+ */
+async function commandWithin(cmdId: string, waitMs: number) {
+  if (waitMs > 0) return waitForCommand(cmdId, waitMs);
+  const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+  return cmd && (cmd.status === 'done' || cmd.status === 'failed') ? cmd : null;
 }
 
