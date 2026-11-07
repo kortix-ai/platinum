@@ -243,3 +243,45 @@ func TestStopFlushWithoutFastAckWaits(t *testing.T) {
 		t.Fatalf("answer %+v err %v", a.res, a.err)
 	}
 }
+
+// A host that goes silent after its stop was answered early leaves the head
+// CAS to another host: the stop's commit request is pinned on the L2 (the
+// landing record the answer names), and another daemon of the same L2 ring
+// lands it for the silent host, its intent left out.
+func TestLandingRecordLandsTheCommitFromAnotherHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cp := newGatedCP(1) // the first host's head CAS never lands: it went silent
+	l2 := newPinL2()
+	a := newAckBehindMount(t, cp, l2)
+	if err := a.writeAt(ctx, bytes.Repeat([]byte("last writes "), 2000), 2*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, a)
+	ans := <-flushBehindAsync(ctx, a)
+	if ans.err != nil || !ans.res.Landing || ans.res.LandingRecord == nil {
+		t.Fatalf("answer %+v err %v: want landing with a landing record", ans.res, ans.err)
+	}
+	rec := *ans.res.LandingRecord
+	other := newGatedCP(0)
+	b := newAckBehindMount(t, other, l2)
+	req := LandReq{OrgID: a.org(), VolumeID: a.st.VolumeID, MountID: a.st.MountID, Generation: a.st.Generation,
+		CommitID: e.commitID, FromHostID: "host_silent", L2Node: rec.Node, L2Sha: rec.Sha}
+	bad := req
+	bad.CommitID = "vc_other"
+	if _, err := b.d.Land(ctx, bad); err == nil {
+		t.Fatal("a landing record landed as another commit")
+	}
+	resp, err := b.d.Land(ctx, req)
+	if err != nil || resp.Outcome != "fast" {
+		t.Fatalf("land: %+v %v", resp, err)
+	}
+	other.mu.Lock()
+	got := other.reqs
+	other.mu.Unlock()
+	if len(got) != 1 || got[0].CommitID != e.commitID || got[0].LandFor != "host_silent" || got[0].IntentID != "" ||
+		got[0].ImageSha != ans.res.Ref.ImageSha || len(got[0].PendingBlocks) == 0 {
+		t.Fatalf("landed request %+v; want commit %s at %s for host_silent with its pending blocks", got, e.commitID, ans.res.Ref.ImageSha)
+	}
+	close(cp.gates[0])
+}

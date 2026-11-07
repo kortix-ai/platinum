@@ -2768,18 +2768,6 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			req.Meta, meta = nil, nil
 		}
 	}
-	// The changed blocks are on L1 and the L2 (or in S3), the marker and the
-	// inline metadata on disk: a stop waiting on this epoch may be answered
-	// now, and the head CAS lands behind it (ackbehind.go).
-	if !e.carrier {
-		refusedN, _ := fa.refusal()
-		unpinned := 0
-		if useBehind {
-			unpinned = len(wdirty)
-		}
-		m.noteDurable(e, landingRef(st, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}),
-			ackBehindOK(st, m.d.cfg.L2 != nil, len(dirty), int(refusedN), unpinned, chunked, useBehind))
-	}
 	enterStage(ctx, "submit")
 	intentID, ierr := intent.wait()
 	cpr := m.newCPRetry(ctx, e.commitID)
@@ -2822,6 +2810,19 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		req.Command = &CommitCommand{IDs: fin.ids, Result: planned}
 	}
 	req.SaveAfter = m.saveAfter(e)
+	// The changed blocks are on L1 and the L2, the marker and the inline
+	// metadata on disk, and the request built: a stop waiting on this epoch
+	// may be answered once the request is pinned on the L2 too, and the head
+	// CAS lands behind it (ackbehind.go).
+	if !e.carrier {
+		refusedN, _ := fa.refusal()
+		unpinned := 0
+		if useBehind {
+			unpinned = len(wdirty)
+		}
+		m.noteDurable(ctx, e, landingRef(st, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}),
+			ackBehindOK(st, m.d.cfg.L2 != nil, len(dirty), int(refusedN), unpinned, chunked, useBehind), req)
+	}
 	tCAS0 := time.Now()
 	// The point of no return: once sent, the head CAS may land, and a try
 	// cut after it would leave its epoch frozen under an id the control

@@ -2,6 +2,8 @@ package vold
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -31,26 +33,133 @@ import (
 // and such a stop waits for the whole commit as before. So does a stop that
 // finds nothing to commit, or whose try fails before its wave is done.
 
+// The commit itself must outlive this host too: its blocks are on the L2, but
+// the request that lands it (the image, the index, the inline metadata, the
+// pending blocks) was only on this host's disk. So before the stop is
+// answered early, the request goes to the L2 as well, pinned like the
+// blocks: a landing record. The stop's completion names it, and when this
+// host goes silent before its head CAS lands, the control plane has another
+// host land it from the record (Daemon.Land, volume.land). A record the L2
+// refuses means no early answer: the stop waits for the head CAS as before.
+
+// landingRecord is the head CAS of a stop's final commit, as its host would
+// send it, for another host to send instead.
+type landingRecord struct {
+	OrgID string    `json:"orgId"`
+	Req   CommitReq `json:"req"`
+}
+
+// LandingRecord names a landing record on the L2: its sha (the record is
+// content-addressed, verified like a block) and the node it was put on.
+type LandingRecord struct {
+	Sha  string `json:"sha"`
+	Node string `json:"node,omitempty"`
+}
+
+// landingPinFor is how long a landing record stays pinned on the L2: far
+// past any silence the control plane waits out before it lands the commit
+// elsewhere (volume.land).
+var landingPinFor = 24 * time.Hour
+
 // durableWait is a stop's flush waiting for the try that commits epoch e to
 // reach its durable point.
 type durableWait struct {
 	e    *epoch
 	once sync.Once
-	ch   chan CommitRef
+	ch   chan durableAt
 }
 
-func (w *durableWait) signal(ref CommitRef) {
-	w.once.Do(func() { w.ch <- ref })
+type durableAt struct {
+	ref CommitRef
+	rec LandingRecord
 }
 
-// noteDurable is called by every try right before its head CAS. ok: the
-// wave left every changed block on L1 and the L2 (ackBehindOK).
-func (m *Mount) noteDurable(e *epoch, ref CommitRef, ok bool) {
+func (w *durableWait) signal(at durableAt) {
+	w.once.Do(func() { w.ch <- at })
+}
+
+// noteDurable is called by every try right before its head CAS, with the
+// request it is about to send. ok: the wave left every changed block on L1
+// and the L2 (ackBehindOK). A stop waiting on e is answered once the
+// request's landing record is pinned on the L2 too.
+func (m *Mount) noteDurable(ctx context.Context, e *epoch, ref CommitRef, ok bool, req CommitReq) {
 	w := m.durableWant.Load()
 	if w == nil || w.e != e || !ok {
 		return
 	}
-	w.signal(ref)
+	rec, err := m.d.putLandingRecord(ctx, m.org(), req)
+	if err != nil {
+		log.Printf("[vold] %s commit %s: landing record not on the L2 (%v); the stop waits for the head CAS", m.key(), e.commitID, err)
+		return
+	}
+	w.signal(durableAt{ref: ref, rec: rec})
+}
+
+// putLandingRecord pins req on the L2 as a landing record.
+func (d *Daemon) putLandingRecord(ctx context.Context, org string, req CommitReq) (LandingRecord, error) {
+	if d.l2 == nil || d.l2.c == nil {
+		return LandingRecord{}, ErrStoreDisabled
+	}
+	req.Command = nil // a command is the original host's to finish
+	raw, err := json.Marshal(landingRecord{OrgID: org, Req: req})
+	if err != nil {
+		return LandingRecord{}, err
+	}
+	sha := sum(raw).String()
+	node, err := d.l2.putPinned(ctx, org, sha, raw, time.Now().Add(landingPinFor))
+	if err != nil {
+		return LandingRecord{}, err
+	}
+	return LandingRecord{Sha: sha, Node: node}, nil
+}
+
+// LandReq asks a host to land another host's stop commit from its landing
+// record (volume.land).
+type LandReq struct {
+	OrgID      string `json:"orgId"`
+	VolumeID   string `json:"volumeId"`
+	MountID    string `json:"mountId"`
+	Generation int    `json:"generation"`
+	CommitID   string `json:"commitId"`
+	FromHostID string `json:"fromHostId"`
+	L2Node     string `json:"l2Node,omitempty"`
+	L2Sha      string `json:"l2Sha"`
+}
+
+// Land sends the head CAS a silent host never sent: the request is read
+// back from the L2 (verified against its sha, and it must be the commit the
+// control plane asked for), and submitted for that host (CommitReq.LandFor).
+// Its intent is left out: it was the other host's. The control plane
+// answers it like that host's own submit, idempotent by commit id.
+func (d *Daemon) Land(ctx context.Context, r LandReq) (CommitResp, error) {
+	if validSha(r.L2Sha) != nil || r.OrgID == "" || r.CommitID == "" || r.MountID == "" || r.FromHostID == "" {
+		return CommitResp{}, fmt.Errorf("vold land: invalid request")
+	}
+	if d.cfg.CP == nil || d.l2 == nil || d.l2.c == nil {
+		return CommitResp{}, &CodedError{Code: "unavailable", Msg: "no regional cache or control plane on this host", Retryable: true}
+	}
+	raw, err := d.l2.getObjectAt(ctx, r.OrgID, r.L2Sha, r.L2Node)
+	if err == nil && sum(raw).String() != r.L2Sha {
+		err = fmt.Errorf("landing record %s hashes to %s", r.L2Sha, sum(raw).String())
+	}
+	if err != nil {
+		return CommitResp{}, fmt.Errorf("vold land: read landing record: %w", err)
+	}
+	var rec landingRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return CommitResp{}, fmt.Errorf("vold land: landing record: %w", err)
+	}
+	q := rec.Req
+	if rec.OrgID != r.OrgID || q.CommitID != r.CommitID || q.MountID != r.MountID || q.VolumeID != r.VolumeID || q.Generation != r.Generation {
+		return CommitResp{}, fmt.Errorf("vold land: landing record %s is not commit %s of mount %s/g%d", r.L2Sha, r.CommitID, r.MountID, r.Generation)
+	}
+	q.IntentID, q.Command, q.LandFor = "", nil, r.FromHostID
+	resp, err := d.cfg.CP.SubmitCommit(ctx, q)
+	if err != nil {
+		return resp, fmt.Errorf("vold land: submit commit %s: %w", r.CommitID, err)
+	}
+	log.Printf("[vold] landed commit %s of mount %s/g%d for host %s from its landing record: %s", r.CommitID, r.MountID, r.Generation, r.FromHostID, resp.Outcome)
+	return resp, nil
 }
 
 // ackBehindOK: a try's wave left every changed block on L1 and the L2 (or
@@ -97,7 +206,7 @@ func (m *Mount) AwaitFlushedBehind(ctx context.Context) (CommitResult, error) {
 		return m.AwaitFlushed(ctx)
 	}
 	last := ls.frozen[0]
-	w := &durableWait{e: last, ch: make(chan CommitRef, 1)}
+	w := &durableWait{e: last, ch: make(chan durableAt, 1)}
 	if !m.durableWant.CompareAndSwap(nil, w) {
 		// Another stop's flush of this mount waits already: the usual way.
 		return m.AwaitFlushed(ctx)
@@ -124,7 +233,8 @@ func (m *Mount) AwaitFlushedBehind(ctx context.Context) (CommitResult, error) {
 		res, err := m.drainLocked(context.Background(), w)
 		done <- commitOutcome{res: res, err: err}
 	}()
-	answer := func(ref CommitRef) (CommitResult, error) {
+	answer := func(at durableAt) (CommitResult, error) {
+		ref, rec := at.ref, at.rec
 		m.landingEp.Store(last)
 		ownMu.Lock()
 		how := "the try already under way"
@@ -139,15 +249,15 @@ func (m *Mount) AwaitFlushedBehind(ctx context.Context) (CommitResult, error) {
 		log.Printf("[vold] %s stop flush: epoch %d (commit %s) durable on L1 and the L2 after %s (%s); its head CAS lands behind the answer",
 			m.key(), last.id, last.commitID, time.Since(t0).Round(time.Millisecond), how)
 		return CommitResult{CommitID: last.commitID, Outcome: "landing", Overwritten: []Overwrite{}, Skipped: []Overwrite{},
-			DurationMs: time.Since(t0).Milliseconds(), Ref: &ref, Landing: true}, nil
+			DurationMs: time.Since(t0).Milliseconds(), Ref: &ref, Landing: true, LandingRecord: &rec}, nil
 	}
 	select {
-	case ref := <-w.ch:
-		return answer(ref)
+	case at := <-w.ch:
+		return answer(at)
 	case o := <-done:
 		select {
-		case ref := <-w.ch:
-			return answer(ref)
+		case at := <-w.ch:
+			return answer(at)
 		default:
 		}
 		return o.res, o.err

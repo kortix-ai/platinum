@@ -1333,6 +1333,7 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.sync":     volCmdSync,
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
+	"volume.land":     volCmdLand,
 
 	"volume.replica.open":  volCmdReplicaOpen,
 	"volume.replica.close": volCmdReplicaClose,
@@ -1380,6 +1381,24 @@ func volCmdFlushL2(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, errVolUnavailable
 	}
 	return c.FlushL2(ctx, p.OrgID, p.L2Node, shas)
+}
+
+// volCmdLand lands another host's stop commit from its landing record on the
+// L2: that host went silent before its head CAS (vold Daemon.Land).
+func volCmdLand(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p vold.LandReq
+	if err := json.Unmarshal(payload, &p); err != nil || p.CommitID == "" || p.L2Sha == "" {
+		return nil, fmt.Errorf("volume.land: invalid payload")
+	}
+	c := volClientWait(ctx, "", volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	resp, err := c.Land(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"commitId": p.CommitID, "outcome": resp.Outcome, "headCommitId": resp.HeadCommitID}, nil
 }
 
 // handleVolCommand runs a volume.* command. A coded failure puts its code in
@@ -2463,6 +2482,9 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			} else if res.Ref != nil {
 				ref = *res.Ref
 				landing = res.Landing
+				if landing && res.LandingRecord != nil {
+					volNoteLandingRecord(m.MountID, m.Generation, *res.LandingRecord)
+				}
 			}
 			if err == nil && !s.notFrozen[m.MountID] {
 				ref, late, flushed = s.commitLateWrites(c, m, ref, landing)

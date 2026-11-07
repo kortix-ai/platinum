@@ -3,7 +3,7 @@
 // landing, never longer, and a landing that came first is not undone.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 
 const pg = intPg();
@@ -105,4 +105,47 @@ dbTest('a landing entry for another host or generation changes nothing', async (
   await markLandingOnStop(hostId, r.sbx, [{ mountId: r.mount, generation: 2, commitId: newCommitId() }]);
   expect((await stateOf(r.mount)).state).toBe('mounted');
   await pg`DELETE FROM hosts WHERE id = ${other}`;
+});
+
+dbTest('a landing commit whose host went silent stays departing and is landed by another host', async () => {
+  const { markLandingOnStop, departingWriters } = await import('./mounts');
+  const { reconcileLandings, landAllowed, onLandComplete } = await import('./landing');
+  const { __setHeartbeatWatch } = await import('./fastack');
+  const { hostSubmitCommit } = await import('./hostApi');
+  const r = await rig();
+  const region = `e3b-${Date.now()}`;
+  await pg`UPDATE hosts SET region = ${region}, regional_cache_enabled = true, vol_v = 16, state = 'ready' WHERE id = ${hostId}`;
+  const commitId = newCommitId();
+  const l2Sha = sha('9');
+  const entry = { mountId: r.mount, generation: 3, commitId, l2Sha, l2Node: 'https://l2:8082' };
+  await markLandingOnStop(hostId, r.sbx, [entry]);
+  const stop = await makeHostCommand(pg, { hostId, sandboxId: r.sbx }, { op: 'sandbox.stop', status: 'done', finishedAt: new Date() });
+  await pg`UPDATE host_commands SET result = ${pg.json({ volLanding: [entry] })} WHERE id = ${stop}`;
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${r.sbx}`;
+  // The host goes silent: its row still holds the volume's writers back.
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '10 minutes', state = 'lost' WHERE id = ${hostId}`;
+  await pg`UPDATE volume_mounts SET updated_at = now() - interval '1 minute' WHERE id = ${r.mount}`;
+  expect((await departingWriters(r.vol)).mounts).toBe(1);
+  const target = await makeHost(pg, { state: 'ready', region });
+  await pg`UPDATE hosts SET regional_cache_enabled = true, vol_v = 16 WHERE id = ${target}`;
+  __setHeartbeatWatch(Date.now() - 120_000);
+  expect((await reconcileLandings()).dispatched).toBe(1);
+  const [cmd] = await pg`SELECT id, host_id, payload FROM host_commands WHERE op = 'volume.land' AND payload->>'commitId' = ${commitId}`;
+  expect(cmd!.host_id).toBe(target);
+  expect(cmd!.payload).toMatchObject({ mountId: r.mount, generation: 3, fromHostId: hostId, l2Sha, l2Node: 'https://l2:8082', volumeId: r.vol });
+  // One in flight at a time.
+  expect((await reconcileLandings()).dispatched).toBe(0);
+  // Only the asked host may submit it for the silent one, and only that commit.
+  expect(await landAllowed(target, hostId, r.vol, commitId)).toBe(true);
+  expect(await landAllowed(target, hostId, r.vol, newCommitId())).toBe(false);
+  const other = await makeHost(pg, { state: 'ready', region });
+  const refused = await hostSubmitCommit(other, { volumeId: r.vol, mountId: r.mount, commitId, landFor: hostId, imageSha: sha('5'), indexSha: sha('6'), sizeBytes: 1 });
+  expect([403, 409]).toContain(refused.status);
+  // Landed: the row ends as its host's own report would have ended it.
+  await onLandComplete({ id: cmd!.id, hostId: target, payload: cmd!.payload }, 'done', { outcome: 'fast', commitId });
+  expect((await stateOf(r.mount)).state).toBe('parked');
+  expect((await departingWriters(r.vol)).mounts).toBe(0);
+  await pg`DELETE FROM host_commands WHERE host_id IN (${target}, ${other})`;
+  await pg`DELETE FROM hosts WHERE id IN (${target}, ${other})`;
+  await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${hostId}`;
 });

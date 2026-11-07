@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 // A stop whose volumes' final commits were durable on L1 and the L2 returns
@@ -28,6 +31,18 @@ type volLandingMount struct {
 	MountID    string `json:"mountId"`
 	Generation int    `json:"generation"`
 	CommitID   string `json:"commitId"`
+	// Where the commit's request is pinned on the L2 (vold landing record):
+	// the control plane has another host land it if this one goes silent.
+	L2Sha  string `json:"l2Sha,omitempty"`
+	L2Node string `json:"l2Node,omitempty"`
+}
+
+// volLandingRecords: the landing record of each mount generation whose stop
+// was answered early, by "mountId/gen".
+var volLandingRecords sync.Map
+
+func volNoteLandingRecord(mountID string, gen int, rec vold.LandingRecord) {
+	volLandingRecords.Store(fmt.Sprintf("%s/%d", mountID, gen), rec)
 }
 
 // volLandingNow lists the sandbox's mounts whose final commit is still
@@ -62,7 +77,12 @@ func volLandingList(sandboxID string) ([]volLandingMount, error) {
 	var out []volLandingMount
 	for _, m := range ms {
 		if m.Landing != "" && !m.ReadOnly {
-			out = append(out, volLandingMount{MountID: m.MountID, Generation: m.Generation, CommitID: m.Landing})
+			e := volLandingMount{MountID: m.MountID, Generation: m.Generation, CommitID: m.Landing}
+			if v, ok := volLandingRecords.Load(fmt.Sprintf("%s/%d", m.MountID, m.Generation)); ok {
+				rec := v.(vold.LandingRecord)
+				e.L2Sha, e.L2Node = rec.Sha, rec.Node
+			}
+			out = append(out, e)
 		}
 	}
 	return out, nil

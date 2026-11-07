@@ -359,6 +359,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, res)
+	case p == "land" && r.Method == http.MethodPost:
+		// volume.land: another host's stop commit, from its landing record.
+		var req LandReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.Land(r.Context(), req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
 	case p == "open" && r.Method == http.MethodPost:
 		var spec MountSpec
 		if err := decode(r, &spec); err != nil {
@@ -644,7 +657,7 @@ var callTimeout = 2 * time.Minute
 func callBound(path string) time.Duration {
 	p, _, _ := strings.Cut(path, "?")
 	switch p {
-	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "block":
+	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "land", "block":
 		return 0
 	}
 	if rest, ok := strings.CutPrefix(p, "mounts/"); ok {
@@ -1060,6 +1073,13 @@ func (c *Client) Block(ctx context.Context, org, sha string) ([]byte, error) {
 func (c *Client) FlushL2(ctx context.Context, orgID, l2Node string, blocks []string) (FlushL2Result, error) {
 	var out FlushL2Result
 	err := c.do(ctx, http.MethodPost, "l2/flush", map[string]any{"orgId": orgID, "l2Node": l2Node, "blocks": blocks}, &out)
+	return out, err
+}
+
+// Land lands another host's stop commit from its landing record (volume.land).
+func (c *Client) Land(ctx context.Context, r LandReq) (CommitResp, error) {
+	var out CommitResp
+	err := c.do(ctx, http.MethodPost, "land", r, &out)
 	return out, err
 }
 

@@ -1941,6 +1941,9 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   every(10_000, 'fast-commit', async () => {
     await flushPendingMeta().catch((e) => console.warn(`[vol] metadata flush: ${e?.message ?? e}`));
     await reconcileFastAck().catch((e) => console.warn(`[vol] fast-ack reconcile: ${e?.message ?? e}`));
+    // Stop commits whose host went silent before their head CAS (landing.ts).
+    await import('./landing').then((l) => l.reconcileLandings())
+      .catch((e) => console.warn(`[vol] landing reconcile: ${e?.message ?? e}`));
     await healStalePending().catch((e) => console.warn(`[vol] fast-ack heal: ${e?.message ?? e}`));
   });
   // Optional mounts the control plane holds (vol/optionalMounts.ts): retried

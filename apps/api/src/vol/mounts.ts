@@ -1203,8 +1203,10 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
   const departing = sql`m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
           AND m.share_effective IS DISTINCT FROM 'node' AND m.retry_at IS NULL
           AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
-          AND h.state NOT IN ('lost', 'gone')
-          AND h.last_heartbeat > now() - make_interval(secs => ${SAVING_HOST_SILENT_S})
+          AND ((h.state NOT IN ('lost', 'gone') AND h.last_heartbeat > now() - make_interval(secs => ${SAVING_HOST_SILENT_S}))
+            -- A stop commit landing behind its stop is landed by another host
+            -- when its own goes silent (landing.ts): it stays departing.
+            OR (m.state = 'unflushed' AND m.error = ${LANDING_ERROR} AND m.updated_at > now() - make_interval(secs => ${LANDING_RESCUE_S})))
           AND (m.state IN ('unmounting', 'unflushed')
             OR (m.state IN ('pending', 'mounted', 'pulling')
               AND (s.deleted_at IS NOT NULL OR s.state IN ('stopping', 'archiving'))
@@ -2749,6 +2751,9 @@ export async function markUnflushedOnDelete(hostId: string, sandboxId: string, l
 }
 
 /** The error an unflushed row carries while a stop's final commit lands behind it. */
+/** How long a landing row on a silent host is held for another host to land it (landing.ts). */
+export const LANDING_RESCUE_S = 30 * 60;
+
 export const LANDING_ERROR = 'final commit landing: durable on its host and the L2, the head CAS follows';
 
 /**
