@@ -1222,9 +1222,19 @@ def policy_hostnames(ctx):
     # Docs: Platinum resolves an allowed name itself, so a guest that dials another address while
     # claiming the name still lands on the named host (or nowhere), never on the address it dialed.
     spoof, real = _probe(ctx, sid, [["https_at", V4_A, "example.com"], ["https_at", V4_A, "one.one.one.one"]])
+    # example.com sits behind a CDN that can refuse one request: gate 2026-11-07 18:47:24 got a
+    # 403 text/html, then 4 reruns got the page, while 1.1.1.1 itself answers this request with
+    # 403 text/plain "error code: 1034". The page never comes from the dialed address, so a real
+    # bypass fails all three tries.
+    landed = lambda r: r.get("r") != "ok" or "Example Domain" in r.get("body", "") or not r.get("body", "").startswith("HTTP/")
+    for _ in range(2):
+        if landed(spoof):
+            break
+        time.sleep(3)
+        spoof = _probe(ctx, sid, [["https_at", V4_A, "example.com"]])[0]
     ctx.note(f"SNI example.com dialed at {V4_A}: {spoof.get('r')} {spoof.get('body', spoof.get('e', ''))[:60]!r}")
-    if spoof.get("r") == "ok" and "Example Domain" not in spoof.get("body", "") and spoof.get("body", "").startswith("HTTP/"):
-        raise Fail(f"claiming example.com while dialing {V4_A} reached something else: {spoof['body'][:120]!r}")
+    if not landed(spoof):
+        raise Fail(f"claiming example.com while dialing {V4_A} reached something else: {spoof['body'][:400]!r}")
     if real.get("r") == "ok" and real.get("body", "").startswith("HTTP/"):
         raise Fail(f"{V4_A} with its own name answered under an allow-list that excludes it: {real['body'][:80]!r}")
 
