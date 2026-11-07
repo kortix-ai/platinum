@@ -1023,7 +1023,7 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ payload: unknown; volMounts?: boolean }> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean }> {
   const payload = args.payload;
   if (!args.sandboxId) return { payload };                              // host-scoped op
   if (!isFreshTapOp(args.op)) return { payload };
@@ -1031,7 +1031,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ paylo
   // "Has volume mounts" rides on the same row read (an index probe), so a
   // boot op learns whether to build volMounts without a query of its own. A
   // caller that holds the answers (args.replayKnown) skips the read.
-  const rows = args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
+  const rows = lateReplay ? (lateReplay.row ? [lateReplay.row] : []) : args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
@@ -1234,13 +1234,14 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean } = {}) {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean } = {}) {
   const args = argsIn as EnqueueArgs;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
+  if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
   // Early resident preparation may only READ. A concurrently attached volume
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
-  const row = commandRow(args, undefined, opts.readOnlyStart);
+  const row = commandRow(args, undefined, opts.readOnlyStart, opts.mountedStart);
   row.catch(() => {});
   const ready = async () => (await row) ?? (await commandRow(args));
   return {
@@ -1275,8 +1276,8 @@ type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: st
 
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
-async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined): Promise<CommandRow | null>;
-async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): Promise<CommandRow | null> {
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1295,7 +1296,13 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): P
     const t = performance.now();
     return p.then((v) => { args.phase!(name, performance.now() - t); return v; });
   };
-  const replayP = withEgressReplay(dbOrTx, args);
+  // Only a late mounted START may combine replay with the lock-taking boot
+  // read. Never run this while capacity/admission can still discard it.
+  const startContextP = mountedStart && args.sandboxId
+    ? import('./vol/mounts').then((m) => m.mountedStartContext(dbOrTx, args.sandboxId!, args.hostId)) : null;
+  const replayP = startContextP
+    ? startContextP.then((ctx) => withEgressReplay(dbOrTx, args, { row: ctx.data.startReplay }))
+    : withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
   if (readOnlyStart && replay.volMounts) return null;
@@ -1336,7 +1343,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): P
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined));
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined, startContextP ? await startContextP : undefined));
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
   }

@@ -8044,7 +8044,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart });
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0 });
     };
     let earlyStart: ReturnType<typeof prepareStart> | undefined;
     let earlyStartAsked = 0;

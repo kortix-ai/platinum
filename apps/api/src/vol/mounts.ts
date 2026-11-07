@@ -2103,8 +2103,9 @@ const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) a
  * enq_vol against reads of under a millisecond; at a 14 ms round trip, 176 ms
  * cold and 22 ms warm (bootReads.int). One statement is one Parse+Describe.
  */
-export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Promise<{
+export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withStartReplay = false): Promise<{
   rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
+  startReplay?: { metadata: unknown; secretPolicyV: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean };
 }> {
   // The boot lists mounts in a fixed order: by when they were made, then by
   // path. Mounts made in one create share created_at, and their ids are not
@@ -2128,9 +2129,16 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string): Prom
         WHERE v.id IN (SELECT lm.volume_id FROM ${volumeMounts} lm WHERE lm.sandbox_id = ${sandboxId} AND lm.unmounted_at IS NULL)) AS vols,
       (SELECT json_build_object('disk_gb', s.disk_gb, 'org_id', s.org_id) FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS sbx,
       (SELECT COALESCE(json_agg(si), '[]'::json) FROM (${subimagesOfSandboxQuery(sandboxId)}) si) AS subimages
+      ${withStartReplay ? sql`, (SELECT json_build_object(
+        'metadata', s.metadata,
+        'secretPolicyV', (SELECT h.secret_policy_v FROM ${hosts} h WHERE h.id = ${hostId}),
+        'hasLiveSecrets', EXISTS (SELECT 1 FROM sandbox_secret_bindings b WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL),
+        'hasVolMounts', EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL))
+        FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS start_replay` : sql``}
   `) as Array<Record<string, unknown>>;
   const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
+    ...(withStartReplay ? { startReplay: r?.start_replay ? json<NonNullable<Awaited<ReturnType<typeof bootReads>>['startReplay']>>(r.start_replay) : undefined } : {}),
     rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
     volV: Number(r?.vol_v ?? 0),
     modes: new Map(vols.map((v) => [v.id, {
@@ -2149,6 +2157,18 @@ export type CreateBootSnapshot = {
   scratch: { sizeGb: number } | null;
 };
 
+/** Late START statement result, not a create snapshot or speculative preparation.
+ * Outside a transaction its row locks end with the statement; the existing
+ * state/generation-guarded re-points remain authoritative. Replay of derived
+ * secret rules still does its own fresh read, exactly as on the ordinary path.
+ */
+export type MountedStartContext = {
+  sandboxId: string; hostId: string; data: Awaited<ReturnType<typeof bootReads>>;
+};
+export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: string): Promise<MountedStartContext> {
+  return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true) };
+}
+
 /** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
 export const VOL_V_RESTORE_MOUNTS = 4;
 
@@ -2160,7 +2180,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   if (!boot) {
     // One narrow read: the overwhelming majority of sandboxes have no
     // mounts, and for them this is the only query (an index probe).
@@ -2179,7 +2199,10 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   if (createSnapshot && (op !== 'sandbox.create' || createSnapshot.sandboxId !== sandboxId || createSnapshot.hostId !== hostId)) {
     throw new Error('boot snapshot does not belong to this create');
   }
-  const { rows, volV, modes, sbx: sbxRow, subimages } = createSnapshot?.data ?? await bootReads(ex, sandboxId, hostId);
+  if (startContext && (op !== 'sandbox.start' || startContext.sandboxId !== sandboxId || startContext.hostId !== hostId || createSnapshot)) {
+    throw new Error('boot context does not belong to this mounted start');
+  }
+  const { rows, volV, modes, sbx: sbxRow, subimages } = startContext?.data ?? createSnapshot?.data ?? await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
