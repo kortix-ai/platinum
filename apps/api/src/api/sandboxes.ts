@@ -4951,8 +4951,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let pendingSpawnWrites: Promise<unknown> | null = null;
       let pendingMountRows: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
-        pendingSpawnWrites = Promise.all(spawnWrites);
-        // A racer's 23505 can land while a later statement is being awaited.
+        // The terminal enqueue can carry COMMIT before these replies arrive.
+        // Dispatch every lazy builder NOW, in FK order, so none can be sent
+        // after that commit. Drain all siblings and retain the original row
+        // failure priority (a racer's 23505 beats a later aborted command).
+        const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
+        const first = Promise.all(rows);
+        first.catch(() => {});
+        pendingSpawnWrites = Promise.allSettled(rows).then(() => first);
         pendingSpawnWrites.catch(() => {});
       } else if (!attachSet.length && (preparedMounts.length || heldMounts.some((h) => h.vol))) {
         // Mount INSERTs must follow the sandbox (their FK) and idempotency row
@@ -5200,13 +5207,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const egressWire = attachSet.length
         ? await effectivePolicy(tx, sbxId, netPolicy)
         : netPolicy;
-      // The collapsed plain path already overlaps its deferred writes with the
-      // INSERT. Keep its automatic COMMIT rather than adding a wait in front
-      // of that overlap. All other paths have finished their writes: their
-      // final command INSERT can carry COMMIT in the same round trip.
-      const enqueueBoot = pendingSpawnWrites ? enqueueHostCommand
+      // Plain rows are already on the wire in FK order; the command's reads
+      // still run behind them on this connection. Its INSERT can therefore
+      // carry COMMIT without awaiting a separate row-reply flight first.
+      // Keep the ordinary entry point for its existing failure/retry hooks.
+      const dispatchingCommit = () => { spawnCommitDispatched = true; };
+      const enqueueBoot = pendingSpawnWrites
+        ? (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
+          enqueueHostCommand(args, t, dispatchingCommit)
         : (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
-          enqueueSpawnAndCommit(args, t, () => { spawnCommitDispatched = true; });
+          enqueueSpawnAndCommit(args, t, dispatchingCommit);
       const enqueueWrite = enqueueBoot({
         hostId: placement.hostId,
         sandboxId: sbxId,
@@ -5275,8 +5285,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // pipelined round trip. Otherwise the inserts already completed and this is
       // just the enqueue. An error on any of them rejects here and rolls the
       // whole transaction back exactly as the sequential form did.
-      enqueueWrite.catch(() => {}); // awaited after the inserts only to time them apart
-      if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
+      enqueueWrite.catch(() => {}); // observed below, even on a row failure
+      try {
+        if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
+      } catch (e) {
+        // A failed row aborts the transaction; wait for the terminal batch's
+        // failure too before its connection is released or the body is retried.
+        await enqueueWrite.catch(() => {});
+        throw e;
+      }
       await enqueueWrite;
       timing.mark('writes');
 

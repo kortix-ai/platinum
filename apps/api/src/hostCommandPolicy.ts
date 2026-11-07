@@ -1149,7 +1149,17 @@ type EnqueueIn<O extends string> = Omit<EnqueueArgs, 'op' | 'destroys'> & { op: 
 export async function enqueueHostCommand<O extends string>(
   argsIn: EnqueueIn<O>,
   tx?: any,
+  dispatchingSpawnCommit?: () => void,
 ): Promise<string> {
+  // Collapsed plain spawns have already dispatched their row writes in wire
+  // order. Their final enqueue uses the same terminal batch as mounted spawns,
+  // while keeping this entry point (and its retry/failure hooks) unchanged.
+  if (dispatchingSpawnCommit) {
+    if (!tx?.send || (argsIn.op !== 'sandbox.create' && argsIn.op !== 'sandbox.restore_clone')) {
+      throw new Error('committing enqueue requires a pipelined spawn transaction');
+    }
+    return enqueueSpawnAndCommit(argsIn as EnqueueIn<'sandbox.create' | 'sandbox.restore_clone'>, tx, dispatchingSpawnCommit);
+  }
   const args = argsIn as EnqueueArgs;
   return insertCommand(args, await commandRow(args, tx), tx);
 }
