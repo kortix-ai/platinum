@@ -25,12 +25,13 @@ const store = opening.createStartOpeningStore((org, id, cross) => {
   return creditOverride === undefined ? billing.creditGateBlockReason(org) : creditOverride;
 });
 let consumeSpy: ReturnType<typeof spyOn> | undefined;
+let actor: { role: string; orgId: string; apiKeyId: null } | null = null;
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
-  c.set('auth', { role: 'org', orgId: org, apiKeyId: null, orgRole: 'owner' });
+  c.set('auth', actor ?? { role: 'org', orgId: org, apiKeyId: null, orgRole: 'owner' });
   const id = c.req.path.split('/')[3]!;
   openingClock = performance.now();
-  store.prefetch(c.req.raw, org);
+  store.prefetch(c.req.raw, actor?.orgId ?? org);
   await openingReady;
   await between(id, c.req.raw);
   await next();
@@ -108,6 +109,14 @@ dbTest('two callers with independent opening reads still publish exactly one sta
   expect(replies.every(r => [200, 202, 409].includes(r.status))).toBe(true);
   expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.start'`)[0]!.n).toBe(1);
 });
+dbTest('a cross-org admin skips the opening and still starts another org\'s box', async () => {
+  // Its key's opening is scoped to its own org, so it holds no row for this box.
+  const id = await fixture(), admins = await makeOrg(pg);
+  actor = { role: 'admin', orgId: admins, apiKeyId: null };
+  try { expect((await start(id)).status).toBe(200); }
+  finally { actor = null; await cleanupOrg(pg, admins); }
+});
+
 dbTest('consumed/mismatched opening falls back to fresh load in route', async () => {
   const id = await fixture();
   between = async (_id, req) => {
