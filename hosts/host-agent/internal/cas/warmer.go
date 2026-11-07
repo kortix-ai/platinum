@@ -13,6 +13,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // Warmer pre-fetches a chunked template's chunks into /var/platinum/data/cas-chunks/
@@ -182,6 +183,9 @@ func (w *Warmer) Run(ctx context.Context) {
 	}
 }
 
+// warmerManifestAttemptTimeout bounds one round of a warm's manifest GET.
+var warmerManifestAttemptTimeout = 30 * time.Second
+
 // warmOne fetches manifest + every missing chunk for one template.
 // Existing chunks (os.Stat hit) are skipped. Bandwidth is bounded by
 // `warmerParallelism` to keep this off the spawn path.
@@ -189,16 +193,26 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 	if w.mc == nil {
 		return errors.New("warmer has no s3 client")
 	}
-	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
-	defer mcancel()
-	obj, err := w.mc.GetObject(mctx, w.bucket, t.ManifestS3Key, minio.GetObjectOptions{})
+	// The client sends a request at most twice (pts3.ClientAttempts): the
+	// rounds, each with a fresh deadline, are this call's own.
+	var body []byte
+	err := pts3.Retry(ctx, pts3.RetryAttempts, func(ctx context.Context) error {
+		mctx, mcancel := context.WithTimeout(ctx, warmerManifestAttemptTimeout)
+		defer mcancel()
+		obj, err := w.mc.GetObject(mctx, w.bucket, t.ManifestS3Key, minio.GetObjectOptions{})
+		if err != nil {
+			return fmt.Errorf("manifest GET: %w", err)
+		}
+		b, err := io.ReadAll(obj)
+		_ = obj.Close()
+		if err != nil {
+			return fmt.Errorf("manifest read: %w", err)
+		}
+		body = b
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("manifest GET: %w", err)
-	}
-	body, err := io.ReadAll(obj)
-	_ = obj.Close()
-	if err != nil {
-		return fmt.Errorf("manifest read: %w", err)
+		return err
 	}
 	manifest, err := DecodeManifest(body)
 	if err != nil {
