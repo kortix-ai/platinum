@@ -303,10 +303,12 @@ def effect_chart(doc):
     flat = len(group) >= 2 and max(peaks) > SCALE_SPREAD_MAX * max(min(peaks), 1e-9)
     if (len(group) < 2 or flat) and len(rel) >= 2:
         rel = rel[:6]
-        pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
+        pct = [_relative(m) for m in rel]
         top = max(pct)
         capped = top > RELATIVE_CAP
-        return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
+        rates = any(_is_rate(m) for m in rel)
+        return chart(f"Effect: {feature}, after as % of before (line 100 %{'; rates drawn as time per unit' if rates else ''}"
+                     f"{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
                      _axis_labels([m.get("name") for m in rel], 24), [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
     group = group[:6]
     return chart(f"Effect: {feature} in {unit} (bars after, line before)",
@@ -315,6 +317,21 @@ def effect_chart(doc):
 
 # A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
 RELATIVE_CAP = 400
+# A rate is better higher; a time or a count better lower. On one "% of before" axis #3048 drew a
+# 15x throughput gain as a capped 400 % bar beside a 3x latency cut at 33 %, so the gain read as a
+# regression. A rate draws inverted, as time per unit, and below 100 % means better for every bar.
+RATE_UNIT = re.compile(r"(/|\bper\s+)\s*(s|sec|second|min|minute|h|hr|hour)\b", re.I)
+
+
+def _is_rate(m):
+    return bool(RATE_UNIT.search(str(m.get("unit") or "")))
+
+
+def _relative(m):
+    """after as % of before; for a rate, before as % of after (time per unit)."""
+    if _is_rate(m):
+        return round(100 * m["before"] / m["after"], 1) if m["after"] else float(RELATIVE_CAP * 2)
+    return round(100 * m["after"] / m["before"], 1)
 # Two metrics of one unit further apart than this share no axis: the smaller draws as nothing.
 SCALE_SPREAD_MAX = 20
 

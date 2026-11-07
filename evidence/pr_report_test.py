@@ -211,6 +211,21 @@ class RenderTests(unittest.TestCase):
             {"name": "a", "unit": "ms", "before": 400, "after": 300}, {"name": "b", "unit": "ms", "before": 40, "after": 30}]}
         self.assertIn('title "Effect: f in ms (bars after, line before)"', pr_report.effect_chart(near))
 
+    def test_a_rate_draws_as_time_per_unit_beside_a_latency(self):
+        # #3048: a cold restore 6,100 -> 2,012 ms beside 888 -> 13,489 chunks/s drew the rate as a
+        # capped 400 % bar, which read as the change making it four times worse.
+        d = {"feature": "cas-zstd-decoder", "metrics": [
+            {"name": "cold restore", "unit": "ms", "before": 6100, "after": 2012},
+            {"name": "chunks decoded", "unit": "chunks/s", "before": 888, "after": 13489},
+            {"name": "restore rate", "unit": "MB per second", "before": 392, "after": 620},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: cas-zstd-decoder, after as % of before (line 100 %; rates drawn as time per unit)"', c)
+        self.assertIn("  bar [33.0, 6.6, 63.2]\n  line [100, 100, 100]", c)
+        # A count is not a rate, so it keeps after over before.
+        self.assertFalse(pr_report._is_rate({"unit": "requests"}))
+        self.assertTrue(pr_report._is_rate({"unit": "req/s"}))
+
     def test_axis_labels_drop_the_shared_lead_and_never_repeat(self):
         # #2578: three metrics named "cp-roundtrips ..." drew as "cp-roundtrips…" twice.
         d = {"feature": "f", "metrics": [
