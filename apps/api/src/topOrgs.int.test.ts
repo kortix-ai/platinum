@@ -9,10 +9,11 @@ import { db } from './db/client';
 import { topOrgsQuery } from './topOrgsQuery';
 
 let pg: postgres.Sql | null = null;
-let busy = '', tombstoned = '', archivedOnly = '', empty = '', gone = '';
+let busy = '', tombstoned = '', archivedOnly = '', empty = '', gone = '', signedUp = '', orphan = '', lastWeek = '', earlier = '';
 let host = '', used = '', idle = '';
 const tag = `${process.pid}_${Date.now().toString(36)}`;
 let n = 0;
+const USER = `usr_top_${tag}`;
 
 async function sandbox(org: string, state: string, opts: { deleted?: boolean; ageHours?: number; tpl?: string; disk?: number; snap?: number; region?: string } = {}) {
   const id = `sbx_top_${tag}_${++n}`;
@@ -29,7 +30,8 @@ const rowFor = async (org: string) =>
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(2);
-  [busy, tombstoned, archivedOnly, empty, gone] = await Promise.all([makeOrg(pg), makeOrg(pg), makeOrg(pg), makeOrg(pg), makeOrg(pg)]);
+  [busy, tombstoned, archivedOnly, empty, gone, signedUp, orphan, lastWeek, earlier] = await Promise.all(
+    Array.from({ length: 9 }, () => makeOrg(pg!)));
   host = await makeHost(pg, { state: 'ready' });
   used = await makeTemplate(pg, { state: 'ready' });
   idle = await makeTemplate(pg, { state: 'ready' });
@@ -50,6 +52,15 @@ beforeAll(async () => {
   await sandbox(empty, 'deleted', { deleted: true });
   await sandbox(gone, 'deleted', { deleted: true, ageHours: 1 });
   await pg`INSERT INTO org_tombstones (org_id, name) VALUES (${tombstoned}, 'a'), (${gone}, 'b')`;
+
+  await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+           VALUES (${USER}, 'n', ${`${USER}@example.test`}, true, now(), now())`;
+  await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+           VALUES (${`mem_a_${tag}`}, ${signedUp}, ${USER}, 'owner', now()),
+                  (${`mem_b_${tag}`}, ${lastWeek}, ${USER}, 'owner', now()),
+                  (${`mem_c_${tag}`}, ${earlier}, ${USER}, 'owner', now())`;
+  await pg`UPDATE bauth_organization SET created_at = now() - interval '5 hours' WHERE id = ${earlier}`;
+  await pg`UPDATE bauth_organization SET created_at = now() - interval '3 days' WHERE id IN (${empty}, ${lastWeek})`;
 });
 
 afterAll(async () => {
@@ -57,7 +68,9 @@ afterAll(async () => {
   await pg`DELETE FROM org_tombstones WHERE org_id IN (${tombstoned}, ${gone})`;
   await pg`DELETE FROM sandboxes WHERE id LIKE ${`sbx_top_${tag}_%`}`;
   await pg`DELETE FROM templates WHERE id IN (${used}, ${idle})`;
-  for (const o of [busy, tombstoned, archivedOnly, empty, gone]) await cleanupOrg(pg, o);
+  await pg`DELETE FROM bauth_member WHERE user_id = ${USER}`;
+  await pg`DELETE FROM bauth_user WHERE id = ${USER}`;
+  for (const o of [busy, tombstoned, archivedOnly, empty, gone, signedUp, orphan, lastWeek, earlier]) await cleanupOrg(pg, o);
   await pg.end();
 });
 
@@ -96,6 +109,21 @@ describe('orgs · activity', () => {
 
   dbTest('an org with nothing to show has no row', async () => {
     expect(await rowFor(empty)).toBeUndefined();
+  });
+
+  dbTest('someone who just signed up is listed before their first sandbox', async () => {
+    expect(await rowFor(signedUp)).toMatchObject({ running: 0, created_24h: 0, ready_templates: 0 });
+  });
+
+  dbTest('among signups with no activity, the newest comes first', async () => {
+    const ids = ((await db.execute(topOrgsQuery())) as any[]).map((r) => r.org_id);
+    expect(ids.indexOf(signedUp)).toBeLessThan(ids.indexOf(earlier));
+    expect(ids.indexOf(earlier)).toBeGreaterThanOrEqual(0);
+  });
+
+  dbTest('a new org with no member, or a signup from days ago with no sandbox, has no row', async () => {
+    expect(await rowFor(orphan)).toBeUndefined();
+    expect(await rowFor(lastWeek)).toBeUndefined();
   });
 
   dbTest('an archived org with only recent deleted rows has no row', async () => {

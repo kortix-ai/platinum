@@ -4,12 +4,11 @@
 // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so
 // summing them must never be presented as physically reclaimable disk.
 //
-// Every part reads an index, because prod's heap is the cost here. Disk reads
-// take about 2.7 ms there, and `sandboxes` is 405 MB for 274k rows, 75% of them
-// deleted. Prod 2026-11-07 14:04: this query as one scan of every row, plus a
-// NOT EXISTS per template that walked each deleted child, took 11-12 s on a
-// good run and passed the 30 s statement timeout on the bad ones. The admin
-// panel then showed a raw 503.
+// Every part reads an index, because prod's heap is the cost here: `sandboxes`
+// is 405 MB for 274k rows, 75% of them deleted, and most of it is not in cache.
+// Prod 2026-11-07: this query as two scans of every row, plus a NOT EXISTS per
+// template, took 11-12 s on a good run and passed the 30 s statement timeout on
+// a bad one (4 of 7 calls). The admin panel then showed a raw 503.
 //
 //   live              Under a thousand rows that are not archived, as two index
 //                     ranges. `state != 'archived'` is not one: the planner read
@@ -21,8 +20,14 @@
 //                     created_24h count deleted rows, so the partial
 //                     sandboxes_created_idx cannot answer them.
 //   template_activity NOT EXISTS reads sandboxes_live_template_idx, which holds
-//                     live rows only.
+//                     live rows only. Through sbx_template_id_idx it fetched
+//                     every deleted child from the heap: 878 templates, 33,318
+//                     disk reads, 20.4 s.
 //   region_breakdown  The running rows, an index range.
+//
+//   new_orgs          Orgs with a member, signed up in the last 48 hours. Someone
+//                     who claimed credit and has not started a sandbox yet is
+//                     what an admin looks for during an event.
 //
 // An org with nothing to show has no row: every source here is a live, recent or
 // ready row. An archived org (org_tombstones) shows only while it still holds
@@ -124,11 +129,17 @@ export function topOrgsQuery() {
              GROUP BY s.org_id, COALESCE(s.region, 'unknown')
           ) ra
          GROUP BY ra.org_id
+      ), new_orgs AS (
+        SELECT o.id AS org_id
+          FROM bauth_organization o
+         WHERE o.created_at > NOW() - INTERVAL '48 hours'
+           AND EXISTS (SELECT 1 FROM bauth_member m WHERE m.organization_id = o.id)
       ), orgs AS (
         SELECT org_id FROM live
         UNION SELECT org_id FROM archived
         UNION SELECT org_id FROM created
         UNION SELECT org_id FROM template_activity
+        UNION SELECT org_id FROM new_orgs
       )
       SELECT g.org_id AS org_id,
              o.name AS org_name,
@@ -164,7 +175,7 @@ export function topOrgsQuery() {
        WHERE l.org_id IS NOT NULL
           OR a.org_id IS NOT NULL
           OR NOT EXISTS (SELECT 1 FROM org_tombstones tomb WHERE tomb.org_id = g.org_id)
-       ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
+       ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC, o.created_at DESC NULLS LAST
        LIMIT 100
     `;
 }
