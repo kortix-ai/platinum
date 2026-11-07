@@ -221,6 +221,9 @@ type genReq struct {
 	ReleaseAll bool `json:"releaseAll,omitempty"`
 	// Reason (POST mounts/<id>/wedge): why the host agent fences the mount.
 	Reason string `json:"reason,omitempty"`
+	// AckBehind (POST mounts/<id>/flush): a stop's flush that may be
+	// answered before the head CAS (Mount.AwaitFlushedBehind).
+	AckBehind bool `json:"ackBehind,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -557,7 +560,11 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		}
 		writeJSON(w, 200, map[string]any{})
 	case "flush":
-		res, err := m.AwaitFlushed(r.Context())
+		flush := m.AwaitFlushed
+		if req.AckBehind {
+			flush = m.AwaitFlushedBehind
+		}
+		res, err := flush(r.Context())
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -931,6 +938,15 @@ func (c *Client) ThawStopped(ctx context.Context, id string, gen int) error {
 func (c *Client) Flush(ctx context.Context, id string, gen int) (CommitResult, error) {
 	var res CommitResult
 	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/flush", genReq{Gen: gen}, &res)
+	return res, err
+}
+
+// FlushBehind is Flush for a stop that may be answered once the last epoch
+// is durable on L1 and the L2, before its head CAS (res.Landing). A daemon
+// from before it ignores the field and answers as Flush.
+func (c *Client) FlushBehind(ctx context.Context, id string, gen int) (CommitResult, error) {
+	var res CommitResult
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/flush", genReq{Gen: gen, AckBehind: true}, &res)
 	return res, err
 }
 

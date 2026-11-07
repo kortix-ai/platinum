@@ -2768,6 +2768,18 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			req.Meta, meta = nil, nil
 		}
 	}
+	// The changed blocks are on L1 and the L2 (or in S3), the marker and the
+	// inline metadata on disk: a stop waiting on this epoch may be answered
+	// now, and the head CAS lands behind it (ackbehind.go).
+	if !e.carrier {
+		refusedN, _ := fa.refusal()
+		unpinned := 0
+		if useBehind {
+			unpinned = len(wdirty)
+		}
+		m.noteDurable(e, landingRef(st, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}),
+			ackBehindOK(st, m.d.cfg.L2 != nil, len(dirty), int(refusedN), unpinned, chunked, useBehind))
+	}
 	enterStage(ctx, "submit")
 	intentID, ierr := intent.wait()
 	cpr := m.newCPRetry(ctx, e.commitID)
@@ -5201,6 +5213,14 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 			// have reported never reaches it, and the row stayed unflushed
 			// for good, refusing every new writer of the volume (prod
 			// 2026-10-29). The daemon tells the control plane itself.
+			m.retireReporting()
+			return err
+		}
+		if !o.Discard && m.landingEp.Load() != nil {
+			// A stop answered before its final commit's head CAS
+			// (AwaitFlushedBehind), which landed before this close: the
+			// stop told the control plane the commit was still landing,
+			// and nothing else will say it landed.
 			m.retireReporting()
 			return err
 		}

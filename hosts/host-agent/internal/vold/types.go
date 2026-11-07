@@ -432,6 +432,10 @@ type CommitResult struct {
 	// Ref, between vold and host-agent only: the agent clears it before it
 	// completes the command, so its completion carries what was recorded.
 	Finished []string `json:"finished,omitempty"`
+	// Landing: a stop's flush answered once the commit was durable on L1
+	// and the L2, before its head CAS (AwaitFlushedBehind). Ref is the
+	// commit it lands as; it has not landed yet.
+	Landing bool `json:"landing,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.

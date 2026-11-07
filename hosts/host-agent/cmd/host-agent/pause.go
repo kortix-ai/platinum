@@ -1608,6 +1608,14 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				}
 			}
 			lifecycleUnlock()
+			// vol-meta.json in this image names the stop's final commits, and
+			// one may still be landing (volLandingNow): another host can open
+			// it only once it is recorded, so the refs wait for it.
+			if !volAwaitLanded(ctx, sandboxID, volLandingWait) {
+				clearStaleSnapRefs(sandboxID, "a volume's final commit was still landing", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, fmt.Errorf("volume commits still landing"))
+				return
+			}
 			if perr := postSnapRefs(sandboxID, refs, token); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
 				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, fmt.Errorf("snap-refs POST: %w", perr))

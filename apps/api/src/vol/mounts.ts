@@ -2748,6 +2748,67 @@ export async function markUnflushedOnDelete(hostId: string, sandboxId: string, l
   }
 }
 
+/** The error an unflushed row carries while a stop's final commit lands behind it. */
+export const LANDING_ERROR = 'final commit landing: durable on its host and the L2, the head CAS follows';
+
+/**
+ * The mounts whose final commit a sandbox.stop's host answered before its
+ * head CAS (the completion's volLanding: the commit is durable on the host's
+ * L1 and the L2 and lands a moment later). Each row becomes unflushed, a
+ * departing writer of its volume, before the stop's completion parks it: a
+ * mount opened elsewhere waits for the commit (waitForDepartingWriters, the
+ * root/exclusive start's retry), and the host's report when it lands parks
+ * the row. Only a row still attached to that host's generation, and only
+ * while the commit has not landed: the landing's report may come first, and
+ * a row it already parked must not go back to unflushed with nothing left
+ * to end it. One statement per mount: the commit's row and the update are
+ * read in one snapshot.
+ */
+export async function markLandingOnStop(hostId: string, sandboxId: string, list: unknown): Promise<void> {
+  if (!Array.isArray(list)) return;
+  const now = new Date();
+  const live = ['pending', 'mounted', 'pulling', 'unmounting'];
+  await Promise.all((list.slice(0, 256) as any[]).map(async (u) => {
+    if (typeof u?.mountId !== 'string' || !Number.isInteger(u?.generation) || typeof u?.commitId !== 'string' || !u.commitId) return;
+    const got = await db.update(volumeMounts).set({ state: 'unflushed', error: LANDING_ERROR, updatedAt: now })
+      .where(and(eq(volumeMounts.id, u.mountId), eq(volumeMounts.hostId, hostId), eq(volumeMounts.sandboxId, sandboxId),
+        eq(volumeMounts.generation, u.generation), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, live),
+        sql`NOT EXISTS (SELECT 1 FROM ${volumeCommits} c WHERE c.id = ${u.commitId})`))
+      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
+    if (got[0]) {
+      notifyVol(mountKey(got[0].id));
+      notifyVol(headKey(got[0].volumeId));
+    }
+  }));
+}
+
+/** A sandbox's mounts whose last stop's final commit is still landing (markLandingOnStop). */
+export async function sandboxLandingMounts(sandboxId: string): Promise<string[]> {
+  const rows = await db.select({ id: volumeMounts.id }).from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.state, 'unflushed'),
+      eq(volumeMounts.error, LANDING_ERROR), isNull(volumeMounts.unmountedAt)));
+  return rows.map((r: { id: string }) => r.id);
+}
+
+/**
+ * Wait, at most timeoutMs, until none of these mounts is still landing (its
+ * host's report moved the row on). True when they all landed. A start goes
+ * ahead either way: past the bound a mount still landing is what it was
+ * before, an unflushed one (reopened on its host, left out elsewhere).
+ */
+export async function waitForLandingMounts(ids: string[], timeoutMs: number): Promise<boolean> {
+  if (!ids.length) return true;
+  const started = Date.now();
+  const done = await waitUntil(mountKey(ids[0]!), Math.max(0, timeoutMs), async () => {
+    const left = await db.select({ id: volumeMounts.id }).from(volumeMounts)
+      .where(and(inArray(volumeMounts.id, ids), eq(volumeMounts.state, 'unflushed'), eq(volumeMounts.error, LANDING_ERROR),
+        isNull(volumeMounts.unmountedAt))).limit(1);
+    return left.length ? null : true;
+  }, 100);
+  if (!done) console.warn(`[vol] start went ahead after ${Date.now() - started} ms with mount(s) ${ids.join(',')} still landing`);
+  return !!done;
+}
+
 /**
  * Did the user detach this mount? A detach names its volume.unmount in the
  * row's commandId (a busy refusal clears it again). When the device later
