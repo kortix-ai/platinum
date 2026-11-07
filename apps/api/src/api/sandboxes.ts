@@ -4519,27 +4519,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // create's admission expires. See spawnInflightGate.ts.
     let inflightAdmissionId: string | null = null;
     let inflightAdmissionConsumed = false;
-    // True when the admission above actually counted this create; false (the
+    // True when the admission below actually counted this create; false (the
     // statement failed and the gate let it through) keeps the in-tx count.
     let inflightGated = false;
-    if (skipSpawnLock) {
-      // The org's aggregate pool is admitted in the same statement, against the
-      // same sizes the in-transaction poolViolation would count.
-      const pool = effectiveOrgPool(auth.orgId, await regionSupply());
-      const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
-        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-        maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
-      });
-      if (!adm.admitted) {
-        if (adm.kind === 'pool') {
-          auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
-          return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
-        }
-        return inflightExceeded(adm.inflight, adm.cap);
-      }
-      inflightAdmissionId = adm.id;
-      inflightGated = adm.gated;
-    }
 
     // Template-locality hint: extract the on-disk dir name from the
     // template's rootfsPath (".../<dirName>/rootfs.ext4") so the scheduler
@@ -4610,11 +4592,47 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     timing.mark('pre');
     try {
+    // Both short, pre-transaction gates know their full inputs now. The first
+    // host reservation can run beside the org admission, not a flight after it.
+    // Join BOTH before judging a denial/error and record all acquired resources
+    // first: the finally must return a late reservation or admission as well.
+    // Denied requests may briefly reserve capacity, never start a transaction.
+    const [admission, reservation] = await Promise.allSettled([
+      (async () => {
+        if (!skipSpawnLock) return null;
+        const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+        return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
+          cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+          maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
+        });
+      })(),
+      reserveEarly ? reserveHost(unpinnedPlacement(undefined, null)) : Promise.resolve(undefined),
+    ]);
+    if (reservation.status === 'fulfilled') early = reservation.value;
+    const adm = admission.status === 'fulfilled' ? admission.value : null;
+    if (adm?.admitted) {
+      inflightAdmissionId = adm.id;
+      inflightGated = adm.gated;
+    }
+    if (admission.status === 'rejected') throw admission.reason;
+    if (adm && !adm.admitted) {
+      if (adm.kind === 'pool') {
+        auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
+        return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
+      }
+      return inflightExceeded(adm.inflight, adm.cap);
+    }
+    if (reservation.status === 'rejected') throw reservation.reason;
+    if (reserveEarly) timing.mark('reserve');
+    let firstAttempt = true;
     while (true) {
-    if (reserveEarly) {
+    // Reconciliation retries need a NEW reservation, including after a null
+    // first result; only the first iteration reuses the joined wave above.
+    if (reserveEarly && !firstAttempt) {
       early = await reserveHost(unpinnedPlacement(undefined, null));
       timing.mark('reserve');
     }
+    firstAttempt = false;
     // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
     // Wraps the ENTIRE transaction, not a part of it: what has to be bounded is
     // how many requests hold a pooled connection at once, and that begins at
