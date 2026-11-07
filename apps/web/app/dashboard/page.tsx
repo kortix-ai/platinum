@@ -113,6 +113,7 @@ function fmtBytes(n) {
   if (n < 1024 ** 3) return (n / 1024 / 1024).toFixed(1) + ' MiB';
   return (n / 1024 / 1024 / 1024).toFixed(2) + ' GiB';
 }
+// "How long ago". A date still ahead reads 0s ago: use fmtLedgerWhen for those.
 function fmtDate(d) {
   if (!d) return '';
   const t = new Date(d);
@@ -6031,7 +6032,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
         )),
     // Promo credit ends on a date, and nothing else in the product says so.
     promoEnds.map(r => h('div', { key: r.id, className: 'text-[12px] text-zinc-400 mt-3' },
-      '$' + fmtUsd(r.amount_usd) + ' promo credit ends ' + fmtDate(r.expires_at) + '. Whatever is left then is removed.')),
+      '$' + fmtUsd(r.amount_usd) + ' promo credit ends ' + fmtLedgerWhen(r.expires_at) + '. Whatever is left then is removed.')),
     // ── promotional code (owner/admin only, like add-credits).
     canManage && account?.promotions_available !== false && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
       !promoOpen && !promoErr
@@ -7878,7 +7879,7 @@ function Cluster({ api, me, authedAt }) {
                 h('td', { className: 'text-zinc-400 text-[12px] font-mono' }, t.id),
                 h('td', { className: 'text-zinc-300 text-[12px]' }, t.label ?? '—'),
                 h('td', { className: 'text-zinc-500 text-[12px]' }, t.region ?? '—'),
-                h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(t.expiresAt)),
+                h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(t.expiresAt)),
                 h('td', null,
                   used     ? h('span', { className: 'badge border-emerald-700 text-emerald-400' }, 'used → ' + (t.usedByHostId ?? '?').slice(0,16)) :
                   expired  ? h('span', { className: 'badge border-zinc-700 text-zinc-500' }, 'expired') :
@@ -7941,7 +7942,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       ),
       h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
         'Bootstrap token: ', h('code', { className: 'font-mono text-zinc-300' }, minted.token_returned_once), ' · ',
-        'expires ', fmtDate(minted.expires_at), '. ',
+        'expires ', fmtLedgerWhen(minted.expires_at), '. ',
         'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/platinum/host.env'), ', and starts systemd.'),
       h('div', { className: 'flex justify-end gap-2' },
         h('button', { onClick: onMinted, className: 'btn-primary' }, 'done'),
