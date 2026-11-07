@@ -464,6 +464,30 @@ dbTest('opening affinity isolates tenant, deleted and non-vold siblings even in 
 });
 
 
+dbTest('opening affinity ignores another org\'s volume sharing the id list', async () => {
+  // Scoping the whole lookup to another org only misses the row. This keeps
+  // the caller's own row, so only the filter inside the affinity read holds.
+  const own = await fixture(), other = await makeOrg(pg), f = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
+    VALUES (${f}, ${other}, ${f.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, 1, 1)`;
+  const c = newCommitId(), box = await makeSandbox(pg, { orgId: other, hostId: host, templateId: tpl }), m = newMountId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+    VALUES (${c}, ${f}, ${other}, 1, true, 'init', 'system', ${'1'.repeat(64)}, ${'e'.repeat(64)}, 1073741824, true)`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+    VALUES (${m}, ${f}, ${other}, ${box}, ${host}, '/work', 1, ${c}, ${c}, 'mounted')`;
+  try {
+    expect((await earlyAffinity([own.v, f]))?.preferHostIds).toEqual([]);
+  } finally {
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${f}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${f}`;
+    await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${other}`;
+    await pg`DELETE FROM volumes WHERE id = ${f}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${box}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${box}`;
+    await cleanupOrg(pg, other);
+  }
+});
+
 dbTest('failed first optional folder snapshot cannot poison same-volume surviving affinity', async () => {
   const { v, h } = await fixture(), specs = [spec(v, { subdir: 'bad', required: false }), spec(v, { subdir: 'ok', required: false })];
   await holder(v, h);
