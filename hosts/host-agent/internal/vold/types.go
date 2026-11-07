@@ -515,6 +515,10 @@ type CommitReq struct {
 	// the cache node the first of them went to.
 	PendingBlocks []string `json:"pendingBlocks,omitempty"`
 	L2Node        string   `json:"l2Node,omitempty"`
+	// SaveAfter: what the mount holds unsaved once this commit lands
+	// (Mount.saveAfter); the control plane writes it on the mount row
+	// with the commit.
+	SaveAfter *SaveFigure `json:"saveAfter,omitempty"`
 	// PendingNodes[i] is the L2 node PendingBlocks[i] was written to.
 	PendingNodes []string `json:"pendingNodes,omitempty"`
 	// ForeignOnly (IndexResult.ForeignOnly): the control plane records the

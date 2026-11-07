@@ -1813,6 +1813,12 @@ export const volumeMounts = pgTable('volume_mounts', {
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
+  // What dated dirty_bytes and unsaved_since: generation * 2^32 + the host's
+  // save sequence (vold MountStats.SaveSeq) of the sample. A commit writes
+  // the figure it carries (hostApi CommitBody.saveAfter); a beat sampled
+  // before that commit landed has a lower one and leaves the row alone.
+  // NULL: no dated figure yet, any beat applies.
+  dirtySeq: bigint('dirty_seq', { mode: 'number' }),
   state: text('state').notNull().default('pending'),
   deviceId: text('device_id'),
   serial: text('serial'),

@@ -239,16 +239,17 @@ func (m *Mount) persistFirstWrite(id int, at int64) {
 
 // UnsavedSince is when the oldest write not yet in a commit happened; zero
 // when every write is committed.
-func (m *Mount) UnsavedSince() time.Time { return m.unsavedSince(nil) }
+func (m *Mount) UnsavedSince() time.Time { return m.unsavedSince(nil, nil) }
 
 // unsavedSince is UnsavedSince; given a state view, a write of unknown age
-// counts from the view's last commit instead, and stMu is never taken.
-func (m *Mount) unsavedSince(v *stView) time.Time {
+// counts from the view's last commit instead, and stMu is never taken. skip,
+// when set, is an epoch left out as if it had landed (saveAfter).
+func (m *Mount) unsavedSince(v *stView, skip *epoch) time.Time {
 	ls := m.acquire()
 	defer m.release(ls)
 	var oldest int64
 	consider := func(e *epoch) {
-		if e == nil || e.bm.empty() || m.onlyShield(e) {
+		if e == nil || e == skip || e.bm.empty() || m.onlyShield(e) {
 			return
 		}
 		fw := e.firstWrite.Load()
@@ -507,4 +508,70 @@ func (m *Mount) throttle(ctx context.Context, n int64) {
 	case <-t.C:
 	case <-ctx.Done():
 	}
+}
+
+// SaveFigure is what a mount holds unsaved once a commit lands, as the
+// heartbeat's volSave would report it then. It goes with the commit
+// (CommitReq.SaveAfter), so the control plane's mount row shows it from the
+// head CAS on: a save of GBs otherwise read as that many unsaved bytes until
+// the next beat.
+type SaveFigure struct {
+	DirtyBytes int64 `json:"dirtyBytes"`
+	// UnsavedSince (RFC 3339): only for the mounts whose volSave carries it.
+	UnsavedSince string `json:"unsavedSince,omitempty"`
+	// Seq is the MountStats.SaveSeq the mount has once the commit lands. A
+	// beat sampled before that (one still counting the epoch) has a lower
+	// one, and the control plane keeps the figure over it.
+	Seq int64 `json:"seq"`
+}
+
+// saveAfter is the stats' dirty bytes, unsaved age and save sequence of the
+// mount as it will stand once e lands: every live epoch but e, with the
+// stats' rule for a clean mount (only the active epoch's thaw noise left).
+func (m *Mount) saveAfter(e *epoch) *SaveFigure {
+	ls := m.acquire()
+	var dirty, seq int64
+	others := 0
+	for _, f := range ls.frozen {
+		if f == e {
+			continue
+		}
+		others++
+		dirty += f.bm.setUnits.Load() * UnitSize
+		seq = minSeq(seq, f.id)
+	}
+	a := ls.active
+	if a != nil {
+		dirty += a.bm.setUnits.Load() * UnitSize
+		seq = minSeq(seq, a.id)
+	}
+	clean := !m.faulted.Load() && others == 0 && (a == nil || a.bm.empty() || m.thawNoiseIn(ls))
+	m.release(ls)
+	if seq == 0 {
+		return nil // no live epoch to date the figure by
+	}
+	out := &SaveFigure{DirtyBytes: dirty, Seq: seq}
+	if clean {
+		out.DirtyBytes = 0
+		return out
+	}
+	v, _ := m.viewNow()
+	if v.Policy.ReportSave || v.Policy.rpoTarget() > 0 {
+		if t := m.unsavedSince(v, e); !t.IsZero() {
+			out.UnsavedSince = t.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return out
+}
+
+// minSeq folds an epoch id into the lowest seen so far (0: none yet). Only
+// real epochs count: a carrier (id -1) holds nothing.
+func minSeq(seq int64, id int) int64 {
+	if id <= 0 {
+		return seq
+	}
+	if seq == 0 || int64(id) < seq {
+		return int64(id)
+	}
+	return seq
 }

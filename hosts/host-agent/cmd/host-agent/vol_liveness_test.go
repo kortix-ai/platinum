@@ -125,6 +125,33 @@ func TestVolUnansweredWorkingDaemonIsBounded(t *testing.T) {
 	}
 }
 
+// A root disk stuck on its state lock is never fenced (an EIO there can
+// abort the guest's filesystem for good): past volMountLockedMax it is named
+// for the handoff straight away, and stays in the heartbeat's report.
+func TestVolStuckRootMountIsHandedOffNotFenced(t *testing.T) {
+	root := vold.MountInfo{MountPath: "/", Stale: true, StaleMs: volMountLockedMax.Milliseconds()}
+	root.MountID, root.Generation, root.SandboxID = "vm_root", 1, "sbx_r"
+	if s := volStuckMounts([]vold.MountInfo{root}); len(s) != 0 {
+		t.Fatalf("a root disk counted for a fence: %+v", s)
+	}
+	never := func(context.Context, string, int, string) error {
+		t.Fatal("a root disk was sent a fence")
+		return nil
+	}
+	why, replace := volFenceStuckMounts(context.Background(), []vold.MountInfo{root}, never)
+	if !replace || !strings.Contains(why, "vm_root/g1") {
+		t.Fatalf("a stuck root disk: %q %v; want it named for a handoff", why, replace)
+	}
+	if !volReportUnflushed(root) {
+		t.Fatal("a stuck root disk was left out of the report")
+	}
+	slow := root
+	slow.StaleMs = (volMountLockedMax - time.Second).Milliseconds()
+	if why, replace := volFenceStuckMounts(context.Background(), []vold.MountInfo{slow}, never); replace {
+		t.Fatalf("a root disk asked for a handoff before volMountLockedMax: %s", why)
+	}
+}
+
 // A mount whose state lock is held past volMountLockedMax wedges its commits
 // while stats keeps answering (stale): the supervisor sees it, and fences
 // only that mount. The daemon is replaced only for one it cannot fence.
@@ -216,5 +243,13 @@ func TestVolFaultedMount(t *testing.T) {
 	why, ok := volFaultedMount(ms)
 	if !ok || !strings.Contains(why, "vm_b/g3") {
 		t.Fatalf("faulted mount not named: %q %v", why, ok)
+	}
+	// Only a faulted root disk skips the handoff throttle (its I/O is held).
+	if _, _, ok := volFaultedRoot(ms); ok {
+		t.Fatal("a faulted data volume read as a faulted root disk")
+	}
+	root := vold.MountInfo{MountPath: "/", MountStats: vold.MountStats{MountID: "vm_r", Generation: 2, Faulted: true}}
+	if key, why, ok := volFaultedRoot(append(ms, root)); !ok || key != "vm_r/g2" || !strings.Contains(why, "vm_r/g2") {
+		t.Fatalf("faulted root not named: %q %q %v", key, why, ok)
 	}
 }

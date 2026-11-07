@@ -115,3 +115,70 @@ dbTest('a complete list that drops entries never reads an absent mount as saved'
   await hostVolSave(hostId, [{ mountId: absent, generation: 'x' }], true);
   expect(await dirty(absent)).toBe(9 * GIB);
 });
+
+// A save's own submit carries what the mount holds unsaved once it lands
+// (vold SaveFigure), so a read right after the save shows that, not the bytes
+// the save took. The rig read 3 GB unsaved for ~25 s after a save vold had
+// already acked to 0. A beat sampled before the save landed (a lower save
+// sequence) arrives later and must not put the bytes back.
+dbTest('a save writes what it leaves unsaved, and an older beat never puts the saved bytes back', async () => {
+  const { hostVolSave, hostSubmitCommit } = await import('./hostApi');
+  const FP = 'd'.repeat(64);
+  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
+  const m = await mount('mounted', 0);
+  const [r] = await pg`SELECT volume_id, base_commit_id FROM volume_mounts WHERE id = ${m}`;
+  await pg`UPDATE volumes SET storage_config_fingerprint = ${FP} WHERE id = ${r!.volume_id}`;
+  await pg`UPDATE volume_mounts SET exclusive = true WHERE id = ${m}`;
+  const rowOf = async () => (await pg`SELECT dirty_bytes, unsaved_since, dirty_seq FROM volume_mounts WHERE id = ${m}`)[0]!;
+
+  // Writing: the beat says 3 GiB, epoch 4 the oldest unsaved.
+  await hostVolSave(hostId, [{ mountId: m, generation: 1, dirtyBytes: 3 * GIB, saveSeq: 4 }], true);
+  expect(await dirty(m)).toBe(3 * GIB);
+
+  let base = r!.base_commit_id as string;
+  const save = async (seq: number, left: number, since?: string) => {
+    const c = newCommitId();
+    const res = await hostSubmitCommit(hostId, {
+      volumeId: r!.volume_id, mountId: m, commitId: c, baseCommitId: base, generation: 1,
+      imageSha: sha(String(seq % 10)), indexSha: sha('f'), sizeBytes: 100 * GIB,
+      saveAfter: { dirtyBytes: left, seq, ...(since ? { unsavedSince: since } : {}) },
+    });
+    expect(res.status).toBe(200);
+    base = c;
+  };
+  // The save of epoch 4 lands; 4 KiB written after its cut stay unsaved (epoch 5).
+  await save(5, 4096, '2026-11-07T03:28:30.000Z');
+  let row = await rowOf();
+  expect(Number(row.dirty_bytes)).toBe(4096);
+  expect(new Date(row.unsaved_since).toISOString()).toBe('2026-11-07T03:28:30.000Z');
+
+  // A beat sampled while epoch 4 was still counted arrives after the save: kept out.
+  await hostVolSave(hostId, [{ mountId: m, generation: 1, dirtyBytes: 3 * GIB, saveSeq: 4 }], true);
+  expect(await dirty(m)).toBe(4096);
+  // A beat after the save (epoch 5 still the oldest) applies.
+  await hostVolSave(hostId, [{ mountId: m, generation: 1, dirtyBytes: 8192, saveSeq: 5 }], true);
+  expect(await dirty(m)).toBe(8192);
+
+  // The next save takes the short way (a sole writer's fast-forward): the same.
+  await save(6, 0);
+  row = await rowOf();
+  expect(Number(row.dirty_bytes)).toBe(0);
+  expect(row.unsaved_since).toBeNull();
+  await hostVolSave(hostId, [{ mountId: m, generation: 1, dirtyBytes: 8192, saveSeq: 5 }], true);
+  expect(await dirty(m)).toBe(0);
+
+  // An older host's undated beat applies as before; so does a beat of a new generation.
+  await hostVolSave(hostId, [{ mountId: m, generation: 1, dirtyBytes: 77 }], true);
+  expect(await dirty(m)).toBe(77);
+  await pg`UPDATE volume_mounts SET generation = 2 WHERE id = ${m}`;
+  await hostVolSave(hostId, [{ mountId: m, generation: 2, dirtyBytes: 99, saveSeq: 1 }], true);
+  expect(await dirty(m)).toBe(99);
+
+  // A figure that does not parse is dropped; the commit still lands.
+  await pg`UPDATE volume_mounts SET generation = 1 WHERE id = ${m}`;
+  const bad = await hostSubmitCommit(hostId, {
+    volumeId: r!.volume_id, mountId: m, commitId: newCommitId(), baseCommitId: base, generation: 1,
+    imageSha: sha('9'), indexSha: sha('f'), sizeBytes: 100 * GIB, saveAfter: { dirtyBytes: -1, seq: 'x' },
+  });
+  expect(bad.status).toBe(200);
+});

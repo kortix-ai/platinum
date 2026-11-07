@@ -228,11 +228,12 @@ func volJudgeSlowStats(ctx context.Context, c *vold.Client, pid int) (restart bo
 const volWedgedMax = volMountLockedMax + 10*time.Minute
 
 // volStuckMounts are the mounts whose state has stayed locked past
-// volMountLockedMax and that are not fenced for it yet.
+// volMountLockedMax and that are not fenced for it yet. A root disk is
+// never among them: it is never fenced (volFenceStuckMounts).
 func volStuckMounts(ms []vold.MountInfo) []vold.MountInfo {
 	var out []vold.MountInfo
 	for _, m := range ms {
-		if m.Stale && !m.Wedged && time.Duration(m.StaleMs)*time.Millisecond >= volMountLockedMax {
+		if m.Stale && !m.Wedged && !volIsRootMount(m) && time.Duration(m.StaleMs)*time.Millisecond >= volMountLockedMax {
 			out = append(out, m)
 		}
 	}
@@ -254,9 +255,22 @@ func volStuckWhy(m vold.MountInfo) string {
 // caller may still hand the daemon off for, throttled: its commits need the
 // lock too, so only a new daemon, reopening it from its files, saves what
 // the guest was acknowledged.
+//
+// A root disk is never fenced: an EIO on it can abort the guest's ext4
+// journal or SIGBUS its init, and lifting the fence repairs neither. One
+// stuck past volMountLockedMax is named for the handoff straight away
+// (throttled by the caller): its requests wait, and are reissued to the
+// next daemon.
 func volFenceStuckMounts(ctx context.Context, ms []vold.MountInfo, wedge func(ctx context.Context, id string, gen int, why string) error) (string, bool) {
 	var unfenced string
 	for _, m := range ms {
+		if volIsRootMount(m) && m.Stale && time.Duration(m.StaleMs)*time.Millisecond >= volMountLockedMax {
+			why := volStuckWhy(m) + ", a root disk (never fenced)"
+			if unfenced == "" {
+				unfenced = why
+			}
+			continue
+		}
 		if m.Wedged && m.Stale && time.Duration(m.StaleMs)*time.Millisecond >= volWedgedMax {
 			why := volStuckWhy(m) + ", fenced and still stuck"
 			if unfenced == "" {
@@ -311,4 +325,16 @@ func volFaultedMount(ms []vold.MountInfo) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// volFaultedRoot names a faulted root mount (its key, and why): its guest's
+// I/O is held until the daemon is handed off (vold Mount.handle).
+func volFaultedRoot(ms []vold.MountInfo) (key, why string, ok bool) {
+	for _, m := range ms {
+		if m.Faulted && volIsRootMount(m) {
+			return fmt.Sprintf("%s/g%d", m.MountID, m.Generation),
+				fmt.Sprintf("root mount %s/g%d (sandbox %s) was fenced after a memory fault in its overlay; its I/O waits for the handoff", m.MountID, m.Generation, m.SandboxID), true
+		}
+	}
+	return "", "", false
 }

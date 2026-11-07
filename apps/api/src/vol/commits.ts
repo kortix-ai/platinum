@@ -185,6 +185,12 @@ export type SubmitArgs = {
   /** The L2 node of each pending block (same order), when the host names them. */
   pendingNodes?: string[];
   /**
+   * What the mount holds unsaved once this commit lands, as the host's next
+   * beat would report it (vold SaveFigure): written on the mount row with
+   * the commit, unless the row already holds a later sample.
+   */
+  saveAfter?: SaveAfter;
+  /**
    * Every change is a copy another mount made (a drive mount committing what
    * a sync or the change log brought in): a side commit is recorded with its
    * job already done on the head as it is, as an unchanged merge would leave
@@ -735,6 +741,31 @@ function soleWriterGuard(a: SubmitArgs, h: SoleWriterHint): SQL {
     (SELECT index_sha FROM volume_commits WHERE id = ${a.baseCommitId}) AS base_index_sha`;
 }
 
+export type SaveAfter = { dirtyBytes: number; unsavedSince: string | null; seq: number };
+
+/**
+ * A mount row's dirty_seq for a host sample: the generation above the host's
+ * save sequence, so a new generation always dates later than the last.
+ */
+export const dirtySeqOf = (generation: SQL | number, seq: SQL | number): SQL =>
+  sql`(${generation})::bigint * 4294967296 + (${seq})::bigint`;
+
+/**
+ * The commit's saveAfter onto its mount row, in the submit's transaction: a
+ * read of the mount right after a save shows what is left, not the bytes the
+ * save took (they read as unsaved until the next beat). Only for the
+ * generation and host that made the commit, and never over a later sample.
+ */
+function saveAfterQuery(a: SubmitArgs): SQL | null {
+  const s = a.saveAfter;
+  if (!s || !a.mountId || isReplica(a.mountId) || a.generation == null || !a.hostId) return null;
+  const seq = dirtySeqOf(Number(a.generation), s.seq);
+  return sql`
+    UPDATE volume_mounts SET dirty_bytes = ${s.dirtyBytes}, unsaved_since = ${s.unsavedSince}::timestamptz, dirty_seq = ${seq}
+     WHERE id = ${a.mountId} AND host_id = ${a.hostId} AND generation = ${Number(a.generation)} AND unmounted_at IS NULL
+       AND (dirty_seq IS NULL OR dirty_seq <= ${seq})`;
+}
+
 export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   // With `authorize`, completed inside the transaction (its decide).
   let args: SubmitArgs = argsIn;
@@ -796,6 +827,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
                AND s.id <> ${a.commitId}`,
           tx.update(volumeMounts).set({ baseCommitId: a.commitId, lastCommitId: a.commitId, lastCommitAt: now, updatedAt: now })
             .where(and(eq(volumeMounts.id, a.mountId!), eq(volumeMounts.volumeId, a.volumeId))),
+          ...[saveAfterQuery(a)].filter((q): q is SQL => q != null),
         ], { commit: true });
         written = sent[2]?.[0] ?? null;
         const baseIndexSha = (sent[1]?.[0] as { base_index_sha: string | null } | undefined)?.base_index_sha ?? null;
@@ -1040,6 +1072,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (args.mountId) {
       writes.push(tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
         .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id))));
+      const saved = saveAfterQuery(args);
+      if (saved) writes.push(saved);
     }
     const answers = await tx.send(writes as Array<SQL | PromiseLike<unknown>>, { commit: true });
     landed.forEach((f, i) => f?.(answers[i]));

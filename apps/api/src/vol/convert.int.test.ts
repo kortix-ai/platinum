@@ -140,6 +140,27 @@ dbTest('a verified answer for the converted head flips the volume, once', async 
   void headId;
 });
 
+dbTest('the host completion flips the volume before it answers, so a caller waiting on the command reads format 2', async () => {
+  const { Hono } = await import('hono');
+  const { hostsRoute } = await import('../api/hosts');
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId, apiKeyId: 'key_test', orgId: 'org_admin' }); await next(); });
+  app.route('/h', hostsRoute);
+  await capable();
+  const { volId, imageSha } = await makeVolume();
+  const { startConversion } = await import('./convert');
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true });
+  const [cmd] = await convertCommands(volId);
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${cmd.id}`;
+  const res = await app.request(`/h/${hostId}/commands/complete`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandId: cmd.id, status: 'done', result: verified(imageSha) }),
+  });
+  expect(res.status).toBe(200);
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(2);
+});
+
 dbTest('an unverified, failed or mismatched answer never flips', async () => {
   const { startConversion, onConvertCommandComplete } = await import('./convert');
   await capable();

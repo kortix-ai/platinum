@@ -546,14 +546,20 @@ export const volumesRoute = new Hono<Env>()
       return c.json({ state: 'running', command_ids: jobs.map((j) => j.command_id), commits: pending() }, 202);
     };
     // A held request leaves its last 10 s to the merges and the barrier, which
-    // share what is left until the deadline.
+    // share what is left until the deadline. A commit still running then is
+    // given that reserve too: the request is held PUBLISH_WAIT_MS whichever
+    // step runs long, and only then answered the 503.
     const cmdWait = Math.max(0, deadline - Date.now() - (pref.async ? 0 : 10_000));
-    const cmds = await Promise.all(jobs.map((j) => waitForCommand(j.command_id, cmdWait)));
+    let cmds = await Promise.all(jobs.map((j) => waitForCommand(j.command_id, cmdWait)));
+    if (!pref.async && cmds.some((x) => !x)) {
+      const rest = Math.max(0, deadline - Date.now());
+      cmds = await Promise.all(jobs.map((j, i) => cmds[i] ?? waitForCommand(j.command_id, rest)));
+    }
     const still = jobs.filter((_, i) => !cmds[i]);
     if (still.length) {
       if (pref.async) return running();
-      throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', {
-        retryable: true, command_id: still[0]!.command_id, command_ids: jobs.map((j) => j.command_id),
+      throw commitPending('the commit is still running; POST again with its command_ids to keep waiting', {
+        command_id: still[0]!.command_id, command_ids: jobs.map((j) => j.command_id),
       });
     }
     for (const cmd of cmds) if (cmd!.status === 'failed') throw hostFailure(cmd!, 'commit_failed');
@@ -572,7 +578,7 @@ export const volumesRoute = new Hono<Env>()
     });
     if (!heads) {
       if (pref.async && jobs.length) return running();
-      throw new VolConflict(503, 'commit_failed', 'a commit is still merging; retry', { retryable: true, commits });
+      throw commitPending('a commit is still merging; POST again with its command_ids to keep waiting', { command_ids: jobs.map((j) => j.command_id), commits });
     }
     const top = heads.reduce((a, b) => (b.seq > a.seq ? b : a));
     return c.json({ commit_id: top.id, head_commit_id: (await currentHead(vol.id)) ?? top.id, commits });
@@ -929,6 +935,15 @@ export const volumesRoute = new Hono<Env>()
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
+
+/**
+ * The answer to a held request whose commit (or pull) is still running: not a
+ * failure, so `reason` says commit_pending (pull_pending). `code` stays
+ * commit_failed, the retryable code every SDK already retries and polls on.
+ */
+function commitPending(message: string, extra: Record<string, unknown>, reason: 'commit_pending' | 'pull_pending' = 'commit_pending'): VolConflict {
+  return new VolConflict(503, 'commit_failed', message, { reason, retryable: true, ...extra });
+}
 
 /**
  * A publish holds a client that did not ask for 202s this long in all, under
@@ -1542,7 +1557,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const cmd = pref.async ? await commandWithin(cmdId, pref.waitMs) : await holdingRequest(c, () => waitForCommand(cmdId, pref.waitMs));
     if (!cmd) {
       if (pref.async) return running(cmdId);
-      throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+      throw commitPending('the commit is still running; POST again with its command_id to keep waiting', { command_id: cmdId });
     }
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const r = (cmd.result ?? {}) as any;
@@ -1631,7 +1646,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const cmd = await commandWithin(cmdId, left());
       if (!cmd) {
         if (pref.async) return running(cmdId);
-        throw new VolConflict(503, 'commit_failed', 'the pull is still running; poll it with its command_id', { retryable: true, command_id: cmdId });
+        throw commitPending('the pull is still running; POST again with its command_id to keep waiting', { command_id: cmdId }, 'pull_pending');
       }
       if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
       const r = (cmd.result ?? {}) as any;

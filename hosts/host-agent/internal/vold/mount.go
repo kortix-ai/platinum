@@ -141,7 +141,12 @@ type MountStats struct {
 	// NoiseBytes: the last thaw's superblock bookkeeping a clean mount
 	// holds, which no commit takes (onlyThawNoise) and DirtyBytes leaves
 	// out. A stop's late-write check still counts it.
-	NoiseBytes    int64     `json:"noiseBytes,omitempty"`
+	NoiseBytes int64 `json:"noiseBytes,omitempty"`
+	// SaveSeq: the oldest live epoch, the one the next landing commit
+	// takes. It only grows as commits land (a generation's epochs are
+	// numbered in order and persist), so it orders samples of DirtyBytes
+	// against the figure a commit carries (SaveFigure.Seq).
+	SaveSeq       int64     `json:"saveSeq,omitempty"`
 	Epochs        int       `json:"epochs"`
 	PendingEpochs int       `json:"pendingEpochs"`
 	BaseCommitID  string    `json:"baseCommitId"`
@@ -584,12 +589,14 @@ func (m *Mount) StatsNow() (MountStats, bool) {
 func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	ls := m.acquire()
 	defer m.release(ls)
-	var dirty int64
+	var dirty, seq int64
 	if ls.active != nil {
 		dirty += ls.active.bm.setUnits.Load() * UnitSize
+		seq = minSeq(seq, ls.active.id)
 	}
 	for _, e := range ls.frozen {
 		dirty += e.bm.setUnits.Load() * UnitSize
+		seq = minSeq(seq, e.id)
 	}
 	var v *stView
 	var stale bool
@@ -604,14 +611,14 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	} else {
 		v, stale = m.viewNow()
 		if dirty > 0 {
-			unsaved = m.unsavedSince(v)
+			unsaved = m.unsavedSince(v, nil)
 		}
 	}
 	s := MountStats{
 		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
 		ThrottleBps: m.bpRate.Load(), RpoTargetS: v.Policy.rpoTarget(), DrainBps: m.drain(), RpoCuts: m.rpoCuts.Load(),
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
-		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
+		DirtyBytes: dirty, SaveSeq: seq, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
 		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
 		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(), Faulted: m.faulted.Load(), Wedged: m.wedged.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
@@ -693,13 +700,31 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		if p := recover(); p != nil {
 			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))
 			m.notePanic("request", p)
+			// The request that faulted the mount (and any faulting with
+			// it) is held like every later one: on a root disk an EIO can
+			// abort the guest's filesystem, and held it is reissued to the
+			// next daemon. A stopped device ends the wait.
+			if m.faulted.Load() && m.isRoot() && r.Ctx != nil {
+				<-r.Ctx.Done()
+			}
 			res = -int32(syscall.EIO)
 		}
 	}()
-	if m.faulted.Load() || m.wedged.Load() {
+	ctx := r.Ctx
+	if m.faulted.Load() {
+		// A root disk's request is held instead: an EIO there can abort
+		// the guest's ext4 journal or SIGBUS its init, and nothing lifts
+		// that once the mount is served again. Held, it is reissued to the
+		// next daemon (UBLK_F_USER_RECOVERY_REISSUE), which reopens the
+		// mount from its files. Only a device that stops ends the wait.
+		if m.isRoot() {
+			<-ctx.Done()
+		}
 		return -int32(syscall.EIO)
 	}
-	ctx := r.Ctx
+	if m.wedged.Load() {
+		return -int32(syscall.EIO)
+	}
 	switch r.Op {
 	case ublk.OpRead:
 		m.reads.Add(1)
