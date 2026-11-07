@@ -374,3 +374,60 @@ func TestClosedMountDropsItsFence(t *testing.T) {
 		t.Fatalf("a closed mount's stats still fenced: wedged=%v err=%q", st.Wedged, st.LastError)
 	}
 }
+
+// A root disk is never fenced: an EIO there can abort the guest's ext4
+// journal or SIGBUS its init, and lifting the fence repairs neither. Its
+// requests are served as before.
+func TestRootMountIsNeverWedged(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.MountPath = "/"
+	if m.Wedge("held its state lock for 5m0s") {
+		t.Fatal("Wedge fenced a root disk")
+	}
+	if m.wedged.Load() {
+		t.Fatal("a root disk is marked fenced")
+	}
+	ctx := context.Background()
+	data := bytes.Repeat([]byte{7}, UnitSize)
+	if got := m.handle(&ublk.Request{Ctx: ctx, Op: ublk.OpWrite, Off: 0, Len: UnitSize, Buf: data}); got != int32(UnitSize) {
+		t.Fatalf("root write after a refused wedge = %d", got)
+	}
+	back := make([]byte, UnitSize)
+	if got := m.handle(&ublk.Request{Ctx: ctx, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: back}); got != int32(UnitSize) || !bytes.Equal(back, data) {
+		t.Fatalf("root read after a refused wedge = %d", got)
+	}
+}
+
+// A faulted root disk's request is held, not failed: it is reissued to the
+// next daemon after the handoff. Only a device that stops ends it (EIO). A
+// faulted data volume still fails at once.
+func TestFaultedRootRequestWaitsForTheHandoff(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.MountPath = "/"
+	m.faulted.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	got := make(chan int32, 1)
+	go func() {
+		got <- m.handle(&ublk.Request{Ctx: ctx, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)})
+	}()
+	select {
+	case r := <-got:
+		t.Fatalf("a faulted root disk's read answered %d; want it held", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case r := <-got:
+		if r != -int32(syscall.EIO) {
+			t.Fatalf("a stopped device's held read = %d, want -EIO", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a held read outlived its device")
+	}
+
+	data := newTestMount(t, 4*BlockSize)
+	data.faulted.Store(true)
+	if r := data.handle(&ublk.Request{Ctx: context.Background(), Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}); r != -int32(syscall.EIO) {
+		t.Fatalf("a faulted data volume's read = %d, want -EIO", r)
+	}
+}

@@ -505,9 +505,9 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		writeJSON(w, 200, map[string]any{})
 	case "wedge":
 		// Takes none of the mount's locks: it is sent for a mount whose
-		// state lock is held for good.
-		m.Wedge(req.Reason)
-		writeJSON(w, 200, map[string]any{})
+		// state lock is held for good. A root disk is never fenced
+		// (Wedge): fenced false.
+		writeJSON(w, 200, map[string]any{"fenced": m.Wedge(req.Reason) || m.wedged.Load()})
 	case "folders":
 		writeJSON(w, 200, m.AdoptedFolders())
 	case "adopt":

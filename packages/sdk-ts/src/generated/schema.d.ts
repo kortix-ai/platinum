@@ -2022,6 +2022,8 @@ export interface components {
             used?: number;
             /** @description On a refusal of a limit: what the call would add, when known. */
             requested?: number;
+            /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
+            reason?: string;
         };
         /** @description The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large. */
         VolumeLimitsOfVolume: {
@@ -2060,7 +2062,7 @@ export interface components {
                 logical_bytes: number;
                 /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
                 free_bytes: number;
-                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. */
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. */
                 stored_bytes: number;
                 file_count: number;
             };
