@@ -25,6 +25,7 @@ import { sha256Hex } from './crypto';
 import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { prefetchSandboxRegion } from './crossRegionProxy';
+import { prefetchSandboxStartOpening } from './sandboxStartOpening';
 import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
@@ -480,9 +481,14 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
     // trip for it, ~14 ms on every request: the suspension gate of a write
     // (server.ts), which then reads its answer from the memo, and the host-region
     // read of a sandbox route, which the key has now earned and the gate's own
-    // prefetch finds in flight. The check is awaited all the same.
+    // prefetch finds in flight. START's org-scoped opening row can leave in
+    // that same flight; only this request's handler may consume it, after all
+    // gates and routing have allowed the request. The checks are still awaited.
     if (!isHostKey && !isCacheKey) {
-      if (req) prefetchSandboxRegion(req);
+      if (req) {
+        prefetchSandboxRegion(req);
+        prefetchSandboxStartOpening(req, key.orgId);
+      }
       const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
       if (tombstoned) return null;
     }

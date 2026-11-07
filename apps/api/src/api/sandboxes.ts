@@ -121,7 +121,8 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
+import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
+import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -2548,28 +2549,11 @@ const prepLite = (crossOrg: boolean) => db.select(SANDBOX_LIST_COLUMNS).from(san
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_lite_any' : 'sbx_by_id_lite_org');
 const prepRunning = (crossOrg: boolean) => db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes)
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_running_any' : 'sbx_by_id_running_org');
-/**
- * /start's row: every column, and env_vars only when it may be copied into the
- * command. A big env goes by reference (hostCommandEnv.ts), so nothing on this
- * path uses its value, and the row used to carry it twice. Prod 2026-11-06: one
- * tenant's env is ~190 KB of incompressible values, and on the control plane's
- * link 168 KB took 71-133 ms against 30 ms for 1 KB. Its start's `load` was 73 ms
- * against 16, and `reads` 61 against 28.
- */
-const START_SANDBOX_COLUMNS = {
-  ...SANDBOX_LIST_COLUMNS,
-  envVars: sqlExpr<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sqlExpr.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`
-    .mapWith(sandboxes.envVars),
-  envByRef: sqlExpr<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sqlExpr.placeholder('envRefMin')}, false)`,
-};
-const prepStart = (crossOrg: boolean) => db.select(START_SANDBOX_COLUMNS).from(sandboxes)
-  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_start_any' : 'sbx_by_id_start_org');
 const sbxByIdQ: {
   full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>;
   lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>>;
   running: Partial<Record<'any' | 'org', ReturnType<typeof prepRunning>>>;
-  start: Partial<Record<'any' | 'org', ReturnType<typeof prepStart>>>;
-} = { full: {}, lite: {}, running: {}, start: {} };
+} = { full: {}, lite: {}, running: {} };
 const byIdParams = (auth: AuthCtx, id: string, crossOrg: boolean) => crossOrg ? { id } : { id, orgId: auth.orgId };
 
 /** Every column, env_vars included. */
@@ -2586,15 +2570,7 @@ export async function sandboxRowById(auth: AuthCtx, id: string): Promise<typeof 
 
 /** /start's row (START_SANDBOX_COLUMNS). */
 async function sandboxStartRowById(auth: AuthCtx, id: string) {
-  const crossOrg = isCrossOrgActor(auth);
-  const envRefMin = startEnvRefMinBytes();
-  if (!canPrepare()) {
-    const [row] = await db.select(START_SANDBOX_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
-    return row;
-  }
-  const q = sbxByIdQ.start[crossOrg ? 'any' : 'org'] ??= prepStart(crossOrg);
-  const [row] = await q.execute({ ...byIdParams(auth, id, crossOrg), envRefMin });
-  return row;
+  return readSandboxStartOpening(auth.orgId, id, isCrossOrgActor(auth));
 }
 
 /** Every column but env_vars (SANDBOX_LIST_COLUMNS). */
@@ -7847,10 +7823,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Its one round trip goes out beside the row read instead of after it, as
     // create's does; the answer is still read at the gate, in its place in the
     // order. A cross-org caller, or a stale answer, asks again there.
-    const creditGateAsked = Date.now();
-    const creditGateEarly = auth.orgId && !isCrossOrgActor(auth) ? creditGateBlockReason(auth.orgId) : null;
-    creditGateEarly?.catch(() => {}); // a refusal above the gate never reads it
-    let sbx = await sandboxStartRowById(auth, id);
+    const opening = !isCrossOrgActor(auth)
+      ? await consumeSandboxStartOpening(c.req.raw, auth.orgId, id) : undefined;
+    const creditGateAsked = opening?.creditAsked ?? performance.now();
+    // A missing/stale/mismatched wave falls back to the original parallel row
+    // and credit reads; a reused wave keeps credit deferred to its own gate.
+    const creditGateEarly = opening ? opening.credit
+      : auth.orgId && !isCrossOrgActor(auth) ? (() => {
+        const answer = creditGateBlockReason(auth.orgId);
+        answer.catch(() => {}); // a refusal before credit never consumes it
+        return () => answer;
+      })() : null;
+    let sbx = opening ? opening.row : await sandboxStartRowById(auth, id);
     timing.mark('load');
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then start() back to back: the pause is still `stopping`. Let the
@@ -7885,8 +7869,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // orgs / allowlist scoping still exempt inside creditGateBlockReason.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = await (creditGateEarly && sbx.orgId === auth.orgId && Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS
-      ? creditGateEarly : creditGateBlockReason(sbx.orgId));
+    const gateReason = await (creditGateEarly && sbx.orgId === auth.orgId && performance.now() - creditGateAsked < CREDIT_GATE_REUSE_MS
+      ? creditGateEarly() : creditGateBlockReason(sbx.orgId));
     timing.mark('credit');
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
@@ -7992,6 +7976,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
       ? earlyHost : await sourceHostQuery(hostId))[0];
     timing.mark('reads');
+    // Auth's opening can precede a completed PATCH /env. The authoritative
+    // post-claim row carries its trigger-derived version but not the env itself.
+    // Refresh the value/reference decision before merging that newer version.
+    if (opening && taken && taken.envVersion !== sbx.envVersion) {
+      const freshEnv = await sandboxStartRowById(auth, id);
+      if (freshEnv) sbx = { ...sbx, envVars: freshEnv.envVars, envByRef: freshEnv.envByRef };
+    }
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
     const prepareStart = (row: typeof taken, readOnlyStart = false) => {

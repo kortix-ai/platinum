@@ -1,0 +1,97 @@
+// One START opening wave per authenticated request, not a cross-request cache.
+// Auth may send these reads beside its org gates only after validating an org key.
+// Each answer/error is consumed only at the handler's original row/credit gate.
+import { and, eq, getTableColumns, is, sql } from 'drizzle-orm';
+import { PgDatabase } from 'drizzle-orm/pg-core';
+import { db } from './db/client';
+import { sandboxes } from './db/schema';
+import { startEnvRefMinBytes } from './hostCommandEnv';
+import { creditGateBlockReason, type GateBlockReason } from './billingGate';
+
+// Keep large envs out of this read just as the route's original prepared
+// START query did: the host can resolve those by reference at delivery.
+// A big env used to ride this path twice even though nothing used its bytes:
+// on the control plane's DB link, 168 KB took 71–133 ms against 30 ms for 1 KB.
+const { envVars: _env, ...columns } = getTableColumns(sandboxes);
+export const START_SANDBOX_COLUMNS = {
+  ...columns,
+  envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sql.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
+  envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sql.placeholder('envRefMin')}, false)`,
+};
+const prepare = (crossOrg: boolean) => db.select(START_SANDBOX_COLUMNS).from(sandboxes)
+  .where(crossOrg ? eq(sandboxes.id, sql.placeholder('id'))
+    : and(eq(sandboxes.id, sql.placeholder('id')), eq(sandboxes.orgId, sql.placeholder('orgId'))))
+  .limit(1).prepare(crossOrg ? 'sbx_by_id_start_any' : 'sbx_by_id_start_org');
+const prepared: Partial<Record<'any' | 'org', ReturnType<typeof prepare>>> = {};
+const canPrepare = () => is(db, PgDatabase);
+export async function readSandboxStartOpening(orgId: string, id: string, crossOrg = false) {
+  const envRefMin = startEnvRefMinBytes();
+  if (!canPrepare()) {
+    // Unit-test doubles do not implement prepared queries or placeholder binding.
+    const [row] = await db.select({ ...columns,
+      envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${envRefMin} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
+      envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${envRefMin}, false)`,
+    }).from(sandboxes).where(crossOrg ? eq(sandboxes.id, id)
+      : and(eq(sandboxes.id, id), eq(sandboxes.orgId, orgId))).limit(1);
+    return row as typeof row | undefined;
+  }
+  const q = prepared[crossOrg ? 'any' : 'org'] ??= prepare(crossOrg);
+  const [row] = await q.execute({ id, orgId, envRefMin });
+  return row as typeof row | undefined;
+}
+type Answer = Awaited<ReturnType<typeof readSandboxStartOpening>>;
+type Result = { ok: true; row: Answer } | { ok: false; error: unknown };
+type CreditResult = { ok: true; reason: GateBlockReason | null } | { ok: false; error: unknown };
+type Opening = { orgId: string; id: string; asked: number; envRefMin: number; result: Promise<Result>; credit: Promise<CreditResult> };
+export const START_OPENING_REUSE_MS = 250;
+
+// A separate store for each request reader; injectable dependencies let tests
+// hold a reply through expiry without making production SQL accept test hooks.
+export function createStartOpeningStore(
+  read: typeof readSandboxStartOpening = readSandboxStartOpening,
+  now: () => number = () => performance.now(),
+  threshold: () => number = () => startEnvRefMinBytes(),
+  credit: (orgId: string) => Promise<GateBlockReason | null> = orgId => creditGateBlockReason(orgId),
+) {
+  const pending = new WeakMap<Request, Opening>();
+  function prefetch(req: Request, orgId: string): void {
+    if (req.method !== 'POST' || !orgId || pending.has(req)) return;
+    // Only the exact native route, without decoding arbitrary URL segments.
+    const match = /^\/v1\/sandboxes\/(sbx_[A-Za-z0-9_-]+)\/start$/.exec(new URL(req.url).pathname);
+    if (!match) return;
+    const id = match[1]!;
+    const asked = now(), envRefMin = threshold();
+    // A synchronous reader failure is a load failure too, not an auth failure.
+    let result: Promise<Result>;
+    try { result = read(orgId, id).then<Result, Result>(
+      row => ({ ok: true, row }), error => ({ ok: false, error })); }
+    catch (error) { result = Promise.resolve({ ok: false, error }); }
+    // Complete the opening wave: leaving credit at the handler would keep its
+    // independent round trip even when the row was already available.
+    let creditResult: Promise<CreditResult>;
+    try { creditResult = credit(orgId).then<CreditResult, CreditResult>(
+      reason => ({ ok: true, reason }), error => ({ ok: false, error })); }
+    catch (error) { creditResult = Promise.resolve({ ok: false, error }); }
+    pending.set(req, { orgId, id, asked, envRefMin, result, credit: creditResult });
+  }
+  async function consume(req: Request, orgId: string, id: string): Promise<{ row: Answer; creditAsked: number; credit: () => Promise<GateBlockReason | null> } | undefined> {
+    const entry = pending.get(req);
+    pending.delete(req); // even a miss/mismatch must never be used after settlement
+    const fresh = () => entry && entry.orgId === orgId && entry.id === id
+      && now() - entry.asked < START_OPENING_REUSE_MS
+      && entry.envRefMin === threshold();
+    if (!fresh()) return;
+    const result = await entry!.result;
+    if (!fresh()) return;
+    if (!result.ok) throw result.error; // load failure, only after auth/routing allowed it
+    return { row: result.row, creditAsked: entry!.asked, credit: async () => {
+      const answer = await entry!.credit;
+      if (!answer.ok) throw answer.error;
+      return answer.reason;
+    } };
+  }
+  return { prefetch, consume };
+}
+const opening = createStartOpeningStore();
+export const prefetchSandboxStartOpening = opening.prefetch;
+export const consumeSandboxStartOpening = opening.consume;
