@@ -192,6 +192,12 @@ func (d *Daemon) handOff(drain time.Duration) {
 	d.triesMu.Unlock()
 	d.idxClose()
 	ms := d.All()
+	for _, m := range ms {
+		// No cut ahead starts once the handoff began (cutAhead), and one
+		// freezing the guest now is called off: its commit is the next
+		// daemon's.
+		m.stopCut()
+	}
 	held := make([]bool, len(ms))
 	// settle waits until until for every commit lock and for nothing to be
 	// in flight; it returns how much is left.

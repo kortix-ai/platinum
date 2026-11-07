@@ -100,7 +100,14 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	if g != nil {
 		m.d.setGuest(g)
 	}
-	o.ahead = m.cutAhead(ctx, o)
+	ahead, err := m.cutAhead(ctx, o)
+	if err != nil {
+		// The cut asked the guest and it did not freeze: that is this
+		// request's answer, as it would be from its own try. The loop does
+		// not freeze the guest a second time for it.
+		return CommitResult{}, err
+	}
+	o.ahead = ahead
 	w := &commitWaiter{opts: o, ctx: ctx, at: time.Now(), done: make(chan commitOutcome, 1)}
 	release := m.yieldRetries() // a background try retrying does not hold this one up
 	select {
@@ -157,7 +164,12 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 	}
 	ctx, cancel := context.WithTimeout(ctx, PauseFreezeTimeout)
 	defer cancel()
+	// A cut ahead holding freezeMu through the guest's sync and freeze
+	// (up to ~40 s) is called off: the pause's budget is a third of that,
+	// and a pause that gave up waiting would cost the stop its memory image.
+	allow := m.preemptCut()
 	m.freezeMu.Lock()
+	allow()
 	if ctx.Err() != nil {
 		m.freezeMu.Unlock()
 		log.Printf("[vold] %s pause: gave up waiting for the freeze in flight (%v); no epoch taken", m.key(), ctx.Err())
@@ -257,6 +269,15 @@ func (m *Mount) commitPinned(ctx context.Context, e *epoch, fin *commitFinish) (
 	return m.commitEpochFinish(ctx, e, fin)
 }
 
+// commitUploading is commitPinned with uploading set for the try: an API
+// commit meanwhile cuts its epoch ahead. It is cleared even when the try
+// panics (runCommit recovers): left set, every API commit would cut ahead.
+func (m *Mount) commitUploading(ctx context.Context, e *epoch, fin *commitFinish) (CommitResult, error) {
+	m.uploading.Store(true)
+	defer m.uploading.Store(false)
+	return m.commitPinned(ctx, e, fin)
+}
+
 // drainFrozen commits frozen epochs oldest first. Callers hold commitMu.
 func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 	base := m.BaseRef().CommitID
@@ -295,30 +316,112 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 // the request then waits and takes its epoch as before.
 
 // cutAhead takes the epoch of an explicit API commit while another try
-// uploads; nil when it took none.
-func (m *Mount) cutAhead(ctx context.Context, o CommitOpts) *epoch {
-	if o.Reason != "api" || o.NoFreeze || o.Unmounted || m.closed.Load() || m.tooLarge.Load() || !m.uploading.Load() {
-		return nil
+// uploads; nil when it took none. An error is a guest that did not freeze
+// (counted once toward the crash fallback): the caller's answer.
+//
+// A cut gives way to a pause, a stop, a hold and a handoff or shutdown: it
+// does not start while one is pending (cutBlocked), and one under way is
+// cancelled (preemptCut, stopCut, the daemon's ctx). Its request then
+// waits and takes its epoch as before, and nothing of the cancelled sync or
+// freeze counts as a failure of the guest.
+func (m *Mount) cutAhead(ctx context.Context, o CommitOpts) (*epoch, error) {
+	if o.Reason != "api" || o.NoFreeze || o.Unmounted || m.closed.Load() || m.tooLarge.Load() || !m.uploading.Load() || m.cutBlocked() {
+		return nil, nil
 	}
 	if !m.switchMu.TryLock() {
-		return nil
+		return nil, nil
 	}
 	defer m.switchMu.Unlock()
 	if !m.uploading.Load() || m.reopened.Load() || m.faulted.Load() {
-		return nil
+		return nil, nil
 	}
+	ctx, done, ok := m.beginCut(ctx)
+	if !ok {
+		return nil, nil
+	}
+	defer done()
 	m.awaitCopySteps(ctx)
+	if cutPreempted(ctx) {
+		return nil, nil
+	}
 	e, pause, err := m.freezeSwitch(ctx, o)
 	if err != nil {
+		if cutPreempted(ctx) {
+			log.Printf("[vold] %s commit: the cut ahead of the try in flight gave way (%v)", m.key(), context.Cause(ctx))
+			return nil, nil
+		}
 		log.Printf("[vold] %s commit: no epoch cut ahead of the try in flight: %v", m.key(), err)
-		return nil
+		m.noteFailure(err)
+		return nil, err
 	}
 	if e == nil {
-		return nil
+		return nil, nil
 	}
 	e.pause = pause
 	log.Printf("[vold] %s commit: epoch %d cut at the request, behind the try in flight", m.key(), e.id)
-	return e
+	return e, nil
+}
+
+// errCutPreempted is the cause a cut ahead is cancelled with: a pause, a
+// stop, a hold, a handoff or a shutdown needs the guest's freeze.
+var errCutPreempted = errors.New("vold: a cut ahead gave way to a pause, a hold or a shutdown")
+
+// cutPreempted reports whether ctx is a cut ahead's that was called off.
+func cutPreempted(ctx context.Context) bool {
+	return ctx.Err() != nil && errors.Is(context.Cause(ctx), errCutPreempted)
+}
+
+// cutBlocked reports whether a cut ahead must not start: a pause or a
+// shutdown waits for freezeMu, a hold is on, or the daemon is handing off
+// or stopping.
+func (m *Mount) cutBlocked() bool {
+	if m.cutBarred.Load() > 0 || m.held(time.Now()) {
+		return true
+	}
+	return m.d != nil && (m.d.handoff.Load() || m.d.ctx != nil && m.d.ctx.Err() != nil)
+}
+
+// beginCut registers a cut ahead's cancel. The check after the
+// registration pairs with preemptCut and HoldFor, which set their flag
+// before they look for a cut: either the cut sees the flag or they see it.
+func (m *Mount) beginCut(ctx context.Context) (context.Context, func(), bool) {
+	cctx, cancel := context.WithCancelCause(ctx)
+	unlink := func() bool { return false }
+	if m.d != nil && m.d.ctx != nil {
+		unlink = context.AfterFunc(m.d.ctx, func() { cancel(errCutPreempted) })
+	}
+	m.cutMu.Lock()
+	m.cutCancel = cancel
+	m.cutMu.Unlock()
+	done := func() {
+		m.cutMu.Lock()
+		m.cutCancel = nil
+		m.cutMu.Unlock()
+		unlink()
+		cancel(nil)
+	}
+	if m.cutBlocked() {
+		done()
+		return nil, nil, false
+	}
+	return cctx, done, true
+}
+
+// stopCut cancels the cut ahead in flight, if any.
+func (m *Mount) stopCut() {
+	m.cutMu.Lock()
+	if m.cutCancel != nil {
+		m.cutCancel(errCutPreempted)
+	}
+	m.cutMu.Unlock()
+}
+
+// preemptCut keeps cuts ahead from starting until the returned func is
+// called, and cancels the one in flight.
+func (m *Mount) preemptCut() (allow func()) {
+	m.cutBarred.Add(1)
+	m.stopCut()
+	return sync.OnceFunc(func() { m.cutBarred.Add(-1) })
 }
 
 // aheadOf is the newest epoch the waiters cut ahead, when every one of
@@ -486,6 +589,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		return m.noFreezeFor(o, errNoFreeze("no guest channel"))
 	}
 	if !m.hasCap(ctx, g) {
+		if cutPreempted(ctx) {
+			return nil, 0, context.Cause(ctx)
+		}
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
@@ -511,6 +617,10 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		serr := gs.Sync(sctx, m.st.SandboxID, m.device.Serial)
 		scancel()
 		tSync = time.Since(ts)
+		if serr != nil && cutPreempted(ctx) {
+			// Called off, not the guest failing: nothing counts.
+			return nil, 0, context.Cause(ctx)
+		}
 		if serr != nil {
 			// A sync that ran out of time is the guest writing faster than
 			// its device takes it: a freeze now would write all of that back
@@ -568,6 +678,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	m.putOff.Store(nil)
 	t0 := time.Now()
 	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err != nil {
+		if cutPreempted(ctx) {
+			return nil, 0, context.Cause(ctx)
+		}
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
@@ -1004,6 +1117,12 @@ func (m *Mount) thawAfterFailedFreeze(ctx context.Context, g Guest, ferr error) 
 	if dl, ok := ctx.Deadline(); ok {
 		wait = min(wait, max(time.Until(dl), thawTimeout))
 	}
+	if cutPreempted(ctx) {
+		// A cut ahead called off for a pause or a shutdown: what waits for
+		// freezeMu is bounded tighter than this thaw would be. One that
+		// times out stays unconfirmed, and the next freeze thaws first.
+		wait = thawTimeout
+	}
 	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
 	t0 := time.Now()
@@ -1303,9 +1422,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	}
 	if e != nil {
 		e.pause = pause
-		m.uploading.Store(true)
-		res, err = m.commitPinned(ctx, e, fin)
-		m.uploading.Store(false)
+		res, err = m.commitUploading(ctx, e, fin)
 		if err != nil {
 			return res, err
 		}

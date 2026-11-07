@@ -1631,7 +1631,11 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 // Shutdown stops serving without touching devices: they quiesce, and the next
 // daemon recovers them. Handoff drains the commits in flight first.
 func (d *Daemon) Shutdown() {
-	for _, m := range d.All() {
+	ms := d.All()
+	for _, m := range ms {
+		m.preemptCut() // a cut ahead is called off, not waited for
+	}
+	for _, m := range ms {
 		m.freezeMu.Lock() // never leave mid-freeze
 	}
 	// A replica's host filesystem frozen past its commit (a thaw that

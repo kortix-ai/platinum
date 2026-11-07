@@ -244,6 +244,13 @@ type Mount struct {
 	// thawed): an explicit commit may cut its own epoch meanwhile
 	// (cutAhead).
 	uploading atomic.Bool
+	// cutCancel cancels the cut ahead in flight (its guest sync and freeze),
+	// nil when there is none; under cutMu. cutBarred counts the pauses and
+	// shutdowns waiting for freezeMu: no cut starts while one waits
+	// (preemptCut).
+	cutMu     sync.Mutex
+	cutCancel context.CancelCauseFunc
+	cutBarred atomic.Int32
 
 	// adopt: files a drive-mode sync copied in from head, by path, until a
 	// commit indexes them (see AdoptEntry).
@@ -1984,6 +1991,10 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	if renew {
 		return
 	}
+	// A cut ahead freezing the guest for an API commit gives way: it holds
+	// switchMu through the guest's sync and freeze, and the commit it was
+	// cut for waits for the hold like any other (cutAhead).
+	m.stopCut()
 	if strings.HasPrefix(holder, StreamHolderPrefix) {
 		// A stream step only must not be frozen between its record and its
 		// rename: the commit in flight past its epoch switch can no longer
