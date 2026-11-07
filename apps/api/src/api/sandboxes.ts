@@ -105,7 +105,8 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
-import { volumeInOtherRegion } from '../vol/directory';
+import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
+import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -3633,6 +3634,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
     const tplEarly = tplEarlyKey ? lookupTemplate(tplEarlyKey, auth) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
+    // For an explicit template id, BOTH read-only mount prerequisites can go
+    // with the first template/key wave. Moving volume resolution alone leaves
+    // the caps read as the same reply barrier. Caps stay fresh per request, not
+    // in tplCache; a deprecated-id redirect uses the resolved template's later
+    // read instead. Names/defaults/images keep their original lookup path.
+    const resolvedVolumes: ResolvedVolumes = new Map();
+    const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
+    const mountReadId = mountSpecs.length && !raw.image && typeof raw.template === 'string'
+      && raw.template.startsWith('tpl_') && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
+    const earlyMountCaps = mountReadId ? templateVolumeSupport(mountReadId) : null;
+    earlyMountCaps?.catch(() => {});
+    if (mountReadId && directoryMatters()) {
+      // Match routing's required-only choice. Optional siblings start at
+      // prepare, not as extra response barriers on a forwarding/refusal path.
+      for (const s of requiredSpecs.length ? requiredSpecs : mountSpecs) {
+        if (resolvedVolumes.has(s.volume)) continue;
+        const read = resolveVolume(auth.orgId, s.volume);
+        read.catch(() => {});
+        resolvedVolumes.set(s.volume, read);
+      }
+    }
+    try {
     if (idemKey) {
       // Optimisation for the sequential-retry case only (it avoids taking the
       // advisory lock at all). Racy by construction: correctness lives in the
@@ -4109,15 +4132,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // whose every mount is optional: beside a required one it would move the
     // box away from that one's volume. Where it cannot go, it is held failed
     // with volume_in_other_region instead of refusing the create.
-    const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
     // Whether the template's agent takes volumes: it needs only the template,
     // so it is asked now, beside the volume reads, and judged before any mount
     // is prepared (a prepare may create a subdir). It was one more round trip
     // in a row on every mounted create.
-    const tplSupportRead = mountSpecs.length ? templateVolumeSupport(tpl.id) : null;
+    const tplSupportRead = mountSpecs.length
+      ? (earlyMountCaps && tpl.id === mountReadId ? earlyMountCaps : templateVolumeSupport(tpl.id)) : null;
     tplSupportRead?.catch(() => {});
-    // The volume rows read here are the first read of each mount's prepare.
-    const resolvedVolumes: ResolvedVolumes = new Map();
+    // Routing can reuse its first org-scoped rows. prepareOne still refreshes
+    // the head through the unchanged departing-writer snapshot below.
     let volHome = !mountSpecs.length ? null
       : requiredSpecs.length ? await mountsHomeElsewhere(auth.orgId, requiredSpecs, resolvedVolumes)
         : await mountsHomeElsewhere(auth.orgId, mountSpecs, resolvedVolumes);
@@ -5673,6 +5696,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return createWaitExpired(c, body.wait, finalState)
       ? c.json({ ...createBody, wait_timed_out: true }, 202, { 'Retry-After': '5' })
       : c.json(createBody, 201);
+    } finally {
+      // A replay/refusal may never judge either read. Drain every sibling,
+      // without letting an unused read's failure replace the original answer.
+      await Promise.allSettled([earlyMountCaps, ...resolvedVolumes.values()]);
+    }
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
