@@ -18,7 +18,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { unapplied, type Entry } from './assert-journal-applied';
-import { migrateRetrying } from './migrateRetry';
+import { lockHolders, migrateRetrying } from './migrateRetry';
 import postgres from 'postgres';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -127,7 +127,7 @@ async function main() {
   await realignRenumberedMigrations();
   const before = await ledgerHashes();
   const db = drizzle(lockBoundClient as any);
-  await migrateRetrying(() => migrate(db, { migrationsFolder }));
+  await migrateRetrying(() => migrate(db, { migrationsFolder }), undefined, undefined, () => lockHolders(sql));
   await assertNothingWasSkipped();
   // Name what this run applied, so a deploy log shows whether the migration ran.
   const applied = (await journalEntries()).filter((e) => !before.has(e.hash)).map((e) => e.tag);
