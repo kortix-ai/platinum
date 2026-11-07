@@ -274,3 +274,13 @@ class PullRequestRules(unittest.TestCase):
     def test_a_feature_pr_with_red_evidence_is_red(self):
         self.assertFalse(tl.pr_verdict(self.needs(feature_evidence="failure"), "feat(x): y", ["ready-for-test", "feature"], lambda: None)[0])
 
+    def test_the_suite_verdict_ignores_the_prs_own_rules(self):
+        job = lambda n, c, st="completed": {"name": n, "conclusion": c, "status": st}
+        ran = [job("changes", "success"), job("api-unit", "success"), job("go (hosts/host-agent)", "skipped")]
+        # Red only for the missing label: the suite passed, so adding the label is green.
+        self.assertEqual(tl.suite_of(ran + [job("gate", "failure"), job("feature-evidence", "skipped")]), "success")
+        self.assertEqual(tl.suite_of(ran + [job("api-int", "failure"), job("gate", "failure")]), "failure")
+        self.assertEqual(tl.suite_of(ran + [job("api-int", "cancelled")]), "failure")
+        self.assertIsNone(tl.suite_of(ran + [job("api-int", None, "in_progress")]))   # not finished: not yet
+        self.assertIsNone(tl.suite_of([job("changes", "skipped"), job("gate", "success")]))   # did not run the suite
+

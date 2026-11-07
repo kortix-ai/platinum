@@ -255,8 +255,7 @@ def pr_rules(title, labels):
 
 
 def prior_suite(repo, sha, token, this_run):
-    """The `gate` conclusion of the newest other tests.yml run on this commit that ran the suite (its
-    `changes` job succeeded), or None. A label event after the suite skips `changes`; its gate must
+    """The suite verdict (suite_of) of the newest other tests.yml run on this commit that ran it, or None. A label event after the suite skips `changes`; its gate must
     repeat that suite's verdict, not report green over a red suite."""
     def get(path):
         req = urllib.request.Request(f"https://api.github.com{path}", headers={
@@ -267,10 +266,29 @@ def prior_suite(repo, sha, token, this_run):
     for run in sorted(runs, key=lambda r: r.get("created_at") or "", reverse=True):
         if str(run.get("id")) == str(this_run) or not str(run.get("path") or "").endswith("/tests.yml"):
             continue
-        jobs = {j.get("name"): j for j in get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs") or []}
-        if (jobs.get("changes") or {}).get("conclusion") == "success" and (jobs.get("gate") or {}).get("status") == "completed":
-            return jobs["gate"].get("conclusion")
+        jobs = get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs") or []
+        verdict_of = suite_of(jobs)
+        if verdict_of:
+            return verdict_of
     return None
+
+
+# Jobs whose result is the PR's rules, not the suite: a gate that was red only because the
+# `feature` label was missing must not keep the label event that adds it red.
+NOT_SUITE = {"gate", "feature-evidence"}
+
+
+def suite_of(jobs):
+    """What a run's suite said, from its jobs: 'success' when `changes` ran and every other job
+    passed or was skipped, 'failure' when one did not, None when the run did not run the suite
+    or has not finished it."""
+    by = {j.get("name"): j for j in jobs}
+    if (by.get("changes") or {}).get("conclusion") != "success":
+        return None
+    rest = [j for j in jobs if j.get("name") not in NOT_SUITE and j.get("name") != "changes"]
+    if any(j.get("status") != "completed" for j in rest):
+        return None
+    return "failure" if any(j.get("conclusion") not in ("success", "skipped") for j in rest) else "success"
 
 
 def pr_verdict(needs, title, labels, prior):
