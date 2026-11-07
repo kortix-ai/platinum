@@ -588,6 +588,17 @@ export async function assertMountableBeside(
   const live = await ex.execute(sql`
     SELECT exclusive, sandbox_id, mount_path FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
   `) as Array<{ exclusive: boolean; sandbox_id: string; mount_path: string }>;
+  await assertMountableFromLive(vol, exclusive, live, ex, opts);
+}
+
+type LiveHolder = { exclusive: boolean; sandbox_id: string; mount_path: string };
+
+// Shared by the ordinary read and the no-wait preparation snapshot. The
+// transaction still rechecks this under its single-writer locks.
+async function assertMountableFromLive(
+  vol: { id: string; name: string }, exclusive: boolean, live: LiveHolder[], ex: Tx,
+  opts: { refuseRootUse?: boolean },
+): Promise<void> {
   // A head mount's root-use refusal comes from the same read (it was a query
   // of its own in front of this one: one more round trip per mount).
   if (opts.refuseRootUse && live.some((r) => r.mount_path === '/')) {
@@ -770,14 +781,20 @@ export async function prepareOne(
   // (ensureDir would otherwise read the volume and its head again), and the
   // head is read again only when making the folder moved it (mkdirs).
   const headAt = vol.headCommitId;
-  const headRead = commitById(headAt);
+  // Only the no-wait path owns this snapshot. Once a departing writer has
+  // landed, all dependent facts must be read again against the refreshed head.
+  const initial = !waited && seen ? seen : null;
+  const headRead = initial?.head?.id === headAt ? Promise.resolve(initial.head) : commitById(headAt);
   headRead.catch(() => {});
   // The folder's image at that head goes out with it too: in steady state it
   // is there, and the derivation below then starts from the answer instead of
   // asking again (only a hit is used; a miss is asked again as before).
-  const subRead = s.subdir ? subimageOf(vol.id, headAt, s.subdir) : null;
+  const subRead = s.subdir
+    ? initial?.subimage ? Promise.resolve(initial.subimage) : subimageOf(vol.id, headAt, s.subdir)
+    : null;
   subRead?.catch(() => {});
-  await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
+  if (initial) await assertMountableFromLive(vol, s.exclusive === true, initial.live, db, { refuseRootUse: true });
+  else await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
   mark('pm_checks');
   if (s.subdir) {
     const { ensureDir } = await import('./files');
@@ -1234,20 +1251,38 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
  * The row is the live one of this org with this id (resolveVolume's filter);
  * null when there is none (deleted since): the caller then takes the old path.
  */
-async function departingAndVolume(orgId: string, volumeId: string, subdir: string): Promise<{ departing: Departing; vol: VolumeRecord } | null> {
+async function departingAndVolume(orgId: string, volumeId: string, subdir: string): Promise<{
+  departing: Departing; vol: VolumeRecord; head: CommitRecord | null; subimage: CommitRef | null; live: LiveHolder[];
+} | null> {
   const c = departingColumns(volumeId, { subdir });
   const [r] = await db.select({
     ...getTableColumns(volumes),
     departingMounts$: sql<string[]>`${c.mounts}`, departingStuck$: sql<string[]>`${c.stuck}`,
     departingReplicas$: sql<string[]>`${c.replicas}`, departingMerges$: sql<string[]>`${c.merges}`,
-  }).from(volumes).where(and(
+    // PK joins only: no scan through a volume's historical commits or images.
+    // Nested table selections retain Drizzle's timestamp/bigint decoders.
+    head$: getTableColumns(volumeCommits),
+    subimage$: getTableColumns(volumeSubimages),
+    live$: sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path)), '[]'::jsonb)
+      FROM volume_mounts lm WHERE lm.volume_id = ${volumes.id} AND lm.unmounted_at IS NULL)`,
+  }).from(volumes)
+    .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
+    .leftJoin(volumeSubimages, and(
+      eq(volumeSubimages.volumeId, volumes.id), eq(volumeSubimages.commitId, volumes.headCommitId),
+      eq(volumeSubimages.subPath, subdir), sql`${subdir} <> ''`,
+    )).where(and(
     eq(volumes.id, volumeId), eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
   )).limit(1);
   if (!r) return null;
-  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, ...vol } = r;
+  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, head$, subimage$, live$, ...vol } = r;
   return {
     departing: departingOf({ mounts: departingMounts$, stuck: departingStuck$, replicas: departingReplicas$, merges: departingMerges$ }),
     vol: vol as VolumeRecord,
+    head: head$,
+    subimage: subimage$ ? { commitId: subimage$.commitId, imageSha: subimage$.imageSha,
+      indexSha: subimage$.indexSha, sizeBytes: Number(subimage$.sizeBytes), subPath: subdir } : null,
+    live: live$,
   };
 }
 
