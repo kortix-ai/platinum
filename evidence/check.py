@@ -185,8 +185,14 @@ def check_eval(r, p, e):
         r.err(f"{p}.{k}", "unknown field")
 
 
+# The repository the --git checks read. Default: the one this file is in. CI runs the DEFAULT
+# BRANCH's checker against the PR's checkout (--repo), so a branch cut before a rule, or one that
+# edits this file, is still judged by the rules main enforces.
+REPO = None
+
+
 def _git(*args):
-    return subprocess.run(["git", "-C", HERE, *args], capture_output=True, text=True)
+    return subprocess.run(["git", "-C", REPO or HERE, *args], capture_output=True, text=True)
 
 
 def _squashed_in_head(pr):
@@ -307,7 +313,10 @@ def main(argv=None):
     ap.add_argument("files", nargs="*")
     ap.add_argument("--pr", type=int, help="require a valid evidence/<pr>-*.json")
     ap.add_argument("--git", action="store_true", help="also prove the commits are in this repository's HEAD history")
+    ap.add_argument("--repo", help="the checkout the --git checks read (default: this file's own repository)")
     a = ap.parse_args(argv)
+    global REPO
+    REPO = a.repo or REPO
     files = a.files or sorted(glob.glob(os.path.join(HERE, "[0-9]*-*.json")))
     if a.pr is not None:
         mine = [f for f in files if os.path.basename(f).startswith(f"{a.pr}-")]
