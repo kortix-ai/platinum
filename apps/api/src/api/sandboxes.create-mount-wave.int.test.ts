@@ -2,9 +2,11 @@
 // template caps; one alone leaves the other's reply as a serial barrier.
 import { beforeAll, afterAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
+import { __resetBucketsForTest } from '../rateLimit';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { db } from '../db/client';
+import { newVolumeId } from '../vol/paths';
 import { templates } from '../db/schema';
 import { K, setConfig } from '../config';
 import * as service from '../vol/service';
@@ -273,3 +275,40 @@ dbTest('valid replay survives held failing caps and routing siblings', async () 
     } finally { gate.resolve(); await pending; resolve.mockRestore(); }
   } finally { digest.mockRestore(); caps.mockRestore(); regional.mockRestore(); }
 });
+
+
+for (const outcome of ['refusal', 'key-mismatch'] as const) {
+  dbTest(`complete ID opening wave drains snapshot/affinity failure on ${outcome}`, async () => {
+    __resetBucketsForTest(); // earlier wave cases intentionally exhaust the shared unknown-IP burst
+    const id = newVolumeId(), key = `opening-${outcome}-${Date.now()}`;
+    if (outcome === 'key-mismatch') {
+      const sbx = await makeSandbox(pg, { orgId: org, templateId: tpl });
+      await pg`INSERT INTO sandbox_idempotency_keys (org_id, actor_key, key, sandbox_id, request_hash)
+        VALUES (${org}, 'org', ${key}, ${sbx}, 'other-hash')`;
+    }
+    const regional = spyOn(directory, 'directoryMatters').mockReturnValue(true);
+    const gate = deferred(), entered = deferred();
+    const real = db.select.bind(db);
+    const hook = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      if (!fields?.departingMounts$) return real(fields);
+      expect(fields.affinity$).toBeDefined();
+      const block: any = new Proxy({}, { get(_t, k) {
+        if (k === 'then') return (yes: any, no: any) => (async () => {
+          entered.resolve(); await gate.promise; throw new Error('unused complete opening failure');
+        })().then(yes, no);
+        return () => block;
+      }});
+      return block;
+    }) as any);
+    const caps = spyOn(mounts, 'templateVolumeSupport').mockResolvedValue(true);
+    let done = false;
+    const body = { ...mounted(), cpu: outcome === 'refusal' ? 1 : 2, volumes: { '/data': { volume: id } } };
+    const pending = Promise.resolve(create(body, outcome === 'key-mismatch' ? key : undefined)).then((r) => { done = true; return r; });
+    try {
+      await bounded(Promise.race([entered.promise, pending.then(async (r) => { throw new Error('early response: ' + r.status + ' ' + await r.clone().text()); })])); await Bun.sleep(20); expect(done).toBe(false);
+      gate.resolve(); const r = await pending;
+      expect(r.status).toBe(outcome === 'refusal' ? 400 : 422);
+      expect(await r.text()).toContain(outcome === 'refusal' ? 'template minimum' : 'idempotency_key_reused');
+    } finally { gate.resolve(); await pending; hook.mockRestore(); caps.mockRestore(); regional.mockRestore(); }
+  });
+}

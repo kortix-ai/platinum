@@ -10,7 +10,7 @@ import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
-import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
+import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathMaxBytes } from './limits';
 import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
@@ -556,20 +556,71 @@ export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[], res
   // prepare through `resolved`, which would otherwise read each volume again.
   const reads = specs.map((s) => {
     const r = resolved?.get(s.volume) ?? resolveVolume(orgId, s.volume);
-    r.catch(() => {});
-    resolved?.set(s.volume, r);
-    return r;
+    r.catch(() => {}); resolved?.set(s.volume, r); return r;
   });
-  for (let i = 0; i < specs.length; i++) {
-    if (await reads[i]) continue;
-    const e = await volumeElsewhere(orgId, specs[i]!.volume);
-    if (e) return { entry: e, asked: specs[i]!.volume };
+  try {
+    for (let i = 0; i < specs.length; i++) {
+      if (await reads[i]) continue;
+      const e = await volumeElsewhere(orgId, specs[i]!.volume);
+      if (e) return { entry: e, asked: specs[i]!.volume };
+    }
+    return null;
+  } finally {
+    await Promise.allSettled(reads); // forwarding/refusal cannot leave sibling reads running
   }
-  return null;
 }
 
 /** Volume reads one create already made, by the spec's volume name or id: its mounts' prepare starts from them. */
 export type ResolvedVolumes = Map<string, ReturnType<typeof resolveVolume>>;
+
+type OpeningSnapshot = NonNullable<Awaited<ReturnType<typeof departingAndVolume>>>;
+// Request-local, not a TTL cache. The routing lookup is the opening snapshot
+// for explicit-ID head mounts: its departure set and its head are inseparable.
+// Keys include org and subdir; the row map itself, as before, must belong
+// to one org's one request (the create handler allocates it).
+const openingSnapshots = new WeakMap<ResolvedVolumes, Map<string, Promise<OpeningSnapshot | null>>>();
+const openingKey = (orgId: string, s: MountSpec) => JSON.stringify([orgId, s.volume, s.subdir ?? '']);
+
+/** Start routing's volume reads, including the coherent opening facts for ID head mounts. */
+export function resolveMountVolumes(orgId: string, specs: MountSpec[], resolved?: ResolvedVolumes, affinityIds?: string[]): Array<ReturnType<typeof resolveVolume>> {
+  let snapshots = resolved && openingSnapshots.get(resolved);
+  if (resolved && !snapshots) { snapshots = new Map(); openingSnapshots.set(resolved, snapshots); }
+  return specs.map((s) => {
+    let snapshot: Promise<OpeningSnapshot | null> | undefined;
+    if (snapshots && VOLUME_ID_RE.test(s.volume) && !s.ref) {
+      const key = openingKey(orgId, s);
+      snapshot = snapshots.get(key);
+      if (!snapshot) {
+        snapshot = departingAndVolume(orgId, s.volume, s.subdir ?? '', affinityIds);
+        snapshot.catch(() => {});
+        snapshots.set(key, snapshot);
+      }
+    }
+    // Names and pinned refs retain the ordinary resolution path. A same-volume
+    // sibling may share its row, but never another folder's opening facts.
+    const previous = resolved?.get(s.volume);
+    const base = previous ?? (snapshot
+      // A snapshot failure belongs to prepare (optional mounts may be held),
+      // not routing. Fall back to its ordinary volume-only resolution here.
+      ? snapshot.then((r) => r?.vol ?? null, () => resolveVolume(orgId, s.volume))
+      : resolveVolume(orgId, s.volume));
+    const read = previous && snapshot
+      ? Promise.all([base, snapshot.catch(() => null)]).then(([vol]) => vol) : base;
+    read.catch(() => {});
+    resolved?.set(s.volume, read);
+    return read;
+  });
+}
+
+/** Affinity of the complete early opening wave; only exact prepared sets may use it. */
+export function openingVolumeAffinity(orgId: string, specs: MountSpec[], resolved: ResolvedVolumes): Promise<VolumeAffinity | null> | null {
+  const first = specs[0];
+  const read = first && openingSnapshots.get(resolved)?.get(openingKey(orgId, first));
+  // A failed opening is authoritative only for that mount's preparation.
+  // An optional sibling may be held while another folder of the SAME volume
+  // survives, so an exact ID-set match must still fall back on failure here.
+  return read ? read.then((r) => r?.affinity ?? null, () => null) : null;
+}
 
 /** A spec's share request and fallback policy, only the keys it names. */
 const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback'> =>
@@ -771,7 +822,12 @@ export async function prepareOne(
   // The check and the row are one statement (departingAndVolume): a writer
   // that landed before it is in the row's head, one that had not is waited
   // for and the row is read again after. One round trip where it was two.
-  const seen = await departingAndVolume(orgId, vol.id, s.subdir ?? '');
+  // A routing snapshot already defines when this mount opened. A writer
+  // leaving after it was live at that boundary (drive sync/pull brings its
+  // later commit in); a writer already leaving is waited for below, with all
+  // joined facts discarded. No map/snapshot is retained across requests.
+  const opening = opts.resolved && openingSnapshots.get(opts.resolved)?.get(openingKey(orgId, s));
+  const seen = opening ? await opening : await departingAndVolume(orgId, vol.id, s.subdir ?? '');
   const waited = await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true, ...(seen ? { first: seen.departing } : {}) });
   vol = (!waited && seen ? seen.vol : await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
@@ -1251,8 +1307,8 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
  * The row is the live one of this org with this id (resolveVolume's filter);
  * null when there is none (deleted since): the caller then takes the old path.
  */
-async function departingAndVolume(orgId: string, volumeId: string, subdir: string): Promise<{
-  departing: Departing; vol: VolumeRecord; head: CommitRecord | null; subimage: CommitRef | null; live: LiveHolder[];
+async function departingAndVolume(orgId: string, volumeId: string, subdir: string, affinityIds?: string[]): Promise<{
+  departing: Departing; vol: VolumeRecord; head: CommitRecord | null; subimage: CommitRef | null; live: LiveHolder[]; affinity: VolumeAffinity | null;
 } | null> {
   const c = departingColumns(volumeId, { subdir });
   const [r] = await db.select({
@@ -1261,6 +1317,7 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     departingReplicas$: sql<string[]>`${c.replicas}`, departingMerges$: sql<string[]>`${c.merges}`,
     // PK joins only: no scan through a volume's historical commits or images.
     // Nested table selections retain Drizzle's timestamp/bigint decoders.
+    affinity$: affinityIds ? affinitySnapshot(orgId, affinityIds) : sql<VolumeAffinity | null>`NULL::jsonb`,
     head$: getTableColumns(volumeCommits),
     subimage$: getTableColumns(volumeSubimages),
     live$: sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -1275,14 +1332,14 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     eq(volumes.id, volumeId), eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
   )).limit(1);
   if (!r) return null;
-  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, head$, subimage$, live$, ...vol } = r;
+  const { departingMounts$, departingStuck$, departingReplicas$, departingMerges$, head$, subimage$, live$, affinity$, ...vol } = r;
   return {
     departing: departingOf({ mounts: departingMounts$, stuck: departingStuck$, replicas: departingReplicas$, merges: departingMerges$ }),
     vol: vol as VolumeRecord,
     head: head$,
     subimage: subimage$ ? { commitId: subimage$.commitId, imageSha: subimage$.imageSha,
       indexSha: subimage$.indexSha, sizeBytes: Number(subimage$.sizeBytes), subPath: subdir } : null,
-    live: live$,
+    live: live$, affinity: affinity$,
   };
 }
 
@@ -1426,6 +1483,35 @@ export type VolumeAffinity = { preferHostIds: string[]; fullReplicaHostIds: stri
 export function replicaHostCap(): number {
   const n = Math.floor(cfgNumber(K.VOL_NODE_SHARE_REPLICA_CAP));
   return Number.isFinite(n) && n >= 1 ? n : 64;
+}
+
+// Same 64-replica bound, ordering, per-replica attachment cap and last-host
+// fallback as volumeAffinityHosts, in the opening statement's snapshot. Filter
+// the requested IDs by tenant/live driver before any placement facts are read.
+function affinitySnapshot(orgId: string, ids: string[]): SQL<VolumeAffinity> {
+  return sql<VolumeAffinity>`(WITH eligible AS (
+    SELECT id FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
+      AND id = ANY(string_to_array(${ids.join(',')}::text, ','))
+  ), live AS (
+    SELECT r.id, r.host_id, r.updated_at FROM volume_node_replicas r
+     WHERE r.volume_id IN (SELECT id FROM eligible) AND r.state IN ('opening', 'open') AND r.closed_at IS NULL
+     ORDER BY r.updated_at DESC LIMIT 64
+  ), counted AS (
+    SELECT l.*, (SELECT count(*) FROM volume_mounts m WHERE m.replica_id = l.id AND m.unmounted_at IS NULL) AS n
+      FROM live l
+  ), full_hosts AS (
+    SELECT DISTINCT host_id FROM counted WHERE n >= ${replicaHostCap()}
+  ), preferred AS (
+    SELECT host_id, max(updated_at) AS newest FROM counted
+     WHERE host_id NOT IN (SELECT host_id FROM full_hosts) GROUP BY host_id
+  ) SELECT jsonb_build_object(
+    'fullReplicaHostIds', COALESCE((SELECT jsonb_agg(host_id) FROM full_hosts), '[]'::jsonb),
+    'preferHostIds', CASE WHEN EXISTS (SELECT 1 FROM preferred)
+      THEN (SELECT jsonb_agg(host_id ORDER BY newest DESC) FROM preferred)
+      ELSE COALESCE((SELECT jsonb_build_array(m.host_id) FROM volume_mounts m
+        WHERE m.volume_id IN (SELECT id FROM eligible) AND m.host_id IS NOT NULL
+          AND m.host_id NOT IN (SELECT host_id FROM full_hosts)
+        ORDER BY m.updated_at DESC LIMIT 1), '[]'::jsonb) END))`;
 }
 
 export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } }>, ex: Tx = db): Promise<VolumeAffinity> {

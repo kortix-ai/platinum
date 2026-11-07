@@ -136,9 +136,9 @@ import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, pageDiskColumns, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
 import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows, type ScratchPageRow } from '../scratchDisk';
-import { VolPathError } from '../vol/paths';
+import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -3648,15 +3648,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Say in [create-timing] that these reads went early: a mounted create by
     // name passes every test and never gets here. No time, no phase moved.
     if (mountReadId) timing.charge('mount_wave', 0);
+    let openingAffinity: { ids: string[]; read: Promise<Awaited<ReturnType<typeof volumeAffinityHosts>> | null> } | null = null;
     if (mountReadId && directoryMatters()) {
       timing.charge('route_wave', 0);
       // Match routing's required-only choice. Optional siblings start at
       // prepare, not as extra response barriers on a forwarding/refusal path.
-      for (const s of requiredSpecs.length ? requiredSpecs : mountSpecs) {
-        if (resolvedVolumes.has(s.volume)) continue;
-        const read = resolveVolume(auth.orgId, s.volume);
+      const routingSpecs = requiredSpecs.length ? requiredSpecs : mountSpecs;
+      if (!raw.root_volume && mountSpecs.every((s) => VOLUME_ID_RE.test(s.volume) && !s.ref)) {
+        const ids = [...new Set(routingSpecs.map((s) => s.volume))];
+        resolveMountVolumes(auth.orgId, routingSpecs, resolvedVolumes, ids);
+        const read = openingVolumeAffinity(auth.orgId, routingSpecs, resolvedVolumes)!;
         read.catch(() => {});
-        resolvedVolumes.set(s.volume, read);
+        openingAffinity = { ids, read };
+      } else {
+        for (const s of routingSpecs) {
+          if (resolvedVolumes.has(s.volume)) continue;
+          const read = resolveVolume(auth.orgId, s.volume);
+          read.catch(() => {}); resolvedVolumes.set(s.volume, read);
+        }
       }
     }
     try {
@@ -4373,7 +4382,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const vols = await Promise.all(mountSpecs.map((s) => resolvedVolumes.get(s.volume)!.catch(() => null)));
           if (vols.every((v) => v)) {
             const ids = [...new Set(vols.map((v) => v!.id))];
-            const hosts = volumeAffinityHosts(ids.map((id) => ({ vol: { id } })));
+            const complete = openingAffinity && ids.length === openingAffinity.ids.length
+              && ids.every((id) => openingAffinity!.ids.includes(id));
+            const hosts = complete ? openingAffinity!.read.then((got) => got ?? volumeAffinityHosts(ids.map((id) => ({ vol: { id } }))))
+              : volumeAffinityHosts(ids.map((id) => ({ vol: { id } })));
             hosts.catch(() => {}); // judged below, or dropped with a refused mount
             earlyAffinity = { ids, hosts };
           }
@@ -5703,7 +5715,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } finally {
       // A replay/refusal may never judge either read. Drain every sibling,
       // without letting an unused read's failure replace the original answer.
-      await Promise.allSettled([earlyMountCaps, ...resolvedVolumes.values()]);
+      await Promise.allSettled([earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
   })
 
