@@ -235,6 +235,10 @@ type Mount struct {
 	// epoch switch is done (the guest thawed): what a stream step's hold
 	// waits for (StreamHolderPrefix), not the rest of the commit.
 	switchMu sync.Mutex
+	// uploading: a try is committing an epoch it already took (its guest
+	// thawed): an explicit commit may cut its own epoch meanwhile
+	// (cutAhead).
+	uploading atomic.Bool
 
 	// adopt: files a drive-mode sync copied in from head, by path, until a
 	// commit indexes them (see AdoptEntry).

@@ -77,6 +77,9 @@ type epoch struct {
 	// epoch). Its next try looks the commit up before writing the commit's
 	// files (lookupLanded).
 	tried atomic.Bool
+	// landed: the epoch's commit landed (or it held nothing), so the base
+	// holds it. A fold into the next epoch does not set it.
+	landed atomic.Bool
 	// users counts the retired layer sets that reference the epoch and may
 	// still be pinned by a reader (Mount.publish, layerSet.drain). free is
 	// what the mount handed the epoch's files to when it let go of it

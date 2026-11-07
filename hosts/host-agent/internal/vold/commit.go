@@ -42,6 +42,10 @@ type CommitOpts struct {
 	CommandID string
 	// commandIDs: the CommandIDs of the waiters one try answers (commitLoop).
 	commandIDs []string
+	// ahead: the epoch Commit cut for the caller while another try was in
+	// flight (cutAhead). The try that answers it commits up to that epoch
+	// and freezes nothing of its own (commitAhead).
+	ahead *epoch
 }
 
 // commandIDsMax is the most commands one submit names (the control plane
@@ -96,6 +100,7 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	if g != nil {
 		m.d.setGuest(g)
 	}
+	o.ahead = m.cutAhead(ctx, o)
 	w := &commitWaiter{opts: o, ctx: ctx, at: time.Now(), done: make(chan commitOutcome, 1)}
 	release := m.yieldRetries() // a background try retrying does not hold this one up
 	select {
@@ -275,6 +280,120 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 		}
 		res = r
 	}
+}
+
+// An explicit commit that arrives while another try uploads (a cadence
+// commit of a large epoch) cuts its own epoch at once, as a pause does
+// (FreezeForPause): the guest is synced, frozen for a moment and the epoch
+// switched now, not when that try ends. The caller's commit then holds what
+// the guest wrote up to the request, and a guest that keeps writing no
+// longer grows it by everything written while the request queued. Order is
+// kept: epochs land oldest first (the one in flight, then this one), and
+// the epoch is the same point-in-time cut freezeSwitch takes for any
+// commit. Nothing is cut when a try is not uploading, when another freeze
+// or a switch is under way, or when the guest is clean or cannot freeze:
+// the request then waits and takes its epoch as before.
+
+// cutAhead takes the epoch of an explicit API commit while another try
+// uploads; nil when it took none.
+func (m *Mount) cutAhead(ctx context.Context, o CommitOpts) *epoch {
+	if o.Reason != "api" || o.NoFreeze || o.Unmounted || m.closed.Load() || m.tooLarge.Load() || !m.uploading.Load() {
+		return nil
+	}
+	if !m.switchMu.TryLock() {
+		return nil
+	}
+	defer m.switchMu.Unlock()
+	if !m.uploading.Load() || m.reopened.Load() || m.faulted.Load() {
+		return nil
+	}
+	m.awaitCopySteps(ctx)
+	e, pause, err := m.freezeSwitch(ctx, o)
+	if err != nil {
+		log.Printf("[vold] %s commit: no epoch cut ahead of the try in flight: %v", m.key(), err)
+		return nil
+	}
+	if e == nil {
+		return nil
+	}
+	e.pause = pause
+	log.Printf("[vold] %s commit: epoch %d cut at the request, behind the try in flight", m.key(), e.id)
+	return e
+}
+
+// aheadOf is the newest epoch the waiters cut ahead, when every one of
+// them cut one (a waiter that did not needs a fresh epoch).
+func aheadOf(waiters []*commitWaiter) *epoch {
+	var newest *epoch
+	for _, w := range waiters {
+		e := w.opts.ahead
+		if e == nil {
+			return nil
+		}
+		if newest == nil || e.id > newest.id {
+			newest = e
+		}
+	}
+	return newest
+}
+
+// commitAhead commits the frozen epochs oldest first up to o.ahead, and
+// takes no epoch of its own. ok=false hands the try back to the usual path
+// (drainFrozen, then a fresh epoch) before it starts: the epoch is gone
+// from the stack without having landed, or a tree too large to index waits
+// for a fresh epoch to fold into.
+func (m *Mount) commitAhead(ctx context.Context, o CommitOpts, switched func()) (CommitResult, error, bool) {
+	t0 := time.Now()
+	base := m.BaseRef()
+	res := CommitResult{CommitID: base.CommitID, Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
+	if o.ahead.landed.Load() {
+		// A try before this one committed it: the base holds it.
+		return res, nil, true
+	}
+	if m.tooLarge.Load() || !m.isFrozen(o.ahead) {
+		return res, nil, false
+	}
+	// The epoch is taken: holds and further cuts need not wait for the
+	// upload.
+	switched()
+	var fin *commitFinish
+	if len(o.commandIDs) > 0 {
+		fin = &commitFinish{ids: o.commandIDs, t0: t0}
+	}
+	m.uploading.Store(true)
+	defer m.uploading.Store(false)
+	for {
+		if o.ahead.landed.Load() {
+			return res, nil, true
+		}
+		if m.tooLarge.Load() || !m.isFrozen(o.ahead) {
+			// A tree too large to index: folded (or about to be) into a
+			// newer frozen epoch, which then holds this one's writes.
+			r, err := m.drainFrozen(ctx)
+			return r, err, true
+		}
+		e := m.oldestFrozen()
+		var f *commitFinish
+		if e == o.ahead {
+			f = fin
+		}
+		r, err := m.commitPinned(ctx, e, f)
+		if err != nil {
+			return r, err, true
+		}
+		res = r
+		if e == o.ahead {
+			if len(res.Finished) == 0 {
+				res.DurationMs = time.Since(t0).Milliseconds()
+			}
+			return res, nil, true
+		}
+	}
+}
+
+// isFrozen reports whether e is still in the mount's frozen stack.
+func (m *Mount) isFrozen(e *epoch) bool {
+	return slices.Contains(m.ls.Load().frozen, e)
 }
 
 func (m *Mount) hasCap(ctx context.Context, g Guest) bool {
@@ -1104,6 +1223,11 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		base := m.BaseRef()
 		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
 	}
+	if o.ahead != nil {
+		if res, err, ok := m.commitAhead(ctx, o, switched); ok {
+			return res, err
+		}
+	}
 	res, err = m.drainFrozen(ctx)
 	var stuck error
 	if err != nil {
@@ -1157,7 +1281,10 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	}
 	if e != nil {
 		e.pause = pause
-		if res, err = m.commitPinned(ctx, e, fin); err != nil {
+		m.uploading.Store(true)
+		res, err = m.commitPinned(ctx, e, fin)
+		m.uploading.Store(false)
+		if err != nil {
 			return res, err
 		}
 	} else if cut := m.cleanCut.Load(); m.carrierWanted(cut) {
@@ -1756,6 +1883,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		return res, err
 	}
 	if e.bm.empty() && !e.carrier {
+		e.landed.Store(true)
 		m.mergeDown(e, m.ls.Load().base)
 		_ = m.saveState()
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
@@ -2589,6 +2717,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			Dirty: e.dirtyExtents(), L2: st.Policy.L2, Format: st.Policy.Format, QueuedAt: time.Now()})
 	}
 	if !e.carrier {
+		e.landed.Store(true)
 		m.mergeDown(e, newMap)
 		m.wbForget(e.id)
 	}
@@ -4223,6 +4352,17 @@ func (m *Mount) loop() {
 			flushWake = nil
 		case <-tick.C:
 		}
+		// Every caller already queued counts in this pass: one that queued
+		// during the try that just ended (its epoch cut ahead of it) is
+		// answered next, not after a cadence try the tick would start.
+		for queued := true; queued; {
+			select {
+			case w := <-m.commitCh:
+				waiters = append(waiters, w)
+			default:
+				queued = false
+			}
+		}
 		if m.d.handoff.Load() {
 			// The daemon is handing off (Daemon.Handoff): no commit starts
 			// any more. The next daemon commits what is left.
@@ -4336,6 +4476,7 @@ func (m *Mount) loop() {
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
 				o.Unmounted = o.Unmounted || w.opts.Unmounted
 			}
+			o.ahead = aheadOf(waiters)
 		case m.closed.Load() && m.tooLarge.Load():
 			// Closed and past its backoff: try again. The writes are never
 			// dropped for want of an index (see Close).
