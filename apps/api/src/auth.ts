@@ -26,6 +26,7 @@ import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { prefetchSandboxRegion } from './crossRegionProxy';
 import { prefetchSandboxStartOpening } from './sandboxStartOpening';
+import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
 import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
@@ -488,6 +489,7 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
       if (req) {
         prefetchSandboxRegion(req);
         prefetchSandboxStartOpening(req, key.orgId);
+        prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*']);
       }
       const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
       if (tombstoned) return null;
