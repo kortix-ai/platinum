@@ -2615,6 +2615,10 @@
           "requested": {
             "type": "integer",
             "description": "On a refusal of a limit: what the call would add, when known."
+          },
+          "reason": {
+            "type": "string",
+            "description": "A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting."
           }
         },
         "required": [
@@ -8873,7 +8877,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed (with command_id).",
+                  "description": "The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed with reason commit_pending and the command_id to POST again with.",
                   "properties": {
                     "command_id": {
                       "type": "string"
@@ -9003,7 +9007,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed (with command_id). A pull sent while the mount is already pulling waits on that pull.",
+                  "description": "The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed with reason pull_pending and the command_id to POST again with. A pull sent while the mount is already pulling waits on that pull.",
                   "properties": {
                     "command_id": {
                       "type": "string"
@@ -9472,7 +9476,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "A commit is still running: POST again with these command_ids to keep waiting. Answered only to a request that sends Prefer: respond-async; others are held up to 55 s, then get the retryable 503 commit_failed (with command_ids).",
+                  "description": "A commit is still running: POST again with these command_ids to keep waiting. Answered only to a request that sends Prefer: respond-async; others are held up to 55 s, then get the retryable 503 commit_failed with reason commit_pending and the command_ids to POST again with.",
                   "properties": {
                     "state": {
                       "type": "string",
