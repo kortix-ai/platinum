@@ -389,6 +389,36 @@ dbTest('a claim and a report run on the catalog client, not the request pool', a
   for (const t of mine) expect(t.pool, t.text).toBe('catalog');
 });
 
+// Prod 2026-11-07 04:30:32: a catalog transaction sat idle in transaction with its
+// client gone quiet, holding one of the six catalog connections until a swap.
+dbTest('a catalog transaction left waiting for its client is ended by the server, and the connection comes back', async () => {
+  const { catalogBudgetLeft, claimChunks, resetCatalogBudgets, setCatalogIdleTx, withinBudget } = await import('./chunks');
+  const { catalogDb } = await import('./catalogDb');
+  const { sql } = await import('drizzle-orm');
+  resetCatalogBudgets();
+  const restore = setCatalogIdleTx(250);
+  const app = `chunks-idle-tx-${process.pid}`;
+  try {
+    const stuck = withinBudget('idle-tx-upload', 'answered', async (_tx, send) => {
+      await send([sql`SELECT set_config('application_name', ${app}, true)`], { commit: false });
+      await Bun.sleep(1_000);        // the client goes quiet inside the transaction
+      await send([sql`select 1`], { commit: false });
+      return 'still in the transaction';
+    }, { callMs: 3_000, slackMs: 2_000 }).catch((e) => e?.code ?? String(e));
+    await Bun.sleep(700);
+
+    const open = await pg`SELECT pid FROM pg_stat_activity WHERE application_name = ${app} AND state LIKE 'idle in transaction%'`;
+    expect(open.length).toBe(0);
+    expect(await stuck).not.toBe('still in the transaction');
+  } finally {
+    restore();
+  }
+  expect(catalogBudgetLeft('idle-tx-after')).toBeGreaterThan(0);
+  const s = sha('idle-tx-after');
+  await catalogDb().execute(sql`select 1`);
+  expect(await claimChunks(orgId, 'idle-tx-after', [{ sha: s, raw: 100 }], [])).toEqual([{ sha: s, state: 'mine' }]);
+});
+
 dbTest('with every catalog connection busy: requests are unaffected, a claim answers in its time, and what it would have done is left undone', async () => {
   const { claimChunks, catalogBudgetLeft, resetCatalogBudgets, CATALOG_WAIT_MS } = await import('./chunks');
   const { catalogDb } = await import('./catalogDb');

@@ -88,13 +88,31 @@ export const CATALOG_WAIT_MS = 300;
 /** Catalog time one upload may spend per CATALOG_BUDGET_WINDOW_MS on this process; past it the catalog answers without the database. */
 export const CATALOG_UPLOAD_BUDGET_MS = 20_000;
 export const CATALOG_BUDGET_WINDOW_MS = 3_600_000;
+/**
+ * How long a catalog transaction may wait for its own client. A call is one
+ * pipelined batch, so its connection is never idle inside it for longer than a
+ * round trip. Prod 2026-11-07 04:30:32: a backend sat idle in transaction with
+ * this client gone quiet, on a connection born as another call failed
+ * CONNECTION_CLOSED, and held one of the six catalog connections until a swap.
+ * The server ending it gives the connection back; the call has been answered
+ * long before, and a rolled-back catalog call costs dedup, never data.
+ */
+export const CATALOG_IDLE_TX_MS = 30_000;
 let uploadBudgetMs = CATALOG_UPLOAD_BUDGET_MS;
+let idleTxMs = CATALOG_IDLE_TX_MS;
 
 /** Tests: the per-upload budget (ms); returns a restore function. */
 export function setCatalogUploadBudget(ms: number): () => void {
   const prev = uploadBudgetMs;
   uploadBudgetMs = ms;
   return () => { uploadBudgetMs = prev; };
+}
+
+/** Tests: idle_in_transaction_session_timeout of a catalog call (ms); returns a restore function. */
+export function setCatalogIdleTx(ms: number): () => void {
+  const prev = idleTxMs;
+  idleTxMs = ms;
+  return () => { idleTxMs = prev; };
 }
 
 type Spend = { ms: number; since: number };
@@ -136,7 +154,7 @@ const isTimeout = (e: unknown) => {
  * time it took). With `waitMs`, a call that has no connection by then
  * answers `fallback` at once, and spends nothing.
  */
-async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send: (queries: any[]) => Promise<any[]>) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean; waitMs?: number } = {}): Promise<T> {
+export async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send: (queries: any[], o?: { commit?: boolean }) => Promise<any[]>) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean; waitMs?: number } = {}): Promise<T> {
   const t0 = Date.now();
   const left = catalogBudgetLeft(upload, t0);
   if (left <= 0) return fallback;
@@ -149,6 +167,7 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send:
     if (opts.waitMs != null) waited = setTimeout(() => { if (!began) res('late'); }, opts.waitMs);
   });
   const set = dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`;
+  const idle = dsql`SET LOCAL idle_in_transaction_session_timeout = ${dsql.raw(String(idleTxMs))}`;
   // BEGIN, the SET and the call's statements, and COMMIT, go in one round
   // trip: the server runs the SET before the statements, so they run under the
   // timeout. A statement that times out fails the transaction: the COMMIT
@@ -162,7 +181,7 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any, send:
   const work = pipelinedTransaction(catalogDb(), async (tx) => {
     if (ranOut) return fallback;
     began = true;
-    return run(tx, async (queries) => (await tx.send([set, ...queries], { commit: true })).slice(1));
+    return run(tx, async (queries, o = { commit: true }) => (await tx.send([set, idle, ...queries], o)).slice(2));
   });
   // The work may still settle after the race is lost. A statement it is running
   // is bounded by its statement_timeout and rolls back on it, but a backend
