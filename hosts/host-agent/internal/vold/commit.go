@@ -342,7 +342,7 @@ func aheadOf(waiters []*commitWaiter) *epoch {
 // (drainFrozen, then a fresh epoch) before it starts: the epoch is gone
 // from the stack without having landed, or a tree too large to index waits
 // for a fresh epoch to fold into.
-func (m *Mount) commitAhead(ctx context.Context, o CommitOpts, switched func()) (CommitResult, error, bool) {
+func (m *Mount) commitAhead(ctx context.Context, o CommitOpts, switched, relock func()) (CommitResult, error, bool) {
 	t0 := time.Now()
 	base := m.BaseRef()
 	res := CommitResult{CommitID: base.CommitID, Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
@@ -378,6 +378,13 @@ func (m *Mount) commitAhead(ctx context.Context, o CommitOpts, switched func()) 
 			f = fin
 		}
 		r, err := m.commitPinned(ctx, e, f)
+		if treeTooLarge(err) {
+			// An older epoch holds a tree too large to index: the usual
+			// path folds it into a newer one (taking a fresh epoch when
+			// there is none), rather than failing the caller with it.
+			relock()
+			return r, nil, false
+		}
 		if err != nil {
 			return r, err, true
 		}
@@ -1205,7 +1212,22 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return CommitResult{}, errMountFaulted
 	}
 	m.switchMu.Lock()
-	switched := sync.OnceFunc(m.switchMu.Unlock)
+	// switched lets go of switchMu once the epoch is taken; relock takes it
+	// back for a try that hands an ahead commit back to the usual path.
+	// One goroutine: the flag needs no lock.
+	switchHeld := true
+	switched := func() {
+		if switchHeld {
+			switchHeld = false
+			m.switchMu.Unlock()
+		}
+	}
+	relock := func() {
+		if !switchHeld {
+			m.switchMu.Lock()
+			switchHeld = true
+		}
+	}
 	defer switched()
 	defer func() {
 		// A panic some other recover already made an error of (the index
@@ -1224,7 +1246,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
 	}
 	if o.ahead != nil {
-		if res, err, ok := m.commitAhead(ctx, o, switched); ok {
+		if res, err, ok := m.commitAhead(ctx, o, switched, relock); ok {
 			return res, err
 		}
 	}
@@ -4582,7 +4604,11 @@ func (m *Mount) loop() {
 			// A commit that finished after this request arrived holds
 			// everything the guest wrote before it (the run above froze and
 			// found nothing newer): that commit is the answer, not noop.
-			if err == nil && res.Outcome == "noop" && lastResAt.After(w.at) {
+			// Not for a caller whose epoch was cut ahead: a noop then means
+			// its epoch landed in another try (a stop's or a pause's
+			// flush), after the last commit stored here, which the base
+			// holds and lastRes does not.
+			if err == nil && res.Outcome == "noop" && lastResAt.After(w.at) && w.opts.ahead == nil {
 				r = lastRes
 			}
 			// Each waiter hears only of its own command finished.
