@@ -1072,6 +1072,11 @@ const SECRETS_UNSUPPORTED_BODY = {
   code: 'secrets_unsupported_host',
 } as const;
 
+const NO_HOST_FOR_ARCHIVE = {
+  error: 'no compatible host currently has enough capacity to restore this archive',
+  code: 'relocation_unavailable',
+} as const;
+
 function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boolean {
   if (policy.domains.length === 0 && policy.rules.length === 0) return true;
   const v = Number((hostMetadata as any)?.netPolicyV ?? 0);
@@ -8092,9 +8097,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       || diskOnlyArchive;
     if (needsUnarchive) {
       rowMoved = true;
-      let targetHostId = sbx.hostId!;
-      if ((sbx.archiveS3Key || diskOnlyArchive) && sbx.hostId) {
-        const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      // No host at all is a real state: hosts.id is ON DELETE SET NULL, so a box
+      // archived before its host was retired has none. Prod 2026-11-07: 29 such
+      // Kortix boxes from July, each start a 500 on host_commands.host_id.
+      let targetHostId: string | null = sbx.hostId;
+      if (sbx.archiveS3Key || diskOnlyArchive) {
+        const [origHost] = sbx.hostId ? await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1) : [];
         const origAlive = origHost && origHost.state === 'ready'
           // A cordon means no NEW work: an unarchive materializes a whole rootfs
           // (node-6 hit ENOSPC on exactly this while cordoned for disk, 2026-09-17).
@@ -8103,7 +8111,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
           && hostMeetsVol(origHost, volNeeds);
-        const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.internalIp && (await db.select({ id: sandboxes.id })
+        const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.hostId && !!sbx.internalIp && (await db.select({ id: sandboxes.id })
           .from(sandboxes).where(and(
             eq(sandboxes.hostId, sbx.hostId), eq(sandboxes.internalIp, sbx.internalIp),
             ne(sandboxes.id, id), sqlExpr`${sandboxes.deletedAt} IS NULL`,
@@ -8120,7 +8128,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // key (enclosing if) and the home host is otherwise usable; the count
         // query is skipped by short-circuit when we are already spilling.
         const homeSpill = origAlive && !ipConflict
-          && (await hostInflightUnarchiveCount(db, sbx.hostId)) >= unarchiveHomeSpillMax();
+          && (await hostInflightUnarchiveCount(db, sbx.hostId!)) >= unarchiveHomeSpillMax();
         if (!origAlive || ipConflict || homeSpill) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
@@ -8142,7 +8150,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               memoryImageCpuFeatures: await memoryImageCpuFeatures(sbx, origHost?.metadata),
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
-              excludeHostIds: [sbx.hostId], requireS3Configured: true,
+              excludeHostIds: sbx.hostId ? [sbx.hostId] : [], requireS3Configured: true,
               capacityReconcileExcludeSandboxId: id,
               // The archived rootfs carries the template's guest-kernel modules.
               guestKernel: (await templateLocalityFor(sbx.templateId)).guestKernel,
@@ -8159,6 +8167,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             }, 503);
           }
         }
+      }
+      if (!targetHostId) {
+        await dropStartClaim(id, claim, sbx.state as SandboxState);
+        return c.json(NO_HOST_FOR_ARCHIVE, 503);
       }
       await db.transaction(async (tx) => {
         const [locked] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state, token: sqlExpr<string>`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text` })
@@ -9870,7 +9882,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // scheduler when the archive lives in S3, fall back to the original
       // when it's local-only. A disk-only generation (archiveMemoryDrop.ts)
       // lives in S3 too, tarball or not.
-      let targetHostId = sbx.hostId!;
+      let targetHostId: string | null = sbx.hostId; // none: see /start
       if (sbx.archiveS3Key || unarchiveSnapRefsPayloadFor(sbx as any)?.diskOnly === true) {
         try {
           // Same family pin as the /resume auto-migrate below — an archived
@@ -9878,8 +9890,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // a compatible target. Read the source host's family up front
           // (one row, already-cached via the load above wouldn't be — just
           // fetch it explicitly).
-          const [srcHostForFamily] = await db.select({ family: hosts.family, metadata: hosts.metadata })
-            .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
+          const [srcHostForFamily] = sbx.hostId
+            ? await db.select({ family: hosts.family, metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1)
+            : [];
           const family = srcHostForFamily?.family || null;
           // Restore stays in-region — the S3 archive is region-local. No-op on
           // a single-region fleet.
@@ -9899,6 +9912,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           });
           if (sched) targetHostId = sched.hostId;
         } catch {}
+      }
+      if (!targetHostId) {
+        await dropStartClaim(id, claim, 'archived');
+        return c.json(NO_HOST_FOR_ARCHIVE, 503);
       }
       if (minSecretPolicyV) {
         const [targetHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
