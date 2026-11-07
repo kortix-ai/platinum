@@ -12,7 +12,6 @@ import { K, setConfig } from '../config';
 import * as service from '../vol/service';
 import * as directory from '../vol/directory';
 import * as mounts from '../vol/mounts';
-import { newVolumeId } from '../vol/paths';
 import * as phaseClock from '../createPhaseClock';
 import { sandboxesRoute } from './sandboxes';
 
