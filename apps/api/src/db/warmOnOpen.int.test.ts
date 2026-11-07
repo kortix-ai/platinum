@@ -186,6 +186,32 @@ run('a pinned transaction used once runs warm on a recycled connection; an unpin
   expect(await onNewConnection(true)).toBeLessThan(4);
 }, 30_000);
 
+// The rule lives twice: the driver's warmList decides what a connection warms,
+// and warmEntries/seedWarm decide what survives a swap. A rare pinned statement
+// must pass both, or a swap drops what the driver would have warmed.
+run('a rare pinned transaction survives a swap: the seeded client runs it warm on its first connection', async () => {
+  await seed();
+  const opts = { max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {}, warm_statements: 256, warm_pinned: warmPinned } as any;
+  const old = postgres(proxied, opts);   // the default warm_min_per_min: 1 a minute
+  let entries: ReturnType<typeof warmEntries>;
+  try {
+    await pinWarm(() => writerTx(old, 'p'));   // once: under the rate floor
+    entries = warmEntries(old);
+  } finally {
+    await old.end({ timeout: 2 });
+  }
+  expect(entries.length).toBeGreaterThanOrEqual(7);
+  expect(entries.every((e) => e.pin)).toBe(true);
+  const sql = postgres(proxied, opts);
+  try {
+    expect(seedWarm(sql as any, entries)).toBe(entries.length);
+    await pid(sql);   // the first connection opens, and warms, here
+    expect(await sends(() => writerTx(sql, 'q'))).toBeLessThan(4);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
 run('a warmed statement binds jsonb, arrays, timestamps, booleans and bigints exactly like a cold one', async () => {
   await seed();
   const sql = client(256);
