@@ -1,0 +1,78 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "watermark-scan-billing-client",
+  "pr": 3020,
+  "commit": "04d4c7b03ed455446e457d24adfe07c8adf78dff",
+  "claim": "The watermark close-out's candidate scan reads on the billing client, so reconciler statements no longer queue behind it. The scan itself takes as long as before.",
+  "metrics": [
+    {
+      "name": "prod: one run of the candidate scan",
+      "unit": "ms",
+      "before": 8788,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-07T06:28Z",
+      "source": "read-only EXPLAIN (ANALYZE, BUFFERS) via pt-cp: 8,623 pages read, 69,741 open watermarks, 249,652 ledger rows, 1 row answered"
+    },
+    {
+      "name": "prod: hedges that were this scan",
+      "unit": "hedges",
+      "before": 10,
+      "n": 19,
+      "where": "prod",
+      "window": "2026-11-07T04:15Z/2026-11-07T07:15Z",
+      "source": "[db.hedge] lines via pt-cp, by statement"
+    },
+    {
+      "name": "local: candidate scans on the control connection, per sweep",
+      "unit": "scans",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "billingWatermarkCandidates.int.test.ts on Postgres 16; before = the read back on db"
+    }
+  ],
+  "tests": [
+    {
+      "id": "billingWatermarkCandidates.int.test.ts::the candidate scan runs on the billing read client, not on the reconciler connection",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingWatermarkCandidates.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected length: 1, Received length: 0"
+    },
+    {
+      "id": "billingWatermarkCandidates.int.test.ts::a pool box deleted with its watermark open is still closed by the sweep",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingWatermarkCandidates.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "guards the sweep's behaviour: passes with and without the change"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "04d4c7b03ed455446e457d24adfe07c8adf78dff",
+      "result": "pass",
+      "detail": "billingGhostDebit, billingSettlement and billingArchivedStorage int 27/27; all 60 unit test files that touch the reconciler",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The move is invisible through the API: the same statement finds the same rows. The integration test observes which client ran it."
+    },
+    {
+      "what": "prod after-number",
+      "why": "It needs this on prod: hedges on reconciler statements other than this scan."
+    },
+    {
+      "what": "a cheaper scan",
+      "why": "Left out on purpose: a recent pass plus an hourly full pass changes when a billing safety net sees a row, and Dev cannot exercise billing close."
+    }
+  ],
+  "rollback": "Revert the PR: the scan reads on the control connection again. No schema or config change."
+}
