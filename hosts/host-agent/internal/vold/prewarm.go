@@ -56,6 +56,11 @@ type PrewarmReq struct {
 	// the first one that finds a read waiting skips itself and all after
 	// it, so they never compete with what a guest is blocked on.
 	BootBlocks int `json:"-"`
+	// Open: the prefetch of a mount that has no boot trace to follow
+	// (boottrace.go prefetchOpen). The metadata and directories as a
+	// prewarm takes them, then the rest of the image only when all of it
+	// is at most openWholeBlocks. Never sent over the API.
+	Open bool `json:"-"`
 }
 
 // PrewarmResult says what a prewarm did.
@@ -128,7 +133,7 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	}
 	key := fmt.Sprintf("%p|%s|%s", d, req.OrgID, req.Commit.ImageSha)
 	slots := prewarmSlots
-	if req.Blocks != nil {
+	if req.Blocks != nil || req.Open {
 		key += "|trace"
 		slots = traceSlots
 	}
@@ -208,7 +213,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		budget = mx / 4
 	}
 	lane := "pw/" + req.VolumeID
-	if req.Blocks != nil {
+	if req.Blocks != nil || req.Open {
 		lane = "pf/" + req.VolumeID
 	}
 	lctx := d.format(d.lane(ctx, lane), req.Format)
@@ -255,7 +260,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 			go func() {
 				defer wg.Done()
 				for {
-					if req.Blocks != nil && w >= traceUploadWorkers {
+					if (req.Blocks != nil || req.Open) && w >= traceUploadWorkers {
 						// A boot trace gives way to the host's commit
 						// uploads: past its first few workers, it waits.
 						for d.commitUploads.Load() > 0 && ctx.Err() == nil {
@@ -379,12 +384,19 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	} else if plan.dirs == nil && metaOK {
 		res.DirMs = res.MetaMs
 	}
+	// The rest of the image, in ascending order. An open's prefetch takes
+	// it only when the whole image is small enough (openWholeBlocks): past
+	// that, which of its blocks the guest will read is anyone's guess until
+	// a trace says.
 	all := make([]int64, len(m.Blocks))
 	for i := range all {
 		all[i] = int64(i)
 	}
-	rest := pick(all)
-	run(rest)
+	if rest := pick(all); !req.Open || len(seen) <= openWholeBlocks {
+		run(rest)
+	} else {
+		skip.Add(int64(len(rest)))
+	}
 	res.Blocks = len(seen)
 	res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
 	res.FetchedBytes = fetchedBytes.Load()

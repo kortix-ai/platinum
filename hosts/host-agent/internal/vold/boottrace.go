@@ -502,6 +502,7 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 		}
 	}
 	if doc == nil {
+		m.prefetchOpen(ctx, st, "no trace")
 		return
 	}
 	blks, boot := doc.plan(), 0
@@ -533,6 +534,9 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	t.mu.Unlock()
 	if len(blks) == 0 {
 		log.Printf("[vold] %s boot trace (%s, %d blocks): nothing stable to prefetch (skip %d)", m.key(), from, len(doc.Entries), doc.Skip)
+		if doc.Skip == 0 {
+			m.prefetchOpen(ctx, st, "nothing stable")
+		}
 		return
 	}
 	ev0 := m.d.l1.Evictions.Load()
@@ -544,6 +548,39 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	log.Printf("[vold] %s boot trace (%s, %d blocks, %d planned, last %d/%d used): %d local, %d fetched (%d MiB) in %d ms, %d failed, %d skipped, l1 evictions %d, err=%v",
 		m.key(), from, len(doc.Entries), len(blks), doc.Used, doc.Fetched, res.Local, res.Fetched, res.FetchedBytes>>20, res.ElapsedMs, res.Failed, res.Skipped,
 		m.d.l1.Evictions.Load()-ev0, err)
+}
+
+// openWholeBlocks: a mount with no trace to follow prefetches its whole
+// image when the image holds at most this many distinct blocks (1 GiB), and
+// only its metadata and directories when it holds more.
+var openWholeBlocks = traceRecentFirst
+
+// prefetchOpen is the prefetch of a format 2 mount that has no boot trace
+// to follow: the first open of a commit, or one whose trace has nothing
+// stable yet (one mount recorded). Without it the first walk of a fresh
+// volume faults its blocks in one store round trip at a time, wherever the
+// filesystem spread its files. It runs the prewarm's order (prewarm.go):
+// the ext4 metadata, then the directory blocks, then, for an image of at
+// most openWholeBlocks blocks, every other block in ascending order; in the
+// trace prefetch's lane, slots and bounds (traceBudget, a quarter of the
+// cache, giving way to commit uploads), and through the same verified,
+// single-flight L1 path as a guest read. What it fetches is not recorded as
+// the trace's prefetch: the trace keeps learning what the guest reads, and
+// from the next mounts on its plan takes over. A mount whose policy
+// prewarms already fetches all of this.
+func (m *Mount) prefetchOpen(ctx context.Context, st mountState, why string) {
+	if st.Policy.Format != FormatChunked || st.Policy.Prewarm || ctx.Err() != nil {
+		return
+	}
+	ev0 := m.d.l1.Evictions.Load()
+	res, err := m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: st.MountedCommit, L2: st.Policy.L2,
+		Format: st.Policy.Format, MaxBytes: traceBudget, Open: true})
+	if res.Joined {
+		return
+	}
+	log.Printf("[vold] %s open prefetch (%s): %d blocks (%d metadata, %d directory), %d local, %d fetched (%d MiB) in %d ms (metadata in %d ms, directories in %d ms), %d failed, %d skipped, l1 evictions %d, err=%v",
+		m.key(), why, res.Blocks, res.MetaBlocks, res.DirBlocks, res.Local, res.Fetched, res.FetchedBytes>>20, res.ElapsedMs, res.MetaMs, res.DirMs,
+		res.Failed, res.Skipped, m.d.l1.Evictions.Load()-ev0, err)
 }
 
 // noteTrace records a base read of image block blk. It runs in the guest's
