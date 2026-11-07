@@ -39,6 +39,9 @@ const (
 	// pinSlowTries is how many writes of one block in a row may run past
 	// the write budget before the block is given up on.
 	pinSlowTries = 3
+	// pinProbeWait is how long a pinned write waits for a read probing
+	// the node to answer before it looks again.
+	pinProbeWait = 50 * time.Millisecond
 	// maxRetryAfter caps a node's Retry-After.
 	maxRetryAfter = 5 * time.Second
 )
@@ -61,22 +64,46 @@ func parseRetryAfter(v string) time.Duration {
 }
 
 // pinGate bounds this host's pinned writes in flight to one node.
+// Background pins (PinInBackground: blocks staged ahead of a commit) take
+// at most half of it, so a commit's own wave always has the rest.
 type pinGate struct {
 	mu     sync.Mutex
+	max    int
 	limit  int
 	active int
+	bg     int // background pins among active
 	stored int // stored since the limit last moved
 	cutAt  time.Time
 	wake   chan struct{} // closed when a slot frees or the limit moves
 }
 
-func newPinGate() *pinGate { return &pinGate{limit: pinGateStart, wake: make(chan struct{})} }
+func newPinGate(maxWidth int) *pinGate {
+	maxWidth = max(maxWidth, 1)
+	return &pinGate{max: maxWidth, limit: min(pinGateStart, maxWidth), wake: make(chan struct{})}
+}
+
+type pinBackgroundKey struct{}
+
+// PinInBackground marks ctx's pinned writes as background work (blocks
+// staged ahead of a commit): they yield the node's gate to a commit's own.
+func PinInBackground(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pinBackgroundKey{}, true)
+}
+
+func pinBackground(ctx context.Context) bool {
+	bg, _ := ctx.Value(pinBackgroundKey{}).(bool)
+	return bg
+}
 
 func (g *pinGate) acquire(ctx context.Context) error {
+	bg := pinBackground(ctx)
 	for {
 		g.mu.Lock()
-		if g.active < g.limit {
+		if g.active < g.limit && (!bg || g.bg < max(g.limit/2, 1)) {
 			g.active++
+			if bg {
+				g.bg++
+			}
 			g.mu.Unlock()
 			return nil
 		}
@@ -98,19 +125,22 @@ const (
 	pinOther
 )
 
-func (g *pinGate) release(now time.Time, o pinOutcome) {
+func (g *pinGate) release(bg bool, now time.Time, o pinOutcome) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.active--
+	if bg {
+		g.bg--
+	}
 	switch o {
 	case pinStored:
-		if g.stored++; g.stored >= g.limit && g.limit < pinGateMax {
+		if g.stored++; g.stored >= g.limit && g.limit < g.max {
 			g.limit++
 			g.stored = 0
 		}
 	case pinBusy:
 		if g.cutAt.IsZero() || now.Sub(g.cutAt) >= time.Second {
-			g.limit = max(g.limit/2, pinGateMin)
+			g.limit = max(g.limit/2, min(pinGateMin, g.max))
 			g.cutAt = now
 			g.stored = 0
 		}
@@ -145,6 +175,11 @@ func (e *endpointState) pinWait(now time.Time) (wait time.Duration, down bool) {
 			return 0, true
 		}
 		return e.fillOpenUntil.Sub(now), false
+	}
+	if e.probing {
+		// A read probes the node after its circuit's window: the pin asks
+		// once the probe has answered.
+		return pinProbeWait, false
 	}
 	return 0, false
 }
@@ -198,6 +233,7 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 			return ErrUnavailable
 		}
 	}
+	bg := pinBackground(ctx)
 	last := error(fmt.Errorf("%w: node %s stayed busy", errFillSuppressed, ep.base.Host))
 	unconfirmed, slow := 0, 0
 	for {
@@ -224,14 +260,14 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 		var busy *busyError
 		switch {
 		case err == nil:
-			ep.pins.release(time.Now(), pinStored)
+			ep.pins.release(bg, time.Now(), pinStored)
 			ep.fillSuccess()
 			return nil
 		case ctx.Err() != nil:
-			ep.pins.release(time.Now(), pinOther)
+			ep.pins.release(bg, time.Now(), pinOther)
 			return ctx.Err()
 		case errors.As(err, &busy):
-			ep.pins.release(time.Now(), pinBusy)
+			ep.pins.release(bg, time.Now(), pinBusy)
 			c.metrics.pinWaits.Add(1)
 			last = err
 			if err := pause(c.window(busy.retryAfter), err); err != nil {
@@ -242,7 +278,7 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 			// node's own window, if three in a row opened one, is waited
 			// out above). A node that answers none of pinSlowTries is not
 			// busy but gone: the block goes to S3 before the ack.
-			ep.pins.release(time.Now(), pinBusy)
+			ep.pins.release(bg, time.Now(), pinBusy)
 			c.metrics.pinWaits.Add(1)
 			last = err
 			if slow++; slow >= pinSlowTries || time.Now().After(deadline) {
@@ -252,7 +288,7 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 			// An older node coalesced the write onto another in flight: by
 			// the next ask that one has landed (204) or failed and this one
 			// stores its own bytes (201). Only a stored block counts.
-			ep.pins.release(time.Now(), pinOther)
+			ep.pins.release(bg, time.Now(), pinOther)
 			if unconfirmed++; unconfirmed >= pinConfirmAttempts {
 				return err
 			}
@@ -260,7 +296,7 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 				return err
 			}
 		default:
-			ep.pins.release(time.Now(), pinOther)
+			ep.pins.release(bg, time.Now(), pinOther)
 			return err
 		}
 	}

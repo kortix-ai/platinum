@@ -290,7 +290,9 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		return false, true
 	}
 	now := time.Now()
-	node, err := m.d.fastAckBlockUntil(ctx, org, key, buf, stageUntil(now))
+	// Staging is ahead of any commit: it yields the node's pinned-write
+	// gate to the commits' own waves.
+	node, err := m.d.fastAckBlockUntil(regionalcache.PinInBackground(ctx), org, key, buf, stageUntil(now))
 	ok := err == nil
 	s.mu.Lock()
 	defer s.mu.Unlock()

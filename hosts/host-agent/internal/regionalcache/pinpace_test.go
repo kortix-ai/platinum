@@ -138,3 +138,81 @@ func TestPutPinnedBurstIsPacedThroughTheGate(t *testing.T) {
 		t.Fatalf("width %d after a refusal, want %d", w, max(wide/2, pinGateMin))
 	}
 }
+
+// A 503 without Retry-After is a node not serving (disabled, guarded,
+// starting or stopping), not a busy one: the pinned write fails at once and
+// the node stands down, so the next ones go to S3 without asking it.
+func TestPutPinnedFailsAtOnceOnANodeNotServing(t *testing.T) {
+	var puts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		puts.Add(1)
+		http.Error(w, "cache node disabled", http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: ts.URL}}, BearerToken: testCacheToken, HostID: "host_a", Class: VolCacheClass})
+	body := []byte("block")
+	start := time.Now()
+	if _, err := c.PutPinned(context.Background(), storeTestSHA(body), body, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("stored on a node not serving")
+	}
+	if el := time.Since(start); el > 500*time.Millisecond || puts.Load() != 1 {
+		t.Fatalf("%d puts in %v: want one, failed at once", puts.Load(), el)
+	}
+	_, err := c.PutPinned(context.Background(), storeTestSHA(body), body, time.Now().Add(time.Hour))
+	if !errors.Is(err, errFillSuppressed) || puts.Load() != 1 {
+		t.Fatalf("next pinned write: %v after %d puts, want suppressed without asking", err, puts.Load())
+	}
+}
+
+// Background pins (staging) take at most half of a node's gate: a commit's
+// wave always finds the rest.
+func TestPinGateKeepsHalfForCommits(t *testing.T) {
+	g := newPinGate(pinGateMax)
+	bg := PinInBackground(context.Background())
+	for range pinGateStart / 2 {
+		if err := g.acquire(bg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
+	defer cancel()
+	if err := g.acquire(ctx); err == nil {
+		t.Fatal("background pins took more than half the gate")
+	}
+	for range pinGateStart / 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := g.acquire(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("a commit's pin found no slot: %v", err)
+		}
+	}
+}
+
+// A write bound the client was given caps its pinned writes too.
+func TestPinnedWritesFollowTheConfiguredWriteBound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(PinCapsHeader, PinCaps)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer ts.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: ts.URL}}, BearerToken: testCacheToken, HostID: "host_a", Class: VolCacheClass, MaxConcurrentProducerWritesPerEndpoint: 4})
+	for i := range 64 {
+		body := []byte(fmt.Sprintf("block %d", i))
+		if _, err := c.PutPinned(context.Background(), storeTestSHA(body), body, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w := c.endpoints[0].pins.width(); w != 4 {
+		t.Fatalf("width %d, want the configured 4", w)
+	}
+}
+
+// A read probing the node is waited for, not raced and not taken for down.
+func TestPinWaitWaitsForAReadProbe(t *testing.T) {
+	e := &endpointState{}
+	e.probing = true
+	if wait, down := e.pinWait(time.Now()); down || wait <= 0 {
+		t.Fatalf("wait %v down %v during a probe", wait, down)
+	}
+}

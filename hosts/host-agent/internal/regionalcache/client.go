@@ -126,6 +126,10 @@ const (
 	// fillFailureCapacity is HTTP 507: the node is full. Other chunks will not
 	// fare better, so back off for the full window immediately.
 	fillFailureCapacity
+	// fillFailureDown is a node that answered it is not serving (a 503
+	// without Retry-After). Back off for the full window immediately, like
+	// capacity: waiting a second does not bring it back.
+	fillFailureDown
 	// fillFailureChunk is a per-chunk rejection (400/413/415/422). The endpoint
 	// is healthy and the next chunk may well be accepted, so open no window.
 	fillFailureChunk
@@ -370,7 +374,7 @@ func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openA
 		// The node is fine; this chunk was not. Suppressing here would let one
 		// malformed object stop every unrelated write to a healthy endpoint.
 		return
-	case fillFailureCapacity:
+	case fillFailureCapacity, fillFailureDown:
 		e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
 		e.fillOpenBusy = false
 	case fillFailureAdmission:
@@ -624,7 +628,12 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.MaxConcurrentReadsPerEndpoint > 1024 {
 		return nil, fmt.Errorf("regional cache per-endpoint read concurrency must be at most 1024")
 	}
-	if cfg.MaxConcurrentProducerWritesPerEndpoint <= 0 {
+	// A bound the caller set caps the pinned writes too (pinpace.go); left
+	// unset, they open up to pinGateMax.
+	pinMax := pinGateMax
+	if cfg.MaxConcurrentProducerWritesPerEndpoint > 0 {
+		pinMax = min(cfg.MaxConcurrentProducerWritesPerEndpoint, pinGateMax)
+	} else {
 		cfg.MaxConcurrentProducerWritesPerEndpoint = defaultProducerWritesPerEndpoint
 	}
 	if cfg.MaxConcurrentProducerWritesPerEndpoint > 1024 {
@@ -669,7 +678,7 @@ func NewClient(cfg Config) (*Client, error) {
 			base: u, weight: weight,
 			reads:  make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
 			writes: make(chan struct{}, cfg.MaxConcurrentProducerWritesPerEndpoint),
-			pins:   newPinGate(),
+			pins:   newPinGate(pinMax),
 		}
 		if len(raw.Pins) > 0 {
 			// A dedicated Transport per pinned endpoint, built once here and
@@ -1539,9 +1548,17 @@ func (c *Client) send(parent, ctx context.Context, ep *endpointState, fill fillR
 	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
 		class := classifyFillStatus(resp.StatusCode)
+		retryAfter := resp.Header.Get("Retry-After")
+		if class == fillFailureAdmission && retryAfter == "" {
+			// Every admission refusal names when to ask again. A 503
+			// without one is a node not serving (disabled by the control
+			// plane, a storage or disk guard, starting or stopping): down,
+			// not busy.
+			class = fillFailureDown
+		}
 		ep.fillFailure(time.Now(), class, c.openAfter, c.window)
 		if class == fillFailureAdmission {
-			return &busyError{status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+			return &busyError{status: resp.StatusCode, retryAfter: parseRetryAfter(retryAfter)}
 		}
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
 	}
