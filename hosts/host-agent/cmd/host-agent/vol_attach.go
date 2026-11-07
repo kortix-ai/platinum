@@ -311,36 +311,44 @@ func volMayLeaveOut(m vold.VolMount, degrade bool) bool {
 	return volOptional(m) || (degrade && !m.Root && !m.Exclusive && !m.Reopen)
 }
 
-// volPrepareBootMax bounds a boot's volume opens, as a resume's are bounded
-// (startFromSnapshot): sandbox.create, restore, restore_from_backup and
-// resize_boot run under the agent's own context, and one daemon call that
-// never answers held the sandbox's start, and the locks it holds, for good.
-// Past it a mount that has not opened is a failed open: required, it fails
-// the boot; optional, it is left out.
+// volPrepareBootMax bounds a boot's volume opens when the command that boots
+// carries no deadline (an older control plane, or a call outside a command):
+// sandbox.create, restore, restore_from_backup and resize_boot run under the
+// agent's own context, and one daemon call that never answered held the
+// sandbox's start, and the locks it holds, for good. Past it a mount that has
+// not opened is a failed open: required, it fails the boot; optional, it is
+// left out.
 var volPrepareBootMax = 2 * time.Minute
 
-// The open of an unflushed generation (Reopen) is bounded by the command that
-// boots it instead: the daemon first waits out the commit in flight on it
-// (quiesce), and a final commit of a large volume runs far past
-// volPrepareBootMax. A boot failed for it was a start refused for a wait that
-// would have ended. It must still end inside the command's life on the control
-// plane: a reaped command's VM must not boot late, after the control plane has
-// failed it and moved on. So it ends volReopenBootMargin before the command's
-// reaper deadline (volCmdDeadline): 13 minutes of a 900 s sandbox.restore,
-// 38 of a 2400 s sandbox.create. A cold start bounds its own opens at 2
-// minutes (pause.go).
+// A boot's opens are otherwise bounded by the command that boots: a root
+// disk's open loads its image and indexes from the object store, which under
+// throttling (each request patient for up to ~18 s) runs past two minutes, and
+// a boot failed for it was a start refused for a wait that would have ended.
+// The open of an unflushed generation (Reopen) first waits out the commit in
+// flight on it (quiesce), which for a large volume runs longer still. Every
+// open must still end inside the command's life on the control plane: a
+// reaped command's VM must not boot late, after the control plane has failed
+// it and moved on. So they end volReopenBootMargin before the command's
+// reaper deadline (volCmdDeadline): 13 minutes of a 900 s sandbox.restore, 38
+// of a 2400 s sandbox.create. A cold start bounds its own opens at 2 minutes
+// (pause.go).
 const volReopenBootMargin = 2 * time.Minute
 
-// volReopenBootMax bounds a reopen when the command carries no deadline (an
-// older control plane, or a call outside a command): the shortest op that
-// boots under the agent's context, sandbox.restore (900 s), less the margin.
+// volReopenBootMax bounds a reopen when the command carries no deadline: the
+// shortest op that boots under the agent's context, sandbox.restore (900 s),
+// less the margin.
 var volReopenBootMax = 13 * time.Minute
+
+// volBootOpenMin is the least time a boot's open is given when its command's
+// budget is already spent (a create that waited out everything before it): the
+// open is tried once instead of failed before it is sent.
+var volBootOpenMin = 30 * time.Second
 
 type volCmdDeadlineKey struct{}
 
-// withVolCmdDeadline records c's reaper deadline in ctx for a boot's reopens
-// (volReopenDeadline), measured from receipt as offloadUploadDeadline is. It
-// is a value, not a deadline on ctx: nothing else the command does is cut.
+// withVolCmdDeadline records c's reaper deadline in ctx for a boot's opens
+// (volBootOpenDeadline), measured from receipt as offloadUploadDeadline is.
+// It is a value, not a deadline on ctx: nothing else the command does is cut.
 func withVolCmdDeadline(ctx context.Context, c hostCommand) context.Context {
 	if c.VisibilityTimeoutS == nil || *c.VisibilityTimeoutS <= 0 || c.receivedAt.IsZero() {
 		return ctx
@@ -348,19 +356,149 @@ func withVolCmdDeadline(ctx context.Context, c hostCommand) context.Context {
 	return context.WithValue(ctx, volCmdDeadlineKey{}, c.receivedAt.Add(time.Duration(*c.VisibilityTimeoutS)*time.Second))
 }
 
-// volReopenDeadline: when a boot's reopens give up.
-func volReopenDeadline(ctx context.Context, now time.Time) time.Time {
+// volBootOpenDeadline: when a boot's open gives up. With a command deadline,
+// volReopenBootMargin before it, and never less than volBootOpenMin from now;
+// without one, volReopenBootMax for a reopen and volPrepareBootMax for any
+// other open.
+func volBootOpenDeadline(ctx context.Context, now time.Time, reopen bool) time.Time {
 	if dl, ok := ctx.Value(volCmdDeadlineKey{}).(time.Time); ok {
-		return dl.Add(-volReopenBootMargin)
+		return volLater(dl.Add(-volReopenBootMargin), now.Add(volBootOpenMin))
 	}
-	return now.Add(volReopenBootMax)
+	if reopen {
+		return now.Add(volReopenBootMax)
+	}
+	return now.Add(volPrepareBootMax)
+}
+
+func volLater(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// volLateOpenWatch is how long a fresh open a boot gave up on is watched for
+// the daemon to publish it, and volLateOpenPoll how often.
+var (
+	volLateOpenWatch = 15 * time.Minute
+	volLateOpenPoll  = 5 * time.Second
+)
+
+// volLateWatch is a sandbox's watch over the opens its last boot gave up on.
+type volLateWatch struct {
+	superseded bool
+	// closing is set while a late mount is being closed: a boot that
+	// starts meanwhile waits for it, so it never attaches a closing device.
+	closing chan struct{}
+}
+
+// volLateOpens: the watch of each sandbox, under volBootMu.
+var volLateOpens = map[string]*volLateWatch{}
+
+// volWatchLateOpens closes the mounts in ms if the daemon publishes them
+// after the boot gave up on their open. The daemon publishes a fresh open
+// whose caller left (a retry reattaches to it, and an abandoned one could
+// leave a device id the kernel hands the next device); with no retry, it was
+// a live device and commit loop that no VM attaches until the sandbox's stop,
+// and none at all when the stop ran before the open ended. A later boot of
+// the sandbox ends the watch (volSupersedeLateOpens): that boot may attach
+// it.
+func volWatchLateOpens(sandboxID string, ms []vold.VolMount) {
+	if len(ms) == 0 {
+		return
+	}
+	w := &volLateWatch{}
+	volBootMu.Lock()
+	if old := volLateOpens[sandboxID]; old != nil {
+		old.superseded = true
+	}
+	volLateOpens[sandboxID] = w
+	volBootMu.Unlock()
+	end, poll := time.Now().Add(volLateOpenWatch), volLateOpenPoll
+	go func() {
+		defer func() {
+			volBootMu.Lock()
+			if volLateOpens[sandboxID] == w {
+				delete(volLateOpens, sandboxID)
+			}
+			volBootMu.Unlock()
+		}()
+		left := ms
+		for len(left) > 0 && time.Now().Before(end) {
+			time.Sleep(poll)
+			c := volClient()
+			if c == nil {
+				continue
+			}
+			lctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			list, err := c.Mounts(lctx, sandboxID)
+			cancel()
+			if err != nil {
+				continue
+			}
+			var still []vold.VolMount
+			for _, m := range left {
+				open := false
+				for _, mi := range list {
+					if mi.MountID == m.MountID && mi.Generation == m.Generation && !mi.Closed {
+						open = true
+					}
+				}
+				if !open {
+					still = append(still, m)
+					continue
+				}
+				volBootMu.Lock()
+				if w.superseded {
+					volBootMu.Unlock()
+					return
+				}
+				done := make(chan struct{})
+				w.closing = done
+				volBootMu.Unlock()
+				cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, err := c.Close(cctx, m.MountID, m.Generation, true, false)
+				cancel()
+				log.Printf("[host-agent] %s: volume mount %s/g%d opened after its boot gave up on it; closed it (%v)", sandboxID, m.MountID, m.Generation, err)
+				volBootMu.Lock()
+				w.closing = nil
+				volBootMu.Unlock()
+				close(done)
+			}
+			left = still
+		}
+	}()
+}
+
+// volSupersedeLateOpens ends the sandbox's late-open watch for a boot that
+// starts, waiting (under ctx) for a close it has under way.
+func volSupersedeLateOpens(ctx context.Context, sandboxID string) {
+	volBootMu.Lock()
+	w := volLateOpens[sandboxID]
+	var closing chan struct{}
+	if w != nil {
+		w.superseded = true
+		closing = w.closing
+		delete(volLateOpens, sandboxID)
+	}
+	volBootMu.Unlock()
+	if closing != nil {
+		select {
+		case <-closing:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
-	rctx, rcancel := context.WithDeadline(ctx, volReopenDeadline(ctx, time.Now()))
+	now := time.Now()
+	rctx, rcancel := context.WithDeadline(ctx, volBootOpenDeadline(ctx, now, true))
 	defer rcancel()
-	ctx, cancel := context.WithTimeout(ctx, volPrepareBootMax)
+	ctx, cancel := context.WithDeadline(ctx, volBootOpenDeadline(ctx, now, false))
 	defer cancel()
+	// A late open of an earlier boot of this sandbox is no longer closed
+	// under this one, which may attach it (volWatchLateOpens).
+	volSupersedeLateOpens(ctx, sandboxID)
 	mayLeaveOut := func(m vold.VolMount) bool { return volMayLeaveOut(m, degrade) }
 	// A new VM: no node share session of the old one can be resumed.
 	volShareColdBoot(sandboxID)
@@ -392,6 +530,7 @@ func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.Vol
 	// three opens before the VM could start.
 	opened := make([]volBootDisk, len(mounts))
 	errs := make([]error, len(mounts))
+	late := make([]bool, len(mounts))
 	var wg sync.WaitGroup
 	for i, m := range mounts {
 		wg.Add(1)
@@ -404,6 +543,10 @@ func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.Vol
 			mi, err := volOpen(octx, c, volSpec(sandboxID, m))
 			if err != nil {
 				errs[i] = err
+				// The daemon publishes a fresh open its caller gave up on
+				// (its retry reattaches): watched, so one nothing attaches
+				// is closed.
+				late[i] = !m.Reopen && octx.Err() != nil
 				return
 			}
 			reopened := m.Reopen
@@ -417,6 +560,13 @@ func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.Vol
 	}
 	wg.Wait()
 	steps.mark("open")
+	var lateOpens []vold.VolMount
+	for i, l := range late {
+		if l {
+			lateOpens = append(lateOpens, mounts[i])
+		}
+	}
+	volWatchLateOpens(sandboxID, lateOpens)
 	// A required mount that did not open fails the boot: every device that
 	// did open goes again, the boot never uses them. An optional one is left
 	// out and reported failed; the boot goes on with the rest.

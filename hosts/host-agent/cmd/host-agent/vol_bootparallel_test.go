@@ -19,7 +19,19 @@ import (
 // fakeOpenDaemon serves the volume daemon's open and close over a unix
 // socket: every open takes delay, an open of a mount in failing is refused,
 // and every close is recorded.
-func fakeOpenDaemon(t *testing.T, delay time.Duration, failing string) *[]string {
+// closedList is what a fake daemon closed.
+type closedList struct {
+	mu  *sync.Mutex
+	ids *[]string
+}
+
+func (c *closedList) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Join(*c.ids, " ")
+}
+
+func fakeOpenDaemon(t *testing.T, delay time.Duration, failing string) *closedList {
 	t.Helper()
 	root, err := os.MkdirTemp("", "ptvb")
 	if err != nil {
@@ -35,6 +47,9 @@ func fakeOpenDaemon(t *testing.T, delay time.Duration, failing string) *[]string
 	}
 	var mu sync.Mutex
 	closed := []string{}
+	// published: the mounts an open finished, as the daemon lists them (an
+	// open its caller gave up on included).
+	published := map[string]vold.MountInfo{}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -48,12 +63,27 @@ func fakeOpenDaemon(t *testing.T, delay time.Duration, failing string) *[]string
 				return
 			}
 			var mi vold.MountInfo
-			mi.MountID, mi.Generation = spec.MountID, spec.Generation
+			mi.MountID, mi.Generation, mi.SandboxID = spec.MountID, spec.Generation, spec.SandboxID
 			mi.Device = vold.Device{Serial: "s_" + spec.MountID, CHID: "d_" + spec.MountID}
-			_ = json.NewEncoder(w).Encode(mi)
-		case strings.HasSuffix(r.URL.Path, "/close"):
 			mu.Lock()
-			closed = append(closed, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/mounts/"), "/close"))
+			published[spec.MountID] = mi
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(mi)
+		case r.URL.Path == "/v1/mounts":
+			out := []vold.MountInfo{}
+			mu.Lock()
+			for _, mi := range published {
+				if mi.SandboxID == r.URL.Query().Get("sandbox") {
+					out = append(out, mi)
+				}
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		case strings.HasSuffix(r.URL.Path, "/close"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/mounts/"), "/close")
+			mu.Lock()
+			closed = append(closed, id)
+			delete(published, id)
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(vold.CloseResult{Flushed: true})
 		default:
@@ -72,7 +102,7 @@ func fakeOpenDaemon(t *testing.T, delay time.Duration, failing string) *[]string
 		volClientMu.Unlock()
 		dataRoot = prevRoot
 	})
-	return &closed
+	return &closedList{mu: &mu, ids: &closed}
 }
 
 func bootMounts(ids ...string) []vold.VolMount {
@@ -157,7 +187,7 @@ func TestVolPrepareBootClosesWhatOpenedWhenOneOpenFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "vm_a") {
 		t.Fatalf("err = %v, want the refusal of vm_a", err)
 	}
-	got := strings.Join(*closed, " ")
+	got := closed.String()
 	if !strings.Contains(got, "vm_root") || !strings.Contains(got, "vm_b") || strings.Contains(got, "vm_a") {
 		t.Fatalf("closed %q, want vm_root and vm_b only", got)
 	}
@@ -359,19 +389,106 @@ func TestVolReopenDeadlineFollowsTheCommand(t *testing.T) {
 	} {
 		v := c.visS
 		ctx := withVolCmdDeadline(context.Background(), hostCommand{Op: c.op, VisibilityTimeoutS: &v, receivedAt: now})
-		if got := volReopenDeadline(ctx, now).Sub(now); got != c.want {
+		if got := volBootOpenDeadline(ctx, now, true).Sub(now); got != c.want {
 			t.Errorf("%s: reopen bound %s, want %s", c.op, got, c.want)
 		}
 	}
 	// Measured from receipt: time already spent comes off it.
 	v := int64(900)
 	ctx := withVolCmdDeadline(context.Background(), hostCommand{VisibilityTimeoutS: &v, receivedAt: now.Add(-5 * time.Minute)})
-	if got := volReopenDeadline(ctx, now).Sub(now); got != 8*time.Minute {
+	if got := volBootOpenDeadline(ctx, now, true).Sub(now); got != 8*time.Minute {
 		t.Errorf("after 5 min: %s, want 8m", got)
 	}
 	for _, c := range []hostCommand{{}, {VisibilityTimeoutS: &v}} {
-		if got := volReopenDeadline(withVolCmdDeadline(context.Background(), c), now).Sub(now); got != volReopenBootMax {
+		if got := volBootOpenDeadline(withVolCmdDeadline(context.Background(), c), now, true).Sub(now); got != volReopenBootMax {
 			t.Errorf("no deadline (%+v): %s, want %s", c, got, volReopenBootMax)
 		}
+	}
+}
+
+// Every boot open is bounded by its command, not by volPrepareBootMax: a root
+// disk's open slowed by a throttled object store, under a command with time
+// left, boots instead of failing the start.
+func TestVolPrepareBootOpenFollowsItsCommand(t *testing.T) {
+	prev := volPrepareBootMax
+	volPrepareBootMax = 100 * time.Millisecond
+	t.Cleanup(func() { volPrepareBootMax = prev })
+	fakeOpenDaemon(t, 500*time.Millisecond, "")
+	const sbx = "sbx_opencmd"
+	t.Cleanup(func() { volAbortBoot(sbx); volStopHelperListener(sbx); volShareDropSandbox(sbx) })
+	v := int64(2400)
+	ctx := withVolCmdDeadline(context.Background(), hostCommand{Op: "sandbox.create", VisibilityTimeoutS: &v, receivedAt: time.Now()})
+	if err := volPrepareBoot(ctx, sbx, bootMounts("vm_root")); err != nil {
+		t.Fatalf("a root open slower than volPrepareBootMax failed a create with time left: %v", err)
+	}
+
+	now := time.Now()
+	if got := volBootOpenDeadline(ctx, now, false).Sub(now); got < 37*time.Minute || got > 38*time.Minute {
+		t.Errorf("a create's open bound %s, want ~38m", got)
+	}
+	if got := volBootOpenDeadline(context.Background(), now, false).Sub(now); got != volPrepareBootMax {
+		t.Errorf("no command deadline: %s, want %s", got, volPrepareBootMax)
+	}
+}
+
+// A command whose budget is already spent still tries its opens once, within
+// volBootOpenMin, instead of failing them before they are sent: a reopen
+// included.
+func TestVolPrepareBootSpentBudgetTriesOnce(t *testing.T) {
+	prevMin := volBootOpenMin
+	volBootOpenMin = 2 * time.Second
+	t.Cleanup(func() { volBootOpenMin = prevMin })
+	fakeOpenDaemon(t, 200*time.Millisecond, "")
+	const sbx = "sbx_openspent"
+	t.Cleanup(func() { volAbortBoot(sbx); volStopHelperListener(sbx); volShareDropSandbox(sbx) })
+	v := int64(900)
+	now := time.Now()
+	ctx := withVolCmdDeadline(context.Background(), hostCommand{Op: "sandbox.create", VisibilityTimeoutS: &v, receivedAt: now.Add(-time.Hour)})
+	for _, reopen := range []bool{false, true} {
+		if got := volBootOpenDeadline(ctx, now, reopen).Sub(now); got != volBootOpenMin {
+			t.Errorf("reopen=%v: a spent budget bound %s, want %s", reopen, got, volBootOpenMin)
+		}
+	}
+	ms := bootMounts("vm_root", "vm_a")
+	ms[0].Reopen = true
+	if err := volPrepareBoot(ctx, sbx, ms); err != nil {
+		t.Fatalf("a command past its budget failed its opens without trying them: %v", err)
+	}
+}
+
+// A fresh open the boot gave up on, published by the daemon after, is closed
+// when nothing attaches it; a later boot of the sandbox keeps it (it may
+// attach it).
+func TestVolLateBootOpenIsClosed(t *testing.T) {
+	prev, prevPoll, prevWatch := volPrepareBootMax, volLateOpenPoll, volLateOpenWatch
+	volPrepareBootMax, volLateOpenPoll, volLateOpenWatch = 100*time.Millisecond, 20*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { volPrepareBootMax, volLateOpenPoll, volLateOpenWatch = prev, prevPoll, prevWatch })
+	closed := fakeOpenDaemon(t, 400*time.Millisecond, "")
+	const sbx = "sbx_openlate"
+	t.Cleanup(func() { volAbortBoot(sbx); volStopHelperListener(sbx); volShareDropSandbox(sbx) })
+	if err := volPrepareBoot(context.Background(), sbx, bootMounts("vm_root")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the open's deadline", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(closed.String(), "vm_root") {
+		if time.Now().After(deadline) {
+			t.Fatal("the mount the daemon published after its boot gave up was never closed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// A boot that follows takes the watch over: what it opens stays open.
+	const sbx2 = "sbx_openlate2"
+	t.Cleanup(func() { volAbortBoot(sbx2); volStopHelperListener(sbx2); volShareDropSandbox(sbx2) })
+	if err := volPrepareBoot(context.Background(), sbx2, bootMounts("vm_b")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the open's deadline", err)
+	}
+	volPrepareBootMax = time.Second
+	if err := volPrepareBoot(context.Background(), sbx2, bootMounts("vm_b")); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if strings.Contains(closed.String(), "vm_b") {
+		t.Fatalf("a late open a later boot attached was closed: %s", closed.String())
 	}
 }
