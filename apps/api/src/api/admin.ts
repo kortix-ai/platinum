@@ -25,6 +25,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { cachedOpLatencySeries } from '../adminMetrics';
+import { cachedVolumesPerf } from '../adminVolumesPerf';
 import { isPublicRegion, listRegions, publicRegionForDatacenter, regionKeys, bucketForRegion } from '../regions';
 import { replicateTemplate } from '../templateResidency';
 import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
@@ -1762,6 +1763,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
     return c.json({ days, ops: await cachedOpLatencySeries(days) });
   })
+
+  // Volume saves, sandbox stops by org and storage dedupe, for Metrics > volumes.
+  // See adminVolumesPerf.ts.
+  .get('/volumes-perf.json', async (c) => c.json(await cachedVolumesPerf()))
 
   // Per-org activity + storage attribution. The byte columns are deliberately
   // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so

@@ -6848,6 +6848,75 @@ const MetricsView = ({ token }) => {
     </div>`;
 };
 
+// ── metrics · volumes ─────────────────────────────────────────────────────
+// GET /internal/admin/volumes-perf.json (adminVolumesPerf.ts): the last 7 UTC
+// days. One row per series: the latest day's p50 and p90 in words, the week as
+// a small line (p50 solid, p90 dim). A section whose read failed says so and
+// leaves the others alone.
+const Spark7 = ({ points, p50Key = 'p50Ms', p90Key = 'p90Ms' }) => {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
+  const vals = points.flatMap((p) => [p[p50Key], p[p90Key]]).filter((v) => v != null);
+  if (!vals.length) return html`<div class="text-[11px] text-zinc-600 self-center">no samples</div>`;
+  const max = Math.max(...vals), min = Math.min(...vals);
+  const x = (i) => (points.length > 1 ? (i / (points.length - 1)) * 100 : 50);
+  const y = (v) => (max === min ? 15 : 28 - ((v - min) / (max - min)) * 26);
+  const line = (key) => points.map((p, i) => (p[key] == null ? null : `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`)).filter(Boolean).join(' ');
+  return html`<svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-10 self-center overflow-visible">
+    <polyline points=${line(p90Key)} fill="none" stroke="#a8902f" stroke-width="1.5" vector-effect="non-scaling-stroke" />
+    <polyline points=${line(p50Key)} fill="none" stroke=${ct.spark} stroke-width="1.5" vector-effect="non-scaling-stroke" />
+  </svg>`;
+};
+
+const VolRow = ({ title, value, children }) => html`
+  <div class="grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,5fr)] gap-x-6 gap-y-2 px-4 py-4 border-b border-zinc-800">
+    <div class="min-w-0 self-center">
+      <div class="text-[14px] text-zinc-100 truncate">${title}</div>
+      <div class="text-[13px] text-zinc-400 mt-1 tabular-nums">${value}</div>
+    </div>
+    ${children}
+  </div>`;
+
+const VolHead = ({ children }) => html`<div class="px-4 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">${children}</div>`;
+
+const latestOf = (points) => [...points].reverse().find((p) => p.n > 0);
+const p50p90 = (p) => (p ? html`p50 ${fmtLatency(p.p50Ms)} · p90 ${fmtLatency(p.p90Ms)}` : 'no samples in window');
+const fmtRatio = (r) => (r == null ? '—' : `${r.toFixed(2)}x`);
+
+const VolumesPerfView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/volumes-perf.json', token, 5 * 60_000);
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  if (loading && !data) return html`<div class="p-4 space-y-3">${[0, 1, 2, 3].map((i) => html`<${SkelChart} key=${i} height=${60} />`)}</div>`;
+  if (!data) return null;
+  const { saves, stops, dedupe } = data;
+  const failed = (name) => html`<div class="px-4 py-4 text-xs text-zinc-500 border-b border-zinc-800">${name} could not be read just now.</div>`;
+  return html`<div>
+    <div class="px-4 py-3 border-b border-zinc-800 text-[12px] text-zinc-600">last 7 days, UTC · latest day shown</div>
+
+    <${VolHead}>save time · format 2, by blocks written<//>
+    ${saves ? saves.buckets.map((b) => html`
+      <${VolRow} key=${b.key} title=${b.label} value=${p50p90(latestOf(b.points))}>
+        <${Spark7} points=${b.points} />
+      <//>`) : failed('save time')}
+    ${saves ? html`<${VolRow} title="saves over 60 s" value=${`${saves.over60s[saves.over60s.length - 1].n} today`}>
+      <${Spark7} points=${saves.over60s.map((p) => ({ ...p, p50Ms: p.n, p90Ms: null }))} />
+    <//>` : null}
+
+    <${VolHead}>stop time · busiest orgs<//>
+    ${stops ? (stops.orgs.length === 0 ? html`<div class="px-4 py-4 text-xs text-zinc-500 border-b border-zinc-800">no stops in this window.</div>`
+      : stops.orgs.map((o) => html`
+        <${VolRow} key=${o.orgId} title=${o.name || o.orgId} value=${p50p90(latestOf(o.points))}>
+          <${Spark7} points=${o.points} />
+        <//>`)) : failed('stop time')}
+
+    <${VolHead}>storage dedupe · live bytes over stored, over billed<//>
+    ${dedupe ? (dedupe.orgs.length === 0 ? html`<div class="px-4 py-4 text-xs text-zinc-500 border-b border-zinc-800">no sweep figures yet.</div>`
+      : dedupe.orgs.map((o) => html`
+        <${VolRow} key=${o.orgId} title=${o.name || o.orgId} value=${`${fmtBytes(o.logicalBytes)} live`}>
+          <div class="self-center text-[13px] text-zinc-200 tabular-nums">${fmtRatio(o.storedRatio)} stored · ${fmtRatio(o.billedRatio)} billed</div>
+        <//>`)) : failed('dedupe')}
+  </div>`;
+};
+
 // ── INFERENCE · every named-model request, by upstream ─────────────────────
 // Reads /internal/admin/inference.json (api/adminInference.ts): one row per
 // request in inference_requests. Upstream identity is internal — it is shown
@@ -7310,7 +7379,10 @@ const NAV = [
     { id: 'workers', label: 'workers' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
-  { id: 'metrics',       label: 'metrics',       icon: Activity },
+  { id: 'metrics',       label: 'metrics',       icon: Activity, subs: [
+    { id: 'ops',     label: 'ops' },
+    { id: 'volumes', label: 'volumes' },
+  ] },
   { id: 'inference',     label: 'inference',     icon: Cpu },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
     { id: 'activity',    label: 'activity' },
@@ -7478,7 +7550,9 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
-      case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
+      case 'metrics':
+        if (activeSub === 'volumes') return html`<${Card} title="metrics · volumes, last 7 days"><${VolumesPerfView} token=${token} /><//>`;
+        return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;
       case 'settings': {
