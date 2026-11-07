@@ -244,4 +244,12 @@ func TestVolFaultedMount(t *testing.T) {
 	if !ok || !strings.Contains(why, "vm_b/g3") {
 		t.Fatalf("faulted mount not named: %q %v", why, ok)
 	}
+	// Only a faulted root disk skips the handoff throttle (its I/O is held).
+	if _, _, ok := volFaultedRoot(ms); ok {
+		t.Fatal("a faulted data volume read as a faulted root disk")
+	}
+	root := vold.MountInfo{MountPath: "/", MountStats: vold.MountStats{MountID: "vm_r", Generation: 2, Faulted: true}}
+	if key, why, ok := volFaultedRoot(append(ms, root)); !ok || key != "vm_r/g2" || !strings.Contains(why, "vm_r/g2") {
+		t.Fatalf("faulted root not named: %q %q %v", key, why, ok)
+	}
 }

@@ -686,6 +686,13 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		if p := recover(); p != nil {
 			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))
 			m.notePanic("request", p)
+			// The request that faulted the mount (and any faulting with
+			// it) is held like every later one: on a root disk an EIO can
+			// abort the guest's filesystem, and held it is reissued to the
+			// next daemon. A stopped device ends the wait.
+			if m.faulted.Load() && m.isRoot() && r.Ctx != nil {
+				<-r.Ctx.Done()
+			}
 			res = -int32(syscall.EIO)
 		}
 	}()

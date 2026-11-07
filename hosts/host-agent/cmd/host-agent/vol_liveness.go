@@ -326,3 +326,15 @@ func volFaultedMount(ms []vold.MountInfo) (string, bool) {
 	}
 	return "", false
 }
+
+// volFaultedRoot names a faulted root mount (its key, and why): its guest's
+// I/O is held until the daemon is handed off (vold Mount.handle).
+func volFaultedRoot(ms []vold.MountInfo) (key, why string, ok bool) {
+	for _, m := range ms {
+		if m.Faulted && volIsRootMount(m) {
+			return fmt.Sprintf("%s/g%d", m.MountID, m.Generation),
+				fmt.Sprintf("root mount %s/g%d (sandbox %s) was fenced after a memory fault in its overlay; its I/O waits for the handoff", m.MountID, m.Generation, m.SandboxID), true
+		}
+	}
+	return "", "", false
+}

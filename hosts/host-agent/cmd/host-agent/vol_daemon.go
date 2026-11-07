@@ -622,6 +622,9 @@ func startVolSupervisor(ctx context.Context) {
 		defer t.Stop()
 		fails, tick, checks := 0, 0, 0
 		var keptPush, faultHandoff time.Time
+		// rootBypassed: the faulted root mounts a handoff skipped the
+		// throttle for (volFaultedRoot), once each.
+		rootBypassed := map[string]bool{}
 		// restart replaces a daemon judged wedged.
 		restart := func(why string) {
 			log.Printf("[host-agent] volumes: %s; restarting the daemon", why)
@@ -708,7 +711,18 @@ func startVolSupervisor(ctx context.Context) {
 			if !replace {
 				why, replace = volFaultedMount(st.Mounts)
 			}
-			if replace && time.Since(faultHandoff) >= volFaultHandoffEvery {
+			// A faulted root disk holds its guest's I/O until the handoff:
+			// it skips the throttle once, so a handoff just made for
+			// another mount does not leave its guest hung for minutes.
+			rootKey, rootWhy, rootFaulted := volFaultedRoot(st.Mounts)
+			bypass := rootFaulted && !rootBypassed[rootKey]
+			if bypass {
+				why, replace = rootWhy, true
+			}
+			if replace && (bypass || time.Since(faultHandoff) >= volFaultHandoffEvery) {
+				if bypass {
+					rootBypassed[rootKey] = true
+				}
 				// A faulted mount's overlay files were unmapped under it: only
 				// a new daemon, mapping them afresh, can serve it again.
 				// Handed off, not killed: every other device stalls for one
