@@ -3,8 +3,30 @@
   "feature": "cas-zstd-decoder",
   "pr": 3048,
   "commit": "a5e36d0e010948c83ffdd5f846c5b95b6318cf70",
-  "claim": "CAS restores decompress up to 16 chunks at once instead of one per host: the same cold restore on a lane host fell from 6.1 s to 2.0 s.",
+  "claim": "CAS restores decompress up to 16 chunks at once instead of one per host: prod cold restores fell from 6.2 s to 3.6 s at p50.",
   "metrics": [
+    {
+      "name": "prod: cold restore through CAS, total",
+      "unit": "ms",
+      "before": 6183,
+      "after": 3628,
+      "n_before": 257,
+      "n_after": 314,
+      "where": "prod",
+      "window": "2026-11-07T19:53Z/2026-11-07T21:04Z",
+      "source": "[resume-timing] cas_tiered on the 6 EU hosts, 20 min before the roll against 20 min after it with no agent restart in the window; p90 12,728 to 7,425 ms; s3_get 49.6 vs 49.7 ms and fetched GB p50 1.5 in both"
+    },
+    {
+      "name": "prod: decode and verify per fetched chunk",
+      "unit": "ms",
+      "before": 59.6,
+      "after": 3.1,
+      "n_before": 531650,
+      "n_after": 528949,
+      "where": "prod",
+      "window": "2026-11-07T19:53Z/2026-11-07T21:04Z",
+      "source": "same restores, tiers decode; MB/s per restore p50 392 to 611"
+    },
     {
       "name": "prod: decode and verify per fetched chunk",
       "unit": "ms",
@@ -83,12 +105,13 @@
       "result": "pass",
       "detail": "2 of 2 runs on both lane hosts with host-agent built from this commit; the same check failed once on 9a2a9a14f",
       "source": "bench runs kk-decode-base and kk-decode-after-1, -2, /tmp/kk-ra-*.jsonl"
-    }
-  ],
-  "not_measured": [
+    },
     {
-      "what": "the gain on a real prod restore",
-      "why": "It needs a prod host roll. Prod holds fetch slots 100 ms today against about 56 ms after, which predicts about 1.8 times the host rate; the lane gained 3 times on a quiet host. Read decode mean and MB/s per restore after the roll."
+      "kind": "live-prod",
+      "commit": "312ea7550aa9a8ad0f31ae4e7aba8aa7b6262358",
+      "result": "pass",
+      "detail": "host roll 42410932445 green on 8 hosts; restores 41 % faster at p50 and 42 % at p90 in the 20 min after it",
+      "source": "tools/restore-read.sh 20 at 20:13 and 21:04 UTC"
     }
   ],
   "rollback": "Revert the PR and roll hosts: decodes go back to one at a time. No schema or config change."
