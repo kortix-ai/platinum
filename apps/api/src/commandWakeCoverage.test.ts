@@ -43,6 +43,7 @@ function transactionalEnqueues(src: string): number[] {
   // The explicit delete-only helper commits its transaction itself but still
   // deliberately does not wake. Its caller owes the same postcommit signal.
   for (let at = src.indexOf('await enqueueDeleteAndCommit('); at >= 0; at = src.indexOf('await enqueueDeleteAndCommit(', at + 1)) out.push(at);
+  for (const call of src.matchAll(/\breturn\s+enqueueDeleteWithTombstone\s*\(/g)) out.push(call.index);
   return out;
 }
 
@@ -97,4 +98,9 @@ describe('post-commit wake coverage', () => {
     expect(beforeWake).toContain('await db.execute(sql`');
     expect(beforeWake).not.toContain('tx.execute');
   });
+});
+
+// This return-form terminal helper must not silently drop out of coverage.
+test('the delete terminal return is covered, not just await-form enqueues', () => {
+  expect(transactionalEnqueues('return enqueueDeleteWithTombstone({ op: "sandbox.delete" }, tx, tombstone);')).toHaveLength(1);
 });

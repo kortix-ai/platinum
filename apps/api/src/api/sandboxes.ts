@@ -121,7 +121,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteAndCommit, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -10671,7 +10671,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
     const [prev] = await pipelinedTransaction(db, async (tx) => {
-      const previous = await tx.execute(sqlExpr`
+      const tombstone = sqlExpr`
         WITH revoked AS (
           UPDATE ${sandboxSecretBindings}
              SET revoked_at = now()
@@ -10691,35 +10691,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                   (SELECT billable_since FROM prev) AS prev_billable_since,
                   deleted_at,
                   host_id
-      `) as any[];
-      // No host, nothing to tell. sandboxes.host_id is ON DELETE SET NULL, so
-      // every stopped or archived box left on a host an operator removed has
-      // lost it, and host_commands.host_id is NOT NULL: enqueueing here failed
-      // the whole transaction and the delete 500'd forever. Nothing on disk is
-      // reachable any more, so the tombstone above is the entire delete.
-      const hostId: string | null = previous[0]?.host_id ?? null;
-      // The tombstone and destructive command are one admission decision.  The
-      // old order INSERTed sandbox.delete before deleted_at committed, leaving
-      // a window in which claimDueBackups could still see a running sandbox and
-      // queue sandbox.backup.  The host correctly refuses that delete while the
-      // backup is live, but the CP should never admit that collision.
-      if (hostId) {
-        // Final database work: the unchanged command INSERT carries COMMIT,
-        // instead of waiting a separate round trip. No work may follow it
-        // inside this callback, only the already-captured previous facts.
-        await enqueueDeleteAndCommit({
-          destroys: 'user-delete-sandbox',
-          hostId,
-          sandboxId: id,
-          op: 'sandbox.delete',
-          payload: { sandboxId: id, vsockCid: sbx.vsockCid },
-        }, tx);
-      }
-      return previous;
+      `;
+      // Keep the tombstone and command as separate ordered statements, so the
+      // command reads live mounts and the authoritative host only AFTER the
+      // tombstone. Hostless rows insert no command. Both carry one COMMIT, and
+      // any failure rolls the whole admission back before returning its facts.
+      return enqueueDeleteWithTombstone({
+        destroys: 'user-delete-sandbox',
+        sandboxId: id,
+        op: 'sandbox.delete',
+        payload: { sandboxId: id, vsockCid: sbx.vsockCid },
+      }, tx, tombstone);
     });
-    // enqueueDeleteAndCommit intentionally leaves the wake to this caller:
-    // a host must never be woken before it can see the committed tombstone and
-    // command.  Signal only after both are durable.
+    // Wake only after the terminal batch made tombstone and command durable.
     const hostId: string | null = prev?.host_id ?? null;
     if (hostId) wakeHost(hostId);
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()

@@ -1194,6 +1194,42 @@ export async function enqueueDeleteAndCommit(
 }
 
 /**
+ * User DELETE admission whose unchanged tombstone is already built. The host
+ * comes from the sandbox AFTER that statement executes, not from a cached row
+ * or from a reply we must wait for. These remain TWO statements: the command's
+ * live-RW allowance must retain its ordinary post-tombstone snapshot.
+ *
+ * This is the terminal batch of a top-level pipelined transaction. No query or
+ * fallible work may follow it in the callback; the caller wakes only after the
+ * returned pre-transition facts and the command have committed together.
+ */
+export async function enqueueDeleteWithTombstone(
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string },
+  tx: PipelinedTx,
+  tombstone: SQL,
+): Promise<any[]> {
+  const baseline = policyFor(args.op).visibilityTimeoutS;
+  // Delete is a no-TAP op: commandRow does no replay or scratch work. An
+  // explicit timeout suppresses its mount probe; the INSERT takes that snapshot
+  // itself. The placeholder host never reaches the row sent to Postgres.
+  const command = await commandRow({ ...args, hostId: '', visibilityTimeoutS: args.visibilityTimeoutS ?? baseline }, tx);
+  const visibility = args.visibilityTimeoutS === undefined
+    ? sql`${baseline} + CASE WHEN EXISTS (
+        SELECT 1 FROM volume_mounts
+         WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL
+           AND read_only IS NOT TRUE
+      ) THEN ${VOL_FLUSH_EXTRA_S} ELSE 0 END`
+    : sql`${command.visibilityTimeoutS}`;
+  const [previous] = await tx.send([tombstone, sql`
+    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${JSON.stringify(command.payload)}::jsonb,
+           ${command.status}, ${visibility}, ${command.maxAttempts}
+      FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL
+  `], { commit: true });
+  return previous;
+}
+
+/**
  * Terminal boot enqueue for a spawn whose other writes have finished. The
  * normal policy/mount/scratch reads still run before the committing batch.
  * `dispatchingCommit` fences connection-drop retries before COMMIT can reach
