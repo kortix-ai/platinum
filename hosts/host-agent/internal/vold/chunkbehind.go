@@ -289,27 +289,39 @@ func (d *Daemon) behindUsed() int64 {
 // until release, which the commit runs once its job holds them (or it gave
 // up): concurrent commits cannot each take the whole bound.
 func (m *Mount) behindReserve(want int) (n int, release func()) {
+	n = m.behindReserveBlocks(want)
+	var once sync.Once
+	return n, func() { once.Do(func() { m.behindUnreserveBlocks(n) }) }
+}
+
+// behindReserveBlocks reserves up to want blocks (see behindReserve) and
+// returns how many; behindUnreserveBlocks gives them back.
+func (m *Mount) behindReserveBlocks(want int) int {
 	mountMax, hostMax := m.d.behindBounds()
 	mine := m.stagedBytes()
 	linger := m.d.lingerBytes()
 	s := &m.d.behindS
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	host := s.bytes + s.reserved + m.d.faUnsaved.Load() + max(m.d.stagedBytes.Load()-mine, 0) + linger
 	room := min(mountMax-m.behind.bytes.Load()-m.behind.reserved.Load()-m.faUnsaved.Load(), hostMax-host)
-	n = int(max(min(room/BlockSize, int64(behindMaxBlocks), int64(want)), 0))
+	n := int(max(min(room/BlockSize, int64(behindMaxBlocks), int64(want)), 0))
 	b := int64(n) * BlockSize
 	s.reserved += b
 	m.behind.reserved.Add(b)
-	s.mu.Unlock()
-	var once sync.Once
-	return n, func() {
-		once.Do(func() {
-			s.mu.Lock()
-			s.reserved -= b
-			s.mu.Unlock()
-			m.behind.reserved.Add(-b)
-		})
+	return n
+}
+
+func (m *Mount) behindUnreserveBlocks(n int) {
+	if n <= 0 {
+		return
 	}
+	b := int64(n) * BlockSize
+	s := &m.d.behindS
+	s.mu.Lock()
+	s.reserved -= b
+	s.mu.Unlock()
+	m.behind.reserved.Add(-b)
 }
 
 // behindPlan is a commit's changed blocks, pinned on L1 and L2.
@@ -331,9 +343,10 @@ type behindPlan struct {
 	started  time.Time
 }
 
-// behindRefuseMax: once this many blocks were refused, and more refused
-// than pinned, the rest of the wave is not tried (an L2 that is down costs
-// each block its timeout).
+// behindRefuseMax: once this many blocks went badly (refused, or pinned
+// only after waiting out a busy node: fastAckSet.giveUp), and more went
+// badly than well, the rest of the wave is not tried (an L2 that is down,
+// refusing or slow costs each block its budget).
 const behindRefuseMax = 8
 
 func (p *behindPlan) refuse(sha string, err error) {
@@ -353,11 +366,7 @@ func (p *behindPlan) giveUp() bool {
 	p.mu.Lock()
 	n := len(p.refused)
 	p.mu.Unlock()
-	if n < behindRefuseMax {
-		return false
-	}
-	shas, _, _ := p.fa.list()
-	return n > len(shas)
+	return p.fa.giveUp(int64(n))
 }
 
 // pinned are the blocks the wave pinned, after it ended.
@@ -436,12 +445,13 @@ func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, b
 					return fmt.Errorf("block %d changed while frozen", b.Blk)
 				}
 			}
+			t0 := time.Now()
 			node, err := m.d.fastAckBlock(ctx, org, b.Sha, buf)
 			if err != nil {
 				p.refuse(b.Sha, err)
 				return nil
 			}
-			p.fa.add(b.Sha, node)
+			p.fa.done(b.Sha, node, time.Since(t0), nil)
 			return nil
 		})
 	}()

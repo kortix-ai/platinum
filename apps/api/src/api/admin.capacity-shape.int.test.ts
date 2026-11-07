@@ -15,6 +15,7 @@
 
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
+import { _resetAnalyticsCache } from '../analyticsCache';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
@@ -33,6 +34,7 @@ app.use('*', async (c, next) => {
 app.route('/a', adminRoute);
 
 const shape = async () => {
+  _resetAnalyticsCache(); // each case changes the fixtures under one window
   const res = await app.request('/a/profitability.json?hours=24');
   expect(res.status).toBe(200);
   return ((await res.json()) as any).cost.capacity_shape;

@@ -19,7 +19,7 @@ func TestPutPinnedWaitsOutABusyNode(t *testing.T) {
 	var puts atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(PinCapsHeader, PinCaps)
-		if puts.Add(1) <= 2 {
+		if puts.Add(1) <= 1 {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
 			return
@@ -33,10 +33,10 @@ func TestPutPinnedWaitsOutABusyNode(t *testing.T) {
 	if _, err := c.PutPinned(context.Background(), storeTestSHA(body), body, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("pinned write against a busy node: %v", err)
 	}
-	if n := puts.Load(); n != 3 {
-		t.Fatalf("%d puts, want stored on the third", n)
+	if n := puts.Load(); n != 2 {
+		t.Fatalf("%d puts, want stored on the second", n)
 	}
-	if el := time.Since(start); el < 1200*time.Millisecond {
+	if el := time.Since(start); el < 600*time.Millisecond {
 		t.Fatalf("asked again after %v: Retry-After not honoured", el)
 	}
 	if c.Snapshot().PinWaits == 0 {
@@ -170,18 +170,18 @@ func TestPinGateKeepsHalfForCommits(t *testing.T) {
 	g := newPinGate(pinGateMax)
 	bg := PinInBackground(context.Background())
 	for range pinGateStart / 2 {
-		if err := g.acquire(bg); err != nil {
+		if err := g.acquire(bg, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
 	defer cancel()
-	if err := g.acquire(ctx); err == nil {
+	if err := g.acquire(ctx, time.Time{}); err == nil {
 		t.Fatal("background pins took more than half the gate")
 	}
 	for range pinGateStart / 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		err := g.acquire(ctx)
+		err := g.acquire(ctx, time.Time{})
 		cancel()
 		if err != nil {
 			t.Fatalf("a commit's pin found no slot: %v", err)
@@ -214,5 +214,70 @@ func TestPinWaitWaitsForAReadProbe(t *testing.T) {
 	e.probing = true
 	if wait, down := e.pinWait(time.Now()); down || wait <= 0 {
 		t.Fatalf("wait %v down %v during a probe", wait, down)
+	}
+}
+
+// A node that refuses every pinned write (503, Retry-After) costs each
+// write at most its queue budget, never the caller's whole ctx: the block
+// goes to S3 before the ack instead, which takes less time than waiting.
+func TestPutPinnedGivesUpOnABusyNodeWithinItsQueueBudget(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(PinCapsHeader, PinCaps)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: ts.URL}}, BearerToken: testCacheToken, HostID: "host_a", Class: VolCacheClass})
+	var wg sync.WaitGroup
+	var slowest atomic.Int64
+	var stored atomic.Int32
+	start := time.Now()
+	for i := range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body := []byte(fmt.Sprintf("block %d", i))
+			t0 := time.Now()
+			_, err := c.PutPinned(context.Background(), storeTestSHA(body), body, time.Now().Add(time.Hour))
+			if err == nil {
+				stored.Add(1)
+			}
+			for el, s := int64(time.Since(t0)), slowest.Load(); el > s && !slowest.CompareAndSwap(s, el); s = slowest.Load() {
+			}
+		}()
+	}
+	wg.Wait()
+	if stored.Load() != 0 {
+		t.Fatalf("%d writes stored on a node refusing every one", stored.Load())
+	}
+	if s, all := time.Duration(slowest.Load()), time.Since(start); s > pinQueueBudget+time.Second || all > pinQueueBudget+time.Second {
+		t.Fatalf("slowest write gave up after %v (all after %v): want within the %v queue budget", s, all, pinQueueBudget)
+	}
+}
+
+// A write queued for a slot gives up at once when the node says it is busy
+// until past the write's budget, rather than at the end of the budget.
+func TestPinGateShedsAQueuedWriteWhenTheNodeIsBusyPastItsBudget(t *testing.T) {
+	g := newPinGate(4)
+	for range 4 {
+		if err := g.acquire(context.Background(), time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- g.acquire(context.Background(), time.Now().Add(pinQueueBudget)) }()
+	time.Sleep(20 * time.Millisecond)
+	g.release(false, time.Now(), pinBusy, 5*time.Second)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errPinQueue) {
+			t.Fatalf("queued write: %v, want errPinQueue", err)
+		}
+		if el := time.Since(start); el > pinQueueBudget/2 {
+			t.Fatalf("shed after %v", el)
+		}
+	case <-time.After(pinQueueBudget + time.Second):
+		t.Fatal("queued write never gave up")
 	}
 }

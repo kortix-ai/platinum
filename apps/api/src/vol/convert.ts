@@ -29,8 +29,9 @@
 // a mounted volume is refused up front.
 //
 // Root disks are refused unless allow_root: converting one needs its box
-// stopped, and is a decision of its own. A new root disk is made in the org's
-// format (vol/rootVolume.ts rootVolumeFormat); the roots that exist are format 1.
+// stopped, and is a decision of its own. Every new volume, root disks and
+// forks of a format 1 volume included, is made format 2 (vol/service.ts
+// NEW_VOLUME_FORMAT); only volumes made before that are format 1.
 
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';

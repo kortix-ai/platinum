@@ -91,13 +91,13 @@ A deployment has two parts: a **control plane** (the API, the scheduler and Post
 **1. Start the control plane.** The quickest way is the Docker Compose stack, on a Linux server with DNS for your API hostname pointing at it:
 
 ```bash
-git clone https://github.com/kortix-ai/platinum.git && cd platinum/infra/compose
+git clone --branch v0.1.0 https://github.com/kortix-ai/platinum.git && cd platinum/infra/compose
 ./setup.sh --domain api.example.com --email you@example.com \
-  --console-domain app.example.com --version edge
+  --console-domain app.example.com --version 0.1.0
 docker compose up -d
 ```
 
-`setup.sh` writes `.env` and generates every secret once; `docker compose up -d` pulls the published images (`ghcr.io/kortix-ai/platinum-api` and `platinum-web`). Add `--sbx-domain sbx.example.com` (with wildcard DNS) to turn on preview URLs. Pin a release (`--version X.Y.Z`) for production. [`infra/compose/README.md`](infra/compose/README.md) covers versions, upgrades, backups and building from source.
+`setup.sh` writes `.env` and generates every secret once; `docker compose up -d` pulls the published images (`ghcr.io/kortix-ai/platinum-api` and `platinum-web`). Add `--sbx-domain sbx.example.com` (with wildcard DNS) to turn on preview URLs. Use the same version for the checkout and the images; `--version edge` follows `main` instead. [`infra/compose/README.md`](infra/compose/README.md) covers versions, upgrades, backups and building from source.
 
 **2. Enroll a sandbox host.** Mint a one-time install command, then run the `install_command` it prints as root on the host:
 

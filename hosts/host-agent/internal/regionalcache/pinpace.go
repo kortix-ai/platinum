@@ -19,8 +19,16 @@ import (
 // at once: the window suppressed them like best-effort fills, so one
 // refusal sent the rest of a commit's blocks to S3 before the ack. A pinned
 // write now waits out a busy node and asks again (Retry-After, jittered,
-// within pinBusyBudget and the caller's ctx). Only a node standing down for
-// being unreachable or full fails it at once.
+// within the caller's ctx). Only a node standing down for being unreachable
+// or full fails it at once.
+//
+// The waiting is bounded apart from the write itself: a pinned write waits
+// (for a slot in the gate, a busy window or a Retry-After) at most
+// pinQueueBudget from when it was asked. A block that would wait longer is
+// stored to S3 before the ack instead, which takes less time than that. A
+// queued write gives up at once when the node says it is busy until past
+// the write's budget, so a node that refuses everything costs a burst about
+// one Retry-After, not a budget per block.
 //
 // Each node's pinned writes from this host pass a gate of their own
 // (pinGate), apart from the fills' per-endpoint bound, so fills cannot
@@ -33,11 +41,13 @@ const (
 	pinGateStart = 8
 	pinGateMin   = 2
 	pinGateMax   = 32
-	// pinBusyBudget bounds how long one pinned write keeps waiting out a
-	// busy node when the caller's ctx does not end first.
-	pinBusyBudget = 30 * time.Second
+	// pinQueueBudget bounds how long one pinned write waits without
+	// sending (a slot, a busy window, a Retry-After), from when it was
+	// asked. The write itself runs under the fill timeout.
+	pinQueueBudget = 2 * time.Second
 	// pinSlowTries is how many writes of one block in a row may run past
-	// the write budget before the block is given up on.
+	// the write budget before the block is given up on (sooner once its
+	// queue budget is spent).
 	pinSlowTries = 3
 	// pinProbeWait is how long a pinned write waits for a read probing
 	// the node to answer before it looks again.
@@ -74,7 +84,10 @@ type pinGate struct {
 	bg     int // background pins among active
 	stored int // stored since the limit last moved
 	cutAt  time.Time
-	wake   chan struct{} // closed when a slot frees or the limit moves
+	// busyUntil is when the node's last busy answer (a Retry-After, or a
+	// write past the write budget) said to ask again.
+	busyUntil time.Time
+	wake      chan struct{} // closed when a slot frees or the limit moves
 }
 
 func newPinGate(maxWidth int) *pinGate {
@@ -95,8 +108,19 @@ func pinBackground(ctx context.Context) bool {
 	return bg
 }
 
-func (g *pinGate) acquire(ctx context.Context) error {
+// errPinQueue: a pinned write found no slot within its queue budget, or
+// the node said it is busy until past that budget.
+var errPinQueue = fmt.Errorf("%w: no pin slot within the queue budget", errFillSuppressed)
+
+// acquire takes a slot, waiting for one until deadline (zero: no bound).
+func (g *pinGate) acquire(ctx context.Context, deadline time.Time) error {
 	bg := pinBackground(ctx)
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		expired = t.C
+	}
 	for {
 		g.mu.Lock()
 		if g.active < g.limit && (!bg || g.bg < max(g.limit/2, 1)) {
@@ -107,10 +131,18 @@ func (g *pinGate) acquire(ctx context.Context) error {
 			g.mu.Unlock()
 			return nil
 		}
+		// The node is busy until past this write's budget: no slot can
+		// store the block sooner than S3 would.
+		shed := !deadline.IsZero() && g.busyUntil.After(deadline)
 		w := g.wake
 		g.mu.Unlock()
+		if shed {
+			return errPinQueue
+		}
 		select {
 		case <-w:
+		case <-expired:
+			return errPinQueue
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -125,7 +157,9 @@ const (
 	pinOther
 )
 
-func (g *pinGate) release(bg bool, now time.Time, o pinOutcome) {
+// release frees a slot. busyFor is, for a busy answer, how long the node
+// said to wait.
+func (g *pinGate) release(bg bool, now time.Time, o pinOutcome, busyFor time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.active--
@@ -139,6 +173,9 @@ func (g *pinGate) release(bg bool, now time.Time, o pinOutcome) {
 			g.stored = 0
 		}
 	case pinBusy:
+		if until := now.Add(busyFor); until.After(g.busyUntil) {
+			g.busyUntil = until
+		}
 		if g.cutAt.IsZero() || now.Sub(g.cutAt) >= time.Second {
 			g.limit = max(g.limit/2, min(pinGateMin, g.max))
 			g.cutAt = now
@@ -186,7 +223,8 @@ func (e *endpointState) pinWait(now time.Time) (wait time.Duration, down bool) {
 
 // PutPinned is PutProducer for a volume block acknowledged before its S3
 // copy exists: the node keeps it from eviction until until (or Unpin). It
-// returns the node written to. A busy node is waited out (see above).
+// returns the node written to. A busy node is waited out, within
+// pinQueueBudget (see above).
 func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, until time.Time) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -216,16 +254,20 @@ func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, unti
 }
 
 func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRequest) error {
-	deadline := time.Now().Add(pinBusyBudget)
+	// waited is the time spent not sending, against pinQueueBudget; the
+	// writes themselves run under the fill timeout, apart from it. A slow
+	// write is asked again only within the budget from the start.
+	start, waited := time.Now(), time.Duration(0)
 	// pause waits d, or returns last when that passes the budget.
 	pause := func(d time.Duration, last error) error {
-		if time.Now().Add(d).After(deadline) {
+		if waited+d > pinQueueBudget {
 			return last
 		}
 		t := time.NewTimer(d)
 		defer t.Stop()
 		select {
 		case <-t.C:
+			waited += d
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
@@ -251,23 +293,30 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 			}
 			continue
 		}
-		if err := ep.pins.acquire(ctx); err != nil {
+		t0 := time.Now()
+		err := ep.pins.acquire(ctx, t0.Add(pinQueueBudget-waited))
+		waited += time.Since(t0)
+		if err != nil {
+			if errors.Is(err, errPinQueue) {
+				c.metrics.pinWaits.Add(1)
+				return fmt.Errorf("%w (node %s)", err, ep.base.Host)
+			}
 			return err
 		}
 		actx, cancel := context.WithTimeout(ctx, c.fillTimeout)
-		err := c.send(ctx, actx, ep, fill)
+		err = c.send(ctx, actx, ep, fill)
 		cancel()
 		var busy *busyError
 		switch {
 		case err == nil:
-			ep.pins.release(bg, time.Now(), pinStored)
+			ep.pins.release(bg, time.Now(), pinStored, 0)
 			ep.fillSuccess()
 			return nil
 		case ctx.Err() != nil:
-			ep.pins.release(bg, time.Now(), pinOther)
+			ep.pins.release(bg, time.Now(), pinOther, 0)
 			return ctx.Err()
 		case errors.As(err, &busy):
-			ep.pins.release(bg, time.Now(), pinBusy)
+			ep.pins.release(bg, time.Now(), pinBusy, busy.retryAfter)
 			c.metrics.pinWaits.Add(1)
 			last = err
 			if err := pause(c.window(busy.retryAfter), err); err != nil {
@@ -278,17 +327,17 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 			// node's own window, if three in a row opened one, is waited
 			// out above). A node that answers none of pinSlowTries is not
 			// busy but gone: the block goes to S3 before the ack.
-			ep.pins.release(bg, time.Now(), pinBusy)
+			ep.pins.release(bg, time.Now(), pinBusy, defaultFillSlowOpenFor)
 			c.metrics.pinWaits.Add(1)
 			last = err
-			if slow++; slow >= pinSlowTries || time.Now().After(deadline) {
+			if slow++; slow >= pinSlowTries || time.Since(start) > pinQueueBudget {
 				return err
 			}
 		case errors.Is(err, errPinUnconfirmed):
 			// An older node coalesced the write onto another in flight: by
 			// the next ask that one has landed (204) or failed and this one
 			// stores its own bytes (201). Only a stored block counts.
-			ep.pins.release(bg, time.Now(), pinOther)
+			ep.pins.release(bg, time.Now(), pinOther, 0)
 			if unconfirmed++; unconfirmed >= pinConfirmAttempts {
 				return err
 			}
@@ -296,7 +345,7 @@ func (c *Client) putPinnedTo(ctx context.Context, ep *endpointState, fill fillRe
 				return err
 			}
 		default:
-			ep.pins.release(bg, time.Now(), pinOther)
+			ep.pins.release(bg, time.Now(), pinOther, 0)
 			return err
 		}
 	}

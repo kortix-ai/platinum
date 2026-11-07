@@ -92,6 +92,9 @@ const TOP_ORGS_TTL_MS = 5 * 60_000;
 const CAPACITY_PLAN_TTL_MS = 60_000;
 const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
+/** profitability.json: fresh for a minute, served stale up to 15 min while it refreshes. */
+const PROFITABILITY_TTL_MS = 60_000;
+const PROFITABILITY_STALE_MS = 15 * 60_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -1255,243 +1258,250 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and finance questions belong on a pre-aggregated rollup, not on the raw
     // event table on a request path. (prod incident 2026-08-08)
     const hours = Math.max(1, Math.min(24 * 7, parseInt(c.req.query('hours') ?? '24') || 24));
-    // pricing model (µ$ units, same as pricing.*)
-    const cur = { cpu: cfgNumber(K.CPU_PRICE), ram: cfgNumber(K.RAM_PRICE), storage: cfgNumber(K.STORAGE_PRICE) };
-    const cref: any = cfgJson(K.COMPETITOR_REF) ?? {};
-    const comp = {
-      cpu: Number(cref.cpu_second_micros) || 0,
-      ram: Number(cref.ram_gib_second_micros) || 0,
-      storage: Number(cref.storage_gb_hour_micros) || 0,
-    };
-    const factor = cfgNumber(K.PLATINUM_FACTOR);
-    const target = { cpu: comp.cpu * factor, ram: comp.ram * factor, storage: comp.storage * factor };
-    const fallbackHostUsd = cfgNumber(K.INFRA_COST_HOST_HR);
-    // infra cost + capacity (live hosts). Priced hosts use their real $/h; unpriced
-    // ones fall back to pricing.infra_cost_per_host_hour_usd so the P&L is never $0.
-    const [cap] = (await db.execute(sql`
-      SELECT COUNT(*)::int AS hosts,
-             COUNT(*) FILTER (WHERE price_per_hour_cents > 0)::int AS hosts_priced,
-             COUNT(*) FILTER (WHERE COALESCE(price_per_hour_cents,0) = 0)::int AS hosts_unpriced,
-             COALESCE(SUM(cpu_total),0)::bigint AS cpu_total,
-             COALESCE(SUM(ram_total_mb),0)::bigint AS ram_total_mb,
-             -- RAM offered to new placement, each host at its own pool's ratio
-             -- (overcommit.ram_alloc_ratio_by_pool, else the global).
-             COALESCE(SUM(ram_total_mb * ${ramAllocRatioSql()}),0)::float8 AS ram_sellable_mb,
-             COALESCE(SUM(disk_total_gb),0)::bigint AS disk_total_gb,
-             COALESCE(SUM(price_per_hour_cents),0)::bigint AS priced_cents_hr
-        FROM hosts WHERE state NOT IN ('lost','gone')
-    `)) as any[];
-    const burnUsdHr = Number(cap.priced_cents_hr) / 100 + Number(cap.hosts_unpriced) * fallbackHostUsd;
-    const capCpu = Number(cap.cpu_total);
-    const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at NOMINAL capacity (see shape model below)
-    // ── BINDING-CONSTRAINT / STRANDED-CAPACITY model ────────────────────────
-    // costPerVcpuHr divides burn by every vCPU we own, which silently assumes all
-    // of them are sellable. Real traffic says otherwise: a host runs out of the
-    // resource its WORKLOAD is hungriest for, and everything else on the box is
-    // paid for but unsellable.
-    //
-    // Measured on prod 2026-07-29: demand is ~2048 MB per vCPU (989 sandboxes at
-    // 2c/4096m, 131 at 6c/12288m) while a host supplies 1610 MB per vCPU — and
-    // only 0.8 of that is offered for new placement. RAM therefore exhausts while
-    // CPU sits at ~24-30%, which is exactly what the 71 no_capacity rejections in
-    // 24h were: refusals on a fleet with most of its CPU idle.
-    //
-    // So the honest unit cost divides burn by the vCPU we can actually SELL. Both
-    // numbers are reported — nominal for continuity, effective for decisions —
-    // because the gap between them is the whole point: it is the fraction of the
-    // machine the current host shape wastes on this workload.
-    // The fleet's EFFECTIVE ratio: sellable RAM over raw RAM, so a dedicated pool
-    // with its own ratio (overcommit.ram_alloc_ratio_by_pool) is weighted in by
-    // its size. With no per-pool entries this is exactly overcommit.ram_alloc_ratio.
-    const ramRatio = Number(cap.ram_total_mb ?? 0) > 0
-      ? Number(cap.ram_sellable_mb) / Number(cap.ram_total_mb)
-      : cfgNumber(K.RAM_ALLOC_RATIO);
-    const [dem] = (await db.execute(sql`
-      SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
-             COUNT(*)::int AS n
-        FROM ${sandboxes}
-       WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
-    `)) as any[];
-    const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
-    const capRamMb = Number(cap.ram_total_mb ?? 0);
-    // What one vCPU can actually be paired with, after the placement reserve.
-    const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
-    // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
-    // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
-    // claim) rather than dividing by zero and inventing a number.
-    const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
-      ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
-    const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
-    const capacityShape = {
-      demand_mb_per_vcpu: demandMbPerVcpu,
-      demand_sample_n: Number(dem?.n ?? 0),
-      supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
-      supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
-      ram_alloc_ratio: ramRatio,
-      binding_resource: bindingResource,
-      sellable_cpu_frac: sellableCpuFrac,
-      stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
-      stranded_vcpu: capCpu * (1 - sellableCpuFrac),
-      // The burn attributable to CPU we can never sell at this workload mix.
-      stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
-      cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
-    };
-    // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
-    // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
-    // internal (bauth_organization.metadata.internal) plus the warm pool are
-    // pulled OUT of revenue and reported separately as "internal spend" — their
-    // usage is real infra load but not billable income (e.g. Kortix's own orgs),
-    // so counting it as revenue would overstate the P&L.
-    const internalRows = (await db.execute(sql`
-      SELECT id, name FROM bauth_organization
-       WHERE COALESCE((metadata->>'internal')::boolean, false) = true
-    `)) as any[];
-    const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
-      SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
-    // usageWindow(...)/usageSeries(...), not billing_events. Every reader of
-    // metered usage goes through one of usageSource.ts's three builders (see
-    // that file's header): the raw rows plus the request receipts captured with
-    // the raw-row sink off. Reading the table directly is how this panel came to
-    // be the only surface that could not see request revenue at all — requests
-    // were metered, priced, charged and shown on the customer's dashboard, and
-    // reported here as nothing.
-    const toMs = Date.now();
-    const fromMs = toMs - hours * 3600_000;
-    const usageQ = (pred: any) => sql`
-      SELECT
-        COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
-        COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
-                          WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-        -- Requests are priced per request, not per unit-second, so they cannot be
-        -- recomputed from a quantity and a current rate the way cpu/ram/storage
-        -- are. The µ$ the receipt froze is the only honest figure, and it is
-        -- summed here rather than modelled.
-        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-        -- Egress, template builds and user snapshots: likewise summed at the
-        -- price each settlement stamped, never modelled.
-        COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
-      FROM ${usageWindow(fromMs)} usage_events
-      WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${pred}`;
-    const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
-    const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
-    const useOf = (r: any) => ({
-      cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
-      requests: Number(r.requests ?? 0),
-      // Already in µ$ at the price each receipt froze — never re-priced.
-      requestMicros: Number(r.request_micros ?? 0),
-      meterMicros: Number(r.meter_micros ?? 0),
-    });
-    type Usage = ReturnType<typeof useOf>;
-    const extUse = useOf(u), intUse = useOf(uin);
-    const cpuS = extUse.cpu, ramGibS = extUse.ram, storGibS = extUse.storage;
-    // cost = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
-    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6. Request revenue is
-    // added at its frozen price, so a what-if against competitor/target rates
-    // moves the three unit-priced resources and leaves requests where they are —
-    // which is honest: this panel has no request price to model against.
-    const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros + us.meterMicros) / 1e6;
-    const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
-    const internalSpendUsd = costOf(intUse, cur);
-    // per-internal-org spend at current rates, for the finance panel breakdown.
-    const intByOrg = (await db.execute(sql`
-      SELECT org_id,
-             COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
-             COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
-                               WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-             COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
+    // The panel polls this and a reload starts it again, so without this every
+    // load ran the whole aggregate, on request connections. Prod 2026-11-07 12:04-12:08:
+    // one open panel, 7 overlapping loads of 53-128 s, 4 ended 503 at the statement
+    // timeout, 17 reads hedged, and the billing sampler's own read timed out.
+    return c.json(await cachedAnalytics(`admin:profitability:${hours}`, PROFITABILITY_TTL_MS, async () => {
+      const read = adminReadDb();
+      // pricing model (µ$ units, same as pricing.*)
+      const cur = { cpu: cfgNumber(K.CPU_PRICE), ram: cfgNumber(K.RAM_PRICE), storage: cfgNumber(K.STORAGE_PRICE) };
+      const cref: any = cfgJson(K.COMPETITOR_REF) ?? {};
+      const comp = {
+        cpu: Number(cref.cpu_second_micros) || 0,
+        ram: Number(cref.ram_gib_second_micros) || 0,
+        storage: Number(cref.storage_gb_hour_micros) || 0,
+      };
+      const factor = cfgNumber(K.PLATINUM_FACTOR);
+      const target = { cpu: comp.cpu * factor, ram: comp.ram * factor, storage: comp.storage * factor };
+      const fallbackHostUsd = cfgNumber(K.INFRA_COST_HOST_HR);
+      // infra cost + capacity (live hosts). Priced hosts use their real $/h; unpriced
+      // ones fall back to pricing.infra_cost_per_host_hour_usd so the P&L is never $0.
+      const [cap] = (await read.execute(sql`
+        SELECT COUNT(*)::int AS hosts,
+               COUNT(*) FILTER (WHERE price_per_hour_cents > 0)::int AS hosts_priced,
+               COUNT(*) FILTER (WHERE COALESCE(price_per_hour_cents,0) = 0)::int AS hosts_unpriced,
+               COALESCE(SUM(cpu_total),0)::bigint AS cpu_total,
+               COALESCE(SUM(ram_total_mb),0)::bigint AS ram_total_mb,
+               -- RAM offered to new placement, each host at its own pool's ratio
+               -- (overcommit.ram_alloc_ratio_by_pool, else the global).
+               COALESCE(SUM(ram_total_mb * ${ramAllocRatioSql()}),0)::float8 AS ram_sellable_mb,
+               COALESCE(SUM(disk_total_gb),0)::bigint AS disk_total_gb,
+               COALESCE(SUM(price_per_hour_cents),0)::bigint AS priced_cents_hr
+          FROM hosts WHERE state NOT IN ('lost','gone')
+      `)) as any[];
+      const burnUsdHr = Number(cap.priced_cents_hr) / 100 + Number(cap.hosts_unpriced) * fallbackHostUsd;
+      const capCpu = Number(cap.cpu_total);
+      const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at NOMINAL capacity (see shape model below)
+      // ── BINDING-CONSTRAINT / STRANDED-CAPACITY model ────────────────────────
+      // costPerVcpuHr divides burn by every vCPU we own, which silently assumes all
+      // of them are sellable. Real traffic says otherwise: a host runs out of the
+      // resource its WORKLOAD is hungriest for, and everything else on the box is
+      // paid for but unsellable.
+      //
+      // Measured on prod 2026-07-29: demand is ~2048 MB per vCPU (989 sandboxes at
+      // 2c/4096m, 131 at 6c/12288m) while a host supplies 1610 MB per vCPU — and
+      // only 0.8 of that is offered for new placement. RAM therefore exhausts while
+      // CPU sits at ~24-30%, which is exactly what the 71 no_capacity rejections in
+      // 24h were: refusals on a fleet with most of its CPU idle.
+      //
+      // So the honest unit cost divides burn by the vCPU we can actually SELL. Both
+      // numbers are reported — nominal for continuity, effective for decisions —
+      // because the gap between them is the whole point: it is the fraction of the
+      // machine the current host shape wastes on this workload.
+      // The fleet's EFFECTIVE ratio: sellable RAM over raw RAM, so a dedicated pool
+      // with its own ratio (overcommit.ram_alloc_ratio_by_pool) is weighted in by
+      // its size. With no per-pool entries this is exactly overcommit.ram_alloc_ratio.
+      const ramRatio = Number(cap.ram_total_mb ?? 0) > 0
+        ? Number(cap.ram_sellable_mb) / Number(cap.ram_total_mb)
+        : cfgNumber(K.RAM_ALLOC_RATIO);
+      const [dem] = (await read.execute(sql`
+        SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
+               COUNT(*)::int AS n
+          FROM ${sandboxes}
+         WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
+      `)) as any[];
+      const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
+      const capRamMb = Number(cap.ram_total_mb ?? 0);
+      // What one vCPU can actually be paired with, after the placement reserve.
+      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
+      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
+      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
+      // claim) rather than dividing by zero and inventing a number.
+      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
+        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
+      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
+      const capacityShape = {
+        demand_mb_per_vcpu: demandMbPerVcpu,
+        demand_sample_n: Number(dem?.n ?? 0),
+        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
+        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
+        ram_alloc_ratio: ramRatio,
+        binding_resource: bindingResource,
+        sellable_cpu_frac: sellableCpuFrac,
+        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
+        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
+        // The burn attributable to CPU we can never sell at this workload mix.
+        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
+        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
+      };
+      // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
+      // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
+      // internal (bauth_organization.metadata.internal) plus the warm pool are
+      // pulled OUT of revenue and reported separately as "internal spend" — their
+      // usage is real infra load but not billable income (e.g. Kortix's own orgs),
+      // so counting it as revenue would overstate the P&L.
+      const internalRows = (await read.execute(sql`
+        SELECT id, name FROM bauth_organization
+         WHERE COALESCE((metadata->>'internal')::boolean, false) = true
+      `)) as any[];
+      const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
+        SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
+      // usageWindow(...)/usageSeries(...), not billing_events. Every reader of
+      // metered usage goes through one of usageSource.ts's three builders (see
+      // that file's header): the raw rows plus the request receipts captured with
+      // the raw-row sink off. Reading the table directly is how this panel came to
+      // be the only surface that could not see request revenue at all — requests
+      // were metered, priced, charged and shown on the customer's dashboard, and
+      // reported here as nothing.
+      const toMs = Date.now();
+      const fromMs = toMs - hours * 3600_000;
+      const usageQ = (pred: any) => sql`
+        SELECT
+          COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
+          COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
+                            WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
+          COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
+          COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+          -- Requests are priced per request, not per unit-second, so they cannot be
+          -- recomputed from a quantity and a current rate the way cpu/ram/storage
+          -- are. The µ$ the receipt froze is the only honest figure, and it is
+          -- summed here rather than modelled.
+          COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
+          -- Egress, template builds and user snapshots: likewise summed at the
+          -- price each settlement stamped, never modelled.
+          COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
         FROM ${usageWindow(fromMs)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${internalPred}
-       GROUP BY org_id
-    `)) as any[];
-    const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
-    intName.set('org_pool_warm_internal', 'warm pool');
-    const internalOrgs = intByOrg
-      .map((r: any) => ({ org_id: r.org_id, name: intName.get(r.org_id) ?? null, spend_usd: costOf(useOf(r), cur) }))
-      .sort((a, b) => b.spend_usd - a.spend_usd);
-    const infraCost = burnUsdHr * hours;   // approx: current fleet burn × window
-    // Inference revenue is already in revenue (meterMicros, external orgs); its
-    // cost is what the upstreams charged us, per request (inference_requests),
-    // over the same window and the same external orgs.
-    const inference = await inferencePnl(fromMs);
-    const pnl = (rev: number) => {
-      const cost = infraCost + inference.upstream_cost_usd;
-      return { revenue_usd: rev, infra_cost_usd: infraCost, inference_upstream_cost_usd: inference.upstream_cost_usd,
-        cost_usd: cost, profit_usd: rev - cost, margin_pct: rev > 0 ? ((rev - cost) / rev) * 100 : 0 };
-    };
-    const perHr = (p: { cpu: number; ram: number; storage: number }) => ({ cpu: (p.cpu * 3600) / 1e6, ram: (p.ram * 3600) / 1e6, storage: p.storage / 1e6 });
-    // per-bucket revenue for the chart (historical, cluster-wide, using the price
-    // frozen on each event) + the live per-host cost list for the inline editor.
-    const bucket = hours <= 48 ? 'hour' : 'day';
-    const seriesRows = (await db.execute(sql`
-      SELECT date_trunc(${bucket}, ts) AS bucket,
-             SUM(${usageMicros()})/1e6 AS revenue_usd
-        FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
-       GROUP BY 1 ORDER BY 1
-    `)) as any[];
-    const hostRows = (await db.execute(sql`
-      SELECT id, provider, provider_sku, provider_region, state, cpu_total, ram_total_mb, disk_total_gb,
-             COALESCE(price_per_hour_cents,0)::int AS price_per_hour_cents,
-             COALESCE(lifetime_cost_cents,0)::int AS lifetime_cost_cents
-        FROM hosts WHERE state NOT IN ('lost','gone') ORDER BY price_per_hour_cents DESC NULLS LAST, id
-    `)) as any[];
-    return c.json({
-      generated_at: new Date().toISOString(),
-      window_hours: hours,
-      pricing: {
-        micros: { competitor: comp, current: cur, target },
-        usd_per_hour: { competitor: perHr(comp), current: perHr(cur), target: perHr(target) },
-        factor,
-        pct_of_competitor: {
-          cpu: comp.cpu ? (cur.cpu / comp.cpu) * 100 : 0,
-          ram: comp.ram ? (cur.ram / comp.ram) * 100 : 0,
-          storage: comp.storage ? (cur.storage / comp.storage) * 100 : 0,
+        WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${pred}`;
+      const [u]   = (await read.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
+      const [uin] = (await read.execute(usageQ(internalPred))) as any[];               // internal → spend
+      const useOf = (r: any) => ({
+        cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
+        requests: Number(r.requests ?? 0),
+        // Already in µ$ at the price each receipt froze — never re-priced.
+        requestMicros: Number(r.request_micros ?? 0),
+        meterMicros: Number(r.meter_micros ?? 0),
+      });
+      type Usage = ReturnType<typeof useOf>;
+      const extUse = useOf(u), intUse = useOf(uin);
+      const cpuS = extUse.cpu, ramGibS = extUse.ram, storGibS = extUse.storage;
+      // cost = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
+      // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6. Request revenue is
+      // added at its frozen price, so a what-if against competitor/target rates
+      // moves the three unit-priced resources and leaves requests where they are —
+      // which is honest: this panel has no request price to model against.
+      const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
+        (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros + us.meterMicros) / 1e6;
+      const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
+      const internalSpendUsd = costOf(intUse, cur);
+      // per-internal-org spend at current rates, for the finance panel breakdown.
+      const intByOrg = (await read.execute(sql`
+        SELECT org_id,
+               COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
+               COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
+                                 WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
+               COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
+               COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+               COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
+               COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
+          FROM ${usageWindow(fromMs)} usage_events
+         WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${internalPred}
+         GROUP BY org_id
+      `)) as any[];
+      const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
+      intName.set('org_pool_warm_internal', 'warm pool');
+      const internalOrgs = intByOrg
+        .map((r: any) => ({ org_id: r.org_id, name: intName.get(r.org_id) ?? null, spend_usd: costOf(useOf(r), cur) }))
+        .sort((a, b) => b.spend_usd - a.spend_usd);
+      const infraCost = burnUsdHr * hours;   // approx: current fleet burn × window
+      // Inference revenue is already in revenue (meterMicros, external orgs); its
+      // cost is what the upstreams charged us, per request (inference_requests),
+      // over the same window and the same external orgs.
+      const inference = await inferencePnl(fromMs);
+      const pnl = (rev: number) => {
+        const cost = infraCost + inference.upstream_cost_usd;
+        return { revenue_usd: rev, infra_cost_usd: infraCost, inference_upstream_cost_usd: inference.upstream_cost_usd,
+          cost_usd: cost, profit_usd: rev - cost, margin_pct: rev > 0 ? ((rev - cost) / rev) * 100 : 0 };
+      };
+      const perHr = (p: { cpu: number; ram: number; storage: number }) => ({ cpu: (p.cpu * 3600) / 1e6, ram: (p.ram * 3600) / 1e6, storage: p.storage / 1e6 });
+      // per-bucket revenue for the chart (historical, cluster-wide, using the price
+      // frozen on each event) + the live per-host cost list for the inline editor.
+      const bucket = hours <= 48 ? 'hour' : 'day';
+      const seriesRows = (await read.execute(sql`
+        SELECT date_trunc(${bucket}, ts) AS bucket,
+               SUM(${usageMicros()})/1e6 AS revenue_usd
+          FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
+         WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
+         GROUP BY 1 ORDER BY 1
+      `)) as any[];
+      const hostRows = (await read.execute(sql`
+        SELECT id, provider, provider_sku, provider_region, state, cpu_total, ram_total_mb, disk_total_gb,
+               COALESCE(price_per_hour_cents,0)::int AS price_per_hour_cents,
+               COALESCE(lifetime_cost_cents,0)::int AS lifetime_cost_cents
+          FROM hosts WHERE state NOT IN ('lost','gone') ORDER BY price_per_hour_cents DESC NULLS LAST, id
+      `)) as any[];
+      return {
+        generated_at: new Date().toISOString(),
+        window_hours: hours,
+        pricing: {
+          micros: { competitor: comp, current: cur, target },
+          usd_per_hour: { competitor: perHr(comp), current: perHr(cur), target: perHr(target) },
+          factor,
+          pct_of_competitor: {
+            cpu: comp.cpu ? (cur.cpu / comp.cpu) * 100 : 0,
+            ram: comp.ram ? (cur.ram / comp.ram) * 100 : 0,
+            storage: comp.storage ? (cur.storage / comp.storage) * 100 : 0,
+          },
         },
-      },
-      cost: {
-        hosts: Number(cap.hosts), hosts_priced: Number(cap.hosts_priced), hosts_unpriced: Number(cap.hosts_unpriced),
-        fallback_host_usd_per_hour: fallbackHostUsd,
-        burn_usd_per_hour: burnUsdHr, burn_usd_per_day: burnUsdHr * 24, burn_usd_per_month: burnUsdHr * 730,
-        capacity: { vcpu: capCpu, ram_gib: Number(cap.ram_total_mb) / 1024, disk_gb: Number(cap.disk_total_gb) },
-        cost_per_vcpu_hour_usd: costPerVcpuHr,
-        // What the fleet can actually SELL, vs what it owns. See the
-        // binding-constraint model above — this is the number that explains
-        // capacity rejections on a fleet whose CPU looks idle.
-        capacity_shape: capacityShape,
-      },
-      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
-               requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
-      // Inference on its own: metered revenue vs upstream cost, external orgs.
-      inference,
-      internal: {
-        spend_usd: internalSpendUsd,
-        inference_upstream_cost_usd: inference.internal_upstream_cost_usd,
-        org_count: internalRows.length,
-        orgs: internalOrgs,
-      },
-      pnl: {
-        current: pnl(revUsd(cur)),
-        target: pnl(revUsd(target)),
-        competitor_equivalent_revenue_usd: revUsd(comp),
-      },
-      series: {
-        bucket,
-        infra_cost_per_bucket_usd: burnUsdHr * (bucket === 'hour' ? 1 : 24),
-        points: seriesRows.map((r) => ({ bucket: r.bucket, revenue_usd: Number(r.revenue_usd) || 0 })),
-      },
-      hosts: hostRows.map((h) => ({
-        id: h.id, provider: h.provider, sku: h.provider_sku, region: h.provider_region, state: h.state,
-        vcpu: Number(h.cpu_total), ram_gib: Number(h.ram_total_mb) / 1024, disk_gb: Number(h.disk_total_gb),
-        price_per_hour_usd: Number(h.price_per_hour_cents) / 100,
-        lifetime_cost_usd: Number(h.lifetime_cost_cents) / 100,
-      })),
-    });
+        cost: {
+          hosts: Number(cap.hosts), hosts_priced: Number(cap.hosts_priced), hosts_unpriced: Number(cap.hosts_unpriced),
+          fallback_host_usd_per_hour: fallbackHostUsd,
+          burn_usd_per_hour: burnUsdHr, burn_usd_per_day: burnUsdHr * 24, burn_usd_per_month: burnUsdHr * 730,
+          capacity: { vcpu: capCpu, ram_gib: Number(cap.ram_total_mb) / 1024, disk_gb: Number(cap.disk_total_gb) },
+          cost_per_vcpu_hour_usd: costPerVcpuHr,
+          // What the fleet can actually SELL, vs what it owns. See the
+          // binding-constraint model above — this is the number that explains
+          // capacity rejections on a fleet whose CPU looks idle.
+          capacity_shape: capacityShape,
+        },
+        usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
+                 requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
+        // Inference on its own: metered revenue vs upstream cost, external orgs.
+        inference,
+        internal: {
+          spend_usd: internalSpendUsd,
+          inference_upstream_cost_usd: inference.internal_upstream_cost_usd,
+          org_count: internalRows.length,
+          orgs: internalOrgs,
+        },
+        pnl: {
+          current: pnl(revUsd(cur)),
+          target: pnl(revUsd(target)),
+          competitor_equivalent_revenue_usd: revUsd(comp),
+        },
+        series: {
+          bucket,
+          infra_cost_per_bucket_usd: burnUsdHr * (bucket === 'hour' ? 1 : 24),
+          points: seriesRows.map((r) => ({ bucket: r.bucket, revenue_usd: Number(r.revenue_usd) || 0 })),
+        },
+        hosts: hostRows.map((h) => ({
+          id: h.id, provider: h.provider, sku: h.provider_sku, region: h.provider_region, state: h.state,
+          vcpu: Number(h.cpu_total), ram_gib: Number(h.ram_total_mb) / 1024, disk_gb: Number(h.disk_total_gb),
+          price_per_hour_usd: Number(h.price_per_hour_cents) / 100,
+          lifetime_cost_usd: Number(h.lifetime_cost_cents) / 100,
+        })),
+      };
+    }, { staleMs: PROFITABILITY_STALE_MS }));
   })
 
   // Capacity PLAN — the demand side next to /capacity.json's supply side: every

@@ -479,7 +479,7 @@ class RetryingQuery extends Promise<any> {
 }
 
 function retryingQuery(make: () => any, what: StatementLabel, text?: () => string,
-  recycle?: (q: any, since: number, unanswered: () => boolean) => void): any {
+  recycle?: (q: any, since: number, unanswered: () => boolean) => void, hedges = true): any {
   const chain: string[] = [];
   const build = () => chain.reduce((q: any, m) => q[m](), make());
   let live: any;
@@ -501,7 +501,7 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
       return retrying(() => { const x = build(); if (mine === 0) first = x; return x; }, what, pure);
     };
     const onStuck = recycle && ((since: number, unanswered: () => boolean) => recycle(first, since, unanswered));
-    (pure ? hedged(attempt, what, pure, onStuck) : attempt()).then(resolve, reject);
+    (pure && hedges ? hedged(attempt, what, pure, onStuck) : attempt()).then(resolve, reject);
   };
   for (const m of REPLAYABLE) q[m] = () => (chain.push(m), q);
   for (const m of STREAMING) q[m] = (...a: any[]) => (live ??= build())[m](...a);
@@ -565,7 +565,8 @@ function watchFirstStatement(tx: any, onReadOnly: () => void): any {
  * existing db/retry.ts withRetry() for 40001/40P01, and no transaction body here
  * does that today.
  */
-export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
+export function withReadOnlyRetry<T extends Sql<any>>(client: T, opts: { hedge?: boolean } = {}): T {
+  const hedges = opts.hedge !== false;
   const recycle = (q: any, since: number, unanswered: () => boolean) => { void recycleSilent(client, q, since, unanswered); };
   return new Proxy(client, {
     // sql`...` — tagged template only. sql('ident') and sql({...}) build
@@ -582,12 +583,13 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
         () => brief((strings as any).raw.join('?')),
         () => (strings as any).raw.join(' '),
         recycle,
+        hedges,
       );
     },
     get(target, prop, recv) {
       if (prop === 'unsafe') {
         return (...args: any[]) =>
-          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')), () => String(args[0] ?? ''), recycle);
+          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')), () => String(args[0] ?? ''), recycle, hedges);
       }
       if (prop === 'begin') {
         return (...args: any[]) => {

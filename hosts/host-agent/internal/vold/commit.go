@@ -2244,17 +2244,20 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// under the same unsaved bounds as a format 2 commit behind its ack
 		// (the data disk's free space included), or a long S3 outage fills
 		// the disk every mount of the host writes to. What does not fit is
-		// stored before the ack. Reserved until trackFastAck (deferred
-		// below, so it runs first) counts the blocks, or the try gave up.
-		room, unreserve := m.behindReserve(len(dirty))
-		defer unreserve()
-		fa.limited = true
-		fa.room.Store(int64(room))
-		if room < len(dirty) {
-			mountMax, hostMax := m.d.behindBounds()
-			log.Printf("[vold] %s commit %s: %d of %d dirty blocks may be fast-acked (unsaved: mount %d of %d MiB, host %d of %d MiB); the rest are stored before the ack",
-				m.key(), e.commitID, room, len(dirty), (m.behind.bytes.Load()+m.faUnsaved.Load())>>20, mountMax>>20, m.d.behindUsed()>>20, hostMax>>20)
-		}
+		// stored before the ack. Each block takes its room as it is asked
+		// to pin (none for a reused or duplicate block) and gives it back
+		// if it goes to S3 instead; the pinned ones' is held until
+		// trackFastAck (deferred below, so it runs first) counts them, or
+		// the try gave up.
+		fa.m = m
+		defer fa.releaseRoom()
+		defer func() {
+			if n := fa.noRoom.Load(); n > 0 {
+				mountMax, hostMax := m.d.behindBounds()
+				log.Printf("[vold] %s commit %s: %d blocks found no room to be fast-acked (unsaved: mount %d of %d MiB, host %d of %d MiB); they were stored before the ack",
+					m.key(), e.commitID, n, (m.behind.bytes.Load()+m.faUnsaved.Load())>>20, mountMax>>20, m.d.behindUsed()>>20, hostMax>>20)
+			}
+		}()
 	}
 	indexSha := st.BaseRef.IndexSha
 	var logical, files int64
@@ -3373,13 +3376,18 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 			return false, fmt.Errorf("block %d changed while frozen", blk)
 		}
 	}
-	if fastAck && fa != nil && fa.admit() {
+	if fastAck && fa != nil && fa.giveUp(fa.refused.Load()) {
+		// The wave gave up on L1 and the L2: S3 at once, at full width.
+		fa.refuse(errBehindGaveUp)
+	} else if fastAck && fa != nil && fa.admit() {
+		t0 := time.Now()
 		node, err := m.d.fastAckBlock(ctx, org, h, buf)
 		if err == nil {
-			fa.add(h, node)
+			fa.done(h, node, time.Since(t0), nil)
 			return true, nil
 		}
-		fa.refuse(err)
+		fa.unadmit()
+		fa.done(h, "", 0, err)
 	} else if m.st.Policy.L2 {
 		m.d.l2.fill(org, h, buf) // fill-on-commit, queued; never waited for
 	}
