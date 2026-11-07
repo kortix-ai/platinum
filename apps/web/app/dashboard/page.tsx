@@ -9731,7 +9731,8 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   const fresh = out && !negative && !acct.negative_since;
 
   const headline = fired ? 'Sandboxes stopped: out of credits.'
-    : negative ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
+    // Under half a cent rounds to "$0.00 overdrawn", which reads as nonsense.
+    : negative && Math.abs(bal) >= 0.005 ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
     : fresh ? 'Add credits to start.'
     : out ? 'Out of credits.'
     : `Low credits: $${fmtUsd(bal)} left.`;
