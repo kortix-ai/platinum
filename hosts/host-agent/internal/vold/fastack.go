@@ -50,6 +50,25 @@ type fastAckSet struct {
 	// the unsaved bounds admitted (room).
 	limited bool
 	room    atomic.Int64
+	// refused counts the blocks L1 or the L2 would not take (refusedErr
+	// the first reason): stored to S3 before the ack instead.
+	refused    atomic.Int64
+	refusedErr atomic.Pointer[error]
+}
+
+// refuse records one block a tier would not take.
+func (f *fastAckSet) refuse(err error) {
+	f.refused.Add(1)
+	f.refusedErr.CompareAndSwap(nil, &err)
+}
+
+// refusal is the count of refused blocks and the first reason.
+func (f *fastAckSet) refusal() (int64, error) {
+	n := f.refused.Load()
+	if p := f.refusedErr.Load(); p != nil {
+		return n, *p
+	}
+	return n, nil
 }
 
 // admit takes one block's room: false sends the block to S3 before the
@@ -188,14 +207,20 @@ func (d *Daemon) dropMarkerKey(key string) {
 	delete(d.markerKeys, key)
 }
 
+// fastAckL2Budget bounds one block's pinned L2 write, waits included: a
+// busy node is waited out (regionalcache.Client.PutPinned paces and asks
+// again), a node that is down or full fails at once.
+const fastAckL2Budget = 15 * time.Second
+
 // fastAckBlock stores one block durably on L1 and on the L2 at the same
-// time. ok=false leaves nothing pinned: the caller PUTs to S3 instead.
-func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) (string, bool) {
+// time. An error leaves nothing pinned (the caller PUTs to S3 instead) and
+// says which tier refused and why.
+func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) (string, error) {
 	return d.fastAckBlockUntil(ctx, org, sha, raw, time.Now().Add(fastAckPinFor))
 }
 
 // fastAckBlockUntil is fastAckBlock with the L2 pin held until until.
-func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, bool) {
+func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, error) {
 	d.l1.Pin(org, sha)
 	var l1err error
 	var wg sync.WaitGroup
@@ -204,7 +229,7 @@ func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []b
 		defer wg.Done()
 		l1err = d.l1.InsertDurable(org, sha, raw)
 	}()
-	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	lctx, cancel := context.WithTimeout(ctx, fastAckL2Budget)
 	node, l2err := d.l2.putPinnedHold(lctx, org, sha, raw, until)
 	cancel()
 	wg.Wait()
@@ -213,9 +238,12 @@ func (d *Daemon) fastAckBlockUntil(ctx context.Context, org, sha string, raw []b
 		if l2err == nil {
 			go d.releaseL2(org, sha, false, until)
 		}
-		return "", false
+		if l1err != nil {
+			return "", fmt.Errorf("%w: L1: %v", errBehindPin, l1err)
+		}
+		return "", fmt.Errorf("%w: L2: %v", errBehindPin, l2err)
 	}
-	return node, true
+	return node, nil
 }
 
 // recordFastAck makes a commit's fast-acked blocks durable as pending, under

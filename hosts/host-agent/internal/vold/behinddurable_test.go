@@ -203,7 +203,7 @@ func TestFastAckQueuedBlocksKeepTheirL2Pins(t *testing.T) {
 	for i := byte(1); i <= 5; i++ {
 		raw := bytes.Repeat([]byte{i, 40}, BlockSize/2)
 		sha := sum(raw).String()
-		if _, ok := d.fastAckBlockUntil(ctx, "org", sha, raw, time.Now().Add(time.Minute)); !ok {
+		if _, err := d.fastAckBlockUntil(ctx, "org", sha, raw, time.Now().Add(time.Minute)); err != nil {
 			t.Fatal("not fast-acked")
 		}
 		shas = append(shas, sha)
@@ -321,7 +321,7 @@ func TestFastAckPutExtendsTheL2PinWhileItRetries(t *testing.T) {
 	raw := bytes.Repeat([]byte{7}, BlockSize)
 	sha := sum(raw).String()
 	// Pinned on the node for a minute only: the PUT outlasts it.
-	if _, ok := d.fastAckBlockUntil(ctx, "org", sha, raw, time.Now().Add(time.Minute)); !ok {
+	if _, err := d.fastAckBlockUntil(ctx, "org", sha, raw, time.Now().Add(time.Minute)); err != nil {
 		t.Fatal("not fast-acked")
 	}
 	key, err := d.recordFastAck("vc_fa_pin", "org", []string{sha})

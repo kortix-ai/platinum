@@ -319,7 +319,8 @@ type behindPlan struct {
 	done   chan struct{} // closed when the pin wave ended
 	err    error
 	// refused are the blocks L1 or the L2 would not take (refusedErr the
-	// first reason): they are chunk-written before the ack instead.
+	// first reason a tier gave): they are chunk-written before the ack
+	// instead.
 	mu         sync.Mutex
 	refused    map[string]bool
 	refusedErr error
@@ -342,7 +343,7 @@ func (p *behindPlan) refuse(sha string, err error) {
 		p.refused = map[string]bool{}
 	}
 	p.refused[sha] = true
-	if p.refusedErr == nil {
+	if p.refusedErr == nil || (errors.Is(p.refusedErr, errBehindGaveUp) && !errors.Is(err, errBehindGaveUp)) {
 		p.refusedErr = err
 	}
 }
@@ -419,7 +420,7 @@ func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, b
 				return nil
 			}
 			if p.giveUp() {
-				p.refuse(b.Sha, errBehindPin)
+				p.refuse(b.Sha, errBehindGaveUp)
 				return nil
 			}
 			sha, err := ParseSha(b.Sha)
@@ -435,9 +436,9 @@ func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, b
 					return fmt.Errorf("block %d changed while frozen", b.Blk)
 				}
 			}
-			node, ok := m.d.fastAckBlock(ctx, org, b.Sha, buf)
-			if !ok {
-				p.refuse(b.Sha, errBehindPin)
+			node, err := m.d.fastAckBlock(ctx, org, b.Sha, buf)
+			if err != nil {
+				p.refuse(b.Sha, err)
 				return nil
 			}
 			p.fa.add(b.Sha, node)
@@ -447,7 +448,11 @@ func (m *Mount) startBehindPins(ctx context.Context, e *epoch, base *ImageMap, b
 	return p
 }
 
-var errBehindPin = errors.New("vold: L1 or the L2 refused the block")
+var (
+	errBehindPin = errors.New("vold: L1 or the L2 refused the block")
+	// errBehindGaveUp: not asked, once the wave saw more refusals than pins.
+	errBehindGaveUp = fmt.Errorf("%w: the wave gave up after its refusals", errBehindPin)
+)
 
 // release gives back every pin the wave took, after it ended.
 func (p *behindPlan) release(d *Daemon, org string) {

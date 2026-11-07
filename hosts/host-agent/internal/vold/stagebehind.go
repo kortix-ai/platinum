@@ -290,7 +290,8 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		return false, true
 	}
 	now := time.Now()
-	node, ok := m.d.fastAckBlockUntil(ctx, org, key, buf, stageUntil(now))
+	node, err := m.d.fastAckBlockUntil(ctx, org, key, buf, stageUntil(now))
+	ok := err == nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved--

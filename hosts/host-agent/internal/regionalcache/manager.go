@@ -444,6 +444,7 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
 		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		PinWaits:        a.PinWaits + b.PinWaits,
 		FillTimeouts:    a.FillTimeouts + b.FillTimeouts,
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 		RunnerUpHits: a.RunnerUpHits + b.RunnerUpHits, ReadRepairs: a.ReadRepairs + b.ReadRepairs,

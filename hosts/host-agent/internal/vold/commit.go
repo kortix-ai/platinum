@@ -2434,6 +2434,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
 	faSet := fa
+	if n, why := fa.refusal(); n > 0 {
+		log.Printf("[vold] %s commit %s: L1 or the L2 refused %d of %d blocks (%v); they were stored before the ack", m.key(), e.commitID, n, len(dirty), why)
+	}
 	var bjob *behindJob
 	if useBehind {
 		faSet = behind.fa
@@ -3102,10 +3105,12 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 		}
 	}
 	if fastAck && fa != nil && fa.admit() {
-		if node, ok := m.d.fastAckBlock(ctx, org, h, buf); ok {
+		node, err := m.d.fastAckBlock(ctx, org, h, buf)
+		if err == nil {
 			fa.add(h, node)
 			return true, nil
 		}
+		fa.refuse(err)
 	} else if m.st.Policy.L2 {
 		m.d.l2.fill(org, h, buf) // fill-on-commit, queued; never waited for
 	}
