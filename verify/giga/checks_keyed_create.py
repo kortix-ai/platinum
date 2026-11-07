@@ -149,10 +149,7 @@ def keyed_create_named_race(ctx):
     ctx.delete(sid)
 
 
-@check("volume.deep.keyed_create_named_mounted", "volume", cost="heavy")
-def keyed_create_named_mounted(ctx):
-    """A keyed, named create by template name with a sub-path mount sees the folder and replays to
-    the same box."""
+def named_mounted(ctx, field):
     _, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
@@ -161,7 +158,7 @@ def keyed_create_named_mounted(ctx):
             must_put(ctx, made["name"], "/users/42/seed.txt", b"keyed-seed")
             key = key_for("named-mount")
             body = ctx.create_body(template=tpl, name=box_name(),
-                                   volumes={"/data": {"volume": made["id"], "subdir": "/users/42"}})
+                                   volumes={"/data": {"volume": made[field], "subdir": "/users/42"}})
             sid = first(ctx, body, key)
             out, _, _ = ctx.exec(sid, "cat /data/seed.txt")
             if out.strip() != "keyed-seed":
@@ -169,6 +166,20 @@ def keyed_create_named_mounted(ctx):
             same_box(ctx, body, key, sid)
         finally:
             vols.cleanup()
+
+
+@check("volume.deep.keyed_create_named_mounted", "volume", cost="heavy")
+def keyed_create_named_mounted(ctx):
+    """A keyed, named create by template name mounting a volume by id at a sub-path sees the folder
+    and replays to the same box."""
+    named_mounted(ctx, "id")
+
+
+@check("volume.deep.keyed_create_named_mounted_by_name", "volume", cost="heavy")
+def keyed_create_named_mounted_by_name(ctx):
+    """The same with the volume by name: which of the two Kortix sends is not known, and only a
+    mount by id can take the mounted wave's id-only branch."""
+    named_mounted(ctx, "name")
 
 
 @check("volume.deep.keyed_create_mounted", "volume", cost="heavy")
