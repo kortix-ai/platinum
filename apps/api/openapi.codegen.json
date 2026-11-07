@@ -8873,7 +8873,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others get the retryable 503 commit_failed.",
+                  "description": "The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed (with command_id).",
                   "properties": {
                     "command_id": {
                       "type": "string"
@@ -9363,6 +9363,13 @@
                   "mount_id": {
                     "type": "string",
                     "description": "Commit only this mount (default: every read/write mount in a running sandbox)."
+                  },
+                  "command_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Poll the commits a 202 of this volume named instead of starting new ones."
                   }
                 }
               }
@@ -9419,8 +9426,63 @@
               }
             }
           },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "A commit is still running: POST again with these command_ids to keep waiting. Answered only to a request that sends Prefer: respond-async; others are held up to 55 s, then get the retryable 503 commit_failed (with command_ids).",
+                  "properties": {
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "running"
+                      ]
+                    },
+                    "command_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "mount_id": {
+                            "type": "string"
+                          },
+                          "sandbox_id": {
+                            "type": "string"
+                          },
+                          "command_id": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "command_ids"
+                  ]
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
