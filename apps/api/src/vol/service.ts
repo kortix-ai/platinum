@@ -366,12 +366,14 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
-        // source's blocks: recipes, and a format 1 source's whole blocks,
-        // which a format 2 reader takes from blocks/<sha> before any recipe
-        // and the sweep keeps live for a chunked volume (vol/sweep.ts), as it
-        // does for a volume vol/convert.ts flipped. Inheriting the source's
-        // format kept every fork of a format 1 volume, and every fork of
-        // that fork, in format 1.
+        // source's blocks: recipes, or a format 1 source's whole blocks,
+        // which have no recipe. A format 2 read looks for the recipe first
+        // and, finding none, reads blocks/<sha> (volimg/store.go S3Store.Get),
+        // so a cold read of such a block costs one extra request; what the
+        // fork writes from then on is chunked. The sweep keeps a chunked
+        // volume's whole blocks live (vol/sweep.ts). Inheriting the
+        // source's format kept every fork of a format 1 volume, and every
+        // fork of that fork, in format 1.
         forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: assertNewVolumeFormat(NEW_VOLUME_FORMAT), createdBy: author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0,
       }).returning();
