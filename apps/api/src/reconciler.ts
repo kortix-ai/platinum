@@ -149,6 +149,7 @@ async function settleTransition(args: {
   }
 }
 
+const REAP_NEGATIVE_MS = 30_000;
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 // The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
@@ -1171,6 +1172,23 @@ export function startReconciler(): void {
     while (true) {
       try { await cycle(); } catch (e: any) { console.warn(`[reconciler] cycle err: ${e.message}`); }
       await Bun.sleep(CYCLE_MS);
+    }
+  })();
+  // Negative-balance reaper (billing enforcement), on its own clock: the cycle
+  // has some 30 steps before this one that can throw, and one that throws every
+  // time would leave unpaid boxes running. Orgs whose prepaid balance has been
+  // below zero longer than the grace window get their running sandboxes STOPPED —
+  // never deleted: disk is kept, and /start works again the moment the balance
+  // recovers (the spend gate 402s until then). Grace exists because debits land
+  // on the 60s sampler cadence — a box legitimately runs a little past $0 before
+  // its debit posts. Internal orgs, pool VMs, and the builder org are exempt; the
+  // allowlist scopes pilot rollouts. Same stop mechanics as auto-stop (UPDATE →
+  // 'stopping' + sandbox.stop).
+  (async () => {
+    while (true) {
+      try { await reapNegativeBalances(); }
+      catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e?.message ?? e}`); }
+      await Bun.sleep(REAP_NEGATIVE_MS);
     }
   })();
   // The build queue drains on its own clock, not after the whole cycle: in prod
@@ -2364,20 +2382,6 @@ async function cycle(): Promise<void> {
   await reapNeverUsedTemplates();
   await reapSupersededTemplates();
   await enforceAutoDelete();
-
-  // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
-  // balance has been below zero longer than the grace window get their running
-  // sandboxes STOPPED — never deleted: disk is kept, and /start works again
-  // the moment the balance recovers (the spend gate 402s until then). Grace
-  // exists because debits land on the 60s sampler cadence — a box legitimately
-  // runs a little past $0 before its debit posts. Internal orgs, pool VMs, and
-  // the builder org are exempt; the allowlist scopes pilot rollouts. Same
-  // stop mechanics as auto-stop above (UPDATE → 'stopping' + sandbox.stop).
-  // try/catch so a reaper failure (bad allowlist value, missing column on a
-  // drifted env) can never starve the later cycle steps — 3.55 disk-pressure
-  // and step 4 capacity self-heal run every cycle no matter what.
-  try { await reapNegativeBalances(); }
-  catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
 
   // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has
   // elapsed gets its running sandboxes STOPPED, on exactly the same terms as the

@@ -163,7 +163,7 @@ export function renderBalanceEmail(p: BalanceEmailProps): { subject: string; htm
 
   // Reassurance block, exhausted only. Data loss is the fear this defuses.
   const reassure = exhausted
-    ? `<p style="font-family:${MONO};font-size:13px;line-height:1.6;color:${C.faint};margin:0 0 24px;">Stopped sandboxes are never deleted for non-payment: the disk is kept and each one starts again where it left off as soon as the balance is positive.</p>`
+    ? `<p style="font-family:${MONO};font-size:13px;line-height:1.6;color:${C.faint};margin:0 0 24px;">Stopped sandboxes are never deleted for non-payment: the disk is kept. Once the balance is positive, start each one and it carries on from its disk. An auto-delete timer you set on a sandbox still applies.</p>`
     : '';
 
   const bigFigure = usd(p.balanceUsd);
@@ -262,7 +262,7 @@ ${preheader(preview)}
     ? [
         heading, '',
         stripped(body), '',
-        'Stopped sandboxes are never deleted for non-payment: the disk is kept and each one starts again where it left off as soon as the balance is positive.', '',
+        'Stopped sandboxes are never deleted for non-payment: the disk is kept. Once the balance is positive, start each one and it carries on from its disk. An auto-delete timer you set on a sandbox still applies.', '',
         `Add credits: ${p.manageUrl}`,
       ].join('\n')
     : [heading, '', stripped(body), '', `${ctaLabel}: ${p.manageUrl}`].join('\n');
