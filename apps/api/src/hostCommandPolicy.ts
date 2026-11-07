@@ -854,7 +854,7 @@ import { ulid } from 'ulid';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { inOrder, type PipelinedTx } from './db/pipeline';
-import { hostCommands } from './db/schema';
+import { hostCommands, sandboxes } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
@@ -1227,15 +1227,49 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>): { insert: () => Promise<string> } {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean } = {}) {
   const args = argsIn as EnqueueArgs;
-  const row = commandRow(args);
+  if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
+  // Early resident preparation may only READ. A concurrently attached volume
+  // defers the entire build to admission rather than moving scratch or mounts
+  // while capacity/ownership can still refuse this start.
+  const row = commandRow(args, undefined, opts.readOnlyStart);
   row.catch(() => {});
-  return { insert: async () => insertCommand(args, await row) };
+  const ready = async () => (await row) ?? (await commandRow(args));
+  return {
+    insert: async () => insertCommand(args, (await ready())!),
+    insertStartIfClaim: async (claimWhere: SQL): Promise<boolean> => {
+      if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
+      const command = (await ready())!;
+      // The final claim and its command are ONE autocommitted statement. A
+      // stale token or tombstone produces no command; an INSERT failure also
+      // rolls back the claim refresh. No retry and no wake before durability.
+      const rows = await db.execute(sql`
+        WITH claimed AS (
+          UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
+           WHERE id = ${args.sandboxId} AND ${claimWhere}
+          RETURNING id
+        )
+        INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+        SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
+               ${JSON.stringify(command.payload)}::jsonb, ${command.status},
+               ${command.visibilityTimeoutS}, ${command.maxAttempts}
+          FROM claimed c
+        RETURNING id
+      `) as Array<{ id: string }>;
+      if (!rows.length) return false;
+      wakeHost(args.hostId);
+      return true;
+    },
+  };
 }
 
+type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
+
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
-async function commandRow(args: EnqueueArgs, tx?: any) {
+async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1257,6 +1291,7 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   const replayP = withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
+  if (readOnlyStart && replay.volMounts) return null;
   args.phase?.('enq_replay', performance.now() - t0);
   // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
   // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
@@ -1325,7 +1360,7 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   };
 }
 
-async function insertCommand(args: EnqueueArgs, command: Awaited<ReturnType<typeof commandRow>>, tx?: any): Promise<string> {
+async function insertCommand(args: EnqueueArgs, command: CommandRow, tx?: any): Promise<string> {
   const dbOrTx = tx ?? db;
   const id = command.id;
 

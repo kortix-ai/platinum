@@ -7922,6 +7922,62 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     timing.mark('reads');
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
+    const prepareStart = (row: typeof taken, readOnlyStart = false) => {
+      const startRefsFresh = snapRefsFreshForCurrentStop(row);
+      if (hasCompleteImmutableResumeRefs(row) && !startRefsFresh) {
+        console.log(`[start] ${id}: withholding snap refs (generation ${row.snapRefsGeneration} uploaded before the current stop)`);
+      }
+      const startSnapRefs = hasCompleteImmutableResumeRefs(row) && startRefsFresh ? {
+        rootfsManifestKey: row.snapRefsRootfsKey,
+        rootfsSizeBytes:   row.snapRefsRootfsSize ?? 0,
+        memManifestKey:    row.snapRefsMemKey,
+        memSizeBytes:      row.snapRefsMemSize ?? 0,
+        sidecarS3Key:      row.snapRefsSidecarKey ?? '',
+        sidecarSizeBytes:  row.snapRefsSidecarSize ?? 0,
+        s3Bucket:          row.snapRefsBucket ?? '',
+        descriptorKey:     row.snapRefsDescriptorKey ?? '',
+        descriptorETag:    row.snapRefsDescriptorEtag ?? '',
+        generation:        row.snapRefsGeneration ?? '',
+        captureToken:      row.snapCaptureToken ?? '',
+      } : null;
+      // The stored egress policy is spliced in by the enqueue — sandbox.start is
+      // classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
+      // from scratch here, taking the per-sandbox nft chain with it.
+      //
+      // ENV, because a resume is a COLD BOOT and the guest's environment is
+      // built from the kernel cmdline the host writes at start. The agent's
+      // pendingEnvVars is in-memory, filled by sandbox.create; a start that
+      // sends none leaves a cell running with no configuration at all.
+      // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
+      // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
+      // after it — every resumed session came back unconfigured, with no
+      // model and none of its own tools, and nothing reported an error.
+      //
+      // Resident no-volume starts can prepare these reads beside capacity.
+      // Others keep the late preparation; final admission always fences the
+      // command with its own exact claim token and the tombstone predicate.
+      return prepareHostCommand({
+        hostId: row.hostId!,
+        sandboxId: id,
+        op: 'sandbox.start',
+        // runtime/orgId for the same reason sandbox.create carries them: a host
+        // that never held this sandbox has no storage identity for it and no
+        // marker to recover one from. Without these a cell resumed anywhere but
+        // its original host boots with that host's credential and 403s on every
+        // storage request. Absent on an older agent, which ignores them.
+        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                   // A big env goes by reference: the poll reads it from the
+                   // sandbox row at delivery (hostCommandEnv.ts).
+                   ...startEnvPayloadOfRow(sbx),
+                   // The address the memory image carries. Lets the host refuse an
+                   // occupied one before it fetches the snapshot from S3.
+                   ...(row.internalIp ? { ip: row.internalIp } : {}),
+                   ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+      }, { readOnlyStart });
+    };
+    let earlyStart: ReturnType<typeof prepareStart> | undefined;
+    let earlyStartAsked = 0;
+
     // A sandbox whose root disk is a volume keeps nothing on its last host:
     // its start is a cold boot of the volume's head, placed like a create.
     if (rootSandbox) {
@@ -8251,6 +8307,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
         gpus: sbx.gpus ?? 0,
       })) {
+        // Only read-only preparation overlaps this booking. A mount discovered
+        // in its fresh replay read defers its mutating work until final admission.
+        if (!volNeeds.minVolV) {
+          earlyStartAsked = Date.now();
+          earlyStart = prepareStart(taken ?? sbx, true);
+        }
         sourceReservation = await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
@@ -8494,58 +8556,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
     // self-heal /resume already had; /start was the odd one out and hit
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
-    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
-      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
-    }
-    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
-      rootfsManifestKey: fresh!.snapRefsRootfsKey,
-      rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
-      memManifestKey:    fresh!.snapRefsMemKey,
-      memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
-      sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
-	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
-      s3Bucket:          fresh!.snapRefsBucket ?? '',
-      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
-      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
-      generation:        fresh!.snapRefsGeneration ?? '',
-      captureToken:      fresh!.snapCaptureToken ?? '',
-    } : null;
-    // The stored egress policy is spliced in by the enqueue — sandbox.start is
-    // classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
-    // from scratch here, taking the per-sandbox nft chain with it.
-    //
-    // ENV, because a resume is a COLD BOOT and the guest's environment is
-    // built from the kernel cmdline the host writes at start. The agent's
-    // pendingEnvVars is in-memory, filled by sandbox.create; a start that
-    // sends none leaves a cell running with no configuration at all.
-    // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
-    // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
-    // after it — every resumed session came back unconfigured, with no
-    // model and none of its own tools, and nothing reported an error.
-    //
-    // The command's own reads (the egress replay and the size read, see
-    // prepareHostCommand) need nothing from the claim re-check below, so they go
-    // out beside it instead of after it: one database round trip fewer per
-    // start. The INSERT still waits for the claim to hold.
-    const startCommand = prepareHostCommand({
-      hostId: fresh!.hostId!,
-      sandboxId: id,
-      op: 'sandbox.start',
-      // runtime/orgId for the same reason sandbox.create carries them: a host
-      // that never held this sandbox has no storage identity for it and no
-      // marker to recover one from. Without these a cell resumed anywhere but
-      // its original host boots with that host's credential and 403s on every
-      // storage request. Absent on an older agent, which ignores them.
-      payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                 // A big env goes by reference: the poll reads it from the
-                 // sandbox row at delivery (hostCommandEnv.ts).
-                 ...startEnvPayloadOfRow(sbx),
-                 // The address the memory image carries. Lets the host refuse an
-                 // occupied one before it fetches the snapshot from S3.
-                 ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),
-                 ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-    });
+    // Admission can wait seconds. Do not carry an early policy snapshot across
+    // a queued start: refresh after a long booking, as the old path did.
+    const preparedStart = !rowMoved && earlyStart && Date.now() - earlyStartAsked < 100
+      ? earlyStart : prepareStart(fresh!);
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
     // `deleted_at IS NULL`, but everything between there and here can WAIT:
     // sandbox.unarchive inline for up to UNARCHIVE_INLINE_WAIT_MS (45 s), and
@@ -8580,35 +8594,26 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // nothing moves an unarchived row to 'starting' before this line. Matching
     // only 'starting' would refuse every archived start, which is precisely the
     // path that races a delete.
-    const stillOurs = await db.execute(sqlExpr`
-      UPDATE ${sandboxes}
-         SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
-         AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
-       RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`);
-    timing.mark('owned');
-    if (!(stillOurs as any[]).length) {
-      // Give back whatever this request booked — schedule() for a cross-host
-      // move, reserveCapacity() for an in-place start — exactly as the enqueue
-      // failure below does. The row itself is NOT touched: the delete owns it
-      // now, and writing 'stopped' over its tombstone would resurrect a sandbox
-      // the user destroyed.
-      await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
-      invalidateSbx(id);
-      console.warn(`[start] ${id}: claim lost during unarchive/fetch wait (deleted or re-claimed) — not enqueueing start`);
-      return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    }
-    claim = { state: 'starting', token: (stillOurs as any[])[0].claim_token };
-    holdStartClaim(c, id, claim);
-    invalidateSbx(id);
+    // Keep the final hand-off explicit as insert(): the wait/claim source
+    // guard recognises it, while the prepared command owns the atomic SQL.
+    const startCommand = { insert: () => preparedStart.insertStartIfClaim(sqlExpr`
+      ${startClaimHeld(claim)} AND deleted_at IS NULL
+      AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`) };
     try {
-      await startCommand.insert();
-      handOffStartClaim(c); // queued: the host's report moves the row from here
+      const queued = await startCommand.insert();
+      timing.mark('owned');
+      if (!queued) {
+        await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
+        invalidateSbx(id);
+        console.warn(`[start] ${id}: claim lost during unarchive/fetch wait (deleted or re-claimed) — not enqueueing start`);
+        return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      }
+      handOffStartClaim(c); // atomic claim + command committed; host owns it
+      invalidateSbx(id);
       timing.mark('enqueue');
     } catch (e: any) {
-      // Both branches own exactly one reservation here: schedule() for a move,
-      // reserveCapacity() for an in-place start. No command means no VM can
-      // consume it, so release and make the request safely retryable.
+      // The atomic INSERT failed, so its claim refresh rolled back too. Release
+      // only our original token; another lifecycle owner must remain untouched.
       await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
       await dropStartClaim(id, claim).catch(() => false);
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
