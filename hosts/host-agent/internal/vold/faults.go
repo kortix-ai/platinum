@@ -101,7 +101,16 @@ func (m *Mount) notePanic(where string, p any) {
 // (a slow state write that finished after all): its I/O is served again.
 // One that stays stuck is the host agent's to replace the daemon for,
 // throttled. It reports true when this call set the fence.
+//
+// A root disk is never fenced: an EIO on it can abort the guest's ext4
+// journal or SIGBUS its init, and nothing repairs that when the fence lifts.
+// Its requests wait instead, and the host agent hands the daemon off for it
+// (the requests are reissued to the next daemon).
 func (m *Mount) Wedge(why string) bool {
+	if m.isRoot() {
+		log.Printf("[vold] %s: a root disk is not fenced (%s); its I/O waits for a handoff", m.key(), why)
+		return false
+	}
 	if !m.wedged.CompareAndSwap(false, true) {
 		return false
 	}

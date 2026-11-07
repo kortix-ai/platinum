@@ -689,10 +689,21 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 			res = -int32(syscall.EIO)
 		}
 	}()
-	if m.faulted.Load() || m.wedged.Load() {
+	ctx := r.Ctx
+	if m.faulted.Load() {
+		// A root disk's request is held instead: an EIO there can abort
+		// the guest's ext4 journal or SIGBUS its init, and nothing lifts
+		// that once the mount is served again. Held, it is reissued to the
+		// next daemon (UBLK_F_USER_RECOVERY_REISSUE), which reopens the
+		// mount from its files. Only a device that stops ends the wait.
+		if m.isRoot() {
+			<-ctx.Done()
+		}
 		return -int32(syscall.EIO)
 	}
-	ctx := r.Ctx
+	if m.wedged.Load() {
+		return -int32(syscall.EIO)
+	}
 	switch r.Op {
 	case ublk.OpRead:
 		m.reads.Add(1)

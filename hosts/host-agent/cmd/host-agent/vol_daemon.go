@@ -150,7 +150,9 @@ func volReportUnflushed(m vold.MountInfo) bool {
 	if m.VolumeDeleted {
 		return false // nothing left to save: its volume was deleted
 	}
-	if m.Wedged {
+	// A fenced mount, or a root disk stuck as long as one is fenced after
+	// (it never is: volFenceStuckMounts), is reported whatever it holds.
+	if m.Wedged || (volIsRootMount(m) && m.Stale && time.Duration(m.StaleMs)*time.Millisecond >= volMountLockedMax) {
 		return true
 	}
 	if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
