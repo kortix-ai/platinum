@@ -46,20 +46,64 @@ type fastAckSet struct {
 	mu    sync.Mutex
 	shas  []string
 	nodes []string
-	// limited: a format 1 commit's set, which takes no more blocks than
-	// the unsaved bounds admitted (room).
-	limited bool
-	room    atomic.Int64
+	// m, for a format 1 commit's set: each block takes room under the
+	// unsaved bounds as it is asked to pin (admit), gives it back when it
+	// goes to S3 instead (unadmit), and the rest at the try's end
+	// (releaseRoom), once trackFastAck counts what was pinned.
+	m      *Mount
+	held   atomic.Int64 // blocks of room taken and not given back
+	noRoom atomic.Int64 // blocks stored before the ack for want of room
 	// refused counts the blocks L1 or the L2 would not take (refusedErr
 	// the first reason): stored to S3 before the ack instead.
 	refused    atomic.Int64
 	refusedErr atomic.Pointer[error]
+	// slow counts the blocks pinned only after more than fastAckSlowPin:
+	// a node that keeps up takes one far sooner.
+	slow   atomic.Int64
+	pinned atomic.Int64 // blocks added
+	gaveUp atomic.Bool
 }
+
+// fastAckSlowPin: a block that took longer than this to pin waited out a
+// busy node for longer than its S3 PUT would have taken.
+const fastAckSlowPin = time.Second
 
 // refuse records one block a tier would not take.
 func (f *fastAckSet) refuse(err error) {
 	f.refused.Add(1)
 	f.refusedErr.CompareAndSwap(nil, &err)
+}
+
+// done records how one asked block went: pinned on node after took, or
+// refused (err).
+func (f *fastAckSet) done(sha, node string, took time.Duration, err error) {
+	if err != nil {
+		f.refuse(err)
+		return
+	}
+	if took > fastAckSlowPin {
+		f.slow.Add(1)
+	}
+	f.add(sha, node)
+}
+
+// giveUp reports whether the rest of the wave should go to S3 without
+// asking L1 and the L2: once behindRefuseMax blocks went badly (refused,
+// or pinned only after a wait past fastAckSlowPin) and more went badly than
+// well. A node that is down, refusing or slow costs the wave a few blocks'
+// budgets, not one per block; S3 at full width is faster. Once true it
+// stays true.
+func (f *fastAckSet) giveUp(refused int64) bool {
+	if f.gaveUp.Load() {
+		return true
+	}
+	slow := f.slow.Load()
+	bad, good := refused+slow, f.pinned.Load()-slow
+	if bad < behindRefuseMax || bad <= good {
+		return false
+	}
+	f.gaveUp.Store(true)
+	return true
 }
 
 // refusal is the count of refused blocks and the first reason.
@@ -72,9 +116,38 @@ func (f *fastAckSet) refusal() (int64, error) {
 }
 
 // admit takes one block's room: false sends the block to S3 before the
-// ack instead.
+// ack instead. Only a block about to be pinned takes room (a reused or
+// duplicate one never does).
 func (f *fastAckSet) admit() bool {
-	return !f.limited || f.room.Add(-1) >= 0
+	if f.m == nil {
+		return true
+	}
+	if f.held.Add(1) > int64(behindMaxBlocks) {
+		f.held.Add(-1)
+		f.noRoom.Add(1)
+		return false
+	}
+	if f.m.behindReserveBlocks(1) == 0 {
+		f.held.Add(-1)
+		f.noRoom.Add(1)
+		return false
+	}
+	return true
+}
+
+// unadmit gives back the room of one admitted block that went to S3.
+func (f *fastAckSet) unadmit() {
+	if f.m != nil {
+		f.held.Add(-1)
+		f.m.behindUnreserveBlocks(1)
+	}
+}
+
+// releaseRoom gives back the room still held: the try's end.
+func (f *fastAckSet) releaseRoom() {
+	if f.m != nil {
+		f.m.behindUnreserveBlocks(int(f.held.Swap(0)))
+	}
 }
 
 func (f *fastAckSet) add(sha, node string) {
@@ -82,6 +155,7 @@ func (f *fastAckSet) add(sha, node string) {
 	f.shas = append(f.shas, sha)
 	f.nodes = append(f.nodes, node)
 	f.mu.Unlock()
+	f.pinned.Add(1)
 }
 
 // list returns the blocks, the node of each, and the most common node.
@@ -208,9 +282,10 @@ func (d *Daemon) dropMarkerKey(key string) {
 }
 
 // fastAckL2Budget bounds one block's pinned L2 write, waits included: a
-// busy node is waited out (regionalcache.Client.PutPinned paces and asks
-// again), a node that is down or full fails at once.
-const fastAckL2Budget = 15 * time.Second
+// busy node is waited out within the client's queue budget (2 s;
+// regionalcache.Client.PutPinned paces and asks again) plus the write
+// itself, a node that is down or full fails at once.
+const fastAckL2Budget = 5 * time.Second
 
 // fastAckBlock stores one block durably on L1 and on the L2 at the same
 // time. An error leaves nothing pinned (the caller PUTs to S3 instead) and

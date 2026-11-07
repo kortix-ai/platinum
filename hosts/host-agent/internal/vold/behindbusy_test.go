@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 )
@@ -19,10 +20,14 @@ import (
 // An L2 node that refuses a burst of pinned writes for now (503 with
 // Retry-After, its write slots full) is waited out: the commit still goes
 // behind its ack with every block pending, instead of the wave refusing the
-// rest after its first refusals and storing them all before the ack.
+// rest after its first refusals and storing them all before the ack. (The
+// node is busy for a moment, shorter than its Retry-After: a node busy past
+// a block's queue budget sends that block to S3 instead.)
 func TestBehindWaitsOutABusyL2(t *testing.T) {
 	const blocks = 12
+	const busyFor = 500 * time.Millisecond
 	var refusals atomic.Int32
+	var firstPut atomic.Int64
 	var mu sync.Mutex
 	objs := map[string][]byte{}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,7 +35,9 @@ func TestBehindWaitsOutABusyL2(t *testing.T) {
 		switch r.Method {
 		case http.MethodPut:
 			w.Header().Set(regionalcache.PinCapsHeader, regionalcache.PinCaps)
-			if refusals.Add(1) <= blocks {
+			firstPut.CompareAndSwap(0, time.Now().UnixNano())
+			if time.Since(time.Unix(0, firstPut.Load())) < busyFor {
+				refusals.Add(1)
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
 				return
@@ -72,7 +79,7 @@ func TestBehindWaitsOutABusyL2(t *testing.T) {
 	if n := len(r.cp.reqs[0].PendingBlocks); n != blocks {
 		t.Fatalf("%d of %d blocks behind the ack: a busy L2 refused the rest", n, blocks)
 	}
-	if refusals.Load() <= blocks {
+	if refusals.Load() == 0 {
 		t.Fatal("the node never refused")
 	}
 	r.waitIdle(t)
