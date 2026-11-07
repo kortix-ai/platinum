@@ -7,7 +7,8 @@ import { Hono } from 'hono';
 import { breakerSnapshot } from '../inferenceBreaker';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
-import { db } from '../db/client';
+import { adminReadDb } from '../adminReadDb';
+import { cachedAnalytics } from '../analyticsCache';
 import { capacitySnapshot, selfUpstreams } from '../inferenceModels';
 import { usageMicros, usageWindow } from '../usageSource';
 
@@ -25,10 +26,10 @@ const internalOrg = (col: ReturnType<typeof sql.raw>) => sql`(${col} = 'org_pool
  * Inference panel both read this one function, so their margins agree.
  */
 export async function inferencePnl(fromMs: number) {
-  const [rev] = (await db.execute(sql`
+  const [rev] = (await adminReadDb().execute(sql`
     SELECT COALESCE(SUM(${usageMicros()}), 0)::float8 AS micros FROM ${usageWindow(fromMs)} usage_events
      WHERE event_type = 'inference.tokens' AND NOT ${internalOrg(sql.raw('org_id'))}`)) as unknown as Array<{ micros: number }>;
-  const [cost] = (await db.execute(sql`
+  const [cost] = (await adminReadDb().execute(sql`
     SELECT COALESCE(SUM(upstream_cost_micros) FILTER (WHERE NOT ${internalOrg(sql.raw('org_id'))}), 0)::float8 AS external,
            COALESCE(SUM(upstream_cost_micros) FILTER (WHERE ${internalOrg(sql.raw('org_id'))}), 0)::float8 AS internal
       FROM inference_requests WHERE ts >= ${new Date(fromMs).toISOString()}::timestamptz`)) as unknown as Array<{ external: number; internal: number }>;
@@ -46,7 +47,7 @@ export async function inferenceMetrics(hours: number) {
   const windowMs = hours * 3_600_000;
   const since = new Date(Date.now() - windowMs).toISOString();
   const bucket = hours <= 48 ? 'hour' : 'day';
-  const q = async <T = any>(query: ReturnType<typeof sql>) => (await db.execute(query)) as unknown as T[];
+  const q = async <T = any>(query: ReturnType<typeof sql>) => (await adminReadDb().execute(query)) as unknown as T[];
   const W = sql`ts >= ${since}::timestamptz`;
 
   const [totals] = await q(sql`
@@ -180,8 +181,13 @@ export async function inferenceMetrics(hours: number) {
   };
 }
 
+const INFERENCE_TTL_MS = 10_000;
+
 export const adminInferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/inference.json', async (c) => {
     const hours = Math.min(720, Math.max(1, Math.floor(Number(c.req.query('hours')) || 24)));
-    return c.json(await inferenceMetrics(hours));
+    // Short, and never served stale: this page also shows live breaker and
+    // capacity state. It joins overlapping polls into one read (prod 2026-11-07:
+    // 23-57 s each, on the request pool, while the panel was open).
+    return c.json(await cachedAnalytics(`admin:inference:${hours}`, INFERENCE_TTL_MS, () => inferenceMetrics(hours)));
   });
