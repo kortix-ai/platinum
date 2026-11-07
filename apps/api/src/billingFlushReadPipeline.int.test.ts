@@ -150,14 +150,14 @@ for (const failAt of ['watermark', 'alive', 'boundary', 'segments']) {
 }
 dbTest('a failed read does not end the flush while a sibling reply is outstanding', async () => {
   const id = await seed(), held = deferred();
-  let settled = false;
+  let settled = false, failedSibling = '';
   const pending = flush(id, { transaction: (cb: any) => db.transaction((tx) => cb(observing(tx, (k, q) => {
-    if (k === 'watermark') return tx.execute(sql`SELECT 1/0`);
-    const run = tx.execute(q);
-    if (k !== 'segments') return run;
+    // .then sends now: drizzle is lazy, so a mix would reorder the wire.
+    const run = tx.execute(k === 'watermark' ? sql`SELECT 1/0` : q);
+    if (k !== 'segments') return run.then((v) => v);
     return run.then(
       async (v) => { await held.promise; return v; },
-      async (e) => { await held.promise; throw e; },
+      async (e) => { failedSibling = e?.cause?.code ?? e?.code; await held.promise; throw e; },
     );
   }))) }).then(() => { settled = true; }, () => { settled = true; });
   await Bun.sleep(50);
@@ -166,6 +166,7 @@ dbTest('a failed read does not end the flush while a sibling reply is outstandin
   await pending;
   expect(whileHeld).toBe(false);
   expect(settled).toBe(true);
+  expect(failedSibling).toBe('25P02');
 });
 dbTest('denied generation try-lock drains but does not decode speculative post-lock reads', async () => {
   const id = await seed(), taken = deferred(), release = deferred();
