@@ -4617,6 +4617,35 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnTxBegan = true;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
+      // The placed host's row and the name-collision check are independent, so
+      // they go out together on the transaction's connection (pipelined): one
+      // round-trip latency instead of two, inside the per-org spawn lock.
+      const placedReads = (hostId: string) => Promise.all([
+        tx.select({
+          region: hosts.region,
+          // Create consumes only policy support and warm-snapshot presence.
+          // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
+          metadata: sqlExpr`jsonb_build_object(
+            'netPolicyV', ${hosts.metadata}->'netPolicyV',
+            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates'
+          )`,
+          secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
+        })
+          .from(hosts).where(eq(hosts.id, hostId)).limit(1),
+        body.name
+          ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+              eq(sandboxes.orgId, auth.orgId),
+              eq(sandboxes.name, body.name),
+              sqlExpr`deleted_at IS NULL`,
+            )).limit(1)
+          : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
+      ]);
+      // An already reserved host is known before the keyed lookup. With no
+      // spawn lock or name check, BOTH placement reads can ride behind that
+      // lookup: moving only the CID probe leaves the host-facts reply barrier.
+      // Results belong to this attempt, never a cached host capability claim.
+      let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
+      try {
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -4664,7 +4693,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // concurrent duplicate returns 429 (cap or inflight) or 503 (no
         // capacity) before ever reaching the key INSERT below.
         if (idemKey) {
-          const [k] = await tx.select({
+          const keyQuery = tx.select({
             sandboxId: sandboxIdempotencyKeys.sandboxId,
             requestHash: sandboxIdempotencyKeys.requestHash,
             response: sandboxIdempotencyKeys.response,
@@ -4673,6 +4702,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             eq(sandboxIdempotencyKeys.actorKey, actorKey),
             eq(sandboxIdempotencyKeys.key, idemKey),
           )).limit(1);
+          // Dispatch the key query first, before the speculative read wave.
+          // inOrder hands it to postgres-js synchronously, unlike a lazy
+          // builder's .then(), so the original lookup stays first on the wire.
+          let keyRead: PromiseLike<any> = keyQuery;
+          if (early && skipSpawnLock && !body.name) {
+            [keyRead] = inOrder(tx, [keyQuery]);
+            earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+          }
+          const [k] = await keyRead;
           if (k) {
             if (k.requestHash !== requestHash) { outcome = { kind: 'idem_mismatch' }; return; }
             const [prev] = await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
@@ -4763,35 +4801,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
-      // The placed host's row and the name-collision check are independent, so
-      // they go out together on the transaction's connection (pipelined): one
-      // round-trip latency instead of two, inside the per-org spawn lock.
-      const placedReads = (hostId: string) => Promise.all([
-        tx.select({
-          region: hosts.region,
-          // Create consumes only policy support and warm-snapshot presence.
-          // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
-          metadata: sqlExpr`jsonb_build_object(
-            'netPolicyV', ${hosts.metadata}->'netPolicyV',
-            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates'
-          )`,
-          secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
-        })
-          .from(hosts).where(eq(hosts.id, hostId)).limit(1),
-        body.name
-          ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
-              eq(sandboxes.orgId, auth.orgId),
-              eq(sandboxes.name, body.name),
-              sqlExpr`deleted_at IS NULL`,
-            )).limit(1)
-          : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
-      ]);
       let placement: Awaited<ReturnType<typeof schedule>>;
       let placed: Awaited<ReturnType<typeof placedReads>>;
       if (early) {
         // Reserved before this transaction, so the host is already known: its
         // vsock-cid probe rides the same pipelined round trip as the two reads.
-        [placement, placed] = await Promise.all([placeReserved(early, tx), placedReads(early.id)]);
+        const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));
+        // Join every sibling before judging errors, in the original order.
+        for (const read of reads) if (read.status === 'rejected') throw read.reason;
+        placement = (reads[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof placeReserved>>>).value;
+        placed = (reads[1] as PromiseFulfilledResult<Awaited<ReturnType<typeof placedReads>>>).value;
         timing.mark('schedule');
       } else {
         placement = early === null ? null
@@ -5298,6 +5317,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
+      } finally {
+        // A replay, refusal or SQL error still drains speculative siblings
+        // before the callback exits. Their failure cannot replace an earlier
+        // admission outcome; placement judges it only when reached above.
+        await earlyPlacement;
+      }
     })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e)) }));
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.

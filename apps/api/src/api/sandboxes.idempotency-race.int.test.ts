@@ -11,7 +11,7 @@
 // watermark, one key, every caller answered with the same id, and the capacity
 // each loser reserved given back.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
@@ -19,6 +19,9 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { flushAudit } from '../audit';
+import * as scheduler from '../scheduler';
+import { db } from '../db/client';
+import { sandboxIdempotencyKeys as awaitedIdemTable, hosts as placedHostTable } from '../db/schema';
 import { cfgBool, cfgJson, K, setConfig } from '../config';
 
 const RACERS = 8;
@@ -30,6 +33,7 @@ const orgs: string[] = [];
 let prevOverrides: unknown = undefined;
 let prevSkip = false;
 let prevCollapse = false;
+let prevReserve = false;
 let prevIpRate: string | undefined;
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -107,10 +111,159 @@ beforeAll(async () => {
   prevOverrides = cfgJson<unknown>(K.ORG_OVERRIDES);
   prevSkip = cfgBool(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS);
   prevCollapse = cfgBool(K.COLLAPSE_SPAWN_TX);
+  prevReserve = cfgBool(K.SPAWN_RESERVE_BEFORE_TX);
   await setConfig(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, true, 'test');
   prevIpRate = process.env.PT_SPAWN_RATE_PER_S;
   process.env.PT_SPAWN_RATE_PER_S = '0';
 });
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+dbTest('reserved placement wave sends host facts beside keyed lookup and consumes CID once', async () => {
+  await setConfig(K.SPAWN_RESERVE_BEFORE_TX, true, 'test');
+  const org = await unlimitedOrg(), key = `probe-${org}`;
+  const original = scheduler.placeReserved;
+  const entered = deferred<void>(), resume = deferred<void>();
+  let calls = 0, lookups = 0, facts = 0;
+  const probe = spyOn(scheduler, 'placeReserved').mockImplementation(async (...args) => {
+    calls++; entered.resolve(); await resume.promise; return original(...args);
+  });
+  const transaction = db.transaction.bind(db);
+  const wrap = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => transaction(async (tx: any) => {
+    const select = tx.select.bind(tx);
+    tx.select = (...a: any[]) => {
+      const query = select(...a), from = query.from.bind(query);
+      query.from = (table: any) => {
+        if (table === awaitedIdemTable) lookups++;
+        if (table === placedHostTable && a[0]?.secretPolicyV) facts++;
+        return from(table);
+      };
+      return query;
+    };
+    return fn(tx);
+  }, ...rest)) as any);
+  const request = create(org, key);
+  try {
+    await entered.promise;
+    await Bun.sleep(20);
+    expect(lookups).toBeGreaterThan(0);
+    expect(facts).toBe(1);
+    resume.resolve();
+    const res = await request;
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(calls).toBe(1);
+  } finally { resume.resolve(); await request; probe.mockRestore(); wrap.mockRestore(); await setConfig(K.SPAWN_RESERVE_BEFORE_TX, prevReserve, 'test'); }
+});
+
+dbTest('placement failure rolls back rows and releases admission', async () => {
+  await setConfig(K.SPAWN_RESERVE_BEFORE_TX, true, 'test');
+  const org = await unlimitedOrg(), key = `probe-failure-${org}`;
+  const probe = spyOn(scheduler, 'placeReserved').mockRejectedValue(new Error('probe unavailable'));
+  try {
+    const res = await create(org, key);
+    expect(res.status).toBe(500);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(await pg!`SELECT id FROM sandboxes WHERE org_id = ${org}`).toHaveLength(0);
+    expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE org_id = ${org}`).toHaveLength(0);
+    expect(await pg!`SELECT key FROM sandbox_idempotency_keys WHERE org_id = ${org}`).toHaveLength(0);
+  } finally { probe.mockRestore(); await setConfig(K.SPAWN_RESERVE_BEFORE_TX, prevReserve, 'test'); }
+});
+
+for (const failing of [false, true]) {
+  dbTest(`transaction replay drains the CID probe and keeps replay, rejected=${failing}`, async () => {
+    await setConfig(K.SPAWN_RESERVE_BEFORE_TX, true, 'test');
+    const org = await unlimitedOrg(), key = `replay-probe-${org}`;
+    const first = await create(org, key);
+    expect(first.status).toBe(201);
+    const id = (await first.json() as any).id;
+    // A winner commits its key after the outer lookup, during our reserve.
+    const [saved] = await pg!`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${org} RETURNING *`;
+    const reserve = scheduler.reserveHost;
+    const hide = spyOn(scheduler, 'reserveHost').mockImplementation(async (...args) => {
+      const result = await reserve(...args);
+      await pg!`INSERT INTO sandbox_idempotency_keys ${pg!(saved!)}`;
+      return result;
+    });
+    const entered = deferred<void>(), resume = deferred<void>();
+    const original = scheduler.placeReserved;
+    const probe = spyOn(scheduler, 'placeReserved').mockImplementation(async (...args) => {
+      entered.resolve(); await resume.promise;
+      if (failing) throw new Error('probe rejected after replay');
+      return original(...args);
+    });
+    let done = false;
+    const request = Promise.resolve(create(org, key)).then((r) => { done = true; return r; });
+    try {
+      await Promise.race([entered.promise, request.then(async (r) => { throw new Error('request ended before probe: ' + r.status + ' ' + await r.clone().text()); })]); await Bun.sleep(20);
+      expect(done).toBe(false); resume.resolve();
+      const res = await request;
+      expect(res.status, await res.clone().text()).toBeLessThan(300);
+      expect((await res.json() as any).id).toBe(id);
+    } finally { resume.resolve(); await request; probe.mockRestore(); hide.mockRestore(); await setConfig(K.SPAWN_RESERVE_BEFORE_TX, prevReserve, 'test'); }
+    expect(await pg!`SELECT id FROM sandboxes WHERE org_id = ${org}`).toHaveLength(1);
+    expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE org_id = ${org}`).toHaveLength(0);
+  });
+}
+
+// Hold a real host SELECT's reply (not its execution), so the create must
+// drain it even if the other branch has already refused or failed.
+for (const failLookup of [false, true]) {
+  dbTest(`host-facts reply is drained before completion, lookup failure=${failLookup}`, async () => {
+    await setConfig(K.SPAWN_RESERVE_BEFORE_TX, true, 'test');
+    const org = await unlimitedOrg(), key = `facts-drain-${org}`;
+    const transaction = db.transaction.bind(db);
+    const entered = deferred<void>(), resume = deferred<void>();
+    let facts = 0;
+    const wrap = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => transaction(async (tx: any) => {
+      const select = tx.select.bind(tx);
+      tx.select = (...a: any[]) => {
+        const query = select(...a), from = query.from.bind(query);
+        query.from = (table: any) => {
+          const result = from(table);
+          const hostFacts = table === placedHostTable && a[0]?.secretPolicyV;
+          if (hostFacts || (failLookup && table === awaitedIdemTable)) {
+            const limit = result.limit.bind(result);
+            result.limit = (...n: any[]) => {
+              const q = limit(...n);
+              if (hostFacts) {
+                const then = q.then.bind(q);
+                q.then = (ok: any, bad: any) => then(async (rows: any) => {
+                  facts++; entered.resolve(); await resume.promise; return rows;
+                }).then(ok, bad);
+              } else {
+                const prepare = q._prepare.bind(q);
+                q._prepare = (...args: any[]) => ({ ...prepare(...args), customResultMapper: () => {
+                  throw new Error('lookup refused before host facts reply');
+                } });
+              }
+              return q;
+            };
+          }
+          return result;
+        };
+        return query;
+      };
+      return fn(tx);
+    }, ...rest)) as any);
+    let done = false;
+    const request = Promise.resolve(create(org, key)).then((r) => { done = true; return r; });
+    try {
+      await Promise.race([entered.promise, request.then(() => { throw new Error('host wave not reached'); })]);
+      await Bun.sleep(20);
+      expect(done).toBe(false);
+      resume.resolve();
+      const response = await request;
+      expect(response.status, await response.clone().text()).toBe(failLookup ? 500 : 201);
+      expect(facts).toBe(1);
+      expect(await pg!`SELECT id FROM sandboxes WHERE org_id = ${org}`).toHaveLength(failLookup ? 0 : 1);
+      expect(await pg!`SELECT id FROM sandbox_spawn_admissions WHERE org_id = ${org}`).toHaveLength(0);
+    } finally { resume.resolve(); await request; wrap.mockRestore(); await setConfig(K.SPAWN_RESERVE_BEFORE_TX, prevReserve, 'test'); }
+  });
+}
 
 afterAll(async () => {
   if (!pg) return;
@@ -118,6 +271,7 @@ afterAll(async () => {
   if (prevIpRate === undefined) delete process.env.PT_SPAWN_RATE_PER_S; else process.env.PT_SPAWN_RATE_PER_S = prevIpRate;
   await setConfig(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, prevSkip, 'test').catch(() => {});
   await setConfig(K.COLLAPSE_SPAWN_TX, prevCollapse, 'test').catch(() => {});
+  await setConfig(K.SPAWN_RESERVE_BEFORE_TX, prevReserve, 'test').catch(() => {});
   if (prevOverrides !== undefined) await setConfig(K.ORG_OVERRIDES, prevOverrides ?? {}, 'test').catch(() => {});
   for (const o of orgs) {
     await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${o}`.catch(() => {});
