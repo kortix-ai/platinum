@@ -278,3 +278,92 @@ dbTest('a poll names only a commit of this mount', async () => {
   const r = await commit(sbx, { command_id: 'cmd_nope' }, ASYNC);
   expect(r.status).toBe(404);
 });
+
+// A pull runs a commit and a remount and can outlast the request: it is held
+// under the edge budget like a commit, answers 202 to a client that asked,
+// and a pull sent while the mount is already pulling joins that pull rather
+// than being refused as not running.
+const pull = (sbx: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}, server?: unknown) =>
+  app.request(`/v1/sandboxes/${sbx}/volumes/%2Fdata/pull`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  }, server);
+const pullCommands = (sbx: string) =>
+  pg`SELECT id, status FROM host_commands WHERE sandbox_id = ${sbx} AND op = 'volume.pull' ORDER BY created_at`;
+// The host's answer to a pull: the command ends and the mount is mounted again.
+async function finishPull(sbx: string, id: string, result: Record<string, unknown>) {
+  await finish(id, 'done', { mountedCommitId: head, generation: 2, ...result });
+  await pg`UPDATE volume_mounts SET state = 'mounted', generation = 2 WHERE sandbox_id = ${sbx}`;
+}
+
+dbTest('a pull still running answers 202, and a pull sent while it runs joins it', async () => {
+  const sbx = await mountedSandbox();
+  const first = await pull(sbx, {}, ASYNC);
+  expect(first.status).toBe(202);
+  expect(first.headers.get('location')).toBe(`/v1/sandboxes/${sbx}/volumes/%2Fdata/pull`);
+  const a = await first.json() as any;
+  expect(a.state).toBe('running');
+  expect(a.command_id).toMatch(/^cmd_/);
+
+  // A resend (the mount is pulling) and a poll by id both name the same pull.
+  const again = await pull(sbx, {}, ASYNC);
+  expect(again.status).toBe(202);
+  expect((await again.json() as any).command_id).toBe(a.command_id);
+  expect((await pull(sbx, { command_id: a.command_id }, ASYNC)).status).toBe(202);
+
+  // An older client resending without Prefer waits on that pull, its idle timeout lifted.
+  const idle: number[] = [];
+  const legacy = pull(sbx, {}, {}, { timeout: (_req: Request, s: number) => { idle.push(s); } });
+  await Bun.sleep(300);
+  expect(idle[0]).toBe(COMMIT_HOLDS.mountIdleS);
+  await finishPull(sbx, a.command_id, {});
+  const r = await legacy;
+  expect(r.status).toBe(200);
+  expect(await r.json()).toMatchObject({ commit: null, head_commit_id: head, mounted_commit_id: head, generation: 2 });
+  expect((await pullCommands(sbx)).length).toBe(1);
+
+  // Polled after it finished: the pull's own answer, no new pull.
+  const late = await pull(sbx, { command_id: a.command_id }, ASYNC);
+  expect(late.status).toBe(200);
+  expect((await pullCommands(sbx)).length).toBe(1);
+
+  // The mount is mounted again: the next pull is a new command.
+  const next = await pull(sbx, {}, ASYNC);
+  expect(next.status).toBe(202);
+  expect((await next.json() as any).command_id).not.toBe(a.command_id);
+  expect((await pullCommands(sbx)).length).toBe(2);
+}, 90_000);
+
+dbTest('a pull poll names only a pull of this mount', async () => {
+  const sbx = await mountedSandbox();
+  const own = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  expect((await pull(sbx, { command_id: 'cmd_nope' }, ASYNC)).status).toBe(404);
+  // A commit command of the same mount is not a pull.
+  expect((await pull(sbx, { command_id: own }, ASYNC)).status).toBe(404);
+  expect((await pull(sbx, { command_id: 5 }, ASYNC)).status).toBe(400);
+  const other = await mountedSandbox();
+  const theirs = (await (await pull(other, {}, ASYNC)).json() as any).command_id;
+  expect((await pull(sbx, { command_id: theirs }, ASYNC)).status).toBe(404);
+  await finish(own, 'done', {});
+  await finishPull(other, theirs, {});
+}, 90_000);
+
+dbTest('a pull that failed keeps its error code, and a queued merge is waited on only until the deadline', async () => {
+  const sbx = await mountedSandbox();
+  const a = (await (await pull(sbx, {}, ASYNC)).json() as any).command_id;
+  await finish(a, 'failed', { code: 'commit_failed', retryable: true }, 'commit_failed: s3 put: 503');
+  const failed = await pull(sbx, { command_id: a }, ASYNC);
+  expect(failed.status).toBe(503);
+  expect((await failed.json() as any).code).toBe('commit_failed');
+  await pg`UPDATE volume_mounts SET state = 'mounted' WHERE sandbox_id = ${sbx}`;
+
+  const side = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${side}, ${volId}, ${ORG}, false, 'side', 'system', ${sha('3')}, ${sha('e')}, 1073741824, true)`;
+  const b = (await (await pull(sbx, {}, ASYNC)).json() as any).command_id;
+  await finishPull(sbx, b, { commit: { commitId: side, outcome: 'queued', mergeJobId: 'vmj_never', headCommitId: head } });
+  const t = Date.now();
+  const r = await pull(sbx, { command_id: b }, ASYNC);
+  expect(r.status).toBe(200);
+  expect((await r.json() as any).commit).toMatchObject({ commit_id: side, outcome: 'queued' });
+  expect(Date.now() - t).toBeLessThan(1_000 + COMMIT_HOLDS.mergeGraceMs + 3_000);
+}, 90_000);

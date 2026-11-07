@@ -288,6 +288,35 @@ describe('mount commit still running', () => {
   });
 });
 
+describe('pull still running', () => {
+  const RESULT = { commit: null, head_commit_id: 'vc_3', mounted_commit_id: 'vc_3', generation: 2 };
+  function fake(running: number) {
+    const reqs: Array<{ url: string; body: any; prefer: string | null }> = [];
+    const fetch = (async (u: any, init?: any) => {
+      reqs.push({ url: String(u), body: JSON.parse(init.body), prefer: new Headers(init.headers).get('prefer') });
+      return reqs.length <= running ? json(202, { command_id: 'cmd_9', state: 'running' }) : json(200, RESULT);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), reqs };
+  }
+
+  test('a 202 is polled by its command id until the pull lands', async () => {
+    const { dn, reqs } = fake(2);
+    const r = await new Sandbox(dn, 'sbx_1').volumes.get('/data').pull();
+    expect(r).toEqual(RESULT);
+    expect(reqs[0].url).toBe('http://t/v1/sandboxes/sbx_1/volumes/%2Fdata/pull');
+    expect(reqs.map((q) => q.body)).toEqual([{}, { command_id: 'cmd_9' }, { command_id: 'cmd_9' }]);
+    expect(reqs[0].prefer).toBe('respond-async, wait=20');
+  });
+
+  test("the caller's timeout ends the wait with the command id", async () => {
+    const { dn, reqs } = fake(Infinity);
+    const e: any = await new Sandbox(dn, 'sbx_1').volumes.get('/data').pull({ timeoutMs: 1_500 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_9');
+    expect(reqs[0].prefer).toBe('respond-async, wait=1');
+  });
+});
+
 describe('publish still running', () => {
   const VOLD = { id: 'vol_01J0000000000000000000000A', name: 'data', temporary: false, head_commit_id: 'vc_1' };
   const RESULT = { commit_id: 'vc_3', head_commit_id: 'vc_3', commits: [{ mount_id: 'vm_1', sandbox_id: 'sbx_1', commit_id: 'vc_3', outcome: 'fast' }] };

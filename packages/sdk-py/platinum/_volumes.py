@@ -1156,6 +1156,22 @@ def _commit_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple
     return body, {"prefer": f"respond-async, wait={wait_s}"}
 
 
+def _pull_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next pull request: its body and its ``Prefer`` header. A 202 is the
+    pull still running, asked about again by its id; a retry after a
+    ``commit_failed`` starts over without one (the server joins a pull still
+    running on the mount)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_id": command_id},
+            f"POST {path}: the pull is still running after the caller's timeout "
+            f"(command {command_id}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"command_id": command_id} if command_id else {}
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
 def _publish_poll(deadline: float, command_ids: Optional[List[str]], mount_id: Optional[str],
                   path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """The next publish request: its body and its ``Prefer`` header. A 202 is a
@@ -1307,12 +1323,27 @@ class SandboxVolume:
 
         return dict(_sync_commit_retry(attempt))
 
-    def pull(self) -> Dict[str, Any]:
+    def pull(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit pending changes, then switch the mount to the latest head.
-        Raises :class:`VolumeBusyError` (with ``holders``) while a process holds
-        a file open on it."""
-        return dict(_sync_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+        A pull still running is polled until it lands, for up to ``timeout``
+        seconds (default 15 min) in all; past that a
+        :class:`PlatinumTimeoutError` names its ``command_id``, and the pull
+        carries on. Raises :class:`VolumeBusyError` (with ``holders``) while a
+        process holds a file open on it."""
+        path = f"{self._base}/pull"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _pull_poll(deadline, command_id, path)
+                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(_sync_commit_retry(attempt))
 
     def detach(self, *, commit: bool = True) -> Dict[str, Any]:
         """Unmount, committing first unless ``commit=False``."""
@@ -1891,9 +1922,21 @@ class AsyncSandboxVolume(SandboxVolume):
 
         return dict(await _async_commit_retry(attempt))
 
-    async def pull(self) -> Dict[str, Any]:  # type: ignore[override]
-        return dict(await _async_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+    async def pull(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
+        path = f"{self._base}/pull"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _pull_poll(deadline, command_id, path)
+                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(await _async_commit_retry(attempt))
 
     async def detach(self, *, commit: bool = True) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},

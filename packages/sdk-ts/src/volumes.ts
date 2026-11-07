@@ -1553,10 +1553,34 @@ export class SandboxVolume {
     });
   }
 
-  /** Commit pending changes, then switch the mount to the latest head.
-   *  Throws `VolumeBusyError` (with `holders`) while a process holds a file open. */
-  async pull(): Promise<PullResult> {
-    return withCommitRetry(() => this.client.request('POST', `${this.base}/pull`, {}, { timeoutMs: LONG_CALL_MS }));
+  /**
+   * Commit pending changes, then switch the mount to the latest head. A pull
+   * still running is polled until it lands, for up to `timeoutMs` (default
+   * 15 min) in all; past that a `PlatinumTimeoutError` names its
+   * `command_id`, and the pull carries on. Throws `VolumeBusyError` (with
+   * `holders`) while a process holds a file open.
+   */
+  async pull(opts?: { timeoutMs?: number }): Promise<PullResult> {
+    const path = `${this.base}/pull`;
+    const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
+    // A 202 is the pull still running: ask again by its id. A retry after a
+    // commit_failed starts over without one (the server joins a pull still
+    // running on this mount).
+    return withCommitRetry(async () => {
+      let commandId: string | undefined;
+      for (;;) {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new PlatinumTimeoutError({ command_id: commandId }, `POST ${path}: the pull is still running after the caller's timeout (command ${commandId}); it continues on the host`);
+        }
+        const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
+        const res = await this.client.request<Response>('POST', path, commandId ? { command_id: commandId } : {},
+          { timeoutMs: LONG_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
+        const body = await res.json() as PullResult & { command_id?: string };
+        if (res.status !== 202) return body;
+        commandId = body.command_id ?? commandId;
+      }
+    });
   }
 
   /** Unmount, committing first unless `commit: false`. */

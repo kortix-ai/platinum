@@ -184,6 +184,50 @@ def test_async_commit_202_is_polled_by_command_id():
     assert [b for b, _ in reqs] == [{"wait": True}, {"wait": True, "command_id": "cmd_1"}]
 
 
+_PULL_RESULT = {"commit": None, "head_commit_id": "vc_3", "mounted_commit_id": "vc_3", "generation": 2}
+
+
+def _running_pull(running):
+    reqs = []
+
+    def h(r):
+        assert r.url.raw_path == b"/v1/sandboxes/sbx_1/volumes/%2Fdata/pull"
+        reqs.append((json.loads(r.content), r.headers.get("prefer")))
+        if len(reqs) <= running:
+            return httpx.Response(202, json={"command_id": "cmd_9", "state": "running"})
+        return httpx.Response(200, json=_PULL_RESULT)
+
+    return h, reqs
+
+
+def test_pull_202_is_polled_by_command_id():
+    h, reqs = _running_pull(2)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert Sandbox(dn, "sbx_1").volumes.get("/data").pull() == _PULL_RESULT
+    assert [b for b, _ in reqs] == [{}, {"command_id": "cmd_9"}, {"command_id": "cmd_9"}]
+    assert reqs[0][1] == "respond-async, wait=20"
+
+
+def test_pull_202_respects_the_callers_timeout():
+    h, reqs = _running_pull(10 ** 9)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        Sandbox(dn, "sbx_1").volumes.get("/data").pull(timeout=1.5)
+    assert ei.value.body == {"command_id": "cmd_9"}
+    assert reqs[0][1] == "respond-async, wait=1"
+
+
+def test_async_pull_202_is_polled_by_command_id():
+    h, reqs = _running_pull(1)
+
+    async def go():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as dn:
+            return await AsyncSandbox(dn, "sbx_1").volumes.get("/data").pull()
+
+    assert asyncio.run(go()) == _PULL_RESULT
+    assert [b for b, _ in reqs] == [{}, {"command_id": "cmd_9"}]
+
+
 _PUBLISH = {"commit_id": "vc_3", "head_commit_id": "vc_3",
             "commits": [{"mount_id": "vm_1", "sandbox_id": "sbx_1", "commit_id": "vc_3", "outcome": "fast"}]}
 

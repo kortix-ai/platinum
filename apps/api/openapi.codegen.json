@@ -8944,7 +8944,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                  "command_id": {
+                    "type": "string",
+                    "description": "Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one."
+                  }
+                }
               }
             }
           }
@@ -8992,10 +8997,45 @@
               }
             }
           },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed (with command_id). A pull sent while the mount is already pulling waits on that pull.",
+                  "properties": {
+                    "command_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "running"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "command_id"
+                  ]
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
           },
           "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "OK",
             "content": {
               "application/json": {
