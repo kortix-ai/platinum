@@ -71,7 +71,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
@@ -3363,6 +3363,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && origCmd.op === 'sandbox.stop'
       && body.sandboxStateUpdate?.state === 'stopped'
       && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
+    // A boot's mounted reports, carried by its completion (host vol_carry.go)
+    // instead of sent one round trip each before it.
+    const carried = carriedMountReports(origCmd?.op, body);
     if (origCmd?.finishedAt && !lateStop) {
       // A delete the CP timed out still closed its mounts: the ones it left
       // unflushed are draining, and their rows must say so before a reaper
@@ -3371,6 +3374,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await markUnflushedOnDelete(hostId, origCmd.sandboxId, (body.result as any).volUnflushed)
           .catch((e) => console.warn(`[commands] late ${origCmd.id} volUnflushed: ${e?.message ?? e}`));
       }
+      // Sent on their own, they would have landed whatever became of the
+      // command; carried, they land with its late completion all the same.
+      if (carried.length) await applyCarriedMountReports(hostId, carried);
       return c.json({ ok: true, duplicate: true });
     }
     if (lateStop) {
@@ -3473,6 +3479,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         body.sandboxStateUpdate = undefined;
       }
     }
+    // The carried reports go out now, beside the finalize below (they touch
+    // only their own mount rows), and are awaited before anyone waiting on
+    // this boot is woken. A state update refused above carries none.
+    const carriedApplied = carried.length && body.sandboxStateUpdate ? applyCarriedMountReports(hostId, carried) : null;
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
@@ -4334,6 +4344,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // admin convert that waited on it read vol_format 1 before the flip.
     const volFirst = origCmd?.op === 'volume.mount' || origCmd?.op === 'volume.gateway.convert';
     if (volFirst) await onVolCommandComplete(origCmd, body, null);
+    if (carriedApplied) await carriedApplied;
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.

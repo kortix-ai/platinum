@@ -1069,6 +1069,14 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		}()
 	}
 	early := rootReported()
+	// A disk's mounted report rides the boot's completion when the control
+	// plane asked for that (vol_carry.go); anything else goes now.
+	reportDisk := func(id string, r vold.MountReport) {
+		if refused == nil && volCarried(sandboxID, id, r) {
+			return
+		}
+		report(id, r)
+	}
 	for i, d := range disks {
 		if d.Mount.Root && early && refused == nil {
 			continue // reported mounted while the guest booted (volReportRootWhileBooting)
@@ -1093,7 +1101,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			// guest is up (sandbox.resize_boot).
 			r.GuestCaps = caps
 		}
-		report(d.Mount.MountID, r)
+		reportDisk(d.Mount.MountID, r)
 	}
 	for i, a := range shares {
 		r := vold.MountReport{State: "mounted"}
@@ -3209,6 +3217,11 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 		// Read-only mounts too: the start left every row pending.
 		r := vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
 			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
+		// Carried by the start's completion when the control plane asked
+		// for that (vol_carry.go).
+		if volCarried(sandboxID, m.Mount.MountID, r) {
+			return
+		}
 		reports.Add(1)
 		go func() {
 			defer reports.Done()
