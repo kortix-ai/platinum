@@ -148,6 +148,25 @@ for (const failAt of ['watermark', 'alive', 'boundary', 'segments']) {
     expect((await flush(id, { transaction: (cb: any) => db.transaction(cb) })).billed).toBe(true);
   });
 }
+dbTest('a failed read does not end the flush while a sibling reply is outstanding', async () => {
+  const id = await seed(), held = deferred();
+  let settled = false;
+  const pending = flush(id, { transaction: (cb: any) => db.transaction((tx) => cb(observing(tx, (k, q) => {
+    if (k === 'watermark') return tx.execute(sql`SELECT 1/0`);
+    const run = tx.execute(q);
+    if (k !== 'segments') return run;
+    return run.then(
+      async (v) => { await held.promise; return v; },
+      async (e) => { await held.promise; throw e; },
+    );
+  }))) }).then(() => { settled = true; }, () => { settled = true; });
+  await Bun.sleep(50);
+  const whileHeld = settled;
+  held.resolve();
+  await pending;
+  expect(whileHeld).toBe(false);
+  expect(settled).toBe(true);
+});
 dbTest('denied generation try-lock drains but does not decode speculative post-lock reads', async () => {
   const id = await seed(), taken = deferred(), release = deferred();
   const writer = db.transaction(async (tx) => {
