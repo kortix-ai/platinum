@@ -4709,6 +4709,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (early && skipSpawnLock && !body.name) {
             [keyRead] = inOrder(tx, [keyQuery]);
             earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+            // Says in [create-timing] that this create took this path: a keyed
+            // create can pass any test and never get here. No time, no phase moved.
+            timing.charge('keyed_wave', 0);
           }
           const [k] = await keyRead;
           if (k) {

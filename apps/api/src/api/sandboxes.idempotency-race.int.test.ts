@@ -159,6 +159,30 @@ dbTest('reserved placement wave sends host facts beside keyed lookup and consume
   } finally { resume.resolve(); await request; probe.mockRestore(); wrap.mockRestore(); await setConfig(K.SPAWN_RESERVE_BEFORE_TX, prevReserve, 'test'); }
 });
 
+dbTest('[create-timing] says which keyed creates took the reserved wave', async () => {
+  const lines: string[] = [];
+  const log = spyOn(console, 'log').mockImplementation((...a: any[]) => { lines.push(a.join(' ')); });
+  const timingOf = async (org: string, key: string) => {
+    lines.length = 0;
+    const res = await create(org, key);
+    expect(res.status, await res.clone().text()).toBe(201);
+    return lines.find((l) => l.startsWith('[create-timing]')) ?? '';
+  };
+  try {
+    await setConfig(K.SPAWN_RESERVE_BEFORE_TX, true, 'test');
+    const on = await unlimitedOrg();
+    expect(await timingOf(on, `wave-${on}`)).toContain('keyed_wave=');
+    await setConfig(K.SPAWN_RESERVE_BEFORE_TX, false, 'test');
+    const off = await unlimitedOrg();
+    const line = await timingOf(off, `wave-${off}`);
+    expect(line).toContain('[create-timing]');
+    expect(line).not.toContain('keyed_wave=');
+  } finally {
+    log.mockRestore();
+    await setConfig(K.SPAWN_RESERVE_BEFORE_TX, false, 'test');
+  }
+});
+
 dbTest('placement failure rolls back rows and releases admission', async () => {
   await setConfig(K.SPAWN_RESERVE_BEFORE_TX, true, 'test');
   const org = await unlimitedOrg(), key = `probe-failure-${org}`;
