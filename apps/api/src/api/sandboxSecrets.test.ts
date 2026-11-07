@@ -276,7 +276,11 @@ mock.module('../hostCommandPolicy', () => ({
   // This fake transaction snapshots the store; real INSERT+COMMIT atomicity
   // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
   enqueueSpawnAndCommit: async (a: any, _tx: any, dispatched: () => void) => { dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`; },
-  enqueueDeleteAndCommit: async (a: any) => { enqueued.push(a); return `cmd_${enqueued.length}`; },
+  enqueueDeleteWithTombstone: async (a: any, tx: any, tombstone: any) => {
+    const previous = await tx.execute(tombstone);
+    if (previous[0]?.host_id) enqueued.push({ ...a, hostId: previous[0].host_id });
+    return previous;
+  },
 }));
 const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({

@@ -105,7 +105,8 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
-import { volumeInOtherRegion } from '../vol/directory';
+import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
+import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -121,7 +122,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteAndCommit, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -3633,6 +3634,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
     const tplEarly = tplEarlyKey ? lookupTemplate(tplEarlyKey, auth) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
+    // For an explicit template id, BOTH read-only mount prerequisites can go
+    // with the first template/key wave. Moving volume resolution alone leaves
+    // the caps read as the same reply barrier. Caps stay fresh per request, not
+    // in tplCache; a deprecated-id redirect uses the resolved template's later
+    // read instead. Names/defaults/images keep their original lookup path.
+    const resolvedVolumes: ResolvedVolumes = new Map();
+    const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
+    const mountReadId = mountSpecs.length && !raw.image && typeof raw.template === 'string'
+      && raw.template.startsWith('tpl_') && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
+    const earlyMountCaps = mountReadId ? templateVolumeSupport(mountReadId) : null;
+    earlyMountCaps?.catch(() => {});
+    // Say in [create-timing] that these reads went early: a mounted create by
+    // name passes every test and never gets here. No time, no phase moved.
+    if (mountReadId) timing.charge('mount_wave', 0);
+    if (mountReadId && directoryMatters()) {
+      timing.charge('route_wave', 0);
+      // Match routing's required-only choice. Optional siblings start at
+      // prepare, not as extra response barriers on a forwarding/refusal path.
+      for (const s of requiredSpecs.length ? requiredSpecs : mountSpecs) {
+        if (resolvedVolumes.has(s.volume)) continue;
+        const read = resolveVolume(auth.orgId, s.volume);
+        read.catch(() => {});
+        resolvedVolumes.set(s.volume, read);
+      }
+    }
+    try {
     if (idemKey) {
       // Optimisation for the sequential-retry case only (it avoids taking the
       // advisory lock at all). Racy by construction: correctness lives in the
@@ -4109,15 +4136,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // whose every mount is optional: beside a required one it would move the
     // box away from that one's volume. Where it cannot go, it is held failed
     // with volume_in_other_region instead of refusing the create.
-    const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
     // Whether the template's agent takes volumes: it needs only the template,
     // so it is asked now, beside the volume reads, and judged before any mount
     // is prepared (a prepare may create a subdir). It was one more round trip
     // in a row on every mounted create.
-    const tplSupportRead = mountSpecs.length ? templateVolumeSupport(tpl.id) : null;
+    const tplSupportRead = mountSpecs.length
+      ? (earlyMountCaps && tpl.id === mountReadId ? earlyMountCaps : templateVolumeSupport(tpl.id)) : null;
     tplSupportRead?.catch(() => {});
-    // The volume rows read here are the first read of each mount's prepare.
-    const resolvedVolumes: ResolvedVolumes = new Map();
+    // Routing can reuse its first org-scoped rows. prepareOne still refreshes
+    // the head through the unchanged departing-writer snapshot below.
     let volHome = !mountSpecs.length ? null
       : requiredSpecs.length ? await mountsHomeElsewhere(auth.orgId, requiredSpecs, resolvedVolumes)
         : await mountsHomeElsewhere(auth.orgId, mountSpecs, resolvedVolumes);
@@ -4617,6 +4644,35 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnTxBegan = true;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
+      // The placed host's row and the name-collision check are independent, so
+      // they go out together on the transaction's connection (pipelined): one
+      // round-trip latency instead of two, inside the per-org spawn lock.
+      const placedReads = (hostId: string) => Promise.all([
+        tx.select({
+          region: hosts.region,
+          // Create consumes only policy support and warm-snapshot presence.
+          // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
+          metadata: sqlExpr`jsonb_build_object(
+            'netPolicyV', ${hosts.metadata}->'netPolicyV',
+            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates'
+          )`,
+          secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
+        })
+          .from(hosts).where(eq(hosts.id, hostId)).limit(1),
+        body.name
+          ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+              eq(sandboxes.orgId, auth.orgId),
+              eq(sandboxes.name, body.name),
+              sqlExpr`deleted_at IS NULL`,
+            )).limit(1)
+          : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
+      ]);
+      // An already reserved host is known before the keyed lookup. With no
+      // spawn lock or name check, BOTH placement reads can ride behind that
+      // lookup: moving only the CID probe leaves the host-facts reply barrier.
+      // Results belong to this attempt, never a cached host capability claim.
+      let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
+      try {
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -4664,7 +4720,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // concurrent duplicate returns 429 (cap or inflight) or 503 (no
         // capacity) before ever reaching the key INSERT below.
         if (idemKey) {
-          const [k] = await tx.select({
+          const keyQuery = tx.select({
             sandboxId: sandboxIdempotencyKeys.sandboxId,
             requestHash: sandboxIdempotencyKeys.requestHash,
             response: sandboxIdempotencyKeys.response,
@@ -4673,6 +4729,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             eq(sandboxIdempotencyKeys.actorKey, actorKey),
             eq(sandboxIdempotencyKeys.key, idemKey),
           )).limit(1);
+          // Dispatch the key query first, before the speculative read wave.
+          // inOrder hands it to postgres-js synchronously, unlike a lazy
+          // builder's .then(), so the original lookup stays first on the wire.
+          let keyRead: PromiseLike<any> = keyQuery;
+          if (early && skipSpawnLock && !body.name) {
+            [keyRead] = inOrder(tx, [keyQuery]);
+            earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+            // Says in [create-timing] that this create took this path: a keyed
+            // create can pass any test and never get here. No time, no phase moved.
+            timing.charge('keyed_wave', 0);
+          }
+          const [k] = await keyRead;
           if (k) {
             if (k.requestHash !== requestHash) { outcome = { kind: 'idem_mismatch' }; return; }
             const [prev] = await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
@@ -4763,35 +4831,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
-      // The placed host's row and the name-collision check are independent, so
-      // they go out together on the transaction's connection (pipelined): one
-      // round-trip latency instead of two, inside the per-org spawn lock.
-      const placedReads = (hostId: string) => Promise.all([
-        tx.select({
-          region: hosts.region,
-          // Create consumes only policy support and warm-snapshot presence.
-          // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
-          metadata: sqlExpr`jsonb_build_object(
-            'netPolicyV', ${hosts.metadata}->'netPolicyV',
-            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates'
-          )`,
-          secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
-        })
-          .from(hosts).where(eq(hosts.id, hostId)).limit(1),
-        body.name
-          ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
-              eq(sandboxes.orgId, auth.orgId),
-              eq(sandboxes.name, body.name),
-              sqlExpr`deleted_at IS NULL`,
-            )).limit(1)
-          : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
-      ]);
       let placement: Awaited<ReturnType<typeof schedule>>;
       let placed: Awaited<ReturnType<typeof placedReads>>;
       if (early) {
         // Reserved before this transaction, so the host is already known: its
         // vsock-cid probe rides the same pipelined round trip as the two reads.
-        [placement, placed] = await Promise.all([placeReserved(early, tx), placedReads(early.id)]);
+        const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));
+        // Join every sibling before judging errors, in the original order.
+        for (const read of reads) if (read.status === 'rejected') throw read.reason;
+        placement = (reads[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof placeReserved>>>).value;
+        placed = (reads[1] as PromiseFulfilledResult<Awaited<ReturnType<typeof placedReads>>>).value;
         timing.mark('schedule');
       } else {
         placement = early === null ? null
@@ -5298,6 +5347,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
+      } finally {
+        // A replay, refusal or SQL error still drains speculative siblings
+        // before the callback exits. Their failure cannot replace an earlier
+        // admission outcome; placement judges it only when reached above.
+        await earlyPlacement;
+      }
     })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e)) }));
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
@@ -5645,6 +5700,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return createWaitExpired(c, body.wait, finalState)
       ? c.json({ ...createBody, wait_timed_out: true }, 202, { 'Retry-After': '5' })
       : c.json(createBody, 201);
+    } finally {
+      // A replay/refusal may never judge either read. Drain every sibling,
+      // without letting an unused read's failure replace the original answer.
+      await Promise.allSettled([earlyMountCaps, ...resolvedVolumes.values()]);
+    }
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -7897,6 +7957,62 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     timing.mark('reads');
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
+    const prepareStart = (row: typeof taken, readOnlyStart = false) => {
+      const startRefsFresh = snapRefsFreshForCurrentStop(row);
+      if (hasCompleteImmutableResumeRefs(row) && !startRefsFresh) {
+        console.log(`[start] ${id}: withholding snap refs (generation ${row.snapRefsGeneration} uploaded before the current stop)`);
+      }
+      const startSnapRefs = hasCompleteImmutableResumeRefs(row) && startRefsFresh ? {
+        rootfsManifestKey: row.snapRefsRootfsKey,
+        rootfsSizeBytes:   row.snapRefsRootfsSize ?? 0,
+        memManifestKey:    row.snapRefsMemKey,
+        memSizeBytes:      row.snapRefsMemSize ?? 0,
+        sidecarS3Key:      row.snapRefsSidecarKey ?? '',
+        sidecarSizeBytes:  row.snapRefsSidecarSize ?? 0,
+        s3Bucket:          row.snapRefsBucket ?? '',
+        descriptorKey:     row.snapRefsDescriptorKey ?? '',
+        descriptorETag:    row.snapRefsDescriptorEtag ?? '',
+        generation:        row.snapRefsGeneration ?? '',
+        captureToken:      row.snapCaptureToken ?? '',
+      } : null;
+      // The stored egress policy is spliced in by the enqueue — sandbox.start is
+      // classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
+      // from scratch here, taking the per-sandbox nft chain with it.
+      //
+      // ENV, because a resume is a COLD BOOT and the guest's environment is
+      // built from the kernel cmdline the host writes at start. The agent's
+      // pendingEnvVars is in-memory, filled by sandbox.create; a start that
+      // sends none leaves a cell running with no configuration at all.
+      // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
+      // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
+      // after it — every resumed session came back unconfigured, with no
+      // model and none of its own tools, and nothing reported an error.
+      //
+      // Resident no-volume starts can prepare these reads beside capacity.
+      // Others keep the late preparation; final admission always fences the
+      // command with its own exact claim token and the tombstone predicate.
+      return prepareHostCommand({
+        hostId: row.hostId!,
+        sandboxId: id,
+        op: 'sandbox.start',
+        // runtime/orgId for the same reason sandbox.create carries them: a host
+        // that never held this sandbox has no storage identity for it and no
+        // marker to recover one from. Without these a cell resumed anywhere but
+        // its original host boots with that host's credential and 403s on every
+        // storage request. Absent on an older agent, which ignores them.
+        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                   // A big env goes by reference: the poll reads it from the
+                   // sandbox row at delivery (hostCommandEnv.ts).
+                   ...startEnvPayloadOfRow(sbx),
+                   // The address the memory image carries. Lets the host refuse an
+                   // occupied one before it fetches the snapshot from S3.
+                   ...(row.internalIp ? { ip: row.internalIp } : {}),
+                   ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+      }, { readOnlyStart });
+    };
+    let earlyStart: ReturnType<typeof prepareStart> | undefined;
+    let earlyStartAsked = 0;
+
     // A sandbox whose root disk is a volume keeps nothing on its last host:
     // its start is a cold boot of the volume's head, placed like a create.
     if (rootSandbox) {
@@ -8226,6 +8342,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
         gpus: sbx.gpus ?? 0,
       })) {
+        // Only read-only preparation overlaps this booking. A mount discovered
+        // in its fresh replay read defers its mutating work until final admission.
+        if (!volNeeds.minVolV) {
+          earlyStartAsked = Date.now();
+          earlyStart = prepareStart(taken ?? sbx, true);
+        }
         sourceReservation = await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
@@ -8469,58 +8591,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
     // self-heal /resume already had; /start was the odd one out and hit
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
-    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
-      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
-    }
-    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
-      rootfsManifestKey: fresh!.snapRefsRootfsKey,
-      rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
-      memManifestKey:    fresh!.snapRefsMemKey,
-      memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
-      sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
-	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
-      s3Bucket:          fresh!.snapRefsBucket ?? '',
-      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
-      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
-      generation:        fresh!.snapRefsGeneration ?? '',
-      captureToken:      fresh!.snapCaptureToken ?? '',
-    } : null;
-    // The stored egress policy is spliced in by the enqueue — sandbox.start is
-    // classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
-    // from scratch here, taking the per-sandbox nft chain with it.
-    //
-    // ENV, because a resume is a COLD BOOT and the guest's environment is
-    // built from the kernel cmdline the host writes at start. The agent's
-    // pendingEnvVars is in-memory, filled by sandbox.create; a start that
-    // sends none leaves a cell running with no configuration at all.
-    // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
-    // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
-    // after it — every resumed session came back unconfigured, with no
-    // model and none of its own tools, and nothing reported an error.
-    //
-    // The command's own reads (the egress replay and the size read, see
-    // prepareHostCommand) need nothing from the claim re-check below, so they go
-    // out beside it instead of after it: one database round trip fewer per
-    // start. The INSERT still waits for the claim to hold.
-    const startCommand = prepareHostCommand({
-      hostId: fresh!.hostId!,
-      sandboxId: id,
-      op: 'sandbox.start',
-      // runtime/orgId for the same reason sandbox.create carries them: a host
-      // that never held this sandbox has no storage identity for it and no
-      // marker to recover one from. Without these a cell resumed anywhere but
-      // its original host boots with that host's credential and 403s on every
-      // storage request. Absent on an older agent, which ignores them.
-      payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                 // A big env goes by reference: the poll reads it from the
-                 // sandbox row at delivery (hostCommandEnv.ts).
-                 ...startEnvPayloadOfRow(sbx),
-                 // The address the memory image carries. Lets the host refuse an
-                 // occupied one before it fetches the snapshot from S3.
-                 ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),
-                 ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-    });
+    // Admission can wait seconds. Do not carry an early policy snapshot across
+    // a queued start: refresh after a long booking, as the old path did.
+    const preparedStart = !rowMoved && earlyStart && Date.now() - earlyStartAsked < 100
+      ? earlyStart : prepareStart(fresh!);
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
     // `deleted_at IS NULL`, but everything between there and here can WAIT:
     // sandbox.unarchive inline for up to UNARCHIVE_INLINE_WAIT_MS (45 s), and
@@ -8555,35 +8629,26 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // nothing moves an unarchived row to 'starting' before this line. Matching
     // only 'starting' would refuse every archived start, which is precisely the
     // path that races a delete.
-    const stillOurs = await db.execute(sqlExpr`
-      UPDATE ${sandboxes}
-         SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
-         AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
-       RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`);
-    timing.mark('owned');
-    if (!(stillOurs as any[]).length) {
-      // Give back whatever this request booked — schedule() for a cross-host
-      // move, reserveCapacity() for an in-place start — exactly as the enqueue
-      // failure below does. The row itself is NOT touched: the delete owns it
-      // now, and writing 'stopped' over its tombstone would resurrect a sandbox
-      // the user destroyed.
-      await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
-      invalidateSbx(id);
-      console.warn(`[start] ${id}: claim lost during unarchive/fetch wait (deleted or re-claimed) — not enqueueing start`);
-      return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    }
-    claim = { state: 'starting', token: (stillOurs as any[])[0].claim_token };
-    holdStartClaim(c, id, claim);
-    invalidateSbx(id);
+    // Keep the final hand-off explicit as insert(): the wait/claim source
+    // guard recognises it, while the prepared command owns the atomic SQL.
+    const startCommand = { insert: () => preparedStart.insertStartIfClaim(sqlExpr`
+      ${startClaimHeld(claim)} AND deleted_at IS NULL
+      AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`) };
     try {
-      await startCommand.insert();
-      handOffStartClaim(c); // queued: the host's report moves the row from here
+      const queued = await startCommand.insert();
+      timing.mark('owned');
+      if (!queued) {
+        await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
+        invalidateSbx(id);
+        console.warn(`[start] ${id}: claim lost during unarchive/fetch wait (deleted or re-claimed) — not enqueueing start`);
+        return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      }
+      handOffStartClaim(c); // atomic claim + command committed; host owns it
+      invalidateSbx(id);
       timing.mark('enqueue');
     } catch (e: any) {
-      // Both branches own exactly one reservation here: schedule() for a move,
-      // reserveCapacity() for an in-place start. No command means no VM can
-      // consume it, so release and make the request safely retryable.
+      // The atomic INSERT failed, so its claim refresh rolled back too. Release
+      // only our original token; another lifecycle owner must remain untouched.
       await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
       await dropStartClaim(id, claim).catch(() => false);
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
@@ -10638,7 +10703,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
     const [prev] = await pipelinedTransaction(db, async (tx) => {
-      const previous = await tx.execute(sqlExpr`
+      const tombstone = sqlExpr`
         WITH revoked AS (
           UPDATE ${sandboxSecretBindings}
              SET revoked_at = now()
@@ -10658,35 +10723,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                   (SELECT billable_since FROM prev) AS prev_billable_since,
                   deleted_at,
                   host_id
-      `) as any[];
-      // No host, nothing to tell. sandboxes.host_id is ON DELETE SET NULL, so
-      // every stopped or archived box left on a host an operator removed has
-      // lost it, and host_commands.host_id is NOT NULL: enqueueing here failed
-      // the whole transaction and the delete 500'd forever. Nothing on disk is
-      // reachable any more, so the tombstone above is the entire delete.
-      const hostId: string | null = previous[0]?.host_id ?? null;
-      // The tombstone and destructive command are one admission decision.  The
-      // old order INSERTed sandbox.delete before deleted_at committed, leaving
-      // a window in which claimDueBackups could still see a running sandbox and
-      // queue sandbox.backup.  The host correctly refuses that delete while the
-      // backup is live, but the CP should never admit that collision.
-      if (hostId) {
-        // Final database work: the unchanged command INSERT carries COMMIT,
-        // instead of waiting a separate round trip. No work may follow it
-        // inside this callback, only the already-captured previous facts.
-        await enqueueDeleteAndCommit({
-          destroys: 'user-delete-sandbox',
-          hostId,
-          sandboxId: id,
-          op: 'sandbox.delete',
-          payload: { sandboxId: id, vsockCid: sbx.vsockCid },
-        }, tx);
-      }
-      return previous;
+      `;
+      // Keep the tombstone and command as separate ordered statements, so the
+      // command reads live mounts and the authoritative host only AFTER the
+      // tombstone. Hostless rows insert no command. Both carry one COMMIT, and
+      // any failure rolls the whole admission back before returning its facts.
+      return enqueueDeleteWithTombstone({
+        destroys: 'user-delete-sandbox',
+        sandboxId: id,
+        op: 'sandbox.delete',
+        payload: { sandboxId: id, vsockCid: sbx.vsockCid },
+      }, tx, tombstone);
     });
-    // enqueueDeleteAndCommit intentionally leaves the wake to this caller:
-    // a host must never be woken before it can see the committed tombstone and
-    // command.  Signal only after both are durable.
+    // Wake only after the terminal batch made tombstone and command durable.
     const hostId: string | null = prev?.host_id ?? null;
     if (hostId) wakeHost(hostId);
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()

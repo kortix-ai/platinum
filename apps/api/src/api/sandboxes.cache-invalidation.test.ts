@@ -68,7 +68,7 @@ function invalidatedWithin(end: number, span = 48): boolean {
 test('the scan finds real writes (a lint that matches nothing passes vacuously)', () => {
   // This is the failure mode that hides regressions: a pattern that quietly
   // stops matching makes every assertion below trivially true.
-  expect(lifecycleWrites().length).toBeGreaterThan(10);
+  expect(lifecycleWrites().length).toBeGreaterThanOrEqual(10);
 });
 
 test('every lifecycle write invalidates the exec cache', () => {
@@ -86,6 +86,14 @@ test('the delete route — the exact 2026-07-30 path — invalidates', () => {
   expect(i).toBeGreaterThan(-1);
   const { end } = statementAt(i);
   expect(invalidatedWithin(end)).toBe(true);
+});
+
+test('the start hand-off invalidates on both outcomes', () => {
+  // Its state write lives in prepareHostCommand's atomic statement, out of this
+  // scan's reach, so the route that runs it is pinned by name.
+  const at = LINES.findIndex((l) => l.includes('const queued = await startCommand.insert();'));
+  expect(at).toBeGreaterThan(-1);
+  expect(LINES.slice(at, at + 12).filter((l) => l.includes('invalidateSbx(')).length).toBe(2);
 });
 
 test('invalidateSbx sweeps by id across org buckets, never a single guessed key', () => {

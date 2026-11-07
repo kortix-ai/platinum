@@ -13,10 +13,10 @@ test('DELETE commits its tombstone before publishing sandbox.delete', () => {
   // before this write committed previously let the reconciler enqueue a backup
   // for the same sandbox, which made the host defer delete to avoid deleting a
   // live rootfs.  The command must therefore be inserted through the SAME tx.
-  expect(route).toMatch(/pipelinedTransaction\(db, async \(tx\) => \{[\s\S]*deleted_at = now\(\)[\s\S]*await enqueueDeleteAndCommit\([\s\S]*\}, tx\);/);
-  // The helper commits the entire admission; only returning captured facts may
-  // follow it. A later query or callback would execute outside the transaction.
-  expect(route).toMatch(/await enqueueDeleteAndCommit\([\s\S]*?\}, tx\);\s*\}\s*return previous;\s*\}\);/);
+  expect(route).toMatch(/pipelinedTransaction\(db, async \(tx\) => \{\s*const tombstone = sqlExpr`[\s\S]*deleted_at = now\(\)[\s\S]*return enqueueDeleteWithTombstone\(/);
+  // Its returned promise IS the terminal work. No callback query or fallible
+  // work may follow the batch, because it carries COMMIT on the same wire.
+  expect(route).toMatch(/return enqueueDeleteWithTombstone\(\{[\s\S]*?op: 'sandbox.delete',[\s\S]*?\}, tx, tombstone\);\s*\}\);/);
   // And the wake stays OUTSIDE the transaction. A sandbox whose host was
   // removed has none to wake, so the id is read from the row the tombstone
   // returned rather than the possibly-cached sbx.

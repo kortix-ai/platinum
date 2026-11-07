@@ -854,7 +854,7 @@ import { ulid } from 'ulid';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { inOrder, type PipelinedTx } from './db/pipeline';
-import { hostCommands } from './db/schema';
+import { hostCommands, sandboxes } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
@@ -1165,32 +1165,39 @@ export async function enqueueHostCommand<O extends string>(
 }
 
 /**
- * The final operation of a user DELETE's top-level pipelined transaction.
- * Build the normal delete row, evaluating its RW-volume allowance inside the
- * final INSERT instead of waiting a separate probe. No wake: the caller signals only
- * after this resolves. Nothing fallible or database-backed may follow this
- * inside the callback, and it must never run inside a savepoint.
+ * User DELETE admission whose unchanged tombstone is already built. The host
+ * comes from the sandbox AFTER that statement executes, not from a cached row
+ * or from a reply we must wait for. These remain TWO statements: the command's
+ * live-RW allowance must retain its ordinary post-tombstone snapshot.
+ *
+ * This is the terminal batch of a top-level pipelined transaction. No query or
+ * fallible work may follow it in the callback; the caller wakes only after the
+ * returned pre-transition facts and the command have committed together.
  */
-export async function enqueueDeleteAndCommit(
-  args: Omit<EnqueueIn<'sandbox.delete'>, 'phase'>,
+export async function enqueueDeleteWithTombstone(
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string },
   tx: PipelinedTx,
-): Promise<string> {
+  tombstone: SQL,
+): Promise<any[]> {
   const baseline = policyFor(args.op).visibilityTimeoutS;
-  // Only this terminal path folds the unlocked mount probe into its write.
-  // The tombstone has already completed, so neither its billing snapshot nor
-  // the secret epoch's lock boundary moves. A later ordinary INSERT snapshot
-  // answers the same live-RW question; no mount-row lock is introduced.
-  // Giving commandRow an explicit timeout suppresses its separate probe.
-  const command = await commandRow({ ...args, visibilityTimeoutS: args.visibilityTimeoutS ?? baseline }, tx);
-  const visibilityTimeoutS = args.visibilityTimeoutS === undefined && args.sandboxId
+  // Delete is a no-TAP op: commandRow does no replay or scratch work. An
+  // explicit timeout suppresses its mount probe; the INSERT takes that snapshot
+  // itself. The placeholder host never reaches the row sent to Postgres.
+  const command = await commandRow({ ...args, hostId: '', visibilityTimeoutS: args.visibilityTimeoutS ?? baseline }, tx);
+  const visibility = args.visibilityTimeoutS === undefined
     ? sql`${baseline} + CASE WHEN EXISTS (
         SELECT 1 FROM volume_mounts
          WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL
            AND read_only IS NOT TRUE
       ) THEN ${VOL_FLUSH_EXTRA_S} ELSE 0 END`
-    : command.visibilityTimeoutS;
-  await tx.send([tx.insert(hostCommands).values({ ...command, visibilityTimeoutS })], { commit: true });
-  return command.id;
+    : sql`${command.visibilityTimeoutS}`;
+  const [previous] = await tx.send([tombstone, sql`
+    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${JSON.stringify(command.payload)}::jsonb,
+           ${command.status}, ${visibility}, ${command.maxAttempts}
+      FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL
+  `], { commit: true });
+  return previous;
 }
 
 /**
@@ -1227,15 +1234,49 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>): { insert: () => Promise<string> } {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean } = {}) {
   const args = argsIn as EnqueueArgs;
-  const row = commandRow(args);
+  if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
+  // Early resident preparation may only READ. A concurrently attached volume
+  // defers the entire build to admission rather than moving scratch or mounts
+  // while capacity/ownership can still refuse this start.
+  const row = commandRow(args, undefined, opts.readOnlyStart);
   row.catch(() => {});
-  return { insert: async () => insertCommand(args, await row) };
+  const ready = async () => (await row) ?? (await commandRow(args));
+  return {
+    insert: async () => insertCommand(args, (await ready())!),
+    insertStartIfClaim: async (claimWhere: SQL): Promise<boolean> => {
+      if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
+      const command = (await ready())!;
+      // The final claim and its command are ONE autocommitted statement. A
+      // stale token or tombstone produces no command; an INSERT failure also
+      // rolls back the claim refresh. No retry and no wake before durability.
+      const rows = await db.execute(sql`
+        WITH claimed AS (
+          UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
+           WHERE id = ${args.sandboxId} AND ${claimWhere}
+          RETURNING id
+        )
+        INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+        SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
+               ${JSON.stringify(command.payload)}::jsonb, ${command.status},
+               ${command.visibilityTimeoutS}, ${command.maxAttempts}
+          FROM claimed c
+        RETURNING id
+      `) as Array<{ id: string }>;
+      if (!rows.length) return false;
+      wakeHost(args.hostId);
+      return true;
+    },
+  };
 }
 
+type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
+
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
-async function commandRow(args: EnqueueArgs, tx?: any) {
+async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1257,6 +1298,7 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   const replayP = withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
+  if (readOnlyStart && replay.volMounts) return null;
   args.phase?.('enq_replay', performance.now() - t0);
   // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
   // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
@@ -1325,7 +1367,7 @@ async function commandRow(args: EnqueueArgs, tx?: any) {
   };
 }
 
-async function insertCommand(args: EnqueueArgs, command: Awaited<ReturnType<typeof commandRow>>, tx?: any): Promise<string> {
+async function insertCommand(args: EnqueueArgs, command: CommandRow, tx?: any): Promise<string> {
   const dbOrTx = tx ?? db;
   const id = command.id;
 

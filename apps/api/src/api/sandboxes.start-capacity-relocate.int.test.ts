@@ -15,7 +15,7 @@
 // source books nothing, the target is booked exactly once, and an early source
 // booking is given back on every early return.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
@@ -257,6 +257,22 @@ describe('/start when the source host is full', () => {
       expect(await alloc(src)).toEqual(srcBefore);
       expect(await alloc(tgt)).toMatchObject({ cpu: 2, ram: 1024, disk: 4 });
     } finally { await finish(); }
+  });
+
+  dbTest('a relocation never reuses reads prepared for the source, however quick it is', async () => {
+    // A real fetch outlasts the freshness window, which would hide this. With the
+    // clock held inside it, only rowMoved keeps the start off the host it left.
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const tgt = await host(fam);
+    const id = await stopped(src);
+    const finish = fakeFetch(tgt);
+    const clock = spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      expect((await start(id)).status).toBe(200);
+      expect(await ops(tgt)).toContain('sandbox.start');
+      expect(await ops(src)).not.toContain('sandbox.start');
+    } finally { clock.mockRestore(); await finish(); }
   });
 
   dbTest('a source WITH room keeps the resume local and books it exactly once', async () => {

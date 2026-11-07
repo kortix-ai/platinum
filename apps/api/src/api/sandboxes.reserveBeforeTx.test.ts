@@ -21,12 +21,16 @@ test('the early reservation and the in-transaction schedule() ask for the same p
   expect(handler).toContain(': await schedule(unpinnedPlacement(deferral, roomiest), tx);');
   // The cid is still drawn inside the collision-retried transaction, on the
   // same round trip as the placed host's reads; no reservation = no capacity.
-  expect(handler).toContain('[placement, placed] = await Promise.all([placeReserved(early, tx), placedReads(early.id)]);');
+  // A keyed create sends the same pair behind its lookup, and reuses that answer.
+  expect(handler).toContain('earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);');
+  expect(handler).toContain('const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));');
   expect(handler).toContain('placement = early === null ? null');
 });
 
 test('the placed host is read once, after placement is known, on every path', () => {
-  expect((handler.match(/placedReads\(/g) ?? []).length).toBe(2); // one call per path
+  // One call per path: scheduled, reserved, and reserved behind a keyed lookup.
+  // The last two share `earlyPlacement`, so a keyed create still sends one.
+  expect((handler.match(/placedReads\(/g) ?? []).length).toBe(3);
   expect(handler).toMatch(/if \(!placement\) \{ outcome = \{ kind: 'no_capacity', pinnedHostId, workerHost \}; return; \}\s+placed = await placedReads\(placement\.hostId\);/);
 });
 

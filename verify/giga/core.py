@@ -357,8 +357,8 @@ class Ctx:
         return code, {"error": "retries exhausted"}, ms
 
     # ---- sandboxes: always cleaned up, always within budget ----
-    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
-        self.reserve()
+    def create_body(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        """The body create() posts, for a check that sends the create itself."""
         cpu, ram, disk = shape or self.t.shape
         lo = self.t.meta.get("min_shape")  # the target template's own minimum (kortix-twin: 4 vCPU)
         if lo and (template or self.t.template) == self.t.template:
@@ -367,9 +367,14 @@ class Ctx:
                 "metadata": {"giga_run": self.run_id, **(metadata or {})}, **extra}
         if wait:
             body["wait"] = True
+        return body
+
+    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        self.reserve()
+        body = self.create_body(template, shape, metadata, wait, **extra)
         code, b, ms = self.req("POST", "/v1/sandboxes", body, timeout=180)
         if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
-            raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
+            raise Fail(f"create {body['template']} {body['cpu']}c/{body['ram_mb']}MB -> HTTP {code}: {str(b)[:200]}")
         self.adopt(b["id"])
         if wait and (code == 202 or b.get("wait_timed_out")):
             # The create's wait ran out before the box ran (#1650: 202 + wait_timed_out). A
