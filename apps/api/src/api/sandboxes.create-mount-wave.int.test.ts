@@ -10,6 +10,7 @@ import { K, setConfig } from '../config';
 import * as service from '../vol/service';
 import * as directory from '../vol/directory';
 import * as mounts from '../vol/mounts';
+import * as phaseClock from '../createPhaseClock';
 import { sandboxesRoute } from './sandboxes';
 
 const pg = intPg();
@@ -51,6 +52,31 @@ afterAll(async () => {
     else await pg`DELETE FROM app_config WHERE key = ${k}`;
   }
   await pg.end();
+});
+
+dbTest('[create-timing] says which of the two early reads went out', async () => {
+  const real = phaseClock.createPhaseClock;
+  const seen: string[] = [];
+  const clock = spyOn(phaseClock, 'createPhaseClock').mockImplementation((...a: any[]) => {
+    const c = (real as any)(...a), charge = c.charge.bind(c);
+    return { ...c, charge: (name: string, ms: number) => { seen.push(name); charge(name, ms); } };
+  });
+  const caps = spyOn(mounts, 'templateVolumeSupport').mockResolvedValue(true);
+  const resolve = spyOn(service, 'resolveVolume').mockResolvedValue(null);
+  const regional = spyOn(directory, 'directoryMatters').mockReturnValue(true);
+  const marks = async (template: string) => {
+    seen.length = 0;
+    await create(mounted(template));
+    return seen.filter((n) => n === 'mount_wave' || n === 'route_wave');
+  };
+  try {
+    expect(await marks(tpl)).toEqual(['mount_wave', 'route_wave']);
+    regional.mockReturnValue(false);
+    expect(await marks(tpl)).toEqual(['mount_wave']);
+    regional.mockReturnValue(true);
+    expect(await marks(await template('wave-by-name'))).toEqual(['mount_wave', 'route_wave']);
+    expect(await marks('wave-by-name')).toEqual([]);
+  } finally { clock.mockRestore(); caps.mockRestore(); resolve.mockRestore(); regional.mockRestore(); }
 });
 
 dbTest('caps and deduplicated org-scoped routing both start before the template reply', async () => {

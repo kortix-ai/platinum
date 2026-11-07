@@ -4,9 +4,11 @@ concurrently it is sent.
 A keyed create takes its own path on the wire: the reserved host's CID probe and
 facts go out behind the key lookup (#3021). It takes that path only with no `name`
 in the body, a token that is not an admin's and a template not pinned to a host, so
-these bodies carry no name. A pass here does not prove that path ran: the
-`keyed_sandbox` metric names the box, and its [create-timing] line on the control
-plane says what it did.
+these bodies carry no name. A mounted create by template id sends its caps and
+routing reads early (#3025), so the mounted body names the template by id. A pass
+here does not prove either path ran: the `keyed_sandbox` metric names the box, and
+its [create-timing] line on the control plane says what it did (keyed_wave,
+mount_wave, route_wave).
 """
 from __future__ import annotations
 
@@ -93,14 +95,14 @@ def keyed_create_race(ctx):
 def keyed_create_mounted(ctx):
     """A keyed create with a sub-path mount sees the folder and replays to the same box; a second
     create shares the volume at node level and runs beside it."""
-    _, tpl = shared_template(ctx)
+    tid, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
         try:
             v, _ = vols.make("keyed")
             must_put(ctx, v, "/users/42/seed.txt", b"keyed-seed")
             key = key_for("mount")
-            body = ctx.create_body(template=tpl, volumes={"/data": {"volume": v, "subdir": "/users/42"}})
+            body = ctx.create_body(template=tid, volumes={"/data": {"volume": v, "subdir": "/users/42"}})
             a = first(ctx, body, key)
             out, _, _ = ctx.exec(a, "cat /data/seed.txt")
             if out.strip() != "keyed-seed":

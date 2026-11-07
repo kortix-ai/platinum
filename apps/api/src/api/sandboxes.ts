@@ -3645,7 +3645,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && raw.template.startsWith('tpl_') && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
     const earlyMountCaps = mountReadId ? templateVolumeSupport(mountReadId) : null;
     earlyMountCaps?.catch(() => {});
+    // Say in [create-timing] that these reads went early: a mounted create by
+    // name passes every test and never gets here. No time, no phase moved.
+    if (mountReadId) timing.charge('mount_wave', 0);
     if (mountReadId && directoryMatters()) {
+      timing.charge('route_wave', 0);
       // Match routing's required-only choice. Optional siblings start at
       // prepare, not as extra response barriers on a forwarding/refusal path.
       for (const s of requiredSpecs.length ? requiredSpecs : mountSpecs) {
