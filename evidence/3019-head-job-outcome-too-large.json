@@ -11,7 +11,7 @@
       "before": 41,
       "n": 123,
       "where": "prod",
-      "window": "2026-11-07T06:42Z/2026-11-07T06:45Z",
+      "window": "2026-11-07T06:31Z/2026-11-07T06:34Z",
       "source": "[req] lines via pt-cp: 123 reads in 180 s for vm_01M6ETSR63N8FQVRQPA2M7R4DW on host D7PXEF"
     },
     {
@@ -20,7 +20,7 @@
       "before": 35,
       "n": 35,
       "where": "prod",
-      "window": "2026-11-07T07:00Z",
+      "window": "2026-11-07T06:35Z",
       "source": "pendingJobs in the mount's state.json on the host, joined read-only to volume_merge_jobs: 35 of 35 done, the last at 2026-11-04T14:33:00Z"
     },
     {
@@ -29,7 +29,7 @@
       "before": 3,
       "n": 3,
       "where": "prod",
-      "window": "last 3 hours to 2026-11-07T07:00Z",
+      "window": "last 3 hours to 2026-11-07T06:34Z",
       "source": "read-only host_commands, op volume.gateway.subimage, this volume: bytes 10738115704, max_bytes 10737418240"
     },
     {
