@@ -569,9 +569,9 @@ export async function finalizeInterval(args: {
     // batch), then the watermark FOR UPDATE and liveness check share a flight
     // on the transaction's one connection. The lock still executes first. If
     // its try-lock is denied the reads were wasted and nothing is written.
-    // The boundary is re-read AGAIN below, after the watermark lock: this
-    // generation snapshot cannot replace that cutover fence.
-    const [generation, wmRows, aliveRows] = await Promise.all([
+    // The boundary is re-read AGAIN behind the watermark lock in this batch:
+    // the earlier generation snapshot cannot replace that cutover fence.
+    const initial = await Promise.allSettled([
       lockBillingConfig(tx, 'try-shared'),
       tx.execute(sql`
         SELECT billed_through, storage_billed_through, finalized_at, open_ver,
@@ -589,7 +589,25 @@ export async function finalizeInterval(args: {
         SELECT 1 AS ok, billable_since,
                EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
           FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
+      // Separate statements on THIS connection, behind FOR UPDATE. READ
+      // COMMITTED snapshots when each executes, even if its request left
+      // before the lock's answer. A CTE joining the lock and reads would not.
+      tx.execute(sql`
+        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as Promise<any[]>,
+      tx.execute(sql`
+        SELECT id, bill_state, cpu, ram_mb, disk_gb,
+               cpu_price_micros, ram_price_micros, storage_price_micros,
+               period_start::text AS period_start, settled_through::text AS settled_through
+          FROM billing_usage_segments
+         WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
     ]);
+    // Join every speculative read before an early return or rollback. Keep
+    // the original lock/watermark/liveness error ahead of a later 25P02.
+    const failedRead = initial.find((r) => r.status === 'rejected');
+    if (failedRead?.status === 'rejected') throw failedRead.reason;
+    const [generation, wmRows, aliveRows, boundaryRows, rowsSeg] = initial.map(
+      (r) => (r as PromiseFulfilledResult<any>).value,
+    );
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
     // not yet read an anchor. Do not discard a stop interval merely because a
@@ -714,20 +732,10 @@ export async function finalizeInterval(args: {
       // boundary's lead time made that window unlikely, not impossible; holding
       // the same lock for the boundary and for the claim makes it unreachable.
       //
-      // The boundary and the open segments are sent together: two reads that need nothing from
-      // each other, after the same lock. On the transaction's one connection the server still
-      // runs them in this order, so nothing above changes but the wait (one round trip fewer on
-      // every stop and delete finalize, cp-roundtrips delete).
-      const [[b], rowsSeg] = await Promise.all([
-        tx.execute(sql`
-          SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as Promise<any[]>,
-        tx.execute(sql`
-          SELECT id, bill_state, cpu, ram_mb, disk_gb,
-                 cpu_price_micros, ram_price_micros, storage_price_micros,
-                 period_start::text AS period_start, settled_through::text AS settled_through
-            FROM billing_usage_segments
-           WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
-      ]);
+      // The reads were already sent behind the watermark lock above. Only
+      // decode them once the locked generation and live watermark require
+      // accumulators; denied/disabled/finalized paths discard their answers.
+      const [b] = boundaryRows;
       boundaryMs = writerBoundaryMs(b?.txt);
       for (const g of rowsSeg) {
         if (g.bill_state !== 'compute' && g.bill_state !== 'storage') continue;
