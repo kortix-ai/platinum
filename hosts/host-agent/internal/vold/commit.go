@@ -2536,6 +2536,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			Overwritten: []Overwrite{}, Skipped: []Overwrite{}, DurationMs: time.Since(fin.t0).Milliseconds()}
 		req.Command = &CommitCommand{IDs: fin.ids, Result: planned}
 	}
+	req.SaveAfter = m.saveAfter(e)
 	tCAS0 := time.Now()
 	// The point of no return: once sent, the head CAS may land, and a try
 	// cut after it would leave its epoch frozen under an id the control

@@ -141,7 +141,12 @@ type MountStats struct {
 	// NoiseBytes: the last thaw's superblock bookkeeping a clean mount
 	// holds, which no commit takes (onlyThawNoise) and DirtyBytes leaves
 	// out. A stop's late-write check still counts it.
-	NoiseBytes    int64     `json:"noiseBytes,omitempty"`
+	NoiseBytes int64 `json:"noiseBytes,omitempty"`
+	// SaveSeq: the oldest live epoch, the one the next landing commit
+	// takes. It only grows as commits land (a generation's epochs are
+	// numbered in order and persist), so it orders samples of DirtyBytes
+	// against the figure a commit carries (SaveFigure.Seq).
+	SaveSeq       int64     `json:"saveSeq,omitempty"`
 	Epochs        int       `json:"epochs"`
 	PendingEpochs int       `json:"pendingEpochs"`
 	BaseCommitID  string    `json:"baseCommitId"`
@@ -580,12 +585,14 @@ func (m *Mount) StatsNow() (MountStats, bool) {
 func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	ls := m.acquire()
 	defer m.release(ls)
-	var dirty int64
+	var dirty, seq int64
 	if ls.active != nil {
 		dirty += ls.active.bm.setUnits.Load() * UnitSize
+		seq = minSeq(seq, ls.active.id)
 	}
 	for _, e := range ls.frozen {
 		dirty += e.bm.setUnits.Load() * UnitSize
+		seq = minSeq(seq, e.id)
 	}
 	var v *stView
 	var stale bool
@@ -600,14 +607,14 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	} else {
 		v, stale = m.viewNow()
 		if dirty > 0 {
-			unsaved = m.unsavedSince(v)
+			unsaved = m.unsavedSince(v, nil)
 		}
 	}
 	s := MountStats{
 		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
 		ThrottleBps: m.bpRate.Load(), RpoTargetS: v.Policy.rpoTarget(), DrainBps: m.drain(), RpoCuts: m.rpoCuts.Load(),
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
-		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
+		DirtyBytes: dirty, SaveSeq: seq, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
 		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
 		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(), Faulted: m.faulted.Load(), Wedged: m.wedged.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),

@@ -85,6 +85,10 @@ type volSaveMount struct {
 	LastCommitAt string `json:"lastCommitAt,omitempty"`
 	Backpressure bool   `json:"backpressure,omitempty"`
 	Error        string `json:"error,omitempty"`
+	// SaveSeq (vold MountStats.SaveSeq) orders this sample against the
+	// figure a commit sent with its submit: the control plane keeps the
+	// newer of the two.
+	SaveSeq int64 `json:"saveSeq,omitempty"`
 }
 
 // volSaveList is the heartbeat's volSave: every writable mount the daemon
@@ -100,7 +104,7 @@ func volSaveList(mounts []vold.MountInfo) []volSaveMount {
 		if m.ReadOnly || m.VolumeDeleted {
 			continue // a deleted volume has nothing left to save
 		}
-		e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes}
+		e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes, SaveSeq: m.SaveSeq}
 		if !m.LastCommitAt.IsZero() {
 			e.LastCommitAt = m.LastCommitAt.UTC().Format(time.RFC3339Nano)
 		}

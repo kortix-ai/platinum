@@ -12,7 +12,7 @@ import { withRetry } from '../db/retry';
 import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMergeJobs, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
 import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
-import { beginIntent, beginIntentGuarded, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
+import { beginIntent, beginIntentGuarded, commitById, completeMerge, dirtySeqOf, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage } from './mounts';
 
@@ -121,6 +121,13 @@ const CommitBody = IntentBody.extend({
   // One this control plane cannot take is dropped the same way (commandOf),
   // never a reason to refuse the commit.
   command: z.unknown().optional(),
+  // What the mount holds unsaved once this commit lands (vold SaveFigure),
+  // written on its row with the commit. Advisory: one that does not parse is
+  // dropped, never a reason to refuse the commit.
+  saveAfter: z.object({
+    dirtyBytes: z.number().int().nonnegative(), seq: z.number().int().positive().max(0xffffffff),
+    unsavedSince: z.string().max(64).refine((v) => !Number.isNaN(Date.parse(v))).optional(),
+  }).optional().catch(undefined),
 });
 const CommandBody = z.object({
   ids: z.array(z.string().min(1).max(64)).min(1).max(16),
@@ -529,6 +536,9 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
         meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
         pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
         generation: b.generation ?? null, finish: mountId ? commandOf(b.command) : undefined,
+        saveAfter: mountId && b.saveAfter
+          ? { dirtyBytes: b.saveAfter.dirtyBytes, seq: b.saveAfter.seq, unsavedSince: b.saveAfter.unsavedSince ? new Date(b.saveAfter.unsavedSince).toISOString() : null }
+          : undefined,
       }), SUBMIT_RETRY));
     } catch (e) {
       if (e instanceof SubmitRefused) return e.reply ?? await denyMount(hostId, b.volumeId, mountId, 'this host does not own that mount or volume');
@@ -728,7 +738,7 @@ const ghostMissingSince = new Map<string, Map<string, number>>();
  */
 export async function hostVolSave(hostId: string, raw: unknown[], complete = false,
   opts: { ghostGraceMs?: number } = {}): Promise<number> {
-  const rows: Array<{ id: string; gen: number; dirty: number; since: string | null; last: string | null; bp: boolean }> = [];
+  const rows: Array<{ id: string; gen: number; dirty: number; since: string | null; last: string | null; bp: boolean; seq: number | null }> = [];
   // The mounts the host names, whether or not the rest of the entry parses,
   // and whether it named every one: only then does absence mean anything.
   const listed: string[] = [];
@@ -741,7 +751,8 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     if (gen == null) continue;
     const ts = (v: unknown) => (typeof v === 'string' && v.length <= 64 && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : null);
     rows.push({ id: r.mountId, gen, dirty: typeof r.dirtyBytes === 'number' && r.dirtyBytes >= 0 ? Math.floor(r.dirtyBytes) : 0,
-      since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true });
+      since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true,
+      seq: typeof r.saveSeq === 'number' && Number.isInteger(r.saveSeq) && r.saveSeq > 0 && r.saveSeq <= 0xffffffff ? r.saveSeq : null });
   }
   // Every UPDATE below locks its rows first, in id order, and skips a row
   // another transaction holds: the host lists its mounts in no set order,
@@ -797,10 +808,16 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     notifyVol(mountKey(r.id));
     void scheduleMountSync(r.id).catch((e) => console.warn(`[vol] sync of revived mount ${r.id}: ${e?.message ?? e}`));
   }
+  // A beat dated by its save sequence never takes the row's figures back
+  // past a later one: a commit writes what it leaves unsaved as it lands
+  // (submitCommit saveAfter), and a beat sampled before that, still counting
+  // the bytes it saved, arrives after it. An undated beat (an older host)
+  // applies as before.
+  const fresh = sql`(x.seq IS NULL OR m.dirty_seq IS NULL OR ${dirtySeqOf(sql`x.gen`, sql`x.seq`)} >= m.dirty_seq)`;
   const res = await db.execute(sql`
     WITH x AS MATERIALIZED (
       SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-        AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)),
+        AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean, seq bigint)),
     l AS MATERIALIZED (
       SELECT m.id FROM volume_mounts m JOIN x ON x.id = m.id
        WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
@@ -808,7 +825,10 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
               OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))
        ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET
-      dirty_bytes = x.dirty, unsaved_since = x.since, backpressure = x.bp,
+      dirty_bytes = CASE WHEN ${fresh} THEN x.dirty ELSE m.dirty_bytes END,
+      unsaved_since = CASE WHEN ${fresh} THEN x.since ELSE m.unsaved_since END,
+      dirty_seq = CASE WHEN x.seq IS NOT NULL AND ${fresh} THEN ${dirtySeqOf(sql`x.gen`, sql`x.seq`)} ELSE m.dirty_seq END,
+      backpressure = x.bp,
       last_commit_at = GREATEST(m.last_commit_at, x.last)
     FROM x, l
     WHERE m.id = x.id AND m.id = l.id AND m.generation = x.gen`);
