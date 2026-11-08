@@ -76,9 +76,9 @@ DOC = {"feature": "db-econnreset-transient", "claim": "A socket reset answers 50
 
 
 class RenderTests(unittest.TestCase):
-    def render(self, jobs, evidence=None, pr=PR):
+    def render(self, jobs, evidence=None, pr=PR, pr_dyn_status=("success", "✅ create_named PASS (keyed_create 900) · light 153/153 · lane e5419d1af")):
         return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
-                                generated="2026-11-02 17:00 UTC")
+                                generated="2026-11-02 17:00 UTC", pr_dyn_status=pr_dyn_status)
 
     def test_a_cancelled_run_is_no_result_not_green(self):
         # #2583: a push superseded the first Tests run; its 15 cancelled jobs read "✅ 0/15 CI jobs".
@@ -93,7 +93,7 @@ class RenderTests(unittest.TestCase):
     def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))
-        self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS", md)
+        self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS · on the lane PASS", md)
         self.assertIn("> A socket reset answers 503; 2 prod 500s in 24 h.", md)
         for row in ("| CI | ✅ 20 pass · 0 fail · 2 skip |", "| Evidence | ✅ 1 metric · 1 test fails without the change |",
                     "| Pre-prod gate | ✅ PASS · 213/214 dynamic · latency 1/1 steady |"):
@@ -311,6 +311,8 @@ class FakeGitHub(pr_report.GitHub):
             return log(" 3 pass", " 0 fail")
         if "/contents/evidence" in path:
             raise RuntimeError("HTTP 404")
+        if "/statuses" in path and method == "GET":
+            return []
         if "/issues/2487/comments" in path and method == "GET":
             return copy.deepcopy(self.comments)
         if method == "POST":
@@ -377,6 +379,41 @@ class ConciseTests(unittest.TestCase):
         self.assertLessEqual(len([l for l in screen.splitlines() if l.strip() and not l.startswith(("%%", "  ", "xychart", "```"))]), 14, screen)
 
 
+class PrDynamicTests(unittest.TestCase):
+    """A feature PR's dynamic tests run on the lane on its own head before merge (pr-dynamic.py posts
+    `Benchmaxxer / dynamic`); the report shows that status and its numbers, and is never ✅ without it."""
+
+    def render(self, status, pr_dyn=None):
+        return pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g",
+                                pr_dyn=pr_dyn, pr_dyn_status=status)
+
+    def test_not_run_yet_waits_and_says_so(self):
+        md = self.render(None)
+        self.assertTrue(md.splitlines()[1].startswith("## ⏳"), md.splitlines()[1])
+        self.assertIn("on the lane not run yet", md.splitlines()[1])
+        self.assertIn("| Dynamic test on this PR | ⏳ not run yet", md)
+
+    def test_a_failure_on_the_lane_is_red_with_what_failed(self):
+        md = self.render(("failure", "❌ live_convert FAIL · light 153/153 · lane e5419d1af"))
+        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
+        self.assertIn("| Dynamic test on this PR | ❌ live_convert FAIL · light 153/153 · lane e5419d1af |", md)
+
+    def test_a_pass_draws_its_numbers_and_survives_a_later_ci_post(self):
+        d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 153/153", "at": "t",
+             "checks": {"lifecycle.create_named_unkeyed": {"status": "pass", "timings": {"unkeyed_named_create": [568.7]}}}}
+        md = self.render(("success", "✅ create_named_unkeyed PASS (unkeyed_named_create 569) · light 153/153"), d)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+        self.assertIn('title "Dynamic tests on the lane, this PR: 1 pass, 0 not passing (median ms)"', md)
+        self.assertEqual(pr_report.pr_dynamic_from(md, PR["head"]["sha"])["checks"]["lifecycle.create_named_unkeyed"]["status"], "pass")
+        self.assertIsNone(pr_report.pr_dynamic_from(md, "f" * 40))   # another head: nothing carried over
+
+    def test_a_fix_pr_needs_no_lane_run(self):
+        plain = dict(PR, labels=[{"name": "ready-for-test"}])
+        md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
+        self.assertNotIn("Dynamic test on this PR", md)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+
+
 class ReleaseGateTests(unittest.TestCase):
     """A PR whose own head was not gated shows the dynamic tests of the release gate that carried it."""
 
@@ -399,7 +436,8 @@ class ReleaseGateTests(unittest.TestCase):
             return g
         ok = {"check": "startkind.resume.remote_decode", "status": "pass", "timings": {"resume_decode_ttfc": [2501.6, 2413.2]},
               "metrics": {"resume_decode_host_p50": {"fetch_decode_ms": 3.4, "fetch_decoded_chunks": 2650.0}}}
-        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(ok)])
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(ok)],
+                              pr_dyn_status=("success", "✅ create_named PASS (keyed_create 900) · light 153/153 · lane e5419d1af"))
         self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
         self.assertIn("dynamic test PASS", md.splitlines()[1])
         self.assertIn("| Dynamic test | ✅ PASS `startkind.resume.remote_decode` · resume_decode_ttfc 2,501.6 · fetch_decode_ms 3.4", md)

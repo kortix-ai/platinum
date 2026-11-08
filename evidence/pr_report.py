@@ -20,6 +20,28 @@ import check  # noqa: E402
 from gate_eval import gate_eval  # noqa: E402
 
 MARKER = "<!-- platinum-pr-report -->"
+# The PR runner's status: a feature PR's dynamic tests on the load lane, on its own head, before merge
+# (research_notes/autoeng-loop/preprod/pr-dynamic.py; infra/ci/test_lanes.py pr_verdict requires it).
+DYNAMIC_CONTEXT = "Benchmaxxer / dynamic"
+PR_DYNAMIC_EMBED = re.compile(r"<!-- pr-dynamic:(\{.*?\}) -->", re.S)
+
+
+def pr_dynamic_embed(d):
+    """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
+    keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
+            "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms")} for c, r in (d.get("checks") or {}).items()}}
+    return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
+
+
+def pr_dynamic_from(body, sha):
+    m = PR_DYNAMIC_EMBED.search(body or "")
+    if not m:
+        return None
+    try:
+        d = json.loads(m.group(1))
+    except ValueError:
+        return None
+    return d if d.get("sha") == sha else None
 API = "https://api.github.com"
 TESTS_WORKFLOW = "tests.yml"
 
@@ -227,6 +249,30 @@ class GitHub:
                 except ValueError as e:
                     out.append((f["path"], {"$invalid": str(e)}))
         return out
+
+    def dynamic_status(self, sha):
+        """The head's newest `Benchmaxxer / dynamic` status (the PR runner, pr-dynamic.py): (state, description) or None."""
+        try:
+            rows = self._req("GET", f"/repos/{self.repo}/commits/{urllib.parse.quote(sha)}/statuses?per_page=100")
+        except RuntimeError:
+            return None
+        rows = [r for r in rows or [] if r.get("context") == DYNAMIC_CONTEXT]
+        if not rows:
+            return None
+        r = max(rows, key=lambda r: r.get("created_at") or "")
+        return r.get("state"), r.get("description") or ""
+
+    def report_body(self, pr_number):
+        """The body of this PR's report comment, or ''."""
+        page = 1
+        while True:
+            cs = self._req("GET", f"/repos/{self.repo}/issues/{pr_number}/comments?per_page=100&page={page}")
+            for c in cs:
+                if MARKER in (c.get("body") or ""):
+                    return c.get("body") or ""
+            if len(cs) < 100:
+                return ""
+            page += 1
 
     def contains(self, head, base):
         """Whether commit `head` contains `base` (base is head or an ancestor of it)."""
@@ -544,7 +590,7 @@ def dynamic_chart(docs, gates):
                  _axis_labels(labels, 40), bars[:8], y="ms", colors="#2a9d8f, #af8de8")
 
 
-def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
+def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
     s = summarize_jobs(jobs)
@@ -560,6 +606,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     dyn = dynamic_results(docs, gates)
     dyn_bad = [c for c, st, _ in dyn if st is not None and st != "pass"]
     gate_ok = gate_ok and not dyn_bad
+    # This PR's own head on the lane (the PR runner): a feature merges only once it is green.
+    pdst = (pr_dyn_status or (None, ""))[0]
+    pr_dyn_needed = feature or bool(pr_dyn_status)
+    pr_dyn_ok = (not pr_dyn_needed) or pdst == "success"
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
     ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
@@ -568,13 +618,17 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
         gt += f" · dynamic test{'s' if len(dyn) > 1 else ''} " + ("PASS" if not dyn_bad else f"FAIL ({', '.join(dyn_bad[:2])})")
     if live:
         gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
+    if pr_dyn_needed:
+        gt += " · on the lane " + {"success": "PASS", "failure": "FAIL", "error": "ERROR", "pending": "running"}.get(pdst, "not run yet")
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
     elif s["cancelled"] and not s["failed"]:
         icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
                             f" (superseded or stopped: no result) · {ev} · {gt}")
     else:
-        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) else "❌"
+        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) and pr_dyn_ok else "❌"
+        if icon == "❌" and pr_dyn_needed and pdst in (None, "pending") and not s["failed"] and ev_ok and gate_ok and not (live and live["new"]):
+            icon = "⏳"   # only the lane run is outstanding
         head = f"{ci} · {ev} · {gt}"
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
     run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
@@ -609,6 +663,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
                      + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
     # One table, one row per stage: what a reviewer reads to know whether this ships.
     L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |", f"| Evidence | {ev_cell} |"]
+    if pr_dyn_needed:
+        icon_pd = {"success": "✅", "failure": "❌", "error": "❌", "pending": "⏳"}.get(pdst, "⏳")
+        desc = (pr_dyn_status or (None, ""))[1] or "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"
+        L += [f"| Dynamic test on this PR | {icon_pd} {_cell(desc.lstrip('✅❌ '), 160)} |"]
     # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
     if dyn:
         icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ runs at the release gate"}
@@ -624,6 +682,9 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [effect_chart(d) for _, d, _ in docs]
+    if pr_dyn and pr_dyn.get("checks"):
+        named = [(None, {"tests": [{"kind": "giga", "id": f"verify/giga/checks_pr.py::{c}"} for c in pr_dyn["checks"]]}, None)]
+        charts.append(dynamic_chart(named, [{"checks": pr_dyn["checks"]}]).replace("Dynamic tests on the lane, release gate", "Dynamic tests on the lane, this PR"))
     charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))
@@ -674,6 +735,8 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
         cell = " · ".join(x for x in [counts, "; ".join(t.get("notes") or [])] if x) or ("—" if j.get("conclusion") == "skipped" else "")
         L.append(f"| [{_cell(_short(j['name']), 40)}]({j.get('html_url', '')}) | {ICON.get(j.get('conclusion'), '⏳')} | {_cell(cell, 120)} | {_dur(j.get('started_at'), j.get('completed_at'))} |")
     L += ["", "</details>", ""]
+    if pr_dyn:
+        L += [pr_dynamic_embed(pr_dyn), ""]
     return "\n".join(L) + "\n"
 
 
@@ -732,6 +795,7 @@ def main(argv=None):
     ap.add_argument("--live-base", metavar="GIGA_JSONL", help="a baseline run of the same target: only failures new against it count")
     ap.add_argument("--live-sha", help="the build the live run tested")
     ap.add_argument("--live-target", default="staging")
+    ap.add_argument("--pr-dynamic", metavar="JSON", help="the PR runner's result for this head (pr-dynamic.py): per-check rows and the chart")
     a = ap.parse_args(argv)
     gh = GitHub(a.repo)
     pr, run, jobs, evidence = build(gh, a.pr, a.run)
@@ -748,7 +812,20 @@ def main(argv=None):
     if a.live:
         rows = lambda p: [json.loads(l) for l in open(p) if l.strip()] if p else []
         live = live_summary(rows(a.live), rows(a.live_base), a.live_sha, a.live_target)
-    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live)
+    head = pr["head"]["sha"]
+    pr_dyn = None
+    if a.pr_dynamic:
+        with open(a.pr_dynamic) as f:
+            pr_dyn = json.load(f)
+        if pr_dyn.get("sha") != head:
+            pr_dyn = None   # a run of an older head says nothing about this one
+    else:
+        try:
+            pr_dyn = pr_dynamic_from(gh.report_body(a.pr), head)
+        except RuntimeError:
+            pr_dyn = None
+    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live,
+                  pr_dyn=pr_dyn, pr_dyn_status=gh.dynamic_status(head))
     if a.out:
         with open(a.out, "a") as f:
             f.write(body)

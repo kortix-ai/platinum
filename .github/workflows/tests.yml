@@ -842,6 +842,7 @@ jobs:
       actions: read # the report reads this run's jobs and logs
       pull-requests: write # the report comment
       issues: write
+      statuses: read # a feature PR's head `Benchmaxxer / dynamic` status (test_lanes.py pr_verdict)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -854,6 +855,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: python3 infra/ci/test_lanes.py verdict --suite tests
       - name: proof record
         run: |

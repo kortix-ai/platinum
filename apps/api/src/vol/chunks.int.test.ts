@@ -243,6 +243,17 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   const st = await hostChunksStored(hostB, { volumeId: v2, upload: 'vc_x', refs: [ref(sha(`route-${v2}`), sha('rp'), 4096)] });
   expect(st.status).toBe(200);
   expect((await hostChunksStored(hostB, { volumeId: v2, upload: 'vc_x', refs: [{ ...ref(sha('bad'), sha('rp')), at: 900 }] })).status).toBe(400);
+  // A save acked before its chunks are stored may still be storing them when
+  // its mount closes: the host keeps its catalog a grace past the close.
+  await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '1 minute', state = 'unmounted' WHERE id = ${sbxMount}`;
+  expect((await hostClaimChunks(hostB, body(v2))).status).toBe(200);
+  expect((await hostChunksStored(hostB, { volumeId: v2, upload: 'vc_y', refs: [ref(sha(`route-${v2}`), sha('rp'), 4096)] })).status).toBe(200);
+  await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '31 minutes' WHERE id = ${sbxMount}`;
+  expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
+  // A deleted volume gets no grace.
+  await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '1 minute' WHERE id = ${sbxMount}`;
+  await pg`UPDATE volumes SET deleted_at = now() WHERE id = ${v2}`;
+  expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
 });
 
 dbTest('a format 2 volume needs a reader host', async () => {

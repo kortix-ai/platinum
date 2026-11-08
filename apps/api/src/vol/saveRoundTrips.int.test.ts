@@ -221,8 +221,11 @@ dbTest('a host that does not serve the volume is refused, and its call changes n
     const ok = await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] });
     expect(ok.status).toBe(200);
     expect((ok.body.chunks as any[])[0].state).toBe('stored');
-    // Its mount ends: it is a stranger now.
+    // Its mount has just ended: a save it acked may still be landing, so it is served for the grace.
     await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE volume_id = ${v.id}`;
+    expect((await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(200);
+    // Past the grace it is a stranger.
+    await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '31 minutes' WHERE volume_id = ${v.id}`;
     expect((await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(403);
     expect((await hostChunksStored(hostId, { volumeId: v.id, upload: newCommitId(), refs: [refOf(fresh, sha('pk3'))] })).status).toBe(403);
     expect(await chunkRows(fresh)).toBe(0);

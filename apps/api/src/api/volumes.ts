@@ -1122,6 +1122,19 @@ async function answerAttach(c: any, mountId: string, cmdId: string | null, repla
   return c.json(row, settled ? (replayed ? 200 : 201) : 202);
 }
 
+const DETACH_SETTLE_MS = 2_000;
+
+/** Wait (bounded) until the mount row is no longer in `state` for this command: the completion that
+ * moves it runs after the command's status is visible. One read when it already has. */
+async function rowLeft(mountId: string, commandId: string, state: string, ms: number): Promise<void> {
+  for (const until = Date.now() + ms; ;) {
+    const [r] = await db.select({ state: volumeMounts.state, commandId: volumeMounts.commandId })
+      .from(volumeMounts).where(eq(volumeMounts.id, mountId)).limit(1);
+    if (!r || r.state !== state || r.commandId !== commandId || Date.now() >= until) return;
+    await Bun.sleep(25);
+  }
+}
+
 function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
   const r = (cmd.result ?? {}) as Record<string, any>;
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
@@ -1511,7 +1524,15 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
       return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
     }
-    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    if (cmd.status === 'failed') {
+      // The host's completion parks the row (onVolCommandComplete) only after the command reads
+      // failed, and not before waiters see it (hosts.ts runs it after the commit, unawaited, for an
+      // unmount). Answered at once, a caller saw 503 commit_failed beside a row still 'unmounting',
+      // and its retry raced the parking (api-int on #3089, 2026-11-08). Answer once the row has
+      // settled, bounded: past the bound the answer is the same, the row just has not caught up.
+      await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
+      throw hostFailure(cmd, 'commit_failed');
+    }
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))
