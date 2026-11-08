@@ -1,0 +1,105 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sdk-retry-refusals",
+  "pr": 3077,
+  "commit": "335378151311e872d00068efe4490cbbf6864e3b",
+  "claim": "SDK calls made during a 3 s volume_busy window or a 6 s host-agent restart no longer surface an error: 29% and 58% of TS calls failed before, 0% after.",
+  "metrics": [
+    {
+      "name": "TS SDK: file calls (PUT + stat) that surface an error, 3 s volume_busy window in a 10 s cycle",
+      "unit": "%",
+      "before": 29.3,
+      "after": 0,
+      "n": 400,
+      "where": "local",
+      "source": "bun verify/sdk-retry-bench.ts $B/packages/sdk-ts/src/index.ts 400 3 busy, with $B = git archive 5b68aed77 packages/sdk-ts/src (before), then packages/sdk-ts/src/index.ts (after). Before 117/400 failed, p50 0 ms; after 0/400, p50 1 ms, max 4019 ms."
+    },
+    {
+      "name": "TS SDK: file calls that surface an error, 6 s host-agent restart (503 unavailable) in a 10 s cycle",
+      "unit": "%",
+      "before": 58.5,
+      "after": 0,
+      "n": 400,
+      "where": "local",
+      "source": "bun verify/sdk-retry-bench.ts $B/packages/sdk-ts/src/index.ts 400 6 restart (before, 5b68aed77), then packages/sdk-ts/src/index.ts (after). Before 234/400 failed; after 0/400, p50 2002 ms, max 6015 ms."
+    },
+    {
+      "name": "Python SDK (sync): file calls that surface an error, 3 s volume_busy window in a 10 s cycle",
+      "unit": "%",
+      "before": 28.8,
+      "after": 0,
+      "n": 400,
+      "where": "local",
+      "source": "cd packages/sdk-py && uv run python ../../verify/sdk-retry-bench.py $B/packages/sdk-py 400 3 busy, with $B = git archive 5b68aed77 packages/sdk-py/platinum (before), then ../sdk-py (after). Before 115/400 failed; after 0/400, max 4022 ms."
+    },
+    {
+      "name": "Python SDK (sync): file calls that surface an error, 6 s host-agent restart in a 10 s cycle",
+      "unit": "%",
+      "before": 54.0,
+      "after": 0,
+      "n": 400,
+      "where": "local",
+      "source": "cd packages/sdk-py && uv run python ../../verify/sdk-retry-bench.py $B/packages/sdk-py 400 6 restart (before), then ../sdk-py (after); before 216/400 failed; after 0/400, p50 2010 ms, max 6032 ms."
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/sdk-ts/test/retry.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/retry.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Run against 5b68aed77's client (index.ts without the retry loop, the new retry.ts beside it so the test imports): 7 of 11 fail, e.g. a retryable 409 twice then 200 sent 1 request instead of 3; the 4 that pass assert no retry."
+    },
+    {
+      "id": "packages/sdk-py/tests/test_retry.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && uv run --extra test pytest -q tests/test_retry.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Run against 5b68aed77's package with the new _retry.py beside it: 8 failed, 2 passed (the two that assert no retry); a refused POST connection raised PlatinumConnectionError on the first attempt."
+    },
+    {
+      "id": "verify/giga/checks_sdk_retry.py::sdk.retry_no_error_during_volume_pull",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<rig targets: api http://localhost:3195, template gv-base-h1, shape 2/2048/10> python3 verify/giga/giga.py run --target rig --check sdk.retry_no_error_during_volume_pull",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/ci/lifecycle.test.ts",
+      "kind": "unit",
+      "command": "bun test infra/ci",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "335378151311e872d00068efe4490cbbf6864e3b",
+      "result": "pass",
+      "detail": "sdk-ts bun test 224 pass, sdk-py pytest 242 pass, mypy --strict clean, infra/ci 127 pass, the verify/giga guard suite passes with the new check registered.",
+      "source": "cd packages/sdk-ts && bun test; cd packages/sdk-py && uv run --extra test pytest -q tests; uv run --with mypy mypy --strict platinum/__init__.py platinum/aio.py platinum/_retry.py; bun test infra/ci"
+    },
+    {
+      "kind": "giga",
+      "commit": "335378151311e872d00068efe4490cbbf6864e3b",
+      "result": "pass",
+      "detail": "Rig (jang, host-agent on main 5b68aed77, CP on main 30edfdcc8 at :3195): 1 pass, SDK writes during a 64 MiB pull, slowest 241 ms, none raised. The rig template's guest agent predates the pull hold, so this run had no refusal to retry.",
+      "source": "giga run 20261108T083017-49929a"
+    }
+  ],
+  "rollback": "Revert the PR. A caller can also opt out without a release: new Platinum({ retries: 0 }) / Platinum(retries=0) restores single attempts.",
+  "links": [
+    "verify/sdk-retry-bench.ts",
+    "verify/sdk-retry-bench.py",
+    "verify/giga/checks_sdk_retry.py"
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check on a guest agent that holds the mount during a pull",
+      "why": "The rig's templates carry a guest agent from before #3075, and building one with the current agent means replacing the host's shared build agent, which was not done here. The release gate runs the check on the lane with the deployed agent."
+    }
+  ]
+}

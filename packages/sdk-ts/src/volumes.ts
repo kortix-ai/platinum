@@ -1079,7 +1079,7 @@ export class Volume {
         }
         const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
         const body = commandIds ? { command_ids: commandIds } : opts?.mountId ? { mount_id: opts.mountId } : {};
-        const res = await this.client.request<Response>('POST', path, body,
+        const res = await this.client.requestOnce<Response>('POST', path, body,
           { timeoutMs: PUBLISH_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
         const out = await res.json() as VolumePublish & { command_ids?: string[] };
         if (res.status !== 202) return out;
@@ -1098,7 +1098,7 @@ export class Volume {
     for (;;) {
       const left = Math.max(0, Math.min(50, (end - Date.now()) / 1000));
       try {
-        return await this.client.request<VolumeWaitResult>('GET', path, undefined, { query: { commit: commitId, timeout: left.toFixed(1) }, timeoutMs: left * 1000 + 15_000 });
+        return await this.client.requestOnce<VolumeWaitResult>('GET', path, undefined, { query: { commit: commitId, timeout: left.toFixed(1) }, timeoutMs: left * 1000 + 15_000 });
       } catch (e) {
         if (!(e instanceof PlatinumError) || e.status !== 408) throw e;
         if (Date.now() >= end) throw new PlatinumTimeoutError(e.body, `${commitId} was not applied within ${opts?.timeout ?? 60} s`, 'wait_timeout');
@@ -1307,7 +1307,7 @@ export class Volume {
           let err: unknown = null;
           try {
             const bytes = await readSlice(w.f.source, w.off, w.len);
-            await this.client.request('PUT', route, undefined, {
+            await this.client.requestOnce('PUT', route, undefined, {
               rawBody: bytes, headers: { 'content-type': 'application/octet-stream' }, timeoutMs: pacer.timeoutMs(w.len), signal,
             });
             pacer.landed(w.len);
@@ -1335,7 +1335,7 @@ export class Volume {
       let result: CommitResult & { files?: number } | undefined;
       let left = Infinity;
       for (let stale = 0; !result;) {
-        const plan = await whileRefused(() => this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
+        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
           overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
         }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
@@ -1345,7 +1345,7 @@ export class Volume {
           await putBlocks(uploadId, plan.missing ?? []);
           for (let attempt = 0; ; attempt++) {
             try {
-              result = await withCommitRetry(() => whileRefused(() => this.client.request<CommitResult & { files?: number }>('POST',
+              result = await withCommitRetry(() => whileRefused(() => this.client.requestOnce<CommitResult & { files?: number }>('POST',
                 `${this.base}/files/upload/${uploadId}/commit`, {}, long), RETRY_WAIT_CAP_MS * UPLOAD_RETRIES, signal));
               break;
             } catch (e) {
@@ -1531,7 +1531,7 @@ export class SandboxVolume {
   commit(opts?: { wait?: boolean; timeoutMs?: number }): Promise<CommitResult | { command_id: string }>;
   async commit(opts?: { wait?: boolean; timeoutMs?: number }): Promise<CommitResult | { command_id: string }> {
     const path = `${this.base}/commit`;
-    if (opts?.wait === false) return withCommitRetry(() => this.client.request('POST', path, { wait: false }, { timeoutMs: LONG_CALL_MS }));
+    if (opts?.wait === false) return withCommitRetry(() => this.client.requestOnce('POST', path, { wait: false }, { timeoutMs: LONG_CALL_MS }));
     const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
     // A 202 is the commit still running: ask again by its id. A retry after a
     // commit_failed starts over without one (the server joins any commit
@@ -1544,7 +1544,7 @@ export class SandboxVolume {
           throw new PlatinumTimeoutError({ command_id: commandId }, `POST ${path}: the commit is still running after the caller's timeout (command ${commandId}); it continues on the host`);
         }
         const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
-        const res = await this.client.request<Response>('POST', path, commandId ? { wait: true, command_id: commandId } : { wait: true },
+        const res = await this.client.requestOnce<Response>('POST', path, commandId ? { wait: true, command_id: commandId } : { wait: true },
           { timeoutMs: LONG_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
         const body = await res.json() as CommitResult & { command_id?: string };
         if (res.status !== 202) return body;
@@ -1574,7 +1574,7 @@ export class SandboxVolume {
           throw new PlatinumTimeoutError({ command_id: commandId }, `POST ${path}: the pull is still running after the caller's timeout (command ${commandId}); it continues on the host`);
         }
         const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
-        const res = await this.client.request<Response>('POST', path, commandId ? { command_id: commandId } : {},
+        const res = await this.client.requestOnce<Response>('POST', path, commandId ? { command_id: commandId } : {},
           { timeoutMs: LONG_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
         const body = await res.json() as PullResult & { command_id?: string };
         if (res.status !== 202) return body;
@@ -1610,7 +1610,7 @@ export class SandboxVolumes {
     // Safe to send again: the API answers an identical attach with the mount
     // it already made (200), so a 503 or a dropped connection after the
     // mount landed is retried rather than surfaced or turned into a 409.
-    return whileRefused(() => this.client.request<VolumeMount>('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
+    return whileRefused(() => this.client.requestOnce<VolumeMount>('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
       { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) }), ATTACH_RETRY_BUDGET_MS, undefined, 3);
   }
 

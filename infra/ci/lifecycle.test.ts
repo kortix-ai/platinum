@@ -15,7 +15,7 @@ test('lost create response recovers the SAME idempotency key across restart, the
   const j = journal();
   const keys: string[] = [], deleted: string[] = [];
   let attempts = 0;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (url, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (url, init) => {
     if (init!.method === 'POST') {
       expect(j.pending()).toHaveLength(1); // journal is durable before the API writes
       keys.push((init!.headers as Record<string, string>)['idempotency-key']);
@@ -40,7 +40,7 @@ test('lost create response recovers the SAME idempotency key across restart, the
 
 test('periodic recovery leaves active jobs alone', async () => {
   const j = journal();
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (() => { throw new Error('unexpected API call'); }) as unknown as typeof fetch });
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (() => { throw new Error('unexpected API call'); }) as unknown as typeof fetch });
   j.begin(pt, { template: 'shared' });
   expect(await j.recover(pt)).toBe(0);
   expect(j.pending()).toHaveLength(1);
@@ -48,7 +48,7 @@ test('periodic recovery leaves active jobs alone', async () => {
 
 test('delete exhaustion stays in the ledger and succeeds on later recovery', async () => {
   const j = journal(); let fail = true, deletes = 0;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (_, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (_, init) => {
     if (init!.method === 'POST') return json({ id: 'sbx_retry' });
     deletes++;
     return fail ? json({ code: 'unavailable', error: 'offline' }, 503) : json({ code: 'sandbox_not_found' }, 404);
@@ -62,7 +62,7 @@ test('delete exhaustion stays in the ledger and succeeds on later recovery', asy
 
 test('a stale create key is already deleted; unrelated create 404 is not cleanup proof', async () => {
   const j = journal(); let stale = false, first = true;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (_, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (_, init) => {
     if (first) { first = false; throw new Error('lost create response'); }
     return init!.method === 'GET' ? json({ rows: [], has_more: false }) : stale ? json({ code: 'idempotency_key_stale' }, 409) : json({ code: 'template_not_found' }, 404);
   }) as typeof fetch });
@@ -79,7 +79,7 @@ test('a stale create key is already deleted; unrelated create 404 is not cleanup
 
 test('definite no-capacity refusal never creates a sandbox just to clean it up', async () => {
   const j = journal(); let calls = 0;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async () => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async () => {
     calls++; return json({ error: 'no capacity', code: 'unavailable' }, 503);
   }) as unknown as typeof fetch });
   const lease = j.begin(pt, { template: 'shared' });
@@ -98,7 +98,7 @@ test('a journal cannot delete against a different API environment', async () => 
 
 function rig(opts: { failClone?: boolean; failDelete?: boolean; bootFailed?: boolean; oldApi?: boolean; hangClone?: boolean; cancelOnCreate?: AbortController; result?: string } = {}) {
   const j = journal(), calls: Array<{ method: string; path: string; filePath: string | null; body: any }> = [];
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (url, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (url, init) => {
     const path = new URL(String(url)).pathname;
     const method = init?.method ?? 'GET';
     let body: any; try { body = JSON.parse(String(init?.body)); } catch { body = String(init?.body ?? ''); }
