@@ -359,13 +359,13 @@ func TestColdReadExt4Tree(t *testing.T) {
 	}
 	volimg.SetBatchMemory(batchMiB << 20)
 	// PT_COLDREAD_YIELD_MS: how long an open prefetch's batch waits for
-	// waiting reads (openYieldMax; -1 never).
+	// waiting reads (tailYieldMax; -1 never).
 	if v := os.Getenv("PT_COLDREAD_YIELD_MS"); v != "" {
 		var ms int64
 		fmt.Sscan(v, &ms)
-		old := openYieldMax
-		openYieldMax = time.Duration(ms) * time.Millisecond
-		defer func() { openYieldMax = old }()
+		old := tailYieldMax
+		tailYieldMax = time.Duration(ms) * time.Millisecond
+		defer func() { tailYieldMax = old }()
 	}
 	start := time.Now()
 	f := buildFixtureFrom(t, mc, bucket, nblk, func(b int, buf []byte, cuts []int) bool {

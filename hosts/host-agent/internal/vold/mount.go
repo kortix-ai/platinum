@@ -423,9 +423,6 @@ type Mount struct {
 	meta metaState
 	// trace: the boot trace this mount records (boottrace.go).
 	trace bootTrace
-	// openW follows the guest's reads while an open prefetch's data phase
-	// may still run (openwatch.go); nil otherwise.
-	openW atomic.Pointer[openWatch]
 	wb    mountWB
 	// behind: this mount's acknowledged, unsaved format 2 bytes (chunkbehind.go).
 	behind behindGate
@@ -850,9 +847,6 @@ func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, of
 	}
 	if traced {
 		m.noteTrace(blk)
-		if w := m.openW.Load(); w != nil {
-			w.note(blk, miss)
-		}
 	}
 	m.noteBaseRead(blk)
 	return err
