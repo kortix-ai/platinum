@@ -27,7 +27,7 @@ if (!orgs.length) throw new Error('--org is required');
 await loadConfig();
 const { db } = await import('../src/db/client');
 const { VOL_FORMAT_V } = await import('../src/vol/convert');
-const { convertLive } = await import('../src/vol/convertLive');
+const { convertLive, liveConversionsOwed } = await import('../src/vol/convertLive');
 
 const rows = await db.execute(sql`
   SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.logical_bytes,
@@ -48,10 +48,17 @@ const why = (r: any) => r.mount_path === '/' ? 'root disk (converts at a stop, -
   : Number(r.blocking) > 0 ? `${r.blocking} holder(s) the flip cannot move (parked/lost/pending rows, read-only, exclusive, or a host below volConvertV ${VOL_FORMAT_V})`
   : Number(r.replicas) > 0 ? `${r.replicas} node replica(s)` : null;
 const todo = rows.filter((r) => !why(r) && (!only.size || only.has(r.id)));
+// Flipped but not finished (a writer not moved at its generation, or no
+// verified finish): a stopped runner's leftovers, resumed by --execute.
+const owed = await liveConversionsOwed(orgs);
+for (const o of owed) {
+  console.log(`owed  ${o.id}  ${o.org_id}  format 2; ${o.unmoved} writer(s) not moved, finish ${o.finished ? 'done' : 'owed'}`);
+  if (!only.size || only.has(o.id)) todo.push(o);
+}
 for (const r of rows) console.log(`${why(r) ? 'wait' : 'live'}  ${r.id}  ${r.org_id}  ${String(r.sync_mode).padEnd(5)}  ${(Number(r.logical_bytes) / 2 ** 20).toFixed(1).padStart(9)} MiB  writers=${r.writers}${why(r) ? `  ${why(r)}` : ''}`);
 if (!argv.includes('--execute')) process.exit(0);
 for (const id of only) {
-  if (todo.some((r) => r.id === id)) continue;
+  if (todo.some((r) => r.id === id) || owed.some((o) => o.id === id)) continue;
   const [v] = await db.execute(sql`SELECT id, org_id, vol_format FROM volumes WHERE id = ${id} AND deleted_at IS NULL
                                    AND org_id = ANY(ARRAY[${sql.join(orgs.map((o) => sql`${o}`), sql`, `)}]::text[])`) as Array<any>;
   if (v && Number(v.vol_format ?? 1) >= 2) { console.log(`[live] ${id}: flipped already; resuming at the move`); todo.push(v); }

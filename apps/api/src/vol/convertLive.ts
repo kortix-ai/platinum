@@ -147,3 +147,31 @@ export async function convertLive(orgId: string, volumeId: string, hooks: Hooks 
   log(`[live] ${volumeId}: done (finish converted ${out.finishConverted} blocks in ${((out.finishMs ?? 0) / 1000).toFixed(1)} s)`);
   return out;
 }
+
+/**
+ * Volumes of these orgs whose live conversion is not finished: flipped by a
+ * conversion in the last 7 days, and either a live writer not yet moved at
+ * the generation it runs, or no verified finish since the flip. Derived from
+ * host_commands, so a runner that stopped half way finds them again.
+ */
+export async function liveConversionsOwed(orgIds: string[]): Promise<Array<{ id: string; org_id: string; unmoved: number; finished: boolean }>> {
+  if (!orgIds.length) return [];
+  const rows = await db.execute(sql`
+    WITH flipped AS (
+      SELECT v.id, v.org_id, max(h.finished_at) AS at FROM volumes v
+        JOIN host_commands h ON h.op = ${VOL_CONVERT_OP} AND h.payload->>'volumeId' = v.id AND h.status = 'done'
+             AND h.result->>'verified' = 'true' AND COALESCE((h.payload->>'finish')::boolean, false) = false
+             AND COALESCE((h.payload->>'verifyOnly')::boolean, false) = false AND h.finished_at > now() - interval '7 days'
+       WHERE v.deleted_at IS NULL AND COALESCE(v.vol_format, 1) >= 2
+         AND v.org_id = ANY(ARRAY[${sql.join(orgIds.map((o) => sql`${o}`), sql`, `)}]::text[])
+       GROUP BY v.id, v.org_id)
+    SELECT f.id, f.org_id,
+           (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = f.id AND m.unmounted_at IS NULL AND m.state = 'mounted' AND NOT m.read_only
+               AND NOT EXISTS (SELECT 1 FROM host_commands x WHERE x.op = 'volume.format' AND x.payload->>'mountId' = m.id
+                                AND (x.payload->>'generation')::int = m.generation AND x.status = 'done')) AS unmoved,
+           EXISTS (SELECT 1 FROM host_commands x WHERE x.op = ${VOL_CONVERT_OP} AND x.payload->>'volumeId' = f.id AND x.status = 'done'
+                    AND x.result->>'verified' = 'true' AND COALESCE((x.payload->>'finish')::boolean, false) AND x.created_at > f.at) AS finished
+      FROM flipped f
+  `) as Array<{ id: string; org_id: string; unmoved: number | string; finished: boolean }>;
+  return rows.map((r) => ({ ...r, unmoved: Number(r.unmoved) })).filter((r) => r.unmoved > 0 || !r.finished);
+}

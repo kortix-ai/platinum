@@ -377,3 +377,25 @@ dbTest('a verified conversion whose flip never happened is flipped by asking aga
   expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'flipped', commitId: headId });
   expect(await pg`SELECT 1 FROM host_commands WHERE op = 'volume.format' AND payload->>'mountId' = ${pendingId}`).toHaveLength(1);
 });
+
+dbTest('a live conversion left half way is found again until its writer moved and its finish verified', async () => {
+  const { startConversion, onConvertCommandComplete, finishConversion } = await import('./convert');
+  const { liveConversionsOwed } = await import('./convertLive');
+  await liveCapable();
+  const { volId, headId, imageSha } = await makeVolume();
+  await liveMount(volId, headId);
+  await startConversion(await volOf(volId));
+  const [cmd] = await convertCommands(volId);
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(verified(imageSha))}, finished_at = now() WHERE id = ${cmd.id}`;
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  const owed = async () => (await liveConversionsOwed([orgId])).find((o) => o.id === volId);
+  expect(await owed()).toMatchObject({ unmoved: 1, finished: false });
+  await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE op = 'volume.format' AND payload->>'volumeId' = ${volId}`;
+  expect(await owed()).toMatchObject({ unmoved: 0, finished: false });
+  const f = await finishConversion(await volOf(volId));
+  expect(f).toMatchObject({ ok: true });
+  const fin = (await convertCommands(volId)).at(-1)!;
+  expect(fin.payload).toMatchObject({ finish: true, skipStored: true });
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(verified(imageSha))}, finished_at = now() WHERE id = ${fin.id}`;
+  expect(await owed()).toBeUndefined();
+});

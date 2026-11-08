@@ -292,7 +292,9 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
     ...(opts.batchBlocks ? { batchBlocks: opts.batchBlocks } : {}),
     ...(opts.parallel ? { parallel: opts.parallel } : {}),
     ...(opts.allowRoot ? { allowRoot: true } : {}),
-    ...(opts.finish ? { finish: true } : {}),
+    // The finish leaves a recipe a moved mount stored as it is (and
+    // verifies it): it never writes over a live writer's recipe.
+    ...(opts.finish ? { finish: true, skipStored: true } : {}),
   };
   const enq = await db.transaction(async (tx: any) =>
     enqueueHostCommandUnless({ hostId, sandboxId: null, op: VOL_CONVERT_OP, payload } as any, tx,
