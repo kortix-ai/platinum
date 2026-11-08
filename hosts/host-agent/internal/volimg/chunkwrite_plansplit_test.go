@@ -58,11 +58,28 @@ func TestChunkedPlanSplit(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, res)
-		// The planner's lane spends its budget, and overruns it by at most the
-		// claims in flight when it ran out.
-		if res.CatalogClaims < catalogBudget/2 || res.CatalogClaims > catalogBudget+2*cat.delay {
-			t.Fatalf("claims %s, want about the %s budget", res.CatalogClaims, catalogBudget)
+		// The planner's lane spends its budget and then stops claiming. An absolute
+		// bound (budget + 2 x delay) flaked under -race on a loaded CI runner
+		// (#3100's go-volimg (chunk), 2026-11-08: claims 643ms against 400ms), and a
+		// lane that ignores the budget claims only ~2.4x the budget here (725ms), so
+		// no fixed bound tells the two apart under load. The same write with no
+		// budget, on the same machine, does: a lane that keeps its budget claims well
+		// under the unbudgeted lane, one that ignores it claims the same.
+		if res.CatalogClaims < catalogBudget/2 {
+			t.Fatalf("claims %s, under half the %s budget", res.CatalogClaims, catalogBudget)
 		}
+		catalogBudget = time.Hour
+		free, err := newRetryFixture(48<<20, 4).write(context.Background(), NewMemStore(),
+			&latentCatalog{memCatalog: newMemCatalog(), delay: cat.delay}, small, nil)
+		catalogBudget = 300 * time.Millisecond
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.CatalogClaims*4 >= free.CatalogClaims*3 {
+			t.Fatalf("claims %s with a %s budget against %s with none: the budget did not stop the lane",
+				res.CatalogClaims, catalogBudget, free.CatalogClaims)
+		}
+		t.Logf("claims %s with the budget, %s without", res.CatalogClaims, free.CatalogClaims)
 		// The lanes overlap, so together they cover at least the time a claim
 		// was in flight at all.
 		cat.bmu.Lock()
