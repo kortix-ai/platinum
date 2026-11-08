@@ -104,6 +104,35 @@ def keyed_create_race(ctx):
     ctx.delete(sid)
 
 
+@check("lifecycle.create_named_unkeyed", "lifecycle")
+def create_named_unkeyed(ctx):
+    """An unkeyed create with a name and template by name boots, refuses a taken
+    name with 409 name_taken, and refuses an unknown template with 404."""
+    body = ctx.create_body(name=box_name())
+    ctx.reserve()
+    code, b, ms = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
+    if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
+        raise Fail(f"unkeyed named create -> HTTP {code}: {str(b)[:200]}")
+    sid = b["id"]
+    ctx.adopt(sid)
+    ctx.metric("unkeyed_named_sandbox", sid)
+    ctx.time("unkeyed_named_create", ms)
+    ctx.wait_state(sid, {"running"}, timeout=180)
+    alive(ctx, sid)
+    code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
+    if not name_refused(code, b):
+        if isinstance(b, dict) and b.get("id"):
+            ctx.adopt(b["id"])
+        raise Fail(f"unkeyed taken name -> HTTP {code}: {str(b)[:160]}")
+    missing = {**body, "name": box_name(), "template": "giga-missing-" + uuid.uuid4().hex}
+    code, b, _ = ctx.req("POST", "/v1/sandboxes", missing, timeout=180)
+    if code != 404:
+        if isinstance(b, dict) and b.get("id"):
+            ctx.adopt(b["id"])
+        raise Fail(f"unkeyed unknown template -> HTTP {code}: {str(b)[:160]}")
+    ctx.delete(sid)
+
+
 @check("lifecycle.keyed_create_named", "lifecycle")
 def keyed_create_named(ctx):
     """A keyed create with a name and a template by name makes a working box and replays to it; the
