@@ -3630,7 +3630,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // name passes every test and never gets here. No time, no phase moved.
     if (mountReadId) timing.charge('mount_wave', 0);
     let openingAffinity: { ids: string[]; read: Promise<Awaited<ReturnType<typeof volumeAffinityHosts>> | null> } | null = null;
-    if (mountReadId && directoryMatters()) {
+    // Routing's org-scoped volume inputs do not depend on the template's ID.
+    // A keyed named-template lookup can carry the same opening snapshot; caps
+    // still wait for its resolved ID below (including deprecated redirects).
+    // Keep builds/defaults on their ordinary path and preserve required-only
+    // routing, so optional siblings never become forwarding barriers.
+    if ((mountReadId || (mountSpecs.length && tplEarlyKey)) && directoryMatters()) {
       timing.charge('route_wave', 0);
       // Match routing's required-only choice. Optional siblings start at
       // prepare, not as extra response barriers on a forwarding/refusal path.
