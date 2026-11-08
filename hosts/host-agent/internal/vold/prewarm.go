@@ -311,11 +311,18 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	// up, so the rest of the tail is skipped. Nothing waits: the prewarm
 	// ends, and gives back its slot, as soon as the boot set is in.
 	var tailOff atomic.Bool
-	bb := d.batcher(req.Format, req.L2)
-	// An open's prefetch holds a small share of the host's batch memory, so
-	// it never takes what other mounts' readahead needs.
+	// An open's prefetch is bulk, and bulk reads S3 in batches whatever the
+	// mount's L2 policy, as the stream readahead does: through the L2 a cold
+	// block is a fill, one at a time (557 MiB took 11 s on the rig). A block
+	// not in S3 yet (fast acked) still comes from the L2 (the fallback).
+	bb := d.batcher(req.Format, req.L2 && !req.Open)
+	// An open's prefetch that reads in batches holds a small share of the
+	// host's batch memory, so it never takes what other mounts' readahead
+	// needs. One that reads block by block (through the L2) holds no batch
+	// memory and keeps prewarmParallel blocks in flight: with a quarter of
+	// the batch share it fetched 546 MiB in 9 s on the rig.
 	workers := max(1, prewarmParallel)
-	if req.Open {
+	if req.Open && bb != nil {
 		workers = openWorkers()
 	}
 	// run fetches order with workers workers and returns once every block
