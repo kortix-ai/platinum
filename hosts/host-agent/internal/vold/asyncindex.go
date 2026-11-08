@@ -120,9 +120,14 @@ func (m *Mount) asyncIndexOK(st mountState, e *epoch, chunked bool, adopt []Adop
 	return !chunked && m.singleWriterIndexOK(st, e, adopt)
 }
 
+// softIndexBudget bounds the inline index of a commit softIndexOK allows to
+// go without one. A tree that takes longer indexes behind the save: a commit
+// must not wait minutes for what only sharpens its chunk cuts. A var for tests.
+var softIndexBudget = 5 * time.Second
+
 // softIndexOK reports whether a format 2 commit of this mount keeps going
 // when its inline index cannot be built (a single writer under
-// Policy.AsyncIndex: a root disk). The index is still built before the
+// Policy.AsyncIndex: a root disk or an exclusive data volume). The index is still built before the
 // commit, because the chunk plan cuts blocks along the files it names, but
 // a failed build no longer fails the save: the commit goes without it, its
 // blocks are cut as plain pieces, and the late index follows (asyncindex.go).

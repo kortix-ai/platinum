@@ -390,6 +390,9 @@ type Mount struct {
 	// noAsync: the control plane refused a commit without its index
 	// (index_required); this mount indexes inline from then on.
 	noAsync atomic.Bool
+	// indexSlow: this mount's inline index ran past softIndexBudget. Its
+	// commits go without one from then on and the late index follows.
+	indexSlow atomic.Bool
 	// bp: the mount is past its RPO backpressure limits (backpressure.go);
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool

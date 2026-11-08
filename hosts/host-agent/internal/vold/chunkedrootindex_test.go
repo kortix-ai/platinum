@@ -19,6 +19,7 @@ import (
 type crIndex struct {
 	filesIndex
 	fail   atomic.Bool
+	hang   atomic.Bool // the build runs until its context ends
 	builds atomic.Int32
 	inline atomic.Int32
 }
@@ -27,6 +28,10 @@ func (x *crIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
 	x.builds.Add(1)
 	if r.Files {
 		x.inline.Add(1)
+	}
+	if x.hang.Load() {
+		<-ctx.Done()
+		return IndexResult{}, ctx.Err()
 	}
 	if x.fail.Load() {
 		return IndexResult{}, errors.New("delta: volimg: the volume's tree is too large to index: over 1 GiB of paths")
@@ -221,6 +226,36 @@ func TestReadCtxSeedHintIsAChunkedRootsOnly(t *testing.T) {
 		m.readCtx(context.Background())
 		if got := tagged.Load(); got != c.want {
 			t.Errorf("mount %q format %d: seed hint applied %d times, want %d", c.path, c.format, got, c.want)
+		}
+	}
+}
+
+// An inline index past its budget does not hold the save, and the mount stops
+// trying: every later commit goes without one and the late index follows.
+func TestSoftIndexPastItsBudgetLeavesTheSavePath(t *testing.T) {
+	old := softIndexBudget
+	softIndexBudget = 50 * time.Millisecond
+	t.Cleanup(func() { softIndexBudget = old })
+	ctx := context.Background()
+	m, cp, idx, _ := newChunkedRootMount(t, false)
+	idx.hang.Store(true)
+	save := func(off int64) {
+		t.Helper()
+		if err := m.writeAt(ctx, []byte("data"), off); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatalf("the save failed with its index: %v", err)
+		}
+	}
+	save(0)
+	save(BlockSize)
+	if n := idx.inline.Load(); n != 1 {
+		t.Fatalf("%d inline builds, want 1: the second save should not try", n)
+	}
+	for i, r := range cp.reqs {
+		if !r.IndexPending || r.IndexSha != "" {
+			t.Fatalf("commit %d: pending %v, index %q", i, r.IndexPending, r.IndexSha)
 		}
 	}
 }

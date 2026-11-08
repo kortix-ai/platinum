@@ -2410,6 +2410,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// A format 2 single writer (a root disk) builds its index inline, for
 	// its chunk plan, but a failed build does not fail the save.
 	soft := m.softIndexOK(st, e, chunked, packed, adoptSent)
+	if soft && m.indexSlow.Load() {
+		// This mount's tree already ran its inline index past the budget:
+		// the late index does it from here on.
+		async = true
+	}
 	indexPending := false
 	// What this try builds is kept should it fail, for the next try of the
 	// same epoch over the same base (idxkeep.go); idxStored is the index
@@ -2457,14 +2462,23 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			log.Printf("[vold] %s commit %s: index kept from the try %s ago (%d pages); not built again",
 				m.key(), e.commitID, time.Since(k.at).Round(time.Second), k.pages)
 		} else {
+			bctx := hctx
+			if soft {
+				var cancel context.CancelFunc
+				bctx, cancel = context.WithTimeout(hctx, softIndexBudget)
+				defer cancel()
+			}
 			err := safely(func() error {
 				var berr error
-				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
+				idx, berr = m.d.cfg.Index.Build(bctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 					Base: st.BaseRef, Image: view{ls: pin, br: commitReader{m}}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
 					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked && !packed, Drive: st.Drive && st.MountPath != "/"})
 				return berr
 			})
 			if err != nil {
+				if soft && hctx.Err() == nil && errors.Is(bctx.Err(), context.DeadlineExceeded) {
+					m.indexSlow.Store(true)
+				}
 				return fmt.Errorf("index: %w", err)
 			}
 			idxBuilt = true
@@ -2901,6 +2915,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	case resp.Outcome == "fast":
 		m.st.PendingJobs = nil // fast means head was our base: nothing of ours is pending
 	}
+	m.followAckPolicyLocked(resp.AckPolicy)
 	if e.rp() != nil {
 		m.st.Replayed = true
 	}
@@ -2979,6 +2994,16 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}
 	return res, nil
+}
+
+// followAckPolicyLocked applies the flags a commit's answer carried, for this
+// mount's next commit. Format 3 stays out: it has no fast ack. Callers hold stMu.
+func (m *Mount) followAckPolicyLocked(p *AckPolicy) {
+	if p == nil || m.st.Policy.Format == FormatPacked || (m.st.Policy.L2 == p.L2 && m.st.Policy.FastAck == p.FastAck) {
+		return
+	}
+	log.Printf("[vold] %s policy: l2 %v -> %v, fast ack %v -> %v", m.key(), m.st.Policy.L2, p.L2, m.st.Policy.FastAck, p.FastAck)
+	m.st.Policy.L2, m.st.Policy.FastAck = p.L2, p.FastAck
 }
 
 // finishedOf is what of fin's commands the control plane finished with this

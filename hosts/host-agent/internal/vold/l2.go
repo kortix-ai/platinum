@@ -229,6 +229,36 @@ func (t *l2Tier) getObject(ctx context.Context, org, sha string) ([]byte, error)
 	return raw, nil
 }
 
+// holding is which of shas the regional cache holds, as far as it can say
+// quickly: an answer is a hint for the prefetch, and none costs an S3 read.
+func (t *l2Tier) holding(ctx context.Context, org string, shas []Sha) map[Sha]bool {
+	hc, ok := t.c.(interface {
+		HasAny(ctx context.Context, shas []string) ([]string, error)
+	})
+	if !ok || len(shas) == 0 {
+		return nil
+	}
+	keys := make([]string, len(shas))
+	byKey := make(map[string]Sha, len(shas))
+	for i, s := range shas {
+		keys[i] = regionalcache.VolKey(org, s.String())
+		byKey[keys[i]] = s
+	}
+	ctx, cancel := context.WithTimeout(ctx, l2HoldingTimeout)
+	defer cancel()
+	found, _ := hc.HasAny(ctx, keys)
+	held := make(map[Sha]bool, len(found))
+	for _, k := range found {
+		if s, ok := byKey[k]; ok {
+			held[s] = true
+		}
+	}
+	return held
+}
+
+// l2HoldingTimeout bounds asking the regional cache what it holds.
+const l2HoldingTimeout = 500 * time.Millisecond
+
 // readThrough is a demand fault: L2 first, S3 hedged in behind it. Once one
 // side returns a verified block the other is canceled: an L2 hit slower than
 // the hedge delay must not still run a whole S3 GET, with its retries, for a

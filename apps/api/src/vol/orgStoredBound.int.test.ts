@@ -275,3 +275,60 @@ dbTest('a saved snapshot past its age limit, or a damaged file, is a cold start:
     await settleOrgGrowthForTests();
   });
 }, 60_000);
+
+// Prod 2026-11-08 14:53: five orgs' snapshot reads ran at once on the request pool, 6.3-17.6 s each on
+// cold data pages; 41 new connections opened behind them and 10 user GETs took over 1 s. The reads
+// now run one at a time (nobody awaits them), and each org retakes at its own age.
+dbTest('the snapshot reads of several orgs run one at a time, and every org still gets its snapshot', async () => {
+  const { orgStoredBytes, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  const { db } = await import('../db/client');
+  const orgs: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const o = await makeOrg(pg!);
+    orgs.push(o);
+    const id = `vol_ob1_${RUN}_${i}`.slice(0, 40);
+    await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, swept_at)
+              VALUES (${id}, ${o}, ${'ob1-' + i + '-' + RUN}, 10, 'available', 'vol', 'vold', ${MIB}, ${MIB},
+                      ${new Date(Date.now() - 2 * HOUR).toISOString()}::timestamptz)`;
+    const cid = `vc_ob1_${RUN}_${i}`;
+    await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
+              VALUES (${cid}, ${id}, ${o}, NULL, false, 'side', 'sandbox', ${'vm_ob1_' + RUN}, ${'img_' + cid}, ${'idx_' + cid}, ${MIB}, true,
+                      ${pg!.json({ uploadedBytes: MIB })}, ${new Date(Date.now() - HOUR / 2).toISOString()}::timestamptz)`;
+  }
+  const dialect = new PgDialect();
+  const real = db.execute.bind(db);
+  let inFlight = 0, peak = 0, reads = 0;
+  const { spyOn } = await import('bun:test');
+  const spy = spyOn(db, 'execute').mockImplementation((async (q: any) => {
+    const snapRead = (() => { try { return dialect.sqlToQuery(q).sql.includes('make_interval(secs'); } catch { return false; } })();
+    if (!snapRead) return real(q);
+    reads++; inFlight++; peak = Math.max(peak, inFlight);
+    try { await new Promise((r) => setTimeout(r, 30)); return await real(q); } finally { inFlight--; }
+  }) as any);
+  try {
+    resetOrgGrowthForTests();
+    const exact = await Promise.all(orgs.map((o) => orgStoredBytes(o, undefined, { bounded: true })));
+    await settleOrgGrowthForTests();
+    expect(reads).toBe(5);
+    expect(peak).toBe(1);
+    // Every org's snapshot landed: the bounded answer is now the snapshot's, and equals the exact one.
+    expect(await Promise.all(orgs.map((o) => orgStoredBytes(o, undefined, { bounded: true })))).toEqual(exact);
+    expect(reads).toBe(5);
+  } finally {
+    spy.mockRestore();
+    for (const o of orgs) {
+      await pg!`DELETE FROM volume_commits WHERE org_id = ${o}`;
+      await pg!`DELETE FROM volumes WHERE org_id = ${o}`;
+      await cleanupOrg(pg!, o);
+    }
+  }
+}, 60_000);
+
+dbTest('each org retakes its snapshot at its own age, within 20% of ten minutes', async () => {
+  const { growthRetakeMs } = await import('./service');
+  const ages = Array.from({ length: 200 }, (_, i) => growthRetakeMs(`org_${i.toString(36)}_x`));
+  expect(Math.min(...ages)).toBeGreaterThanOrEqual(8 * 60_000);
+  expect(Math.max(...ages)).toBeLessThanOrEqual(12 * 60_000);
+  expect(Math.max(...ages) - Math.min(...ages)).toBeGreaterThan(3 * 60_000);   // spread, not one minute
+  expect(growthRetakeMs('org_same')).toBe(growthRetakeMs('org_same'));          // fixed per org
+});

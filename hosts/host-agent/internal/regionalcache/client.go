@@ -1643,6 +1643,58 @@ func (c *Client) Cold(ctx context.Context, shas []string) (int, error) {
 	return marked, firstErr
 }
 
+// HasAny is which of shas the nodes a read would try (the first
+// MaxReadNodes of each one's rendezvous order) hold. A node that does not
+// answer holds nothing as far as the caller knows; the first failure is
+// returned beside what the others said.
+func (c *Client) HasAny(ctx context.Context, shas []string) ([]string, error) {
+	byNode := map[*endpointState][]string{}
+	for _, sha := range shas {
+		if !validSHA(sha) {
+			continue
+		}
+		for i, ep := range c.order(sha) {
+			if i >= c.maxReadNodes {
+				break
+			}
+			byNode[ep] = append(byNode[ep], sha)
+		}
+	}
+	var (
+		mu       sync.Mutex
+		held     []string
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	seen := map[string]bool{}
+	for ep, list := range byNode {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for start := 0; start < len(list); start += MaxHintBatch {
+				var out shaBatch
+				err := c.postBatch(ctx, ep, "/v1/has", list[start:min(start+MaxHintBatch, len(list))], &out)
+				mu.Lock()
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				for _, s := range out.SHAs {
+					if !seen[s] {
+						seen[s] = true
+						held = append(held, s)
+					}
+				}
+				mu.Unlock()
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return held, firstErr
+}
+
 // Has asks one node which of shas it holds.
 func (c *Client) Has(ctx context.Context, node string, shas []string) ([]string, error) {
 	for _, ep := range c.endpoints {

@@ -205,6 +205,16 @@ func blockRaw(seed int, buf []byte, cuts []int) {
 }
 
 func buildColdFixture(t *testing.T, mc *minio.Client, bucket string, nblk int) *coldFixture {
+	return buildFixtureFrom(t, mc, bucket, nblk, func(b int, buf []byte, cuts []int) bool {
+		blockRaw(b, buf, cuts)
+		return true
+	})
+}
+
+// buildFixtureFrom stores nblk blocks as format 2 recipes: fill writes block
+// b's bytes into buf (cut into chunks of the sizes in cuts) and reports false
+// for a block that is all zero, which the image leaves a hole.
+func buildFixtureFrom(t *testing.T, mc *minio.Client, bucket string, nblk int, fill func(b int, buf []byte, cuts []int) bool) *coldFixture {
 	ctx := context.Background()
 	f := &coldFixture{mc: mc, bucket: bucket, org: "b6"}
 	f.top = fmt.Sprintf("%s/coldread-vold-%d/", strings.Trim(os.Getenv("PT_S3_PREFIX"), "/"), time.Now().UnixNano())
@@ -256,7 +266,9 @@ func buildColdFixture(t *testing.T, mc *minio.Client, bucket string, nblk int) *
 					left -= n
 				}
 				cutsOf[b-lo] = cuts
-				blockRaw(b, buf, cuts)
+				if !fill(b, buf, cuts) {
+					continue
+				}
 				f.shas[b] = Sha(volimg.Sum(buf))
 				off := 0
 				for j, n := range cuts {
@@ -273,6 +285,9 @@ func buildColdFixture(t *testing.T, mc *minio.Client, bucket string, nblk int) *
 			}
 			puts.Wait()
 			for b := lo; b < hi; b++ {
+				if f.shas[b].IsZero() {
+					continue
+				}
 				rec := &volimg.Recipe{}
 				off := uint32(0)
 				for j, n := range cutsOf[b-lo] {
@@ -297,7 +312,9 @@ func buildColdFixture(t *testing.T, mc *minio.Client, bucket string, nblk int) *
 	if os.Getenv("PT_COLDREAD_BUNDLES") != "0" {
 		var changed []int64
 		for b := range f.shas {
-			changed = append(changed, int64(b))
+			if !f.shas[b].IsZero() {
+				changed = append(changed, int64(b))
+			}
 		}
 		n, err := wr.PutRecipeBundles(ctx, f.org, len(f.shas), func(i int) [32]byte { return f.shas[i] }, changed)
 		if err != nil {
@@ -347,6 +364,9 @@ func (f *coldFixture) mount(t *testing.T) (*Mount, *volimg.S3Store) {
 func (f *coldFixture) drop(m *Mount, st *volimg.S3Store) {
 	st.ForgetBundles()
 	for _, s := range f.shas {
+		if s.IsZero() {
+			continue
+		}
 		m.d.l1.Evict(f.org, s.String())
 		st.ForgetRecipe(f.org, s.String())
 	}
