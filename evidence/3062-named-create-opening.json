@@ -1,0 +1,65 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "named-create-opening",
+  "pr": 3062,
+  "commit": "829da00d83b81a45420ac82f9b8afbc7a326dbb0",
+  "claim": "Named unkeyed creates use 5 sequential database round trips instead of 6; template and credit answers overlap authentication gates without changing refusal order.",
+  "metrics": [
+    {
+      "name": "bench: named unkeyed create sequential database round trips",
+      "unit": "RT",
+      "before": 6,
+      "after": 5,
+      "n": 1,
+      "where": "bench",
+      "source": "Base 7cbad8c8 run 20261107T230613-7cbad8c8587b-3929; candidate 829da00d run 20261108T002222-829da00d83b8-20597 via bin/rt. Other 12 scenarios unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.create-opening.int.test.ts::only validated org credentials launch auth opening; tombstone keeps auth failure precedence",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local-test-db bun test src/api/sandboxes.create-opening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Removing the auth prefetch call makes the test fail: Expected number of calls 1, Received number of calls 0. Restoring it passes all 10 integration tests."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.create_named_unkeyed",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check lifecycle.create_named_unkeyed",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_named_unkeyed.py",
+      "kind": "unit",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_named_unkeyed.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "829da00d83b81a45420ac82f9b8afbc7a326dbb0",
+      "result": "pass",
+      "detail": "Official round-trip counts show named create 6 to 5; 12 other scenarios unchanged; host and guest code identical. Local opening unit32, integration10 and resolver7 tests pass.",
+      "source": "bin/rt production 20261108T002222-829da00d83b8-20597; default run recorded in /tmp/3062-rt-default.err; local logs /tmp/3062-*."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "829da00d83b81a45420ac82f9b8afbc7a326dbb0",
+      "result": "pass",
+      "detail": "Operator ran the new check from 829da00d on Development main6f439238: 1 pass, 0 fail, 1.8 s; sandbox deleted and GET confirmed404. This proves test behavior, not the feature effect.",
+      "source": "Operator bench note00:41Z: giga20261108T004112-ea8af6, unkeyed_named_create1204 ms."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency effect and candidate live gate",
+      "why": "Only official database round trips were scored. Development exercised the check against main without the feature; release lane must exercise the candidate before promotion."
+    }
+  ],
+  "rollback": "Revert the named-create-opening PR. No schema migration or guest change; creates use the original serial template and credit reads."
+}

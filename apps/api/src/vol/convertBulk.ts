@@ -3,8 +3,10 @@
 // startConversion converts one volume. This walks every eligible format 1
 // volume in scope and feeds them to it a few at a time:
 //
-//   - eligibility: not mounted (no live mount or node replica), head durable,
-//     not a root disk unless allowed, not in flight, not failing repeatedly.
+//   - eligibility: no writer (vol/convert.ts writers(): a mount row parked or
+//     lost by a stop or archive holds nothing; its next start mounts the
+//     flipped format), head durable, not a root disk unless allowed, not in flight, not
+//     failing repeatedly, not aborted by an operator in the last 24 h.
 //   - priority: Vulcan sticky-disk sources (non-fork volumes of the Vulcan
 //     orgs) first, then Kortix drive-mode volumes; every other class is opt-in.
 //   - limits: per-host and global in-flight counts, and a byte budget per
@@ -13,6 +15,7 @@
 //   - failures: a volume whose conversions failed (or never verified)
 //     `maxAttempts` times in 24 h is skipped and reported; refusals that clear
 //     by themselves (mounted, head not durable) are skipped for this run only.
+//   - abort: abortBulk ends a volume's conversion before its flip.
 //   - resume: nothing here needs a state file to be correct (candidates are
 //     "still format 1", load and attempts come from host_commands); the optional
 //     progress file is for the operator.
@@ -22,7 +25,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { resolveVolume } from './service';
-import { startConversion, VOL_CONVERT_OP, VOL_CONVERT_V } from './convert';
+import { abortConversion, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
 import { ROOT_MOUNT_PATH } from './rootVolume';
 
 export type BulkClass = 'vulcan_source' | 'kortix_drive' | 'vulcan_fork' | 'kortix_other' | 'other';
@@ -35,6 +38,8 @@ export type BulkOpts = {
   vulcanOrgs: string[];
   kortixOrgs: string[];
   include: BulkClass[];
+  /** Only these volume ids (a hand-picked batch); empty = every volume in scope. */
+  only?: string[];
   allowRoot: boolean;
   maxPerHost: number;
   maxInFlight: number;
@@ -55,12 +60,14 @@ export const bulkDefaults = (o: Partial<BulkOpts> = {}): BulkOpts => ({
   budgetBytesPerHour: 200 * 2 ** 30, maxAttempts: 2, maxVolumes: 0, pollMs: 10_000, stuckAfterMs: 5 * 3600_000, ...o,
 });
 
-export type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'out_of_scope';
+export type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'aborted' | 'out_of_scope';
 
 export type BulkRow = {
   volumeId: string; orgId: string; name: string; cls: BulkClass; mountPath: string | null; syncMode: string;
   /** Estimated bytes to read: the volume's logical bytes, else its image size. */
   bytes: number; imageBytes: number; attempts: number; skip: SkipReason | null;
+  /** Mount rows parked or lost (no writer): their next attach takes the flipped format. */
+  idleRows: number;
 };
 
 const arr = (xs: string[]) => sql`ARRAY[${xs.length ? sql.join(xs.map((x) => sql`${x}`), sql`, `) : sql`''`}]::text[]`;
@@ -86,8 +93,10 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
                 WHEN v.org_id = ANY(${arr(kortix)}) AND v.sync_mode = 'drive' THEN 'kortix_drive'
                 WHEN v.org_id = ANY(${arr(kortix)}) THEN 'kortix_other'
                 ELSE 'other' END AS cls,
-           (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)
-             + (SELECT count(*) FROM volume_node_replicas r WHERE r.volume_id = v.id AND r.closed_at IS NULL) AS holders,
+           ${writersSql('v.id')} AS writers,
+           (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state IN ('parked', 'lost')) AS idle_rows,
+           EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.payload->>'aborted' = 'true' AND h.payload->>'volumeId' = v.id
+                    AND h.created_at > now() - interval '24 hours') AS aborted,
            EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.status IN ('pending', 'in_progress')
                     AND h.payload->>'volumeId' = v.id AND COALESCE((h.payload->>'verifyOnly')::boolean, false) = false) AS in_flight,
            (SELECT count(*) FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.payload->>'volumeId' = v.id
@@ -95,6 +104,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
                AND (h.status = 'failed' OR (h.status = 'done' AND COALESCE(h.result->>'verified', '') <> 'true'))) AS attempts
       FROM volumes v LEFT JOIN volume_commits c ON c.id = v.head_commit_id
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND COALESCE(v.vol_format, 1) = 1
+       AND ${opts.only?.length ? sql`v.id = ANY(${arr(opts.only)})` : sql`true`}
   `) as Array<any>;
   const include = new Set(opts.include);
   const out: BulkRow[] = rows.map((r) => {
@@ -105,10 +115,11 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
     else if (!r.head_commit_id || !(imageBytes > 0)) skip = 'no_head';
     else if (r.mount_path === ROOT_MOUNT_PATH && !opts.allowRoot) skip = 'root_disk';
     else if (r.in_flight) skip = 'in_flight';
+    else if (r.aborted) skip = 'aborted';
     else if (Number(r.attempts) >= opts.maxAttempts) skip = 'retry_limit';
-    else if (Number(r.holders) > 0) skip = 'mounted';
+    else if (Number(r.writers) > 0) skip = 'mounted';
     else if (Number(r.durable_seq) < Number(r.commit_seq)) skip = 'head_not_durable';
-    return { volumeId: r.id, orgId: r.org_id, name: r.name, cls: r.cls, mountPath: r.mount_path, syncMode: r.sync_mode, bytes, imageBytes, attempts: Number(r.attempts), skip };
+    return { volumeId: r.id, orgId: r.org_id, name: r.name, cls: r.cls, mountPath: r.mount_path, syncMode: r.sync_mode, bytes, imageBytes, attempts: Number(r.attempts), skip, idleRows: Number(r.idle_rows) };
   });
   // Class priority, then smallest first: the quick ones bank progress while the
   // big ones wait for budget.
@@ -118,6 +129,8 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
 
 export type BulkPlan = {
   eligible: BulkRow[];
+  /** Every skipped volume in scope, with its reason. */
+  skippedRows: BulkRow[];
   skipped: Record<string, number>;
   /** Eligible volumes and bytes per class. */
   perClass: Record<string, { volumes: number; bytes: number }>;
@@ -147,10 +160,26 @@ export function buildPlan(rows: BulkRow[], opts: Pick<BulkOpts, 'budgetBytesPerH
     slot.volumes++; slot.bytes += r.bytes; used += r.bytes;
   }
   const totalBytes = eligible.reduce((a, r) => a + r.bytes, 0);
-  return { eligible, skipped, perClass, totalBytes, hours: opts.budgetBytesPerHour > 0 ? schedule.length : null, schedule };
+  return { eligible, skippedRows: rows.filter((r) => r.skip && r.skip !== 'out_of_scope'), skipped, perClass, totalBytes, hours: opts.budgetBytesPerHour > 0 ? schedule.length : null, schedule };
 }
 
 export const gib = (n: number) => `${(n / 2 ** 30).toFixed(2)} GiB`;
+
+/** What the runner does with an eligible volume, in words. */
+export const actionOf = (r: BulkRow): string => `convert, flip${r.idleRows ? ` (${r.idleRows} parked/lost rows take format 2 at their next start)` : ''}`;
+
+/**
+ * Ends the conversions of these volumes before their flips (abortConversion):
+ * each stays format 1, and the runner skips it for 24 h.
+ */
+export async function abortBulk(volumeIds: string[], log: (s: string) => void = console.log): Promise<void> {
+  for (const id of volumeIds) {
+    const r = await abortConversion(id);
+    if (r.volFormat === null) log(`[bulk] abort ${id}: no such volume`);
+    else if (r.volFormat >= 2) log(`[bulk] abort ${id}: already format 2 (a flip is not taken back)`);
+    else log(`[bulk] abort ${id}: ${r.cancelled ? `aborted ${r.cancelled} conversion(s); stays format 1 (one a host runs finishes there, counted, and flips nothing)` : 'no conversion in flight; stays format 1'}`);
+  }
+}
 
 export function renderPlan(plan: BulkPlan, opts: BulkOpts, rowLimit = 50): string {
   const L: string[] = [];
@@ -160,10 +189,17 @@ export function renderPlan(plan: BulkPlan, opts: BulkOpts, rowLimit = 50): strin
   L.push(`  skipped: ${sk || 'none'}`);
   L.push(`  limits: ${opts.maxInFlight} in flight, ${opts.maxPerHost} per host, budget ${opts.budgetBytesPerHour > 0 ? `${gib(opts.budgetBytesPerHour)}/h` : 'unlimited'}`);
   if (plan.hours !== null && plan.schedule.length) L.push(`  at the budget: ${plan.hours} hour(s) (hour 1: ${plan.schedule[0].volumes} volumes, ${gib(plan.schedule[0].bytes)})`);
-  L.push('', 'order  class           volume                              org                             size');
+  const idle = plan.eligible.filter((r) => r.idleRows > 0);
+  L.push(`  ${idle.length} of them have parked/lost mount rows (${idle.reduce((a, r) => a + r.idleRows, 0)} rows): those sandboxes stay down and mount format 2 at their next start`);
+  L.push('', 'order  class           volume                              org                             size         action');
   plan.eligible.slice(0, rowLimit).forEach((r, i) =>
-    L.push(`${String(i + 1).padStart(5)}  ${r.cls.padEnd(14)}  ${r.volumeId.padEnd(34)}  ${r.orgId.slice(0, 30).padEnd(30)}  ${gib(r.bytes).padStart(11)}`));
+    L.push(`${String(i + 1).padStart(5)}  ${r.cls.padEnd(14)}  ${r.volumeId.padEnd(34)}  ${r.orgId.slice(0, 30).padEnd(30)}  ${gib(r.bytes).padStart(11)}  ${actionOf(r)}`));
   if (plan.eligible.length > rowLimit) L.push(`  ... ${plan.eligible.length - rowLimit} more`);
+  if (plan.skippedRows.length) {
+    L.push('', 'skipped (in scope)');
+    plan.skippedRows.slice(0, rowLimit).forEach((r) => L.push(`       ${r.cls.padEnd(14)}  ${r.volumeId.padEnd(34)}  ${r.orgId.slice(0, 30).padEnd(30)}  ${gib(r.bytes).padStart(11)}  ${r.skip}`));
+    if (plan.skippedRows.length > rowLimit) L.push(`  ... ${plan.skippedRows.length - rowLimit} more`);
+  }
   return L.join('\n');
 }
 
@@ -253,12 +289,13 @@ export async function runBulkConvert(
       }
       // No command left and still format 1: failed, never verified, or verified but not flipped.
       const [last] = await db.execute(sql`
-        SELECT status, error_message, result, finished_at FROM host_commands
+        SELECT status, error_message, result, finished_at, payload FROM host_commands
          WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${t.row.volumeId} AND COALESCE((payload->>'verifyOnly')::boolean, false) = false
          ORDER BY created_at DESC LIMIT 1
-      `) as Array<{ status: string; error_message: string | null; result: any; finished_at: Date | null }>;
+      `) as Array<{ status: string; error_message: string | null; result: any; finished_at: Date | null; payload: any }>;
       // The control plane runs the flip and any next round as it records the answer; give it a moment.
       if (last?.finished_at && Date.now() - new Date(last.finished_at).getTime() < settleMs) continue;
+      if (last?.payload?.aborted === true) { fail(t, 'aborted', last.error_message ?? 'aborted by an operator'); continue; }
       if (last?.status === 'failed') { fail(t, 'host_failed', last.error_message ?? 'host command failed'); continue; }
       if (last?.status === 'done' && last.result?.verified !== true) { fail(t, 'not_verified', `${last.result?.failed ?? '?'} blocks failed verification`); continue; }
       if (t.resumes >= 2) { fail(t, 'not_flipped', 'verified, but the head kept moving or the volume was mounted'); continue; }

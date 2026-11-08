@@ -44,6 +44,12 @@ export interface PlatinumOptions {
   token?: string;        // API key (pt_live_…) OR admin token; falls back to PT_TOKEN env
   fetch?: typeof fetch;  // override (for tests)
   timeoutMs?: number;    // per-request default; file I/O calls override per call
+  /** Retries of a request the server refused or asked to be retried (its
+   *  `Should-Retry` / `retryable` signal; else a 429 or 503, a 502/504 or a
+   *  dropped connection on GET/HEAD/OPTIONS/DELETE, or a connection that never
+   *  opened), with exponential backoff and jitter within the request's timeout.
+   *  Default 3; 0 disables. A streamed body is sent once. */
+  retries?: number;
 }
 
 /** @deprecated The API ignores `type`; set `auto_stop_minutes`,
@@ -883,6 +889,7 @@ export type { VolumeHolder } from './errors.js';
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
@@ -910,6 +917,7 @@ export class Platinum {
   readonly token: string;
   private readonly _fetch: typeof fetch;
   readonly timeoutMs: number;
+  readonly retries: number;
 
   constructor(opts: PlatinumOptions = {}) {
     // Accept both `apiUrl` and `url` — every doc/quickstart uses `url`, so
@@ -929,6 +937,7 @@ export class Platinum {
     this.token = token;
     this._fetch = opts.fetch ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
+    this.retries = retriesOption(opts.retries);
   }
 
   /**
@@ -958,7 +967,7 @@ export class Platinum {
     if (!o || o === this.apiUrl) return this;
     let pinned = this._origins.get(o);
     if (!pinned) {
-      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs });
+      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs, retries: this.retries });
       this._origins.set(o, pinned);
     }
     return pinned;
@@ -971,15 +980,35 @@ export class Platinum {
     body?: unknown,
     opts?: RequestOptions,
   ): Promise<T> {
-    try {
-      return await this.send<T>(method, path, body, opts);
-    } catch (e: unknown) {
-      // A failed call whose outcome may be unknown (lost response, timeout,
-      // 5xx) is recovered by resending the SAME key. Keep it on the error so a
-      // key the SDK minted is never lost with the response.
-      const key = opts?.headers?.['idempotency-key'];
-      if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
-      throw e;
+    return this.call<T>(method, path, body, opts, this.retries);
+  }
+
+  /** @internal One attempt, never retried: for the SDK's own loops that
+   *  already retry (volume uploads and commits, process streams), where the
+   *  client's retries on top would multiply the waits. */
+  requestOnce<T = unknown>(method: string, path: string, body?: unknown, opts?: RequestOptions): Promise<T> {
+    return this.call<T>(method, path, body, opts, 0);
+  }
+
+  private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number): Promise<T> {
+    if (!resendable(opts?.rawBody)) retries = 0;
+    // The waits between attempts stay inside the request's own timeout.
+    const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.send<T>(method, path, body, opts);
+      } catch (e: unknown) {
+        if (attempt < retries && shouldRetry(e, method)) {
+          const wait = retryDelayMs(e, attempt);
+          if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
+        }
+        // A failed call whose outcome may be unknown (lost response, timeout,
+        // 5xx) is recovered by resending the SAME key. Keep it on the error so a
+        // key the SDK minted is never lost with the response.
+        const key = opts?.headers?.['idempotency-key'];
+        if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
+        throw e;
+      }
     }
   }
 
@@ -1025,8 +1054,8 @@ export class Platinum {
         const res = await this._fetch(url, requestInit(opts.signal) as RequestInit);
         if (!res.ok) {
           const raw = await res.text();
-          throw errorFromResponse(method, path, res.status, raw ? safeParse(raw) : null,
-            res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) : undefined);
+          throw withRetryHints(errorFromResponse(method, path, res.status, raw ? safeParse(raw) : null,
+            res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) : undefined), res.headers);
         }
         return res as unknown as T;
       } catch (e: unknown) {
@@ -1071,7 +1100,7 @@ export class Platinum {
           const raw = await res.text();
           const parsed = raw ? safeParse(raw) : null;
           const ra = res.headers?.get?.('retry-after');
-          throw errorFromResponse(method, path, res.status, parsed, ra ? Number(ra) : undefined);
+          throw withRetryHints(errorFromResponse(method, path, res.status, parsed, ra ? Number(ra) : undefined), res.headers);
         }
         return res as unknown as T;
       }
@@ -1091,7 +1120,7 @@ export class Platinum {
       if (!res.ok) {
         const ra = res.headers?.get?.('retry-after');
         const retryAfter = ra != null && /^\d+$/.test(ra) ? parseInt(ra, 10) : undefined;
-        throw errorFromResponse(method, path, res.status, parsed ?? text, retryAfter);
+        throw withRetryHints(errorFromResponse(method, path, res.status, parsed ?? text, retryAfter), res.headers);
       }
       return parsed as T;
     } finally {

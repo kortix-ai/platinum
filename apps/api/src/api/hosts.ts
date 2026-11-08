@@ -71,7 +71,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
@@ -3363,6 +3363,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && origCmd.op === 'sandbox.stop'
       && body.sandboxStateUpdate?.state === 'stopped'
       && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
+    // A boot's mounted reports, carried by its completion (host vol_carry.go)
+    // instead of sent one round trip each before it. The answer says they
+    // were handled (applied, or rightly left alone): a host that does not
+    // hear it sends them on their own, as an older control plane needs.
+    const carried = carriedMountReports(origCmd?.op, body);
+    const carryAck = carried.length ? { volMountedHandled: true } : {};
     if (origCmd?.finishedAt && !lateStop) {
       // A delete the CP timed out still closed its mounts: the ones it left
       // unflushed are draining, and their rows must say so before a reaper
@@ -3371,7 +3377,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await markUnflushedOnDelete(hostId, origCmd.sandboxId, (body.result as any).volUnflushed)
           .catch((e) => console.warn(`[commands] late ${origCmd.id} volUnflushed: ${e?.message ?? e}`));
       }
-      return c.json({ ok: true, duplicate: true });
+      // A resent completion of a boot that ran: its reports land now if the
+      // first copy's did not (only on rows still pending). A command the
+      // control plane already failed (reaped) gets none: its mounts were
+      // parked, and a mounted report would bring them back.
+      if (carried.length && origCmd.status === 'done') await applyCarriedMountReports(hostId, carried);
+      return c.json({ ok: true, duplicate: true, ...carryAck });
     }
     if (lateStop) {
       console.warn(`[commands] late completion for finalized ${origCmd!.op} ${origCmd!.id} (${origCmd!.status} at ` +
@@ -3473,6 +3484,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         body.sandboxStateUpdate = undefined;
       }
     }
+    // The carried reports land before the finalize below commits the boot's
+    // running state, as a report sent first did: no reader, on this process
+    // or another, sees the sandbox running with its mounts still pending. A
+    // state update refused above carries none.
+    if (carried.length && body.sandboxStateUpdate) await applyCarriedMountReports(hostId, carried);
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
@@ -3655,7 +3671,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A concurrent completion may have finalized or already rotated the old
       // id after our initial read. Acknowledge that stale report without waking
       // the host or moving an owner fence a second time.
-      if (!rotated && !staleSnapshotStartCompletion && !restoreFallbackDeclined) return c.json({ ok: true, duplicate: true });
+      if (!rotated && !staleSnapshotStartCompletion && !restoreFallbackDeclined) return c.json({ ok: true, duplicate: true, ...carryAck });
       if (!rotated && restoreFallbackDeclined) {
         console.warn(`[hosts] declined cold-boot fallback for ${body.commandId} (${origCmd!.sandboxId}): sandbox deleted or no longer provisioning here`);
       } else if (!rotated) {
@@ -4323,7 +4339,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         webhookSbxRow = { orgId: appliedState[0].orgId };
       }
     });
-    if (duplicateRace) return c.json({ ok: true, duplicate: true });
+    if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });
     // (Assigned inside the transaction callback, which narrowing cannot see.)
     const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
     if (superseded) void deleteSupersededTarball(superseded);
@@ -4870,7 +4886,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    return c.json({ ok: true });
+    return c.json({ ok: true, ...carryAck });
   })
 
   // Incremental BUILD-LOG STREAM (2026-07-22). The host-agent POSTs build output

@@ -408,7 +408,12 @@ export function makeClient(dbUrl: string, max: number, applicationName: string):
     ...lostBackendOption(applicationName),
     max,
     connection: { application_name: applicationName } as any,
-  }), dbPrepareFor(dbUrl)));
+  }), dbPrepareFor(dbUrl)), {
+    // A hedge is a second send on another connection. With one connection it
+    // queues behind the read it was meant to beat, cannot win, and then runs that
+    // read a second time: a 15 s aggregate on the admin client costs 30.
+    hedge: max > 1,
+  });
   return { sql: s, db: drizzle(s, { schema }) };
 }
 

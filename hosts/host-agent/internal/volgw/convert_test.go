@@ -221,3 +221,23 @@ func TestConvertJournalKeepsTheGCMargin(t *testing.T) {
 		t.Fatalf("journal TTL %s + pack trust %s + flip %s = %s, not under the %s trash floor", convertDoneTTL, volimg.PackTrustedFor, flipWithin, got, gcTrashFloor)
 	}
 }
+
+// The finish of a live conversion (SkipStored) leaves a block whose recipe a
+// moved mount stored as it is: nothing is written over, and it is verified.
+func TestConvertSkipStoredWritesNoRecipeOver(t *testing.T) {
+	r := newConvRig(t)
+	first, err := r.g.Convert(r.ctx, r.req())
+	r.must(err)
+	// What the journal does not know (a mount stored these recipes).
+	convertJournals.Delete(r.org)
+	r.g, err = New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+	r.must(err)
+	puts := r.st.Puts
+	req := r.req()
+	req.SkipStored = true
+	res, err := r.g.Convert(r.ctx, req)
+	r.must(err)
+	if !res.AllVerified || res.Converted != 0 || res.Skipped != first.Distinct || r.st.Puts != puts {
+		t.Fatalf("finish over stored recipes: %+v, %d objects written", res, r.st.Puts-puts)
+	}
+}

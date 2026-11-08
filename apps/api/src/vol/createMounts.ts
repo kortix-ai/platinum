@@ -41,7 +41,7 @@ export const volumeLocked = (): VolConflict =>
   new VolConflict(503, VOLUME_LOCKED, 'a volume this sandbox mounts is locked by another operation; retry shortly', { retry_after: 2 });
 
 /** ms: insert is the combined INSERT/check pass; writer overlaps it (queue-to-check completion), not an additive phase. The rest is lock_timeout/savepoints. */
-export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number }; bootSnapshot?: CreateBootSnapshot };
+export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number; rows: number }; bootSnapshot?: CreateBootSnapshot };
 
 export async function writeCreateMounts(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId: string | null | undefined,
@@ -61,7 +61,11 @@ export async function writeCreateMounts(
   };
   // INSERTs and writer checks now share the pass: insert includes both;
   // writer measures the overlapping checks, not an additional serial wait.
-  const ms = { insert: 0, writer: 0 };
+  // rows: from the pass's start to the INSERTs' replies, alone. The checks ride behind them on
+  // the same connection, so insert - rows is what the checks added. Prod 2026-11-07: Kortix
+  // wm_insert p50 194 ms with wm_writer 0, against 29 ms on the lane at the same round trip;
+  // this says whether the INSERT itself is what waits.
+  const ms = { insert: 0, writer: 0, rows: 0 };
   let bootSnapshot: CreateBootSnapshot | undefined;
   const pass = async (mounts: PreparedMount[], heldRows: HeldMount[], tx2: Tx) => {
     const t0 = performance.now();
@@ -86,7 +90,7 @@ export async function writeCreateMounts(
         } : undefined);
       }
       finally { ms.writer += performance.now() - t1; }
-    });
+    }, () => { ms.rows += performance.now() - t0; });
     // Only a wholly successful pass publishes its snapshot; timed-out optional
     // passes are rolled back and their snapshots are discarded.
     bootSnapshot = data ? { sandboxId, hostId, data, scratch } : undefined;

@@ -162,8 +162,9 @@ func (d *Daemon) format(ctx context.Context, format int) context.Context {
 // readCtx tags ctx for the mount's own reads of its image: its format, and
 // for a chunked root disk the seed hint (Config.Seed).
 func (m *Mount) readCtx(ctx context.Context) context.Context {
-	ctx = m.d.format(ctx, m.st.Policy.Format)
-	if m.st.MountPath == "/" && m.st.Policy.Format >= FormatChunked && m.d.cfg.Seed != nil {
+	f := m.policy().Format
+	ctx = m.d.format(ctx, f)
+	if m.st.MountPath == "/" && f >= FormatChunked && m.d.cfg.Seed != nil {
 		ctx = m.d.cfg.Seed(ctx)
 	}
 	return ctx
@@ -469,11 +470,16 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		return nil, err
 	}
 	key := mountKey(spec.MountID, spec.Generation)
+	t := newOpenTiming()
 	release, err := d.lockOpen(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	m, next, err := d.openGated(ctx, spec, key, release)
+	t.mark("gate")
+	m, next, err := d.openGated(withOpenTiming(ctx, t), spec, key, release)
+	if next == nil {
+		t.log(key, err)
+	}
 	if next != nil {
 		// Another generation: its own gate (this one is released).
 		return d.Open(ctx, *next)
@@ -531,6 +537,18 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		d.mu.Unlock()
 		if err := old.ensureNode(); err != nil {
 			return nil, nil, err
+		}
+		// A generation a stop kept open (a memory resume reattaches it)
+		// whose volume was converted meanwhile: it commits format 2 from
+		// its next commit boundary, as a mount opened on the converted
+		// volume would. Off the start's path (a boundary can be a commit
+		// away); on a refusal it stays format 1, which the volume reads.
+		if spec.Policy.Format == FormatChunked && old.snapshotState().Policy.Format < FormatChunked {
+			go func() {
+				if _, ferr := old.SetFormat(d.ctx, FormatChunked); ferr != nil {
+					log.Printf("[vold] %s: stays format 1 on reattach: %v", key, ferr)
+				}
+			}()
 		}
 		return old, nil, nil
 	}
@@ -624,6 +642,12 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	if err != nil {
 		return nil, nil, err
 	}
+	ot := openTimingFrom(ctx)
+	if serr == nil {
+		ot.mark("load")
+	} else {
+		ot.mark("create")
+	}
 	if err := startMountDevice(m, false); err != nil {
 		m.abandon(false) // a device it created before failing goes too
 		if old != nil {
@@ -631,6 +655,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 		return nil, nil, err
 	}
+	ot.mark("device")
 	m.publishView() // before it is served: /v1/stats never waits for its state lock
 	d.mu.Lock()
 	if cur := d.mounts[key]; cur != nil && cur != old {
@@ -864,6 +889,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if err != nil {
 		return nil, err
 	}
+	openTimingFrom(ctx).mark("image")
 	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
 	}
@@ -1631,7 +1657,11 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 // Shutdown stops serving without touching devices: they quiesce, and the next
 // daemon recovers them. Handoff drains the commits in flight first.
 func (d *Daemon) Shutdown() {
-	for _, m := range d.All() {
+	ms := d.All()
+	for _, m := range ms {
+		m.preemptCut() // a cut ahead is called off, not waited for
+	}
+	for _, m := range ms {
 		m.freezeMu.Lock() // never leave mid-freeze
 	}
 	// A replica's host filesystem frozen past its commit (a thaw that

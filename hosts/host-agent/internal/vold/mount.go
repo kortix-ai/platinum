@@ -244,6 +244,13 @@ type Mount struct {
 	// thawed): an explicit commit may cut its own epoch meanwhile
 	// (cutAhead).
 	uploading atomic.Bool
+	// cutCancel cancels the cut ahead in flight (its guest sync and freeze),
+	// nil when there is none; under cutMu. cutBarred counts the pauses and
+	// shutdowns waiting for freezeMu: no cut starts while one waits
+	// (preemptCut).
+	cutMu     sync.Mutex
+	cutCancel context.CancelCauseFunc
+	cutBarred atomic.Int32
 
 	// adopt: files a drive-mode sync copied in from head, by path, until a
 	// commit indexes them (see AdoptEntry).
@@ -545,6 +552,17 @@ func (m *Mount) viewLocked() *stView {
 	return v
 }
 
+// policy is the mount's policy as last published (lock free): what the read
+// and write-behind paths take, since a policy can change live (SetFormat).
+func (m *Mount) policy() Policy {
+	if v := m.view.Load(); v != nil {
+		return v.Policy
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.st.Policy
+}
+
 // publishView publishes the reported state of a Mount about to be served.
 func (m *Mount) publishView() {
 	m.stMu.Lock()
@@ -822,7 +840,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 // readBaseOf is readBase; traced says the read is the guest's, which the
 // boot trace records (a commit's own reads of its image are not).
 func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
-	miss, err := m.d.readBlockAt(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
+	miss, err := m.d.readBlockAt(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.policy().Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
@@ -1408,7 +1426,7 @@ func (m *Mount) noteBaseRead(blk int64) {
 	nb := int64(len(ls.base.Blocks))
 	from, to, _ := m.ra.note(blk, nb)
 	if from <= to {
-		if bb := m.d.batcher(m.st.Policy.Format, false); bb != nil {
+		if bb := m.d.batcher(m.policy().Format, false); bb != nil {
 			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
 				m.ra.unschedule(blk, from+int64(done))
 			}
@@ -1420,7 +1438,7 @@ func (m *Mount) noteBaseRead(blk int64) {
 		if sha.IsZero() {
 			continue
 		}
-		if m.d.packed(m.st.Policy.Format) {
+		if m.d.packed(m.policy().Format) {
 			m.d.prefetchAt(m.org(), ls.base, b, sha)
 			continue
 		}
@@ -1984,6 +2002,10 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	if renew {
 		return
 	}
+	// A cut ahead freezing the guest for an API commit gives way: it holds
+	// switchMu through the guest's sync and freeze, and the commit it was
+	// cut for waits for the hold like any other (cutAhead).
+	m.stopCut()
 	if strings.HasPrefix(holder, StreamHolderPrefix) {
 		// A stream step only must not be frozen between its record and its
 		// rename: the commit in flight past its epoch switch can no longer

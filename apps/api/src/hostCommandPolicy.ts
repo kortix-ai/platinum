@@ -204,6 +204,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
   // A live mount's bounded RPO changed (vol/rpoOverride.ts): one state write.
   'volume.rpo':                   { visibilityTimeoutS: 60,   maxAttempts: 2 },
+  // A live mount of a volume flipped to format 2 commits format 2 from its
+  // next commit (vol/convert.ts): waits for the commit in flight, then one
+  // state write.
+  'volume.format':                { visibilityTimeoutS: 120,  maxAttempts: 3 },
   // Read-only: does the host still hold a mount (vol/rootVolume.ts
   // settleStrandedRootMount). The caller waits seconds, then decides alone.
   'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
@@ -824,6 +828,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.prewarm':               'no-tap',
   'volume.index':                 'no-tap',
   'volume.rpo':                   'no-tap',
+  'volume.format':                'no-tap',
   'volume.status':                'no-tap',
 };
 
@@ -836,6 +841,8 @@ export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox
 /** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
  *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
 export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
+/** Boot ops whose completion carries the boot's mounted reports (vol/hostApi.ts carriedMountReports). */
+export const VOL_CARRY_REPORT_OPS = new Set(['sandbox.create', 'sandbox.start']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
 export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
@@ -1023,7 +1030,7 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ payload: unknown; volMounts?: boolean }> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean }> {
   const payload = args.payload;
   if (!args.sandboxId) return { payload };                              // host-scoped op
   if (!isFreshTapOp(args.op)) return { payload };
@@ -1031,7 +1038,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ paylo
   // "Has volume mounts" rides on the same row read (an index probe), so a
   // boot op learns whether to build volMounts without a query of its own. A
   // caller that holds the answers (args.replayKnown) skips the read.
-  const rows = args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
+  const rows = lateReplay ? (lateReplay.row ? [lateReplay.row] : []) : args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
@@ -1234,29 +1241,40 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean } = {}) {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean } = {}) {
   const args = argsIn as EnqueueArgs;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
+  if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
   // Early resident preparation may only READ. A concurrently attached volume
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
-  const row = commandRow(args, undefined, opts.readOnlyStart);
+  let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
+  const row = commandRow(args, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; });
   row.catch(() => {});
   const ready = async () => (await row) ?? (await commandRow(args));
   return {
-    insert: async () => insertCommand(args, (await ready())!),
+    insert: async () => {
+      const command = (await ready())!;
+      // Ordinary prepared insert retains the pre-enqueue repoint contract.
+      if (heldStart) await db.execute((await import('./vol/mounts')).heldStartRepointSQL(heldStart));
+      return insertCommand(args, command);
+    },
     insertStartIfClaim: async (claimWhere: SQL): Promise<boolean> => {
       if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
       const command = (await ready())!;
       // The final claim and its command are ONE autocommitted statement. A
       // stale token or tombstone produces no command; an INSERT failure also
       // rolls back the claim refresh. No retry and no wake before durability.
+      const heldWrite = heldStart
+        ? (await import('./vol/mounts')).heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`)
+        : null;
       const rows = await db.execute(sql`
         WITH claimed AS (
           UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
            WHERE id = ${args.sandboxId} AND ${claimWhere}
           RETURNING id
         )
+        ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
         INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
                ${JSON.stringify(command.payload)}::jsonb, ${command.status},
@@ -1275,8 +1293,8 @@ type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: st
 
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
-async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined): Promise<CommandRow | null>;
-async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): Promise<CommandRow | null> {
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1295,7 +1313,13 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): P
     const t = performance.now();
     return p.then((v) => { args.phase!(name, performance.now() - t); return v; });
   };
-  const replayP = withEgressReplay(dbOrTx, args);
+  // Only a late mounted START may combine replay with the lock-taking boot
+  // read. Never run this while capacity/admission can still discard it.
+  const startContextP = mountedStart && args.sandboxId
+    ? import('./vol/mounts').then((m) => m.mountedStartContext(dbOrTx, args.sandboxId!, args.hostId)) : null;
+  const replayP = startContextP
+    ? startContextP.then((ctx) => withEgressReplay(dbOrTx, args, { row: ctx.data.startReplay }))
+    : withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
   if (readOnlyStart && replay.volMounts) return null;
@@ -1336,8 +1360,14 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false): P
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined));
-    if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined, startContextP ? await startContextP : undefined, deferHeldStart));
+    // A create or start carries its mounted reports in its completion
+    // (applied before its waiters wake: api/hosts.ts), one host round trip
+    // fewer than each report sent first. An older host ignores the flag.
+    if (vol.volMounts) {
+      payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts,
+        ...(VOL_CARRY_REPORT_OPS.has(args.op) ? { volReportsInDone: true } : {}) };
+    }
     volRw ??= vol.hasRw;
   }
   // The scratch disk's size (above). A caller's `scratch.from` (a fork's first boot) is kept.

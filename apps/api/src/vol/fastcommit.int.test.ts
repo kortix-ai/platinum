@@ -633,6 +633,8 @@ dbTest('a fork of a head with blocks still pending is not durable until they are
   const author = { kind: 'system', id: null } as any;
   const fork = await forkVolume(await rec('volumes', v.id), await rec('volume_commits', c2), `fork-${v.id.slice(-12).toLowerCase()}`, author, { root: true });
   vols.push(fork.id);
+  // A format 2 fork of a format 1 source: the writer's report for the source still clears its copies below.
+  expect(Number(fork.volFormat)).toBe(2);
   const f = await vrow(fork.id);
   expect(f).toMatchObject({ seq: 1, durable: 0 });
   const rows = await pg`SELECT sha, host_id, l2_node FROM volume_pending_blocks WHERE volume_id = ${fork.id} ORDER BY sha`;

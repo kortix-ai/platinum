@@ -17,8 +17,8 @@ Inline declarative image — build + boot in one call (cache-hit on repeat):
     sbx = dn.sandboxes.create(image=image, env={"PORT": "8080"},
                               wait_for_running=True, wait_timeout_ms=600_000)
 
-The client is synchronous (httpx.Client). It performs no automatic retries —
-a 429 or a failed create is surfaced to the caller, never silently retried.
+The client is synchronous (httpx.Client). A request the server refused before
+doing any work, or asked to be retried, is retried (``retries``, default 3).
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
 import httpx
+from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
@@ -136,8 +137,8 @@ class ConflictError(PlatinumError):
 
 
 class RateLimitError(PlatinumError):
-    """429 — rate limited. The SDK never auto-retries (by contract); back off
-    using ``retry_after_seconds`` when the server provided it."""
+    """429 — rate limited, still, after the client's retries (``retries``,
+    default 3); back off using ``retry_after_seconds`` when the server provided it."""
 
     def __init__(self, status: int, body: Any, message: str, code: Optional[str] = None,
                  retry_after_seconds: Optional[int] = None):
@@ -396,16 +397,25 @@ def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
-                 transport: Optional[httpx.BaseTransport] = None):
+                 transport: Optional[httpx.BaseTransport] = None,
+                 retries: int = 3):
         """``transport`` injects an httpx transport (e.g. ``httpx.MockTransport``
-        in tests) — the counterpart of the TS SDK's ``fetch`` option."""
+        in tests) — the counterpart of the TS SDK's ``fetch`` option.
+
+        ``retries`` (default 3, 0 disables) resends a request the server
+        refused or asked to be retried (its ``Should-Retry`` / ``retryable``
+        signal; else a 429 or 503, a 502/504 or a dropped connection on
+        GET/HEAD/OPTIONS/DELETE, or a connection that never opened), with
+        exponential backoff and jitter within the request's timeout. A
+        streamed body is sent once."""
+        self._retries = retries_option(retries)
+        self._timeout = timeout
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
                         or DEFAULT_API_URL).rstrip("/")
-        # No retries: httpx.Client does not retry by default, and we never wrap
-        # it in a retrying transport — the no-auto-retry / no-429-retry contract.
+        # Retries live in request() (_retry.py), never in the transport.
         # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the
         # API is transparent instead of surfacing as an exception.
         self._http = httpx.Client(timeout=timeout, follow_redirects=True,
@@ -480,6 +490,26 @@ class Platinum:
         (like fetch in the TS SDK); any status >= 400 raises the matching
         PlatinumError subclass, and transport failures raise
         PlatinumTimeoutError / PlatinumConnectionError."""
+        return self._call(self._retries, method, path, json=json, query=query, content=content, files=files, data=data,
+                          headers=headers, raw=raw, raw_response=raw_response, timeout=timeout)
+
+    def _request_once(self, method: str, path: str, **kw: Any) -> Any:
+        """One attempt, never retried: for the SDK's own loops that already
+        retry (volume uploads and commits), where the client's retries on
+        top would multiply the waits."""
+        return self._call(0, method, path, **kw)
+
+    def _call(self, tries: int, method: str, path: str, *,
+                    json: Optional[dict[str, Any]] = None,
+                    query: Optional[Dict[str, Any]] = None,
+                    content: Optional[Any] = None,
+                    files: Optional[Dict[str, Any]] = None,
+                    data: Optional[Dict[str, Any]] = None,
+                    headers: Optional[Dict[str, str]] = None,
+                    raw: bool = False,
+                    raw_response: bool = False,
+                    timeout: Optional[float] = None) -> Any:
+
         kwargs: dict[str, Any] = {}
         if json is not None:
             kwargs["json"] = json
@@ -497,25 +527,38 @@ class Platinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
-        try:
+        # Retries (_retry.py): their waits stay inside the request's timeout.
+        if not resendable(content, files):
+            tries = 0
+        deadline = runtime.now() + retry_budget(timeout, self._timeout)
+        attempt = 0
+        while True:
             try:
-                r = self._http.request(method, self.api_url + path, **kwargs)
-            except httpx.TimeoutException as e:
-                raise PlatinumTimeoutError(
-                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-            except httpx.HTTPError as e:
-                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-            if r.status_code >= 400:
                 try:
-                    body: Any = r.json()
-                except Exception:
-                    body = r.text
-                ra = r.headers.get("retry-after")
-                retry_after = int(ra) if ra and ra.isdigit() else None
-                raise _error_from_response(method, path, r.status_code, body, retry_after)
-        except PlatinumError as e:
-            _attach_idempotency_key(e, headers)
-            raise
+                    r = self._http.request(method, self.api_url + path, **kwargs)
+                except httpx.TimeoutException as e:
+                    raise PlatinumTimeoutError(
+                        None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+                except httpx.HTTPError as e:
+                    raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if r.status_code >= 400:
+                    try:
+                        body: Any = r.json()
+                    except Exception:
+                        body = r.text
+                    ra = r.headers.get("retry-after")
+                    retry_after = int(ra) if ra and ra.isdigit() else None
+                    raise note_response(_error_from_response(method, path, r.status_code, body, retry_after), r.headers)
+                break
+            except PlatinumError as e:
+                if attempt < tries and should_retry(e, method):
+                    wait = retry_delay(e, attempt)
+                    if runtime.now() + wait <= deadline:
+                        runtime.sleep(wait)
+                        attempt += 1
+                        continue
+                _attach_idempotency_key(e, headers)
+                raise
         if raw_response:
             return r
         if raw:

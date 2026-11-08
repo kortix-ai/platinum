@@ -118,7 +118,9 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
  * The rows a writer's report for one commit also clears: the same bytes from
  * the same writer pending on a fork (at any depth) of that commit's volume,
  * copied there by copyPendingToFork. The block is in S3 under the org's
- * prefix in the same format, which is all such a row waits for.
+ * prefix in the source's format, which is all such a row waits for: a fork
+ * of the same format reads it as stored, and a format 2 fork of a format 1
+ * source (every fork is made format 2) reads a whole block as well.
  */
 const forkCopyOf = (commitId: string) => sql`EXISTS (
   SELECT 1 FROM volume_commits fc
@@ -126,7 +128,7 @@ const forkCopyOf = (commitId: string) => sql`EXISTS (
     JOIN volumes bv ON bv.id = volume_pending_blocks.volume_id
    WHERE fc.id = ${commitId} AND bv.forked_from_volume_id IS NOT NULL
      AND volume_pending_blocks.volume_id <> fc.volume_id AND volume_pending_blocks.org_id = fc.org_id
-     AND COALESCE(bv.vol_format, 1) = COALESCE(cv.vol_format, 1)
+     AND (COALESCE(bv.vol_format, 1) = COALESCE(cv.vol_format, 1) OR (COALESCE(bv.vol_format, 1) = 2 AND COALESCE(cv.vol_format, 1) = 1))
      AND fc.volume_id IN (WITH RECURSIVE up(id, d) AS (
            SELECT bv.forked_from_volume_id, 1
            UNION ALL SELECT v.forked_from_volume_id, up.d + 1 FROM volumes v JOIN up ON v.id = up.id
