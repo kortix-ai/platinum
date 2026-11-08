@@ -932,3 +932,29 @@ def live_convert_finish(ctx):
             raise_bad(bad)
         finally:
             vols.cleanup()
+
+
+@check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy")
+def root_disk_restart_no_hold(ctx):
+    """A sandbox whose root disk is a volume is stopped and started: files written before the stop
+    are there after the start, and the start, with no conversion asked of it, is not held. The
+    start's hold only runs for a root disk with a verified no-flip conversion (vol/convert.ts)."""
+    sid, _ = ctx.create(root_volume=True, shape=(2, 2048, 20))
+    ctx.exec(sid, "head -c 8388608 /dev/urandom > /root/keep.bin; sha256sum /root/keep.bin > /root/keep.sum; sync")
+    want = ctx.exec(sid, "cat /root/keep.sum")[0].split()[0]
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
+    if code != 200:
+        raise Fail(f"stop -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"stopped"}, timeout=120)
+    t0 = time.time()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
+    if code not in (200, 202):
+        raise Fail(f"start -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"running"}, timeout=120)
+    took = time.time() - t0
+    if took > 40:
+        raise Fail(f"the start took {took:.0f} s with nothing to convert: it held")
+    got = ctx.exec(sid, "sha256sum /root/keep.bin")[0].split()[0]
+    if got != want:
+        raise Fail(f"the file changed across the restart: {want} -> {got}")
+    ctx.metric("root_restart_s", round(took, 2))
