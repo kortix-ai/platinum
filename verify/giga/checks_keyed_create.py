@@ -21,6 +21,7 @@ import base64
 import concurrent.futures as cf
 import hashlib
 import os
+import time
 import uuid
 
 from checks_deep_volumes import _VOL, Vols, must_put, shared_template
@@ -127,6 +128,42 @@ def keyed_create_large_env(ctx):
             raise Fail(f"{k} ({len(v)} bytes) arrived as md5 {out.strip()!r}, sent {want}")
     same_box(ctx, body, key, sid)
     ctx.delete(sid)
+
+
+@check("lifecycle.large_env_repeat_values", "lifecycle")
+def large_env_repeat_values(ctx):
+    """Two boxes carrying the SAME two ~90 KB values, as every Kortix box carries
+    KORTIX_COMPILED_AGENT_CONFIG_GZ_0/_1 (2 distinct values across 101 boxes,
+    2026-11-08), and one value of their own each. The control plane hands the
+    second box its big values from its value cache, by hash (hostCommandEnv.ts),
+    so both boxes must boot with every value intact and their own value, never
+    the other box's; a stop and start of the second brings the same env back."""
+    import gutil as g
+    shared = {f"GIGA_REPEAT_ENV_{i}": base64.b64encode(os.urandom(67 * 1024)).decode() for i in range(2)}
+    md5 = lambda v: hashlib.md5((v + "\n").encode()).hexdigest()
+
+    def env_intact(sid, env, when):
+        for k, v in env.items():
+            out, _, _ = ctx.exec(sid, f"printenv {k} | md5sum | cut -c1-32")
+            if out.strip() != md5(v):
+                raise Fail(f"{when}: {k} ({len(v)} bytes) arrived as md5 {out.strip()!r}, sent {md5(v)}")
+
+    boxes = []
+    for n in ("first", "second"):
+        env = {**shared, "GIGA_REPEAT_ENV_OWN": f"{n}-{uuid.uuid4().hex}"}
+        sid = first(ctx, {**ctx.create_body(), "env": env}, key_for(f"repeat-env-{n}"))
+        ctx.time(f"repeat_env_create_{n}", ctx.timings["keyed_create"][-1])
+        env_intact(sid, env, f"{n} box")
+        boxes.append((sid, env))
+    ctx.metric("repeat_env_bytes", sum(len(v) for v in shared.values()))
+    sid, env = boxes[1]
+    g.stop(ctx, sid)
+    t0 = time.monotonic()
+    g.start(ctx, sid)
+    ctx.time("repeat_env_start", (time.monotonic() - t0) * 1000)
+    env_intact(sid, env, "second box after stop and start")
+    for sid, _ in boxes:
+        ctx.delete(sid)
 
 
 @check("lifecycle.create_named_unkeyed", "lifecycle")

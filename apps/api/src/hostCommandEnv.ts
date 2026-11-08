@@ -18,6 +18,7 @@
 // The env it gets is the sandbox's env at delivery, not at enqueue. The only
 // difference is a PATCH /env that lands in between, and then the newer env is
 // the right one.
+import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K } from './config';
@@ -69,12 +70,99 @@ function envPayload(env: Record<string, string> | null | undefined, min: number)
 
 type EnvReader = (ids: string[]) => Promise<Map<string, Record<string, string>>>;
 
-async function readSandboxEnv(ids: string[]): Promise<Map<string, Record<string, string>>> {
+// Reading the env back is not one round trip on prod. The poll reads it from
+// PlanetScale over sockets the edge recycles every 2-4 minutes, and a new
+// socket's TCP window carries ~14 KB in its first round trip: one tenant's
+// 117-204 KB env took 4-5 round trips to come back. Prod 2026-11-08, from
+// picked_at to the host's receipt of the command: that tenant's starts 90 ms
+// p50 (n=64, a 2 KB start payload) and creates 59 ms (n=26), every other
+// tenant 13-16 ms. The bytes repeat: its two big values
+// (KORTIX_COMPILED_AGENT_CONFIG_GZ_0/_1, ~98 + 81 KB) have two distinct values
+// each across 101 boxes.
+//
+// So a string value at or over hosts.env_value_hash_min_bytes comes back as
+// its sha256, computed by the database. This process keeps the values it has
+// seen by hash and fills them in; only a hash it has not seen fetches its value,
+// once, and the value is checked against the hash. A value that no longer
+// matches (a PATCH /env between the two reads) reads the whole env again, so
+// a delivery never mixes two versions of one env. 0 turns this off.
+const VALUE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const valueCache = new Map<string, string>(); // sha256 hex -> value; Map order is recency
+let valueCacheBytes = 0;
+
+function cacheGet(hash: string): string | undefined {
+  const v = valueCache.get(hash);
+  if (v !== undefined) { valueCache.delete(hash); valueCache.set(hash, v); }
+  return v;
+}
+
+function cachePut(hash: string, value: string): void {
+  if (valueCache.has(hash)) return;
+  valueCache.set(hash, value);
+  valueCacheBytes += value.length;
+  for (const [k, v] of valueCache) {
+    if (valueCacheBytes <= VALUE_CACHE_MAX_BYTES) break;
+    valueCache.delete(k);
+    valueCacheBytes -= v.length;
+  }
+}
+
+/** Test seam: forget every cached value. */
+export function resetEnvValueCache(): void {
+  valueCache.clear();
+  valueCacheBytes = 0;
+}
+
+const sha256 = (v: string) => createHash('sha256').update(v, 'utf8').digest('hex');
+const idList = (ids: string[]) => sql.join(ids.map((i) => sql`${i}`), sql`, `);
+
+async function readSandboxEnvWhole(ids: string[]): Promise<Map<string, Record<string, string>>> {
   // One bound parameter per id: drizzle binds a JS array as ONE parameter
   // (see attachArchiveRefs for the 22P02 that cost a dev host 24 minutes).
-  const rows = await db.execute(sql`
-    SELECT id, env_vars FROM sandboxes WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)})`) as any[];
+  const rows = await db.execute(sql`SELECT id, env_vars FROM sandboxes WHERE id IN (${idList(ids)})`) as any[];
   return new Map(rows.map((r) => [r.id as string, (r.env_vars ?? {}) as Record<string, string>]));
+}
+
+async function readSandboxEnv(ids: string[]): Promise<Map<string, Record<string, string>>> {
+  const min = cfgNumber(K.ENV_VALUE_HASH_MIN_BYTES);
+  if (!(min > 0)) return readSandboxEnvWhole(ids);
+  // small: every value under the line, as stored (any JSON type). big: key -> sha256 of the string value.
+  const rows = await db.execute(sql`
+    SELECT s.id,
+           COALESCE((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(COALESCE(s.env_vars, '{}'::jsonb)) e
+                      WHERE NOT (jsonb_typeof(e.value) = 'string' AND octet_length(e.value #>> '{}') >= ${min})), '{}'::jsonb) AS small,
+           COALESCE((SELECT jsonb_object_agg(e.key, encode(sha256(convert_to(e.value #>> '{}', 'UTF8')), 'hex'))
+                       FROM jsonb_each(COALESCE(s.env_vars, '{}'::jsonb)) e
+                      WHERE jsonb_typeof(e.value) = 'string' AND octet_length(e.value #>> '{}') >= ${min}), '{}'::jsonb) AS big
+      FROM sandboxes s WHERE s.id IN (${idList(ids)})`) as any[];
+  const missIds = new Set<string>(), missKeys = new Set<string>();
+  for (const r of rows) {
+    for (const [k, h] of Object.entries((r.big ?? {}) as Record<string, string>)) {
+      if (!valueCache.has(h)) { missIds.add(r.id); missKeys.add(k); }
+    }
+  }
+  if (missIds.size > 0) {
+    const fetched = await db.execute(sql`
+      SELECT s.id, e.key, e.value #>> '{}' AS value
+        FROM sandboxes s, jsonb_each(COALESCE(s.env_vars, '{}'::jsonb)) e
+       WHERE s.id IN (${idList([...missIds])}) AND e.key IN (${idList([...missKeys])})
+         AND jsonb_typeof(e.value) = 'string'`) as any[];
+    for (const f of fetched) {
+      const want = (rows.find((r) => r.id === f.id)?.big ?? {})[f.key];
+      if (want && typeof f.value === 'string' && sha256(f.value) === want) cachePut(want, f.value);
+    }
+  }
+  const out = new Map<string, Record<string, string>>();
+  for (const r of rows) {
+    const env: Record<string, string> = { ...((r.small ?? {}) as Record<string, string>) };
+    for (const [k, h] of Object.entries((r.big ?? {}) as Record<string, string>)) {
+      const v = cacheGet(h);
+      if (v === undefined) return readSandboxEnvWhole(ids); // changed between the reads: one consistent read
+      env[k] = v;
+    }
+    out.set(r.id, env);
+  }
+  return out;
 }
 
 /**
