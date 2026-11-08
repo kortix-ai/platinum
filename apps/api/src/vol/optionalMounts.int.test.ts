@@ -579,6 +579,11 @@ dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_
   const line = lines.find((l) => l.startsWith('[create-timing]'));
   expect(line).toBeTruthy();
   expect(line!).toMatch(/ wm_insert=\d+ wm_writer=\d+ w_mount_rows=\d+/);
+  // [create-wm]: the INSERTs' replies alone, which come in before (or with) the checks behind them.
+  const wm = lines.find((l) => l.startsWith('[create-wm]'));
+  expect(wm, lines.join('\n')).toMatch(/^\[create-wm\] sbx_\w+ rows=\d+ insert=\d+ writer=\d+$/);
+  const n = (k: string) => Number(wm!.match(new RegExp(` ${k}=(\\d+)`))![1]);
+  expect(n('rows')).toBeLessThanOrEqual(n('insert'));
 });
 
 dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and enq_insert, carved out of writes', async () => {

@@ -1595,6 +1595,8 @@ export async function insertMountRows(
   // Its work runs behind the INSERTs; all results are joined before returning,
   // with INSERT failures preferred in statement order over a callback failure.
   afterInsertQueued?: () => Promise<void>,
+  // Timing only: called when the INSERTs' replies are in, before the checks behind them.
+  onInserted?: () => void,
 ): Promise<MountRow[]> {
   if (!prepared.length && !held.length && !afterInsertQueued) return [];
   const holds = [...held];
@@ -1660,6 +1662,7 @@ export async function insertMountRows(
     // Attach handlers BEFORE invoking the callback, which can throw even
     // though its typed result is a promise. Never leave an INSERT unobserved.
     const inserted = Promise.allSettled(inserts);
+    if (onInserted) void inserted.then(onInserted);
     let checked: Promise<void>;
     try { checked = Promise.resolve(afterInsertQueued()); }
     catch (e) { checked = Promise.reject(e); }

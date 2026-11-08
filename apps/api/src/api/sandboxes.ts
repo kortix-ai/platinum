@@ -5249,7 +5249,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
         tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
-        if (tm.ms) { timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer); }
+        if (tm.ms) {
+          timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer);
+          // Its own line, not a phase: the clock caps charged parts at the time left, so a
+          // part of wm_insert would always read 0 there. rows = the INSERTs' replies alone.
+          console.log(`[create-wm] ${sbxId} rows=${Math.round(tm.ms.rows)} insert=${Math.round(tm.ms.insert)} writer=${Math.round(tm.ms.writer)}`);
+        }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
       }
