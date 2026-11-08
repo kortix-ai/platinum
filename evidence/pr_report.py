@@ -510,6 +510,40 @@ def dynamic_results(docs, gates):
     return out
 
 
+def dynamic_chart(docs, gates):
+    """The panel image of this PR's dynamic tests as the release gate ran them on the lane: each
+    check's own timings (median, ms; at most 3 per check), or its wall time when it records none.
+    Empty before a gate carried the PR, or when no check it names recorded a number."""
+    checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
+    if not checks:
+        return ""
+    names, bars, ok, bad = [], [], 0, 0
+    for _, d, _ in docs:
+        for t in d.get("tests") or []:
+            m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+            row = checks.get(m.group(1)) if m else None
+            if not row:
+                bad += 1 if m else 0
+                continue
+            ok, bad = (ok + 1, bad) if row.get("status") == "pass" else (ok, bad + 1)
+            check = m.group(1).rsplit(".", 1)[-1]   # the label names the check and its timing; the table has the full id
+            tim = [(k, sorted(v)[len(v) // 2]) for k, v in (row.get("timings") or {}).items()
+                   if isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)]
+            if tim:
+                for k, v in tim[:3]:
+                    names.append((check, k)); bars.append(round(v, 1))
+            elif isinstance(row.get("wall_ms"), (int, float)) and not isinstance(row.get("wall_ms"), bool):
+                names.append((check, "wall")); bars.append(round(row["wall_ms"], 1))
+    if not bars:
+        return ""
+    # One check: its timing names say it all (the table above names the check). Several: each
+    # label leads with its check.
+    one = len({c for c, _ in names}) == 1
+    labels = [k if one and k != "wall" else f"{c} {k}" for c, k in names[:8]]
+    return chart(f"Dynamic tests on the lane, release gate: {ok} pass, {bad} not passing (median ms)",
+                 _axis_labels(labels, 40), bars[:8], y="ms", colors="#2a9d8f, #af8de8")
+
+
 def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
@@ -589,6 +623,7 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
                     [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
     charts += [effect_chart(d) for _, d, _ in docs]
+    charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))
         lat = measured_latency(g)
