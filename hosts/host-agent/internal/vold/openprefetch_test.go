@@ -76,7 +76,7 @@ func openLimits(t *testing.T, trigger, base int, idle time.Duration) {
 // consumes it: a listing pays for no data, every block reads back whole, and
 // each is fetched once.
 func TestOpenDataFollowsTheGuest(t *testing.T) {
-	openLimits(t, 2, 4, 300*time.Millisecond)
+	openLimits(t, 2, 8, 300*time.Millisecond)
 	st := newLatStore(time.Millisecond, 64)
 	m, _, data := traceMount(t, 24, st, st.putter())
 	m.st.Policy.Format = FormatChunked
@@ -93,10 +93,10 @@ func TestOpenDataFollowsTheGuest(t *testing.T) {
 		t.Fatalf("%d store reads after one data block, want 2", n)
 	}
 	readBlockOf(t, m, 11) // the second distinct cold block fires the trigger
-	waitTrace(t, "the first step", func() bool { return st.gets.Load() >= 3+4 })
+	waitTrace(t, "the first step", func() bool { return st.gets.Load() >= 3+8 })
 	time.Sleep(50 * time.Millisecond)
-	if n := st.gets.Load(); n != 3+4 {
-		t.Fatalf("%d store reads after a first step of 4 blocks, want %d: nothing was consumed", n, 3+4)
+	if n := st.gets.Load(); n != 3+8 {
+		t.Fatalf("%d store reads after a first step of 8 blocks, want %d: too little was read to go on", n, 3+8)
 	}
 	for _, b := range []int64{1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23} {
 		if got := readBlockOf(t, m, b); !bytes.Equal(got, data[b][8192:8192+4096]) {
@@ -228,12 +228,26 @@ func TestOpenDataStepsAside(t *testing.T) {
 	if n := len(traceSlots); n != 0 {
 		t.Fatalf("%d trace slots held by a data phase, want 0", n)
 	}
-	openYieldMax = 5 * time.Millisecond // a read that keeps waiting slows it, never stops it
+	m.d.l1.Waiting.Store(0)
 	if r := <-done; r.Fetched != len(blks) {
 		t.Fatalf("%+v, want %d fetched", r, len(blks))
 	}
 	if n := len(openRestSlots); n != 0 {
 		t.Fatalf("%d open data slots still held", n)
+	}
+}
+
+// A read that keeps waiting slows a data phase, and never stops it.
+func TestOpenDataYieldIsBounded(t *testing.T) {
+	old := openYieldMax
+	openYieldMax = 5 * time.Millisecond
+	t.Cleanup(func() { openYieldMax = old })
+	st := newLatStore(time.Millisecond, 64)
+	m, _, _ := traceMount(t, 24, st, st.putter())
+	blks := []int64{1, 2, 3, 4, 5, 6}
+	m.d.l1.Waiting.Store(1)
+	if r, err := m.d.Prewarm(context.Background(), openDataReq(m, blks)); err != nil || r.Fetched != len(blks) {
+		t.Fatalf("%+v, %v: want %d fetched", r, err, len(blks))
 	}
 }
 
