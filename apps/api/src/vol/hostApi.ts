@@ -24,7 +24,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, hostConverting } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -928,9 +928,13 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   // committing mount's host is the usual caller, and the gateway's answer
   // just does not use it.
   const [[vol], [m]] = await Promise.all([
-    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
-    db.select({ id: volumeMounts.id }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1),
+    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    // A mount closed within the grace still counts (chunks.ts CLOSED_MOUNT_CATALOG_GRACE_MIN):
+    // its host may still be storing the chunks of the save it acked last.
+    db.select({ id: volumeMounts.id, open: sql<boolean>`${volumeMounts.unmountedAt} IS NULL` }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId),
+        sql`(${volumeMounts.unmountedAt} IS NULL OR ${volumeMounts.unmountedAt} > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int)`))
+      .orderBy(sql`${volumeMounts.unmountedAt} IS NULL DESC`).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
   // A conversion of the volume running on this host writes its recipes
@@ -938,8 +942,10 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   // convertingSql): let in, asked only when the answer would be a refusal.
   let converting: boolean | null = null;
   const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
+  // A closed mount's grace is for a volume that still exists (holdsSql).
+  const mounts = !!m && (m.open || !vol.deletedAt);
   if (vol.gw !== hostId) {
-    if (!m && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
+    if (!mounts && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
   }
   if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
