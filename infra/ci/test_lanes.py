@@ -325,7 +325,7 @@ def dynamic_status(repo, sha, token):
 
 
 def live_pr(repo, number, token):
-    """The PR as it is now: (title, [label names]). A run's event payload is the PR as it was when the
+    """The PR as it is now: (title, [label names], draft). A run's event payload is the PR as it was when the
     event fired: the opened event of a PR created with --label carries no labels, and when GitHub orders
     that run's check suite after the labelled one's, its red 'not admitted' gate is the one the ruleset
     reads (#3091, 2026-11-08: 'Required status check gate is failing' beside a green gate)."""
@@ -333,16 +333,19 @@ def live_pr(repo, number, token):
         "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
     with urllib.request.urlopen(req, timeout=20) as r:
         pr = json.load(r)
-    return pr.get("title") or "", [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)]
+    return (pr.get("title") or "", [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)],
+            bool(pr.get("draft")))
 
 
-def pr_verdict(needs, title, labels, prior, dynamic=None):
+def pr_verdict(needs, title, labels, prior, dynamic=None, draft=False):
     """verdict() for a pull_request event: the suite, the PR's own rules, and on an event that did not
     run the suite, the verdict of the run that did. prior: a callable returning that run's gate.
     dynamic: a callable returning the head's `Benchmaxxer / dynamic` status; a feature PR merges only
     once its dynamic tests passed on the lane on this exact head (no callable: not proven)."""
     ok, problems, proven = verdict(needs)
     problems = list(problems) + pr_rules(title, labels)
+    if draft:   # a skipped gate reads as green to GitHub, so a draft's gate runs and is red
+        problems.insert(0, "a draft: mark it ready for review to be judged (a draft's gate is never green)")
     if "feature" in set(labels or []) or FEATURE_TITLE.match(title or ""):
         try:
             state = dynamic() if dynamic else None
@@ -412,15 +415,16 @@ def main(argv=None):
         if os.environ.get("PR_LABELS"):  # a pull_request event: tests.yml passes the PR's title and labels
             token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
             title, labels = os.environ.get("PR_TITLE", ""), json.loads(os.environ["PR_LABELS"])
+            draft = os.environ.get("PR_DRAFT", "").lower() == "true"
             if os.environ.get("PR_NUMBER") and token:
                 try:   # the PR now, not as the event saw it: any run (and any rerun) judges the same PR
-                    title, labels = live_pr(a.repo, os.environ["PR_NUMBER"], token)
+                    title, labels, draft = live_pr(a.repo, os.environ["PR_NUMBER"], token)
                 except (urllib.error.URLError, OSError, ValueError):
                     pass
             ok, problems, proven = pr_verdict(
                 needs, title, labels,
                 lambda: prior_suite(a.repo, os.environ.get("PR_HEAD_SHA", ""), token, os.environ.get("GITHUB_RUN_ID", "")),
-                lambda: dynamic_status(a.repo, os.environ.get("PR_HEAD_SHA", ""), token))
+                lambda: dynamic_status(a.repo, os.environ.get("PR_HEAD_SHA", ""), token), draft)
         else:
             ok, problems, proven = verdict(needs)
         for p in problems:

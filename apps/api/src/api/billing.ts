@@ -1461,6 +1461,21 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // Has the caller already claimed this printed offer (promotions.ts
+  // promotionClaimStatus)? The claim page asks before it draws the Claim button.
+  // Public codes only: any other code is the preview's 404, so this finds
+  // nothing the signed-out preview does not already show. Any member may ask:
+  // it reads only their own org, user and mailbox.
+  .get('/promotions/:code/claim-status', async (c) => {
+    const auth = c.get('auth');
+    if (!cfgBool(K.PROMOTIONS)) return err(c, 404, 'not_found', 'not found');
+    const { promotionClaimStatus } = await import('../promotions');
+    const s = await promotionClaimStatus({ code: c.req.param('code'), orgId: auth.orgId, userId: auth.userId ?? null });
+    if (!s) return err(c, 404, 'not_found', 'not found');
+    c.header('cache-control', 'no-store');
+    return c.json(s);
+  })
+
   .get('/promotions/redemptions', async (c) => {
     const auth = c.get('auth');
     const { listOrgRedemptions } = await import('../promotions');

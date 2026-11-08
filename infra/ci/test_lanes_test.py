@@ -282,10 +282,36 @@ class PullRequestRules(unittest.TestCase):
         orig = tl.urllib.request.urlopen
         tl.urllib.request.urlopen = fake
         try:
-            self.assertEqual(tl.live_pr("o/r", "3091", "t"), ("perf(x): y", ["ready-for-test", "feature"]))
+            self.assertEqual(tl.live_pr("o/r", "3091", "t"), ("perf(x): y", ["ready-for-test", "feature"], False))
         finally:
             tl.urllib.request.urlopen = orig
         self.assertTrue(seen["url"].endswith("/repos/o/r/pulls/3091"))
+
+    def test_a_draft_is_red_never_skipped_whatever_else_passed(self):
+        # #3084's draft head a482d2ee1: the gate was skipped, GitHub read mergeable_state=clean, and the
+        # head had no lane run. A draft's gate now runs and is red; ready, the same PR is judged as usual.
+        n, labels = self.needs(feature_evidence="success"), ["ready-for-test", "feature"]
+        ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("success", "✅"), draft=True)
+        self.assertFalse(ok)
+        self.assertIn("a draft", problems[0])
+        self.assertTrue(tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("success", "✅"), draft=False)[0])
+        self.assertFalse(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None, draft=True)[0])
+
+    def test_the_draft_state_is_read_live(self):
+        import io
+        orig = tl.urllib.request.urlopen
+        tl.urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(json.dumps({"title": "t", "labels": [], "draft": True}).encode())
+        try:
+            self.assertEqual(tl.live_pr("o/r", "1", "t")[2], True)
+        finally:
+            tl.urllib.request.urlopen = orig
+
+    def test_the_gate_job_is_never_skipped_for_a_draft(self):
+        wf = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".github", "workflows", "tests.yml")).read()
+        gate = wf[wf.index("\n  gate:\n"):]
+        gate = gate[:gate.index("\n    steps:")]
+        self.assertIn("if: ${{ always() }}", gate)
+        self.assertNotIn("draft", gate.split("if:")[-1].split("\n")[0])
 
     def test_a_feature_pr_merges_only_once_its_dynamic_test_passed_on_this_head(self):
         # pr-dynamic.py rolls the head onto the lane, runs its evidence's giga checks and posts

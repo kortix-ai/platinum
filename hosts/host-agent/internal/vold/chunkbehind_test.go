@@ -737,3 +737,37 @@ func TestBehindTryKeepsTheGCMargin(t *testing.T) {
 		}
 	}
 }
+
+// A mount opened before the operator turned fast ack on follows the flag from
+// the commit whose answer carries it: that commit is stored before its ack,
+// the next goes behind it. The flag turned off again takes the mount back.
+func TestLiveMountFollowsTheAckPolicy(t *testing.T) {
+	ctx := context.Background()
+	r := newBehindRig(t, 8*BlockSize)
+	m := r.m
+	m.st.Policy.L2, m.st.Policy.FastAck = false, false
+	r.cp.ack = &AckPolicy{L2: true, FastAck: true}
+	rng := rand.New(rand.NewSource(3))
+	commit := func(off int64) []string {
+		t.Helper()
+		if err := m.writeAt(ctx, behindTextBytes(rng, 2*BlockSize), off); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+		r.waitIdle(t)
+		return r.cp.reqs[len(r.cp.reqs)-1].PendingBlocks
+	}
+	if p := commit(0); len(p) != 0 {
+		t.Fatalf("the commit that learns the flag went behind its ack: %d pending", len(p))
+	}
+	if p := commit(2 * BlockSize); len(p) != 2 {
+		t.Fatalf("after the flag: %d blocks behind the ack, want 2", len(p))
+	}
+	r.cp.ack = &AckPolicy{L2: true, FastAck: false}
+	commit(4 * BlockSize) // learns it
+	if p := commit(6 * BlockSize); len(p) != 0 {
+		t.Fatalf("after the flag went off: %d blocks behind the ack", len(p))
+	}
+}

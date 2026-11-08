@@ -583,6 +583,17 @@ type CommitResp struct {
 	// CommandsFinished: the ids of CommitReq.Command finished with this
 	// commit as their answer (CommitReq.Command's result).
 	CommandsFinished []string `json:"commandsFinished,omitempty"`
+	// AckPolicy: the operator's L2 and fast-ack flags as they are now. Absent
+	// from an older control plane.
+	AckPolicy *AckPolicy `json:"ackPolicy,omitempty"`
+}
+
+// AckPolicy is the part of a mount's Policy the operator's flags decide, sent
+// with each commit's answer: a mount's Policy is otherwise fixed when it opens,
+// and a sandbox can run for weeks after a flag changes.
+type AckPolicy struct {
+	L2      bool `json:"l2"`
+	FastAck bool `json:"fastAck"`
 }
 
 // SupersededBy is the resubmission that carries a superseded job's changes:

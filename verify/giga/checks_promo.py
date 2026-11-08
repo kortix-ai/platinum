@@ -5,9 +5,10 @@ and compute-only promo credit (a free org gets no inference).
                                    malformed code is the same 404, never a hint
   billing.promo_claim_once         off prod, with an admin token: mint a PUBLIC giga-tmp code
                                    ($1, credit lifetime 120 s, its own claim group), preview it
-                                   signed out (exact keys: never the campaign name or cap), claim
-                                   it with the run's key, refuse the second claim with a reason,
-                                   and disable the code in a finally
+                                   signed out (exact keys: never the campaign name or cap), read
+                                   claim-status (not claimed), claim it with the run's key, read
+                                   claim-status again (claimed here, same expiry), refuse the
+                                   second claim with a reason, and disable the code in a finally
   billing.promo_free_org_no_inference
                                    with a FREE org's key (GIGA_FREE_KEY / meta.free_key_file: an
                                    org that never paid cash): /v1/inference answers 402
@@ -110,6 +111,12 @@ def promo_claim_once(ctx):
         if p["credit_usd"] != 1 or p["credit_ttl_seconds"] != 120 or p["status"] != "active":
             raise Fail(f"preview says {p!r}")
 
+        # The claim page reads this before it draws the Claim button.
+        unclaimed = {"claimed": False, "on_this_org": False, "expires_at": None, "expired": False}
+        status, s0 = _req(ctx, "GET", f"/v1/billing/promotions/{code.lower()}/claim-status", token=ctx.t.key)
+        if status != 200 or s0 != unclaimed:
+            raise Fail(f"claim-status before any claim -> {status} {s0!r}, wanted {unclaimed!r}")
+
         t0 = time.time()
         status, r = _req(ctx, "POST", "/v1/billing/promotions/redeem", {"code": code}, token=ctx.t.key)
         if status == 403 and (r or {}).get("code") in ("sign_in_required", "email_unverified"):
@@ -123,6 +130,10 @@ def promo_claim_once(ctx):
         life = _epoch(exp) - t0
         if not (60 < life < 180):
             raise Fail(f"credit lifetime {life:.0f} s, wanted ~120 s")
+        status, s1 = _req(ctx, "GET", f"/v1/billing/promotions/{code}/claim-status", token=ctx.t.key)
+        claimed = {"claimed": True, "on_this_org": True, "expires_at": exp, "expired": False}
+        if status != 200 or s1 != claimed:
+            raise Fail(f"claim-status after the claim -> {status} {s1!r}, wanted {claimed!r}")
         status, r2 = _req(ctx, "POST", "/v1/billing/promotions/redeem", {"code": code}, token=ctx.t.key)
         if status != 409 or (r2 or {}).get("code") != "already_claimed":
             raise Fail(f"second claim by the same person -> {status} {r2!r}, wanted 409 already_claimed")

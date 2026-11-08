@@ -9,6 +9,8 @@
 //                  which come back here through ?next=)
 //   unverified   → the verification link, sent back to this page
 //   ready        → one button: POST /v1/billing/promotions/redeem
+//   already      → "Already claimed." without the button, when the server's
+//                  claim-status read says this person claimed it before
 //   claimed      → the credit and when it expires
 // Refusals carry their reason (promotions.ts PromotionRefusedError): a public
 // code may say it was already claimed or has ended.
@@ -19,6 +21,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import ClaimBar from './claim-bar';
+import { alreadyClaimed, readClaimStatus, signedInStep, type Step } from './claim-state';
 
 export type PromoPreview = {
   code: string;
@@ -30,13 +33,6 @@ export type PromoPreview = {
 };
 
 type Me = { user?: { email?: string; emailVerified?: boolean } | null } | null;
-type Step =
-  | { kind: 'loading' }
-  | { kind: 'signed-out' }
-  | { kind: 'unverified'; email: string }
-  | { kind: 'ready'; email: string }
-  | { kind: 'claimed'; creditUsd: number; expiresAt: string | null }
-  | { kind: 'refused'; title: string; body: string; dashboard?: boolean };
 
 const usd = (n: number) => (Number.isInteger(n) ? `$${n}` : `$${n.toFixed(2)}`);
 const lifeText = (s: number | null) => {
@@ -64,11 +60,14 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
       const me = (await r.json().catch(() => null)) as Me;
       const email = me?.user?.email ?? '';
       if (!me?.user) return setStep({ kind: 'signed-out' });
-      setStep(me.user.emailVerified ? { kind: 'ready', email } : { kind: 'unverified', email });
+      // Ask before drawing the button: the step stays 'loading' (nothing drawn)
+      // until the answer, so a repeat visitor never sees a Claim button flash.
+      const verified = !!me.user.emailVerified;
+      setStep(signedInStep(email, verified, verified ? await readClaimStatus(promo.code) : null));
     } catch {
       setStep({ kind: 'signed-out' });
     }
-  }, []);
+  }, [promo.code]);
 
   useEffect(() => {
     // Back from the verification link: drop our flag from the URL, then re-read.
@@ -108,9 +107,7 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
       }
       const code = j?.code ?? '';
       if (code === 'email_unverified') return void probe();
-      if (code === 'already_claimed') {
-        return setStep({ kind: 'refused', title: 'Already claimed.', body: 'This offer is one per person, and it is already on your account, your organization or your email address.', dashboard: true });
-      }
+      if (code === 'already_claimed') return setStep(alreadyClaimed());
       if (code === 'ended' || code === 'promotion_unavailable' || r.status === 404) {
         return setStep({ kind: 'refused', title: 'This offer has ended.', body: 'You can still create sandboxes with credit you add yourself.', dashboard: true });
       }
@@ -180,7 +177,8 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
               <div className="pt-claim-row"><a className="pt-btn-primary" href="/dashboard#sandboxes">Create a sandbox</a></div>
             </>
           ) : (
-            <Message title={step.title} body={step.body} dashboard={step.dashboard} />
+            <Message title={step.title} body={step.body} dashboard={step.dashboard}
+              whisper={step.useBy ? `Use it by ${when(step.useBy)}.` : null} />
           )}
           {note ? <span className="pt-claim-note">{note}</span> : null}
         </div>
@@ -193,11 +191,12 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
   );
 }
 
-function Message({ title, body, dashboard }: { title: string; body: string; dashboard?: boolean }) {
+function Message({ title, body, dashboard, whisper }: { title: string; body: string; dashboard?: boolean; whisper?: string | null }) {
   return (
     <>
       <div className="pt-claim-title">{title}</div>
       <p className="pt-claim-note">{body}</p>
+      {whisper ? <span className="pt-claim-whisper">{whisper}</span> : null}
       {dashboard ? <div className="pt-claim-row"><a className="pt-btn-secondary" href="/dashboard">Open the dashboard</a></div> : null}
     </>
   );

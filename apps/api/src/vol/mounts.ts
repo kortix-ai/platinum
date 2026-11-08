@@ -1870,20 +1870,30 @@ const INLINE_META_ON = process.env.PT_VOL_INLINE_META !== '0';
 export const VOL_FLUSH_DEBOUNCE_MS = 25;
 
 /**
+ * The operator's L2 and fast-ack flags as a mount's commits should follow them.
+ * A mount's policy is fixed when it opens, so the commit reply carries these
+ * too: a mount opened before a flag changed follows it from its next commit.
+ */
+export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
+  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  return { l2, fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK) };
+}
+
+/**
  * The commit policy for a mount on a host of capability `hostVolV`. The fast
  * commit path (inline metadata, write-behind uploads, the short debounce) is
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
 export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
-  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  const { l2, fastAck } = volAckPolicy();
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
   const policy: VolPolicy = {
     backgroundMs: cfgNumber(K.VOL_BACKGROUND_COMMIT_MS) || 5000,
     minIntervalMs,
     l2,
-    fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    fastAck,
     zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
@@ -1930,13 +1940,12 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. A chunked mount's blocks are cut along the files the
-  // index names, so a chunked data mount builds it inline and fails its save
-  // with it. A chunked root disk (format 2) is told asyncIndex too: its host
-  // still builds the index inline, but a failed build no longer fails the
-  // save (the commit goes without it and the late index follows), which is
-  // all a format 1 root's async index guarantees.
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || (root && policy.format === VOL_FORMAT_CHUNKED))) {
+  // RPO is enforced. A format 2 single writer is told asyncIndex too: its
+  // blocks are cut along the files the index names, so its host still tries
+  // the index inline, but a build that fails or runs past a few seconds no
+  // longer holds the save (the commit goes without it, cut plainly, and the
+  // late index follows), which is all a format 1 single writer's guarantees.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || policy.format === VOL_FORMAT_CHUNKED)) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its
