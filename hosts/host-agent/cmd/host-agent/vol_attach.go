@@ -2943,6 +2943,14 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	b, rerr := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
+			// A stop that died between the memory snapshot and its volumes'
+			// finish (a host-agent crash) leaves an image whose VM config
+			// still holds the volume devices but no vol-meta.json to reopen
+			// them from: restored, CH exits on the missing device nodes and
+			// the start fails. It boots cold instead.
+			if devs := volSnapshotDevices(snapDir); len(devs) > 0 {
+				return true, fmt.Sprintf("the memory image holds volume devices (%s) but no %s: its stop did not finish", strings.Join(devs, ","), volMetaFile)
+			}
 			return false, ""
 		}
 		return true, fmt.Sprintf("%s unreadable: %v", volMetaFile, rerr)
@@ -3085,6 +3093,32 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	}
 	volEnsureHelperListener(sandboxID)
 	return false, ""
+}
+
+// volSnapshotDevices names the volume devices a memory image's VM config
+// holds (vold.DeviceNames: id vol-<mount>-g<gen>, node under the jail's vol/).
+// An unreadable config names none: the restore reports it.
+func volSnapshotDevices(snapDir string) []string {
+	b, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Disks []struct {
+			Path string `json:"path"`
+			ID   string `json:"id"`
+		} `json:"disks"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return nil
+	}
+	var out []string
+	for _, d := range cfg.Disks {
+		if strings.HasPrefix(d.ID, "vol-") || filepath.Base(filepath.Dir(d.Path)) == "vol" {
+			out = append(out, d.ID)
+		}
+	}
+	return out
 }
 
 // volReadMetas reads the vol-meta.json of a memory image (nil without one).
