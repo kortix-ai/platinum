@@ -119,6 +119,10 @@ type req struct {
 	// View (vol_mount, read_only): mount the disk writable at a private path
 	// and show it read-only at mount_path (cap vol1.roview, see vol.go).
 	View bool `json:"view,omitempty"`
+	// Hold (vol_unmount): leave a read-only placeholder on mount_path while
+	// the volume is away, for a pull (volhold.go). Without it an unmount also
+	// removes a placeholder left there.
+	Hold bool `json:"hold,omitempty"`
 	// vol_share_mount / vol_share_unmount (volshare.go): the node attachment.
 	AttachmentID string `json:"attachment_id,omitempty"`
 	// vol_apply: file changes applied under Root, a view path, in order.
@@ -1084,6 +1088,10 @@ func handleReadFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
+	if busy := volAwaitPath(r.Path); busy != "" {
+		_ = writeJSON(c, resp{OK: false, Error: busy})
+		return
+	}
 	f, err := os.Open(r.Path)
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
@@ -1140,6 +1148,12 @@ func handleWriteFile(c net.Conn, r req) {
 	if r.Path == "" {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
+	}
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
 	}
 	if r.Size < 0 {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
@@ -1266,6 +1280,12 @@ func handleReplaceFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
+	}
 	// A trailing slash and an existing directory are both "the target is a
 	// directory". Checked BEFORE MkdirAll so a refused request creates nothing:
 	// filepathDir("/a/b/") is "/a/b", and MkdirAll would otherwise conjure the
@@ -1363,6 +1383,9 @@ func doStatFile(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
+	}
 	st, err := os.Stat(path)
 	if err != nil {
 		return resp{OK: false, Error: err.Error()}
@@ -1373,6 +1396,9 @@ func doStatFile(path string) resp {
 func doListDir(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -1398,6 +1424,9 @@ func doDeletePath(path string, recurse bool) resp {
 	if path == "" || path == "/" {
 		return resp{OK: false, Error: "refusing"}
 	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
+	}
 	var err error
 	if recurse {
 		err = os.RemoveAll(path)
@@ -1413,6 +1442,9 @@ func doDeletePath(path string, recurse bool) resp {
 func doMkdir(path string, mode uint32) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	m := os.FileMode(mode)
 	if m == 0 {

@@ -1,17 +1,33 @@
 import { posix } from 'node:path';
+import { isConnectionRefused, isConnectionReset } from '../hostAgentRestartRetry';
 
 // Maps a guest file-op failure (the in-VM agent returns Go's error text, e.g.
 // "remove /a: directory not empty") to the HTTP answer it deserves. Without
 // this every refusal was a 500 "internal", so a caller could not tell "pass
 // recurse=true" from a real server fault. The codes match the volume file API
 // (docs/volumes.md "Error codes").
-export type GuestFileErrorResponse = { status: 400 | 404 | 409 | 403 | 500 | 507; body: { error: string; code?: string } };
+export type GuestFileErrorResponse = {
+  status: 400 | 404 | 409 | 403 | 500 | 503 | 507;
+  body: { error: string; code?: string; retryable?: boolean; retry_after?: number };
+};
 
 // The caller's mistakes every file op can make: a path whose parent is a regular
 // file, a directory where a file was expected, a missing path, no permission.
 // null when the message is none of these — a real fault the caller keeps as 500.
 export function guestFileErrorResponse(op: string, path: string, error: string | undefined): GuestFileErrorResponse | null {
   const msg = String(error ?? '');
+  // The in-VM agent refuses a path whose volume a pull has unmounted (its
+  // volhold.go): a write there would land on the root disk under the mount
+  // point and vanish when the volume comes back. Checked first: the reason
+  // can name a read-only placeholder.
+  if (/^volume_busy:/.test(msg)) {
+    return { status: 409, body: { error: msg.replace(/^volume_busy:\s*/, ''), code: 'volume_busy', retryable: true, retry_after: 2 } };
+  }
+  // The request waited for a pulled volume, and the volume was detached
+  // instead of mounted again: the path no longer means what the caller meant.
+  if (/^volume_detached:/.test(msg)) {
+    return { status: 409, body: { error: msg.replace(/^volume_detached:\s*/, ''), code: 'volume_detached', retryable: false } };
+  }
   if (/not a directory/i.test(msg)) {
     return { status: 409, body: { error: `cannot ${op} ${path}: a component of the path is a regular file, not a directory`, code: 'not_a_directory' } };
   }
@@ -67,4 +83,29 @@ export function guestDeleteErrorResponse(path: string, error: string | undefined
     return { status: 400, body: { error: 'refusing to delete the root directory', code: 'root_delete_refused' } };
   }
   return guestFileErrorResponse('delete', path, msg) ?? { status: 500, body: { error: msg || 'delete failed' } };
+}
+
+// A file op that never got an answer from the guest: the host agent refused or
+// cut the connection (a restart: every host roll), the proxy could not reach
+// the guest, or no answer came in time. None of these says anything about the
+// file, so none may be a 404: a client would take an existing file for a
+// missing one. 503, retryable. null for anything else.
+export function guestUnreachableResponse(e: unknown): GuestFileErrorResponse | null {
+  const code = (e as { code?: unknown } | null | undefined)?.code;
+  const msg = String((e as { message?: unknown } | null | undefined)?.message ?? e ?? '');
+  const unreachable = isConnectionRefused(e) || isConnectionReset(e)
+    || code === 'ConnectionClosed' || code === 'ETIMEDOUT' || code === 'ECONNREFUSED' || code === 'EPIPE'
+    || (e as { name?: unknown } | null | undefined)?.name === 'CrossRegionDialError'
+    // Not write_file's: a write the proxy broke off may have reached the guest.
+    || /^vsock(?:-rpc)? (?:read_file )?proxy 5\d\d\b/.test(msg)
+    || /^vsock read_file: no ack within \d+ ms/.test(msg)
+    || /vsock\.sock.*(?:ENOENT|ECONNREFUSED)|vsock CONNECT failed/.test(msg);
+  if (!unreachable) return null;
+  return {
+    status: 503,
+    body: {
+      error: "the sandbox's host did not answer (its agent may be restarting); nothing is known about the path. Retry",
+      code: 'unavailable', retryable: true, retry_after: 2,
+    },
+  };
 }

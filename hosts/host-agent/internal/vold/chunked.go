@@ -4,54 +4,81 @@ package vold
 
 import (
 	"context"
-	"fmt"
 	"log"
+	"time"
 )
 
 // FormatChunked is the volume format of chunked block storage
 // (volimg.FormatChunked, Policy.Format).
 const FormatChunked = 2
 
-// SetFormat moves a live format 1 mount to format 2 once the control plane
-// has flipped its volume (vol/convert.ts): the next commit writes its changed
-// blocks as recipes. It waits for the commit in flight, if any, so no try
-// changes format half way; the guest is never paused for it. What a format 2
-// mount is told besides its format comes with it: denseRecipes, and no
-// write-behind (whole blocks stored ahead of the commit). Persisted in
-// state.json, so a daemon restart keeps it. Idempotent; it never lowers a
-// format, and format 3 (packed) needs an open of its own.
-func (m *Mount) SetFormat(ctx context.Context, format int, denseRecipes bool) (int, error) {
+// ErrFormatBusy: SetFormat found no commit boundary in its wait.
+var ErrFormatBusy = &CodedError{Code: "format_busy", Msg: "the mount had a commit in flight or an epoch waiting to commit", Retryable: true}
+
+// setFormatWait bounds how long SetFormat waits for a commit boundary.
+var setFormatWait = 30 * time.Second
+
+// SetFormat moves an open read/write mount of a format 1 volume to format 2
+// after the control plane flipped the volume (vol/convert.ts): its next
+// commit stores the changed blocks as recipes, as a mount opened on the
+// flipped volume would. What it committed before stays whole, which a
+// format 2 volume reads (its recipe lookup misses, the whole block is found).
+//
+// Only between commits: with no commit in flight (commitMu) and no frozen
+// epoch waiting for one, so every commit is wholly one format. The format is
+// in state.json before it returns, so a daemon restart keeps it. Asking
+// again is a no-op. A read-only mount (it commits nothing), a root disk
+// (whose format 2 policy differs in more than the format: it changes with
+// its next mount) and a host that cannot write chunks are left as they are.
+func (m *Mount) SetFormat(ctx context.Context, format int) (int, error) {
 	if format != FormatChunked {
-		return 0, fmt.Errorf("vold: format %d cannot be set on a live mount", format)
+		return 0, &CodedError{Code: "bad_format", Msg: "a mount can only be moved to format 2"}
 	}
-	if m.st.ReadOnly {
-		return 0, ErrReadOnly
+	st := m.snapshotState()
+	switch {
+	case st.Policy.Format >= format || st.ReadOnly:
+		return st.Policy.Format, nil
+	case st.MountPath == "/":
+		return st.Policy.Format, &CodedError{Code: "root_disk", Msg: "a root disk changes format with its next mount"}
+	case m.d.cfg.Chunks == nil:
+		return st.Policy.Format, &CodedError{Code: "no_chunk_writer", Msg: "this host cannot write format 2 commits"}
 	}
-	if m.d.cfg.Chunks == nil {
-		return 0, fmt.Errorf("vold: this host has no chunk store")
-	}
-	release := m.yieldRetries()
-	err := m.lockCommit(ctx)
-	release()
-	if err != nil {
-		return 0, err
+	deadline := time.Now().Add(setFormatWait)
+	for {
+		if m.closed.Load() {
+			return 0, ErrClosed
+		}
+		if m.commitMu.TryLock() {
+			ls := m.acquire()
+			idle := len(ls.frozen) == 0
+			m.release(ls)
+			if idle {
+				break
+			}
+			m.commitMu.Unlock()
+		}
+		if time.Now().After(deadline) {
+			return st.Policy.Format, ErrFormatBusy
+		}
+		select {
+		case <-ctx.Done():
+			return st.Policy.Format, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	defer m.commitMu.Unlock()
-	if m.closed.Load() || m.reopened.Load() {
-		return 0, ErrClosed
-	}
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
 	was := m.st.Policy
-	if was.Format >= format {
-		return was.Format, nil
-	}
-	m.st.Policy.Format, m.st.Policy.DenseRecipes, m.st.Policy.WriteBehind = format, denseRecipes, false
+	// What the control plane sends a format 2 data mount besides its format
+	// (mounts.ts mountPolicy): no write-behind, which stores whole blocks
+	// ahead of the commit.
+	m.st.Policy.Format, m.st.Policy.WriteBehind = format, false
 	if err := m.saveStateLocked(); err != nil {
 		m.st.Policy = was
-		return 0, err
+		return was.Format, err
 	}
-	log.Printf("[vold] %s format %d -> %d (live)", m.key(), was.Format, format)
+	log.Printf("[vold] %s format %d -> %d (from its next commit)", m.key(), max(was.Format, 1), format)
 	return format, nil
 }
 

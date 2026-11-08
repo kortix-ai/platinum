@@ -27,22 +27,33 @@
 // (head_moved); the next round converts only the blocks the new head changed,
 // up to MAX_ROUNDS rounds.
 //
-// A volume written by a running sandbox commits every few seconds, so its
-// head never stands still for a round. Its flip does not wait for that: when
-// every mount holding the volume is a live writer the flip can move
-// (liveWriter), the flip takes the verified commit even though the head has
-// moved past it, and moves those mounts to format 2 in the same transaction
-// (op volume.format, vold Mount.SetFormat, at their next commit boundary; the
-// guest is not paused). What they committed between the converted commit and
-// the move is whole blocks on a format 2 row, which every reader and the sweep
-// take as they take a gateway merge's; finishConversion converts those once
-// the mounts have moved. The flip is one way: a moved mount writes recipes a
-// format 1 row's sweep would not keep.
+// What holds a volume back is a writer, not a mount row (writers()). A row
+// parked by a stop or archive, or lost with its host, has no device and no
+// format of its own: the next start builds the mount's policy from vol_format
+// as it is then (mounts.ts bootMounts, optionalMounts.ts, nodeReplicas.ts),
+// and a generation a stop kept takes it too when the start reattaches it
+// (vold reopenLocked for a closed one, Mount.SetFormat for an open one).
+// So a volume whose rows are all parked or lost converts and flips while its
+// sandboxes stay down, and nothing about them changes but the format their
+// next start mounts. A start never waits on a conversion: one that attaches
+// a writer before the flip makes the flip refuse (volume_mounted, retried
+// later); one whose read of vol_format raced the flip's commit mounts format
+// 1 on a format 2 volume, which reads and writes correctly (whole blocks, as
+// a fork of a format 1 volume) until its next mount.
 //
-// Root disks are refused unless allow_root: converting one needs its box
-// stopped, and is a decision of its own. Every new volume, root disks and
-// forks of a format 1 volume included, is made format 2 (vol/service.ts
-// NEW_VOLUME_FORMAT); only volumes made before that are format 1.
+// A writer in a running sandbox commits every few seconds, so its head never
+// stands still for a round. Such a volume converts live: when every writer
+// holding it is one the flip can move (liveWriter: mounted, a data mount, not
+// exclusive, on a host that runs volume.format), the flip takes the verified
+// commit even though the head has moved past it, and sends each of those
+// mounts volume.format in the same transaction (vold Mount.SetFormat, at its
+// next commit boundary; the guest is not paused). What they committed between
+// the converted commit and the move is whole blocks on a format 2 row, read
+// like a gateway merge's; finishConversion converts them once the mounts have
+// moved (vol/convertLive.ts drives the steps). Any other writer (a lost row
+// under a running sandbox, one between states, a root disk or exclusive
+// mount, an older host) keeps the volume format 1. The flip is one way: a
+// moved mount writes recipes a format 1 row's sweep would not keep.
 
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -55,7 +66,7 @@ import { refOf, type VolumeRecord } from './commits';
 import { resolveRef, volumeFormat } from './service';
 import type { CommitRef } from './format';
 import { ROOT_MOUNT_PATH } from './rootVolume';
-import { denseRecipesAllowed } from './denseRecipes';
+import { LIVE_MOUNT_STATES } from './volumeMountState';
 
 export const VOL_CONVERT_OP = 'volume.gateway.convert';
 export const VOL_CONVERT_V = 1;
@@ -87,29 +98,42 @@ export type ConvertStarted =
 
 const refuse = (status: ConvertRefusal['status'], code: string, error: string): ConvertStarted => ({ ok: false, refusal: { status, code, error } });
 
+/**
+ * A mount row with a writer: attached to a running guest or being attached,
+ * detached or saved (LIVE_MOUNT_STATES), or lost while its sandbox runs (a
+ * host that stopped answering may come back still serving the VM, and the
+ * row is revived to mounted: hostApi.ts hostVolSave). A row parked by a stop
+ * or lost under a stopped sandbox has none; a read-only one commits nothing.
+ */
+const writer = (m: string) => `(${m}.unmounted_at IS NULL AND NOT ${m}.read_only AND (${m}.state IN (${LIVE_MOUNT_STATES.map((x) => `'${x}'`).join(', ')})
+  OR (${m}.state = 'lost' AND EXISTS (SELECT 1 FROM sandboxes ws WHERE ws.id = ${m}.sandbox_id AND ws.state = 'running' AND ws.deleted_at IS NULL))))`;
+
+/** SQL counting what holds the flip of volume `vol` (a column) back: writers and open node replicas. */
+export const writersSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})
+    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+
 export const VOL_FORMAT_OP = 'volume.format';
 /** volConvertV of a host that also runs volume.format. */
 export const VOL_FORMAT_V = 2;
 
 /**
- * An open mount row the flip can move to format 2 live: attached, read/write,
- * a data mount (not a root disk, not exclusive), on a host that runs
- * volume.format.
+ * A writer the flip moves to format 2 live instead of waiting for: attached
+ * (mounted), a data mount (not a root disk, not exclusive), on a host that
+ * runs volume.format.
  */
-const liveWriter = (m: string) => sql.raw(`(${m}.unmounted_at IS NULL AND ${m}.state = 'mounted' AND NOT ${m}.read_only
-  AND ${m}.mount_path <> '${ROOT_MOUNT_PATH}' AND NOT ${m}.exclusive
-  AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = ${m}.host_id AND COALESCE((h.metadata->>'volConvertV')::int, 0) >= ${VOL_FORMAT_V}))`);
+const liveWriter = (m: string) => `(${writer(m)} AND ${m}.state = 'mounted' AND ${m}.mount_path <> '${ROOT_MOUNT_PATH}' AND NOT ${m}.exclusive
+  AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = ${m}.host_id AND COALESCE((h.metadata->>'volConvertV')::int, 0) >= ${VOL_FORMAT_V}))`;
+const liveWriterSql = (m: string) => sql.raw(liveWriter(m));
 
-/**
- * What holds a volume: mounts and node replicas the flip waits for
- * (blocking), and live writers it moves (live).
- */
-async function holders(volumeId: string): Promise<{ blocking: number; live: number }> {
-  const [r] = await db.execute(sql`
-    SELECT (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND NOT ${liveWriter('m')})
-         + (SELECT count(*) FROM volume_node_replicas WHERE volume_id = ${volumeId} AND closed_at IS NULL) AS blocking,
-           (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${liveWriter('m')}) AS live
-  `) as Array<{ blocking: number | string; live: number | string }>;
+/** SQL counting what holds the flip of volume `vol` back when live writers are moved: other writers and node replicas. */
+const blockingSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})
+    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+
+/** What holds one volume: writers the flip waits for (blocking: writersSql less the live ones), and live writers it moves. */
+async function writers(volumeId: string): Promise<{ blocking: number; live: number }> {
+  const [r] = await db.execute(sql`SELECT ${blockingSql('v.id')} AS blocking,
+      (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = v.id AND ${liveWriterSql('m')}) AS live
+    FROM volumes v WHERE v.id = ${volumeId}`) as Array<{ blocking: number | string; live: number | string }>;
   return { blocking: Number(r?.blocking ?? 0), live: Number(r?.live ?? 0) };
 }
 
@@ -123,12 +147,12 @@ export async function moveLiveWriters(volumeId: string, tx?: any): Promise<strin
   const run = async (t: any) => {
     const rows = await t.execute(sql`
       SELECT m.id, m.sandbox_id, m.host_id, m.generation FROM volume_mounts m JOIN volumes v ON v.id = m.volume_id
-       WHERE m.volume_id = ${volumeId} AND ${liveWriter('m')} AND COALESCE(v.vol_format, 1) >= 2
+       WHERE m.volume_id = ${volumeId} AND ${liveWriterSql('m')} AND COALESCE(v.vol_format, 1) >= 2
     `) as Array<{ id: string; sandbox_id: string; host_id: string; generation: number }>;
     const hosts = new Set<string>();
     for (const m of rows) {
       const enq = await enqueueHostCommandUnless({ hostId: m.host_id, sandboxId: m.sandbox_id, op: VOL_FORMAT_OP,
-        payload: { volumeId, sandboxId: m.sandbox_id, mountId: m.id, generation: Number(m.generation), format: 2, denseRecipes: denseRecipesAllowed() } } as any, t,
+        payload: { volumeId, sandboxId: m.sandbox_id, mountId: m.id, generation: Number(m.generation), format: 2 } } as any, t,
         sql`SELECT id FROM host_commands WHERE op = ${VOL_FORMAT_OP} AND host_id = ${m.host_id} AND payload->>'mountId' = ${m.id}
              AND (status IN ('pending', 'in_progress') OR (status = 'done' AND (payload->>'generation')::int = ${Number(m.generation)}))
            ORDER BY created_at DESC LIMIT 1`);
@@ -149,17 +173,14 @@ export async function moveLiveWriters(volumeId: string, tx?: any): Promise<strin
  * failed for those generations.
  */
 export async function liveWriterMoves(volumeId: string): Promise<{ live: number; moved: number; pending: number; failed: number }> {
+  const at = (st: string) => `EXISTS (SELECT 1 FROM host_commands h WHERE h.op = '${VOL_FORMAT_OP}' AND h.payload->>'mountId' = m.id
+      AND (h.payload->>'generation')::int = m.generation AND h.status IN (${st}))`;
   const [r] = await db.execute(sql`
     SELECT count(*) AS live,
-           count(*) FILTER (WHERE EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
-                                         AND (h.payload->>'generation')::int = m.generation AND h.status = 'done')) AS moved,
-           count(*) FILTER (WHERE EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
-                                         AND (h.payload->>'generation')::int = m.generation AND h.status IN ('pending', 'in_progress'))) AS pending,
-           count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
-                                         AND (h.payload->>'generation')::int = m.generation AND h.status IN ('done', 'pending', 'in_progress'))
-                              AND EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
-                                         AND (h.payload->>'generation')::int = m.generation)) AS failed
-      FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${liveWriter('m')}
+           count(*) FILTER (WHERE ${sql.raw(at("'done'"))}) AS moved,
+           count(*) FILTER (WHERE ${sql.raw(at("'pending', 'in_progress'"))}) AS pending,
+           count(*) FILTER (WHERE NOT ${sql.raw(at("'done', 'pending', 'in_progress'"))} AND ${sql.raw(at("'failed', 'cancelled', 'timed_out'"))}) AS failed
+      FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${liveWriterSql('m')}
   `) as Array<Record<string, number | string>>;
   return { live: Number(r?.live ?? 0), moved: Number(r?.moved ?? 0), pending: Number(r?.pending ?? 0), failed: Number(r?.failed ?? 0) };
 }
@@ -188,10 +209,11 @@ export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFing
 
 /**
  * Flip a volume to format 2: one statement, which only takes effect while the
- * volume is still format 1, nothing but live writers holds it, and its head
- * is `commitId` and durable, or live writers hold it (their head never stands
- * still; see the header). The live writers are sent volume.format in the same
- * transaction. Returns why it did not flip.
+ * volume is still format 1, no writer or node replica but live writers holds
+ * it (writers()), its head is `commitId` and durable or live writers hold it
+ * (their head never stands still; see the header), and no conversion of that
+ * commit was aborted (abortConversion). The live writers are sent
+ * volume.format in the same transaction. Returns why it did not flip.
  */
 export async function flipVolumeFormat(volumeId: string, commitId: string): Promise<'flipped' | 'converted' | 'head_moved' | 'volume_mounted' | 'gone'> {
   // Under the volume's mount lock, exclusive (rootVolume.ts assertSingleWriter,
@@ -199,7 +221,8 @@ export async function flipVolumeFormat(volumeId: string, commitId: string): Prom
   // mount being created is either committed and seen below, or waits for the
   // flip and mounts format 2. Without it a mount whose transaction had not
   // committed was invisible to the NOT EXISTS, and went on reading and
-  // writing the volume as format 1 after the flip.
+  // writing the volume as format 1 after the flip. A start's re-point of a
+  // parked row does not take it: see the header for that race.
   // The converted commit must be this volume's: a live flip does not check
   // the head against it.
   const flipped = await db.transaction(async (tx: any) => {
@@ -209,9 +232,10 @@ export async function flipVolumeFormat(volumeId: string, commitId: string): Prom
      WHERE id = ${volumeId} AND deleted_at IS NULL AND COALESCE(vol_format, 1) = 1
        AND EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = ${commitId} AND c.volume_id = volumes.id)
        AND ((head_commit_id = ${commitId} AND durable_seq >= commit_seq)
-            OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND ${liveWriter('m')}))
-       AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND m.unmounted_at IS NULL AND NOT ${liveWriter('m')})
-       AND NOT EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = volumes.id AND r.closed_at IS NULL)
+            OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND ${liveWriterSql('m')}))
+       AND ${blockingSql('volumes.id')} = 0
+       AND NOT EXISTS (SELECT 1 FROM host_commands hc WHERE hc.op = ${VOL_CONVERT_OP} AND hc.payload->>'volumeId' = volumes.id
+             AND hc.payload->'commit'->>'commitId' = ${commitId} AND COALESCE((hc.payload->>'aborted')::boolean, false))
     RETURNING id
   `) as Array<{ id: string }>;
     return rows[0] ? { hosts: await moveLiveWriters(volumeId, tx) } : null;
@@ -243,7 +267,8 @@ async function verifiedConversion(volumeId: string): Promise<string | null> {
   const [r] = await db.execute(sql`
     SELECT payload->'commit'->>'commitId' AS commit_id FROM host_commands
      WHERE op = ${VOL_CONVERT_OP} AND status = 'done' AND payload->>'volumeId' = ${volumeId}
-       AND COALESCE((payload->>'verifyOnly')::boolean, false) = false
+       AND COALESCE((payload->>'verifyOnly')::boolean, false) = false AND COALESCE((payload->>'finish')::boolean, false) = false
+       AND COALESCE((payload->>'aborted')::boolean, false) = false
        AND result->>'verified' = 'true' AND result->>'imageSha' = payload->'commit'->>'imageSha'
        AND finished_at > now() - interval '6 hours'
      ORDER BY finished_at DESC LIMIT 1
@@ -268,8 +293,8 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   const head = await resolveRef({ ...vol, headCommitId: cur.head_commit_id } as VolumeRecord, 'head');
   if (!head) return refuse(409, 'no_head', 'the volume has no head commit');
   if (!head.imageSha || !(Number(head.sizeBytes) > 0)) return refuse(409, 'no_image', 'the head commit has no image');
-  if (!opts.verifyOnly && !opts.finish && (await holders(vol.id)).blocking > 0) {
-    return refuse(409, 'volume_mounted', 'a mount or node replica holds the volume that the flip cannot move live (parked, read-only, exclusive, a root disk, on a host without volume.format); stop it first');
+  if (!opts.verifyOnly && !opts.finish && (await writers(vol.id)).blocking > 0) {
+    return refuse(409, 'volume_mounted', 'a writer the flip cannot move live holds the volume (a sandbox between states, a lost mount of a running sandbox, a root disk or exclusive mount, a host without volume.format) or a node replica; retry once it has stopped');
   }
   // A conversion that finished verified but was never flipped (the control
   // plane restarted between the host's answer and the flip): flip it now, if
@@ -284,6 +309,7 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   }
   if (Number(cur.durable_seq) < Number(cur.commit_seq)) return refuse(409, 'head_not_durable', 'the head commit has blocks that are not in object storage yet; retry shortly');
   const ref: CommitRef = refOf(head);
+  if (await abortedRunning(vol.id)) return refuse(409, 'conversion_aborting', 'an aborted conversion of the volume is still running on its host; retry once it has ended');
   const hostId = await pickConvertHost(vol, opts.hostId ?? null);
   if (!hostId) return refuse(503, 'unavailable', opts.hostId ? 'that host cannot run volume.gateway.convert (volConvertV, volChunkV)' : 'no host that can run volume.gateway.convert is available');
   const payload = {
@@ -306,6 +332,40 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   return { ok: true, state: enq.joined || c?.status === 'in_progress' ? 'running' : 'queued', commandId: enq.id, hostId: c?.host_id ?? hostId, commitId: c?.payload?.commit?.commitId ?? head.id };
 }
 
+/** Whether an aborted conversion of the volume is still open (abortConversion): no other may start until it ends. */
+async function abortedRunning(volumeId: string): Promise<boolean> {
+  const [r] = await db.execute(sql`
+    SELECT 1 AS x FROM host_commands WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${volumeId}
+       AND status IN ('pending', 'in_progress') AND COALESCE((payload->>'aborted')::boolean, false) LIMIT 1
+  `) as Array<{ x: number }>;
+  return !!r;
+}
+
+/**
+ * Stops a volume's conversion from being flipped. A command no host has
+ * picked yet is ended at once (failed, result.aborted). One a host runs is
+ * marked aborted and left to finish: the host has no way to be stopped
+ * mid-run, so it stays open and counted (the bulk runner's load, the join of
+ * a second request, abortedRunning), and its answer, verified or not, flips
+ * nothing (onConvertCommandComplete, verifiedConversion). The volume stays
+ * format 1. A flipped volume is not taken back (see the header).
+ */
+export async function abortConversion(volumeId: string, why = 'aborted by an operator'): Promise<{ cancelled: number; volFormat: number | null }> {
+  const rows = await db.execute(sql`
+    UPDATE host_commands
+       SET payload = payload || '{"aborted": true}'::jsonb,
+           status = CASE WHEN status = 'pending' THEN 'failed' ELSE status END,
+           finished_at = CASE WHEN status = 'pending' THEN now() ELSE finished_at END,
+           error_message = CASE WHEN status = 'pending' THEN ${`aborted: ${why}`} ELSE error_message END,
+           result = CASE WHEN status = 'pending' THEN '{"aborted": true}'::jsonb ELSE result END
+     WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${volumeId} AND status IN ('pending', 'in_progress') AND finished_at IS NULL
+    RETURNING id
+  `) as Array<{ id: string }>;
+  const [v] = await db.execute(sql`SELECT org_id, vol_format FROM volumes WHERE id = ${volumeId}`) as Array<{ org_id: string; vol_format: number | null }>;
+  if (v && rows.length) await audit({ id: volumeId, orgId: v.org_id }, 'error', { aborted: true, commands: rows.map((r) => r.id), why });
+  return { cancelled: rows.length, volFormat: v ? Number(v.vol_format ?? 1) : null };
+}
+
 async function audit(vol: Pick<VolumeRecord, 'id' | 'orgId'>, status: 'ok' | 'error', metadata: Record<string, unknown>): Promise<void> {
   try {
     await auditRaw({ orgId: vol.orgId, apiKeyId: null, action: 'volume.convert', resourceType: 'volume', resourceId: vol.id, actorUserId: null, actorType: 'system', status, metadata });
@@ -320,7 +380,7 @@ async function audit(vol: Pick<VolumeRecord, 'id' | 'orgId'>, status: 'ok' | 'er
  * run another round for the new head (MAX_ROUNDS).
  */
 export async function onConvertCommandComplete(cmd: { id: string; hostId: string; payload: unknown }, status: string, result: unknown, errorMessage: string | null): Promise<void> {
-  const p = (cmd.payload ?? {}) as { orgId?: string; volumeId?: string; commit?: CommitRef; round?: number; verifyOnly?: boolean; allowRoot?: boolean; batchBlocks?: number; parallel?: number; finish?: boolean };
+  const p = (cmd.payload ?? {}) as { orgId?: string; volumeId?: string; commit?: CommitRef; round?: number; verifyOnly?: boolean; allowRoot?: boolean; batchBlocks?: number; parallel?: number; aborted?: boolean; finish?: boolean };
   if (!p.volumeId || !p.orgId || !p.commit?.imageSha) return;
   const vol = { id: p.volumeId, orgId: p.orgId };
   const r = (result ?? {}) as ConvertResult;
@@ -333,6 +393,10 @@ export async function onConvertCommandComplete(cmd: { id: string; hostId: string
   if (status !== 'done') {
     console.warn(`[vol] conversion of ${p.volumeId} failed on ${cmd.hostId}: ${errorMessage ?? 'no message'}`);
     await audit(vol, 'error', { ...stats, error: errorMessage ?? 'failed' });
+    return;
+  }
+  if (p.aborted) {
+    await audit(vol, 'error', { ...stats, aborted: true, verified: r.verified === true });
     return;
   }
   if (p.verifyOnly || p.finish) {
@@ -362,7 +426,8 @@ export async function onConvertCommandComplete(cmd: { id: string; hostId: string
  * The last step of a live conversion: once a flipped volume's live writers
  * have moved to format 2, convert its head, which turns the whole blocks they
  * committed before the move into recipes (the host skips what earlier rounds
- * stored). Correct to skip or to fail: a whole block reads on a format 2 row.
+ * stored, and leaves a recipe a moved mount stored as it is). Correct to
+ * skip or to fail: a whole block reads on a format 2 row.
  */
 export async function finishConversion(vol: VolumeRecord, opts: Pick<ConvertOpts, 'hostId' | 'batchBlocks' | 'parallel'> = {}): Promise<ConvertStarted> {
   return startConversion(vol, { ...opts, finish: true });

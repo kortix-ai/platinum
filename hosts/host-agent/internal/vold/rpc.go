@@ -218,9 +218,8 @@ type genReq struct {
 	// (Mount.SetRpoTarget): seconds, -1 off, 0 the host's default.
 	RpoTargetS *int64 `json:"rpoTargetS,omitempty"`
 	// Format (POST mounts/<id>/format): the format the mount commits in from
-	// its next commit (Mount.SetFormat), with DenseRecipes.
-	Format       int  `json:"format,omitempty"`
-	DenseRecipes bool `json:"denseRecipes,omitempty"`
+	// its next commit boundary (Mount.SetFormat).
+	Format int `json:"format,omitempty"`
 	// ReleaseAll (POST mounts/<id>/hold) ends every holder's hold.
 	ReleaseAll bool `json:"releaseAll,omitempty"`
 	// Reason (POST mounts/<id>/wedge): why the host agent fences the mount.
@@ -540,7 +539,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		}
 		writeJSON(w, 200, map[string]any{"rpoTargetS": m.RpoTarget()})
 	case "format":
-		f, err := m.SetFormat(r.Context(), req.Format, req.DenseRecipes)
+		f, err := m.SetFormat(r.Context(), req.Format)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -857,11 +856,11 @@ func (c *Client) SetRpoTarget(ctx context.Context, id string, gen int, targetS i
 }
 
 // SetFormat moves the mount to a format live (Mount.SetFormat).
-func (c *Client) SetFormat(ctx context.Context, id string, gen int, format int, denseRecipes bool) (int, error) {
+func (c *Client) SetFormat(ctx context.Context, id string, gen int, format int) (int, error) {
 	var out struct {
 		Format int `json:"format"`
 	}
-	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/format", genReq{Gen: gen, Format: format, DenseRecipes: denseRecipes}, &out)
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/format", genReq{Gen: gen, Format: format}, &out)
 	return out.Format, err
 }
 

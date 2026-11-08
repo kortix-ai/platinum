@@ -21,11 +21,13 @@ type volGuestReq struct {
 	Root string       `json:"root,omitempty"`
 	Ops  []volApplyOp `json:"ops,omitempty"`
 
-	Op              string `json:"op"`
-	Serial          string `json:"serial,omitempty"`
-	MountPath       string `json:"mount_path,omitempty"`
-	ReadOnly        bool   `json:"read_only,omitempty"`
-	FreezeTimeoutMs int    `json:"freeze_timeout_ms,omitempty"`
+	Op        string `json:"op"`
+	Serial    string `json:"serial,omitempty"`
+	MountPath string `json:"mount_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
+	// vol_unmount: leave a read-only placeholder at MountPath (UnmountHold).
+	Hold            bool `json:"hold,omitempty"`
+	FreezeTimeoutMs int  `json:"freeze_timeout_ms,omitempty"`
 	// vol_freeze: tag the freeze FreezeID, and keep a freeze of the volume
 	// the guest already holds under that id (cap vol1.refreeze, see
 	// Refreeze).
@@ -220,8 +222,21 @@ func volMountPathErr(r volGuestResp) *vold.CodedError {
 	return nil
 }
 
-func (volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath}, 30*time.Second)
+func (g volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
+	return g.unmount(ctx, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath}, sandboxID)
+}
+
+// UnmountHold is Unmount for a pull: the volume comes back at mountPath, so
+// the guest leaves a read-only placeholder there meanwhile. A write to the
+// path then fails instead of landing on the root disk under the mount
+// point, where the remount would hide it from every commit. A guest agent
+// that predates holds ignores the field and unmounts as before.
+func (g volGuest) UnmountHold(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
+	return g.unmount(ctx, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath, Hold: true}, sandboxID)
+}
+
+func (volGuest) unmount(ctx context.Context, req volGuestReq, sandboxID string) ([]vold.Holder, error) {
+	r, err := volGuestVerb(ctx, sandboxID, req, 30*time.Second)
 	if err != nil {
 		return nil, err
 	}

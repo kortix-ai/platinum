@@ -34,8 +34,33 @@ the sha of its bytes whichever way it is stored. So converting never touches a c
    `verified: false`.
 3. On a `done` result with `verified: true` for the commit that was converted, the CP flips in one
    statement (vol/convert.ts `flipVolumeFormat`): still format 1, head unchanged and durable, no
-   live mount or node replica. A head that moved is not flipped; the next round (up to 3)
+   writer and no node replica. A head that moved is not flipped; the next round (up to 3)
    converts only what the new head changed.
+
+## Writers, not mount rows
+
+What holds a conversion back is a writer: a read/write mount row in a live state (pending, mounted,
+pulling, unmounting, unflushed), or an open node replica. A row parked by a stop or an archive, or lost
+with its host, has no device and no format of its own: the next start builds the mount's policy from
+`vol_format` as it is then. A generation the stop kept (so a memory resume can reattach it) takes it
+too: a closed one through its reopen, an open one through `Mount.SetFormat`, which the reattach applies
+between commits (a host without it keeps writing format 1 on the format 2 volume until the mount's next
+generation; valid, below). So a
+volume whose rows all belong to stopped, archived or failed-start sandboxes converts and flips while they
+stay down; their next start mounts format 2. A read-only mount commits nothing and holds nothing.
+
+A start is never made to wait. One that attaches a writer during the conversion makes the flip refuse
+(`volume_mounted`; the runner tries again on a later pass). One whose read of `vol_format` races the
+flip's commit (a start re-points a parked row without the volume's mount lock) mounts format 1 on a
+format 2 volume, which is valid (below) until its next mount.
+
+## Abort
+
+`abortConversion` (runner: `--abort vol_a,vol_b`) ends a volume's open conversion command as failed with
+`result.aborted`. The host's late answer is ignored (a completion only lands on an unfinished command), its
+chunk catalog calls stop being let in, and no verified answer exists to flip on, so the volume stays format 1.
+The runner skips an aborted volume for 24 h. A flip is never taken back: after it, new commits write recipes
+that a format 1 volume's sweep would not keep.
 
 ## Safety
 
@@ -89,9 +114,10 @@ bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute \
 - Order: Vulcan sticky-disk sources (non-fork volumes of the Vulcan orgs), then Kortix drive-mode
   volumes. `--include` adds `vulcan_fork`, `kortix_other`, `other`; nothing else is touched. Within a class
   the smallest volumes go first.
-- Eligible: still format 1, head durable, no live mount or node replica, not a root disk (unless
-  `--allow-root`), no conversion in flight, fewer than `--max-attempts` (2) failed or unverified
-  conversions in the last 24 h. Dry run prints the skipped counts by reason.
+- Eligible: still format 1, head durable, no writer or node replica (parked and lost rows are fine),
+  not a root disk (unless `--allow-root`), no conversion in flight, not aborted in the last 24 h, fewer
+  than `--max-attempts` (2) failed or unverified conversions in the last 24 h. Dry run prints every
+  eligible volume with what will happen to it, and every skipped volume in scope with its reason.
 - Limits: per-host and global in-flight counts, and a rolling-hour byte budget (the volume's logical
   bytes, else its image size; a volume bigger than the budget starts alone in an empty hour). All three
   are read from `host_commands`, so a restart or a second runner sees the same load.
@@ -101,3 +127,26 @@ bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute \
 - Resume: run it again. Converted volumes are no longer candidates, in-flight ones are joined and counted
   against the caps. `--state-file` is only a progress snapshot for the operator. SIGINT/SIGTERM stop
   starting new ones; started conversions finish on their own.
+
+## Live writers
+
+A volume a running sandbox writes to commits every few seconds; its head never stands still for a
+round, and the bulk runner skips it (`mounted`). It converts live instead, with no pause:
+
+1. The head is converted while the sandbox writes (the host reads the commit, never the mount).
+2. The flip takes that verified commit even though the head moved, when every writer holding the volume
+   is a live writer (`mounted`, a data mount, not exclusive, on a host with `volConvertV` 2). It sends
+   each one `volume.format` in the same transaction. Any other writer keeps the volume format 1.
+3. vold `Mount.SetFormat` moves the mount at its next commit boundary (no commit in flight, no epoch
+   waiting): the next commit writes recipes. What it committed between step 1 and the move is whole
+   blocks, which a format 2 volume reads.
+4. Finish: the head is converted again (`finish`, `skipStored`): the whole blocks get recipes; a recipe
+   the moved mount stored is left as it is and verified.
+
+```
+bun scripts/vol-convert-live.ts --org <id>[,<id>]                                  # list: live / wait / owed
+bun scripts/vol-convert-live.ts --org <id> --volume <id>[,<id>] --execute [--host <id>]
+```
+
+`owed` rows are flipped volumes with a writer not moved at its current generation or no verified finish
+(derived from `host_commands`); `--execute` resumes them. Hosts must report `volConvertV` 2 first.

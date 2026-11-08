@@ -2624,13 +2624,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // in one guarded statement (head unchanged, no mount). Idempotent: a converted
   // volume answers state=converted, a running conversion is joined, a verified
   // one that was never flipped is flipped. wait returns the host's result (with
-  // the flip's outcome in volume.vol_format). A mounted volume, a root disk
-  // (unless allow_root) and a head not yet durable are refused.
+  // the flip's outcome in volume.vol_format). A volume held by anything but
+  // live writers the flip can move, a root disk (unless allow_root) and a
+  // head not yet durable are refused. finish: convert a format 2 volume's
+  // head again (the last step of a live conversion; leaves stored recipes
+  // as they are, verifies every block, flips nothing).
   .post('/vol/convert', async (c) => {
     const body = z.object({
       volume: z.string().min(1).max(128), org_id: z.string().min(1).max(64).optional(), host_id: z.string().min(1).max(64).optional(),
       wait: z.boolean().default(false), verify_only: z.boolean().default(false), allow_root: z.boolean().default(false),
       batch_blocks: z.number().int().min(1).max(4096).optional(), parallel: z.number().int().min(1).max(8).optional(),
+      finish: z.boolean().default(false),
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
     const auth = c.get('auth');
@@ -2642,7 +2646,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cv = await import('../vol/convert');
     const started = await cv.startConversion(vol, {
       hostId: body.data.host_id ?? null, verifyOnly: body.data.verify_only, allowRoot: body.data.allow_root,
-      batchBlocks: body.data.batch_blocks, parallel: body.data.parallel,
+      batchBlocks: body.data.batch_blocks, parallel: body.data.parallel, finish: body.data.finish,
     });
     if (!started.ok) return c.json({ error: started.refusal.error, code: started.refusal.code }, started.refusal.status);
     if (started.state === 'converted' || started.state === 'flipped') {
@@ -2651,7 +2655,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await auditRaw({
       orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.convert.request', resourceType: 'volume', resourceId: vol.id,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { host_id: started.hostId, command_id: started.commandId, commit_id: started.commitId, verify_only: body.data.verify_only, actor_role: auth?.role ?? 'unknown' },
+      metadata: { host_id: started.hostId, command_id: started.commandId, commit_id: started.commitId, verify_only: body.data.verify_only, finish: body.data.finish, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     const base = { volume_id: vol.id, command_id: started.commandId, host_id: started.hostId, commit_id: started.commitId };
     if (!body.data.wait) return c.json({ ...base, state: started.state }, 202);
