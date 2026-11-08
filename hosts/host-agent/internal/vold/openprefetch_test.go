@@ -149,29 +149,33 @@ func TestOpenPrefetchExt4TakesBlocksInUse(t *testing.T) {
 	}
 }
 
-// dataBlocks: image blocks with a filesystem block in use, past the journal,
+// dataBlocks: image blocks with a filesystem block in use, past the journal, the bitmaps and the whole inode tables,
 // with uninitialised groups skipped, and a limit.
 func TestExt4DataBlocks(t *testing.T) {
 	const bs = 4096
 	perImg := int64(BlockSize / bs)
-	g := &ext4Geom{size: 64 * BlockSize, bs: bs, first: 0, perGroup: 32 * perImg,
-		groups:  []ext4Group{{blockBitmap: 1}, {blockBitmap: 2}, {blockBitmap: 3, blockUninit: true}},
+	// Each group's whole inode table is two image blocks: 20..21 and 22..23,
+	// in use by the bitmaps from mkfs on, whatever the files hold.
+	g := &ext4Geom{size: 64 * BlockSize, bs: bs, first: 0, perGroup: 32 * perImg, inodeSize: 256, inodesPerGroup: 2 * perImg * bs / 256,
+		groups: []ext4Group{{blockBitmap: 1, inodeTable: 20 * perImg}, {blockBitmap: 2, inodeTable: 22 * perImg},
+			{blockBitmap: 3, blockUninit: true}},
 		journal: [][2]int64{{10 * perImg, 4 * perImg}}} // image blocks 10..13
 	bitmaps := map[int64][]byte{1: make([]byte, bs), 2: make([]byte, bs), 3: bytes.Repeat([]byte{0xFF}, bs)}
 	set := func(fsb int64) {
 		g := fsb / (32 * perImg)
 		bitmaps[g+1][(fsb%(32*perImg))/8] |= 1 << (fsb % 8)
 	}
-	for _, fsb := range []int64{0, 1, 5*perImg + 7, 10 * perImg, 12*perImg + 3, 13*perImg + 255, 14 * perImg, 33*perImg + 1} {
+	for _, fsb := range []int64{0, 1, 5*perImg + 7, 10 * perImg, 12*perImg + 3, 13*perImg + 255, 14 * perImg,
+		20 * perImg, 23*perImg + 5, 24 * perImg, 33*perImg + 1} {
 		set(fsb)
 	}
 	read := func(off int64, p []byte) error { copy(p, bitmaps[off/bs]); return nil }
 	got, ok, err := g.dataBlocks(context.Background(), read, 100)
-	if err != nil || !ok || !slices.Equal(got, []int64{0, 5, 14, 33}) {
-		t.Fatalf("got %v %v %v, want [0 5 14 33]", got, ok, err)
+	if want := []int64{0, 5, 14, 24, 33}; err != nil || !ok || !slices.Equal(got, want) {
+		t.Fatalf("got %v %v %v, want %v", got, ok, err, want)
 	}
-	if _, ok, _ := g.dataBlocks(context.Background(), read, 3); ok {
-		t.Fatal("4 blocks fit a limit of 3")
+	if _, ok, _ := g.dataBlocks(context.Background(), read, 4); ok {
+		t.Fatal("5 blocks fit a limit of 4")
 	}
 }
 

@@ -71,6 +71,8 @@ type ext4Geom struct {
 	groups    []ext4Group
 	first     int64 // the first data block (group 0 starts there)
 	perGroup  int64 // blocks per group
+	// inodesPerGroup sizes each group's whole inode table.
+	inodesPerGroup int64
 	// journal: the internal journal's extents, in filesystem blocks, from
 	// the superblock's copy of the journal inode's extent root (none when
 	// that copy is absent or is not a single-level extent tree).
@@ -129,7 +131,8 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	if ic := int64(le32(sb, 0x00)); ic != groups*inodesPerGroup {
 		return nil, fmt.Errorf("ext4: inode count %d is not %d groups of %d", ic, groups, inodesPerGroup)
 	}
-	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize, first: first, perGroup: perGroup}
+	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize, first: first, perGroup: perGroup,
+		inodesPerGroup: inodesPerGroup}
 	// s_jnl_backup_type 1 (EXT3_JNL_BACKUP_BLOCKS): s_jnl_blocks holds the
 	// journal inode's i_block, here an extent root.
 	if sb[0xFD] == 1 && le32(sb, 0xE0) != 0 {
@@ -218,16 +221,28 @@ func (g *ext4Geom) tableBlocks() []int64 {
 }
 
 // dataBlocks returns the image blocks holding at least one filesystem block
-// in use (by the groups' block bitmaps) other than the internal journal's,
-// sorted: what a read of every file can touch. It reads one bitmap per
-// group, so call it once the bitmaps are local (metaBlocks has them). A
-// group whose bitmap is uninitialised holds only its own metadata, which
-// metaBlocks has too. Past limit blocks it stops and reports false.
+// in use (by the groups' block bitmaps) that is not fixed metadata, sorted:
+// what a read of every file can touch. Fixed metadata is the internal
+// journal, the bitmaps and the whole inode tables, which the bitmaps mark
+// in use from mkfs on: on a 100 GiB filesystem the tables alone are 1.6 GiB
+// "in use" whatever the files hold (their used part is in metaBlocks). It
+// reads one bitmap per group, so call it once the bitmaps are local
+// (metaBlocks has them). A group whose bitmap is uninitialised holds only
+// its own metadata. Past limit blocks it stops and reports false.
 func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte) error, limit int) ([]int64, bool, error) {
 	fsBlocks := g.size / g.bs
 	perImg := BlockSize / g.bs // filesystem blocks per image block
 	if perImg < 1 {
 		return nil, false, fmt.Errorf("ext4: block size %d", g.bs)
+	}
+	fixed := g.fixedExtents()
+	// skipFixed returns the end of the fixed extent holding fsb, or 0.
+	skipFixed := func(fsb int64) int64 {
+		k := sort.Search(len(fixed), func(k int) bool { return fixed[k][0]+fixed[k][1] > fsb })
+		if k < len(fixed) && fixed[k][0] <= fsb {
+			return fixed[k][0] + fixed[k][1]
+		}
+		return 0
 	}
 	set := blockSet{}
 	bm := make([]byte, g.bs)
@@ -252,7 +267,7 @@ func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte
 				continue
 			}
 			fsb := start + j
-			if end, in := g.inJournal(fsb); in {
+			if end := skipFixed(fsb); end > 0 {
 				j = end - start - 1
 				continue
 			}
@@ -267,15 +282,31 @@ func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte
 	return set.sorted(), true, nil
 }
 
-// inJournal reports whether filesystem block fsb is the journal's, and where
-// its extent ends.
-func (g *ext4Geom) inJournal(fsb int64) (int64, bool) {
-	for _, e := range g.journal {
-		if fsb >= e[0] && fsb < e[0]+e[1] {
-			return e[0] + e[1], true
+// fixedExtents is the filesystem's fixed metadata as sorted, merged
+// {start, length} extents of filesystem blocks: the journal, every group's
+// bitmaps and its whole inode table.
+func (g *ext4Geom) fixedExtents() [][2]int64 {
+	tableLen := (g.inodesPerGroup*g.inodeSize + g.bs - 1) / g.bs
+	es := append([][2]int64(nil), g.journal...)
+	for _, gr := range g.groups {
+		es = append(es, [2]int64{gr.blockBitmap, 1}, [2]int64{gr.inodeBitmap, 1})
+		if tableLen > 0 {
+			es = append(es, [2]int64{gr.inodeTable, tableLen})
 		}
 	}
-	return 0, false
+	sort.Slice(es, func(i, j int) bool { return es[i][0] < es[j][0] })
+	out := es[:0]
+	for _, e := range es {
+		if e[0] <= 0 || e[1] <= 0 {
+			continue
+		}
+		if n := len(out); n > 0 && e[0] <= out[n-1][0]+out[n-1][1] {
+			out[n-1][1] = max(out[n-1][1], e[0]+e[1]-out[n-1][0])
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // dirBlocks scans the used inode tables for directories and returns the
