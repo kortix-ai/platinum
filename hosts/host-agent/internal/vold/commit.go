@@ -2886,6 +2886,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	case resp.Outcome == "fast":
 		m.st.PendingJobs = nil // fast means head was our base: nothing of ours is pending
 	}
+	m.followAckPolicyLocked(resp.AckPolicy)
 	if e.rp() != nil {
 		m.st.Replayed = true
 	}
@@ -2964,6 +2965,16 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}
 	return res, nil
+}
+
+// followAckPolicyLocked applies the flags a commit's answer carried, for this
+// mount's next commit. Format 3 stays out: it has no fast ack. Callers hold stMu.
+func (m *Mount) followAckPolicyLocked(p *AckPolicy) {
+	if p == nil || m.st.Policy.Format == FormatPacked || (m.st.Policy.L2 == p.L2 && m.st.Policy.FastAck == p.FastAck) {
+		return
+	}
+	log.Printf("[vold] %s policy: l2 %v -> %v, fast ack %v -> %v", m.key(), m.st.Policy.L2, p.L2, m.st.Policy.FastAck, p.FastAck)
+	m.st.Policy.L2, m.st.Policy.FastAck = p.L2, p.FastAck
 }
 
 // finishedOf is what of fin's commands the control plane finished with this

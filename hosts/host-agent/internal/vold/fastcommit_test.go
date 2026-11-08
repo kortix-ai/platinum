@@ -27,7 +27,8 @@ type fastCP struct {
 	flushed []string          // commit ids reported meta-flushed
 	blocks  map[string][]string
 	head    string
-	early   []string // blocks reported flushed before their commit was submitted
+	early   []string   // blocks reported flushed before their commit was submitted
+	ack     *AckPolicy // sent with each commit's answer
 }
 
 func newFastCP() *fastCP {
@@ -52,7 +53,7 @@ func (c *fastCP) SubmitCommit(_ context.Context, r CommitReq) (CommitResp, error
 	}
 	c.reqs = append(c.reqs, r)
 	c.head = r.CommitID
-	return CommitResp{Outcome: "fast", HeadCommitID: r.CommitID}, nil
+	return CommitResp{Outcome: "fast", HeadCommitID: r.CommitID, AckPolicy: c.ack}, nil
 }
 
 func (c *fastCP) AwaitHead(context.Context, string, string, time.Duration) (HeadResp, error) {

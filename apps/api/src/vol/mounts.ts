@@ -1865,20 +1865,30 @@ const INLINE_META_ON = process.env.PT_VOL_INLINE_META !== '0';
 export const VOL_FLUSH_DEBOUNCE_MS = 25;
 
 /**
+ * The operator's L2 and fast-ack flags as a mount's commits should follow them.
+ * A mount's policy is fixed when it opens, so the commit reply carries these
+ * too: a mount opened before a flag changed follows it from its next commit.
+ */
+export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
+  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  return { l2, fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK) };
+}
+
+/**
  * The commit policy for a mount on a host of capability `hostVolV`. The fast
  * commit path (inline metadata, write-behind uploads, the short debounce) is
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
 export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
-  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  const { l2, fastAck } = volAckPolicy();
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
   const policy: VolPolicy = {
     backgroundMs: cfgNumber(K.VOL_BACKGROUND_COMMIT_MS) || 5000,
     minIntervalMs,
     l2,
-    fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    fastAck,
     zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
