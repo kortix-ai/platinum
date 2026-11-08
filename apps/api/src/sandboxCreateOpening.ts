@@ -1,4 +1,4 @@
-// Request-local, read-only opening for small named unkeyed native creates.
+// Request-local, read-only opening for small named native creates.
 // Auth calls this only after validating an org API key. This is NOT body or
 // template validation: the route keeps all its existing checks and their order.
 import { lookupTemplate } from './templateLookup';
@@ -7,6 +7,20 @@ import { isDefaultTemplateRequest } from './defaultTemplate';
 import { scopeAllows } from './scopes';
 import { cfgBool, cfgNumber, K } from './config';
 import { rateAllow } from './rateLimit';
+import { db } from './db/client';
+import { sandboxIdempotencyKeys } from './db/schema';
+import { and, eq } from 'drizzle-orm';
+import { idemKeyInvalid } from './idempotency';
+
+// Advisory only: the handler still locks and rechecks in the spawn transaction.
+export async function readCreateReplayOpening(orgId: string, actorKey: string, key: string): Promise<typeof sandboxIdempotencyKeys.$inferSelect | undefined> {
+  const [row] = await db.select().from(sandboxIdempotencyKeys).where(and(
+    eq(sandboxIdempotencyKeys.orgId, orgId),
+    eq(sandboxIdempotencyKeys.actorKey, actorKey),
+    eq(sandboxIdempotencyKeys.key, key),
+  )).limit(1);
+  return row;
+}
 
 // Speculation cannot bypass the handler's abuse defence with unbounded SQL.
 // This separate conservative read budget never consumes the spawn bucket and
@@ -57,17 +71,24 @@ export function createCreateOpeningStore(
   now: () => number = () => performance.now(),
   wall: () => number = () => Date.now(),
   admit: (orgId: string) => boolean = admitOpening,
+  replay: typeof readCreateReplayOpening = readCreateReplayOpening,
 ) {
   type Entry = { orgId: string; key: string; asked: number; creditAsked: number;
+    actorKey: string | null; idemKey: string | null;
+    replay?: Promise<Answer<Awaited<ReturnType<typeof readCreateReplayOpening>>>>;
     template: Promise<Answer<Awaited<ReturnType<typeof lookupTemplate>>>>;
     credit: Promise<Answer<GateBlockReason | null>> };
   const pending = new WeakMap<Request, Promise<Entry | undefined>>();
-  function prefetch(req: Request, orgId: string, scopes: string[] = ['*']): void {
+  function prefetch(req: Request, orgId: string, scopes: string[] = ['*'], apiKeyId?: string): void {
     // A confined sandbox key may create children, not arbitrary named boxes;
     // leave its object-level authorization at the original handler boundary.
     if (!scopeAllows(scopes, 'sandboxes', 'write') || (!scopes.includes('*') && scopes.some(s => s.startsWith('sandbox:')))) return;
+    const idemKey = req.headers.get('idempotency-key')?.trim() || null;
+    // Auth supplies the validated API-key identity, never a body/header actor.
+    // Other credential paths keep their ordinary route lookup.
+    if (idemKey && (!apiKeyId || idemKeyInvalid(idemKey))) return;
     if (pending.has(req) || !orgId || req.method !== 'POST' || new URL(req.url).pathname !== '/v1/sandboxes'
-      || req.headers.get('idempotency-key')?.trim() || !/^application\/json(?:\s*;|$)/i.test(req.headers.get('content-type') ?? '')) return;
+      || !/^application\/json(?:\s*;|$)/i.test(req.headers.get('content-type') ?? '')) return;
     const length = req.headers.get('content-length');
     if (length !== null && (!/^\d+$/.test(length) || Number(length) > CREATE_OPENING_BODY_MAX)) return;
     const start = now();
@@ -79,18 +100,29 @@ export function createCreateOpeningStore(
         || typeof raw.template !== 'string' || !raw.template.trim() || raw.image
         || isDefaultTemplateRequest(raw.template) || now() - start >= CREATE_OPENING_REUSE_MS || !admit(orgId)) return;
       const asked = now(), creditAsked = wall(), key = raw.template;
-      return { orgId, key, asked, creditAsked,
+      const actorKey = idemKey ? apiKeyId! : null;
+      return { orgId, key, asked, creditAsked, actorKey, idemKey,
         template: answer(() => read(key, { role: 'org', orgId, apiKeyId: null })),
-        credit: answer(() => credit(orgId)) };
+        credit: answer(() => credit(orgId)),
+        replay: idemKey ? answer(() => replay(orgId, actorKey!, idemKey)) : undefined };
     })().catch(() => undefined));
   }
-  async function consume(req: Request, orgId: string, raw: { template?: string | null; name?: string | null; image?: unknown }) {
+  async function consume(req: Request, orgId: string, raw: { template?: string | null; name?: string | null; image?: unknown }, actorKey?: string) {
     const promise = pending.get(req);
     pending.delete(req);
     const entry = await promise;
     if (!entry || entry.orgId !== orgId || entry.key !== raw.template || !raw.name || raw.image
+      || entry.idemKey !== (req.headers.get('idempotency-key')?.trim() || null)
+      || (entry.idemKey && entry.actorKey !== actorKey)
       || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
     return { key: entry.key, creditAsked: entry.creditAsked,
+      replay: entry.replay ? async () => {
+        const result = await entry.replay!;
+        // A key may have been committed while auth/validation was waiting.
+        // Aged misses, hits AND errors all re-read at the original gate.
+        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return replay(orgId, entry.actorKey!, entry.idemKey!);
+        return unwrap(result);
+      } : undefined,
       template: async () => {
         const result = await entry.template;
         // A slow reply must not freeze a template result beyond the short

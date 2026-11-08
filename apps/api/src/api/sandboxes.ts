@@ -3426,7 +3426,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // trip starts now, beside the reads below, instead of in line at each gate.
     // Only the answer is early: both gates still refuse at their own place in
     // the order (a replay first, then the inline build's gate, then p_credit).
-    const createOpening = auth.role === 'org' ? await consumeSandboxCreateOpening(c.req.raw, auth.orgId, raw) : undefined;
+    const createOpening = auth.role === 'org' ? await consumeSandboxCreateOpening(c.req.raw, auth.orgId, raw, actorKey) : undefined;
     const creditGateAsked = createOpening?.creditAsked ?? Date.now();
     const creditGateEarly = auth.role !== 'admin'
       ? (createOpening ? createOpening.credit() : creditGateBlockReason(auth.orgId)) : Promise.resolve(null);
@@ -3532,7 +3532,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // change it on the way).
     const tplEarlyKey = idemKey && typeof raw.template === 'string' && raw.template.trim() && !raw.image
       && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
-    const tplEarly = tplEarlyKey ? lookupTemplate(tplEarlyKey, auth) : null;
+    const tplEarly = tplEarlyKey ? (createOpening && createOpening.key === tplEarlyKey
+      ? createOpening.template() : lookupTemplate(tplEarlyKey, auth)) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
     // For an explicit template id, BOTH read-only mount prerequisites can go
     // with the first template/key wave. Moving volume resolution alone leaves
@@ -3580,11 +3581,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Optimisation for the sequential-retry case only (it avoids taking the
       // advisory lock at all). Racy by construction: correctness lives in the
       // in-tx lookup + the unique index below.
-      const [hit] = await db.select().from(sandboxIdempotencyKeys).where(and(
-        eq(sandboxIdempotencyKeys.orgId, auth.orgId),
-        eq(sandboxIdempotencyKeys.actorKey, actorKey),
-        eq(sandboxIdempotencyKeys.key, idemKey),
-      )).limit(1);
+      const hit = createOpening?.replay ? await createOpening.replay()
+        : (await db.select().from(sandboxIdempotencyKeys).where(and(
+          eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+          eq(sandboxIdempotencyKeys.actorKey, actorKey),
+          eq(sandboxIdempotencyKeys.key, idemKey),
+        )).limit(1))[0];
       if (hit) {
         if (hit.requestHash !== requestHash) {
           return c.json({
