@@ -1410,7 +1410,7 @@ dbTest('fleetSlots counts the fewest boxes any of CPU, RAM and disk can still ta
                             WHERE key = 'overcommit.cpu_alloc_ratio' AND jsonb_typeof(value) = 'number'), 1.0) AS ratio` as any[];
     const set = (cpuTotal: number, diskFreeGb: number) => pg!`UPDATE hosts
         SET pool = 'general', cpu_total = ${cpuTotal}, cpu_allocated = 0, ram_total_mb = ${65536 * 1000}, ram_allocated_mb = 0,
-            disk_total_gb = ${diskFreeGb}, disk_allocated_gb = 0, last_heartbeat = now(), metadata = '{}'::jsonb WHERE id = ${host}`;
+            disk_total_gb = ${diskFreeGb}, disk_allocated_gb = 0, last_heartbeat = now(), metadata = '{"volChunkV":3}'::jsonb WHERE id = ${host}`;
     await set(32, 10_000);
     expect((await gather(pg!, cfg)).metrics.fleetSlots, 'CPU for two boxes: two').toBe(base + Math.floor(32 * Number(r.ratio) / 16));
     await set(32 * 16, 150);

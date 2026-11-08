@@ -32,8 +32,8 @@ const markLost = (p: any) => p`
    RETURNING h.id, prev.state AS prev_state`;
 
 async function seed(id: string, state: string) {
-  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
-            VALUES (${id}, 'test-dc', 'tz', '203.0.113.80', ${state}, 8, 16384, 1000, now() - interval '30 minutes', now())
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, metadata)
+            VALUES (${id}, 'test-dc', 'tz', '203.0.113.80', ${state}, 8, 16384, 1000, now() - interval '30 minutes', now(), '{"volChunkV":3}'::jsonb)
             ON CONFLICT (id) DO UPDATE SET state = ${state}, last_heartbeat = now() - interval '30 minutes'`;
 }
 

@@ -23,7 +23,7 @@ async function host(): Promise<string> {
                SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
                    cpu_allocated = 0, ram_allocated_mb = 150000, disk_allocated_gb = 0,
                    last_heartbeat = now(), unarchive_refs_v = 1,
-                   metadata = jsonb_build_object('cpu_used_pct', 10::float)
+                   metadata = jsonb_build_object('volChunkV', 3, 'cpu_used_pct', 10::float)
              WHERE id = ${id}`;
   return id;
 }

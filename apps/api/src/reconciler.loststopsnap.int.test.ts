@@ -79,7 +79,7 @@ beforeAll(async () => {
               SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
                   cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
                   proxy_reachable = true, last_heartbeat = now(),
-                  metadata = jsonb_build_object(
+                  metadata = jsonb_build_object('volChunkV', 3, 
                     'cpu_used_pct', 1.0::float,
                     'diskUsage', jsonb_build_object(
                       'fsTotalBytes', 7450000000000::float,

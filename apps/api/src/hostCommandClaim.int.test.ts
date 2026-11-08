@@ -220,7 +220,7 @@ const buildsHeld = async () => Number((await pg!`
 
 dbTest('a build burst reaches the host one build slot at a time', async () => {
   await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
-  await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+  await pg!`UPDATE hosts SET metadata = '{"volChunkV":3}'::jsonb WHERE id = ${HOST}`;
   const builds: string[] = [];
   for (let i = 0; i < 6; i++) builds.push(await enqueueBuild(i % 2 ? 'template.build_from_spec' : 'template.build_from_context', 600 - i));
 
@@ -240,14 +240,14 @@ dbTest('a build burst reaches the host one build slot at a time', async () => {
 dbTest('the slot count the host reports wins, and a malformed one falls back to the default', async () => {
   await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
   for (let i = 0; i < 6; i++) await enqueueBuild('template.build_from_context', 600 - i);
-  await pg!`UPDATE hosts SET metadata = '{"buildSlots": 3}'::jsonb WHERE id = ${HOST}`;
+  await pg!`UPDATE hosts SET metadata = '{"volChunkV":3,"buildSlots": 3}'::jsonb WHERE id = ${HOST}`;
   expect((await poll(8)).length).toBe(3);
 
   await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
   for (let i = 0; i < 6; i++) await enqueueBuild('template.build_from_context', 600 - i);
-  await pg!`UPDATE hosts SET metadata = '{"buildSlots": "lots"}'::jsonb WHERE id = ${HOST}`;
+  await pg!`UPDATE hosts SET metadata = '{"volChunkV":3,"buildSlots": "lots"}'::jsonb WHERE id = ${HOST}`;
   expect((await poll(8)).length).toBe(DEFAULT_HOST_BUILD_SLOTS);
-  await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+  await pg!`UPDATE hosts SET metadata = '{"volChunkV":3}'::jsonb WHERE id = ${HOST}`;
 });
 
 dbTest('a cancel and a patch are never held behind full build slots', async () => {

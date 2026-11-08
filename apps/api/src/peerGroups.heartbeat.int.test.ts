@@ -171,7 +171,7 @@ dbTest('the withdrawal preserves unrelated metadata', async () => {
   //
   // What IS observable: once the key is gone, repeated legacy beats leave the
   // unrelated metadata untouched.
-  await pg!`UPDATE hosts SET metadata = '{"cpu_used_pct":1,"keepMe":"yes"}'::jsonb WHERE id = ${hostId}`;
+  await pg!`UPDATE hosts SET metadata = '{"volChunkV":3,"cpu_used_pct":1,"keepMe":"yes"}'::jsonb WHERE id = ${hostId}`;
   const read = async () => (await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`)[0] as any;
   const before = (await read()).metadata;
   for (let i = 0; i < 3; i++) {

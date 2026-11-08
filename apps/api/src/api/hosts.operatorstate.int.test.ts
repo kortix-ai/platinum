@@ -69,8 +69,8 @@ beforeAll(async () => {
   pg = intPg(8);
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
-                              disk_total_gb, last_heartbeat, created_at)
-           VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.61', 'ready', 8, 16384, 500, now(), now())`;
+                              disk_total_gb, last_heartbeat, created_at, metadata)
+           VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.61', 'ready', 8, 16384, 500, now(), now(), '{"volChunkV":3}'::jsonb)`;
 });
 
 afterAll(async () => {
@@ -122,8 +122,8 @@ dbTest('a promotion from a host whose row was deleted is a 404', async () => {
   const res = await postState(AS_HOST, 'ready');
   expect(res.status).toBe(404);
   await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
-                               disk_total_gb, last_heartbeat, created_at)
-            VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.61', 'ready', 8, 16384, 500, now(), now())`;
+                               disk_total_gb, last_heartbeat, created_at, metadata)
+            VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.61', 'ready', 8, 16384, 500, now(), now(), '{"volChunkV":3}'::jsonb)`;
 });
 
 dbTest('the operator route still un-quarantines and drains unconditionally', async () => {

@@ -36,7 +36,7 @@ beforeAll(async () => {
       cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
       family = 'x86', region = 'test-dc', secret_policy_v = 0, proxy_reachable = true,
       public_ip = '198.51.100.40', last_heartbeat = now(),
-      metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5, 's3Configured', true, 'dataRoot', '/var/platinum/data')
+      metadata = jsonb_build_object('volChunkV', 3, 'cpu_used_pct', 1, 'load1', 0.5, 's3Configured', true, 'dataRoot', '/var/platinum/data')
     WHERE id = ${HOST}`;
   OFF = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
   ON = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });

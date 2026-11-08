@@ -29,8 +29,8 @@ beforeAll(async () => {
   pg = intPg();
   for (const [i, h] of HOSTS.entries()) {
     await pg`DELETE FROM hosts WHERE id = ${h}`;
-    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
-             VALUES (${h}, 'test-dc', 'tz', ${'203.0.113.' + (60 + i)}, 'ready', 0, 0, 0, now(), now())`;
+    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, metadata)
+             VALUES (${h}, 'test-dc', 'tz', ${'203.0.113.' + (60 + i)}, 'ready', 0, 0, 0, now(), now(), '{"volChunkV":3}'::jsonb)`;
   }
   ORG = await makeOrg(pg, { id: 'org_gipp' });
   TPL = await makeTemplate(pg, { id: 'tpl_gipp' });

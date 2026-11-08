@@ -33,7 +33,7 @@ async function host(opts: {
                             ram_total_mb = ${T}, ram_allocated_mb = ${opts.ramAlloc ?? 0},
                             disk_total_gb = 100000, disk_allocated_gb = 0,
                             pool = ${opts.pool ?? 'general'},
-                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 5, ...(opts.metadata ?? {}) })}
+                            metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 5, mem_used_pct: 5, ...(opts.metadata ?? {}) })}
            WHERE id = ${id}`;
   return id;
 }

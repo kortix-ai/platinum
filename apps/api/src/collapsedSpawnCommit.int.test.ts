@@ -27,7 +27,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(); ORG = await makeOrg(pg); HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 200, ram_total_mb = 131072, disk_total_gb = 1000,
-    metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id = ${HOST}`;
+    metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG} WHERE id = ${TPL}`;
   oldConfig = [...await pg`SELECT value FROM app_config WHERE key = ${K.COLLAPSE_SPAWN_TX}`];

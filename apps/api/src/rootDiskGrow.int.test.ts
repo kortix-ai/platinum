@@ -100,8 +100,8 @@ beforeAll(async () => {
   for (const h of [HOST, OLDHOST]) {
     await pg`UPDATE hosts SET cpu_total = 512, ram_total_mb = 1048576, disk_total_gb = 100000 WHERE id = ${h}`;
   }
-  await pg`UPDATE hosts SET metadata = ${pg.json({ rootDiskGrowV: 1, cpu_used_pct: 5, mem_used_pct: 5 })} WHERE id = ${HOST}`;
-  await pg`UPDATE hosts SET metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 5 })} WHERE id = ${OLDHOST}`;
+  await pg`UPDATE hosts SET metadata = ${pg.json({ volChunkV: 3, rootDiskGrowV: 1, cpu_used_pct: 5, mem_used_pct: 5 })} WHERE id = ${HOST}`;
+  await pg`UPDATE hosts SET metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 5, mem_used_pct: 5 })} WHERE id = ${OLDHOST}`;
   TPL = await makeTemplate(pg);
   SBX = await freshBox();
 });

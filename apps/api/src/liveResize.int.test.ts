@@ -24,7 +24,7 @@ beforeAll(async () => {
   templateId = await makeTemplate(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   sbx = await makeSandbox(pg, { orgId, templateId, hostId });
-  await pg`UPDATE hosts SET metadata = ${pg.json({ liveResizeV: 1, netPolicyV: 3 })} WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = ${pg.json({ volChunkV: 3, liveResizeV: 1, netPolicyV: 3 })} WHERE id = ${hostId}`;
   await pg`UPDATE sandboxes SET cpu = 2, ram_mb = 2048 WHERE id = ${sbx}`;
 });
 
@@ -82,7 +82,7 @@ describe('live resize claim and settle (real SQL)', () => {
 // held, claimed or sent to the host.
 describe('/resize of a running box with PT_LIVE_RESIZE off', () => {
   dbTest('answers the historical 409 and touches nothing', async () => {
-    await pg`UPDATE hosts SET metadata = ${pg.json({ liveResizeV: 1, liveResizeBoot: 'off' })} WHERE id = ${hostId}`;
+    await pg`UPDATE hosts SET metadata = ${pg.json({ volChunkV: 3, liveResizeV: 1, liveResizeBoot: 'off' })} WHERE id = ${hostId}`;
     await pg`UPDATE sandboxes SET state = 'running', cpu = 2, ram_mb = 2048, metadata = '{}'::jsonb WHERE id = ${sbx}`;
     const app = new Hono<{ Variables: { auth: any } }>();
     app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId, apiKeyId: null, userId: 'usr_live_resize_off' }); await next(); });
@@ -101,6 +101,6 @@ describe('/resize of a running box with PT_LIVE_RESIZE off', () => {
     expect(r.metadata?.liveResize).toBeUndefined();
     const after = await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${sbx}`;
     expect(after[0].n).toBe(before[0].n);
-    await pg`UPDATE hosts SET metadata = ${pg.json({ liveResizeV: 1, netPolicyV: 3 })} WHERE id = ${hostId}`;
+    await pg`UPDATE hosts SET metadata = ${pg.json({ volChunkV: 3, liveResizeV: 1, netPolicyV: 3 })} WHERE id = ${hostId}`;
   });
 });

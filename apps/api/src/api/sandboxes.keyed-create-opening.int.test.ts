@@ -58,7 +58,7 @@ beforeAll(async () => {
   org = await makeOrg(pg); other = await makeOrg(pg); host = await makeHost(pg, { state: 'ready', region: 'fr-par' }); tpl = await makeTemplate(pg);
   await pg`UPDATE templates SET org_id = ${org}, name = ${name}, host_id = NULL, manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
   await pg`UPDATE hosts SET family = ${name}, cpu_total = 1000, ram_total_mb = 1048576, disk_total_gb = 100000,
-    proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
+    proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ volChunkV: 3, s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
   token = await key(['*']); hostToken = await key(['host:*'], host);
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'opening-test');

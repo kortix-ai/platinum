@@ -44,7 +44,7 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${guard}, region = 'test-dc', secret_policy_v = 3, proxy_reachable = true, last_heartbeat = now(),
-    metadata = ${pg.json({ cpu_used_pct: 1, mem_used_pct: 1, s3Configured: true })} WHERE id = ${host}`;
+    metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 1, mem_used_pct: 1, s3Configured: true })} WHERE id = ${host}`;
   await pg.unsafe(`CREATE FUNCTION ${guard}() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
       IF NEW.op = 'sandbox.start' AND NEW.sandbox_id IN (SELECT id FROM ${guard}) THEN

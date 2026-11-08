@@ -69,7 +69,7 @@ beforeAll(async () => {
   tplId = await makeTemplate(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   // 240 GiB of disk: 0.85 x 240 = 204 GiB may be committed.
-  await pg`UPDATE hosts SET metadata = ${pg.json({ diskUsage: { fsTotalBytes: 240 * GiB, fsAvailBytes: 200 * GiB } })}::jsonb
+  await pg`UPDATE hosts SET metadata = ${pg.json({ volChunkV: 3, diskUsage: { fsTotalBytes: 240 * GiB, fsAvailBytes: 200 * GiB } })}::jsonb
             WHERE id = ${hostId}`;
   // The prod shape: thousands of archived and stopped rows, a handful live.
   // Every row is charged the template's worst case (40 GiB, no total_size_bytes).

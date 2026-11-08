@@ -58,8 +58,8 @@ beforeAll(async () => {
   orgId = await makeOrg(pg as any);
   tplId = await makeTemplate(pg as any, {});
   for (const [h, ip] of [[HOST_A, '203.0.113.71'], [HOST_B, '203.0.113.72']] as const) {
-    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
-             VALUES (${h}, 'test-dc', 'tz', ${ip}, 'ready', 8, 16384, 1000, now(), now())
+    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, metadata)
+             VALUES (${h}, 'test-dc', 'tz', ${ip}, 'ready', 8, 16384, 1000, now(), now(), '{"volChunkV":3}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET state = 'ready'`;
   }
 });

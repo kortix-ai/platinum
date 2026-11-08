@@ -44,8 +44,8 @@ async function recordFail(snapshotName: string, agoMinutes = 0) {
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
-  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
-           VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.91', 'ready', 8, 16384, 1000, now(), now())
+  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, metadata)
+           VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.91', 'ready', 8, 16384, 1000, now(), now(), '{"volChunkV":3}'::jsonb)
            ON CONFLICT (id) DO UPDATE SET state = 'ready'`;
 });
 

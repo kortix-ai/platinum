@@ -85,13 +85,13 @@ const old = async (host: string | null) => ({
 // and no source host.
 const HOSTS: Array<{ name: string; set: () => Promise<unknown>; host: () => string | null; private: number }> = [
   { name: 'fresh beat, list names one mount', host: () => HOST, private: 5,
-    set: () => pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volUnflushed: [{ mountId: mounts.listed }], other: 'x'.repeat(4000) })} WHERE id = ${HOST}` },
+    set: () => pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volChunkV: 3, volUnflushed: [{ mountId: mounts.listed }], other: 'x'.repeat(4000) })} WHERE id = ${HOST}` },
   { name: 'no list (an agent that does not send it)', host: () => HOST, private: 7,
-    set: () => pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ other: 1 })} WHERE id = ${HOST}` },
+    set: () => pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volChunkV: 3, other: 1 })} WHERE id = ${HOST}` },
   { name: 'a full list proves nothing', host: () => HOST, private: 7,
-    set: () => pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volUnflushed: Array.from({ length: 256 }, (_, i) => ({ mountId: `vm_x${i}` })) })} WHERE id = ${HOST}` },
+    set: () => pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volChunkV: 3, volUnflushed: Array.from({ length: 256 }, (_, i) => ({ mountId: `vm_x${i}` })) })} WHERE id = ${HOST}` },
   { name: 'a heartbeat older than every park', host: () => HOST, private: 7,
-    set: () => pg`UPDATE hosts SET last_heartbeat = now() - interval '1 hour', metadata = ${pg.json({ volUnflushed: [] })} WHERE id = ${HOST}` },
+    set: () => pg`UPDATE hosts SET last_heartbeat = now() - interval '1 hour', metadata = ${pg.json({ volChunkV: 3, volUnflushed: [] })} WHERE id = ${HOST}` },
   { name: 'no source host', host: () => null, private: 7, set: async () => null },
 ];
 
@@ -109,7 +109,7 @@ dbTest('one statement, and the host row is read for its unflushed list only, nev
   const counted = postgres(process.env.DATABASE_URL!, { max: 1, debug: (_c: number, q: string) => { texts.push(q); } });
   try {
     const ex = drizzle(counted) as any;
-    await pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volUnflushed: [] })} WHERE id = ${HOST}`;
+    await pg`UPDATE hosts SET last_heartbeat = now(), metadata = ${pg.json({ volChunkV: 3, volUnflushed: [] })} WHERE id = ${HOST}`;
     texts.length = 0;
     await startMountPins(SBX, HOST, ex);
     const mine = texts.filter((t) => !/pg_catalog\./i.test(t));   // postgres.js's one-time type fetch on a new connection

@@ -56,7 +56,7 @@ async function host(fam: string, o: { full?: boolean; volFp?: string; ramMb?: nu
       cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
       family = ${fam}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
       vol_v = ${o.volFp ? 1 : 0}, vol_config_fingerprint = ${o.volFp ?? null},
-      metadata = jsonb_build_object(
+      metadata = jsonb_build_object('volChunkV', 3, 
         'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'runnerKinds', jsonb_build_array('microvm', 'isolate'),
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000)
       )

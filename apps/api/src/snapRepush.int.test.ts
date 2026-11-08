@@ -37,8 +37,8 @@ beforeAll(async () => {
     await pg`DELETE FROM hosts WHERE id = ${h}`;
     await makeHost(pg, { id: h, state: 'ready' });
   }
-  await pg`UPDATE hosts SET metadata = '{"snapRepushV": 1}'::jsonb WHERE id = ${NEW}`;
-  await pg`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${OLD}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3,"snapRepushV": 1}'::jsonb WHERE id = ${NEW}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3}'::jsonb WHERE id = ${OLD}`;
   ORG = await makeOrg(pg, { id: 'org_repush' });
   TPL = await makeTemplate(pg, { id: 'tpl_repush' });
 });

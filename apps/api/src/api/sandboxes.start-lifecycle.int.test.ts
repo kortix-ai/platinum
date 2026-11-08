@@ -49,7 +49,7 @@ async function host(fam: string): Promise<string> {
       state = 'ready', cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
       gpu_total = 0, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
       family = ${fam}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
-      metadata = jsonb_build_object(
+      metadata = jsonb_build_object('volChunkV', 3, 
         'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000))
     WHERE id = ${id}`;

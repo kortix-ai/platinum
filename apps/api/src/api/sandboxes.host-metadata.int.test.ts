@@ -30,7 +30,7 @@ beforeAll(async () => {
   await makeCreditAccount(pg, org, 1_000_000_000);
   host = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 32, ram_total_mb = 32768, disk_total_gb = 500,
-    metadata = ${pg.json({ ...metadata, netPolicyV: 2 })} WHERE id = ${host}`;
+    metadata = ${pg.json({ volChunkV: 3, ...metadata, netPolicyV: 2 })} WHERE id = ${host}`;
   template = await makeTemplate(pg, { state: 'ready', hostId: host });
   await loadConfig();
 });

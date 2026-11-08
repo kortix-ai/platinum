@@ -33,8 +33,8 @@ const HOST = 'host_skew_test';
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = postgres(PG_URL, { max: 4, connect_timeout: 5 });
-  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
-           VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.95', 'ready', 8, 16384, 1000, now(), now())
+  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, metadata)
+           VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.95', 'ready', 8, 16384, 1000, now(), now(), '{"volChunkV":3}'::jsonb)
            ON CONFLICT (id) DO UPDATE SET state = 'ready'`;
 });
 afterAll(async () => {

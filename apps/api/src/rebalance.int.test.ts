@@ -212,7 +212,7 @@ describe('the fleet-gradient query', () => {
   dbTest('excludes a host that has never reported disk', async () => {
     // Rather than COALESCEing it to 0 and treating a host we know nothing about
     // as the emptiest one in the fleet.
-    await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${EMPTY}`;
+    await pg!`UPDATE hosts SET metadata = '{"volChunkV":3}'::jsonb WHERE id = ${EMPTY}`;
     expect((await gradientSql(pg)).map((r: any) => r.id)).not.toContain(EMPTY);
     await seedHost(pg, EMPTY, 30);
   });

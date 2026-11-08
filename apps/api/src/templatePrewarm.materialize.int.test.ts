@@ -70,7 +70,7 @@ beforeEach(async () => {
   await pg`
     UPDATE hosts
        SET state = 'ready', last_heartbeat = now(), cpu_allocated = 0,
-           metadata = ${pg.json({
+           metadata = ${pg.json({ volChunkV: 3,
              s3Configured: true,
              cpu_used_pct: 0,
              mem_used_pct: 0,

@@ -85,7 +85,7 @@ beforeAll(async () => {
   TPL = await makeTemplate(pg);
   HOST = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 131072, disk_total_gb = 2048,
-                            metadata = ${pg.json({ cpu_used_pct: 1 })}
+                            metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 1 })}
            WHERE id = ${HOST}`;
   A = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
   B = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });

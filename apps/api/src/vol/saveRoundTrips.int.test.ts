@@ -238,10 +238,7 @@ dbTest('a host that does not serve the volume is refused, and its call changes n
     expect((await hostClaimChunks(stranger, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(403);
     // The gateway is served without a mount.
     expect((await hostClaimChunks(gatewayId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(200);
-    // A volume that went back to whole blocks, or is gone: the answers of the long way. (A volume's org cannot change: a trigger holds it.)
-    await pg`UPDATE volumes SET vol_format = 1 WHERE id = ${v.id}`;
-    expect((await hostClaimChunks(gatewayId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(409);
-    await pg`UPDATE volumes SET vol_format = 2 WHERE id = ${v.id}`;
+    // A volume that is gone: the answer of the long way. (A volume's org cannot change: a trigger holds it.)
     // A volume that does not exist.
     expect((await hostClaimChunks(hostId, { volumeId: 'vol_nope', upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(404);
     await chunksStored(orgId, 'vc_unserved_direct', [refOf(keep, pack)]);

@@ -31,7 +31,7 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
                             cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
                             proxy_reachable = true,
-                            metadata = ${pg.json({ cpu_used_pct: 1, mem_used_pct: 1, s3Configured: 'true' })}
+                            metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 1, mem_used_pct: 1, s3Configured: 'true' })}
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG} WHERE id = ${TPL}`;

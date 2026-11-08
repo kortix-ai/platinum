@@ -303,7 +303,7 @@ describe('the final build retry', () => {
   dbTest('stays on the source when the only other host is cordoned', async () => {
     const src = await readyHost();
     const other = await readyHost();
-    await pg!`UPDATE hosts SET metadata = jsonb_build_object('cordoned', true) WHERE id = ${other}`;
+    await pg!`UPDATE hosts SET metadata = jsonb_build_object('volChunkV', 3, 'cordoned', true) WHERE id = ${other}`;
     await isolate(src, other);
     expect((await lastFailsOn(src)).host_id).toBe(src);
   });

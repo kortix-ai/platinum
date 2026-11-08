@@ -328,7 +328,7 @@ dbTest('a job whose blocks are still in flight ends the batch; the jobs before i
   await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id} AND state <> 'done'`;
 });
 
-dbTest('a pending block of a chunked volume is healed by its recipe, one of a format 1 volume only by the whole block', async () => {
+dbTest('a pending block is healed by its recipe or its whole block', async () => {
   const { submitCommit } = await import('./commits');
   const { healStalePending } = await import('./fastack');
   const common = { imageSha: fakeSha('3'), indexSha: fakeSha('4'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
@@ -341,15 +341,15 @@ dbTest('a pending block of a chunked volume is healed by its recipe, one of a fo
     return v;
   };
   const f2 = await open(2, fakeSha('6'));
-  const f1 = await open(1, fakeSha('7'));
-  // Only a recipe exists: the chunked volume's row goes, the format 1 volume's stays.
-  await healStalePending(async (key) => (key.includes('/recipes/') ? { size: 1 } : null));
+  const whole = await open(2, fakeSha('7'));
+  // Only a recipe exists: its row goes.
+  await healStalePending(async (key) => (key.includes(fakeSha('6')) && key.includes('/recipes/') ? { size: 1 } : null));
   expect(await pendingOf(f2.id)).toBe(0);
-  expect(await pendingOf(f1.id)).toBe(1);
+  expect(await pendingOf(whole.id)).toBe(1);
   expect((await vrow(f2.id)).durable).toBe(2);
-  // The whole block heals either.
+  // Only the whole block exists: its row goes as well.
   await healStalePending(async (key) => (key.includes('/blocks/') ? { size: 1 } : null));
-  expect(await pendingOf(f1.id)).toBe(0);
+  expect(await pendingOf(whole.id)).toBe(0);
 });
 
 dbTest('a fast ack loss is claimed and rewound in one transaction: a rewind that dies part way leaves nothing claimed and nothing rewound', async () => {
@@ -706,7 +706,7 @@ dbTest('the format flip waits for a mount being created under the volume lock, a
   } finally { await other.end(); }
 });
 
-dbTest('a conversion running on a host may use the chunk catalog while the volume is still format 1; no other host may', async () => {
+dbTest('a conversion running on a host may use the chunk catalog; a host holding nothing of the volume may not', async () => {
   const { hostClaimChunks } = await import('./hostApi');
   const v = await volume(1, { mountPath: null });
   const conv = await makeHost(pg, { state: 'ready' });
@@ -714,12 +714,12 @@ dbTest('a conversion running on a host may use the chunk catalog while the volum
   const cmd = `hc_${v.id}`;
   try {
     expect((await hostClaimChunks(conv, body(1))).status).toBe(403);
-    expect((await hostClaimChunks(otherHost, body(1))).status).toBe(409); // the gateway: format 1
+    expect((await hostClaimChunks(otherHost, body(1))).status).toBe(200); // the gateway
     await pg`INSERT INTO host_commands (id, host_id, op, payload, status) VALUES (${cmd}, ${conv}, 'volume.gateway.convert',
              ${pg.json({ volumeId: v.id, orgId })}, 'in_progress')`;
     expect((await hostClaimChunks(conv, body(2))).status).toBe(200);
     expect((await hostClaimChunks(conv, body(3))).status).toBe(200); // the remembered org's path
-    expect((await hostClaimChunks(otherHost, body(4))).status).toBe(409);
+    expect((await hostClaimChunks(otherHost, body(4))).status).toBe(200);
     await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
     expect((await hostClaimChunks(conv, body(5))).status).toBe(403);
   } finally {

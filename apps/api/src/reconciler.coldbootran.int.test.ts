@@ -25,7 +25,7 @@ beforeAll(async () => {
   templateId = await makeTemplate(pg, {});
   // hostB can take a placement, so the retry is not held back by capacity.
   await pg`UPDATE hosts SET cpu_total = 32, ram_total_mb = 65536, disk_total_gb = 1000, proxy_reachable = true,
-             metadata = '{"cpu_used_pct": 5}'::jsonb, last_heartbeat = now() WHERE id = ${hostB}`;
+             metadata = '{"volChunkV":3,"cpu_used_pct": 5}'::jsonb, last_heartbeat = now() WHERE id = ${hostB}`;
 });
 
 afterAll(async () => {
@@ -80,7 +80,7 @@ dbTest('a cold-boot retry is placed only on a host with the template guest kerne
   const kernelTpl = await makeTemplate(pg, {});
   const hostC = await makeHost(pg, { state: 'ready' });
   const fit = (h: string) => pg`UPDATE hosts SET cpu_total = 32, ram_total_mb = 65536, disk_total_gb = 1000, proxy_reachable = true,
-             metadata = '{"cpu_used_pct": 5}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
+             metadata = '{"volChunkV":3,"cpu_used_pct": 5}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
   const prevMax = process.env.PT_BOOT_MAX_ATTEMPTS;
   try {
     await pg`UPDATE templates SET guest_kernel = '6.8.0-100-generic' WHERE id = ${kernelTpl}`;

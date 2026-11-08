@@ -54,7 +54,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
-  await pg`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3}'::jsonb WHERE id = ${hostId}`;
 });
 
 afterAll(async () => {

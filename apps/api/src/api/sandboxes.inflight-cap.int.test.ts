@@ -141,7 +141,7 @@ beforeAll(async () => {
     hostIds.push(id);
     await pg`UPDATE hosts SET cpu_total = 1000, ram_total_mb = 1048576, disk_total_gb = 100000,
                              proxy_reachable = true, last_heartbeat = now(),
-                             metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, load1: 1, s3Configured: 'true',
+                             metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 5, mem_used_pct: 20, load1: 1, s3Configured: 'true',
                                diskUsage: { fsTotalBytes: 60_000_000_000_000, fsAvailBytes: 50_000_000_000_000 } })}
              WHERE id = ${id}`;
   }

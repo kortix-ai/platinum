@@ -45,7 +45,7 @@ beforeAll(async () => {
   tpl = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
   await pg`UPDATE hosts SET family = ${family}, cpu_total = 1000, ram_total_mb = 1048576, disk_total_gb = 100000,
-    proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })}
+    proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ volChunkV: 3, s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })}
     WHERE id = ${host}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   for (const key of keys) await setConfig(key, key !== K.BILLING_ENFORCED, 'admission-wave-test');

@@ -24,7 +24,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET metadata = '{"cordoned":"true","cordonReason":"host_reset","cordonedAt":"x","autoDrainedAt":"y","probationBlocked":"z","probationBlockedAt":"w","edgeOk":"true"}'::jsonb WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3,"cordoned":"true","cordonReason":"host_reset","cordonedAt":"x","autoDrainedAt":"y","probationBlocked":"z","probationBlockedAt":"w","edgeOk":"true"}'::jsonb WHERE id = ${hostId}`;
   for (let i = 0; i < 4; i++) {
     await pg`INSERT INTO host_events (id, ts, host_id, sandbox_id, kind, severity, message, context)
              VALUES (${'evt_test_' + hostId + '_' + i}, now(), ${hostId}, ${'sbx_test_' + i}, 'phantom_reaped', 'error', 'test burst', '{}'::jsonb)`;

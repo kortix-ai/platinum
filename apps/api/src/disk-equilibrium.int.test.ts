@@ -54,7 +54,7 @@ async function fleet(usedTiB: number, totalTiB = 6.78): Promise<void> {
   if (!HOSTS.length) HOSTS.push(await makeHost(pg!, { state: 'ready' }));
   await pg!`UPDATE hosts
                SET state = 'ready',
-                   metadata = jsonb_build_object('diskUsage', jsonb_build_object(
+                   metadata = jsonb_build_object('volChunkV', 3, 'diskUsage', jsonb_build_object(
                      'fsTotalBytes', ${Math.round(totalTiB * TiB)}::bigint,
                      'fsAvailBytes', ${Math.round((totalTiB - usedTiB) * TiB)}::bigint))
              WHERE id = ${HOSTS[0]}`;

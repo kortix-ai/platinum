@@ -23,10 +23,10 @@ const PREFIX = 'host_blackout_';
 async function seed(id: string, state: string, ageMin: number) {
   await pg!`DELETE FROM hosts WHERE id = ${id}`;
   await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
-                               disk_total_gb, last_heartbeat, created_at)
+                               disk_total_gb, last_heartbeat, created_at, metadata)
             VALUES (${id}, 'test-dc', 'tz', '203.0.113.72', ${state}, 8, 16384, 500,
                     NOW() - (${ageMin} * INTERVAL '1 minute'),
-                    NOW() - (${ageMin} * INTERVAL '1 minute'))`;
+                    NOW() - (${ageMin} * INTERVAL '1 minute'), '{"volChunkV":3}'::jsonb)`;
 }
 const stateOf = async (id: string): Promise<string> => {
   const [r] = await pg!`SELECT state FROM hosts WHERE id = ${id}`;

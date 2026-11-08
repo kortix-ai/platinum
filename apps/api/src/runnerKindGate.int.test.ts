@@ -27,13 +27,13 @@ beforeAll(async () => {
   isolateHost = await makeHost(pg, { state: 'ready' });
   emptyArr = await makeHost(pg, { state: 'ready' });
   junk = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET metadata = '{"runnerKinds":["microvm"]}'::jsonb WHERE id = ${microOnly}`;
-  await pg`UPDATE hosts SET metadata = '{"runnerKinds":["microvm","isolate"]}'::jsonb WHERE id = ${isolateHost}`;
-  await pg`UPDATE hosts SET metadata = '{"runnerKinds":[]}'::jsonb WHERE id = ${emptyArr}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3,"runnerKinds":["microvm"]}'::jsonb WHERE id = ${microOnly}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3,"runnerKinds":["microvm","isolate"]}'::jsonb WHERE id = ${isolateHost}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3,"runnerKinds":[]}'::jsonb WHERE id = ${emptyArr}`;
   // Not an array. A host could carry this from a rollback or a bad write, and
   // the gate must not throw on it — throwing means the whole query fails and
   // NOTHING is schedulable.
-  await pg`UPDATE hosts SET metadata = '{"runnerKinds":"microvm"}'::jsonb WHERE id = ${junk}`;
+  await pg`UPDATE hosts SET metadata = '{"volChunkV":3,"runnerKinds":"microvm"}'::jsonb WHERE id = ${junk}`;
 });
 
 afterAll(async () => {

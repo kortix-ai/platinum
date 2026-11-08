@@ -89,7 +89,7 @@ beforeAll(async () => {
   // makeHost seeds a 0-capacity row with no health metrics, which the scheduler
   // reads as saturated. Give it capacity and a cpu_used_pct so it can win a bid.
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 131072, disk_total_gb = 2048,
-                            metadata = ${pg.json({ cpu_used_pct: 1 })}
+                            metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 1 })}
            WHERE id = ${HOST}`;
   await setConfig(K.COMPAT_DAYTONA_ENABLED, true, 'int-test');
   authCtx = orgAuth(ORG);

@@ -70,9 +70,9 @@ export async function makeHost(
 ): Promise<string> {
   const id = opts.id ?? uniq('host_test');
   await pg`INSERT INTO hosts
-           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v)
+           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v, metadata)
            VALUES (${id}, ${opts.region ?? 'test-dc'}, 'tz', '203.0.113.97', ${opts.state ?? 'draining'}, 0, 0, 0,
-                   ${opts.lastHeartbeat ?? new Date()}, now(), ${opts.unarchiveRefsV ?? 0})`;
+                   ${opts.lastHeartbeat ?? new Date()}, now(), ${opts.unarchiveRefsV ?? 0}, '{"volChunkV":3}'::jsonb)`;
   return id;
 }
 

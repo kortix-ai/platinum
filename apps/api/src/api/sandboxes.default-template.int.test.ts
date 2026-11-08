@@ -43,7 +43,7 @@ beforeAll(async () => {
   ORG_REG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500,
-                           metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })}
+                           metadata = ${pg.json({ volChunkV: 3, cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })}
            WHERE id = ${HOST}`;
   const name = inlineTemplateName(hashImageSpec(defaultImageSpec()), publicRegionForDatacenter(PT_REGION), PT_HOME_REGION);
   INLINE = await makeTemplate(pg, { state: 'ready', hostId: null });
