@@ -271,6 +271,22 @@ class PullRequestRules(unittest.TestCase):
             raise tl.urllib.error.URLError("down")
         self.assertFalse(tl.pr_verdict(quiet, "perf(x): y", labels, boom)[0])          # unreadable: not a pass
 
+    def test_the_verdict_reads_the_pr_as_it_is_now(self):
+        # The opened event of a PR created with --label carries no labels; GitHub can order that run's
+        # check suite after the labelled one, and the ruleset then reads its red gate (#3091).
+        import io
+        seen = {}
+        def fake(req, timeout=None):
+            seen["url"] = req.full_url
+            return io.BytesIO(json.dumps({"title": "perf(x): y", "labels": [{"name": "ready-for-test"}, {"name": "feature"}]}).encode())
+        orig = tl.urllib.request.urlopen
+        tl.urllib.request.urlopen = fake
+        try:
+            self.assertEqual(tl.live_pr("o/r", "3091", "t"), ("perf(x): y", ["ready-for-test", "feature"]))
+        finally:
+            tl.urllib.request.urlopen = orig
+        self.assertTrue(seen["url"].endswith("/repos/o/r/pulls/3091"))
+
     def test_a_feature_pr_merges_only_once_its_dynamic_test_passed_on_this_head(self):
         # pr-dynamic.py rolls the head onto the lane, runs its evidence's giga checks and posts
         # `Benchmaxxer / dynamic`; a feature PR is red until that status is green on this exact head.

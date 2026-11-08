@@ -324,6 +324,18 @@ def dynamic_status(repo, sha, token):
     return x.get("state"), x.get("description") or ""
 
 
+def live_pr(repo, number, token):
+    """The PR as it is now: (title, [label names]). A run's event payload is the PR as it was when the
+    event fired: the opened event of a PR created with --label carries no labels, and when GitHub orders
+    that run's check suite after the labelled one's, its red 'not admitted' gate is the one the ruleset
+    reads (#3091, 2026-11-08: 'Required status check gate is failing' beside a green gate)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/pulls/{int(number)}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        pr = json.load(r)
+    return pr.get("title") or "", [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)]
+
+
 def pr_verdict(needs, title, labels, prior, dynamic=None):
     """verdict() for a pull_request event: the suite, the PR's own rules, and on an event that did not
     run the suite, the verdict of the run that did. prior: a callable returning that run's gate.
@@ -399,8 +411,14 @@ def main(argv=None):
         needs = json.loads(os.environ.get("NEEDS") or "{}")
         if os.environ.get("PR_LABELS"):  # a pull_request event: tests.yml passes the PR's title and labels
             token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+            title, labels = os.environ.get("PR_TITLE", ""), json.loads(os.environ["PR_LABELS"])
+            if os.environ.get("PR_NUMBER") and token:
+                try:   # the PR now, not as the event saw it: any run (and any rerun) judges the same PR
+                    title, labels = live_pr(a.repo, os.environ["PR_NUMBER"], token)
+                except (urllib.error.URLError, OSError, ValueError):
+                    pass
             ok, problems, proven = pr_verdict(
-                needs, os.environ.get("PR_TITLE", ""), json.loads(os.environ["PR_LABELS"]),
+                needs, title, labels,
                 lambda: prior_suite(a.repo, os.environ.get("PR_HEAD_SHA", ""), token, os.environ.get("GITHUB_RUN_ID", "")),
                 lambda: dynamic_status(a.repo, os.environ.get("PR_HEAD_SHA", ""), token))
         else:
