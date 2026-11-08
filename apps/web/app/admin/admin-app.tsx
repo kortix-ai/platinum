@@ -7040,7 +7040,7 @@ const InferenceAdminView = ({ token }) => {
   const tiles = [
     ['requests · ' + winLabel, num(t.requests), `${num(t.served)} served · ${num(t.aborted)} aborted`],
     ['error rate', pct(t.error_rate), `${num(t.failed)} failed · ${num(t.request_errors)} bad requests`],
-    ['failover rate', pct(t.failover_rate), `${num(t.failed_over)} served after a failover`],
+    ['failover rate', pct(t.failover_rate), `${num(t.failed_over)} served after a failover · ${num(t.hedged)} hedged, ${num(t.hedge_won)} won by the hedge`],
     ['tokens', num(t.input_tokens + t.cached_input_tokens + t.output_tokens), `in ${num(t.input_tokens)} · cached ${num(t.cached_input_tokens)} · out ${num(t.output_tokens)}`],
     ['time to first token', ms(t.ttft_p50_ms), `p95 ${ms(t.ttft_p95_ms)}`],
     ['upstream cost', usd(t.upstream_cost_usd, 4), 'what the upstreams cost us'],

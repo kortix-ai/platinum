@@ -10,9 +10,13 @@ import { inferenceRequests } from './db/schema';
 
 export const INFERENCE_REQUEST_RETENTION_DAYS = 90;
 
+// `hedge_lost`: an attempt the router aborted because another attempt of the
+// same request ended it first (PT_INFERENCE_HEDGE_MS). Not a fault.
 export type AttemptOutcome =
-  | 'served' | 'status' | 'error_frame' | 'header_timeout' | 'unreachable' | 'bad_body' | 'full' | 'skipped_open';
-export type Attempt = { upstream: string; outcome: AttemptOutcome; status?: number; ms: number };
+  | 'served' | 'status' | 'error_frame' | 'header_timeout' | 'unreachable' | 'bad_body' | 'full' | 'skipped_open'
+  | 'hedge_lost';
+/** `hedge`: the attempt started while another attempt of the request was in flight. */
+export type Attempt = { upstream: string; outcome: AttemptOutcome; status?: number; ms: number; hedge?: boolean };
 export type RequestStatus = 'served' | 'request_error' | 'failed' | 'aborted' | 'unavailable';
 
 export type InferenceRequestRecord = {
@@ -21,8 +25,8 @@ export type InferenceRequestRecord = {
   ttftMs: number | null; totalMs: number | null;
   inputTokens: number; cachedInputTokens: number; outputTokens: number; estimated: boolean;
   chargeMicros: number; upstreamCostMicros: number; session: string; errorClass: string | null;
-  /** Hot-path timings in ms from arrival (api/inference.ts Phases). */
-  phases?: Record<string, number | undefined>;
+  /** Hot-path timings in ms from arrival, and the `hedged` flag (api/inference.ts Phases). */
+  phases?: Record<string, number | boolean | undefined>;
 };
 
 export const sessionHash = (session: string) => createHash('sha256').update(session).digest('hex').slice(0, 16);

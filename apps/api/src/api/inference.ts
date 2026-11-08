@@ -45,7 +45,7 @@ import { captureMessage } from '../observability';
 import { sql } from 'drizzle-orm';
 import { usageMicros, usageWindow } from '../usageSource';
 import { chargeMicros } from '../meterCharge';
-import { recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
+import { errorClassOf, recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
 import {
   acquireSlot, routeOrder, selfSteps,
   costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
@@ -339,6 +339,15 @@ export const STREAM_COMMIT_MS = 10_000;
 const streamHeaderTimeoutMs = () => Number(process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS) || 30_000;
 const STREAM_PEEK_MAX_CHARS = 64 * 1024;
 
+/**
+ * Hedged failover for streamed requests (docs/internal/inference-router.md,
+ * "Hedging"). An attempt that has run alone for this many ms without a first
+ * `data:` frame gets the next step started beside it; the first non-error
+ * first frame wins and the other attempt is aborted. Unset, 0 or invalid: off,
+ * the chain is tried strictly in sequence.
+ */
+const hedgeMs = () => Math.max(0, Math.floor(Number(process.env.PT_INFERENCE_HEDGE_MS))) || 0;
+
 // Bun's reader type, whatever the body's element type is declared as.
 type Reader = ReadableStreamDefaultReader<Uint8Array>;
 type ReadResult = Awaited<ReturnType<Reader['read']>>;
@@ -587,6 +596,8 @@ function errorBody(status: number, raw: string, requestError = false): string {
 export type Phases = {
   middleware?: number; parse?: number; gate?: number; prep?: number;
   upstreamHeaders?: number; peek?: number; ttft?: number;
+  /** A hedge attempt was started (PT_INFERENCE_HEDGE_MS). upstreamHeaders and peek are the winner's. */
+  hedged?: boolean;
 };
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
@@ -661,120 +672,254 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
   // skipped. When every step is open the breakers are ignored for this
   // request — they reorder work, they never refuse it.
   const breakersOn = requests.some((r) => breakerState(r.upstream, model.id) !== 'open');
+  // Hedging (PT_INFERENCE_HEDGE_MS): streamed requests with at least two steps
+  // only. 0 = the chain is tried strictly in sequence, as it always was.
+  const hedgeAfter = stream && requests.length >= 2 ? hedgeMs() : 0;
   let last = { status: 502, body: '' };
+  // The caller's error is the failure of the LATEST STEP IN CHAIN ORDER, as in
+  // the sequential loop, whatever order concurrent attempts failed in.
+  let lastFrom = -1;
+  let lastEntry = null as Attempt | null;
   let attempts = 0;
-  for (let i = 0; i < requests.length; i++) {
-    const req = requests[i]!;
-    // Own GPUs are capacity-limited: a full box is skipped (spill to the next step).
-    const slot = acquireSlot(req.upstream, req.capacity);
-    if (!slot) { trail.push({ upstream: req.upstream, outcome: 'full', ms: 0 }); continue; }
-    if (breakersOn && !breakerAllows(req.upstream, model.id)) {
-      slot();
-      trail.push({ upstream: req.upstream, outcome: 'skipped_open', ms: 0 });
-      continue;
-    }
-    let settled = false;
-    const release = () => { slot(); if (!settled) { settled = true; breakerRelease(req.upstream, model.id); } };
-    const health = (ok: boolean, reason?: string) => { settled = true; breakerRecord(req.upstream, model.id, ok, reason); };
-    attempts += 1;
-    const ta = Date.now();
-    const fail = (outcome: AttemptOutcome, status?: number) => {
+  let next = 0;
+  // Set once an attempt has ended the request (served, request error, client
+  // abort): nothing new starts after it.
+  let ended = false;
+
+  // One attempt on one step. `closed` once its trail entry is written, by the
+  // attempt itself (failed, served) or by `drop` (no longer needed).
+  type Run = {
+    i: number; req: UpstreamRequest; hedge: boolean; ta: number; ctl: AbortController; reader: Reader | null;
+    seen: Pick<Phases, 'upstreamHeaders' | 'peek'>; closed: boolean;
+    release: () => void; health: (ok: boolean, reason?: string) => void;
+  };
+  // Attempts whose result the router has not consumed yet: at most two (a
+  // step and its hedge) by construction.
+  const inFlight = new Map<Run, Promise<Response | null>>();
+
+  const entry = (run: Run, outcome: AttemptOutcome, status?: number): Attempt => {
+    const a: Attempt = { upstream: run.req.upstream, outcome, ...(status ? { status } : {}), ms: Date.now() - run.ta,
+      ...(run.hedge ? { hedge: true } : {}) };
+    trail.push(a);
+    return a;
+  };
+  /**
+   * Ends an attempt the request no longer needs: aborts its fetch and its
+   * stream and frees its slot. Not a fault: its breaker records neither
+   * success nor failure (a held half-open probe is freed).
+   */
+  const drop = (run: Run, outcome: 'hedge_lost' | 'unreachable') => {
+    if (run.closed) return;
+    run.closed = true;
+    run.ctl.abort();
+    void run.reader?.cancel().catch(() => {});
+    run.release();
+    entry(run, outcome);
+  };
+  /** `run` ends the request: every other attempt still in flight is dropped. */
+  const end = (run: Run, others: 'hedge_lost' | 'unreachable' = 'hedge_lost') => {
+    ended = true;
+    for (const o of inFlight.keys()) if (o !== run) drop(o, others);
+  };
+
+  // One step's attempt. Returns the caller's response when this attempt ends
+  // the request, null when it failed over or was dropped. Every await is
+  // followed by a `closed` check: a dropped attempt does nothing more.
+  const attempt = async (run: Run): Promise<Response | null> => {
+    const { req } = run;
+    const fail = (outcome: AttemptOutcome, status?: number): Attempt => {
       // A request error (400/413/422) is the caller's: the upstream answered.
-      if (outcome === 'status' && status && !FAILOVER_STATUS(status)) health(true);
-      else if (!signal.aborted) health(false, status ? `${outcome} ${status}` : outcome);
-      release();
-      trail.push({ upstream: req.upstream, outcome, ...(status ? { status } : {}), ms: Date.now() - ta });
+      if (outcome === 'status' && status && !FAILOVER_STATUS(status)) run.health(true);
+      else if (!signal.aborted) run.health(false, status ? `${outcome} ${status}` : outcome);
+      run.closed = true;
+      run.release();
+      Object.assign(phases, run.seen);
+      return entry(run, outcome, status);
+    };
+    const failOver = (a: Attempt, err: { status: number; body: string }) => {
+      if (run.i < lastFrom) return;
+      lastFrom = run.i; last = err; lastEntry = a;
     };
     let res: Response;
-    const lastStep = i === requests.length - 1;
-    const headerTimer = stream && !lastStep ? new AbortController() : null;
+    const headerTimer = stream && run.i < requests.length - 1 ? new AbortController() : null;
     const timer = headerTimer ? setTimeout(() => headerTimer.abort(), streamHeaderTimeoutMs()) : undefined;
+    // Exactly the sequential loop's signal unless this request may hedge.
+    const signals = [signal, ...(hedgeAfter ? [run.ctl.signal] : []), ...(headerTimer ? [headerTimer.signal] : [])];
     const tFetch = performance.now();
     try {
       res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body),
-        signal: headerTimer ? AbortSignal.any([signal, headerTimer.signal]) : signal });
-      phases.upstreamHeaders = round1(performance.now() - tFetch);
+        signal: signals.length > 1 ? AbortSignal.any(signals) : signal });
+      run.seen.upstreamHeaders = round1(performance.now() - tFetch);
       noteUpstreamUse(req.upstream);
     } catch (e) {
+      if (run.closed) return null;
       if (signal.aborted) {
         fail('unreachable');
+        end(run, 'unreachable');
         record('aborted', 499);
         return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
       }
       if (headerTimer?.signal.aborted) {
-        fail('header_timeout');
-        last = { status: 504, body: `no response headers in ${streamHeaderTimeoutMs()} ms` };
+        failOver(fail('header_timeout'), { status: 504, body: `no response headers in ${streamHeaderTimeoutMs()} ms` });
         console.warn(`[inference] ${model.id} upstream=${req.upstream} header timeout, failing over`);
-        continue;
+        return null;
       }
-      fail('unreachable');
-      last = { status: 502, body: `upstream unreachable: ${(e as Error)?.message ?? e}` };
-      console.warn(`[inference] ${model.id} upstream=${req.upstream} unreachable, failing over: ${last.body}`);
-      continue;
+      const err = { status: 502, body: `upstream unreachable: ${(e as Error)?.message ?? e}` };
+      failOver(fail('unreachable'), err);
+      console.warn(`[inference] ${model.id} upstream=${req.upstream} unreachable, failing over: ${err.body}`);
+      return null;
     } finally {
       clearTimeout(timer);
     }
+    if (run.closed) { void res.body?.cancel().catch(() => {}); return null; }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      fail('status', res.status);
+      if (run.closed) return null;
+      const a = fail('status', res.status);
       if (!FAILOVER_STATUS(res.status)) {
+        end(run);
         record('request_error', res.status);
         return new Response(errorBody(res.status, text, true), { status: res.status, headers: { 'content-type': 'application/json' } });
       }
-      last = { status: res.status, body: text };
+      failOver(a, { status: res.status, body: text });
       console.warn(`[inference] ${model.id} upstream=${req.upstream} status=${res.status}, failing over`);
-      continue;
+      return null;
     }
     const ct = res.headers.get('content-type') ?? '';
     if (stream && ct.includes('text/event-stream') && res.body) {
       const reader = res.body.getReader() as unknown as Reader;
+      run.reader = reader;
       const tPeek = performance.now();
-      const peek = await peekFirstFrame(reader, signal);
-      phases.peek = round1(performance.now() - tPeek);
+      let peek: Awaited<ReturnType<typeof peekFirstFrame>>;
+      try {
+        peek = await peekFirstFrame(reader, hedgeAfter ? AbortSignal.any([signal, run.ctl.signal]) : signal);
+      } catch (e) {
+        // A dropped attempt's read is aborted under it. Any other read error
+        // propagates exactly as it always has.
+        if (run.closed) return null;
+        throw e;
+      }
+      run.seen.peek = round1(performance.now() - tPeek);
+      if (run.closed) { void peek.pending?.catch(() => {}); return null; }
       if (peek.error) {
         await reader.cancel().catch(() => {});
-        fail('error_frame', peek.error.status);
-        last = peek.error;
+        if (run.closed) return null;
+        failOver(fail('error_frame', peek.error.status), peek.error);
         console.warn(`[inference] ${model.id} upstream=${req.upstream} error frame ${peek.error.status}, failing over`);
-        continue;
+        return null;
       }
+      // The first non-error first frame wins: the other attempt is dropped,
+      // and only this one is relayed and metered.
+      end(run);
       const ttftMs = Date.now() - t0;
-      health(true);
+      run.health(true);
+      run.closed = true;
+      Object.assign(phases, run.seen);
       phases.ttft = round1(performance.now() - reqStart);
       logPhases(model.id, req.upstream, phases);
-      trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
+      entry(run, 'served');
       const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req, responseId, promptChars(body),
-        (s, how) => { release(); served(req, s, attempts, ttftMs, how); });
+        (s, how) => { run.release(); served(req, s, attempts, ttftMs, how); });
       return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
     }
     const text = await res.text().catch(() => '');
+    if (run.closed) return null;
     let j: any;
     try { j = JSON.parse(text); } catch {
-      fail('bad_body');
-      last = { status: 502, body: text };
-      continue;
+      failOver(fail('bad_body'), { status: 502, body: text });
+      return null;
     }
     if (j?.error && !j?.choices) {
       const status = Number(j.error.code) >= 400 ? Number(j.error.code) : 502;
-      fail('status', status);
-      last = { status, body: text };
-      continue;
+      failOver(fail('status', status), { status, body: text });
+      return null;
     }
-    health(true);
-    release();
+    end(run);
+    run.health(true);
+    run.closed = true;
+    run.release();
+    Object.assign(phases, run.seen);
     phases.ttft = round1(performance.now() - reqStart);
     logPhases(model.id, req.upstream, phases);
-    trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
+    entry(run, 'served');
     const s = rewriteObject(j, model, req, responseId)
       ?? estimatedSettle(model, req, promptChars(body),
         (Array.isArray(j?.choices) ? j.choices : []).reduce((n: number, c: any) => n + outputChars(c?.message), 0));
     served(req, s, attempts, Date.now() - t0);
     return c.json(j, 200);
+  };
+
+  /**
+   * Starts the next step that can take the request now. Full and open steps
+   * are recorded and passed over exactly as the sequential loop does. An
+   * attempt started while another is in flight is a hedge.
+   */
+  const launch = (): Run | null => {
+    while (next < requests.length) {
+      const i = next++;
+      const req = requests[i]!;
+      // Own GPUs are capacity-limited: a full box is skipped (spill to the next step).
+      const slot = acquireSlot(req.upstream, req.capacity);
+      if (!slot) { trail.push({ upstream: req.upstream, outcome: 'full', ms: 0 }); continue; }
+      if (breakersOn && !breakerAllows(req.upstream, model.id)) {
+        slot();
+        trail.push({ upstream: req.upstream, outcome: 'skipped_open', ms: 0 });
+        continue;
+      }
+      let settled = false;
+      attempts += 1;
+      const run: Run = {
+        i, req, hedge: [...inFlight.keys()].some((r) => !r.closed), ta: Date.now(), ctl: new AbortController(), reader: null, seen: {}, closed: false,
+        release: () => { slot(); if (!settled) { settled = true; breakerRelease(req.upstream, model.id); } },
+        health: (ok, reason) => { settled = true; breakerRecord(req.upstream, model.id, ok, reason); },
+      };
+      if (run.hedge) phases.hedged = true;
+      inFlight.set(run, attempt(run));
+      return run;
+    }
+    return null;
+  };
+
+  // The chain. Hedge off: one attempt at a time, the next step after each
+  // failure — the sequential loop. Hedge on: an attempt alone in flight that
+  // has no first frame `hedgeAfter` ms after it started gets the next step
+  // started beside it; a failure starts the next step beside whatever is
+  // still in flight; the first attempt to end the request wins.
+  try {
+    launch();
+    while (inFlight.size) {
+      const solo = hedgeAfter && !ended && inFlight.size === 1 && next < requests.length ? [...inFlight.keys()][0]! : null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const due = solo ? [new Promise<'hedge'>((r) => { timer = setTimeout(() => r('hedge'), solo.ta + hedgeAfter - Date.now()); })] : [];
+      const settled = await Promise.race([
+        ...[...inFlight].map(([run, result]) => result.then((res) => ({ run, res }))),
+        ...due,
+      ]);
+      clearTimeout(timer);
+      if (settled === 'hedge') {
+        if (ended) continue;
+        const hedge = launch();
+        if (hedge && solo) {
+          console.log(`[inference] ${model.id} hedge: started ${hedge.req.upstream} after ${Date.now() - solo.ta} ms `
+            + `(no first frame from ${solo.req.upstream})`);
+        }
+        continue;
+      }
+      inFlight.delete(settled.run);
+      if (settled.res) return settled.res;
+      if (!ended) launch();
+    }
+  } finally {
+    // Attempts left here were dropped by the one that ended the request, or
+    // one threw: none may keep its slot or its breaker probe.
+    for (const run of inFlight.keys()) drop(run, 'hedge_lost');
   }
   // 401/402/403/404 from an upstream are Platinum's own credential or balance
   // problems, never the caller's: they surface as 503.
   const status = last.status === 429 ? 429 : last.status >= 500 ? last.status : 503;
-  record('failed', status);
+  // Hedged attempts can fail out of chain order: classify the failure the
+  // caller's status came from, not the last trail entry.
+  record('failed', status, phases.hedged && lastEntry ? { errorClass: errorClassOf([lastEntry], 'failed') } : {});
   return new Response(errorBody(status, last.body), { status, headers: { 'content-type': 'application/json' } });
 }
 
@@ -782,7 +927,8 @@ function logPhases(model: string, upstream: string, p: Phases): void {
   // The proxy's own share of time-to-first-token: everything but the upstream.
   const own = (p.middleware ?? 0) + (p.parse ?? 0) + (p.gate ?? 0) + (p.prep ?? 0);
   console.log(`[inference-timing] model=${model} upstream=${upstream} own=${round1(own)} mw=${p.middleware} parse=${p.parse} `
-    + `gate=${p.gate} prep=${p.prep} headers=${p.upstreamHeaders} peek=${p.peek ?? '-'} ttft=${p.ttft}`);
+    + `gate=${p.gate} prep=${p.prep} headers=${p.upstreamHeaders} peek=${p.peek ?? '-'} ttft=${p.ttft}`
+    + (p.hedged ? ' hedged=true' : ''));
 }
 
 // The GPU box's own model list, cached per process. It is the same for every

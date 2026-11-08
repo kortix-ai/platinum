@@ -5131,7 +5131,9 @@ export const inferenceRequests = pgTable('inference_requests', {
   // The upstream that served it ('morph' | 'zen' | 'openrouter' | 'self:<name>'); null when none did.
   upstream: text('upstream'),
   attempts: integer('attempts').notNull(),
-  // [{ upstream, outcome, status?, ms }] in order.
+  // [{ upstream, outcome, status?, ms, hedge? }] in the order the attempts
+  // ended. outcome 'hedge_lost': aborted because another attempt won;
+  // hedge: true: started beside another attempt (PT_INFERENCE_HEDGE_MS).
   trail: jsonb('trail').notNull(),
   ttftMs: integer('ttft_ms'),
   totalMs: integer('total_ms'),
@@ -5148,7 +5150,8 @@ export const inferenceRequests = pgTable('inference_requests', {
   sessionHash: text('session_hash'),
   errorClass: text('error_class'),
   // Hot-path timings in ms from arrival: { middleware, parse, gate, prep,
-  // upstreamHeaders, peek, ttft } (api/inference.ts Phases). Internal only.
+  // upstreamHeaders, peek, ttft }, and hedged: true when a hedge attempt
+  // started (api/inference.ts Phases). Internal only.
   phases: jsonb('phases'),
 }, (t) => ({
   tsIdx: index('inference_requests_ts_idx').on(t.ts),

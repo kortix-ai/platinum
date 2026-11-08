@@ -39,6 +39,9 @@ the next upstream on:
 - a streamed request with no response headers in 30 s
   (`PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS`), on every step but the last.
 
+With `PT_INFERENCE_HEDGE_MS` set, a streamed request also starts the next step
+beside a slow one instead of waiting for it to fail (see Hedging below).
+
 Other 4xx (400 `context_length_exceeded`, 413, 422) return to the caller at
 once. When every upstream fails, the caller gets the last status with
 `{error:{message,type,code}}`. A step without its key is skipped; a model with
@@ -67,6 +70,49 @@ One breaker per (upstream, model), in each control-plane process.
 - State and the last 50 transitions: `/admin` → inference (`breakers` in
   `/internal/admin/inference.json`), per node.
 
+### Hedging (`PT_INFERENCE_HEDGE_MS`)
+
+Off by default: unset, `0` or not an integer means the chain is tried strictly
+in sequence. With `PT_INFERENCE_HEDGE_MS=<ms>`, a **streamed** request whose
+chain has at least two usable steps hedges (`routeModel` in
+`apps/api/src/api/inference.ts`):
+
+1. Step 1 starts alone.
+2. When it has no non-error first `data:` frame `<ms>` after it started, the
+   next step that can run now (free slot, breaker allows it) starts beside it.
+   Full and open steps are passed over and recorded (`full`, `skipped_open`)
+   as the sequential loop does. One log line per hedge:
+   `[inference] <model> hedge: started <upstream> after <ms> ms (no first frame from <upstream>)`.
+3. The first attempt with a non-error first frame wins. It is relayed and
+   metered exactly as a sequential request; only the winner is billed.
+4. Every other attempt in flight is aborted (fetch and stream), frees its slot
+   and records no breaker outcome: a hedge loser is not a fault. Its trail
+   outcome is `hedge_lost`.
+5. An attempt that fails (failover status, network error, error frame, header
+   timeout) records its breaker failure as before, and the next step starts
+   beside the attempt still running. At most two attempts run at once.
+6. A request error (400/413/422) from any attempt ends the request at once, as
+   before. A client abort aborts every attempt; while the attempts wait for
+   headers the caller gets 499, as before.
+7. When every attempt fails, the caller gets the error of the latest step in
+   chain order: the same status and body as the sequential chain, whatever
+   order the attempts failed in.
+
+Unchanged per attempt: the header timeout (every step but the last) and the
+10 s first-frame read. Non-streamed requests and one-step chains never hedge.
+
+Cost: an aborted loser can still be billed by its upstream for the prompt it
+already read. Platinum charges the caller once, at the model price, and
+`upstream_cost_micros` covers the winner only. Compare the `hedged` count with
+the margin before lowering the value.
+
+Choosing the value (prod, `deepseek-v4.1-flash`, 6 h to 2026-11-03): Morph's
+`upstreamHeaders` p50 was 4.0 s and p90 14.6 s, and 529 requests waited the
+full 30 s header timeout. Zen's p50 was 1.1 s and p90 2.6 s. The first frame
+comes after the headers, so a value at Morph's p90 hedges at least a tenth of
+the streamed DeepSeek requests, and a value at its p50 at least half. A hedge
+that Zen wins has its headers about 1–3 s after it starts.
+
 ## Hot path and latency
 
 Every named-model request records where its time to first token goes
@@ -82,6 +128,7 @@ Every named-model request records where its time to first token goes
 | `upstreamHeaders` | the upstream's time to response headers (its TTFT plus the network from fr-par) |
 | `peek` | reading the first SSE frame (error frames fail over) |
 | `ttft` | arrival to the caller's first byte |
+| `hedged` | `true` when a hedge attempt started; `upstreamHeaders` and `peek` are then the winner's, and `ttft` includes the wait before the winner started |
 
 Measured on dev 2026-10-22: the proxy's own phases (middleware + parse + gate
 + prep) are ~2.5 ms p50; everything else is the upstream and the network.
@@ -187,7 +234,9 @@ Serve the model behind an OpenAI-compatible endpoint (vLLM or SGLang), then set
 `inference_requests` (regional, 90 days) has one row per named-model request:
 org, user, API key, model, stream, status (`served` / `request_error` /
 `failed` / `aborted` / `unavailable`), HTTP status, the serving upstream, the
-attempt trail (`[{upstream, outcome, status, ms}]`), time to first token, total
+attempt trail (`[{upstream, outcome, status, ms, hedge}]`, in the order the
+attempts ended; `hedge: true` marks an attempt started beside another, outcome
+`hedge_lost` one aborted because another won), time to first token, total
 time, input / cached / output tokens, whether the tokens were estimated,
 Platinum's charge, the upstream's cost, region, a session hash and an error
 class. No prompt or response content. It is written off the response path and
@@ -199,6 +248,9 @@ for 1h / 24h / 7d / 30d:
 - revenue, upstream cost and margin (all orgs), and the P&L's inference line
   (external orgs, the same figures `/admin` → finance shows);
 - requests, error rate, failover rate, tokens, time to first token;
+- hedges (`totals.hedged`: requests that started a hedge attempt;
+  `totals.hedge_won`: those the hedge attempt served). A hedged request has
+  two or more attempts, so it also counts in the failover rate;
 - requests per upstream over time;
 - per upstream: share, tokens, revenue, cost, margin, latency p50 / p95;
 - per model: requests, failures, failovers, tokens, revenue, margin, latency;

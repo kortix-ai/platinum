@@ -57,6 +57,8 @@ export async function inferenceMetrics(hours: number) {
            count(*) FILTER (WHERE status = 'request_error')::int AS request_errors,
            count(*) FILTER (WHERE status = 'aborted')::int AS aborted,
            count(*) FILTER (WHERE status = 'served' AND attempts > 1)::int AS failed_over,
+           count(*) FILTER (WHERE phases->>'hedged' = 'true')::int AS hedged,
+           count(*) FILTER (WHERE status = 'served' AND trail @> '[{"outcome": "served", "hedge": true}]'::jsonb)::int AS hedge_won,
            COALESCE(sum(input_tokens), 0)::float8 AS input_tokens,
            COALESCE(sum(cached_input_tokens), 0)::float8 AS cached_input_tokens,
            COALESCE(sum(output_tokens), 0)::float8 AS output_tokens,
@@ -156,6 +158,8 @@ export async function inferenceMetrics(hours: number) {
     totals: {
       requests: num(t.requests), served: num(t.served), failed: num(t.failed), request_errors: num(t.request_errors),
       aborted: num(t.aborted), failed_over: num(t.failed_over),
+      // Requests that started a hedge attempt, and those the hedge served (PT_INFERENCE_HEDGE_MS).
+      hedged: num(t.hedged), hedge_won: num(t.hedge_won),
       error_rate: num(t.requests) ? num(t.failed) / num(t.requests) : 0,
       failover_rate: num(t.served) ? num(t.failed_over) / num(t.served) : 0,
       input_tokens: num(t.input_tokens), cached_input_tokens: num(t.cached_input_tokens), output_tokens: num(t.output_tokens),
