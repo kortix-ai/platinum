@@ -59,7 +59,7 @@ describe('ShaBloom', () => {
     expect(f.bytes / n).toBe(1.25);
     // Prod 2026-11-06: 44 M rows across orgs fit FILTER_MAX_BYTES at full precision, with room for ~80 M.
     expect(Math.floor((FILTER_MAX_BYTES * 8) / FILTER_BITS_PER_ENTRY)).toBeGreaterThan(80_000_000);
-  });
+  }, 60_000); // 1.2 M sha256s: 6.3 s on a loaded CI runner (Dev host roll 42467554656) against bun's 5 s default
 
   test('grown a layer at a time from its smallest size, or filled past its size, it still never answers no for a sha it was given', () => {
     const grown = ShaBloom.sized(FILTER_MIN_CAP);

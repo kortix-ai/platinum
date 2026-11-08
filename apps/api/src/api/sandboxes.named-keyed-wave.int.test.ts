@@ -123,7 +123,11 @@ dbTest('name and host facts execute while transaction key reply is held', async 
   const name = next(); let done = false;
   const pending = Promise.resolve(create(name, name)).then((r) => { done = true; return r; });
   try {
-    await bounded(entered.promise); await Bun.sleep(40);
+    await bounded(entered.promise);
+    // Until both facts have run, bounded: a fixed 40 ms read false on a loaded CI runner (Dev host roll
+    // 42467554656). What matters holds either way: they ran while the key reply was held (the hook
+    // asserts keySeen), and the create cannot finish until it is released (done stays false).
+    for (const until = Date.now() + 5_000; !(nameSeen && hostSeen) && Date.now() < until;) await Bun.sleep(10);
     expect(nameSeen).toBe(true); expect(hostSeen).toBe(true); expect(done).toBe(false);
     release.resolve(); const r = await pending; expect(r.status, await r.clone().text()).toBe(201);
   } finally { release.resolve(); await pending; wrap.mockRestore(); }

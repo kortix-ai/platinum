@@ -73,7 +73,13 @@ export function warmCapFor(v: string | undefined): number {
 // after. Sent before the socket serves anyone, one primer opens the window, and
 // tcp_slow_start_after_idle=0 keeps it open. It goes upstream only (the reply is
 // one CommandComplete), so it adds no database egress.
-export const WARM_PAD_DEFAULT = 192 * 1024;
+// OFF by default. The primer rides the warm-up, and the query that opened the socket waits for the
+// warm-up, so every new socket's first query also pays the primer's own slow start: ~10.6 sockets a
+// minute on prod's request pool (no pool floor), each +~40 ms, against ~130 ms saved on about one
+// large-env Kortix create a minute (review of #3073, 2026-11-08). Turn it on with a measured window:
+// [db.warm] ms and the large-env create read, pad 0 vs 196608.
+export const WARM_PAD_DEFAULT = 0;
+export const WARM_PAD_SUGGESTED = 192 * 1024;
 export const WARM_PAD_MAX = 1024 * 1024;
 
 export function warmPadFor(v: string | undefined): number {

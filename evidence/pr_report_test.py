@@ -95,7 +95,9 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(md.startswith(pr_report.MARKER))
         self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS", md)
         self.assertIn("> A socket reset answers 503; 2 prod 500s in 24 h.", md)
-        self.assertIn("| ✅ 20 pass · 0 fail · 2 skip | ✅ 1 metric · 1 test fails without the change | ✅ PASS · 213/214 dynamic · latency 1/1 steady |", md)
+        for row in ("| CI | ✅ 20 pass · 0 fail · 2 skip |", "| Evidence | ✅ 1 metric · 1 test fails without the change |",
+                    "| Pre-prod gate | ✅ PASS · 213/214 dynamic · latency 1/1 steady |"):
+            self.assertIn(row, md.split("<details>")[0])   # one table, one row per stage, on the screen
         visible = md.split("<details>")[0]
         self.assertLessEqual(len([l for l in visible.splitlines() if l and not l.startswith(("%%", "  ", "x", "```"))]), 12)
         self.assertIn("without the change, 500 instead of 503", md)   # folded, still there
@@ -361,6 +363,20 @@ GATE_METRICS = {"verdict": "PASS",
                 "latency": [{"key": "client.start", "candidate": 112, "reference": 115, "state": "steady"}]}
 
 
+class ConciseTests(unittest.TestCase):
+    """The screen a reviewer reads: the verdict, the claim, one table of stages and one chart. Every
+    other chart, the evidence and the CI jobs fold."""
+
+    def test_one_table_and_one_chart_on_the_screen(self):
+        g = pr_report.gate_eval(GATE_METRICS)
+        md = pr_report.render(PR, RUN, [job("api-int"), job("api-unit")], [("evidence/x.json", DOC, [])], generated="g", release_gates=[g])
+        screen = md.split("<details>")[0]
+        self.assertEqual(screen.count("```mermaid"), 1, screen)
+        self.assertEqual(screen.count("| Stage | Result |"), 1)
+        self.assertIn("<summary><b>More charts</b>", md)
+        self.assertLessEqual(len([l for l in screen.splitlines() if l.strip() and not l.startswith(("%%", "  ", "xychart", "```"))]), 14, screen)
+
+
 class ReleaseGateTests(unittest.TestCase):
     """A PR whose own head was not gated shows the dynamic tests of the release gate that carried it."""
 
@@ -386,14 +402,14 @@ class ReleaseGateTests(unittest.TestCase):
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(ok)])
         self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
         self.assertIn("dynamic test PASS", md.splitlines()[1])
-        self.assertIn("| `startkind.resume.remote_decode` | ✅ PASS | resume_decode_ttfc 2,501.6 · fetch_decode_ms 3.4", md)
+        self.assertIn("| Dynamic test | ✅ PASS `startkind.resume.remote_decode` · resume_decode_ttfc 2,501.6 · fetch_decode_ms 3.4", md)
         for row, word in ((dict(ok, status="fail"), "❌ FAIL"), (dict(ok, status="skip"), "❌ SKIPPED"), (None, "❌ NOT RUN")):
             md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(row)])
             self.assertTrue(md.splitlines()[1].startswith("## ❌"), (word, md.splitlines()[1]))
             self.assertIn(word, md)
         # Before any gate carried it, the test is listed as waiting, not as a pass.
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
-        self.assertIn("⏳ no gate yet", md)
+        self.assertIn("⏳ runs at the release gate", md)
 
     def test_the_panel_draws_the_prs_dynamic_tests_from_the_release_gate(self):
         # The panel image of the PR's own dynamic tests: each check's timings (median ms) as the
@@ -421,7 +437,7 @@ class ReleaseGateTests(unittest.TestCase):
     def test_a_feature_without_a_dynamic_test_says_so(self):
         doc = {k: v for k, v in DOC.items() if k != "eval"}
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
-        self.assertIn("**No dynamic test**", md)
+        self.assertIn("| Dynamic test | ❌ none named", md)
 
     def test_without_one_the_report_still_says_no_gate_run(self):
         doc = {k: v for k, v in DOC.items() if k != "eval"}

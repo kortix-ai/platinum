@@ -607,22 +607,23 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
                      + (f"{len(lv['new'])} new fail: {', '.join('`' + c + '`' for c in lv['new'][:3])}" if lv["new"] else "0 new fail")
                      + (f" · {lv['known']} known" if lv["known"] else "") + f" · {_n(lv['skip'])} skip"
                      + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
-        L += [f"| CI | Evidence | Pre-prod gate | Live {lv['target']} |", "|---|---|---|---|",
-              f"| {ci_cell} | {ev_cell} | {gate_cell} | {live_cell} |", ""]
-    else:
-        L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
+    # One table, one row per stage: what a reviewer reads to know whether this ships.
+    L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |", f"| Evidence | {ev_cell} |"]
     # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
     if dyn:
-        icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ no gate yet"}
-        L += ["| Dynamic test (this PR) | Release gate | Measured on the lane |", "|---|---|---|"]
-        L += [f"| `{_cell(c, 70)}` | {icon_of.get(st, st)} | {_cell(m, 120) or '—'} |" for c, st, m in dyn] + [""]
+        icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ runs at the release gate"}
+        L += [f"| Dynamic test | {icon_of.get(st, st)} `{_cell(c, 70)}`" + (f" · {_cell(m, 120)}" if m else "") + " |" for c, st, m in dyn]
     elif feature:
-        L += ["**No dynamic test**: a feature names its verify/giga check in its evidence, and the release gate must pass it.", ""]
-    # The panel.
+        L += ["| Dynamic test | ❌ none named: a feature names its verify/giga check in its evidence, and the release gate must pass it |"]
+    L += [f"| Pre-prod gate | {gate_cell} |"] + ([f"| Live {live['target']} | {live_cell} |"] if live else []) + [""]
+    # Problems stay visible; everything else folds.
+    for p, d, probs in docs:
+        if probs:
+            L += [f"**Evidence problems** (`python3 evidence/check.py --pr {pr['number']} --git`):", ""] + [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    # One chart on the screen, the one that says the most: the feature's effect, else its dynamic test
+    # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
-    charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
-                    [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
-    charts += [effect_chart(d) for _, d, _ in docs]
+    charts = [effect_chart(d) for _, d, _ in docs]
     charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))
@@ -634,11 +635,13 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
         charts.append(chart(f"Live {live['target']} dynamic tests ({_n(live['pass'])} pass, {len(live['new'])} new fail)",
                             ["pass", "known fail", "new fail", "skip"],
                             [live["pass"], live["known"], len(live["new"]), live["skip"]], y="checks"))
-    L += [x for c in charts if c for x in (c, "")]
-    # Problems stay visible; everything else folds.
-    for p, d, probs in docs:
-        if probs:
-            L += [f"**Evidence problems** (`python3 evidence/check.py --pr {pr['number']} --git`):", ""] + [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    charts.append(chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
+                        [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests"))
+    charts = [c for c in charts if c]
+    if charts:
+        L += [charts[0], ""]
+    if charts[1:]:
+        L += [f"<details><summary><b>More charts</b> ({len(charts) - 1})</summary>", ""] + [x for c in charts[1:] for x in (c, "")] + ["</details>", ""]
     for p, d, _ in docs:
         D = []
         ms = [m for m in d.get("metrics") or [] if isinstance(m, dict)]
