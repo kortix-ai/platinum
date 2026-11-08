@@ -3231,11 +3231,14 @@ function fileOpRetryable(c: any, op: string, path: string, e: unknown): Response
   const down = op === 'write' ? (isConnectionRefused(e) ? guestUnreachableResponse(e) : null) : guestUnreachableResponse(e);
   const m: GuestFileErrorResponse | null = down
     ?? (/^volume_(?:busy|detached):/.test(String(msg)) ? guestFileErrorResponse(op, path, String(msg)) : null);
-  return m ? retryableFileAnswer(c, m) : null;
+  return m ? fileErrorAnswer(c, m) : null;
 }
 
-function retryableFileAnswer(c: any, m: GuestFileErrorResponse): Response {
+// A mapped file-op failure. Its retry verdict also rides as Should-Retry, so a
+// client can decide without parsing the body.
+function fileErrorAnswer(c: any, m: GuestFileErrorResponse): Response {
   if (m.body.retry_after) c.header('Retry-After', String(m.body.retry_after));
+  if (typeof m.body.retryable === 'boolean') c.header('Should-Retry', String(m.body.retryable));
   return c.json(m.body, m.status);
 }
 
@@ -7101,7 +7104,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (!r.ok) {
       const mapped = guestDeleteErrorResponse(path, r.error);
-      return mapped.body.retryable ? retryableFileAnswer(c, mapped) : c.json(mapped.body, mapped.status);
+      return fileErrorAnswer(c, mapped);
     }
     return c.json({ ok: true });
   })
@@ -7323,8 +7326,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (!r.ok) {
       const mapped = guestFileErrorResponse('mkdir', path, r.error);
-      if (mapped?.body.retryable) return retryableFileAnswer(c, mapped);
-      return mapped ? c.json(mapped.body, mapped.status) : c.json({ error: r.error }, 500);
+      return mapped ? fileErrorAnswer(c, mapped) : c.json({ error: r.error }, 500);
     }
     return c.json({ ok: true });
   })

@@ -26,7 +26,7 @@ export function guestFileErrorResponse(op: string, path: string, error: string |
   // The request waited for a pulled volume, and the volume was detached
   // instead of mounted again: the path no longer means what the caller meant.
   if (/^volume_detached:/.test(msg)) {
-    return { status: 409, body: { error: msg.replace(/^volume_detached:\s*/, ''), code: 'volume_detached' } };
+    return { status: 409, body: { error: msg.replace(/^volume_detached:\s*/, ''), code: 'volume_detached', retryable: false } };
   }
   if (/not a directory/i.test(msg)) {
     return { status: 409, body: { error: `cannot ${op} ${path}: a component of the path is a regular file, not a directory`, code: 'not_a_directory' } };

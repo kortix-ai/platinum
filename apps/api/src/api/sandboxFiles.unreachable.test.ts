@@ -68,6 +68,7 @@ test('a host agent that does not answer is a retryable 503, never a 404', async 
     expect(body.code).toBe('unavailable');
     expect(body.retryable).toBe(true);
     expect(res.headers.get('retry-after')).toBe('2');
+    expect(res.headers.get('should-retry')).toBe('true');
   }
 });
 
@@ -90,6 +91,7 @@ test('a path under a volume a pull has unmounted is 409 volume_busy', async () =
     const body = await res.json() as any;
     expect(body.code).toBe('volume_busy');
     expect(body.retryable).toBe(true);
+    expect(res.headers.get('should-retry')).toBe('true');
   }
 });
 
@@ -100,7 +102,8 @@ test('a volume detached while the request waited for it is 409 volume_detached, 
     expect([method, url, res.status]).toEqual([method, url, 409]);
     const body = await res.json() as any;
     expect(body.code).toBe('volume_detached');
-    expect(body.retryable).toBeUndefined();
+    expect(body.retryable).toBe(false);
+    expect(res.headers.get('should-retry')).toBe('false');
   }
 });
 
