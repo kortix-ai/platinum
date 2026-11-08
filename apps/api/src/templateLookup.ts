@@ -30,7 +30,25 @@ const TPL_CACHE_TTL_MS = 5000;
  */
 const { buildLogs: _omitBuildLogs, buildSpec: _omitBuildSpec, ...TEMPLATE_LOOKUP_COLUMNS } = getTableColumns(templates);
 
+// Only an uncached read's exact row can replace a second caps read. Do not
+// serialize this evidence or put it in tplCache: ordinary cache hits are never
+// fresh observations, even if a different request just refreshed that cache.
+const freshRows = new WeakMap<object, number>();
+export const TEMPLATE_OBSERVATION_REUSE_MS = 250;
+export function hasFreshTemplateObservation(row: unknown): boolean {
+  if (!row || typeof row !== 'object') return false;
+  const asked = freshRows.get(row);
+  return asked !== undefined && performance.now() - asked < TEMPLATE_OBSERVATION_REUSE_MS;
+}
+
 export async function lookupTemplate(key: string, auth: AuthCtx) {
+  return lookupTemplateRow(key, auth, false);
+}
+export async function lookupFreshTemplate(key: string, auth: AuthCtx) {
+  return lookupTemplateRow(key, auth, true);
+}
+async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean) {
+  const asked = performance.now();
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
   // LOWER both sides.
@@ -42,7 +60,7 @@ export async function lookupTemplate(key: string, auth: AuthCtx) {
   const scopeKey = crossOrg ? '*' : auth.orgId;
   const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
-  if (hit && hit.expires > Date.now()) return hit.row;
+  if (!freshCaps && hit && hit.expires > Date.now()) return hit.row;
   // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
   // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
   // different org's same-named row — names are per-org unique, so ordering by
@@ -90,7 +108,11 @@ export async function lookupTemplate(key: string, auth: AuthCtx) {
       row = sibling;
     }
   }
-  tplCache.set(cacheKey, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
+  if (freshCaps) {
+    if (row) freshRows.set(row, asked);
+  } else {
+    tplCache.set(cacheKey, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
+  }
   return row;
 }
 
