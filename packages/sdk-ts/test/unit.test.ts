@@ -170,7 +170,8 @@ describe('error mapping', () => {
   }
 
   test('429 carries retry-after seconds', async () => {
-    const { dn } = client(() => json(429, { error: 'slow', code: 'rate_limited' }, { 'retry-after': '17' }));
+    const m = mockFetch(() => json(429, { error: 'slow', code: 'rate_limited' }, { 'retry-after': '17' }));
+    const dn = new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch, retries: 0 });
     let err: unknown;
     try { await dn.me(); } catch (e) { err = e; }
     expect((err as RateLimitError).retryAfterSeconds).toBe(17);

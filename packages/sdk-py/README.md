@@ -85,14 +85,14 @@ except NotFoundError:            # sandbox gone
     ...
 except ConflictError as e:       # e.g. e.code == "sandbox_not_running"
     ...
-except RateLimitError as e:      # back off e.retry_after_seconds — the SDK never retries
+except RateLimitError as e:      # still limited after the client's retries: back off e.retry_after_seconds
     ...
 ```
 
 Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `ForbiddenError` (403)
 · `NotFoundError` (404) · `ConflictError` (409) · `RateLimitError` (429) · `ServerError`
 (5xx) · `PlatinumTimeoutError` / `PlatinumConnectionError` (client-side, `status == 0`).
-**No automatic retries, ever** — a 429 or a failed create is surfaced, never silently retried.
+**Retries:** a request the server refused before doing any work (429, 503, or an answer marked retryable) is retried up to `retries` times (default 3, `0` disables) with exponential backoff, within the request's timeout. 502/504 and dropped connections are retried only for GET, HEAD, OPTIONS and DELETE; a streamed body is sent once.
 
 ## Surface (at parity with the TypeScript SDK)
 
