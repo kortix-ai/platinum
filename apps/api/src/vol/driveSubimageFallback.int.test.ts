@@ -57,7 +57,7 @@ async function volume(syncMode: 'drive' | 'git', images: Array<[number, string]>
   const c1 = newCommitId(), c2 = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 2, ${syncMode})`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 2, ${syncMode})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${c1}, ${volId}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true, now() - make_interval(secs => ${oldAgeS})),
                   (${c2}, ${volId}, ${orgId}, 2, true, 'merge', 'system', ${sha('2')}, ${sha('d')}, 1073741824, true, now())`;

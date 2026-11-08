@@ -25,7 +25,7 @@ async function oneMountVol(mountPath: string) {
   const vol = newVolumeId(), head = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode, mount_path)
-           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive', ${mountPath === '/' ? '/' : null})`;
+           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 1, 'drive', ${mountPath === '/' ? '/' : null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${vol}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;

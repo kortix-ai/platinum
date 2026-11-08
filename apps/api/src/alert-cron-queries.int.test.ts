@@ -745,7 +745,7 @@ async function volumeMount(f: { orgId: string; hostId: string }, sandboxId: stri
   await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
               gateway_host_id, vol_format, commit_seq, mount_path, attached_to)
             VALUES (${volumeId}, ${f.orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * 1024 ** 3}, ${'f'.repeat(64)},
-                    ${f.hostId}, 1, 1, ${path}, ${sandboxId})`;
+                    ${f.hostId}, 2, 1, ${path}, ${sandboxId})`;
   await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
             VALUES (${head}, ${volumeId}, ${f.orgId}, 1, true, 'init', 'system', ${sha('a')}, ${sha('b')}, ${10 * 1024 ** 3}, true)`;
   await pg!`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volumeId}`;

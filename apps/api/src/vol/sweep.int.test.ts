@@ -95,7 +95,7 @@ beforeAll(async () => {
   org = await makeOrg(pg);
   for (let v = 0; v < N; v++) {
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
-             VALUES (${volId(v)}, ${org}, ${`v${v}`}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD + v * 1000)})`;
+             VALUES (${volId(v)}, ${org}, ${`v${v}`}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, ${new Date(OLD + v * 1000)})`;
     for (let c = 0; c < 3; c++) await addCommit(v, c);
     store.set(ok('blocks', sha(`garbage-${v}`)), { body: new Uint8Array(100), mtime: OLD });
   }

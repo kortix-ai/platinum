@@ -77,7 +77,7 @@ beforeAll(async () => {
   [c1, c2, c3, side] = [newCommitId(), newCommitId(), newCommitId(), newCommitId()];
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 4)`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 4)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path)
            VALUES (${c1}, ${volId}, ${orgId}, 1, NULL,   true,  'init',   'system', ${sha('1')}, ${sha('a')}, 1073741824, true, ''),
                   (${c2}, ${volId}, ${orgId}, 2, ${c1}, true,  'fast', 'system', ${sha('2')}, ${sha('b')}, 1073741824, true, ''),

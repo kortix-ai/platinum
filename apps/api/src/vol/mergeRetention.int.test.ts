@@ -57,7 +57,7 @@ async function busyVolume(syncMode: 'git' | 'drive' = 'git') {
   vols.push(id);
   const now = Date.now();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 1, 120, ${syncMode})`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 2, 120, ${syncMode})`;
   const head: Array<{ id: string; at: number }> = [];
   for (let k = 119; k >= 0; k--) {
     const c = newCommitId();

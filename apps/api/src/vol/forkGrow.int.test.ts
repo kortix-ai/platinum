@@ -82,7 +82,7 @@ async function source(sizeBytes = 10 * GIB) {
   await putObject(s3, `${dir}image.json`, image);
   await putObject(s3, `${dir}index.bin`, index);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', ${sizeBytes / GIB}, ${sizeBytes}, ${'a'.repeat(64)}, 1, 1, 'git')`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', ${sizeBytes / GIB}, ${sizeBytes}, ${'a'.repeat(64)}, 2, 1, 'git')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, logical_bytes, file_count)
            VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${sha256(image)}, ${sha256(index)}, ${sizeBytes}, true, 5, 1)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;

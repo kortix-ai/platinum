@@ -47,7 +47,7 @@ dbTest('a merge is dispatched to a gateway the probe cannot dial while it still 
   const head = newCommitId(), side = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq)
-           VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1)`;
+           VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 1)`;
   for (const [id, onHead, base] of [[head, true, null], [side, false, head]] as const) {
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, image_sha, index_sha, size_bytes, s3_written)
              VALUES (${id}, ${volumeId}, ${orgId}, ${onHead ? 1 : null}, ${onHead}, ${onHead ? 'init' : 'side'}, ${base}, 'system',

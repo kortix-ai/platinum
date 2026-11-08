@@ -60,7 +60,7 @@ dbTest('append is idempotent, a race is contested, and a reader gets only the ot
   const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
   volumeId = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
-           VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+           VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 2, 'drive')`;
   const a = await mount();
   const b = await mount();
   const c = await mount();
@@ -249,7 +249,7 @@ dbTest('the fan-out wakes a read-only drive view only on a host that applies the
   if (!volumeId) {
     volumeId = newVolumeId();
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
-             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 2, 'drive')`;
   }
   templateId = await makeTemplate(pg);
   const live = async (readOnly: boolean, subPath = '') => {
@@ -293,7 +293,7 @@ dbTest('a sub_path writer appends volume-absolute paths, and an older reader get
   if (!volumeId) {
     volumeId = newVolumeId();
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
-             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 2, 'drive')`;
   }
   const child = newMountId();
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, generation, state)

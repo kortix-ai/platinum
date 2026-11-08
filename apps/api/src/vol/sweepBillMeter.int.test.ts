@@ -89,7 +89,7 @@ async function seed(name: string): Promise<Seeded> {
     blocks.forEach((b, i) => store.set(ok(org, 'blocks', b), new Uint8Array(100 + i)));
     const at = new Date(OLD + v * 1000);
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at, swept_at)
-             VALUES (${vol}, ${org}, ${'v' + v}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${at}, ${at})`;
+             VALUES (${vol}, ${org}, ${'v' + v}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, ${at}, ${at})`;
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
              VALUES (${commit}, ${vol}, ${org}, 1, true, 'fast', 'system', ${sha('i')}, ${sha('x')}, 1073741824, true, ${at})`;
     // A billed volume: the trigger opens its interval.

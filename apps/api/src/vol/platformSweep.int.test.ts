@@ -104,7 +104,7 @@ beforeAll(async () => {
   // An expired commit: the seed's image as the volume started.
   put(`${dir(C0)}image.json`, image([M('D1'), M('D2')])); put(`${dir(C0)}index.bin`, indexRoot(X('dead')));
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, mount_path, created_at)
-           VALUES (${VOL}, ${org}, 'root-test', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, '/', ${new Date(OLD)})`;
+           VALUES (${VOL}, ${org}, 'root-test', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, '/', ${new Date(OLD)})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at, expired_at)
            VALUES (${C0}, ${VOL}, ${org}, 1, true, 'init', 'system', ${sha('i0')}, ${sha('x0')}, 1073741824, true, ${new Date(OLD)}, now())`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)

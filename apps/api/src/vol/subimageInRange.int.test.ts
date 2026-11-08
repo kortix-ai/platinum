@@ -31,7 +31,7 @@ async function volume(n: number, opts: { images: number[]; offHead?: number[]; e
   const volId = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'f'.repeat(64)}, ${hostId}, 1, ${n}, 'drive')`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'f'.repeat(64)}, ${hostId}, 2, ${n}, 'drive')`;
   const ids = new Map<number, string>();
   for (let seq = 1; seq <= n; seq++) {
     const id = newCommitId();

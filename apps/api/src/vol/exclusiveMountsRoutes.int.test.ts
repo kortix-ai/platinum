@@ -63,7 +63,7 @@ async function volume(root: boolean, name?: string): Promise<{ id: string; name:
   const n = name ?? id.toLowerCase();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, mount_path, sync_mode)
-           VALUES (${id}, ${ORG}, ${n}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 1, 1,
+           VALUES (${id}, ${ORG}, ${n}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 2, 1,
              ${root ? '/' : null}, ${root ? 'git' : 'drive'})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;

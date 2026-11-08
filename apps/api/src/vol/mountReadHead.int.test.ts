@@ -34,7 +34,7 @@ async function fixture() {
   const v = newVolumeId(), b = newCommitId(), h = newCommitId(), m = newMountId();
   vols.push(v);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq)
-    VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'b'.repeat(64)}, ${host}, 1, 2)`;
+    VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'b'.repeat(64)}, ${host}, 2, 2)`;
   for (const [i, c] of [b, h].entries()) {
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, sub_path, image_sha, index_sha, size_bytes, s3_written)
       VALUES (${c}, ${v}, ${org}, ${i + 1}, true, ${i ? 'fast' : 'init'}, 'api_key', '', ${'1'.repeat(64)}, ${'2'.repeat(64)}, 1073741824, true)`;

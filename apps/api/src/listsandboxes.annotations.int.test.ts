@@ -39,7 +39,7 @@ beforeAll(async () => {
   ] as const) {
     const volume = newVolumeId(); volumes.push(volume);
     await pg`INSERT INTO volumes (id,org_id,name,type,driver,kind,state,size_gb,max_bytes,storage_config_fingerprint,gateway_host_id,vol_format,commit_seq,mount_path)
-      VALUES (${volume},${orgId},${volume.toLowerCase()},'vol','vold','volume','available',1,1073741824,${'e'.repeat(64)},${hostId},1,0,${path})`;
+      VALUES (${volume},${orgId},${volume.toLowerCase()},'vol','vold','volume','available',1,1073741824,${'e'.repeat(64)},${hostId},2,0,${path})`;
     await pg`INSERT INTO volume_mounts (id,volume_id,org_id,sandbox_id,host_id,mount_path,state,dirty_bytes,last_commit_at,exclusive,read_only,sub_path,unmounted_at,error)
       VALUES (${newMountId()},${volume},${orgId},${id},${hostId},${path},'mounted',123456789,'2026-11-01T01:02:03Z',${exclusive},${readOnly},${subPath},${historical ? new Date() : null},'tree_too_large: test')`;
   }

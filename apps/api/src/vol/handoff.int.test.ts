@@ -49,7 +49,7 @@ dbTest('a wait on a side commit ends when the mount shows the head that merged i
   const v = newVolumeId();
   vols.push(v);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq)
-           VALUES (${v}, ${orgId}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, 1)`;
+           VALUES (${v}, ${orgId}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, 1)`;
   const h1 = newCommitId(), side = newCommitId(), h2 = newCommitId(), h3 = newCommitId();
   await commit(v, h1, 1);
   await commit(v, side, null);

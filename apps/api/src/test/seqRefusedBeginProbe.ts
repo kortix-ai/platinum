@@ -58,7 +58,7 @@ const id = newVolumeId();
 const ra = newReplicaId();
 const rb = newReplicaId();
 await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
-         VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+         VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 2, 'drive')`;
 await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES
          (${ra}, ${id}, ${ORG}, ${hostA}, 1, 'open'), (${rb}, ${id}, ${ORG}, ${hostB}, 1, 'open')`;
 

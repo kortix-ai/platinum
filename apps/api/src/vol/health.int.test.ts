@@ -112,7 +112,7 @@ async function volume(opts: { gateway?: string | null; commits?: number } = {}):
   const gwHost = opts.gateway === undefined ? hostId : opts.gateway;
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, durable_seq)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${gwHost}, 1, ${n}, ${n})`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${gwHost}, 2, ${n}, ${n})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            SELECT 'vc_' || ${id.slice(4)} || lpad(g::text, 6, '0'), ${id}, ${orgId}, g, true,
                   CASE WHEN g = 1 THEN 'init' ELSE 'fast' END, 'system', ${sha('1')}, ${sha('e')}, 1073741824, true,

@@ -101,7 +101,7 @@ beforeAll(async () => {
   // A free-tier volume: 10 GiB, 9 GiB of it used.
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, logical_bytes, file_count, sync_mode)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * GIB}, ${FP}, ${hostId}, 1, 2, ${9 * GIB}, 3, 'drive')`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * GIB}, ${FP}, ${hostId}, 2, 2, ${9 * GIB}, 3, 'drive')`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path)
            VALUES (${c1}, ${volId}, ${orgId}, 1, NULL,  true, 'init', 'system', ${sha('1')}, ${sha('a')}, ${10 * GIB}, true, ''),
                   (${c2}, ${volId}, ${orgId}, 2, ${c1}, true, 'fast', 'system', ${sha('2')}, ${sha('b')}, ${10 * GIB}, true, '')`;

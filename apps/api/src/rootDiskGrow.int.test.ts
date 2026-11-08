@@ -65,7 +65,7 @@ async function rootMount(sandboxId: string): Promise<void> {
   vols.push(volumeId);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, mount_path, attached_to)
-           VALUES (${volumeId}, ${ORG}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 80, ${80 * GIB}, ${FP}, ${HOST}, 1, 1, '/', ${sandboxId})`;
+           VALUES (${volumeId}, ${ORG}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 80, ${80 * GIB}, ${FP}, ${HOST}, 2, 1, '/', ${sandboxId})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${volumeId}, ${ORG}, 1, true, 'init', 'system', ${sha('a')}, ${sha('b')}, ${80 * GIB}, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volumeId}`;

@@ -106,7 +106,7 @@ async function seed(tag: string): Promise<Seeded> {
     blocks.forEach((b, i) => { store.set(ok(org, 'blocks', b), new Uint8Array(100 + i)); live.push(b); });
     const at = new Date(OLD + v * 1000);
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
-             VALUES (${vol}, ${org}, ${'v' + v}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${at})`;
+             VALUES (${vol}, ${org}, ${'v' + v}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, ${at})`;
     if (v === 0) {
       // Expired history at the retained commit's own created_at: the root
       // read pages through all of it, ties included, to find the one kept.

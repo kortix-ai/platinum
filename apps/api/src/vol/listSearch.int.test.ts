@@ -21,7 +21,7 @@ dbTest('q finds a volume past the first pages by part of its name or the start o
            SELECT 'vol_' || lpad(upper(to_hex(g)), 26, '0'), ${org}, 'data-' || g, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1
              FROM generate_series(1, 250) g`;
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format)
-           VALUES ('vol_00000000000000000000000000', ${org}, 'Old_Archive', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1)`;
+           VALUES ('vol_00000000000000000000000000', ${org}, 'Old_Archive', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2)`;
 
   // The oldest id is on the last page of the full list.
   const first = await listVolumes(org, { limit: 100, includeTemporary: false });

@@ -126,7 +126,7 @@ dbTest('a replica\'s logapply that carried rows still records the cursor it reac
   const volumeId = newVolumeId();
   VOLS.push(volumeId);
   await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq)
-            VALUES (${volumeId}, ${ORG}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * 2 ** 30}, ${FP}, ${HOST}, 1, 1)`;
+            VALUES (${volumeId}, ${ORG}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * 2 ** 30}, ${FP}, ${HOST}, 2, 1)`;
   const head = newCommitId();
   await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
             VALUES (${head}, ${volumeId}, ${ORG}, 1, true, 'init', 'system', ${sha('a')}, ${sha('b')}, 1024, true)`;

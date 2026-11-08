@@ -416,7 +416,7 @@ describe('rows a RESTRICT reference holds', () => {
     await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
                 gateway_host_id, vol_format, commit_seq, mount_path)
               VALUES (${vol}, ${orgId}, ${vol}, 'shared', 'juicefs', 'volume', 'available', 1, 1073741824, ${'f'.repeat(64)},
-                ${hostId}, NULL, 1, '/')`;
+                ${hostId}, 2, 1, '/')`;
     await pg!`INSERT INTO volume_attachments (id, volume_id, sandbox_id, mount_path, driver)
               VALUES (${att}, ${vol}, ${held}, '/mnt/purge', 'juicefs')`;
     for (const id of [op, op2]) {

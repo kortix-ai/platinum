@@ -69,7 +69,7 @@ async function drive(): Promise<{ vol: string; c1: string; mount: string }> {
   vols.push(vol);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive')`;
+           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 1, 'drive')`;
   const c1 = await headAt(vol, 1);
   await image(vol, c1);
   const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });

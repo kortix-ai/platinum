@@ -37,7 +37,7 @@ async function mount(state = 'mounted', dirty = 0) {
   const b = newCommitId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, ${100 * GIB}, 1, 1)`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, ${100 * GIB}, 2, 1)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
              image_sha, index_sha, size_bytes, s3_written)
            VALUES (${b}, ${id}, ${orgId}, 1, true, 'init', null, 'system', null, '', ${sha('a')}, ${sha('e')}, ${100 * GIB}, true)`;

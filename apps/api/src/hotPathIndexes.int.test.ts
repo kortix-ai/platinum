@@ -116,7 +116,7 @@ beforeAll(async () => {
   const { newVolumeId } = await import('./vol/paths');
   volId = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, 1, 1)`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, 2, 1)`;
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, command_id, finished_at)
            SELECT ${jobPrefix} || g, ${volId}, 'vc_side_' || g, 'done', ${cmdPrefix} || 'merge_' || g, now()
              FROM generate_series(1, 4000) g`;

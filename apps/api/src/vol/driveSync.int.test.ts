@@ -59,7 +59,7 @@ async function fleet(children: string[]): Promise<{ vol: string; head: string; p
   vols.push(vol);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive')`;
+           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 2, 1, 'drive')`;
   await commit(vol, { id: head, onHead: true, seq: 1 });
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
   const mount = async (subPath: string) => {

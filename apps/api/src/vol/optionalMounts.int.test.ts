@@ -77,7 +77,7 @@ async function volume(o: { images?: Array<[number, string]>; noHead?: boolean } 
   const c1 = newCommitId(), c2 = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${ORG}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, 107374182400, ${FP}, ${HOST}, 1, 2, 'drive')`;
+           VALUES (${volId}, ${ORG}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, 107374182400, ${FP}, ${HOST}, 2, 2, 'drive')`;
   if (o.noHead) return { volId, name: volId.toLowerCase(), c1, c2 };
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${c1}, ${volId}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true, now() - interval '2 minutes'),

@@ -90,19 +90,19 @@ beforeAll(async () => {
   for (const b of blocks) store.set(ok('blocks', b), new Uint8Array(100));
   store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
-           VALUES (${vol}, ${org}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
+           VALUES (${vol}, ${org}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, ${new Date(OLD)})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${commit}, ${vol}, ${org}, 1, true, 'fast', 'system', ${sha('i')}, ${sha('x')}, 1073741824, true, ${new Date(OLD)})`;
   orgB = await makeOrg(pg);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
-           VALUES (${volB}, ${orgB}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
+           VALUES (${volB}, ${orgB}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, ${new Date(OLD)})`;
 });
 
 /** An org whose sweep aborts every time: a commit's inline metadata unflushed for over an hour. */
 async function makeAbortingOrg() {
   orgC = await makeOrg(pg);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
-           VALUES (${volC}, ${orgC}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
+           VALUES (${volC}, ${orgC}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, ${new Date(OLD)})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, meta_flushed, created_at)
            VALUES ('vc_00000000000000000000INFRA3', ${volC}, ${orgC}, 1, true, 'fast', 'system', ${sha('ci')}, ${sha('cx')}, 1073741824, true, false, ${new Date(OLD)})`;
 }
