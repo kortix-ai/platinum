@@ -321,11 +321,11 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return out
 	}
 	bb := d.batcher(req.Format, req.L2)
-	// A tail reads through the regional cache only if the cache holds most
-	// of its first blocks; hit rates are bimodal, and one block at a time
-	// as fills is far slower than S3 in batches.
-	probeTail := func(order []pickedBlock) {
-		if !tailProbeL2 || !req.Tail || !req.L2 || d.l2.c == nil || len(order) == 0 {
+	// A mount's prefetch reads through the regional cache only if the cache
+	// holds most of its first blocks; hit rates are bimodal, and one block at
+	// a time as fills is far slower than S3 in batches.
+	probeL2 := func(order []pickedBlock) {
+		if !tailProbeL2 || !req.L2 || d.l2.c == nil || len(order) == 0 {
 			return
 		}
 		probe := order[:min(tailL2Probe, len(order))]
@@ -459,7 +459,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		if req.ImageTail {
 			order = append(order, pick(d.imageTail(ctx, req, m))...)
 		}
-		probeTail(order)
+		probeL2(order)
 		run(order)
 		res.Blocks = len(seen)
 		res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
