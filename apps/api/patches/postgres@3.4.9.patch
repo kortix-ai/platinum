@@ -1,6 +1,6 @@
-Platinum patch revision 9. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 11. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccd..888a7ab 100644
+index 1b1cccd..938bcc0 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -75,6 +75,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -73,26 +73,43 @@ index 1b1cccd..888a7ab 100644
      x.on('close', closed)
      x.on('drain', drain)
      return x
-@@ -165,12 +196,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -163,14 +194,33 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (q.cancelled)
+       return
  
++    // Platinum: the statement is built and its values serialized before it is
++    // queued as sent. A value its type cannot take ('not a date' for a
++    // timestamptz) used to throw with the statement already in `sent` and
++    // nothing of it written: the error went to the statement in flight ahead
++    // of it, every later reply was matched to the wrong statement, and the
++    // transaction never ended (its backend idle in transaction for hours).
++    // Now that statement alone fails, and nothing was written for it.
++    let buffer
      try {
        q.state = backend
 +      q.ptConnection = connection
++      build(q)
++      buffer = toBuffer(q)
++    } catch (error) {
++      queryError(q, error)
++      return true
++    }
++
++    try {
        query
          ? sent.push(q)
          : (query = q, query.active = true)
  
-       build(q)
+-      build(q)
 -      return write(toBuffer(q))
 +      q.options.pipelinedBegin && (group = { open: true })
-+      let buffer = toBuffer(q)
 +      group !== null && group.open && (buffer = inGroup(q, buffer))
 +      unflushed.push(q)
 +      return write(buffer)
          && !q.describeFirst
          && !q.cursorFn
          && sent.length < max_pipeline
-@@ -197,6 +233,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -197,6 +247,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
            : unnamed(q)
    }
  
@@ -139,7 +156,7 @@ index 1b1cccd..888a7ab 100644
    function describe(q) {
      return Buffer.concat([
        Parse(q.statement.string, q.parameters, q.statement.types, q.statement.name),
-@@ -241,6 +317,180 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -241,6 +331,182 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        : { string, types, name: q.prepare ? statementId + statementCount++ : '' }
  
      typeof options.debug === 'function' && options.debug(id, string, parameters, types)
@@ -207,16 +224,17 @@ index 1b1cccd..888a7ab 100644
 +    seen.size > options.warm.track && seen.delete(seen.keys().next().value)
 +  }
 +
-+  // At most `warm.max` statements whose use rate is between `warm.min_score`
-+  // and `warm.max_score`: the pinned first, then those run inside a transaction,
-+  // then the most used over hours (warmRank above).
++  // At most `warm.max` statements under `warm.max_score`: a pinned one while its
++  // rank is at least `warm.pin_min_rank`, any other at or above `warm.min_score`;
++  // the pinned first, then those run inside a transaction, then the most used.
 +  function warmList() {
-+    const { seen, max, half_life_ms, min_score, max_score } = options.warm
++    const { seen, max, half_life_ms, min_score, max_score, pin_min_rank } = options.warm
 +        , now = performance.now()
 +        , scored = []
 +    for (const e of seen.values()) {
 +      const score = e.n * Math.pow(0.5, (now - e.at) / half_life_ms)
-+      score >= min_score && score <= max_score && scored.push({ e, rank: warmRank(e, now) })
++      const rank = warmRank(e, now)
++      ;(e.pin ? rank >= pin_min_rank : score >= min_score) && score <= max_score && scored.push({ e, rank })
 +    }
 +    scored.sort((a, b) => (+!!b.e.pin - +!!a.e.pin) || (b.e.tx - a.e.tx) || (b.rank - a.rank))
 +    warmEligible = scored.length
@@ -245,8 +263,9 @@ index 1b1cccd..888a7ab 100644
 +      statement: { string: e.string, types: e.types.slice(), name: statementId + statementCount++ },
 +      failed: false
 +    })), [{ simple: true }])
-+    warmStats = { at: performance.now(), eligible: warmEligible, sent: list.length, ok: 0, failed: 0 }
-+    const out = [b().Q().str('SET lock_timeout = ' + options.warm.lock_timeout_ms + b.N).end()]
++    const pad = options.warm.pad_bytes > 0 ? ' /*' + 'x'.repeat(options.warm.pad_bytes) + '*/' : ''
++    warmStats = { at: performance.now(), eligible: warmEligible, sent: list.length, ok: 0, failed: 0, pad: pad.length }
++    const out = [b().Q().str('SET lock_timeout = ' + options.warm.lock_timeout_ms + pad + b.N).end()]
 +    for (const w of warming) {
 +      w.statement && out.push(
 +        Parse(w.statement.string, w.statement.types, w.statement.types, w.statement.name),
@@ -320,7 +339,7 @@ index 1b1cccd..888a7ab 100644
    }
  
    function write(x, fn) {
-@@ -252,9 +502,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +518,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -346,7 +365,7 @@ index 1b1cccd..888a7ab 100644
      return x
    }
  
-@@ -286,9 +552,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,9 +568,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -365,7 +384,7 @@ index 1b1cccd..888a7ab 100644
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -299,6 +573,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -299,6 +589,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function data(x) {
@@ -373,7 +392,7 @@ index 1b1cccd..888a7ab 100644
      if (incomings) {
        incomings.push(x)
        remaining -= x.length
-@@ -320,6 +595,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -320,6 +611,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          break
        }
  
@@ -381,7 +400,7 @@ index 1b1cccd..888a7ab 100644
        try {
          handle(incoming.subarray(0, length + 1))
        } catch (e) {
-@@ -330,6 +606,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -330,6 +622,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -426,7 +445,7 @@ index 1b1cccd..888a7ab 100644
    }
  
    async function connect() {
-@@ -365,9 +679,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -365,9 +695,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -438,7 +457,7 @@ index 1b1cccd..888a7ab 100644
        lifeTimer.start()
        socket.on('data', data)
        keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
-@@ -378,7 +694,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -378,7 +710,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      }
    }
  
@@ -459,7 +478,7 @@ index 1b1cccd..888a7ab 100644
      if (connection.queue === queues.connecting && options.host[retries + 1])
        return
  
-@@ -425,6 +754,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +770,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -468,7 +487,7 @@ index 1b1cccd..888a7ab 100644
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +764,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +780,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -574,7 +593,7 @@ index 1b1cccd..888a7ab 100644
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +872,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +888,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -589,7 +608,7 @@ index 1b1cccd..888a7ab 100644
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +886,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +902,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -600,7 +619,7 @@ index 1b1cccd..888a7ab 100644
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +964,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +980,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -629,7 +648,7 @@ index 1b1cccd..888a7ab 100644
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -549,8 +996,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,8 +1012,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -645,7 +664,7 @@ index 1b1cccd..888a7ab 100644
      if (initial) {
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
-@@ -564,6 +1018,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -564,6 +1034,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -655,7 +674,7 @@ index 1b1cccd..888a7ab 100644
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -576,6 +1033,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -576,6 +1049,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (query)
        return // Consider opening if able and sent.length < 50
  
@@ -671,7 +690,7 @@ index 1b1cccd..888a7ab 100644
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
          ? ending
-@@ -605,6 +1071,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -605,6 +1087,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
        return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
  
@@ -683,7 +702,7 @@ index 1b1cccd..888a7ab 100644
      if (query.options.simple)
        return BindComplete()
  
-@@ -763,6 +1234,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -763,6 +1250,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function BackendKeyData(x) {
      backend.pid = x.readUInt32BE(5)
      backend.secret = x.readUInt32BE(9)
@@ -691,7 +710,7 @@ index 1b1cccd..888a7ab 100644
    }
  
    async function fetchArrayTypes() {
-@@ -810,11 +1282,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1298,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -714,7 +733,7 @@ index 1b1cccd..888a7ab 100644
      }
    }
  
-@@ -855,6 +1335,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1351,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -735,7 +754,7 @@ index 1b1cccd..888a7ab 100644
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1357,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1373,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -748,7 +767,7 @@ index 1b1cccd..888a7ab 100644
          final = callback
          stream = null
        }
-@@ -921,7 +1417,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1433,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
@@ -758,7 +777,7 @@ index 1b1cccd..888a7ab 100644
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3d..ce751ec 100644
+index c7fba3d..74d6584 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -107,9 +107,14 @@ function Postgres(a, b) {
@@ -941,7 +960,7 @@ index c7fba3d..ce751ec 100644
          ? c.execute(queries.shift())
          : move(c, reserved)
      }
-@@ -496,6 +596,36 @@ function parseOptions(a, b) {
+@@ -496,6 +596,48 @@ function parseOptions(a, b) {
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
@@ -957,6 +976,11 @@ index c7fba3d..ce751ec 100644
 +      // What orders eligible statements under the cap (connection.js warmRank):
 +      // long enough that a quiet hour does not reorder them.
 +      rank_half_life_ms: 7200000,
++      // A pinned statement (a sandbox create, start or stop) is warmed while its
++      // rank is at least this, whatever its rate: 0.5 is one use within
++      // rank_half_life_ms. A tenant whose creates run under min_score's 1 a
++      // minute otherwise ran its whole create path cold on every connection.
++      pin_min_rank: 'warm_pin_min_rank' in o ? +o.warm_pin_min_rank : 0.5,
 +      // `warm_pinned()` says the statement being built is one a person is
 +      // waiting on (connection.js warmRank): it is warmed before all others.
 +      pinned: typeof o.warm_pinned === 'function' ? o.warm_pinned : null,
@@ -965,6 +989,13 @@ index c7fba3d..ce751ec 100644
 +      // is prepared by any connection within seconds of its birth; not warmed.
 +      max_score: ('warm_max_per_min' in o ? +o.warm_max_per_min : 30) * 5 / Math.LN2,
 +      lock_timeout_ms: (o.warm_lock_timeout_ms | 0) || 5,
++      // `warm_pad_bytes`: a comment this long rides the warm-up's first SET
++      // (connection.js startWarm). A new socket starts at a 10-segment TCP window,
++      // so the first big statement on it crawls through slow start: a 180 KB
++      // INSERT took 51-77 ms cold and 14-19 warm on prod 2026-11-08, and every
++      // statement behind it waited too. Sent before the socket serves anyone, it
++      // opens the window once; tcp_slow_start_after_idle=0 keeps it open. 0 = off.
++      pad_bytes: Math.max(0, Math.min(1048576, o.warm_pad_bytes | 0)),
 +      seen: new Map(),
 +      onwarm: o.onwarm
 +    } : null,

@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-rare-pinned",
+  "pr": 3057,
+  "commit": "5fae7491b424ee1c546ded1b9d37cfa54aff86e5",
+  "claim": "A pinned create statement stays warm however rarely its tenant creates: a rare pinned transaction on a recycled connection takes 3 round trips, not 15.",
+  "metrics": [
+    {
+      "name": "prod: Kortix wm_insert per mounted create",
+      "unit": "ms",
+      "before": 222,
+      "n": 181,
+      "where": "prod",
+      "window": "2026-11-07T18:33Z/2026-11-07T21:30Z",
+      "source": "[create-timing] wm_insert for org ETZ3FV via pt-cp; p90 309 ms; 47% of the control-plane create total; their volume_mounts insert and lock_timeout set rank 373-378 of 388 in db-warm.json, eligible 288, sent 64"
+    },
+    {
+      "name": "lane: wm_insert on a cold connection against a warm one, 14 ms DB round trip",
+      "unit": "ms",
+      "before": 230,
+      "after": 29,
+      "n": 12,
+      "where": "lane",
+      "source": "throwaway kkprobe run on 3259bf107 at 21:37 UTC: the first 2 keyed mounted creates of the run 230 ms, the next 10 17-30 ms, every shape alike"
+    },
+    {
+      "name": "local: round trips of a rare pinned transaction on a recycled connection",
+      "unit": "round trips",
+      "before": 15,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "warmOnOpen.int.test.ts through its 30 ms proxy, Postgres 16; the unpinned control stays at 15"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/warmOnOpen.int.test.ts::a pinned transaction used once runs warm on a recycled connection; an unpinned one stays cold",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/db/warmOnOpen.int.test.ts (DATABASE_URL set to a local Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: < 4, Received: 15"
+    },
+    {
+      "id": "apps/api/src/db/warmOnOpen.test.ts::a pinned statement under the rate floor stays in the snapshot and the seed on its rank; an unpinned one does not",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/warmOnOpen.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "seedWarm keeps 0 of the 2 entries"
+    },
+    {
+      "id": "apps/api/src/db/warmOnOpen.int.test.ts::a rare pinned transaction survives a swap: the seeded client runs it warm on its first connection",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/db/warmOnOpen.int.test.ts (DATABASE_URL set to a local Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "warmEntries keeps 0 entries with either the driver or warmOnOpen.ts from main"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5fae7491b424ee1c546ded1b9d37cfa54aff86e5",
+      "result": "pass",
+      "detail": "17 of 17 warmOnOpen integration tests on Postgres 16 and 15 of 15 unit tests locally; tsc --noEmit clean; the patch applies to a pristine postgres@3.4.9",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: a giga check that a rare tenant's create runs warm on a recycled connection",
+      "why": "It needs creates spaced wider than the request pool's connection lifetime (about 4 minutes on prod), so one check would run for 15 minutes or more; the integration test recycles the connection with a 1 s idle timeout instead."
+    },
+    {
+      "what": "the prod effect",
+      "why": "It needs the deploy. Read Kortix wm_insert by 10-minute bin against windows of matched disk load (enq_insert near 21-26 ms), since disk pressure moves wm_insert between 180 and 310 ms on its own."
+    }
+  ],
+  "rollback": "Revert the PR: pinned statements fall back to the rate floor of one use a minute. No schema or config change."
+}

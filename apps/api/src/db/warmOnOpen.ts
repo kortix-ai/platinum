@@ -28,7 +28,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // app_config limits.db_warm_on_open is the live cap under it (default 32), applied
 // by server.ts on the config refresh beat: 0 stops warming within ~20 s.
 
-export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number };
+export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number; pad?: number };
 
 // ── WHAT A PERSON IS WAITING ON ──────────────────────────────────────────────
 //
@@ -62,15 +62,40 @@ export function warmCapFor(v: string | undefined): number {
   return Math.min(n, WARM_MAX);
 }
 
+// The TCP window primer (patches/postgres@3.4.9.patch, startWarm): a comment of
+// this many bytes rides the warm-up's first SET. A new socket starts at a
+// 10-segment window, and prod's pool replaces a third of its sockets every few
+// minutes (PlanetScale ends busy ones at 2-4 min), so the first big statement on
+// one crawls through slow start and stalls everything pipelined behind it:
+// Kortix's mounted creates carry 125-200 KB of env, and their mount write read
+// 52 ms under 64 KB of env, 140 at 64-160 KB and 185 above (prod 2026-11-08,
+// n=23). The same 180 KB statement on a fresh connection: 51-77 ms first, 14-19
+// after. Sent before the socket serves anyone, one primer opens the window, and
+// tcp_slow_start_after_idle=0 keeps it open. It goes upstream only (the reply is
+// one CommandComplete), so it adds no database egress.
+export const WARM_PAD_DEFAULT = 192 * 1024;
+export const WARM_PAD_MAX = 1024 * 1024;
+
+export function warmPadFor(v: string | undefined): number {
+  if (v === undefined || v.trim() === '') return WARM_PAD_DEFAULT;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) return 0;
+  return Math.min(n, WARM_PAD_MAX);
+}
+
 /** postgres() options for one pool; empty when warm-on-open is off or the pool is unprepared. */
-export function warmOptsFor(pool: string, prepare: boolean, env: string | undefined = process.env.PT_DB_WARM_ON_OPEN): Record<string, unknown> {
+export function warmOptsFor(
+  pool: string, prepare: boolean, env: string | undefined = process.env.PT_DB_WARM_ON_OPEN,
+  padEnv: string | undefined = process.env.PT_DB_WARM_PAD_BYTES,
+): Record<string, unknown> {
   const cap = prepare ? warmCapFor(env) : 0;
   if (cap === 0) return {};
   return {
     warm_statements: cap,
     warm_pinned: warmPinned,
+    warm_pad_bytes: warmPadFor(padEnv),
     onwarm: (s: WarmStats) => console.log(
-      `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)}`),
+      `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)} pad=${s.pad ?? 0}`),
   };
 }
 
@@ -150,6 +175,17 @@ export function warmSnapshotPath(env: Record<string, string | undefined> = proce
   return dir ? `${dir.replace(/\/+$/, '')}/db-warm.json` : null;
 }
 
+// A pinned statement stays eligible on its long-run rank, not its rate: the
+// driver (connection.js warmList) warms it while its rank is at least
+// warm.pin_min_rank. Kortix's mounted creates ran about 0.5 a minute on
+// 2026-11-07, under min_score's 1 a minute, so the volume_mounts insert and the
+// lock_timeout set (ranks 373-378 of 388, both pinned) were cold on every
+// recycled connection: wm_insert p50 222 ms on prod against 29 warm on the lane.
+// The snapshot and the seed must keep them too, or a swap drops them.
+function eligible(warm: any, score: number, rank: number, pin: boolean): boolean {
+  return score >= warm.min_score || (pin && Number.isFinite(warm.pin_min_rank) && rank >= warm.pin_min_rank);
+}
+
 /** The statements a client remembers whose score is still warm-eligible, highest score first. */
 export function warmEntries(client: { options?: any }, now = performance.now()): WarmEntry[] {
   const warm = client?.options?.warm;
@@ -158,7 +194,7 @@ export function warmEntries(client: { options?: any }, now = performance.now()):
   for (const e of warm.seen.values()) {
     const score = e.n * Math.pow(0.5, (now - e.at) / warm.half_life_ms);
     const rank = (e.rank || e.n) * Math.pow(0.5, (now - e.at) / warm.rank_half_life_ms);
-    if (score >= warm.min_score) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true, pin: e.pin === true });
+    if (eligible(warm, score, rank, e.pin === true)) out.push({ signature: e.signature, string: e.string, types: e.types.slice(), score, rank, tx: e.tx === true, pin: e.pin === true });
   }
   return out.sort((a, b) => b.score - a.score);
 }
@@ -185,7 +221,7 @@ export function seedWarm(client: { options?: any }, entries: unknown[], ageMs = 
   const rankDecay = Math.pow(0.5, Math.max(0, ageMs) / warm.rank_half_life_ms);
   const ok = entries.filter(wellFormed)
     .map((e) => ({ ...e, score: e.score * decay, rank: (Number.isFinite(e.rank) && e.rank! > 0 ? e.rank! * rankDecay : e.score * decay) }))
-    .filter((e) => e.score >= warm.min_score)
+    .filter((e) => eligible(warm, e.score, e.rank, e.pin === true))
     .sort((a, b) => a.score - b.score);
   let added = 0;
   for (const e of ok) {

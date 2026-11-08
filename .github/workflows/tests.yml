@@ -229,8 +229,19 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
+      # The rules come from the default branch, never from the PR: a branch cut before a rule
+      # (#3058's strict dynamic test) or one that edits evidence/check.py is still judged by main's.
+      - name: check out the checker (default branch, never the PR's code)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          sparse-checkout: evidence
+          persist-credentials: false
       - name: this PR's evidence
-        run: python3 evidence/check.py --pr ${{ github.event.pull_request.number }} --git
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 trusted/evidence/check.py --pr "$PR" --git --repo . evidence/[0-9]*-*.json
 
   api-unit:
     needs: changes
@@ -820,7 +831,10 @@ jobs:
   # in one red-or-green `gate`; skipped only when nothing was admitted.
   gate:
     needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, native-runtime, sdk, mcp, cli, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
-    if: ${{ always() && (needs.changes.result != 'skipped' || needs.feature-evidence.result != 'skipped') }}
+    # Every non-draft PR event decides: `gate` is the check the main ruleset requires, and a check
+    # that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
+    # `feature` label, and a label event over a red suite are all red here (test_lanes.py pr_verdict).
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
@@ -836,6 +850,10 @@ jobs:
         id: verdict
         env:
           NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 infra/ci/test_lanes.py verdict --suite tests
       - name: proof record
         run: |

@@ -488,6 +488,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const keepSource = opts.keepSourceUntilRunning === true && !(startedRunning && !opts.keepStopped);
   // The row's relocation origin before the flip, which a rollback restores.
   let prevOrigin: string | null = null;
+  // The source's own error_message, put back by a rollback (the flip clears it).
+  let prevError: string | null = null;
   // Hoisted out of the try below so the post-migration summary log can read them.
   let fastPathOk = false;
   let fetchMs = 0;
@@ -812,13 +814,19 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // either the tombstone is visible here and the row stays on the source, where
   // the delete went, or the delete runs after this commit and goes to the target.
   await db.transaction(async (tx) => {
-    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId })
+    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId, error: sandboxes.errorMessage })
       .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
     if (locked?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
     if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
     prevOrigin = locked.origin ?? null;
+    prevError = locked.error ?? null;
+    // A clean error on the target, as every other host move writes: error_message
+    // is the SOURCE's last refusal, and /start reads a guest-IP refusal there as
+    // the current host's (refusedHereBefore). Kept across a stopped box's
+    // rebalance, the next start would leave the target for no reason, back to
+    // the host that refused it if it is the only peer.
     await tx.update(sandboxes).set({
-      hostId: tgt.id,
+      hostId: tgt.id, errorMessage: null,
       ...(keepSource ? { relocationOriginHostId: sql`COALESCE(${sandboxes.relocationOriginHostId}, ${src.id})` } : {}),
     }).where(eq(sandboxes.id, sandboxId));
   });
@@ -913,7 +921,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (flipped) {
       await db.transaction(async (tx) => {
         // Back as it was before the flip, an earlier move's origin included.
-        await tx.update(sandboxes).set({ hostId: src.id, ...(keepSource ? { relocationOriginHostId: prevOrigin } : {}) }).where(live);
+        await tx.update(sandboxes).set({ hostId: src.id, errorMessage: prevError, ...(keepSource ? { relocationOriginHostId: prevOrigin } : {}) }).where(live);
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }

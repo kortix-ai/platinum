@@ -317,6 +317,7 @@ describe('ChunkFilters', () => {
     const f = new ChunkFilters(src, { scanPages: 1, pauseMs: 0 });
     const late = Array.from({ length: 200 }, (_, i) => sha(`late${i}`));
     let k = 0;
+    const t0 = performance.now();
     const worst = await longestBlock(async () => {
       f.probable('big', []);
       // Reports keep arriving through the pass, its sort included.
@@ -324,6 +325,7 @@ describe('ChunkFilters', () => {
       setImmediate(feed);
       await f.settled();
     });
+    const pass = performance.now() - t0;
     expect(f.state('big')).toBe('ready');
     // An add the filter already said yes to is not counted. Grown from its
     // smallest size (no statistics here) through 12 layers, it says yes to ~8%.
@@ -331,9 +333,11 @@ describe('ChunkFilters', () => {
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
     for (let i = 0; i < n; i += 997) expect(f.probable('big', [sha(`b${i}`)])!.size).toBe(1);
     // One statement's 30k rows: tens of ms on a workstation, more on a shared
-    // CI runner. A pass that held the loop for its whole 2M rows would take
-    // seconds.
-    expect(worst).toBeLessThan(500);
+    // CI runner. A pass that held the loop would block for nearly the whole
+    // pass, so the bound is a share of the pass's own time (67 statements, at
+    // most 8 of them in one block) and never under 500 ms. A fixed 500 ms read
+    // 524 and 526 ms on shared runners for a pass of ~10 s (2026-11-07, #3059).
+    expect(worst).toBeLessThan(Math.max(500, pass / 8));
   }, 60_000); // hashes 2M rows: CPU-bound, slow on a shared CI runner
 });
 

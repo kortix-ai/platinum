@@ -90,6 +90,8 @@ import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../ru
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { lookupTemplate } from '../templateLookup';
+import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
@@ -121,7 +123,8 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { createEnvPayload, startEnvPayloadOfRow, startEnvRefMinBytes } from '../hostCommandEnv';
+import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
+import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
@@ -136,9 +139,9 @@ import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, pageDiskColumns, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
 import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows, type ScratchPageRow } from '../scratchDisk';
-import { VolPathError } from '../vol/paths';
+import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -1072,6 +1075,11 @@ const SECRETS_UNSUPPORTED_BODY = {
   code: 'secrets_unsupported_host',
 } as const;
 
+const NO_HOST_FOR_ARCHIVE = {
+  error: 'no compatible host currently has enough capacity to restore this archive',
+  code: 'relocation_unavailable',
+} as const;
+
 function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boolean {
   if (policy.domains.length === 0 && policy.rules.length === 0) return true;
   const v = Number((hostMetadata as any)?.netPolicyV ?? 0);
@@ -1638,6 +1646,9 @@ function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): 
  * tests only; production uses the unarchive budget (Caddy's 90 s header timeout).
  */
 const relocationInlineWaitMs = () => Number(process.env.PT_RELOCATION_INLINE_WAIT_MS) || UNARCHIVE_INLINE_WAIT_MS;
+// The same override for the inline wait on an unarchive, so a test can reach the
+// 202 branch (stillUnarchiving) without sitting through 45 s.
+const unarchiveInlineWaitMs = () => Number(process.env.PT_UNARCHIVE_INLINE_WAIT_MS) || UNARCHIVE_INLINE_WAIT_MS;
 // fetch_snap's own visibility timeout fails it long before this; it only bounds the waiter.
 const RELOCATION_BACKGROUND_WAIT_MS = 10 * 60_000;
 
@@ -2543,28 +2554,11 @@ const prepLite = (crossOrg: boolean) => db.select(SANDBOX_LIST_COLUMNS).from(san
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_lite_any' : 'sbx_by_id_lite_org');
 const prepRunning = (crossOrg: boolean) => db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes)
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_running_any' : 'sbx_by_id_running_org');
-/**
- * /start's row: every column, and env_vars only when it may be copied into the
- * command. A big env goes by reference (hostCommandEnv.ts), so nothing on this
- * path uses its value, and the row used to carry it twice. Prod 2026-11-06: one
- * tenant's env is ~190 KB of incompressible values, and on the control plane's
- * link 168 KB took 71-133 ms against 30 ms for 1 KB. Its start's `load` was 73 ms
- * against 16, and `reads` 61 against 28.
- */
-const START_SANDBOX_COLUMNS = {
-  ...SANDBOX_LIST_COLUMNS,
-  envVars: sqlExpr<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sqlExpr.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`
-    .mapWith(sandboxes.envVars),
-  envByRef: sqlExpr<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sqlExpr.placeholder('envRefMin')}, false)`,
-};
-const prepStart = (crossOrg: boolean) => db.select(START_SANDBOX_COLUMNS).from(sandboxes)
-  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_start_any' : 'sbx_by_id_start_org');
 const sbxByIdQ: {
   full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>;
   lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>>;
   running: Partial<Record<'any' | 'org', ReturnType<typeof prepRunning>>>;
-  start: Partial<Record<'any' | 'org', ReturnType<typeof prepStart>>>;
-} = { full: {}, lite: {}, running: {}, start: {} };
+} = { full: {}, lite: {}, running: {} };
 const byIdParams = (auth: AuthCtx, id: string, crossOrg: boolean) => crossOrg ? { id } : { id, orgId: auth.orgId };
 
 /** Every column, env_vars included. */
@@ -2581,15 +2575,7 @@ export async function sandboxRowById(auth: AuthCtx, id: string): Promise<typeof 
 
 /** /start's row (START_SANDBOX_COLUMNS). */
 async function sandboxStartRowById(auth: AuthCtx, id: string) {
-  const crossOrg = isCrossOrgActor(auth);
-  const envRefMin = startEnvRefMinBytes();
-  if (!canPrepare()) {
-    const [row] = await db.select(START_SANDBOX_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
-    return row;
-  }
-  const q = sbxByIdQ.start[crossOrg ? 'any' : 'org'] ??= prepStart(crossOrg);
-  const [row] = await q.execute({ ...byIdParams(auth, id, crossOrg), envRefMin });
-  return row;
+  return readSandboxStartOpening(auth.orgId, id, isCrossOrgActor(auth));
 }
 
 /** Every column but env_vars (SANDBOX_LIST_COLUMNS). */
@@ -2783,94 +2769,6 @@ export async function sandboxEnvCached(
   return env;
 }
 
-// Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
-// ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
-// The org MUST be part of the key: template names are per-org unique (not global —
-// see migration 0013 / #88), so two orgs can own a live row under the same content-
-// addressed name (kortix-default-<hash>). A name-only cache key would serve one
-// org's row to another org's caller (cross-tenant) — and, before this fix, that is
-// exactly the class of bug that 404'd every kortix-dev spawn once the kortix org
-// built the same-named template.
-const tplCache = new Map<string, { row: any; expires: number }>();
-const TPL_CACHE_TTL_MS = 5000;
-/**
- * Every template column but build_logs and build_spec, for the template a
- * create resolves. The logs are a build's whole output: ~137 KB of text for a
- * busy template, read on every lookup a create missed the cache with and used by
- * nothing on this path (~34 KB/s of billed PlanetScale egress, prod 2026-11-05,
- * [db.egress]). The spec is the same cost on the create itself: 119 KB for a
- * VULCAN runner template, whose cache miss took 75 ms at p50 against 17-29 ms for
- * a template with no spec (prod 2026-11-06). Create needs it only to judge a
- * removed celld env name, which reads it for that one case.
- * getTableColumns for the same reason as SANDBOX_LIST_COLUMNS: a new column is
- * included without anyone remembering to add it here. tplCache holds `any`, so a
- * caller reading an omitted column gets undefined, not a type error.
- */
-const { buildLogs: _omitBuildLogs, buildSpec: _omitBuildSpec, ...TEMPLATE_LOOKUP_COLUMNS } = getTableColumns(templates);
-
-async function lookupTemplate(key: string, auth: AuthCtx) {
-  // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
-  // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
-  // LOWER both sides.
-  const k = (key ?? '').trim();
-  // Bare ADMIN_TOKEN super-admin (no session) resolves cross-org; everyone else
-  // (org users AND cookie-session admins) is scoped to their active org. Keep the
-  // cache bucket in lockstep with the query scope below.
-  const crossOrg = isCrossOrgActor(auth);
-  const scopeKey = crossOrg ? '*' : auth.orgId;
-  const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
-  const hit = tplCache.get(cacheKey);
-  if (hit && hit.expires > Date.now()) return hit.row;
-  // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
-  // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
-  // different org's same-named row — names are per-org unique, so ordering by
-  // created_at alone would otherwise return the wrong org's newer duplicate and
-  // the downstream isolation check would 404 it (the #88 regression). Own-org rows
-  // rank ahead of globals so a tenant override wins over a shared vendor template.
-  // The bare ADMIN_TOKEN super-admin sees every org (crossOrg), matching orgScope().
-  const orgFilter = crossOrg
-    ? sqlExpr`true`
-    : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
-  // Own-org rows outrank globals — but ONLY for org-scoped callers. crossOrg
-  // (bare ADMIN_TOKEN) has no org preference, so the rank term is OMITTED, not
-  // replaced by a placeholder: Postgres rejects EVERY constant in ORDER BY — a
-  // bare integer is a positional column ref (`ORDER BY 0` → "position 0 is not
-  // in select list") and any non-integer constant (`ORDER BY NULL`) throws
-  // "non-integer constant in ORDER BY". So we drop the term from the list.
-  // (`ORDER BY 0` here 500'd every super-admin by-name lookup, incl. apps
-  // rollout bootVm.) Spread `orgRankCols` into orderBy: 1 element or 0.
-  const orgRankCols = crossOrg
-    ? []
-    : [sqlExpr`CASE WHEN org_id = ${auth.orgId} THEN 0 ELSE 1 END`];
-  // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
-  // older marked `deprecated`). The lookup wants:
-  //   - by name: most-recent ready template with that name, in the caller's scope
-  //   - by id: that specific row, BUT if it's deprecated transparently swap
-  //     in the most-recent ready sibling with the same name (callers usually
-  //     pin an id once in a config and don't want to chase rebuilds)
-  // Without this redirect, a deprecated-id lookup 409s with "template not
-  // ready" — surprising and forces every consumer to track template lineage.
-  const [direct] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
-    .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building') AND ${orgFilter}`)
-    .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
-    .limit(1);
-  let row = direct;
-  if (!row) {
-    // Fallback: maybe the caller pinned an id that's now deprecated. Pull
-    // that row (respecting org scope), find a ready sibling under the same name.
-    const [deprecated] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
-      .where(sqlExpr`id = ${k} AND ${orgFilter}`).limit(1);
-    if (deprecated) {
-      const [sibling] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
-        .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building') AND ${orgFilter}`)
-        .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
-        .limit(1);
-      row = sibling;
-    }
-  }
-  tplCache.set(cacheKey, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
-  return row;
-}
 
 /**
  * Drop every cached row for this sandbox, across org buckets.
@@ -3528,8 +3426,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // trip starts now, beside the reads below, instead of in line at each gate.
     // Only the answer is early: both gates still refuse at their own place in
     // the order (a replay first, then the inline build's gate, then p_credit).
-    const creditGateAsked = Date.now();
-    const creditGateEarly = auth.role !== 'admin' ? creditGateBlockReason(auth.orgId) : Promise.resolve(null);
+    const createOpening = auth.role === 'org' ? await consumeSandboxCreateOpening(c.req.raw, auth.orgId, raw) : undefined;
+    const creditGateAsked = createOpening?.creditAsked ?? Date.now();
+    const creditGateEarly = auth.role !== 'admin'
+      ? (createOpening ? createOpening.credit() : creditGateBlockReason(auth.orgId)) : Promise.resolve(null);
     creditGateEarly.catch(() => {}); // a refusal above the gates never reads it
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
@@ -3648,15 +3548,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Say in [create-timing] that these reads went early: a mounted create by
     // name passes every test and never gets here. No time, no phase moved.
     if (mountReadId) timing.charge('mount_wave', 0);
-    if (mountReadId && directoryMatters()) {
+    let openingAffinity: { ids: string[]; read: Promise<Awaited<ReturnType<typeof volumeAffinityHosts>> | null> } | null = null;
+    // Routing's org-scoped volume inputs do not depend on the template's ID.
+    // A keyed named-template lookup can carry the same opening snapshot; caps
+    // still wait for its resolved ID below (including deprecated redirects).
+    // Keep builds/defaults on their ordinary path and preserve required-only
+    // routing, so optional siblings never become forwarding barriers.
+    if ((mountReadId || (mountSpecs.length && tplEarlyKey)) && directoryMatters()) {
       timing.charge('route_wave', 0);
       // Match routing's required-only choice. Optional siblings start at
       // prepare, not as extra response barriers on a forwarding/refusal path.
-      for (const s of requiredSpecs.length ? requiredSpecs : mountSpecs) {
-        if (resolvedVolumes.has(s.volume)) continue;
-        const read = resolveVolume(auth.orgId, s.volume);
+      const routingSpecs = requiredSpecs.length ? requiredSpecs : mountSpecs;
+      if (!raw.root_volume && mountSpecs.every((s) => VOLUME_ID_RE.test(s.volume) && !s.ref)) {
+        const ids = [...new Set(routingSpecs.map((s) => s.volume))];
+        resolveMountVolumes(auth.orgId, routingSpecs, resolvedVolumes, ids);
+        const read = openingVolumeAffinity(auth.orgId, routingSpecs, resolvedVolumes)!;
         read.catch(() => {});
-        resolvedVolumes.set(s.volume, read);
+        openingAffinity = { ids, read };
+        // route_wave does not say this: it marks a read by name too.
+        timing.charge('opening_wave', 0);
+      } else {
+        for (const s of routingSpecs) {
+          if (resolvedVolumes.has(s.volume)) continue;
+          const read = resolveVolume(auth.orgId, s.volume);
+          read.catch(() => {}); resolvedVolumes.set(s.volume, read);
+        }
       }
     }
     try {
@@ -3912,7 +3828,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
-    const tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly : lookupTemplate(raw.template, auth));
+    const tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
+      : createOpening && raw.template === createOpening.key ? createOpening.template() : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
       // sandbox row — so it was invisible to every dashboard and alert we have.
@@ -4373,7 +4290,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const vols = await Promise.all(mountSpecs.map((s) => resolvedVolumes.get(s.volume)!.catch(() => null)));
           if (vols.every((v) => v)) {
             const ids = [...new Set(vols.map((v) => v!.id))];
-            const hosts = volumeAffinityHosts(ids.map((id) => ({ vol: { id } })));
+            const complete = openingAffinity && ids.length === openingAffinity.ids.length
+              && ids.every((id) => openingAffinity!.ids.includes(id));
+            const hosts = complete ? openingAffinity!.read.then((got) => got ?? volumeAffinityHosts(ids.map((id) => ({ vol: { id } }))))
+              : volumeAffinityHosts(ids.map((id) => ({ vol: { id } })));
             hosts.catch(() => {}); // judged below, or dropped with a refused mount
             earlyAffinity = { ids, hosts };
           }
@@ -4519,27 +4439,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // create's admission expires. See spawnInflightGate.ts.
     let inflightAdmissionId: string | null = null;
     let inflightAdmissionConsumed = false;
-    // True when the admission above actually counted this create; false (the
+    // True when the admission below actually counted this create; false (the
     // statement failed and the gate let it through) keeps the in-tx count.
     let inflightGated = false;
-    if (skipSpawnLock) {
-      // The org's aggregate pool is admitted in the same statement, against the
-      // same sizes the in-transaction poolViolation would count.
-      const pool = effectiveOrgPool(auth.orgId, await regionSupply());
-      const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
-        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-        maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
-      });
-      if (!adm.admitted) {
-        if (adm.kind === 'pool') {
-          auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
-          return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
-        }
-        return inflightExceeded(adm.inflight, adm.cap);
-      }
-      inflightAdmissionId = adm.id;
-      inflightGated = adm.gated;
-    }
 
     // Template-locality hint: extract the on-disk dir name from the
     // template's rootfsPath (".../<dirName>/rootfs.ext4") so the scheduler
@@ -4610,11 +4512,47 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     timing.mark('pre');
     try {
+    // Both short, pre-transaction gates know their full inputs now. The first
+    // host reservation can run beside the org admission, not a flight after it.
+    // Join BOTH before judging a denial/error and record all acquired resources
+    // first: the finally must return a late reservation or admission as well.
+    // Denied requests may briefly reserve capacity, never start a transaction.
+    const [admission, reservation] = await Promise.allSettled([
+      (async () => {
+        if (!skipSpawnLock) return null;
+        const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+        return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
+          cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+          maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
+        });
+      })(),
+      reserveEarly ? reserveHost(unpinnedPlacement(undefined, null)) : Promise.resolve(undefined),
+    ]);
+    if (reservation.status === 'fulfilled') early = reservation.value;
+    const adm = admission.status === 'fulfilled' ? admission.value : null;
+    if (adm?.admitted) {
+      inflightAdmissionId = adm.id;
+      inflightGated = adm.gated;
+    }
+    if (admission.status === 'rejected') throw admission.reason;
+    if (adm && !adm.admitted) {
+      if (adm.kind === 'pool') {
+        auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
+        return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
+      }
+      return inflightExceeded(adm.inflight, adm.cap);
+    }
+    if (reservation.status === 'rejected') throw reservation.reason;
+    if (reserveEarly) timing.mark('reserve');
+    let firstAttempt = true;
     while (true) {
-    if (reserveEarly) {
+    // Reconciliation retries need a NEW reservation, including after a null
+    // first result; only the first iteration reuses the joined wave above.
+    if (reserveEarly && !firstAttempt) {
       early = await reserveHost(unpinnedPlacement(undefined, null));
       timing.mark('reserve');
     }
+    firstAttempt = false;
     // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
     // Wraps the ENTIRE transaction, not a part of it: what has to be bounded is
     // how many requests hold a pooled connection at once, and that begins at
@@ -4647,7 +4585,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // The placed host's row and the name-collision check are independent, so
       // they go out together on the transaction's connection (pipelined): one
       // round-trip latency instead of two, inside the per-org spawn lock.
-      const placedReads = (hostId: string) => Promise.all([
+      const placedReads = async (hostId: string) => {
+        const reads = await Promise.allSettled([
         tx.select({
           region: hosts.region,
           // Create consumes only policy support and warm-snapshot presence.
@@ -4666,10 +4605,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               sqlExpr`deleted_at IS NULL`,
             )).limit(1)
           : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
-      ]);
+        ]);
+        // A name failure must not release the transaction while its host-facts
+        // reply is still pending (or vice versa). Keep host-before-name errors.
+        if (reads[0].status === 'rejected') throw reads[0].reason;
+        if (reads[1].status === 'rejected') throw reads[1].reason;
+        return [reads[0].value, reads[1].value] as const;
+      };
       // An already reserved host is known before the keyed lookup. With no
-      // spawn lock or name check, BOTH placement reads can ride behind that
-      // lookup: moving only the CID probe leaves the host-facts reply barrier.
+      // spawn lock, CID, host facts and the optional name precheck can ride
+      // behind that lookup as ordered statements. The partial unique index
+      // still arbitrates concurrent names, just as on the late-read path.
       // Results belong to this attempt, never a cached host capability claim.
       let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
       try {
@@ -4733,7 +4679,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // inOrder hands it to postgres-js synchronously, unlike a lazy
           // builder's .then(), so the original lookup stays first on the wire.
           let keyRead: PromiseLike<any> = keyQuery;
-          if (early && skipSpawnLock && !body.name) {
+          if (early && skipSpawnLock) {
             [keyRead] = inOrder(tx, [keyQuery]);
             earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
             // Says in [create-timing] that this create took this path: a keyed
@@ -4999,6 +4945,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, idemWrite];
       let pendingSpawnWrites: Promise<unknown> | null = null;
       let pendingMountRows: Promise<unknown> | null = null;
+      // When each pipelined spawn write answered, ms from their dispatch (mounted creates only).
+      // They ride ahead of the mount INSERTs on one connection, so [create-wm] rows (the
+      // INSERTs' reply) includes their time: this says which one the wait belongs to.
+      let spawnAt: { t0: number; at: Record<string, number> } | null = null;
       if (collapseSpawnWrites) {
         // The terminal enqueue can carry COMMIT before these replies arrive.
         // Dispatch every lazy builder NOW, in FK order, so none can be sent
@@ -5018,8 +4968,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // DELETE exactly once with the row batch; rows must contain only
         // dispatched promises, since both joins below observe each entry.
         // Drain every reply and prefer row failure to aborted mount queries.
+        const t0 = performance.now();
         const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
+        // Timing only: settles never change, and both handlers swallow, so nothing here can
+        // reject or reorder the joins below.
+        const at: Record<string, number> = {};
+        spawnAt = { t0, at };
+        const mark = (k: string) => () => { at[k] = performance.now() - t0; };
+        const names = ['sbx', ...(admissionConsume ? ['adm'] : []), ...(idemWrite ? ['idem'] : [])];
+        ordered.forEach((q, i) => { void Promise.resolve(q).then(mark(names[i]!), mark(names[i]!)); });
+        void Promise.resolve(watermarkWrite).then(mark('wmark'), mark('wmark'));
         // Keep Promise.all's original first-error precedence, but join every
         // sibling before letting that error escape the transaction callback.
         const first = Promise.all(rows);
@@ -5226,9 +5185,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
+        const passAt = spawnAt ? performance.now() - spawnAt.t0 : null;
         tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
-        if (tm.ms) { timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer); }
+        if (tm.ms) {
+          timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer);
+          // Its own line, not a phase: the clock caps charged parts at the time left, so a
+          // part of wm_insert would always read 0 there. rows = the INSERTs' replies alone.
+          // spawn: each spawn write's reply and the mount pass's start, ms from the writes' dispatch.
+          const sp = spawnAt ? ` spawn=${Object.entries(spawnAt.at).map(([k, v]) => `${k}:${Math.round(v)}`).join(',')}`
+            + `${passAt != null ? `,pass:${Math.round(passAt)}` : ''}` : '';
+          console.log(`[create-wm] ${sbxId} rows=${Math.round(tm.ms.rows)} insert=${Math.round(tm.ms.insert)} writer=${Math.round(tm.ms.writer)}${sp}`);
+        }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
       }
@@ -5703,7 +5671,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } finally {
       // A replay/refusal may never judge either read. Drain every sibling,
       // without letting an unused read's failure replace the original answer.
-      await Promise.allSettled([earlyMountCaps, ...resolvedVolumes.values()]);
+      await Promise.allSettled([earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
   })
 
@@ -7810,10 +7778,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Its one round trip goes out beside the row read instead of after it, as
     // create's does; the answer is still read at the gate, in its place in the
     // order. A cross-org caller, or a stale answer, asks again there.
-    const creditGateAsked = Date.now();
-    const creditGateEarly = auth.orgId && !isCrossOrgActor(auth) ? creditGateBlockReason(auth.orgId) : null;
-    creditGateEarly?.catch(() => {}); // a refusal above the gate never reads it
-    let sbx = await sandboxStartRowById(auth, id);
+    const opening = !isCrossOrgActor(auth)
+      ? await consumeSandboxStartOpening(c.req.raw, auth.orgId, id) : undefined;
+    const creditGateAsked = opening?.creditAsked ?? performance.now();
+    // A missing/stale/mismatched wave falls back to the original parallel row
+    // and credit reads; a reused wave keeps credit deferred to its own gate.
+    const creditGateEarly = opening ? opening.credit
+      : auth.orgId && !isCrossOrgActor(auth) ? (() => {
+        const answer = creditGateBlockReason(auth.orgId);
+        answer.catch(() => {}); // a refusal before credit never consumes it
+        return () => answer;
+      })() : null;
+    let sbx = opening ? opening.row : await sandboxStartRowById(auth, id);
     timing.mark('load');
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then start() back to back: the pause is still `stopping`. Let the
@@ -7848,8 +7824,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // orgs / allowlist scoping still exempt inside creditGateBlockReason.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = await (creditGateEarly && sbx.orgId === auth.orgId && Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS
-      ? creditGateEarly : creditGateBlockReason(sbx.orgId));
+    const gateReason = await (creditGateEarly && sbx.orgId === auth.orgId && performance.now() - creditGateAsked < CREDIT_GATE_REUSE_MS
+      ? creditGateEarly() : creditGateBlockReason(sbx.orgId));
     timing.mark('credit');
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
@@ -7955,6 +7931,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
       ? earlyHost : await sourceHostQuery(hostId))[0];
     timing.mark('reads');
+    // Auth's opening can precede a completed PATCH /env. The authoritative
+    // post-claim row carries its trigger-derived version but not the env itself.
+    // Refresh the value/reference decision before merging that newer version.
+    if (opening && taken && taken.envVersion !== sbx.envVersion) {
+      const freshEnv = await sandboxStartRowById(auth, id);
+      if (freshEnv) sbx = { ...sbx, envVars: freshEnv.envVars, envByRef: freshEnv.envByRef };
+    }
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
     const prepareStart = (row: typeof taken, readOnlyStart = false) => {
@@ -8008,7 +7991,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart });
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0 });
     };
     let earlyStart: ReturnType<typeof prepareStart> | undefined;
     let earlyStartAsked = 0;
@@ -8060,9 +8043,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       || diskOnlyArchive;
     if (needsUnarchive) {
       rowMoved = true;
-      let targetHostId = sbx.hostId!;
-      if ((sbx.archiveS3Key || diskOnlyArchive) && sbx.hostId) {
-        const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      // No host at all is a real state: hosts.id is ON DELETE SET NULL, so a box
+      // archived before its host was retired has none. Prod 2026-11-07: 29 such
+      // Kortix boxes from July, each start a 500 on host_commands.host_id.
+      let targetHostId: string | null = sbx.hostId;
+      if (sbx.archiveS3Key || diskOnlyArchive) {
+        const [origHost] = sbx.hostId ? await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1) : [];
         const origAlive = origHost && origHost.state === 'ready'
           // A cordon means no NEW work: an unarchive materializes a whole rootfs
           // (node-6 hit ENOSPC on exactly this while cordoned for disk, 2026-09-17).
@@ -8071,7 +8057,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
           && hostMeetsVol(origHost, volNeeds);
-        const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.internalIp && (await db.select({ id: sandboxes.id })
+        const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.hostId && !!sbx.internalIp && (await db.select({ id: sandboxes.id })
           .from(sandboxes).where(and(
             eq(sandboxes.hostId, sbx.hostId), eq(sandboxes.internalIp, sbx.internalIp),
             ne(sandboxes.id, id), sqlExpr`${sandboxes.deletedAt} IS NULL`,
@@ -8088,7 +8074,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // key (enclosing if) and the home host is otherwise usable; the count
         // query is skipped by short-circuit when we are already spilling.
         const homeSpill = origAlive && !ipConflict
-          && (await hostInflightUnarchiveCount(db, sbx.hostId)) >= unarchiveHomeSpillMax();
+          && (await hostInflightUnarchiveCount(db, sbx.hostId!)) >= unarchiveHomeSpillMax();
         if (!origAlive || ipConflict || homeSpill) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
@@ -8110,7 +8096,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               memoryImageCpuFeatures: await memoryImageCpuFeatures(sbx, origHost?.metadata),
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
-              excludeHostIds: [sbx.hostId], requireS3Configured: true,
+              excludeHostIds: sbx.hostId ? [sbx.hostId] : [], requireS3Configured: true,
               capacityReconcileExcludeSandboxId: id,
               // The archived rootfs carries the template's guest-kernel modules.
               guestKernel: (await templateLocalityFor(sbx.templateId)).guestKernel,
@@ -8128,13 +8114,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           }
         }
       }
+      if (!targetHostId) {
+        await dropStartClaim(id, claim, sbx.state as SandboxState);
+        return c.json(NO_HOST_FOR_ARCHIVE, 503);
+      }
       await db.transaction(async (tx) => {
         const [locked] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state, token: sqlExpr<string>`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text` })
           .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
         if (!locked || locked.hostId !== sbx.hostId || locked.state !== claim.state || locked.token !== claim.token) {
           throw new AdmissionConflictError('restore_state_changed', 'sandbox restore placement changed while it was being re-homed');
         }
-        await tx.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        // A new host starts with a clean error, as every relocation's host move
+        // does (startWhenRelocated, the fetch_snap hand-off, the reconciler's
+        // failovers). error_message holds the OLD host's last refusal. Kept across
+        // the move, the start that follows the restore read it as this host's
+        // (refusedHereBefore), refused the host that had just restored the box and
+        // answered 503 relocation_snapshot_unavailable. Prod 2026-11-08 00:58, a
+        // Kortix box: unarchive placed it on a host that does not hold its guest
+        // IP, and a refusal from before it was archived bounced it anyway.
+        await tx.update(sandboxes).set({
+          hostId: targetHostId, state: 'unarchiving',
+          ...(targetHostId !== sbx.hostId ? { errorMessage: null } : {}),
+        }).where(eq(sandboxes.id, id));
       });
       claim = { ...claim, state: 'unarchiving' };
       holdStartClaim(c, id, claim);
@@ -8150,7 +8151,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         payload: unarchivePayloadFor(id, sbx as any),
       });
       handOffStartClaim(c); // queued: the unarchive and its finisher own the claim
-      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
+      const cmd = await waitForCommand(unCmd, unarchiveInlineWaitMs());
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     }
@@ -9838,7 +9839,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // scheduler when the archive lives in S3, fall back to the original
       // when it's local-only. A disk-only generation (archiveMemoryDrop.ts)
       // lives in S3 too, tarball or not.
-      let targetHostId = sbx.hostId!;
+      let targetHostId: string | null = sbx.hostId; // none: see /start
       if (sbx.archiveS3Key || unarchiveSnapRefsPayloadFor(sbx as any)?.diskOnly === true) {
         try {
           // Same family pin as the /resume auto-migrate below — an archived
@@ -9846,8 +9847,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // a compatible target. Read the source host's family up front
           // (one row, already-cached via the load above wouldn't be — just
           // fetch it explicitly).
-          const [srcHostForFamily] = await db.select({ family: hosts.family, metadata: hosts.metadata })
-            .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
+          const [srcHostForFamily] = sbx.hostId
+            ? await db.select({ family: hosts.family, metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1)
+            : [];
           const family = srcHostForFamily?.family || null;
           // Restore stays in-region — the S3 archive is region-local. No-op on
           // a single-region fleet.
@@ -9868,6 +9870,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (sched) targetHostId = sched.hostId;
         } catch {}
       }
+      if (!targetHostId) {
+        await dropStartClaim(id, claim, 'archived');
+        return c.json(NO_HOST_FOR_ARCHIVE, 503);
+      }
       if (minSecretPolicyV) {
         const [targetHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
           .from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
@@ -9885,7 +9891,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!locked || locked.hostId !== sbx.hostId || locked.state !== 'unarchiving') {
             throw new AdmissionConflictError('restore_state_changed', 'sandbox restore placement changed while it was being re-homed');
           }
-          await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
+          // A clean error on the new host: the old host's refusal is not this one's (see /start).
+          await tx.update(sandboxes).set({ hostId: targetHostId, errorMessage: null }).where(eq(sandboxes.id, id));
         });
       }
       // The refs as of the claim, not as of the load at the top: the archive
@@ -9915,7 +9922,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // for every host that has not yet rolled the reader.
         payload: unarchivePayloadFor(id, (atClaim ?? sbx) as any),
       });
-      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
+      const cmd = await waitForCommand(unCmd, unarchiveInlineWaitMs());
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     } else {
