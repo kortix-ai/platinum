@@ -2382,8 +2382,6 @@ const RESUME_SETTLE_WAIT_MS = 45_000;
 // relocation_snapshot_pending. An upload takes ~30 s for a small box and minutes
 // for a large one, so a short wait covers the common case and Retry-After the rest.
 const RESUME_SNAPSHOT_WAIT_MS = 15_000;
-/** How long a start waits for its last stop's volume commits still landing (markLandingOnStop). */
-const LANDING_WAIT_MS = 15_000;
 const RESUME_SNAPSHOT_UPLOAD_RECENT_MS = 10 * 60_000;
 const RESUME_SNAPSHOT_RETRY_AFTER_S = 10;
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
@@ -7979,21 +7977,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       )).limit(1).then((rows) => rows.length > 0);
     const earlyNeighbour = earlyHostId && earlyIp ? ipNeighbourActive(earlyHostId, earlyIp) : null;
     earlyNeighbour?.catch(() => {});
-    const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost, landing] = await Promise.all([
+    const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost] = await Promise.all([
       db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
       requiredSecretPolicyVForSandbox(id),
       sandboxMountPlacement(id),
       import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
       earlyHostId ? sourceHostQuery(earlyHostId) : null,
-      import('../vol/mounts').then((m) => m.sandboxLandingMounts(id)),
     ]);
-    // The last stop's final volume commits may still be landing behind it
-    // (a fraction of a second): the start waits for them, so its mounts open
-    // at the head that holds them and none is left out on another host.
-    if (landing.length) {
-      await import('../vol/mounts').then((m) => m.waitForLandingMounts(landing, LANDING_WAIT_MS));
-      timing.mark('vol_landing');
-    }
     const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
       ? earlyHost : await sourceHostQuery(hostId))[0];
     timing.mark('reads');

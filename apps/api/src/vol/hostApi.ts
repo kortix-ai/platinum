@@ -101,9 +101,6 @@ const CommitBody = IntentBody.extend({
   })).max(META_INLINE_MAX_ENTRIES).default([]),
   // A fast-acked commit: blocks on this host's NVMe and the L2 node, not in S3 yet.
   pendingBlocks: z.array(sha).max(PENDING_BLOCKS_MAX).default([]),
-  // A stop commit this host lands for a silent host (volume.land): submitted
-  // as that host's, only while a volume.land asks this host to (landing.ts).
-  landFor: z.string().max(64).optional(),
   l2Node: z.string().max(256).nullish(),
   // pendingNodes[i]: the L2 node pendingBlocks[i] was written to (a multi-node
   // L2 spreads one commit's blocks); l2Node when absent.
@@ -468,13 +465,6 @@ export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex:
 export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = CommitBody.parse(raw);
-    if (b.landFor && b.landFor !== hostId) {
-      const { landAllowed } = await import('./landing');
-      if (!b.mountId || !(await landAllowed(hostId, b.landFor, b.volumeId, b.commitId))) {
-        return denyMount(hostId, b.volumeId, b.mountId, `no volume.land asks this host to land ${b.commitId} for ${b.landFor}`);
-      }
-      return await hostSubmitCommit(b.landFor, { ...(raw as object), landFor: undefined, intentId: null });
-    }
     // An empty indexSha is only ever "the index follows", and only from a
     // sandbox's mount: the gateway and node replicas always index (merges
     // read it). submitCommit then holds it to the single writer's fast-forward.
@@ -1700,9 +1690,6 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         return;
       case 'volume.flush_l2':
         await onFlushL2Complete(cmd, body.status, r);
-        return;
-      case 'volume.land':
-        await import('./landing').then((l) => l.onLandComplete(cmd, body.status, r));
         return;
       case 'volume.prewarm':
         // Advisory (vol/prewarm.ts): the result stays on the command row.
