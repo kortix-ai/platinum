@@ -3221,14 +3221,16 @@ async function agentLacksReplaceFile(sandboxId: string): Promise<boolean> {
 
 // The answer for a file op that failed without the guest saying anything
 // about the path: its host did not answer (503), or a pull has the volume
-// under it unmounted (409 volume_busy). Both are retryable; neither is a 404
-// or a 500. null for anything else. A write takes the 503 only for a host
-// that never took the connection: one cut mid-write may have reached the guest.
+// under it unmounted past the guest's wait (409 volume_busy). Both are
+// retryable; neither is a 404 or a 500. A volume detached while the request
+// waited for it is a 409 volume_detached, not retryable. null for anything
+// else. A write takes the 503 only for a host that never took the connection:
+// one cut mid-write may have reached the guest.
 function fileOpRetryable(c: any, op: string, path: string, e: unknown): Response | null {
   const msg = (e as { message?: unknown } | null | undefined)?.message ?? String(e);
   const down = op === 'write' ? (isConnectionRefused(e) ? guestUnreachableResponse(e) : null) : guestUnreachableResponse(e);
   const m: GuestFileErrorResponse | null = down
-    ?? (/^volume_busy:/.test(String(msg)) ? guestFileErrorResponse(op, path, String(msg)) : null);
+    ?? (/^volume_(?:busy|detached):/.test(String(msg)) ? guestFileErrorResponse(op, path, String(msg)) : null);
   return m ? retryableFileAnswer(c, m) : null;
 }
 

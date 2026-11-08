@@ -93,6 +93,17 @@ test('a path under a volume a pull has unmounted is 409 volume_busy', async () =
   }
 });
 
+test('a volume detached while the request waited for it is 409 volume_detached, not retryable', async () => {
+  fail = () => new Error('volume_detached: the volume at /data was detached');
+  for (const [method, url] of calls) {
+    const res = await app.request(url.replace('/root', '/data'), { method });
+    expect([method, url, res.status]).toEqual([method, url, 409]);
+    const body = await res.json() as any;
+    expect(body.code).toBe('volume_detached');
+    expect(body.retryable).toBeUndefined();
+  }
+});
+
 test('a missing file is still the 404 path_not_found it was', async () => {
   fail = () => new Error('open /root/x: no such file or directory');
   const res = await app.request('/sbx_s/files?path=/root/x');
