@@ -1088,7 +1088,7 @@ func handleReadFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
-	if busy := volBusyPath(r.Path); busy != "" {
+	if busy := volAwaitPath(r.Path); busy != "" {
 		_ = writeJSON(c, resp{OK: false, Error: busy})
 		return
 	}
@@ -1149,9 +1149,11 @@ func handleWriteFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
-	if busy := volBusyPath(r.Path); r.Root == "" && busy != "" {
-		_ = writeJSON(c, resp{OK: false, Error: busy})
-		return
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
 	}
 	if r.Size < 0 {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
@@ -1278,9 +1280,11 @@ func handleReplaceFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
-	if busy := volBusyPath(r.Path); r.Root == "" && busy != "" {
-		_ = writeJSON(c, resp{OK: false, Error: busy})
-		return
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
 	}
 	// A trailing slash and an existing directory are both "the target is a
 	// directory". Checked BEFORE MkdirAll so a refused request creates nothing:
@@ -1379,7 +1383,7 @@ func doStatFile(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
-	if busy := volBusyPath(path); busy != "" {
+	if busy := volAwaitPath(path); busy != "" {
 		return resp{OK: false, Error: busy}
 	}
 	st, err := os.Stat(path)
@@ -1393,7 +1397,7 @@ func doListDir(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
-	if busy := volBusyPath(path); busy != "" {
+	if busy := volAwaitPath(path); busy != "" {
 		return resp{OK: false, Error: busy}
 	}
 	entries, err := os.ReadDir(path)
@@ -1420,7 +1424,7 @@ func doDeletePath(path string, recurse bool) resp {
 	if path == "" || path == "/" {
 		return resp{OK: false, Error: "refusing"}
 	}
-	if busy := volBusyPath(path); busy != "" {
+	if busy := volAwaitPath(path); busy != "" {
 		return resp{OK: false, Error: busy}
 	}
 	var err error
@@ -1439,7 +1443,7 @@ func doMkdir(path string, mode uint32) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
-	if busy := volBusyPath(path); busy != "" {
+	if busy := volAwaitPath(path); busy != "" {
 		return resp{OK: false, Error: busy}
 	}
 	m := os.FileMode(mode)

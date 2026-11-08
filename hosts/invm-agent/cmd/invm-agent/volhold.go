@@ -12,15 +12,19 @@ package main
 //
 // vol_unmount with hold set therefore leaves an empty read-only tmpfs, the
 // hold, on the mount point. A write there fails (EROFS) instead of landing on
-// the root disk, and the file API answers volume_busy for any path under it.
+// the root disk. A file-API request for a path under it waits for the volume
+// to come back (volAwaitPath, bounded by volAwaitBound) and is then served as
+// if it had arrived after the pull; only past the bound does it answer
+// volume_busy.
 // vol_mount mounts the volume on top of the hold, which stays underneath: the
 // next pull's unmount uncovers it without a moment of bare directory. A
 // vol_unmount without hold (a detach) removes it.
 //
 // Like the rest of vol.go this keeps no registry: a hold is a tmpfs whose
-// source is volHoldSource, read from mountinfo. The one piece of memory is
+// source is volHoldSource, read from mountinfo. Memory holds two things:
 // volHoldPending, which covers the file API between the start of the unmount
-// and the hold's mount.
+// and the hold's mount, and volAway, which wakes the requests waiting at a
+// mount path the moment vol_mount (or a detach) settles it.
 
 import (
 	"fmt"
@@ -28,6 +32,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -41,7 +46,8 @@ const volErrVolumeBusy = "volume_busy"
 
 var (
 	volHoldMu      sync.Mutex
-	volHoldPending = map[string]bool{} // mount paths whose unmount is under way with a hold
+	volHoldPending = map[string]bool{}         // mount paths whose unmount is under way with a hold
+	volAway        = map[string]*volAwayWait{} // mount paths file-API requests wait on
 	// volHoldMaybe is false only once mountinfo showed no hold and none was
 	// made since: the file API then skips the mountinfo read. It starts true,
 	// since an agent_upgrade re-exec inherits the mount table.
@@ -149,21 +155,29 @@ func volDropHolds(mountPath string) {
 // volBusyPath returns the error the file API answers for path while a pull
 // has the volume under it unmounted, or "" when path is not under one.
 func volBusyPath(path string) string {
+	if mp, busy := volBusyMount(path); busy {
+		return volBusyErr(mp)
+	}
+	return ""
+}
+
+// volBusyMount returns the mount path of the pulled volume path is under.
+func volBusyMount(path string) (string, bool) {
 	if path == "" || !volHoldMaybe.Load() {
-		return ""
+		return "", false
 	}
 	p := filepath.Clean(path)
 	volHoldMu.Lock()
 	for mp := range volHoldPending {
 		if pathWithin(p, mp) {
 			volHoldMu.Unlock()
-			return volBusyErr(mp)
+			return mp, true
 		}
 	}
 	volHoldMu.Unlock()
 	mounts, err := volHoldMountinfo()
 	if err != nil {
-		return ""
+		return "", false
 	}
 	// The mount that path resolves through: the deepest mount point above
 	// it, and of those mounted there, the last.
@@ -184,11 +198,114 @@ func volBusyPath(path string) string {
 		volHoldMu.Unlock()
 	}
 	if best != "" && volHeldAt(mounts, best) {
-		return volBusyErr(best)
+		return best, true
 	}
-	return ""
+	return "", false
 }
 
 func volBusyErr(mountPath string) string {
-	return fmt.Sprintf("%s: the volume at %s is being pulled and is not mounted; retry shortly", volErrVolumeBusy, mountPath)
+	return fmt.Sprintf("%s: the volume at %s is being pulled and was not mounted again within %s; retry shortly", volErrVolumeBusy, mountPath, volAwaitBound)
+}
+
+// volAwaitBound is how long a file-API request under a pulled volume waits
+// for it. Past it the request answers volume_busy (retryable). A pull that
+// commits little remounts well inside it; the control plane's deadlines for
+// the file verbs leave room for it.
+var volAwaitBound = 10 * time.Second
+
+// volAwaitRecheck re-reads the mount table while waiting: a mount made by
+// another process (a --vol-exec, a re-exec'd agent) wakes nothing here.
+var volAwaitRecheck = 250 * time.Millisecond
+
+// volAwayWait is closed when its mount path is settled: the volume is back
+// (err ""), or the wait ends with err as the answer.
+type volAwayWait struct {
+	done chan struct{}
+	err  string
+}
+
+// volAwayAt returns the wait at mountPath, made if none. Under volHoldMu.
+func volAwayAt(mountPath string) *volAwayWait {
+	w := volAway[mountPath]
+	if w == nil {
+		w = &volAwayWait{done: make(chan struct{})}
+		volAway[mountPath] = w
+	}
+	return w
+}
+
+// volAwayEnd wakes the requests waiting at mountPath with err.
+func volAwayEnd(mountPath, err string) {
+	volHoldMu.Lock()
+	defer volHoldMu.Unlock()
+	if w := volAway[mountPath]; w != nil {
+		w.err = err
+		close(w.done)
+		delete(volAway, mountPath)
+	}
+}
+
+// volMountDone settles mountPath after a vol_mount (or an unmount that left
+// the volume mounted). On success the volume is back: waiters are served.
+// On failure the pull's fallback may still remount, so waiters answer
+// volume_busy at once (retryable) rather than sit out the bound.
+func volMountDone(mountPath string, ok bool) {
+	if mountPath == "" {
+		return
+	}
+	if ok {
+		volEndHold(mountPath)
+		volAwayEnd(mountPath, "")
+		return
+	}
+	volAwayEnd(mountPath, fmt.Sprintf("%s: the volume at %s could not be mounted again after a pull; retry shortly", volErrVolumeBusy, mountPath))
+}
+
+// volDetached settles mountPath after a detach: the volume is not coming
+// back, so a request that waited for it fails instead of landing on the
+// directory left behind.
+func volDetached(mountPath string) {
+	volEndHold(mountPath)
+	volAwayEnd(mountPath, fmt.Sprintf("%s: the volume at %s was detached", volErrVolumeDetached, mountPath))
+}
+
+// volErrVolumeDetached prefixes the answer to a request that waited for a
+// volume which was detached instead of mounted again.
+const volErrVolumeDetached = "volume_detached"
+
+// volAwaitPath is the file API's gate for path. Under a volume a pull has
+// unmounted, it waits until the volume is back and returns "", so the
+// request is served; it returns an error instead when the bound passes
+// (volume_busy), the volume is detached, or the remount fails. Anywhere else
+// it returns "" at once. It takes no lock while waiting, and no vol_* verb
+// passes through it, so a waiting request never holds up the pull itself.
+func volAwaitPath(path string) string {
+	mp, busy := volBusyMount(path)
+	if !busy {
+		return ""
+	}
+	bound := time.NewTimer(volAwaitBound)
+	defer bound.Stop()
+	tick := time.NewTicker(volAwaitRecheck)
+	defer tick.Stop()
+	for {
+		volHoldMu.Lock()
+		w := volAwayAt(mp)
+		volHoldMu.Unlock()
+		select {
+		case <-w.done:
+			if w.err != "" {
+				return w.err
+			}
+		case <-tick.C:
+		case <-bound.C:
+			if mp, busy = volBusyMount(path); busy {
+				return volBusyErr(mp)
+			}
+			return ""
+		}
+		if mp, busy = volBusyMount(path); !busy {
+			return ""
+		}
+	}
 }

@@ -353,7 +353,15 @@ func validVolMountPath(p string) error {
 	return nil
 }
 
+// doVolMount mounts a volume disk, and ends the wait of file-API requests
+// held at its mount path by a pull (volhold.go).
 func doVolMount(r req) resp {
+	out := doVolMountDisk(r)
+	volMountDone(r.MountPath, out.OK)
+	return out
+}
+
+func doVolMountDisk(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
@@ -397,7 +405,6 @@ func doVolMount(r req) resp {
 				if hasView {
 					out.ViewPath = view
 				}
-				volEndHold(r.MountPath)
 				return out
 			}
 		}
@@ -434,7 +441,6 @@ func doVolMount(r req) resp {
 	if view != "" {
 		out := volMountView(d, view, r.MountPath, mounts)
 		if out.OK {
-			volEndHold(r.MountPath)
 			return out
 		}
 		// A view that cannot be set up (no writable /run, a filesystem that
@@ -460,7 +466,6 @@ func doVolMount(r req) resp {
 		undo()
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
-	volEndHold(r.MountPath)
 	if !r.ReadOnly {
 		growMountedVolume(r.Serial, r.MountPath)
 	}
@@ -883,12 +888,12 @@ func doVolUnmount(r req) resp {
 	}
 	if r.Hold && validVolMountPath(r.MountPath) == nil {
 		// From here until the volume is back, the mount point must not take
-		// writes: the file API refuses paths under it at once, and the hold
-		// covers the directory as soon as the volume is off it.
+		// writes: file-API requests under it wait for the remount, and the
+		// hold covers the directory as soon as the volume is off it.
 		volBeginHold(r.MountPath)
 		out := doVolUnmountDisk(r)
 		if !out.OK {
-			volEndHold(r.MountPath) // still mounted: nothing to hold
+			volMountDone(r.MountPath, true) // still mounted: nothing to hold
 			return out
 		}
 		if err := volPlaceHold(r.MountPath); err != nil {
@@ -904,7 +909,7 @@ func doVolUnmount(r req) resp {
 	out := doVolUnmountDisk(r)
 	if out.OK && r.MountPath != "" {
 		volDropHolds(r.MountPath)
-		volEndHold(r.MountPath)
+		volDetached(r.MountPath)
 	}
 	return out
 }
