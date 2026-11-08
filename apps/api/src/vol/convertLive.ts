@@ -77,6 +77,7 @@ export async function convertLive(orgId: string, volumeId: string, hooks: Hooks 
     }
     if (!s.ok) return stop('refused', `${s.refusal.code}: ${s.refusal.error}`);
     log(`[live] ${volumeId}: converting (${s.state}${'commitId' in s ? ` ${s.commitId}` : ''})`);
+    let asks = 0;
     for (;;) {
       const f = await format(volumeId);
       if (f === null) return stop('gone', 'deleted meanwhile');
@@ -85,7 +86,14 @@ export async function convertLive(orgId: string, volumeId: string, hooks: Hooks 
       if (finished(c) && Date.now() - new Date(c!.finished_at ?? Date.now()).getTime() > 3 * poll) {
         if (c!.status !== 'done') return stop('convert_failed', c!.error_message ?? c!.status);
         if (c!.result?.verified !== true) return stop('convert_failed', `${c!.result?.failed ?? '?'} blocks failed verification`);
-        return stop('not_flipped', 'verified, but a holder the flip cannot move appeared (see the volume\'s mounts)');
+        // Verified, not flipped: a holder the flip cannot move was there at
+        // the answer, or the control plane that took it restarted (or runs
+        // an older flip). Asking again flips on the verified commit, or
+        // converts what changed.
+        if (++asks > 3) return stop('not_flipped', 'verified, but not flipped after 3 asks (see the volume\'s mounts)');
+        const again = await startConversion((await resolveVolume(orgId, volumeId))!, { hostId: hooks.hostId ?? null });
+        if (!again.ok && again.refusal.code !== 'head_not_durable') return stop('not_flipped', `${again.refusal.code}: ${again.refusal.error}`);
+        if (again.ok) log(`[live] ${volumeId}: asked again: ${again.state}`);
       }
       if (Date.now() > deadline) return stop('convert_failed', 'timed out');
       await sleep(poll);
