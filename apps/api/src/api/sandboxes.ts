@@ -24,6 +24,8 @@ import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '..
 import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
+import { claimResidentStart } from '../sandboxStartClaim';
+import { mountPlacementForRows } from '../vol/mounts';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -7897,7 +7899,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // row → 0 rows → 409. sbx.state (loaded) still drives the stopped-vs-archived
     // branch below; the winner owns the row from here.
     // prev: billable_since BEFORE the claim, which re-stamps it on the way out of 'archived'.
-    const claimed = await db.execute(sqlExpr`
+    const claimStatement = sqlExpr`
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
@@ -7906,7 +7908,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
-                 (SELECT billable_since FROM prev) AS prev_billable_since`);
+                 (SELECT billable_since FROM prev) AS prev_billable_since`;
+    // Archived starts retain their billing settlement before any placement read.
+    // A stopped row can race an archive, so discard the batch facts when the
+    // claim actually took an archived row too. Test doubles keep the old path.
+    const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
+      ? await claimResidentStart(id, claimStatement) : undefined;
+    const claimed = residentBatch ? residentBatch.claimed : await db.execute(claimStatement);
+    const residentFacts = (claimed as any[])[0]?.state === 'starting' ? residentBatch?.facts : undefined;
     timing.mark('claim');
     if (!(claimed as any[]).length) {
       // Lost the race to another /start (or the box moved): join the winner.
@@ -7962,8 +7971,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         'cpuFeatures', ${hosts.metadata}->'cpuFeatures',
         'kernelRelease', ${hosts.metadata}->'kernelRelease'))`,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
-    const earlyHostId = sbx.hostId;
-    const earlyIp = sbx.internalIp;
+    const earlyHostId = residentFacts?.taken.hostId ?? sbx.hostId;
+    const earlyIp = residentFacts?.taken.internalIp ?? sbx.internalIp;
     const ipNeighbourActive = (hostId: string, ip: string) => db.select({ n: sandboxes.id })
       .from(sandboxes)
       .where(and(
@@ -7975,9 +7984,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         isNull(sandboxes.deletedAt),
         inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
       )).limit(1).then((rows) => rows.length > 0);
-    const earlyNeighbour = earlyHostId && earlyIp ? ipNeighbourActive(earlyHostId, earlyIp) : null;
+    const earlyNeighbour = residentFacts ? Promise.resolve(residentFacts.neighbour)
+      : earlyHostId && earlyIp ? ipNeighbourActive(earlyHostId, earlyIp) : null;
     earlyNeighbour?.catch(() => {});
-    const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost] = await Promise.all([
+    const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost] = residentFacts ? [
+      [residentFacts.taken], residentFacts.minSecretPolicyV, mountPlacementForRows(residentFacts.placementRows), residentFacts.rootSandbox,
+      residentFacts.sourceHost ? [{ ...residentFacts.sourceHost, lastHeartbeat: residentFacts.sourceHost.lastHeartbeat ? new Date(residentFacts.sourceHost.lastHeartbeat) : null }] : [],
+    ] as const : await Promise.all([
       db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
       requiredSecretPolicyVForSandbox(id),
       sandboxMountPlacement(id),
