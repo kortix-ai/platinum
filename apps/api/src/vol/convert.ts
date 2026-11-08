@@ -519,7 +519,7 @@ async function holdRun(vol: VolumeRecord, deadline: number): Promise<HoldOutcome
   // The stop's last commit lands a moment after the stop answers.
   const settleBy = Math.min(deadline, Date.now() + SETTLE_MS);
   for (;;) {
-    const [v] = await db.execute(sql`SELECT COALESCE(vol_format, 1) AS f, durable_seq, commit_seq, ${writersSql('id')} AS w FROM volumes WHERE id = ${vol.id} AND deleted_at IS NULL`) as Array<{ f: number; durable_seq: number; commit_seq: number; w: number }>;
+    const [v] = await db.execute(sql`SELECT COALESCE(v.vol_format, 1) AS f, v.durable_seq, v.commit_seq, ${writersSql('v.id')} AS w FROM volumes v WHERE v.id = ${vol.id} AND v.deleted_at IS NULL`) as Array<{ f: number; durable_seq: number; commit_seq: number; w: number }>;
     if (!v) return 'format1';
     if (Number(v.f) >= 2) return 'flipped';
     if (Number(v.w) === 0 && Number(v.durable_seq) >= Number(v.commit_seq)) break;

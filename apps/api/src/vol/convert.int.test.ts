@@ -643,6 +643,13 @@ dbTest('a start whose delta fails, is too large or runs out of time goes on with
   const open = (await convertCommands(c.volId)).filter((x: any) => ['pending', 'in_progress'].includes(x.status));
   expect(open.map((x: any) => x.payload.aborted)).toEqual([true]);
   expect(await fmt(c.volId)).toBe(1);
+  // A root mount still held by the last session (the stop's close not reported): the hold ends unsettled and converts nothing.
+  const held = await makeVolume({ mountPath: '/' });
+  const sh = await stoppedRoot(held.volId, held.headId, 'mounted');
+  await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${sh}`;
+  await finishedPass(held.volId, { commitId: held.headId, imageSha: held.imageSha });
+  expect(await convertRootAtStart(sh, orgId, held.volId, 300)).toBe('not_settled');
+  expect((await convertCommands(held.volId)).filter((x: any) => x.status === 'pending')).toHaveLength(0);
   // A start that finds no verified pass holds nothing and starts no conversion.
   const d = await makeVolume({ mountPath: '/' });
   const sd = await stoppedRoot(d.volId, d.headId);
