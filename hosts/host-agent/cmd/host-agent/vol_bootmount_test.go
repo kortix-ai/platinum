@@ -289,7 +289,11 @@ func TestVolResumeReportsGoOutBesideTheRestore(t *testing.T) {
 		<-release
 		return nil
 	}
+	// The pull to head runs after the resume returns; the test waits for it so
+	// the seams are not restored under it.
+	pulled := make(chan struct{}, 1)
 	volPullAfterResumeFn = func(context.Context, string, string, *vold.CommitRef) (map[string]any, error) {
+		pulled <- struct{}{}
 		return map[string]any{}, nil
 	}
 	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
@@ -318,6 +322,11 @@ func TestVolResumeReportsGoOutBesideTheRestore(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the resume never returned")
+	}
+	select {
+	case <-pulled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pull after restore never ran")
 	}
 }
 
