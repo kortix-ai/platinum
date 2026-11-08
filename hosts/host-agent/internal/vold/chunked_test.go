@@ -5,11 +5,15 @@ package vold
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -328,5 +332,92 @@ func TestChunkedPolicyWithoutWriter(t *testing.T) {
 	blk := m.ls.Load().base.Blocks[1]
 	if ok, _ := ms.Has(ctx, "org", blk.String()); !ok {
 		t.Fatal("a mount without a chunk writer did not store the block whole")
+	}
+}
+
+// A format 1 mount moved to format 2 live (Mount.SetFormat): what it committed
+// before stays whole, the next commit writes recipes, everything reads back,
+// and the move is in state.json. It waits for a commit in flight, and never
+// lowers or skips to format 3.
+func TestSetFormatMovesALiveMount(t *testing.T) {
+	const size = 6 * BlockSize
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	ch := &testChunker{st: ms}
+	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, &fakeIndex{pageBytes: 64}
+	m.st.Policy.WriteBehind = true
+	rng := rand.New(rand.NewSource(7))
+	model := make([]byte, size)
+	write := func(off int64, n int) {
+		b := make([]byte, n)
+		rng.Read(b)
+		if err := m.writeAt(ctx, b, off); err != nil {
+			t.Fatal(err)
+		}
+		copy(model[off:], b)
+	}
+	commit := func() {
+		t.Helper()
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(BlockSize, BlockSize)
+	commit()
+	old := m.ls.Load().base.Blocks[1]
+	if ok, _ := ms.Has(ctx, "org", old.String()); !ok || len(ch.reqs) != 0 {
+		t.Fatal("format 1 did not store its block whole")
+	}
+
+	// A commit in flight holds the move back; the caller's deadline ends the wait.
+	m.commitMu.Lock()
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	if _, err := m.SetFormat(short, FormatChunked, true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("with a commit in flight: %v, want the deadline", err)
+	}
+	cancel()
+	m.commitMu.Unlock()
+	if m.st.Policy.Format != 0 {
+		t.Fatal("a move that did not happen changed the policy")
+	}
+	if _, err := m.SetFormat(ctx, FormatPacked, false); err == nil {
+		t.Fatal("format 3 set live")
+	}
+	if f, err := m.SetFormat(ctx, FormatChunked, true); err != nil || f != FormatChunked {
+		t.Fatalf("SetFormat: %d %v", f, err)
+	}
+	if f, err := m.SetFormat(ctx, FormatChunked, false); err != nil || f != FormatChunked || !m.st.Policy.DenseRecipes {
+		t.Fatalf("again: %d %v (idempotent, policy kept)", f, err)
+	}
+	if p := m.st.Policy; p.Format != FormatChunked || !p.DenseRecipes || p.WriteBehind {
+		t.Fatalf("policy %+v", p)
+	}
+	var saved mountState
+	if b, err := os.ReadFile(filepath.Join(m.dir, "state.json")); err != nil || json.Unmarshal(b, &saved) != nil || saved.Policy.Format != FormatChunked {
+		t.Fatalf("state.json: format %d %v", saved.Policy.Format, err)
+	}
+
+	write(3*BlockSize+4096, 3*BlockSize/2)
+	commit()
+	if len(ch.reqs) == 0 {
+		t.Fatal("the commit after the move did not go through the chunk writer")
+	}
+	for _, blk := range []int64{3, 4} {
+		if _, err := ms.GetRecipe(ctx, "org", m.ls.Load().base.Blocks[blk].String()); err != nil {
+			t.Fatalf("block %d after the move: %v", blk, err)
+		}
+	}
+	if m.ls.Load().base.Blocks[1] != old {
+		t.Fatal("an untouched whole block changed")
+	}
+	for _, s := range m.ls.Load().base.Blocks {
+		if !s.IsZero() {
+			m.d.l1.Evict("org", s.String())
+		}
+	}
+	got := make([]byte, size)
+	if err := m.readAt(ctx, got, 0); err != nil || !bytes.Equal(got, model) {
+		t.Fatalf("read back across formats: %v", err)
 	}
 }

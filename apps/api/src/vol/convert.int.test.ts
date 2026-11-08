@@ -253,3 +253,119 @@ dbTest('verify-only never flips and runs while the volume is mounted', async () 
   const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
   expect(v.vol_format).toBe(1);
 });
+
+// A volume a running sandbox writes to: its head moves every few seconds, so
+// the flip takes the verified commit anyway and moves the writer live.
+async function liveMount(volId: string, headId: string, o: { mountPath?: string; state?: string; exclusive?: boolean } = {}): Promise<string> {
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running' });
+  const id = `vm_cv_${Math.random().toString(36).slice(2, 10)}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, exclusive)
+           VALUES (${id}, ${volId}, ${orgId}, ${sbx}, ${hostId}, ${o.mountPath ?? '/data'}, 3, ${headId}, ${headId}, ${o.state ?? 'mounted'}, ${o.exclusive ?? false})`;
+  return id;
+}
+
+async function liveCapable(v = 2) {
+  await pg`UPDATE hosts SET state = 'ready', vol_v = 14, vol_config_fingerprint = ${FP}, last_heartbeat = now(),
+           metadata = ${pg.json({ volChunkV: 2, volConvertV: v })} WHERE id = ${hostId}`;
+}
+
+async function moveHead(volId: string): Promise<string> {
+  const id = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${id}, ${volId}, ${orgId}, 2, true, 'fast', 'mount', ${sha('9')}, ${sha('e')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${id}, commit_seq = 2, durable_seq = 1 WHERE id = ${volId}`;
+  return id;
+}
+
+dbTest('a live writer: converted while it writes, flipped behind its moving head, and sent volume.format in the flip', async () => {
+  const { startConversion, onConvertCommandComplete, liveWriterMoves } = await import('./convert');
+  await liveCapable();
+  const { volId, headId, imageSha } = await makeVolume();
+  const mountId = await liveMount(volId, headId);
+  const t0 = new Date(Date.now() - 1000);
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'queued', commitId: headId });
+  const [cmd] = await convertCommands(volId);
+  await moveHead(volId); // the writer committed meanwhile, and that commit is not durable yet
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(2);
+  const moves = await pg`SELECT host_id, payload FROM host_commands WHERE op = 'volume.format' AND payload->>'volumeId' = ${volId}`;
+  expect(moves).toHaveLength(1);
+  expect(moves[0]).toMatchObject({ host_id: hostId, payload: { volumeId: volId, mountId, generation: 3, format: 2 } });
+  expect(await liveWriterMoves(volId, t0)).toMatchObject({ live: 1, pending: 1, done: 0, failed: 0 });
+  // No further round: the flip did not need the head.
+  expect(await convertCommands(volId)).toHaveLength(1);
+});
+
+dbTest('a holder the flip cannot move keeps the volume format 1', async () => {
+  const { startConversion } = await import('./convert');
+  // A host without volume.format.
+  await liveCapable(1);
+  const a = await makeVolume();
+  await liveMount(a.volId, a.headId);
+  expect(await startConversion(await volOf(a.volId))).toMatchObject({ ok: false, refusal: { code: 'volume_mounted' } });
+  await liveCapable();
+  // A parked row beside the live writer; an exclusive mount; a root disk mount.
+  const b = await makeVolume();
+  await liveMount(b.volId, b.headId);
+  await liveMount(b.volId, b.headId, { state: 'parked' });
+  const c = await makeVolume();
+  await liveMount(c.volId, c.headId, { exclusive: true });
+  const d = await makeVolume({ mountPath: '/' });
+  await liveMount(d.volId, d.headId, { mountPath: '/' });
+  for (const x of [b, c]) expect(await startConversion(await volOf(x.volId))).toMatchObject({ ok: false, refusal: { code: 'volume_mounted' } });
+  expect(await startConversion(await volOf(d.volId), { allowRoot: true })).toMatchObject({ ok: false, refusal: { code: 'volume_mounted' } });
+});
+
+dbTest('a holder that arrives during the conversion blocks the live flip', async () => {
+  const { startConversion, onConvertCommandComplete } = await import('./convert');
+  await liveCapable();
+  const { volId, headId, imageSha } = await makeVolume();
+  await liveMount(volId, headId);
+  await startConversion(await volOf(volId));
+  const [cmd] = await convertCommands(volId);
+  await moveHead(volId);
+  await liveMount(volId, headId, { state: 'pending' });
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(1);
+  expect(await pg`SELECT 1 FROM host_commands WHERE op = 'volume.format' AND payload->>'volumeId' = ${volId}`).toHaveLength(0);
+});
+
+dbTest('finish converts a flipped volume\'s head and flips nothing; it is refused before the flip', async () => {
+  const { finishConversion, onConvertCommandComplete } = await import('./convert');
+  await liveCapable();
+  const before = await makeVolume();
+  expect(await finishConversion(await volOf(before.volId))).toMatchObject({ ok: false, refusal: { code: 'not_flipped' } });
+  const { volId, headId, imageSha } = await makeVolume({ format: 2 });
+  await liveMount(volId, headId);
+  const out = await finishConversion(await volOf(volId));
+  expect(out).toMatchObject({ ok: true, state: 'queued', commitId: headId });
+  const [cmd] = await convertCommands(volId);
+  expect(cmd.payload).toMatchObject({ finish: true, commit: { commitId: headId } });
+  await moveHead(volId);
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  // A head that moved meanwhile starts no round: the writer writes format 2.
+  expect(await convertCommands(volId)).toHaveLength(1);
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(2);
+});
+
+dbTest('a verified conversion whose flip never happened is flipped by asking again, past a head the live writer moved', async () => {
+  const { startConversion, onConvertCommandComplete } = await import('./convert');
+  await liveCapable();
+  const { volId, headId, imageSha } = await makeVolume();
+  await startConversion(await volOf(volId));
+  const [cmd] = await convertCommands(volId);
+  // The answer lands while a holder the flip cannot move is there (a start
+  // between states), so it does not flip; the next round is refused too.
+  const pendingId = await liveMount(volId, headId, { state: 'pending' });
+  await moveHead(volId);
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(verified(imageSha))}, finished_at = now() WHERE id = ${cmd.id}`;
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  expect((await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`)[0].vol_format).toBe(1);
+  // It becomes the live writer; asking again flips on the verified commit.
+  await pg`UPDATE volume_mounts SET state = 'mounted' WHERE id = ${pendingId}`;
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'flipped', commitId: headId });
+  expect(await pg`SELECT 1 FROM host_commands WHERE op = 'volume.format' AND payload->>'mountId' = ${pendingId}`).toHaveLength(1);
+});

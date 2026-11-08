@@ -1,0 +1,136 @@
+// Format 1 to 2 conversion of a volume a running sandbox writes to
+// (vol/convert.ts has the flip and the move; this drives one volume through
+// them and says what happened at each step):
+//
+//   1. convert the head while the sandbox writes (volume.gateway.convert);
+//   2. the control plane flips the volume on the verified answer and sends
+//      volume.format to its live writers in the same transaction;
+//   3. wait for the writers to move (each answers at its next commit
+//      boundary); one re-send for a move that failed;
+//   4. finish: convert the head again, which stores recipes for the whole
+//      blocks the writers committed before they moved.
+//
+// Every step leaves a correct volume when it fails: before the flip it is
+// format 1 as before; after it, a whole block reads on a format 2 row.
+import { sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { resolveVolume } from './service';
+import { finishConversion, liveWriterMoves, moveLiveWriters, startConversion, VOL_CONVERT_OP } from './convert';
+
+export type LiveOutcome = {
+  volumeId: string;
+  /** Where it ended: 'done' (format 2, writers moved, finish verified), or the step that stopped it. */
+  result: 'done' | 'refused' | 'convert_failed' | 'not_flipped' | 'not_moved' | 'finish_failed' | 'gone';
+  detail?: string;
+  convertMs?: number;
+  /** From the flip to the last writer's move answering. */
+  moveMs?: number;
+  writers?: number;
+  finishMs?: number;
+  /** Distinct blocks the finish converted (the delta the writers committed whole). */
+  finishConverted?: number;
+};
+
+type Hooks = { sleep?: (ms: number) => Promise<void>; log?: (s: string) => void; pollMs?: number; timeoutMs?: number; hostId?: string | null };
+
+type Cmd = { id: string; status: string; result: any; error_message: string | null; created_at: Date; finished_at: Date | null };
+
+async function command(id: string): Promise<Cmd | undefined> {
+  const [c] = await db.execute(sql`SELECT id, status, result, error_message, created_at, finished_at FROM host_commands WHERE id = ${id}`) as Cmd[];
+  return c;
+}
+
+/** The newest conversion command of the volume (the CP may have started a later round itself). */
+async function latestConvert(volumeId: string): Promise<Cmd | undefined> {
+  const [c] = await db.execute(sql`SELECT id, status, result, error_message, created_at, finished_at FROM host_commands
+     WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${volumeId} ORDER BY created_at DESC LIMIT 1`) as Cmd[];
+  return c;
+}
+
+async function format(volumeId: string): Promise<number | null> {
+  const [v] = await db.execute(sql`SELECT vol_format, deleted_at FROM volumes WHERE id = ${volumeId}`) as Array<{ vol_format: number | null; deleted_at: unknown }>;
+  return !v || v.deleted_at ? null : Number(v.vol_format ?? 1);
+}
+
+const finished = (c: Cmd | undefined) => !!c && !['pending', 'in_progress'].includes(c.status);
+
+export async function convertLive(orgId: string, volumeId: string, hooks: Hooks = {}): Promise<LiveOutcome> {
+  const sleep = hooks.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const log = hooks.log ?? ((s: string) => console.log(s));
+  const poll = hooks.pollMs ?? 2000;
+  const deadline = Date.now() + (hooks.timeoutMs ?? 4 * 3600_000);
+  const out: LiveOutcome = { volumeId, result: 'done' };
+  const stop = (result: LiveOutcome['result'], detail: string) => { out.result = result; out.detail = detail; log(`[live] ${volumeId}: ${result}: ${detail}`); return out; };
+  const vol = await resolveVolume(orgId, volumeId);
+  if (!vol) return stop('gone', 'no such volume');
+
+  // 1-2: convert, flip (the control plane flips as it records the answer).
+  const t0 = Date.now();
+  if ((await format(volumeId)) === 1) {
+    const s = await startConversion(vol, { hostId: hooks.hostId ?? null });
+    if (!s.ok) return stop('refused', `${s.refusal.code}: ${s.refusal.error}`);
+    log(`[live] ${volumeId}: converting (${s.state}${'commitId' in s ? ` ${s.commitId}` : ''})`);
+    for (;;) {
+      const f = await format(volumeId);
+      if (f === null) return stop('gone', 'deleted meanwhile');
+      if (f >= 2) break;
+      const c = await latestConvert(volumeId);
+      if (finished(c) && Date.now() - new Date(c!.finished_at ?? Date.now()).getTime() > 3 * poll) {
+        if (c!.status !== 'done') return stop('convert_failed', c!.error_message ?? c!.status);
+        if (c!.result?.verified !== true) return stop('convert_failed', `${c!.result?.failed ?? '?'} blocks failed verification`);
+        return stop('not_flipped', 'verified, but a holder the flip cannot move appeared (see the volume\'s mounts)');
+      }
+      if (Date.now() > deadline) return stop('convert_failed', 'timed out');
+      await sleep(poll);
+    }
+  }
+  const conv = await latestConvert(volumeId);
+  const flippedAt = conv?.finished_at ? new Date(conv.finished_at) : new Date();
+  out.convertMs = conv?.finished_at ? new Date(conv.finished_at).getTime() - new Date(conv.created_at).getTime() : Date.now() - t0;
+  log(`[live] ${volumeId}: format 2 (convert ${(out.convertMs / 1000).toFixed(1)} s)`);
+
+  // 3: the writers move.
+  const since = conv ? new Date(conv.created_at) : new Date(t0);
+  let resent = false;
+  for (;;) {
+    const m = await liveWriterMoves(volumeId, since);
+    out.writers = m.live;
+    if (m.pending === 0 && m.failed === 0) break;
+    if (m.pending === 0 && m.failed > 0) {
+      if (resent) return stop('not_moved', `${m.failed} move(s) failed twice; those mounts write whole blocks (correct) until their next start`);
+      resent = true;
+      log(`[live] ${volumeId}: ${m.failed} move(s) failed; sending again`);
+      await moveLiveWriters(volumeId);
+      continue;
+    }
+    if (Date.now() > deadline) return stop('not_moved', 'timed out waiting for volume.format');
+    await sleep(poll);
+  }
+  const [last] = await db.execute(sql`SELECT max(finished_at) AS at FROM host_commands WHERE op = 'volume.format' AND payload->>'volumeId' = ${volumeId} AND created_at >= ${since.toISOString()}::timestamptz`) as Array<{ at: Date | null }>;
+  out.moveMs = last?.at ? Math.max(0, new Date(last.at).getTime() - flippedAt.getTime()) : 0;
+  log(`[live] ${volumeId}: ${out.writers} writer(s) moved (${out.moveMs} ms after the flip)`);
+
+  // 4: finish. A head not yet durable is asked for again.
+  const tf = Date.now();
+  let fid: string | null = null;
+  while (!fid) {
+    const r = await finishConversion((await resolveVolume(orgId, volumeId))!, { hostId: hooks.hostId ?? null });
+    if (r.ok && 'commandId' in r) fid = r.commandId;
+    else if (!r.ok && r.refusal.code !== 'head_not_durable') return stop('finish_failed', `${r.refusal.code}: ${r.refusal.error}`);
+    else if (Date.now() > deadline) return stop('finish_failed', 'head never durable');
+    else await sleep(poll);
+  }
+  for (;;) {
+    const c = await command(fid);
+    if (finished(c)) {
+      out.finishMs = Date.now() - tf;
+      out.finishConverted = Number(c!.result?.converted ?? 0);
+      if (c!.status !== 'done' || c!.result?.verified !== true) return stop('finish_failed', c!.error_message ?? `${c!.result?.failed ?? '?'} blocks failed verification`);
+      break;
+    }
+    if (Date.now() > deadline) return stop('finish_failed', 'timed out');
+    await sleep(poll);
+  }
+  log(`[live] ${volumeId}: done (finish converted ${out.finishConverted} blocks in ${((out.finishMs ?? 0) / 1000).toFixed(1)} s)`);
+  return out;
+}

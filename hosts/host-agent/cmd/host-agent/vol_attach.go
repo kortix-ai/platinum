@@ -1350,6 +1350,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.prewarm": volCmdPrewarm,
 	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
 	"volume.rpo": volCmdRpo,
+	// A live mount of a volume flipped to format 2 commits format 2 from
+	// its next commit (no reopen): vold SetFormat.
+	"volume.format": volCmdFormat,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
 }
@@ -1953,6 +1956,38 @@ func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
+}
+
+// volCmdFormat moves a live mount to the format its volume was flipped to
+// (vol/convert.ts). The generation pins the mount the flip saw: a later one
+// was opened from the flipped row, format 2 already.
+func volCmdFormat(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID    string `json:"sandboxId"`
+		MountID      string `json:"mountId"`
+		Generation   int    `json:"generation"`
+		Format       int    `json:"format"`
+		DenseRecipes bool   `json:"denseRecipes"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.MountID == "" || p.Format == 0 {
+		return nil, fmt.Errorf("volume.format: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, p.MountID, p.Generation)
+	if errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed) {
+		return nil, errVolMountGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := c.SetFormat(ctx, p.MountID, mi.Generation, p.Format, p.DenseRecipes)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"mountId": p.MountID, "generation": mi.Generation, "format": f}, nil
 }
 
 func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {

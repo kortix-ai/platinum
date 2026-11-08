@@ -4,11 +4,56 @@ package vold
 
 import (
 	"context"
+	"fmt"
+	"log"
 )
 
 // FormatChunked is the volume format of chunked block storage
 // (volimg.FormatChunked, Policy.Format).
 const FormatChunked = 2
+
+// SetFormat moves a live format 1 mount to format 2 once the control plane
+// has flipped its volume (vol/convert.ts): the next commit writes its changed
+// blocks as recipes. It waits for the commit in flight, if any, so no try
+// changes format half way; the guest is never paused for it. What a format 2
+// mount is told besides its format comes with it: denseRecipes, and no
+// write-behind (whole blocks stored ahead of the commit). Persisted in
+// state.json, so a daemon restart keeps it. Idempotent; it never lowers a
+// format, and format 3 (packed) needs an open of its own.
+func (m *Mount) SetFormat(ctx context.Context, format int, denseRecipes bool) (int, error) {
+	if format != FormatChunked {
+		return 0, fmt.Errorf("vold: format %d cannot be set on a live mount", format)
+	}
+	if m.st.ReadOnly {
+		return 0, ErrReadOnly
+	}
+	if m.d.cfg.Chunks == nil {
+		return 0, fmt.Errorf("vold: this host has no chunk store")
+	}
+	release := m.yieldRetries()
+	err := m.lockCommit(ctx)
+	release()
+	if err != nil {
+		return 0, err
+	}
+	defer m.commitMu.Unlock()
+	if m.closed.Load() || m.reopened.Load() {
+		return 0, ErrClosed
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	was := m.st.Policy
+	if was.Format >= format {
+		return was.Format, nil
+	}
+	m.st.Policy.Format, m.st.Policy.DenseRecipes, m.st.Policy.WriteBehind = format, denseRecipes, false
+	if err := m.saveStateLocked(); err != nil {
+		m.st.Policy = was
+		return 0, err
+	}
+	log.Printf("[vold] %s format %d -> %d (live)", m.key(), was.Format, format)
+	return format, nil
+}
 
 // writeChunked stores a format 2 commit's changed blocks through the chunk
 // writer. A changed block that composed back to its base's sha is already

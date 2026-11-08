@@ -204,6 +204,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
   // A live mount's bounded RPO changed (vol/rpoOverride.ts): one state write.
   'volume.rpo':                   { visibilityTimeoutS: 60,   maxAttempts: 2 },
+  // A live mount of a volume flipped to format 2 commits format 2 from its
+  // next commit (vol/convert.ts): waits for the commit in flight, then one
+  // state write.
+  'volume.format':                { visibilityTimeoutS: 120,  maxAttempts: 3 },
   // Read-only: does the host still hold a mount (vol/rootVolume.ts
   // settleStrandedRootMount). The caller waits seconds, then decides alone.
   'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
@@ -824,6 +828,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.prewarm':               'no-tap',
   'volume.index':                 'no-tap',
   'volume.rpo':                   'no-tap',
+  'volume.format':                'no-tap',
   'volume.status':                'no-tap',
 };
 
