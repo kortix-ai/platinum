@@ -5,7 +5,7 @@ import { db } from './db/client';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { claimResidentStart } from './sandboxStartClaim';
-import { mountPlacementForRows } from './vol/mounts';
+import { LANDING_ERROR, mountPlacementForRows, sandboxLandingMounts } from './vol/mounts';
 import { newMountId, newVolumeId } from './vol/paths';
 const pg = intPg();
 let org = '', host = '', other = '', tpl = '';
@@ -75,6 +75,20 @@ for (const [format, expected] of [[null, 0], [1, 0], [2, 1], [3, 3]] as const) d
   expect(out.facts!.rootSandbox).toBe(true);
   expect(mountPlacementForRows(out.facts!.placementRows)).toEqual({ minVolV: 1, volFingerprint: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', ...(expected ? { minVolChunkV: expected } : {}) });
 });
+dbTest('post-claim landing mounts match the ordinary START wait on final stop commits', async () => {
+  const id = await fixture();
+  const landing = await mount(id, '/data'), failed = await mount(id, '/failed');
+  const parked = await mount(id, '/parked'), ended = await mount(id, '/ended');
+  await pg`UPDATE volume_mounts SET state = 'unflushed', error = ${LANDING_ERROR} WHERE id IN (${landing}, ${ended})`;
+  await pg`UPDATE volume_mounts SET state = 'unflushed', error = 'different failure' WHERE id = ${failed}`;
+  await pg`UPDATE volume_mounts SET error = ${LANDING_ERROR} WHERE id = ${parked}`;
+  await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${ended}`;
+  const out = await claimResidentStart(id, claim(id));
+  expect(out.facts!.landingMounts).toEqual([landing]);
+  expect(out.facts!.landingMounts).toEqual(await sandboxLandingMounts(id));
+  const empty = await fixture();
+  expect((await claimResidentStart(empty, claim(empty))).facts!.landingMounts).toEqual([]);
+});
 dbTest('failure after a claim write rolls back the claim and its token', async () => {
   const id = await fixture();
   // The claim statement writes a real row before its projection fails.
@@ -113,13 +127,16 @@ dbTest('blocked claim reads placement/host/env committed while it waited, not th
       await Bun.sleep(10);
     }
     expect(blocked).toBe(true);
-    await mount(id, '/');
+    const landing = await mount(id, '/');
+    await pg`UPDATE volume_mounts SET state = 'unflushed', error = ${LANDING_ERROR} WHERE id = ${landing}`;
     await tx`UPDATE sandboxes SET host_id = ${other}, internal_ip = '10.42.28.222', env_vars = ${tx.json({ NEW: 'committed' })} WHERE id = ${id}`;
   });
   const out = await pending!;
   expect(out.claimed).toHaveLength(1); expect(out.facts!.taken.hostId).toBe(other);
   expect(out.facts!.taken.internalIp).toBe('10.42.28.222'); expect(out.facts!.sourceHost!.id).toBe(other);
   expect(out.facts!.rootSandbox).toBe(true); expect(out.facts!.placementRows).toHaveLength(1);
+  expect(out.facts!.landingMounts).toEqual(await sandboxLandingMounts(id));
+  expect(out.facts!.landingMounts).toHaveLength(1);
   expect(out.facts!.taken.envVersion).toBe((await pg`SELECT env_version FROM sandboxes WHERE id = ${id}`)[0]!.env_version);
 });
 dbTest('archived race is distinguishable; failed-start remains eligible only with started_at', async () => {

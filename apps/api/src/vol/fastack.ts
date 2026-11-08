@@ -334,7 +334,7 @@ let beatsCheckedAt = 0;
 const BEATS_RESET_GAP_MS = 5 * 60_000;
 
 /** Whether a stale heartbeat can be read as a silent host (reconcileFastAck). */
-async function heartbeatsJudgeable(now: number): Promise<boolean> {
+export async function heartbeatsJudgeable(now: number): Promise<boolean> {
   const [r] = await db.execute(sql`
     SELECT EXTRACT(EPOCH FROM now() - max(last_heartbeat))::float8 AS age FROM hosts WHERE state <> 'gone'
   `) as Array<{ age: number | null }>;

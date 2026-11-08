@@ -193,6 +193,9 @@ const POLICIES: Record<string, OpPolicy> = {
   // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
   // sends another if this one never finishes.
   'volume.flush_l2':              { visibilityTimeoutS: 600,  maxAttempts: 1 },
+  // Lands a silent host's stop commit from its landing record on the L2
+  // (vol/landing.ts); the reconciler sends another if this one fails.
+  'volume.land':                  { visibilityTimeoutS: 120,  maxAttempts: 1 },
   // Node share (vol/nodeReplicas.ts). A replica close runs its final commit.
   // share.attach waits for the replica's host mount before the guest mount.
   'volume.replica.open':          { visibilityTimeoutS: 300,  maxAttempts: 1 },
@@ -821,6 +824,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.gateway.convert':       'no-tap',
   'volume.gateway.mkrootfs':      'no-tap',
   'volume.flush_l2':              'no-tap',
+  'volume.land':                  'no-tap',
   'volume.replica.open':          'no-tap',
   'volume.replica.close':         'no-tap',
   'volume.share.attach':          'no-tap',

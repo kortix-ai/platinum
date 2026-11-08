@@ -189,11 +189,22 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		return func(bool) {}, false, nil
 	}
 	m.guestBack("froze for a pause")
+	var armed *durableWait
 	if !m.st.ReadOnly {
-		_, err = m.switchEpoch(false)
+		var e *epoch
+		e, err = m.switchEpoch(false)
+		if err == nil && e != nil {
+			// The loop commits this epoch while the VM pauses and snapshots,
+			// often before the stop's flush is even sent: armed now, its try
+			// still answers that flush at its durable point (ackbehind.go).
+			armed = m.armDurable(e)
+		}
 	}
 	thaw = func(thawGuest bool) {
 		defer m.freezeMu.Unlock()
+		if armed != nil {
+			m.durableWant.CompareAndSwap(armed, nil)
+		}
 		if thawGuest {
 			tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 			defer cancel()
@@ -2824,6 +2835,19 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		req.Command = &CommitCommand{IDs: fin.ids, Result: planned}
 	}
 	req.SaveAfter = m.saveAfter(e)
+	// The changed blocks are on L1 and the L2, the marker and the inline
+	// metadata on disk, and the request built: a stop waiting on this epoch
+	// may be answered once the request is pinned on the L2 too, and the head
+	// CAS lands behind it (ackbehind.go).
+	if !e.carrier {
+		refusedN, _ := fa.refusal()
+		unpinned := 0
+		if useBehind {
+			unpinned = len(wdirty)
+		}
+		m.noteDurable(ctx, e, landingRef(st, CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}),
+			ackBehindOK(st, m.d.cfg.L2 != nil, len(dirty), int(refusedN), unpinned, chunked, useBehind), req)
+	}
 	tCAS0 := time.Now()
 	// The point of no return: once sent, the head CAS may land, and a try
 	// cut after it would leave its epoch frozen under an id the control
@@ -5226,6 +5250,14 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 			// have reported never reaches it, and the row stayed unflushed
 			// for good, refusing every new writer of the volume (prod
 			// 2026-10-29). The daemon tells the control plane itself.
+			m.retireReporting()
+			return err
+		}
+		if !o.Discard && m.landingEp.Load() != nil {
+			// A stop answered before its final commit's head CAS
+			// (AwaitFlushedBehind), which landed before this close: the
+			// stop told the control plane the commit was still landing,
+			// and nothing else will say it landed.
 			m.retireReporting()
 			return err
 		}

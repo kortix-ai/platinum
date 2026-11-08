@@ -4759,7 +4759,16 @@ func handle(ctx context.Context, c hostCommand) {
 			// stop's own answer says it rather than the next start (stop_memory.go).
 			// And how it stopped: stopPath, and saved (crash_consistent when the
 			// guest did not answer and CH was killed before the commit).
-			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID)); r != nil {
+			r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID))
+			// Volumes whose final commit lands behind the stop: the control
+			// plane holds them as departing writers until they land.
+			if l := volLandingNow(p.SandboxID); len(l) > 0 {
+				if r == nil {
+					r = map[string]any{}
+				}
+				r["volLanding"] = l
+			}
+			if r != nil {
 				result = r
 			}
 		}

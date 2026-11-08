@@ -432,6 +432,13 @@ type CommitResult struct {
 	// Ref, between vold and host-agent only: the agent clears it before it
 	// completes the command, so its completion carries what was recorded.
 	Finished []string `json:"finished,omitempty"`
+	// Landing: a stop's flush answered once the commit was durable on L1
+	// and the L2, before its head CAS (AwaitFlushedBehind). Ref is the
+	// commit it lands as; it has not landed yet.
+	Landing bool `json:"landing,omitempty"`
+	// LandingRecord: where the commit's request is pinned on the L2, for
+	// another host to land it if this one goes silent first.
+	LandingRecord *LandingRecord `json:"landingRecord,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.
@@ -544,6 +551,10 @@ type CommitReq struct {
 	// only as a fast-forward of a single-writer mount; anything else is
 	// refused with index_required and the mount indexes inline again.
 	IndexPending bool `json:"indexPending,omitempty"`
+	// LandFor: the host whose stop commit this host lands from its landing
+	// record (Daemon.Land, volume.land); the control plane submits it as
+	// that host's, if it asked this host to.
+	LandFor string `json:"landFor,omitempty"`
 	// Command: the volume.commit host commands this commit answers, and the
 	// result each would be completed with if the commit lands on the head.
 	// The control plane finishes them in the head CAS's transaction and

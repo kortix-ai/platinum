@@ -188,6 +188,11 @@ type MountStats struct {
 	// held past any state write (Mount.Wedge). Every new request fails with
 	// EIO; its commits go on, so what the guest was acknowledged still lands.
 	Wedged bool `json:"wedged,omitempty"`
+	// Landing: the commit a stop was answered for before its head CAS
+	// (AwaitFlushedBehind), while it has not landed. ActiveBytes: what the
+	// active epoch holds, the frozen ones left out (a stop's late writes).
+	Landing     string `json:"landing,omitempty"`
+	ActiveBytes int64  `json:"activeBytes,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -244,6 +249,11 @@ type Mount struct {
 	// thawed): an explicit commit may cut its own epoch meanwhile
 	// (cutAhead).
 	uploading atomic.Bool
+	// durableWant: a stop's flush waiting for its epoch to be durable on L1
+	// and the L2 (AwaitFlushedBehind). landingEp: the epoch such a stop was
+	// answered for before its head CAS (landingCommit).
+	durableWant atomic.Pointer[durableWait]
+	landingEp   atomic.Pointer[epoch]
 	// cutCancel cancels the cut ahead in flight (its guest sync and freeze),
 	// nil when there is none; under cutMu. cutBarred counts the pauses and
 	// shutdowns waiting for freezeMu: no cut starts while one waits
@@ -610,9 +620,10 @@ func (m *Mount) StatsNow() (MountStats, bool) {
 func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	ls := m.acquire()
 	defer m.release(ls)
-	var dirty, seq int64
+	var dirty, seq, active int64
 	if ls.active != nil {
-		dirty += ls.active.bm.setUnits.Load() * UnitSize
+		active = ls.active.bm.setUnits.Load() * UnitSize
+		dirty += active
 		seq = minSeq(seq, ls.active.id)
 	}
 	for _, e := range ls.frozen {
@@ -645,7 +656,8 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		// A faulted mount's epoch files are not read again (notePanic).
-		Clean: !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise()),
+		Clean:   !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise()),
+		Landing: m.landingCommit(), ActiveBytes: active,
 	}
 	if s.Clean && s.DirtyBytes > 0 {
 		// Thaw noise only: counted, it read as unsaved bytes that never

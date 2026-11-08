@@ -56,6 +56,7 @@ import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
+import { pollTimingLine, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -72,7 +73,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
+import { markLandingOnStop, markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 
@@ -2936,13 +2937,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // gets none behaves exactly as before. See attachArchiveRefs.
     // A start whose env went by reference gets it here, from the sandbox row
     // (hostCommandEnv.ts); one the read cannot fill is held for redelivery.
-    const claim = async () => attachEnvByRef(await attachArchiveRefs(await claimHostCommands(id, max)));
+    // Each step timed: [poll-timing] (hostPollTiming.ts) prints them for every poll that hands out work.
+    let phases: PollPhases = { claim: 0, archive: 0, env: 0 };
+    const claim = async () => {
+      const t0 = performance.now();
+      const claimed = await claimHostCommands(id, max);
+      const t1 = performance.now();
+      const refs = await attachArchiveRefs(claimed);
+      const t2 = performance.now();
+      const out = await attachEnvByRef(refs);
+      phases = { claim: t1 - t0, archive: t2 - t1, env: performance.now() - t2 };
+      return out;
+    };
+    const answer = (out: any[], waited: boolean): string => {
+      const t = performance.now();
+      const body = JSON.stringify(out);
+      if (out.length) console.log(pollTimingLine(id, out, phases, performance.now() - t, Buffer.byteLength(body), waited));
+      return body;
+    };
 
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.
     const armed = armWork(id);
     const rows = await claim();
-    if ((rows as any[]).length) { armed.cancel(); return c.json(rows); }
+    if ((rows as any[]).length) { armed.cancel(); return c.body(answer(rows as any[], false), 200, { 'content-type': 'application/json' }); }
 
     // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
     // before, so CP and host-agent can roll out in either order.
@@ -2997,7 +3015,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // in-process, so a command enqueued by the other blue-green colour never signals
           // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
           const out = c.req.raw.signal?.aborted ? [] : await claim();
-          controller.enqueue(new TextEncoder().encode(JSON.stringify(out)));
+          controller.enqueue(new TextEncoder().encode(answer(out as any[], true)));
         } catch {
           // Any failure mid-wait yields an empty batch rather than a torn body: the agent
           // treats it as "no work" and re-polls, and nothing is lost — on this path the
@@ -3769,6 +3787,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // its own row in here (its mount rows follow after, onVolCommandComplete):
     // one statement, which needs no transaction around it, and a transaction
     // costs two more round trips (BEGIN, COMMIT) before the waiter hears.
+    // A stop whose volumes' final commits land behind it (volLanding): their
+    // rows become departing writers (unflushed) before the stopped state
+    // below would park them, so no mount elsewhere opens a head without them.
+    if (origCmd?.op === 'sandbox.stop' && origCmd.sandboxId && Array.isArray((body.result as any)?.volLanding)) {
+      await markLandingOnStop(hostId, origCmd.sandboxId, (body.result as any).volLanding)
+        .catch((e) => console.warn(`[commands] ${origCmd.id} volLanding: ${e?.message ?? e}`));
+    }
     const finalizeOnly = !!origCmd?.op.startsWith('volume.') && !body.sandboxStateUpdate && !lateStop;
     if (finalizeOnly) {
       const finalized = await finalize(db);

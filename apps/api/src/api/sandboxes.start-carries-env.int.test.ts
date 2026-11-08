@@ -25,7 +25,7 @@ import { randomBytes } from 'node:crypto';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeCreditAccount, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { egressMeter } from '../db/egressMeter';
 
@@ -44,6 +44,9 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
+  // setConfig refreshes billing mode too; keep this env-wire fixture eligible
+  // when the disposable database is configured for prepaid enforcement.
+  await makeCreditAccount(pg, ORG, 100_000_000);
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
                             cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
@@ -228,7 +231,8 @@ describe('a start whose env is big', () => {
     try {
       const env = bigEnv();
       const id = await stopped(env, 'microvm');
-      await app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+      const response = await app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+      expect(response.status, await response.clone().text()).toBe(200);
       const payload = await startPayload(id);
       expect(payload!.envVars).toEqual(env);
       expect(payload!.envVarsFromSandbox).toBeUndefined();
@@ -239,6 +243,12 @@ describe('a start whose env is big', () => {
 
   dbTest('the poll route runs the env decorator on every claim', async () => {
     const src = await Bun.file(new URL('./hosts.ts', import.meta.url)).text();
-    expect(src).toContain('const claim = async () => attachEnvByRef(await attachArchiveRefs(await claimHostCommands(id, max)));');
+    // Each step is timed now ([poll-timing]); the order is the fence: claim, archive refs, env.
+    const claim = src.slice(src.indexOf('const claim = async () => {'), src.indexOf('const answer = '));
+    const at = (s: string) => claim.indexOf(s);
+    expect(at('const claimed = await claimHostCommands(id, max);')).toBeGreaterThan(0);
+    expect(at('const refs = await attachArchiveRefs(claimed);')).toBeGreaterThan(at('claimHostCommands'));
+    expect(at('const out = await attachEnvByRef(refs);')).toBeGreaterThan(at('attachArchiveRefs'));
+    expect(claim).toContain('return out;');
   });
 });

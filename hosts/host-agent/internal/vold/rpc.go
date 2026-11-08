@@ -224,6 +224,9 @@ type genReq struct {
 	ReleaseAll bool `json:"releaseAll,omitempty"`
 	// Reason (POST mounts/<id>/wedge): why the host agent fences the mount.
 	Reason string `json:"reason,omitempty"`
+	// AckBehind (POST mounts/<id>/flush): a stop's flush that may be
+	// answered before the head CAS (Mount.AwaitFlushedBehind).
+	AckBehind bool `json:"ackBehind,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -354,6 +357,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res, err := s.d.FlushL2(r.Context(), req.OrgID, req.L2Node, req.Blocks)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	case p == "land" && r.Method == http.MethodPost:
+		// volume.land: another host's stop commit, from its landing record.
+		var req LandReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.Land(r.Context(), req)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -567,7 +583,11 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		}
 		writeJSON(w, 200, map[string]any{})
 	case "flush":
-		res, err := m.AwaitFlushed(r.Context())
+		flush := m.AwaitFlushed
+		if req.AckBehind {
+			flush = m.AwaitFlushedBehind
+		}
+		res, err := flush(r.Context())
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -647,7 +667,7 @@ var callTimeout = 2 * time.Minute
 func callBound(path string) time.Duration {
 	p, _, _ := strings.Cut(path, "?")
 	switch p {
-	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "block":
+	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "land", "block":
 		return 0
 	}
 	if rest, ok := strings.CutPrefix(p, "mounts/"); ok {
@@ -953,6 +973,15 @@ func (c *Client) Flush(ctx context.Context, id string, gen int) (CommitResult, e
 	return res, err
 }
 
+// FlushBehind is Flush for a stop that may be answered once the last epoch
+// is durable on L1 and the L2, before its head CAS (res.Landing). A daemon
+// from before it ignores the field and answers as Flush.
+func (c *Client) FlushBehind(ctx context.Context, id string, gen int) (CommitResult, error) {
+	var res CommitResult
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/flush", genReq{Gen: gen, AckBehind: true}, &res)
+	return res, err
+}
+
 // Close stops a mount's device. It reports whether nothing was left unflushed.
 func (c *Client) Close(ctx context.Context, id string, gen int, discard, orphan bool) (bool, error) {
 	return c.close(ctx, genReq{Gen: gen, Discard: discard, Orphan: orphan}, id)
@@ -1063,6 +1092,13 @@ func (c *Client) Block(ctx context.Context, org, sha string) ([]byte, error) {
 func (c *Client) FlushL2(ctx context.Context, orgID, l2Node string, blocks []string) (FlushL2Result, error) {
 	var out FlushL2Result
 	err := c.do(ctx, http.MethodPost, "l2/flush", map[string]any{"orgId": orgID, "l2Node": l2Node, "blocks": blocks}, &out)
+	return out, err
+}
+
+// Land lands another host's stop commit from its landing record (volume.land).
+func (c *Client) Land(ctx context.Context, r LandReq) (CommitResp, error) {
+	var out CommitResp
+	err := c.do(ctx, http.MethodPost, "land", r, &out)
 	return out, err
 }
 

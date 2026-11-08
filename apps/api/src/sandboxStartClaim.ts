@@ -6,7 +6,7 @@ import { db } from './db/client';
 import { sandboxes, hosts, volumeMounts, volumes, sandboxSecretBindings } from './db/schema';
 import { pipelinedTransaction } from './db/pipeline';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
-import { MAX_MOUNTS_PER_SANDBOX } from './vol/mounts';
+import { LANDING_ERROR, MAX_MOUNTS_PER_SANDBOX } from './vol/mounts';
 
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
 export function residentStartFacts(tx: typeof db, id: string) {
@@ -17,6 +17,11 @@ export function residentStartFacts(tx: typeof db, id: string) {
       (SELECT v.storage_config_fingerprint AS fp, v.vol_format AS format FROM ${volumeMounts} m
        JOIN ${volumes} v ON v.id = m.volume_id WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL LIMIT ${MAX_MOUNTS_PER_SANDBOX}) p)`,
     rootSandbox: sql<boolean>`EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.mount_path = '/' AND m.unmounted_at IS NULL)`,
+    // Match sandboxLandingMounts on the post-claim snapshot. The route still
+    // waits for these final stop commits before making its placement decision.
+    landingMounts: sql<string[]>`(SELECT coalesce(json_agg(m.id), '[]'::json) FROM ${volumeMounts} m
+      WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.state = 'unflushed'
+        AND m.error = ${LANDING_ERROR} AND m.unmounted_at IS NULL)`,
     sourceHost: sql<{ id: string; state: string; lastHeartbeat: string | null; secretPolicyV: number | null; volV: number | null; volConfigFingerprint: string | null; family: string | null; metadata: Record<string, unknown> } | null>`(
       SELECT json_build_object('id', h.id, 'state', h.state, 'lastHeartbeat', h.last_heartbeat,
         'secretPolicyV', h.secret_policy_v, 'volV', h.vol_v, 'volConfigFingerprint', h.vol_config_fingerprint, 'family', h.family,

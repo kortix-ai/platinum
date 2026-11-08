@@ -1341,6 +1341,7 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.sync":     volCmdSync,
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
+	"volume.land":     volCmdLand,
 
 	"volume.replica.open":  volCmdReplicaOpen,
 	"volume.replica.close": volCmdReplicaClose,
@@ -1391,6 +1392,24 @@ func volCmdFlushL2(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, errVolUnavailable
 	}
 	return c.FlushL2(ctx, p.OrgID, p.L2Node, shas)
+}
+
+// volCmdLand lands another host's stop commit from its landing record on the
+// L2: that host went silent before its head CAS (vold Daemon.Land).
+func volCmdLand(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p vold.LandReq
+	if err := json.Unmarshal(payload, &p); err != nil || p.CommitID == "" || p.L2Sha == "" {
+		return nil, fmt.Errorf("volume.land: invalid payload")
+	}
+	c := volClientWait(ctx, "", volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	resp, err := c.Land(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"commitId": p.CommitID, "outcome": resp.Outcome, "headCommitId": resp.HeadCommitID}, nil
 }
 
 // handleVolCommand runs a volume.* command. A coded failure puts its code in
@@ -2544,25 +2563,40 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		portable := true
 		flushed := true
 		late := false
+		// landing: the final commit is durable on L1 and the L2 and its
+		// head CAS lands behind the stop (vold AwaitFlushedBehind). ref is
+		// the commit it lands as; the stop's completion tells the control
+		// plane (volLanding), which holds the mount as a departing writer
+		// until the daemon reports it landed.
+		landing := false
 		ref := m.BaseRef
 		if !m.ReadOnly && c == nil {
 			// No daemon to flush it: its writes wait on disk for the next one.
 			portable, flushed = false, false
 		}
 		if !m.ReadOnly && c != nil {
-			res, err := c.Flush(flushCtx, m.MountID, m.Generation)
+			res, err := c.FlushBehind(flushCtx, m.MountID, m.Generation)
 			if err != nil {
 				portable, flushed = false, false
 				log.Printf("[host-agent] %s: final commit of %s at stop: %v", s.sandboxID, m.MountID, err)
 			} else if res.Ref != nil {
 				ref = *res.Ref
-			}
-			if err == nil && !s.notFrozen[m.MountID] {
-				ref, late, flushed = s.commitLateWrites(c, m, ref)
-				if late {
-					portable = false
+				landing = res.Landing
+				if landing && res.LandingRecord != nil {
+					volNoteLandingRecord(m.MountID, m.Generation, *res.LandingRecord)
 				}
 			}
+			if err == nil && !s.notFrozen[m.MountID] {
+				ref, late, flushed = s.commitLateWrites(c, m, ref, landing)
+				if late {
+					// The late writes' commit went in behind the landing
+					// one, and waited for it.
+					portable, landing = false, false
+				}
+			}
+		}
+		if landing {
+			volNoteLanding(s.sandboxID)
 		}
 		if m.View {
 			// The memory image holds the view's filesystem as its overlay
@@ -2613,7 +2647,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 		metas[i] = volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
 			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen, View: m.View}
-		report[i] = map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID}
+		report[i] = map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID, "landing": landing}
 		// Unflushed only when data is still waiting: a mount that could not
 		// be frozen but whose final commit landed is clean (its generation is
 		// already retired), and only the memory image is unusable, which
@@ -2650,7 +2684,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 // committed in time is reported unflushed, and the next start waits on it
 // (the closed mount commits it). It returns the ref the mount ends at,
 // whether it took late writes, and whether they are all committed.
-func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref vold.CommitRef) (vold.CommitRef, bool, bool) {
+func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref vold.CommitRef, landing bool) (vold.CommitRef, bool, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, err := c.Mount(ctx, m.MountID, m.Generation)
 	cancel()
@@ -2661,6 +2695,12 @@ func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref v
 	// The thaw's superblock bookkeeping counts too (NoiseBytes): the memory
 	// image holds the superblock as the guest last wrote it.
 	late := cur.DirtyBytes + cur.NoiseBytes
+	if landing {
+		// The final commit's epoch is still frozen while its head CAS
+		// lands: only the active epoch holds writes taken after the freeze
+		// (thaw noise included).
+		late = cur.ActiveBytes
+	}
 	if late == 0 {
 		return ref, false, true
 	}
