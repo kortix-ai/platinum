@@ -81,10 +81,13 @@ const refuse = (status: ConvertRefusal['status'], code: string, error: string): 
 
 /**
  * A mount row with a writer: attached to a running guest or being attached,
- * detached or saved (LIVE_MOUNT_STATES). A row parked or lost has no writer;
- * a read-only one commits nothing.
+ * detached or saved (LIVE_MOUNT_STATES), or lost while its sandbox runs (a
+ * host that stopped answering may come back still serving the VM, and the
+ * row is revived to mounted: hostApi.ts hostVolSave). A row parked by a stop
+ * or lost under a stopped sandbox has none; a read-only one commits nothing.
  */
-const writer = (m: string) => `(${m}.unmounted_at IS NULL AND NOT ${m}.read_only AND ${m}.state IN (${LIVE_MOUNT_STATES.map((x) => `'${x}'`).join(', ')}))`;
+const writer = (m: string) => `(${m}.unmounted_at IS NULL AND NOT ${m}.read_only AND (${m}.state IN (${LIVE_MOUNT_STATES.map((x) => `'${x}'`).join(', ')})
+  OR (${m}.state = 'lost' AND EXISTS (SELECT 1 FROM sandboxes ws WHERE ws.id = ${m}.sandbox_id AND ws.state = 'running' AND ws.deleted_at IS NULL))))`;
 
 /** SQL counting what holds the flip of volume `vol` (a column) back: writers and open node replicas. */
 export const writersSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})
@@ -120,8 +123,9 @@ export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFing
 
 /**
  * Flip a volume to format 2: one statement, which only takes effect while the
- * volume is still format 1, its head is `commitId` and durable, and no writer
- * or node replica holds it (writers()). Returns why it did not.
+ * volume is still format 1, its head is `commitId` and durable, no writer
+ * or node replica holds it (writers()), and no conversion of that commit was
+ * aborted (abortConversion). Returns why it did not.
  */
 export async function flipVolumeFormat(volumeId: string, commitId: string): Promise<'flipped' | 'converted' | 'head_moved' | 'volume_mounted' | 'gone'> {
   // Under the volume's mount lock, exclusive (rootVolume.ts assertSingleWriter,
@@ -138,6 +142,8 @@ export async function flipVolumeFormat(volumeId: string, commitId: string): Prom
      WHERE id = ${volumeId} AND deleted_at IS NULL AND COALESCE(vol_format, 1) = 1
        AND head_commit_id = ${commitId} AND durable_seq >= commit_seq
        AND ${writersSql('volumes.id')} = 0
+       AND NOT EXISTS (SELECT 1 FROM host_commands hc WHERE hc.op = ${VOL_CONVERT_OP} AND hc.payload->>'volumeId' = volumes.id
+             AND hc.payload->'commit'->>'commitId' = ${commitId} AND COALESCE((hc.payload->>'aborted')::boolean, false))
     RETURNING id
   `);
   }) as Array<{ id: string }>;
@@ -161,6 +167,7 @@ async function verifiedConversion(volumeId: string, imageSha: string): Promise<b
     SELECT 1 AS ok FROM host_commands
      WHERE op = ${VOL_CONVERT_OP} AND status = 'done' AND payload->>'volumeId' = ${volumeId}
        AND payload->'commit'->>'imageSha' = ${imageSha} AND COALESCE((payload->>'verifyOnly')::boolean, false) = false
+       AND COALESCE((payload->>'aborted')::boolean, false) = false
        AND result->>'verified' = 'true' AND result->>'imageSha' = ${imageSha}
        AND finished_at > now() - interval '6 hours'
      LIMIT 1
@@ -197,6 +204,7 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
       return { ok: true, state: 'flipped', volFormat: 2, commitId: head.id };
     }
   }
+  if (await abortedRunning(vol.id)) return refuse(409, 'conversion_aborting', 'an aborted conversion of the volume is still running on its host; retry once it has ended');
   const hostId = await pickConvertHost(vol, opts.hostId ?? null);
   if (!hostId) return refuse(503, 'unavailable', opts.hostId ? 'that host cannot run volume.gateway.convert (volConvertV, volChunkV)' : 'no host that can run volume.gateway.convert is available');
   const payload = {
@@ -216,16 +224,32 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   return { ok: true, state: enq.joined || c?.status === 'in_progress' ? 'running' : 'queued', commandId: enq.id, hostId: c?.host_id ?? hostId, commitId: c?.payload?.commit?.commitId ?? head.id };
 }
 
+/** Whether an aborted conversion of the volume is still open (abortConversion): no other may start until it ends. */
+async function abortedRunning(volumeId: string): Promise<boolean> {
+  const [r] = await db.execute(sql`
+    SELECT 1 AS x FROM host_commands WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${volumeId}
+       AND status IN ('pending', 'in_progress') AND COALESCE((payload->>'aborted')::boolean, false) LIMIT 1
+  `) as Array<{ x: number }>;
+  return !!r;
+}
+
 /**
- * Stops a volume's conversion before its flip: the open command is ended as
- * failed (result.aborted), so the host's late answer is ignored (a completion only lands
- * on an unfinished command), its chunk catalog calls stop being served
- * (chunks.ts convertingSql) and no verified answer is left to flip on. The
- * volume stays format 1. A flipped volume is not taken back (see the header).
+ * Stops a volume's conversion from being flipped. A command no host has
+ * picked yet is ended at once (failed, result.aborted). One a host runs is
+ * marked aborted and left to finish: the host has no way to be stopped
+ * mid-run, so it stays open and counted (the bulk runner's load, the join of
+ * a second request, abortedRunning), and its answer, verified or not, flips
+ * nothing (onConvertCommandComplete, verifiedConversion). The volume stays
+ * format 1. A flipped volume is not taken back (see the header).
  */
 export async function abortConversion(volumeId: string, why = 'aborted by an operator'): Promise<{ cancelled: number; volFormat: number | null }> {
   const rows = await db.execute(sql`
-    UPDATE host_commands SET status = 'failed', finished_at = now(), error_message = ${`aborted: ${why}`}, result = '{"aborted": true}'::jsonb
+    UPDATE host_commands
+       SET payload = payload || '{"aborted": true}'::jsonb,
+           status = CASE WHEN status = 'pending' THEN 'failed' ELSE status END,
+           finished_at = CASE WHEN status = 'pending' THEN now() ELSE finished_at END,
+           error_message = CASE WHEN status = 'pending' THEN ${`aborted: ${why}`} ELSE error_message END,
+           result = CASE WHEN status = 'pending' THEN '{"aborted": true}'::jsonb ELSE result END
      WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${volumeId} AND status IN ('pending', 'in_progress') AND finished_at IS NULL
     RETURNING id
   `) as Array<{ id: string }>;
@@ -248,7 +272,7 @@ async function audit(vol: Pick<VolumeRecord, 'id' | 'orgId'>, status: 'ok' | 'er
  * run another round for the new head (MAX_ROUNDS).
  */
 export async function onConvertCommandComplete(cmd: { id: string; hostId: string; payload: unknown }, status: string, result: unknown, errorMessage: string | null): Promise<void> {
-  const p = (cmd.payload ?? {}) as { orgId?: string; volumeId?: string; commit?: CommitRef; round?: number; verifyOnly?: boolean; allowRoot?: boolean; batchBlocks?: number; parallel?: number };
+  const p = (cmd.payload ?? {}) as { orgId?: string; volumeId?: string; commit?: CommitRef; round?: number; verifyOnly?: boolean; allowRoot?: boolean; batchBlocks?: number; parallel?: number; aborted?: boolean };
   if (!p.volumeId || !p.orgId || !p.commit?.imageSha) return;
   const vol = { id: p.volumeId, orgId: p.orgId };
   const r = (result ?? {}) as ConvertResult;
@@ -261,6 +285,10 @@ export async function onConvertCommandComplete(cmd: { id: string; hostId: string
   if (status !== 'done') {
     console.warn(`[vol] conversion of ${p.volumeId} failed on ${cmd.hostId}: ${errorMessage ?? 'no message'}`);
     await audit(vol, 'error', { ...stats, error: errorMessage ?? 'failed' });
+    return;
+  }
+  if (p.aborted) {
+    await audit(vol, 'error', { ...stats, aborted: true, verified: r.verified === true });
     return;
   }
   if (p.verifyOnly) {

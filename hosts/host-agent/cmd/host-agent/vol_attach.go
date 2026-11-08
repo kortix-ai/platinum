@@ -2921,6 +2921,13 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		}
 		spec := volSpec(sandboxID, m.Mount)
 		spec.Restore = true
+		// The volume converted to format 2 while the sandbox was stopped:
+		// the start says so, the stop's meta does not. A root disk keeps its
+		// format until its next generation (its format 2 policy differs in
+		// more than the format).
+		if f := volStartFormat(sandboxID, m.Mount.MountID); f > spec.Policy.Format && !m.Mount.Root && m.Mount.MountPath != "/" {
+			spec.Policy.Format = f
+		}
 		if !m.Portable {
 			// Only this host's overlays can restore it.
 			if _, err := os.Stat(filepath.Join(volDataDir(), "mounts", m.Mount.MountID, fmt.Sprintf("g%d", m.Mount.Generation), "state.json")); err != nil {
@@ -3374,6 +3381,21 @@ func volDetachedFromImage(sandboxID string, metas []volMeta) string {
 		}
 	}
 	return ""
+}
+
+// volStartFormat is the storage format the pending start names for a mount
+// (0 when the start is unknown or does not name it). A memory resume reopens
+// its mounts from the stop's vol-meta.json, whose policy predates a
+// conversion of the volume while the sandbox was stopped.
+func volStartFormat(sandboxID, mountID string) int {
+	volBootMu.Lock()
+	defer volBootMu.Unlock()
+	for _, m := range volPendingStart[sandboxID] {
+		if m.MountID == mountID {
+			return m.Policy.Format
+		}
+	}
+	return 0
 }
 
 func volTakeStart(sandboxID string) []vold.VolMount {

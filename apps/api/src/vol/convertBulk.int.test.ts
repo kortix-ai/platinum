@@ -289,7 +289,7 @@ dbTest('a volume held only by archived, stopped or lost rows is eligible and its
   expect(await startConversion((await resolveVolume(kortix, aborted.volId))!)).toMatchObject({ ok: true });
   const logs: string[] = [];
   await abortBulk([aborted.volId], (s) => logs.push(s));
-  expect(logs[0]).toContain('cancelled 1 conversion(s); stays format 1');
+  expect(logs[0]).toContain('aborted 1 conversion(s); stays format 1');
 
   const rows = (await listBulkCandidates(opts)).filter((r) => r.orgId === kortix);
   const by = Object.fromEntries(rows.map((r) => [r.volumeId, r]));

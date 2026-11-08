@@ -95,7 +95,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
                 ELSE 'other' END AS cls,
            ${writersSql('v.id')} AS writers,
            (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state IN ('parked', 'lost')) AS idle_rows,
-           EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.status = 'failed' AND h.result->>'aborted' = 'true' AND h.payload->>'volumeId' = v.id
+           EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.payload->>'aborted' = 'true' AND h.payload->>'volumeId' = v.id
                     AND h.created_at > now() - interval '24 hours') AS aborted,
            EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.status IN ('pending', 'in_progress')
                     AND h.payload->>'volumeId' = v.id AND COALESCE((h.payload->>'verifyOnly')::boolean, false) = false) AS in_flight,
@@ -177,7 +177,7 @@ export async function abortBulk(volumeIds: string[], log: (s: string) => void = 
     const r = await abortConversion(id);
     if (r.volFormat === null) log(`[bulk] abort ${id}: no such volume`);
     else if (r.volFormat >= 2) log(`[bulk] abort ${id}: already format 2 (a flip is not taken back)`);
-    else log(`[bulk] abort ${id}: ${r.cancelled ? `cancelled ${r.cancelled} conversion(s); stays format 1` : 'no conversion in flight; stays format 1'}`);
+    else log(`[bulk] abort ${id}: ${r.cancelled ? `aborted ${r.cancelled} conversion(s); stays format 1 (one a host runs finishes there, counted, and flips nothing)` : 'no conversion in flight; stays format 1'}`);
   }
 }
 
@@ -289,13 +289,13 @@ export async function runBulkConvert(
       }
       // No command left and still format 1: failed, never verified, or verified but not flipped.
       const [last] = await db.execute(sql`
-        SELECT status, error_message, result, finished_at FROM host_commands
+        SELECT status, error_message, result, finished_at, payload FROM host_commands
          WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${t.row.volumeId} AND COALESCE((payload->>'verifyOnly')::boolean, false) = false
          ORDER BY created_at DESC LIMIT 1
-      `) as Array<{ status: string; error_message: string | null; result: any; finished_at: Date | null }>;
+      `) as Array<{ status: string; error_message: string | null; result: any; finished_at: Date | null; payload: any }>;
       // The control plane runs the flip and any next round as it records the answer; give it a moment.
       if (last?.finished_at && Date.now() - new Date(last.finished_at).getTime() < settleMs) continue;
-      if (last?.status === 'failed' && last.result?.aborted === true) { fail(t, 'aborted', last.error_message ?? 'aborted'); continue; }
+      if (last?.payload?.aborted === true) { fail(t, 'aborted', last.error_message ?? 'aborted by an operator'); continue; }
       if (last?.status === 'failed') { fail(t, 'host_failed', last.error_message ?? 'host command failed'); continue; }
       if (last?.status === 'done' && last.result?.verified !== true) { fail(t, 'not_verified', `${last.result?.failed ?? '?'} blocks failed verification`); continue; }
       if (t.resumes >= 2) { fail(t, 'not_flipped', 'verified, but the head kept moving or the volume was mounted'); continue; }

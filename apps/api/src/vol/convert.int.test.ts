@@ -297,15 +297,20 @@ dbTest('a writer that comes back during the conversion (a start, a save still ru
   }
 });
 
-dbTest('an aborted conversion leaves the volume format 1: the late answer is ignored and nothing flips it', async () => {
+dbTest('an aborted conversion leaves the volume format 1: a running one finishes counted and flips nothing, a queued one ends at once', async () => {
   const { startConversion, abortConversion } = await import('./convert');
+  const { currentLoad } = await import('./convertBulk');
   await capable();
   const { volId, imageSha } = await makeVolume();
-  await startConversion(await volOf(volId));
+  const a = await startConversion(await volOf(volId));
   const [cmd] = await convertCommands(volId);
   await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${cmd.id}`;
+  const before = await currentLoad();
   expect(await abortConversion(volId)).toEqual({ cancelled: 1, volFormat: 1 });
-  // The host answers anyway, verified: the completion lands on nothing.
+  // The host cannot be stopped mid-run: its command stays open and counted, and no second one starts.
+  expect((await currentLoad()).perHost[hostId]).toBe(before.perHost[hostId]);
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: false, refusal: { code: 'conversion_aborting' } });
+  // It answers verified: the answer lands and flips nothing, now or when asked again.
   const { Hono } = await import('hono');
   const { hostsRoute } = await import('../api/hosts');
   const app = new Hono<{ Variables: { auth: any } }>();
@@ -316,13 +321,38 @@ dbTest('an aborted conversion leaves the volume format 1: the late answer is ign
     body: JSON.stringify({ commandId: cmd.id, status: 'done', result: verified(imageSha) }),
   });
   expect(res.status).toBe(200);
-  const [c] = await convertCommands(volId);
-  expect(c.status).toBe('failed');
   const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
   expect(v.vol_format).toBe(1);
-  // Its catalog calls are no longer let in.
-  const { hostConverting } = await import('./chunks');
-  expect(await hostConverting(hostId, volId)).toBe(false);
-  // Aborting again finds nothing in flight.
-  expect(await abortConversion(volId)).toEqual({ cancelled: 0, volFormat: 1 });
+  void a;
+  // Asked again after it ended: a fresh conversion, not a flip on the aborted answer.
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'queued' });
+  // A queued one no host has picked ends at once.
+  expect(await abortConversion(volId)).toEqual({ cancelled: 1, volFormat: 1 });
+  const cmds = await convertCommands(volId);
+  expect(cmds.map((c: any) => c.status)).toEqual(['done', 'failed']);
+  const [v2] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v2.vol_format).toBe(1);
+});
+
+dbTest('a lost row whose sandbox still runs is a writer: its host may come back serving it, so the flip waits', async () => {
+  const { startConversion, onConvertCommandComplete } = await import('./convert');
+  const { HOST_LOST_ERROR } = await import('./mounts');
+  await capable();
+  const { volId, headId, imageSha } = await makeVolume();
+  // Lost under a stopped sandbox: no writer, the volume converts.
+  await mountRow(volId, headId, 'lost', 'stopped');
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'queued' });
+  // Lost (host stopped answering) under a running sandbox: a writer.
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running' });
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, error)
+           VALUES (${`vm_cv_${Math.random().toString(36).slice(2, 10)}`}, ${volId}, ${orgId}, ${sbx}, ${hostId}, '/data2', 1, ${headId}, ${headId}, 'lost', ${HOST_LOST_ERROR})`;
+  const [cmd] = await convertCommands(volId);
+  await pg`UPDATE host_commands SET status = 'done', finished_at = now(), result = ${pg.json(verified(imageSha))} WHERE id = ${cmd.id}`;
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(1);
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: false, refusal: { code: 'volume_mounted' } });
+  // The sandbox stops: the verified answer flips it.
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'flipped' });
 });
