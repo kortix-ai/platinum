@@ -17,7 +17,10 @@ never covered that traffic. Both shapes are valid and both stay tested.
 """
 from __future__ import annotations
 
+import base64
 import concurrent.futures as cf
+import hashlib
+import os
 import uuid
 
 from checks_deep_volumes import _VOL, Vols, must_put, shared_template
@@ -101,6 +104,28 @@ def keyed_create_race(ctx):
     ctx.metric("keyed_sandbox", sid)
     ctx.wait_state(sid, {"running"}, timeout=180)
     alive(ctx, sid)
+    ctx.delete(sid)
+
+
+@check("lifecycle.keyed_create_large_env", "lifecycle")
+def keyed_create_large_env(ctx):
+    """A keyed create carrying Kortix's env size: two ~90 KB values of incompressible
+    base64, as KORTIX_COMPILED_AGENT_CONFIG_GZ_0/_1 are (~180 KB on every Kortix
+    create, 2026-11-08). The box boots with both values intact inside it, and the
+    key replays to the same box. That statement is the one a new database socket's
+    TCP window used to stall (the warm-up's window primer, warm_pad_bytes)."""
+    vals = {f"GIGA_BIG_ENV_{i}": base64.b64encode(os.urandom(67 * 1024)).decode() for i in range(2)}
+    body = {**ctx.create_body(), "env": vals}
+    key = key_for("large-env")
+    sid = first(ctx, body, key)
+    ctx.time("keyed_large_env_create", ctx.timings["keyed_create"][-1])
+    ctx.metric("large_env_bytes", sum(len(v) for v in vals.values()))
+    for k, v in vals.items():
+        out, _, _ = ctx.exec(sid, f"printenv {k} | md5sum | cut -c1-32")
+        want = hashlib.md5((v + "\n").encode()).hexdigest()
+        if out.strip() != want:
+            raise Fail(f"{k} ({len(v)} bytes) arrived as md5 {out.strip()!r}, sent {want}")
+    same_box(ctx, body, key, sid)
     ctx.delete(sid)
 
 

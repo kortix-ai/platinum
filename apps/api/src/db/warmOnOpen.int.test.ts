@@ -134,6 +134,43 @@ async function seed() {
   await admin!`insert into warm_probe (id, v) values (1, 'x'), (2, 'y')`;
 }
 
+// The TCP window primer: warm_pad_bytes of comment ride the warm-up's first SET,
+// so a new socket's window opens before it serves anyone (prod 2026-11-08: a
+// 180 KB statement took 51-77 ms on a fresh connection, 14-19 after one like it).
+run('the warm-up carries the TCP window primer: a padded SET the server accepts, before the first query', async () => {
+  await seed();
+  const opened = async (pad: number) => {
+    const warms: (Warm & { pad?: number })[] = [];
+    const sql = postgres(proxied, {
+      max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+      warm_statements: 256, warm_min_per_min: 0, warm_pad_bytes: pad, onwarm: (s: Warm) => warms.push(s),
+    } as any);
+    try {
+      await writerTx(sql, `pad${pad}`);              // the client learns what to warm
+      const before = await pid(sql);
+      await Bun.sleep(1500);                           // idle_timeout recycles the connection
+      let bytes = 0;
+      onClientBytes = (chunk) => { bytes += chunk.length; };
+      let after = 0;
+      try { after = await pid(sql); } finally { onClientBytes = null; }
+      expect(after).not.toBe(before);
+      await writerTx(sql, `pad${pad}-after`);        // and the warmed connection still serves a transaction
+      return { bytes, warm: warms.at(-1)! };
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  };
+  const off = await opened(0);
+  const on = await opened(64 * 1024);
+  expect(off.warm).toMatchObject({ pad: 0, failed: 0 });
+  // ' /*' + 64 KiB + '*/': accepted by the server, and every warmed statement still prepared.
+  expect(on.warm).toMatchObject({ pad: 64 * 1024 + 5, failed: 0 });
+  expect(on.warm.ok).toBe(on.warm.sent);
+  expect(on.warm.sent).toBeGreaterThan(0);
+  // The primer went upstream on the new socket, before its first query.
+  expect(on.bytes - off.bytes).toBeGreaterThanOrEqual(64 * 1024);
+});
+
 run('a recycled connection runs a rare transaction at warm speed, not ~2 round trips per statement', async () => {
   await seed();
   const timeOnNewConnection = async (warm: number) => {

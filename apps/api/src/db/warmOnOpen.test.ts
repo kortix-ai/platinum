@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { applyWarmCap, armWarm, isLifecycleRequest, pinWarm, warmCapFor, warmOptsFor, warmPinned, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
+import { applyWarmCap, armWarm, isLifecycleRequest, pinWarm, warmCapFor, warmOptsFor, warmPadFor, warmPinned, WARM_DEFAULT, WARM_MAX, WARM_PAD_DEFAULT, WARM_PAD_MAX } from './warmOnOpen';
 
 test('PT_DB_WARM_ON_OPEN: unset is the default, 0 or junk is off, a number caps it', () => {
   expect(warmCapFor(undefined)).toBe(WARM_DEFAULT);
@@ -18,6 +18,21 @@ test('an unprepared pool (PgBouncer, PT_DB_PREPARE=0) never warms', () => {
   const on = warmOptsFor('cp', true, undefined);
   expect(on.warm_statements).toBe(WARM_DEFAULT);
   expect(typeof on.onwarm).toBe('function');
+});
+
+test('PT_DB_WARM_PAD_BYTES: unset is the 192 KiB primer, 0 or junk is off, a number sizes it up to 1 MiB', () => {
+  expect(warmPadFor(undefined)).toBe(WARM_PAD_DEFAULT);
+  expect(WARM_PAD_DEFAULT).toBe(192 * 1024);
+  expect(warmPadFor('')).toBe(WARM_PAD_DEFAULT);
+  expect(warmPadFor('0')).toBe(0);
+  expect(warmPadFor('off')).toBe(0);
+  expect(warmPadFor('-1')).toBe(0);
+  expect(warmPadFor('65536')).toBe(65536);
+  expect(warmPadFor('99999999')).toBe(WARM_PAD_MAX);
+  // A warming pool carries it; one that does not warm sends no primer either (it rides the warm-up).
+  expect(warmOptsFor('cp', true, undefined, undefined).warm_pad_bytes).toBe(WARM_PAD_DEFAULT);
+  expect(warmOptsFor('cp', true, undefined, '0').warm_pad_bytes).toBe(0);
+  expect(warmOptsFor('cp', true, '0', undefined)).toEqual({});
 });
 
 test('an armed pool starts cold; the live cap opens it up to its env ceiling and closes it again', () => {
