@@ -249,9 +249,9 @@ export async function hostConverting(hostId: string, volumeId: string): Promise<
  * behind), so a sandbox deleted right after a save closes the mount while the
  * host is still storing that save's chunks. Refused, the host stores them
  * without recording them: the data is safe, but the org's catalog never
- * learns those chunks and later writes cannot dedupe against them. Rig
- * 2026-11-08: about 4,700 such writes over 1,000 save-then-delete forks.
- * A deleted volume gets no grace: its chunks are garbage.
+ * learns those chunks and later writes cannot dedupe against them. A host
+ * that never served the volume is still refused, and a deleted volume gets
+ * no grace: its chunks are garbage.
  */
 export const CLOSED_MOUNT_CATALOG_GRACE_MIN = 30;
 
