@@ -1925,13 +1925,12 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. A chunked mount's blocks are cut along the files the
-  // index names, so a chunked data mount builds it inline and fails its save
-  // with it. A chunked root disk (format 2) is told asyncIndex too: its host
-  // still builds the index inline, but a failed build no longer fails the
-  // save (the commit goes without it and the late index follows), which is
-  // all a format 1 root's async index guarantees.
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || (root && policy.format === VOL_FORMAT_CHUNKED))) {
+  // RPO is enforced. A format 2 single writer is told asyncIndex too: its
+  // blocks are cut along the files the index names, so its host still tries
+  // the index inline, but a build that fails or runs past a few seconds no
+  // longer holds the save (the commit goes without it, cut plainly, and the
+  // late index follows), which is all a format 1 single writer's guarantees.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || policy.format === VOL_FORMAT_CHUNKED)) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its

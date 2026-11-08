@@ -119,16 +119,15 @@ describe('mountPolicy and format 3', () => {
     expect(mountPolicy(ORG, 12, true, 2).asyncIndex).toBeUndefined();
     await seed([]);
   });
-  test('asyncIndex goes to a single-writer mount with no format, and to a format 2 root disk, never to a chunked data mount', async () => {
+  test('asyncIndex goes to a single-writer mount with no format or format 2, never to a shared chunked data mount or format 3', async () => {
     await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volAsyncIndex: true } } }]);
     expect(mountPolicy(ORG, 12, true, 1).asyncIndex).toBe(true);
     expect(mountPolicy(ORG, 12, true, 2).asyncIndex).toBe(true);
     // A format 3 mount never takes it (a root disk is never format 3).
     expect(mountPolicy(ORG, 12, true, 3).asyncIndex).toBeUndefined();
-    for (const f of [2, 3]) {
-      expect(mountPolicy(ORG, 12, false, f).asyncIndex).toBeUndefined();
-      expect(mountPolicy(ORG, 12, false, f, true).asyncIndex).toBeUndefined();
-    }
+    for (const f of [2, 3]) expect(mountPolicy(ORG, 12, false, f).asyncIndex).toBeUndefined();
+    expect(mountPolicy(ORG, 12, false, 2, true).asyncIndex).toBe(true);
+    expect(mountPolicy(ORG, 12, false, 3, true).asyncIndex).toBeUndefined();
     expect(mountPolicy(ORG, 12, false, 1, true).asyncIndex).toBe(true);
   });
   test('the RPO goes to every single-writer mount, whatever its format', async () => {
