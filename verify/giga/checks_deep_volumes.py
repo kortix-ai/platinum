@@ -890,10 +890,21 @@ def live_convert_finish(ctx):
             v, made = vols.make("livecv")
             sid, _ = ctx.create(volumes={"/data": {"volume": v}})
             ctx.exec(sid, "mkdir -p /data/w && for i in $(seq 1 200); do head -c 65536 /dev/urandom > /data/w/s$i.bin; done; sync")
-            # A writer that times each write+fsync while the finish runs.
-            ctx.exec(sid, "nohup sh -c 'i=0; while [ ! -e /root/stop ]; do i=$((i+1)); t0=$(date +%s%N); "
-                          "head -c 65536 /dev/urandom > /data/w/l$i.bin; sync /data/w/l$i.bin; "
-                          "echo $(( ($(date +%s%N) - t0) / 1000000 )) >> /root/lat; sleep 0.2; done' >/dev/null 2>&1 &")
+            # A writer that times each write+fsync while the finish runs. A managed process, not
+            # `nohup ... &` inside an exec: an exec's children end when it returns, so that writer
+            # never wrote a line and the check read no /root/lat (f4e7c6088 gate, 2026-11-08).
+            writer = ("i=0; while [ ! -e /root/stop ]; do i=$((i+1)); t0=$(date +%s%N); "
+                      "head -c 65536 /dev/urandom > /data/w/l$i.bin; sync /data/w/l$i.bin; "
+                      "echo $(( ($(date +%s%N) - t0) / 1000000 )) >> /root/lat; sleep 0.2; done")
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": ["sh", "-c", writer]}, timeout=60)
+            if code not in (200, 201):
+                raise Fail(f"start the writer -> {code}: {str(b)[:160]}")
+            for _ in range(50):   # it is writing before the finish starts
+                if ctx.exec(sid, "test -s /root/lat && echo ok || true")[0].strip() == "ok":
+                    break
+                time.sleep(0.2)
+            else:
+                raise Fail("the writer never logged a write")
             code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
             if code != 200:
                 raise Fail(f"commit -> {code}: {str(b)[:160]}")
