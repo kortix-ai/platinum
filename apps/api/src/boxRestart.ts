@@ -513,7 +513,7 @@ async function finish(id: string, row: any, r: RestartRecord, step: { do: 'done'
 /** The reconciler's pass: every restart still going on, one step each. */
 export async function advanceRestarts(scope: SQL = sql`TRUE`, step: typeof advanceRestart = advanceRestart): Promise<void> {
   const rows = (await db.execute(sql`
-    SELECT s.id, jsonb_exists(COALESCE(s.metadata, '{}'::jsonb), ${ROOT_PRECONVERT_KEY}) AS held FROM ${sandboxes} s
+    SELECT s.id, s.metadata FROM ${sandboxes} s
      WHERE s.metadata->'restart'->>'phase' IN ('stopping', 'starting')
        AND ${scope}
      LIMIT 200
@@ -523,7 +523,7 @@ export async function advanceRestarts(scope: SQL = sql`TRUE`, step: typeof advan
     // Its start may hold for a conversion (vol/convert.ts HOLD_MS): the
     // reconciler's pass must not wait on it. The next pass finds the step
     // still in flight and leaves it (skipIfBusy).
-    if (!r.held) await stepped;
+    if (!r.metadata?.[ROOT_PRECONVERT_KEY]) await stepped;
   }
 }
 
