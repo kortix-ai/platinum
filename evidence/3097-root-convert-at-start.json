@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "root-convert-at-start",
   "pr": 3097,
-  "commit": "048fb5559877ae1fa2af21601c3c79fae22e63e7",
-  "claim": "A format 1 root disk converts at its next start in a 27 s hold on the rig; the hold is bounded at 45 s and every failed attempt boots on format 1.",
+  "commit": "6260615cc575450522d41a8e0198cc108c63cb21",
+  "claim": "A format 1 root disk converts at its next start in a 9 s hold for a 220-block scattered delta; the hold is bounded at 45 s and a failed attempt boots on format 1.",
   "metrics": [
     {
       "name": "distinct changed blocks in 15 min on the prod root disk",
@@ -29,6 +29,14 @@
       "n": 1,
       "where": "bench",
       "source": "rig CP log line 'start hold of ... flipped in 26936 ms'; the rig's host to CP catalog round trips cross the tailnet to a Mac"
+    },
+    {
+      "name": "start hold with a scattered 220 block delta over 106 image windows",
+      "unit": "s",
+      "after": 9.4,
+      "n": 3,
+      "where": "bench",
+      "source": "E14 rig run on allen-metal with own CP on :3198, 120 GB root disk: 200 x 1 MiB writes 500 MiB apart, stop, start; CP log 'flipped in 8885 ms', 9415 ms, 8363 ms"
     }
   ],
   "tests": [
@@ -58,7 +66,7 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "048fb5559877ae1fa2af21601c3c79fae22e63e7",
+      "commit": "6260615cc575450522d41a8e0198cc108c63cb21",
       "detail": "rig root disk of 15 GB format 1 under writes: no-flip passes, then stop and start. Flipped with file checksums identical except the guest's own /var/lib/pt-tmp.ext4; writes before the stop survived; commits after the flip register recipes (whole=0). Faults left it bootable on format 1 within the bound.",
       "result": "pass",
       "source": ".worktrees/ops/results/E14.md"
