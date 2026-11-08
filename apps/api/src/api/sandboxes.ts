@@ -4536,6 +4536,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let earlyKept = false;
     // Set once a spawn transaction has begun; see the finally.
     let spawnTxBegan = false;
+    let plainIdentityAttempt = false;
 
     timing.mark('pre');
     try {
@@ -4597,6 +4598,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // at that dispatch too, not just at callback completion.
     let spawnBodyDone = false;
     let spawnCommitDispatched = false;
+    let spawnAttempts = 0;
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
       spawnCommitDispatched = false;
@@ -4607,6 +4609,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     await withSpawnSlot(() => withRetry(() => pipelinedTransaction(db, spawnBody(async (tx: any) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
+      const firstSpawnAttempt = ++spawnAttempts === 1;
+      plainIdentityAttempt = false;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // The placed host's row and the name-collision check are independent, so
@@ -4804,9 +4808,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
+      // Plain unkeyed creates need no host capability or snapshot inventory.
+      // The live name/CID unique indexes, not their advisory probes, arbitrate
+      // concurrent owners. Only the first admitted, unlocked attempt may omit
+      // that read wave: retries retain the ordinary fresh CID allocator and
+      // host/name reads. The INSERT below reads region and its existing trigger
+      // stamps placed_pool, so neither fact is reused from the reservation.
+      const plainIdentity = !!early && firstSpawnAttempt && !idemKey
+        && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
+        && attachSet.length === 0 && !netPolicy && !scratchReq
+        && preparedMounts.length === 0 && heldMounts.length === 0
+        && !snapshotConfigForTemplate(tpl.name, tpl.id);
+      plainIdentityAttempt = plainIdentity;
       let placement: Awaited<ReturnType<typeof schedule>>;
       let placed: Awaited<ReturnType<typeof placedReads>>;
-      if (early) {
+      if (plainIdentity) {
+        placement = { hostId: early!.id, pool: early!.pool, vsockCid: 100 + Math.floor(Math.random() * 1000000) };
+        placed = [[], [undefined]];
+      } else if (early) {
         // Reserved before this transaction, so the host is already known: its
         // vsock-cid probe rides the same pipelined round trip as the two reads.
         const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));
@@ -4835,7 +4854,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         placed = await placedReads(placement.hostId);
       }
       const [[hostRow], [dupe]] = placed;
-      const sbxRegion = hostRow?.region ?? null;
+      const sbxRegion = plainIdentity
+        ? sqlExpr`(SELECT region FROM ${hosts} WHERE id = ${placement.hostId})`
+        : hostRow?.region ?? null;
 
       // FAIL CLOSED on a host with no credential substitution layer.
       //
@@ -4898,7 +4919,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           },
         } : {}),
       };
-      const sandboxInsert = tx.insert(sandboxes).values({
+      const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
         orgId: auth.orgId,
@@ -4935,6 +4956,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
         metadata: sbxMetadata,
       });
+      const sandboxInsert = plainIdentity
+        ? sandboxInsertBase.returning({ region: sandboxes.region, placedPool: sandboxes.placedPool })
+        : sandboxInsertBase;
+      let plainInserted: Promise<Array<{ region: string | null; placedPool: string | null }>> | null = null;
       // The billing anchor, in the SAME transaction as the sandbox row (a
       // sandbox without a watermark is invisible to billing and accrues $0
       // forever — the note that used to sit at its old position below).
@@ -4982,6 +5007,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // after that commit. Drain all siblings and retain the original row
         // failure priority (a racer's 23505 beats a later aborted command).
         const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        if (plainIdentity) plainInserted = ordered[0];
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         const first = Promise.all(rows);
         first.catch(() => {});
@@ -5123,7 +5149,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {
-        if (cfgBool(K.COLLAPSE_SPAWN_TX)) {
+        if (cfgBool(K.COLLAPSE_SPAWN_TX) && !plainIdentity) {
           // The placed host's row — including metadata.snapshotTemplates — was
           // already read above (same transaction, same snapshot). Re-SELECTing
           // the same host for one jsonb EXISTS is a redundant in-tx round trip;
@@ -5341,7 +5367,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await enqueueWrite;
       timing.mark('writes');
 
-      outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
+      const inserted = plainInserted ? (await plainInserted)[0] : null;
+      outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null };
       } finally {
         // A replay, refusal or SQL error still drains speculative siblings
         // before the callback exits. Their failure cannot replace an earlier
@@ -5426,6 +5453,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // spawns with the same name can both pass the pre-check and collide on
       // the partial unique index. Surface that as a clean 409, not a 500.
       if (isUniqueViolation(e) && !!pgConstraintName(e)?.includes('org_name')) {
+        // The skipped name precheck used to refuse with a normal transaction
+        // return, which gave this reservation back. An INSERT uniqueness error
+        // proves rollback (not an ambiguous COMMIT acknowledgement): preserve
+        // that release instead of stranding capacity on duplicate-name bursts.
+        if (plainIdentityAttempt && early) {
+          await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
+          early = undefined;
+        }
         return c.json({ error: `name '${raw.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: raw.name }, 409);
       }
       // A vsock-cid collision that survived every in-tx retry means the host is
