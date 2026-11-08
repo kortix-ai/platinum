@@ -29,6 +29,7 @@ afterAll(async () => {
     await pg.unsafe(`DROP FUNCTION IF EXISTS ${guard}()`);
     await pg.unsafe(`DROP TABLE IF EXISTS ${guard}`);
     for (const id of ids) { await pg`DELETE FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`; await pg`DELETE FROM volume_mounts WHERE sandbox_id = ${id}`; await pg`DELETE FROM sandboxes WHERE id = ${id}`; }
+    await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
     for (const v of vols) await pg`DELETE FROM volumes WHERE id = ${v}`;
     await pg`DELETE FROM templates WHERE id = ${tpl}`;
     await pg`DELETE FROM hosts WHERE id IN (${host}, ${other})`;
@@ -147,13 +148,18 @@ dbTest('secret policy reflects live bindings only and neighbour excludes self/de
 
 dbTest('facts SELECT failure after a successful UPDATE rolls everything back', async () => {
   const id = await fixture(); const transaction = db.transaction.bind(db);
+  // Inject in both connection shapes: the prior autocommit path and this
+  // transaction. Otherwise removing the transaction also removes the fault.
+  const select = db.select.bind(db);
+  const selectSpy = spyOn(db, 'select').mockImplementation(((fields: any) =>
+    select({ ...fields, injectedFailure: sql`1 / 0` })) as typeof db.select);
   const spy = spyOn(db, 'transaction').mockImplementation(((run: any, ...rest: any[]) => transaction(async tx => {
     const select = tx.select.bind(tx);
     tx.select = ((fields: any) => select({ ...fields, injectedFailure: sql`1 / 0` })) as typeof tx.select;
     return run(tx);
   }, ...rest)) as typeof db.transaction);
   try { await expect(claimResidentStart(id, claim(id))).rejects.toThrow('division by zero'); }
-  finally { spy.mockRestore(); }
+  finally { spy.mockRestore(); selectSpy.mockRestore(); }
   const [row] = await pg`SELECT state, lifecycle_claimed_at FROM sandboxes WHERE id = ${id}`;
   expect(row!.state).toBe('stopped'); expect(row!.lifecycle_claimed_at).toBeNull();
   expect((await claimResidentStart(id, claim(id))).claimed).toHaveLength(1);
