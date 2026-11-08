@@ -42,6 +42,7 @@ import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { reconcileVolumeDirectory } from './directory';
+import { PRECONVERT_KEEP_DAYS } from './convert';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -1006,13 +1007,21 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
           from ? sql`(${volumes.createdAt}, ${volumes.id}) > (${from.at.toISOString()}::timestamptz, ${from.id})` : undefined))
           .orderBy(volumes.createdAt, volumes.id).limit(VOLUME_PAGE));
         if (!page.length) return;
+        // A format 1 root disk with no-flip passes (vol/convert.ts) keeps the
+        // recipes and packs of what it reaches, as a chunked volume does: its
+        // blocks stay whole too (reachSink adds to the walk, never replaces it).
+        const fmt1 = page.filter((v) => Number(v.volFormat ?? 1) < 2 && !v.deletedAt).map((v) => v.id);
+        const preconverted = new Set<string>(fmt1.length ? (await dbRetry(`${org} preconverted`, () => sdb.execute(sql`
+          SELECT DISTINCT payload->>'volumeId' AS id FROM host_commands
+           WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
+             AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
           const chunked = Number(v.volFormat ?? 1) >= 2;
           // The dedup figure's volumes (sweep.ts HeadDedup): live format 2
           // data volumes, not a sandbox's root disk.
           const measured = chunked && !v.deletedAt && v.headCommitId && v.mountPath !== '/';
           return {
-            id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked,
+            id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: chunked || preconverted.has(v.id),
             logicalBytes: Number(v.logicalBytes ?? 0),
             head: measured ? { commitId: v.headCommitId!, logicalBytes: Number(v.logicalBytes), fork: !!v.forkedFromVolumeId } : undefined,
           };

@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { convertRootAtStart, ROOT_PRECONVERT_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
 import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, type GuestFileErrorResponse } from './guestFileErrors';
@@ -1769,6 +1770,11 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   o: { minSecretPolicyV: number; volNeeds: any; waitSince: number; route: 'start' | 'resume' }) {
   const id = sbx.id;
   const rootVol = await import('../vol/rootVolume');
+  // A verified no-flip conversion of this root disk (vol/convert.ts): the
+  // delta to the stopped head is converted here, inside a bound, so the boot
+  // mounts format 2. Read from the row loaded already: other starts pay nothing.
+  const preconverted = (sbx.metadata as Record<string, any> | null)?.[ROOT_PRECONVERT_KEY];
+  if (preconverted?.volumeId) await convertRootAtStart(id, sbx.orgId, String(preconverted.volumeId));
   const giveBack = async (status: 409 | 503 | 403, body: Record<string, unknown>) => {
     const back = sbx.state === 'failed-start' || sbx.state === 'archived' ? sbx.state : 'stopped';
     // Only the claim this request holds (a DELETE in between keeps the row).
@@ -1913,7 +1919,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts',
+  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY,
 ]);
 
 function carriedMetadata(meta: unknown): Record<string, unknown> {
