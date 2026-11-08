@@ -220,6 +220,44 @@ func TestStopFlushAnsweredByTheTryUnderWay(t *testing.T) {
 	waitLanded(t, m, cp, e2.commitID)
 }
 
+// The pause arms the wait on its epoch: the loop's try that commits it while
+// the VM snapshots, and passes its durable point before the stop's flush is
+// sent, still answers that flush at once, before its head CAS lands.
+func TestStopFlushAnsweredByATryThatPassedItsDurablePointFirst(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cp := newGatedCP(1)
+	m := newAckBehindMount(t, cp, newPinL2())
+	if err := m.writeAt(ctx, bytes.Repeat([]byte("stop "), 2000), 2*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	if m.armDurable(e) == nil {
+		t.Fatal("not armed")
+	}
+	loop := make(chan error, 1)
+	m.commitMu.Lock()
+	go func() {
+		defer m.commitMu.Unlock()
+		_, err := m.drainFrozen(ctx)
+		loop <- err
+	}()
+	<-cp.arrived // the try is past its durable point, its CAS held
+	t0 := time.Now()
+	res, err := m.AwaitFlushedBehind(ctx)
+	if err != nil || !res.Landing || res.Ref == nil || res.Ref.CommitID != e.commitID || res.LandingRecord == nil {
+		t.Fatalf("answer %+v err %v; want landing at %s", res, err, e.commitID)
+	}
+	if d := time.Since(t0); d > time.Second {
+		t.Fatalf("answered after %s", d)
+	}
+	close(cp.gates[0])
+	if err := <-loop; err != nil {
+		t.Fatal(err)
+	}
+	waitLanded(t, m, cp, e.commitID)
+}
+
 // A policy without fast ack (no L2 copy) never answers early.
 func TestStopFlushWithoutFastAckWaits(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -283,5 +321,6 @@ func TestLandingRecordLandsTheCommitFromAnotherHost(t *testing.T) {
 		got[0].ImageSha != ans.res.Ref.ImageSha || len(got[0].PendingBlocks) == 0 {
 		t.Fatalf("landed request %+v; want commit %s at %s for host_silent with its pending blocks", got, e.commitID, ans.res.Ref.ImageSha)
 	}
-	close(cp.gates[0])
+	close(cp.gates[0]) // the first host's own CAS, before its directory goes
+	waitLanded(t, a, cp, e.commitID)
 }

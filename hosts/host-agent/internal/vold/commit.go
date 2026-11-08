@@ -189,11 +189,22 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		return func(bool) {}, false, nil
 	}
 	m.guestBack("froze for a pause")
+	var armed *durableWait
 	if !m.st.ReadOnly {
-		_, err = m.switchEpoch(false)
+		var e *epoch
+		e, err = m.switchEpoch(false)
+		if err == nil && e != nil {
+			// The loop commits this epoch while the VM pauses and snapshots,
+			// often before the stop's flush is even sent: armed now, its try
+			// still answers that flush at its durable point (ackbehind.go).
+			armed = m.armDurable(e)
+		}
 	}
 	thaw = func(thawGuest bool) {
 		defer m.freezeMu.Unlock()
+		if armed != nil {
+			m.durableWant.CompareAndSwap(armed, nil)
+		}
 		if thawGuest {
 			tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 			defer cancel()

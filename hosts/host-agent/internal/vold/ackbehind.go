@@ -78,6 +78,17 @@ func (w *durableWait) signal(at durableAt) {
 	w.once.Do(func() { w.ch <- at })
 }
 
+// armDurable registers a wait on e, the epoch a pause just cut, unless one is
+// registered already: the try that commits it pins its landing record and
+// leaves its answer for the stop's flush, however early it runs.
+func (m *Mount) armDurable(e *epoch) *durableWait {
+	w := &durableWait{e: e, ch: make(chan durableAt, 1)}
+	if !m.durableWant.CompareAndSwap(nil, w) {
+		return nil
+	}
+	return w
+}
+
 // noteDurable is called by every try right before its head CAS, with the
 // request it is about to send. ok: the wave left every changed block on L1
 // and the L2 (ackBehindOK). A stop waiting on e is answered once the
@@ -206,10 +217,16 @@ func (m *Mount) AwaitFlushedBehind(ctx context.Context) (CommitResult, error) {
 		return m.AwaitFlushed(ctx)
 	}
 	last := ls.frozen[0]
-	w := &durableWait{e: last, ch: make(chan durableAt, 1)}
-	if !m.durableWant.CompareAndSwap(nil, w) {
-		// Another stop's flush of this mount waits already: the usual way.
-		return m.AwaitFlushed(ctx)
+	// The pause armed a wait on its epoch (FreezeForPause): the try that
+	// commits it may have passed its durable point already, its answer
+	// buffered there.
+	w := m.durableWant.Load()
+	if w == nil || w.e != last {
+		w = &durableWait{e: last, ch: make(chan durableAt, 1)}
+		if !m.durableWant.CompareAndSwap(nil, w) {
+			// Another stop's flush of this mount waits already: the usual way.
+			return m.AwaitFlushed(ctx)
+		}
 	}
 	t0 := time.Now()
 	done := make(chan commitOutcome, 1)
