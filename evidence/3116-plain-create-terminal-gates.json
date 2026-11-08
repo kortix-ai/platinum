@@ -43,7 +43,7 @@
     {
       "id": "verify/giga/checks_keyed_create.py::lifecycle.create_named_unkeyed",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target dev --check lifecycle.create_named_unkeyed",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_named_unkeyed.py",
       "result": "pass",
       "fails_without_change": false
     },
@@ -62,19 +62,12 @@
       "result": "pass",
       "detail": "Full13 official RT scenarios: create6 to5, named5 to4, named keyed5 to4; ten other scenarios unchanged. Independent shipping gate ACCEPT; host/guest identical, no new source guard failures. New40 real-DB cases, focused existing suites and typecheck pass.",
       "source": "bin/rt candidate20261108T233304-534972334575-31773 base20261108T233715-4446e493af6d-25427; bench ship queue20261108T234341-climb_plain-create-terminal-gates-534972334575.md"
-    },
-    {
-      "kind": "live-dev",
-      "commit": "829da00d83b81a45420ac82f9b8afbc7a326dbb0",
-      "result": "pass",
-      "detail": "Inherited check validation, not a candidate live run: existing lifecycle.create_named_unkeyed passed on Dev main6f439238, one pass zero fail, sandbox deleted and GET404. Its function is byte-identical on this branch; local oracle3 tests pass again.",
-      "source": "evidence/3062-named-create-opening.json records operator run giga20261108T004112-ea8af6 from829da00d, bench note00:41Z. Function source diff against829da00d is empty."
     }
   ],
   "not_measured": [
     {
       "what": "Candidate live dynamic run and pre-prod release gate",
-      "why": "No local Dev/lane credentials or bridge giga verb are available. Giga pass above is inherited exact-check validation only, not candidate execution. Candidate must run registered named-create checks on the release lane before promotion."
+      "why": "Candidate live API execution is not available locally: no Dev/lane credentials or bridge giga verb. The registered giga check has local oracle validation only; the release lane must execute it on this candidate before promotion. No inherited live result is claimed."
     },
     {
       "what": "Production wall-clock latency",
@@ -82,5 +75,7 @@
     }
   ],
   "rollback": "Revert PR3116. No migration or host/guest change; creates return to the ordinary identity probe and serial keyed admission paths.",
-  "links": ["https://github.com/kortix-ai/platinum/pull/3116", "evidence/3062-named-create-opening.json"]
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3116"
+  ]
 }
