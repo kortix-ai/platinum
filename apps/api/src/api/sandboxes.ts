@@ -10836,51 +10836,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    // The live-children read (below) needs only the id, so it goes out beside the row load:
-    // one round trip, not two. Its answer is used only once the row proved this caller's
-    // sandbox exists and may be deleted.
-    // (.then once: a drizzle query runs again on every then/catch, so it must become one promise.)
-    const childrenRead = db.select({ id: sandboxes.id }).from(sandboxes)
-      .where(and(eq(sandboxes.parentId, id), sqlExpr`deleted_at IS NULL`)).then((rows) => rows);
-    childrenRead.catch(() => {});
-    const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-
-    // A `sandbox:<id>` key may delete its CHILDREN but never the sandbox it is
-    // scoped to — which is the machine the agent holding that key is running
-    // on. Self-deletion is not a capability anyone wants delegated: the agent
-    // kills its own host mid-command, and whatever was uncommitted goes with
-    // it. (This is not hypothetical. A cleanup loop that scraped ids out of
-    // `children -o json` picked up the parentId field, called DELETE on the
-    // scope root, and was authorized — the sandbox had to be recovered from an
-    // S3 backup.) Unscoped credentials — a session, a full-access key — are
-    // unaffected: deleting your own box deliberately is still allowed.
+    // Admission remains AFTER every auth/scope/routing gate. Its fresh read
+    // travels with the terminal writes, not during authentication. A local
+    // transaction fence makes every write a no-op when admission refuses.
     const scopeRoots = scopedSandboxIds(auth.scopes);
-    if (scopeRoots.includes(id)) {
-      return c.json({
-        error: 'this API key is scoped to this sandbox and cannot delete it',
-        code: 'cannot_delete_scope_root',
-        detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
-      }, 403);
-    }
-
-    // A parent never disappears out from under its children: silently orphaning
-    // them leaves billable compute running that nothing points at any more. So
-    // this refuses, and names the children so the caller can act on the answer
-    // (delete them, then retry — two calls, and the CLI does it in one command).
-    // Deliberately NOT a ?cascade=true flag: recursive destruction of live
-    // compute deserves its own change with its own tests, not a query
-    // parameter bolted onto the billing-critical delete path.
-    const children = await childrenRead;
-    if (children.length) {
-      return c.json({
-        error: 'sandbox has children',
-        code: 'sandbox_has_children',
-        detail: `${children.length} live child sandbox(es) must be deleted first`,
-        children: children.map((r) => r.id),
-      }, 409);
-    }
-
     // Set deleted_at NOW (not just state='stopping'). If the host-agent's
     // 'deleted' completion is lost, a stopping + deleted_at-null row would be
     // matched by reconcileStuckTransitions on its stale prior start/stop cmd,
@@ -10923,12 +10882,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // that has to follow it stays adjacent to it — the 2026-07-30 stale-cache
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
+    const admission = sqlExpr`
+          WITH target AS MATERIALIZED (
+            SELECT jsonb_build_object(
+              'id', id, 'orgId', org_id, 'createdBy', created_by,
+              'state', state, 'deletedAt', deleted_at, 'stoppedAt', stopped_at,
+              'metadata', metadata, 'cpu', cpu, 'ramMb', ram_mb, 'diskGb', disk_gb,
+              'hostId', host_id) AS row, deleted_at
+              FROM sandboxes WHERE id = ${id} AND ${isCrossOrgActor(auth) ? sqlExpr`true` : sqlExpr`org_id = ${auth.orgId}`}
+          ), children AS MATERIALIZED (
+            SELECT COALESCE(jsonb_agg(id), '[]'::jsonb) AS ids
+              FROM sandboxes WHERE parent_id = ${id} AND deleted_at IS NULL
+          )
+          SELECT (SELECT row FROM target) AS sandbox, (SELECT ids FROM children) AS children,
+            set_config('pt.delete_admitted', CASE
+              WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL)
+               AND NOT ${scopeRoots.includes(id)} AND jsonb_array_length((SELECT ids FROM children)) = 0
+              THEN ${id} ELSE '' END, true) AS admitted
+        `;
     const [prev] = await pipelinedTransaction(db, async (tx) => {
       const tombstone = sqlExpr`
         WITH revoked AS (
           UPDATE ${sandboxSecretBindings}
              SET revoked_at = now()
            WHERE sandbox_id = ${id} AND revoked_at IS NULL
+             AND current_setting('pt.delete_admitted', true) = ${id}
           RETURNING id
         ), prev AS (
           SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
@@ -10938,7 +10916,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
            -- A row with no host goes straight to 'deleted': see below.
            SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
                secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
-         WHERE id = ${id}
+         WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,
                   (SELECT stopped_at FROM prev) AS prev_stopped_at,
                   (SELECT billable_since FROM prev) AS prev_billable_since,
@@ -10953,9 +10931,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         destroys: 'user-delete-sandbox',
         sandboxId: id,
         op: 'sandbox.delete',
-        payload: { sandboxId: id, vsockCid: sbx.vsockCid },
+        payload: { sandboxId: id },
+        admission,
       }, tx, tombstone);
     });
+    const sbx = prev?.sandbox;
+    const children: string[] = prev?.children ?? [];
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // Exact historical precedence: absence, scope root, then live children.
+    if (scopeRoots.includes(id)) return c.json({
+      error: 'this API key is scoped to this sandbox and cannot delete it',
+      code: 'cannot_delete_scope_root',
+      detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
+    }, 403);
+    if (children.length) return c.json({
+      error: 'sandbox has children', code: 'sandbox_has_children',
+      detail: `${children.length} live child sandbox(es) must be deleted first`, children,
+    }, 409);
     // Wake only after the terminal batch made tombstone and command durable.
     const hostId: string | null = prev?.host_id ?? null;
     if (hostId) wakeHost(hostId);

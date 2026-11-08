@@ -1182,7 +1182,7 @@ export async function enqueueHostCommand<O extends string>(
  * returned pre-transition facts and the command have committed together.
  */
 export async function enqueueDeleteWithTombstone(
-  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string },
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string; admission?: SQL },
   tx: PipelinedTx,
   tombstone: SQL,
 ): Promise<any[]> {
@@ -1198,13 +1198,22 @@ export async function enqueueDeleteWithTombstone(
            AND read_only IS NOT TRUE
       ) THEN ${VOL_FLUSH_EXTRA_S} ELSE 0 END`
     : sql`${command.visibilityTimeoutS}`;
-  const [previous] = await tx.send([tombstone, sql`
+  // Optional late handler admission sets a transaction-local ID fence. Both
+  // the caller's revoke/tombstone and this INSERT must check it. On refusal
+  // nothing is written; the handler receives the original admission response.
+  const payload = args.admission
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    : sql`${JSON.stringify(command.payload)}::jsonb`;
+  const fence = args.admission
+    ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;
+  const results = await tx.send([...(args.admission ? [args.admission] : []), tombstone, sql`
     INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
-    SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${JSON.stringify(command.payload)}::jsonb,
+    SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${payload},
            ${command.status}, ${visibility}, ${command.maxAttempts}
-      FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL
+      FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
   `], { commit: true });
-  return previous;
+  if (!args.admission) return results[0];
+  return [{ ...results[1][0], ...results[0][0] }];
 }
 
 /**
