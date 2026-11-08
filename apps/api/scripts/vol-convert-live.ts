@@ -6,6 +6,9 @@
 //   bun scripts/vol-convert-live.ts --org <id>[,<id>]                       # list
 //   bun scripts/vol-convert-live.ts --org <id> --volume <id>[,<id>] --execute
 //
+// Rerunnable: a --volume already flipped (format 2) resumes at its writers'
+// move and the finish.
+//
 // A candidate is a live format 1 vold data volume whose every holder is a
 // writer the flip can move (vol/convert.ts liveWriter). Anything else is
 // listed with why it waits.
@@ -46,7 +49,13 @@ const why = (r: any) => r.mount_path === '/' ? 'root disk (converts at a stop, -
 const todo = rows.filter((r) => !why(r) && (!only.size || only.has(r.id)));
 for (const r of rows) console.log(`${why(r) ? 'wait' : 'live'}  ${r.id}  ${r.org_id}  ${String(r.sync_mode).padEnd(5)}  ${(Number(r.logical_bytes) / 2 ** 20).toFixed(1).padStart(9)} MiB  writers=${r.writers}${why(r) ? `  ${why(r)}` : ''}`);
 if (!argv.includes('--execute')) process.exit(0);
-if (only.size) for (const id of only) if (!todo.some((r) => r.id === id)) console.log(`[live] ${id}: not a candidate now; skipped`);
+for (const id of only) {
+  if (todo.some((r) => r.id === id)) continue;
+  const [v] = await db.execute(sql`SELECT id, org_id, vol_format FROM volumes WHERE id = ${id} AND deleted_at IS NULL
+                                   AND org_id = ANY(ARRAY[${sql.join(orgs.map((o) => sql`${o}`), sql`, `)}]::text[])`) as Array<any>;
+  if (v && Number(v.vol_format ?? 1) >= 2) { console.log(`[live] ${id}: flipped already; resuming at the move`); todo.push(v); }
+  else console.log(`[live] ${id}: not a candidate now; skipped`);
+}
 
 const results: any[] = [];
 const queue = [...todo];

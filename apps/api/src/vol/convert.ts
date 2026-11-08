@@ -114,9 +114,10 @@ async function holders(volumeId: string): Promise<{ blocking: number; live: numb
 }
 
 /**
- * Sends volume.format to each live writer of a format 2 volume that has no
- * such command pending. In the flip's transaction when `tx` is given (its
- * caller wakes the hosts); idempotent on the host. Returns the hosts asked.
+ * Sends volume.format to each live writer of a format 2 volume that has
+ * neither one pending nor one done for its generation. In the flip's
+ * transaction when `tx` is given (its caller wakes the hosts); idempotent on
+ * the host. Returns the hosts asked.
  */
 export async function moveLiveWriters(volumeId: string, tx?: any): Promise<string[]> {
   const run = async (t: any) => {
@@ -128,8 +129,9 @@ export async function moveLiveWriters(volumeId: string, tx?: any): Promise<strin
     for (const m of rows) {
       const enq = await enqueueHostCommandUnless({ hostId: m.host_id, sandboxId: m.sandbox_id, op: VOL_FORMAT_OP,
         payload: { volumeId, sandboxId: m.sandbox_id, mountId: m.id, generation: Number(m.generation), format: 2, denseRecipes: denseRecipesAllowed() } } as any, t,
-        sql`SELECT id FROM host_commands WHERE op = ${VOL_FORMAT_OP} AND status IN ('pending', 'in_progress')
-             AND host_id = ${m.host_id} AND payload->>'mountId' = ${m.id} ORDER BY created_at DESC LIMIT 1`);
+        sql`SELECT id FROM host_commands WHERE op = ${VOL_FORMAT_OP} AND host_id = ${m.host_id} AND payload->>'mountId' = ${m.id}
+             AND (status IN ('pending', 'in_progress') OR (status = 'done' AND (payload->>'generation')::int = ${Number(m.generation)}))
+           ORDER BY created_at DESC LIMIT 1`);
       if (!enq.joined) hosts.add(m.host_id);
     }
     return [...hosts];
@@ -140,18 +142,26 @@ export async function moveLiveWriters(volumeId: string, tx?: any): Promise<strin
 }
 
 /**
- * Where a volume's live writers stand after its flip: moved (each has a
- * done volume.format since `since`), pending, or failed.
+ * Where a volume's live writers stand: `live` writers now, `moved` of them
+ * with a done volume.format for the generation they run (a start racing the
+ * flip opens a new generation, possibly still format 1: it counts as not
+ * moved until moveLiveWriters reaches it), and the commands pending or
+ * failed for those generations.
  */
-export async function liveWriterMoves(volumeId: string, since: Date): Promise<{ live: number; done: number; pending: number; failed: number }> {
+export async function liveWriterMoves(volumeId: string): Promise<{ live: number; moved: number; pending: number; failed: number }> {
   const [r] = await db.execute(sql`
-    SELECT (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${liveWriter('m')}) AS live,
-           count(*) FILTER (WHERE h.status = 'done') AS done,
-           count(*) FILTER (WHERE h.status IN ('pending', 'in_progress')) AS pending,
-           count(*) FILTER (WHERE h.status NOT IN ('done', 'pending', 'in_progress')) AS failed
-      FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'volumeId' = ${volumeId} AND h.created_at >= ${since.toISOString()}::timestamptz
+    SELECT count(*) AS live,
+           count(*) FILTER (WHERE EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
+                                         AND (h.payload->>'generation')::int = m.generation AND h.status = 'done')) AS moved,
+           count(*) FILTER (WHERE EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
+                                         AND (h.payload->>'generation')::int = m.generation AND h.status IN ('pending', 'in_progress'))) AS pending,
+           count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
+                                         AND (h.payload->>'generation')::int = m.generation AND h.status IN ('done', 'pending', 'in_progress'))
+                              AND EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_FORMAT_OP} AND h.payload->>'mountId' = m.id
+                                         AND (h.payload->>'generation')::int = m.generation)) AS failed
+      FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${liveWriter('m')}
   `) as Array<Record<string, number | string>>;
-  return { live: Number(r?.live ?? 0), done: Number(r?.done ?? 0), pending: Number(r?.pending ?? 0), failed: Number(r?.failed ?? 0) };
+  return { live: Number(r?.live ?? 0), moved: Number(r?.moved ?? 0), pending: Number(r?.pending ?? 0), failed: Number(r?.failed ?? 0) };
 }
 
 /**

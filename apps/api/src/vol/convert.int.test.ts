@@ -278,11 +278,10 @@ async function moveHead(volId: string): Promise<string> {
 }
 
 dbTest('a live writer: converted while it writes, flipped behind its moving head, and sent volume.format in the flip', async () => {
-  const { startConversion, onConvertCommandComplete, liveWriterMoves } = await import('./convert');
+  const { startConversion, onConvertCommandComplete, liveWriterMoves, moveLiveWriters } = await import('./convert');
   await liveCapable();
   const { volId, headId, imageSha } = await makeVolume();
   const mountId = await liveMount(volId, headId);
-  const t0 = new Date(Date.now() - 1000);
   expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'queued', commitId: headId });
   const [cmd] = await convertCommands(volId);
   await moveHead(volId); // the writer committed meanwhile, and that commit is not durable yet
@@ -292,7 +291,16 @@ dbTest('a live writer: converted while it writes, flipped behind its moving head
   const moves = await pg`SELECT host_id, payload FROM host_commands WHERE op = 'volume.format' AND payload->>'volumeId' = ${volId}`;
   expect(moves).toHaveLength(1);
   expect(moves[0]).toMatchObject({ host_id: hostId, payload: { volumeId: volId, mountId, generation: 3, format: 2 } });
-  expect(await liveWriterMoves(volId, t0)).toMatchObject({ live: 1, pending: 1, done: 0, failed: 0 });
+  expect(await liveWriterMoves(volId)).toMatchObject({ live: 1, moved: 0, pending: 1, failed: 0 });
+  // Moved at its generation; a start racing the flip opens generation 4 still
+  // format 1: not moved until it is sent again, and the send skips nothing else.
+  await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE op = 'volume.format' AND payload->>'volumeId' = ${volId}`;
+  expect(await liveWriterMoves(volId)).toMatchObject({ live: 1, moved: 1 });
+  expect(await moveLiveWriters(volId)).toHaveLength(0);
+  await pg`UPDATE volume_mounts SET generation = 4 WHERE id = ${mountId}`;
+  expect(await liveWriterMoves(volId)).toMatchObject({ live: 1, moved: 0, pending: 0 });
+  expect(await moveLiveWriters(volId)).toEqual([hostId]);
+  expect(await liveWriterMoves(volId)).toMatchObject({ live: 1, moved: 0, pending: 1 });
   // No further round: the flip did not need the head.
   expect(await convertCommands(volId)).toHaveLength(1);
 });

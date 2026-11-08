@@ -5,8 +5,9 @@
 //   1. convert the head while the sandbox writes (volume.gateway.convert);
 //   2. the control plane flips the volume on the verified answer and sends
 //      volume.format to its live writers in the same transaction;
-//   3. wait for the writers to move (each answers at its next commit
-//      boundary); one re-send for a move that failed;
+//   3. wait until every live writer has moved at the generation it runs
+//      (each answers at its next commit boundary): a start that raced the
+//      flip, or a move that failed, is sent volume.format again;
 //   4. finish: convert the head again, which stores recipes for the whole
 //      blocks the writers committed before they moved.
 //
@@ -67,7 +68,13 @@ export async function convertLive(orgId: string, volumeId: string, hooks: Hooks 
   // 1-2: convert, flip (the control plane flips as it records the answer).
   const t0 = Date.now();
   if ((await format(volumeId)) === 1) {
-    const s = await startConversion(vol, { hostId: hooks.hostId ?? null });
+    // A writer that commits every few seconds has a head not yet durable
+    // now and then: asked again.
+    let s = await startConversion(vol, { hostId: hooks.hostId ?? null });
+    while (!s.ok && s.refusal.code === 'head_not_durable' && Date.now() < deadline) {
+      await sleep(poll);
+      s = await startConversion(vol, { hostId: hooks.hostId ?? null });
+    }
     if (!s.ok) return stop('refused', `${s.refusal.code}: ${s.refusal.error}`);
     log(`[live] ${volumeId}: converting (${s.state}${'commitId' in s ? ` ${s.commitId}` : ''})`);
     for (;;) {
@@ -89,21 +96,19 @@ export async function convertLive(orgId: string, volumeId: string, hooks: Hooks 
   out.convertMs = conv?.finished_at ? new Date(conv.finished_at).getTime() - new Date(conv.created_at).getTime() : Date.now() - t0;
   log(`[live] ${volumeId}: format 2 (convert ${(out.convertMs / 1000).toFixed(1)} s)`);
 
-  // 3: the writers move.
+  // 3: every live writer moves, at the generation it runs.
   const since = conv ? new Date(conv.created_at) : new Date(t0);
-  let resent = false;
+  let sends = 0;
   for (;;) {
-    const m = await liveWriterMoves(volumeId, since);
+    const m = await liveWriterMoves(volumeId);
     out.writers = m.live;
-    if (m.pending === 0 && m.failed === 0) break;
-    if (m.pending === 0 && m.failed > 0) {
-      if (resent) return stop('not_moved', `${m.failed} move(s) failed twice; those mounts write whole blocks (correct) until their next start`);
-      resent = true;
-      log(`[live] ${volumeId}: ${m.failed} move(s) failed; sending again`);
+    if (m.moved === m.live) break;
+    if (m.pending === 0) {
+      if (sends >= 3) return stop('not_moved', `${m.live - m.moved} writer(s) not moved after ${sends} sends; they write whole blocks (correct) until their next start`);
+      sends++;
+      if (sends > 1) log(`[live] ${volumeId}: ${m.live - m.moved} writer(s) not moved (${m.failed} failed); sending volume.format`);
       await moveLiveWriters(volumeId);
-      continue;
-    }
-    if (Date.now() > deadline) return stop('not_moved', 'timed out waiting for volume.format');
+    } else if (Date.now() > deadline) return stop('not_moved', 'timed out waiting for volume.format');
     await sleep(poll);
   }
   const [last] = await db.execute(sql`SELECT max(finished_at) AS at FROM host_commands WHERE op = 'volume.format' AND payload->>'volumeId' = ${volumeId} AND created_at >= ${since.toISOString()}::timestamptz`) as Array<{ at: Date | null }>;
