@@ -224,26 +224,16 @@ export type SyncMode = 'drive' | 'git';
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
-/**
- * Format 3 (packed blocks, volimg/locator.go): each block whole, in packs,
- * with a locator per map segment so a cold reader fetches a pack range at a
- * time. Its blocks have recipes like format 2's, so every format 2 reader and
- * the GC handle it as format 2.
- */
-export const VOL_FORMAT_PACKED = 3;
-
 /** A volume's storage format (a NULL vol_format predates the column: 1). */
 export function volumeFormat(v: { volFormat?: number | null }): number {
-  const f = Number(v.volFormat ?? 1);
-  if (f >= VOL_FORMAT_PACKED) return VOL_FORMAT_PACKED;
-  return f >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
+  return Number(v.volFormat ?? 1) >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
 }
 
 /**
  * The format of every new volume: a data volume, a temporary one, a root disk
- * and a fork, whatever its source's format. Formats 1 and 3 are still read
- * and written where they exist (vol/convert.ts turns a format 1 volume into
- * format 2), but no volume is made in either any more.
+ * and a fork, whatever its source's format. Format 1 is still read and
+ * written where it exists (vol/convert.ts turns a format 1 volume into format
+ * 2), but no volume is made in it any more.
  */
 export const NEW_VOLUME_FORMAT = VOL_FORMAT_CHUNKED;
 

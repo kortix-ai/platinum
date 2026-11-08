@@ -13,7 +13,7 @@ import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, 
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathMaxBytes } from './limits';
-import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
+import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -1424,16 +1424,9 @@ export type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolC
 export const VOL_CHUNK_READ_V = 1;
 /** A host that writes them (chunks a format 2 volume's commits) advertises volChunkV >= this. */
 export const VOL_CHUNK_WRITE_V = 2;
-/**
- * A host that reads and writes format 3 (packed blocks with locators)
- * advertises volChunkV >= this. An older host would read a format 3 volume
- * only through its recipes and commit it as format 2, so it gets none.
- */
-export const VOL_CHUNK_PACKED_V = 3;
 
 /** The volChunkV a host needs to mount volumes of these formats; 0 for none. */
 function minChunkVFor(formats: number[]): number {
-  if (formats.some((f) => f >= VOL_FORMAT_PACKED)) return VOL_CHUNK_PACKED_V;
   return formats.some((f) => f >= VOL_FORMAT_CHUNKED) ? VOL_CHUNK_READ_V : 0;
 }
 
@@ -1445,8 +1438,7 @@ export function hostChunkV(host: { metadata?: unknown } | null | undefined): num
 
 /**
  * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
- * object store, and one that reads chunked blocks when any is format 2 (one
- * at VOL_CHUNK_PACKED_V when any is format 3).
+ * object store, and one that reads chunked blocks when any is format 2.
  */
 export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
@@ -1567,10 +1559,8 @@ export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Pro
 }
 
 /** Why a sandbox with these mounts found no host: the create's 503 message. */
-export function volHostRefusal(needs: VolNeeds): string {
-  return (needs.minVolChunkV ?? 0) >= VOL_CHUNK_PACKED_V
-    ? `no capacity on a host that can mount these volumes: a format 3 volume mounts only on hosts at volChunkV ${VOL_CHUNK_PACKED_V} or later`
-    : 'no capacity on a host that can mount these volumes';
+export function volHostRefusal(): string {
+  return 'no capacity on a host that can mount these volumes';
 }
 
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
@@ -1903,9 +1893,9 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // fast ack off. Both hold, and it saves chunked behind the ack like any
   // format 2 mount; whole blocks stay the fallback, so the control plane can
   // be deployed ahead of the hosts, and the hosts rolled ahead of the flag.
-  const wholeBlocks = explicitCommit && format < VOL_FORMAT_PACKED && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
+  const wholeBlocks = explicitCommit && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
   if (format >= VOL_FORMAT_CHUNKED && !wholeBlocks) {
-    policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
+    policy.format = VOL_FORMAT_CHUNKED;
     // The format 1 write-behind stores whole blocks in S3 ahead of the
     // commit, and a chunked volume's sweep keeps a whole block live beside
     // the recipe the commit writes for it, so a format 2 mount is sent
@@ -1917,12 +1907,9 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     // the chunk write (claims, packs, recipes) goes behind the ack, bounded
     // per mount and per host (vold chunkbehind.go). A commit past the bound
     // chunk-writes the rest before the ack. A host without fastAck, the L2
-    // or a chunk store commits the chunk write before the ack. Format 3
-    // stores whole blocks in packs with locators, and has neither fast ack
-    // nor staging.
+    // or a chunk store commits the chunk write before the ack.
     policy.writeBehind = false;
-    if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
-    else if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
+    if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).
@@ -1940,7 +1927,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // the index inline, but a build that fails or runs past a few seconds no
   // longer holds the save (the commit goes without it, cut plainly, and the
   // late index follows), which is all a format 1 single writer's guarantees.
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || policy.format === VOL_FORMAT_CHUNKED)) {
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its

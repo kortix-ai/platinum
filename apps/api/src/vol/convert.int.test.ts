@@ -502,6 +502,18 @@ dbTest('a live conversion left half way is found again until its writer moved an
   expect(await owed()).toBeUndefined();
 });
 
+dbTest('a flip with no live writer owes no finish', async () => {
+  const { startConversion, onConvertCommandComplete } = await import('./convert');
+  const { liveConversionsOwed } = await import('./convertLive');
+  const { volId, imageSha } = await makeVolume();
+  await startConversion(await volOf(volId));
+  const [cmd] = await convertCommands(volId);
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(verified(imageSha))}, finished_at = now() WHERE id = ${cmd.id}`;
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  expect((await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`)[0].vol_format).toBe(2);
+  expect((await liveConversionsOwed([orgId])).find((o) => o.id === volId)).toBeUndefined();
+});
+
 dbTest('live writer + parked rows + a lost row of a running sandbox: the lost row blocks; once it is gone the flip moves only the live writer', async () => {
   const { startConversion, onConvertCommandComplete } = await import('./convert');
   await liveCapable();

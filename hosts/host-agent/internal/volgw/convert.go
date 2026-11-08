@@ -517,7 +517,7 @@ func (g *Gateway) convertBatch(ctx context.Context, req ConvertReq, cw volimg.Ch
 			case <-time.After(time.Duration(try) * 2 * time.Second):
 			}
 		}
-		hctx, release, err := volimg.WithCommitHold(ctx, time.Now(), 0, len(todo), false)
+		hctx, release, err := volimg.WithCommitHold(ctx, time.Now(), 0, len(todo))
 		if err != nil {
 			last = err
 			continue

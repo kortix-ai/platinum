@@ -65,10 +65,9 @@ var (
 
 // batcher returns the store's batch reader when reads of a mount of this
 // format with this L2 policy can use it. Format 1 blocks are whole objects,
-// format 3 reads through its locators, and a read the L2 serves goes block by
-// block through it.
+// and a read the L2 serves goes block by block through it.
 func (d *Daemon) batcher(format int, useL2 bool) BlockBatcher {
-	if format != FormatChunked || d.packed(format) || (useL2 && d.l2.c != nil) {
+	if format != FormatChunked || (useL2 && d.l2.c != nil) {
 		return nil
 	}
 	b, _ := d.cfg.Store.(BlockBatcher)

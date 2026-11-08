@@ -75,7 +75,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-/** The flag and override combinations that used to pick format 1 or 3. */
+/** The flag and override combinations that used to pick format 1. */
 async function eachSetting(fn: (label: string) => Promise<void>): Promise<void> {
   const { patchOrgOverride, setConfig, K } = await import('../config');
   const cases: Array<[string, () => Promise<unknown>]> = [
@@ -90,7 +90,6 @@ async function eachSetting(fn: (label: string) => Promise<void>): Promise<void> 
       await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int');
     }],
     ['org volChunked false', () => patchOrgOverride(orgId, { set: { volChunked: false } }, 'newVolumeFormat.int')],
-    ['org volChunked 3', () => patchOrgOverride(orgId, { set: { volChunked: 3 } }, 'newVolumeFormat.int')],
     ['global chunked flag off, no override', async () => {
       await setConfig(K.VOL_CHUNKED, false, 'newVolumeFormat.int');
       await patchOrgOverride(orgId, { unset: ['volChunked'] }, 'newVolumeFormat.int');
@@ -188,7 +187,7 @@ dbTest('a fork is format 2 whatever its source\'s format: a chain of forks of a 
   const { forkVolume } = await import('./service');
   const { resolveVolume, commitByIdFor } = await loadRecords();
   let n = 0;
-  for (const format of [null, 1, 2, 3]) {
+  for (const format of [null, 1, 2]) {
     for (const root of [false, true]) {
       const src = await source(format, root);
       const fork = await forkVolume(src.vol, src.at, `fork-${Date.now().toString(36)}-${n++}`, author, { root });
@@ -204,7 +203,7 @@ dbTest('a fork is format 2 whatever its source\'s format: a chain of forks of a 
       expect(Number(again.volFormat)).toBe(2);
     }
   }
-  // The source rows are untouched: existing format 1 and 3 volumes stay as they are.
+  // The source rows are untouched: existing format 1 volumes stay as they are.
   const left = await pg`SELECT DISTINCT COALESCE(vol_format, 1) AS f FROM volumes WHERE org_id = ${orgId} AND forked_from_volume_id IS NULL AND mount_path IS DISTINCT FROM '/' AND id = ANY(${vols})`;
-  expect(left.map((r: any) => Number(r.f)).sort()).toEqual([1, 2, 3]);
+  expect(left.map((r: any) => Number(r.f)).sort()).toEqual([1, 2]);
 });
