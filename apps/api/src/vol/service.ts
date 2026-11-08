@@ -806,11 +806,29 @@ const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vo
 const GROWTH_SLACK_S = 300;
 /** A snapshot this old is read again in the background; one older than GROWTH_MAX_AGE_MS is not used. */
 const GROWTH_RETAKE_MS = 10 * 60_000;
+/**
+ * An org's own retake age: GROWTH_RETAKE_MS within ±20%, fixed by its id. Snapshots taken together
+ * (a process start, a swap's file load) aged together, and every org's retake then fell in the same
+ * minute: prod 2026-11-08 14:53, five of these reads ran at once on the request pool, 6.3-17.6 s each
+ * on cold data pages, with 41 new connections opened behind them and 10 user GETs over 1 s.
+ */
+export function growthRetakeMs(orgId: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < orgId.length; i++) h = Math.imul(h ^ orgId.charCodeAt(i), 16777619) >>> 0;
+  return Math.round(GROWTH_RETAKE_MS * (0.8 + 0.4 * ((h % 1000) / 1000)));
+}
 /** With the slack, 35 minutes: inside uploadsAfterCutoff's 45-minute window. */
 const GROWTH_MAX_AGE_MS = 30 * 60_000;
 type GrowthSnap = { cutoff: string; swept: number; total: number; byVolume: Map<string, number>; at: number };
 const growthSnaps = new Map<string, GrowthSnap>();
 const growthReads = new Map<string, Promise<GrowthSnap | null>>();
+/**
+ * The reads run one at a time, process-wide. Each holds a request-pool connection for as long as it
+ * reads (seconds for an org with thousands of volumes), and nobody waits on one: orgStoredBound
+ * never awaits it and answers exactly until it lands. Five at once took five connections from the
+ * users' requests; one at a time takes one.
+ */
+let growthChain: Promise<unknown> = Promise.resolve();
 
 /**
  * The snapshots are kept on disk, so a blue-green swap does not throw them away.
@@ -896,7 +914,7 @@ export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string
 
 /** Tests only: forget every snapshot. */
 export function resetOrgGrowthForTests(): void {
-  growthSnaps.clear(); growthReads.clear(); growthLoaded = false;
+  growthSnaps.clear(); growthReads.clear(); growthLoaded = false; growthChain = Promise.resolve();
   if (growthSaveTimer) { clearTimeout(growthSaveTimer); growthSaveTimer = null; }
 }
 /** Tests only: wait for the snapshot reads in flight. */
@@ -908,7 +926,7 @@ const orgSwept = (orgId: string) => sql`(SELECT COALESCE(max(unique_bytes), 0)::
 function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
   const running = growthReads.get(orgId);
   if (running) return running;
-  const read = (async () => {
+  const read = growthChain.then(async () => {
     const [r] = await db.execute(sql`
       WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
       SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS swept,
@@ -928,8 +946,9 @@ function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
     growthSnaps.set(orgId, snap);
     saveOrgGrowthSoon();
     return snap;
-  })().catch((e) => { console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
+  }).catch((e) => { console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
     .finally(() => growthReads.delete(orgId));
+  growthChain = read;   // never rejects (caught above): the next read starts when this one ends
   growthReads.set(orgId, read);
   return read;
 }
@@ -944,7 +963,7 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
   loadGrowthSnaps();
   const snap = growthSnaps.get(orgId) ?? null;
   const age = snap ? Date.now() - snap.at : Infinity;
-  if (age > GROWTH_RETAKE_MS) void readGrowthSnap(orgId);
+  if (age > growthRetakeMs(orgId)) void readGrowthSnap(orgId);
   // Never awaited: assertStoredBudget holds the org's budget lock in a
   // transaction, and a read on another pooled connection could queue behind
   // the org's other writes, each holding a connection while it waits on that
