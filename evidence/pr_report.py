@@ -606,9 +606,13 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     dyn = dynamic_results(docs, gates)
     dyn_bad = [c for c, st, _ in dyn if st is not None and st != "pass"]
     gate_ok = gate_ok and not dyn_bad
-    # This PR's own head on the lane (the PR runner): a feature merges only once it is green.
+    # This PR's own head on the lane (the PR runner): a feature merges only once it is green. A feature
+    # merged with no status at all merged before PR-level lane runs existed (#3093, 2026-11-08): nothing
+    # will ever run on its head, so it is not outstanding (#3082's report sat at "⏳ on the lane not run
+    # yet" after it shipped). Its dynamic tests ran at the release gate, the row below.
     pdst = (pr_dyn_status or (None, ""))[0]
-    pr_dyn_needed = feature or bool(pr_dyn_status)
+    merged_unrun = feature and bool(pr.get("merged_at")) and not pr_dyn_status
+    pr_dyn_needed = (feature and not merged_unrun) or bool(pr_dyn_status)
     pr_dyn_ok = (not pr_dyn_needed) or pdst == "success"
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
@@ -663,6 +667,8 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
                      + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
     # One table, one row per stage: what a reviewer reads to know whether this ships.
     L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |", f"| Evidence | {ev_cell} |"]
+    if merged_unrun:
+        L += ["| Dynamic test on this PR | — merged before PR-level lane runs; the release gate ran its dynamic tests |"]
     if pr_dyn_needed:
         icon_pd = {"success": "✅", "failure": "❌", "error": "❌", "pending": "⏳"}.get(pdst, "⏳")
         desc = (pr_dyn_status or (None, ""))[1] or "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"

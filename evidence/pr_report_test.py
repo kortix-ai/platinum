@@ -407,6 +407,21 @@ class PrDynamicTests(unittest.TestCase):
         self.assertEqual(pr_report.pr_dynamic_from(md, PR["head"]["sha"])["checks"]["lifecycle.create_named_unkeyed"]["status"], "pass")
         self.assertIsNone(pr_report.pr_dynamic_from(md, "f" * 40))   # another head: nothing carried over
 
+    def test_a_feature_merged_before_pr_runs_is_not_outstanding(self):
+        merged = dict(PR, merged_at="2026-11-08T11:00:00Z")
+        md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g")
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+        self.assertNotIn("on the lane", md.splitlines()[1])
+        self.assertIn("| Dynamic test on this PR | — merged before PR-level lane runs; the release gate ran its dynamic tests |", md)
+
+    def test_a_merged_pr_that_was_run_still_shows_its_lane_result(self):
+        merged = dict(PR, merged_at="2026-11-08T13:00:00Z")
+        md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g",
+                              pr_dyn_status=("failure", "❌ x FAIL · light 1/1 · lane e5419d1af"))
+        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
+        self.assertIn("on the lane FAIL", md.splitlines()[1])
+        self.assertNotIn("merged before PR-level", md)
+
     def test_a_fix_pr_needs_no_lane_run(self):
         plain = dict(PR, labels=[{"name": "ready-for-test"}])
         md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
