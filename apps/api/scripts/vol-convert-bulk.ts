@@ -8,7 +8,7 @@
 //
 // Flags: --include vulcan_source,kortix_drive,vulcan_fork,kortix_other,other
 //        --max-per-host N  --max-in-flight N  --budget-gib-per-hour N (0 = none)
-//        --max-attempts N  --max-volumes N  --allow-root  --poll-sec N
+//        --max-attempts N  --max-volumes N  --allow-root  --poll-sec N  --only vol_a,vol_b (a hand-picked batch)
 //        --state-file path (progress JSON, rewritten each pass)  --rows N  --json
 import { writeFileSync } from 'node:fs';
 import { loadConfig } from '../src/config';
@@ -29,7 +29,7 @@ const num = (n: string, d: number) => {
 const include = val('include') ? list('include') as BulkClass[] : undefined;
 for (const c of include ?? []) if (!BULK_CLASS_ORDER.includes(c)) throw new Error(`--include: unknown class ${c}`);
 const opts: BulkOpts = bulkDefaults({
-  vulcanOrgs: list('vulcan-org'), kortixOrgs: list('kortix-org'), ...(include ? { include } : {}),
+  vulcanOrgs: list('vulcan-org'), kortixOrgs: list('kortix-org'), ...(include ? { include } : {}), only: list('only'),
   allowRoot: flag('allow-root'), maxPerHost: num('max-per-host', 2), maxInFlight: num('max-in-flight', 4),
   budgetBytesPerHour: num('budget-gib-per-hour', 200) * 2 ** 30, maxAttempts: num('max-attempts', 2), maxVolumes: num('max-volumes', 0),
   pollMs: num('poll-sec', 10) * 1000,

@@ -38,6 +38,8 @@ export type BulkOpts = {
   vulcanOrgs: string[];
   kortixOrgs: string[];
   include: BulkClass[];
+  /** Only these volume ids (a hand-picked batch); empty = every volume in scope. */
+  only?: string[];
   allowRoot: boolean;
   maxPerHost: number;
   maxInFlight: number;
@@ -102,6 +104,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
                AND (h.status = 'failed' OR (h.status = 'done' AND COALESCE(h.result->>'verified', '') <> 'true'))) AS attempts
       FROM volumes v LEFT JOIN volume_commits c ON c.id = v.head_commit_id
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND COALESCE(v.vol_format, 1) = 1
+       AND ${opts.only?.length ? sql`v.id = ANY(${arr(opts.only)})` : sql`true`}
   `) as Array<any>;
   const include = new Set(opts.include);
   const out: BulkRow[] = rows.map((r) => {

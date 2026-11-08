@@ -4,11 +4,80 @@ package vold
 
 import (
 	"context"
+	"log"
+	"time"
 )
 
 // FormatChunked is the volume format of chunked block storage
 // (volimg.FormatChunked, Policy.Format).
 const FormatChunked = 2
+
+// ErrFormatBusy: SetFormat found no commit boundary in its wait.
+var ErrFormatBusy = &CodedError{Code: "format_busy", Msg: "the mount had a commit in flight or an epoch waiting to commit", Retryable: true}
+
+// setFormatWait bounds how long SetFormat waits for a commit boundary.
+var setFormatWait = 30 * time.Second
+
+// SetFormat moves an open read/write mount of a format 1 volume to format 2
+// after the control plane flipped the volume (vol/convert.ts): its next
+// commit stores the changed blocks as recipes, as a mount opened on the
+// flipped volume would. What it committed before stays whole, which a
+// format 2 volume reads (its recipe lookup misses, the whole block is found).
+//
+// Only between commits: with no commit in flight (commitMu) and no frozen
+// epoch waiting for one, so every commit is wholly one format. The format is
+// in state.json before it returns, so a daemon restart keeps it. Asking
+// again is a no-op. A read-only mount (it commits nothing), a root disk
+// (whose format 2 policy differs in more than the format: it changes with
+// its next mount) and a host that cannot write chunks are left as they are.
+func (m *Mount) SetFormat(ctx context.Context, format int) (int, error) {
+	if format != FormatChunked {
+		return 0, &CodedError{Code: "bad_format", Msg: "a mount can only be moved to format 2"}
+	}
+	st := m.snapshotState()
+	switch {
+	case st.Policy.Format >= format || st.ReadOnly:
+		return st.Policy.Format, nil
+	case st.MountPath == "/":
+		return st.Policy.Format, &CodedError{Code: "root_disk", Msg: "a root disk changes format with its next mount"}
+	case m.d.cfg.Chunks == nil:
+		return st.Policy.Format, &CodedError{Code: "no_chunk_writer", Msg: "this host cannot write format 2 commits"}
+	}
+	deadline := time.Now().Add(setFormatWait)
+	for {
+		if m.closed.Load() {
+			return 0, ErrClosed
+		}
+		if m.commitMu.TryLock() {
+			ls := m.acquire()
+			idle := len(ls.frozen) == 0
+			m.release(ls)
+			if idle {
+				break
+			}
+			m.commitMu.Unlock()
+		}
+		if time.Now().After(deadline) {
+			return st.Policy.Format, ErrFormatBusy
+		}
+		select {
+		case <-ctx.Done():
+			return st.Policy.Format, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	defer m.commitMu.Unlock()
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	was := m.st.Policy.Format
+	m.st.Policy.Format = format
+	if err := m.saveStateLocked(); err != nil {
+		m.st.Policy.Format = was
+		return was, err
+	}
+	log.Printf("[vold] %s format %d -> %d (from its next commit)", m.key(), max(was, 1), format)
+	return format, nil
+}
 
 // writeChunked stores a format 2 commit's changed blocks through the chunk
 // writer. A changed block that composed back to its base's sha is already

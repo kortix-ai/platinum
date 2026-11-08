@@ -537,6 +537,15 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		if err := old.ensureNode(); err != nil {
 			return nil, nil, err
 		}
+		// A generation a stop kept open (a memory resume reattaches it)
+		// whose volume was converted meanwhile: it commits format 2 from
+		// here, as a mount opened on the converted volume would. On a
+		// refusal it stays format 1, which the volume still reads.
+		if spec.Policy.Format == FormatChunked {
+			if _, ferr := old.SetFormat(ctx, FormatChunked); ferr != nil {
+				log.Printf("[vold] %s: stays format 1 on reattach: %v", key, ferr)
+			}
+		}
 		return old, nil, nil
 	}
 	if old != nil {
