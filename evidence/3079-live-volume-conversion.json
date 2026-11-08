@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "live-volume-conversion",
   "pr": 3079,
-  "commit": "29aeb8d93",
+  "commit": "e60c39a1e9bef79223fa45c43fc5dff0c97d1eec",
   "claim": "A format 1 volume written by a running sandbox now converts to format 2 live: on the rig the guest's write latency peaked at 14 ms around the move (23 ms baseline), 0 sandboxes restarted.",
   "metrics": [
     {
@@ -33,9 +33,17 @@
   ],
   "tests": [
     {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.live_convert_finish_beside_writer",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig3197 --check volume.deep.live_convert_finish_beside_writer",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the change the admin route has no finish option (zod strips it) and a format 2 volume answers state=converted, so the check's 'state == done' assertion fails."
+    },
+    {
       "id": "apps/api/src/vol/convert.int.test.ts::a live writer: converted while it writes, flipped behind its moving head, and sent volume.format in the flip",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<local postgres> bun test src/vol/convert.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_e12_test bun test src/vol/convert.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With apps/api/src/vol/convert.ts from origin/main the test fails at startConversion: received refusal code volume_mounted (expected state queued)."
@@ -49,7 +57,7 @@
       "without_change": "With mount.go's read path back on m.st.Policy.Format, go test -race reports WARNING: DATA RACE at mount.go readAt and fails."
     },
     {
-      "id": "hosts/host-agent/internal/vold/chunked_test.go::TestSetFormatMovesALiveMount",
+      "id": "hosts/host-agent/internal/vold/chunked_test.go::TestSetFormatBetweenCommits",
       "kind": "unit",
       "command": "cd hosts/host-agent && go test -run TestSetFormat ./internal/vold/ (linux)",
       "result": "pass",
@@ -61,15 +69,29 @@
       "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=/usr/local/bin/pt-volfs go test -run TestConvert ./internal/volgw/ (linux)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/convert.int.test.ts::live writer + parked rows + a lost row of a running sandbox: the lost row blocks; once it is gone the flip moves only the live writer",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_e12_test bun test src/vol/convert.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "29aeb8d93",
+      "commit": "29aeb8d93647328c29d481f62a3fb97126cab576",
       "result": "pass",
-      "detail": "Rig (CP :3192 on main, jang on the e12 host build, runner scripts/vol-convert-live.ts from this branch). Two drive volumes (~300 MiB, 4k files) in running gv-base-h1 sandboxes writing every 0.2 s: converted in 24.7 s and 37.4 s, flipped, writer moved (vold 'format 0 -> 2 (live)'; the next commit registered chunks), finish converted 35 and 33 blocks and verified; guest checksums of all 3,997 and 3,792 files identical to a fresh read-only mount of the saved head; writes made during the pre-convert (118 lines, f92..f209) present. Fault run: kill -9 of host-agent + vold on jang mid-conversion: command failed, volume stayed format 1, guest stalled 5.0 s for vold recovery and kept writing; rerun resumed from the journal (225 of 380 blocks skipped) and finished, checksums identical.",
-      "source": "/Users/allenabraham999/platinum/.worktrees/ops/results/E12.md; rig DB host_commands for vol_01M6X1V4H6WZYPVYXQ5E33NRM5 and vol_01M6X22THAWW738PHD8APMS9NG"
+      "detail": "Rig, jang on this host build: 2 drive volumes in running sandboxes writing every 0.2 s converted live; guest write max 14/17 ms around the move; checksums of 3,997/3,792 files identical from a fresh read-only mount; kill -9 of host-agent+vold mid-conversion left the volume format 1, rerun resumed (225/380 skipped) and finished.",
+      "source": "/Users/allenabraham999/platinum/.worktrees/ops/results/E12.md"
+    },
+    {
+      "kind": "giga",
+      "commit": "e60c39a1e9bef79223fa45c43fc5dff0c97d1eec",
+      "result": "pass",
+      "detail": "volume.deep.live_convert_finish_beside_writer against a CP on this commit (rig DB, hosts on main): finish done and verified while the guest wrote, worst guest write 1 ms, files byte-exact from a fresh read-only mount.",
+      "source": "giga run 20261108T081904-2afcfe (target rig3197)"
     }
   ],
   "not_measured": [
