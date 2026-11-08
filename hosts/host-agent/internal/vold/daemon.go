@@ -469,11 +469,16 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		return nil, err
 	}
 	key := mountKey(spec.MountID, spec.Generation)
+	t := newOpenTiming()
 	release, err := d.lockOpen(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	m, next, err := d.openGated(ctx, spec, key, release)
+	t.mark("gate")
+	m, next, err := d.openGated(withOpenTiming(ctx, t), spec, key, release)
+	if next == nil {
+		t.log(key, err)
+	}
 	if next != nil {
 		// Another generation: its own gate (this one is released).
 		return d.Open(ctx, *next)
@@ -624,6 +629,12 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	if err != nil {
 		return nil, nil, err
 	}
+	ot := openTimingFrom(ctx)
+	if serr == nil {
+		ot.mark("load")
+	} else {
+		ot.mark("create")
+	}
 	if err := startMountDevice(m, false); err != nil {
 		m.abandon(false) // a device it created before failing goes too
 		if old != nil {
@@ -631,6 +642,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 		return nil, nil, err
 	}
+	ot.mark("device")
 	m.publishView() // before it is served: /v1/stats never waits for its state lock
 	d.mu.Lock()
 	if cur := d.mounts[key]; cur != nil && cur != old {
@@ -864,6 +876,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if err != nil {
 		return nil, err
 	}
+	openTimingFrom(ctx).mark("image")
 	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
 	}
