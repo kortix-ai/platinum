@@ -110,12 +110,8 @@ const (
 )
 
 // tailYieldMax bounds how long one tail batch waits for reads waiting on a
-// fetch (a variable for tests). tailProbeL2 turns the regional cache probe
-// on; off, a tail follows the mount's L2 policy.
-var (
-	tailYieldMax = 20 * time.Millisecond
-	tailProbeL2  = true
-)
+// fetch (a variable for tests).
+var tailYieldMax = 20 * time.Millisecond
 
 // tailWorkers is how many batches a tail has in flight: a quarter of the
 // host's batch memory, at most prewarmParallel and at least one.
@@ -325,7 +321,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	// holds most of its first blocks; hit rates are bimodal, and one block at
 	// a time as fills is far slower than S3 in batches.
 	probeL2 := func(order []pickedBlock) {
-		if !tailProbeL2 || !req.L2 || d.l2.c == nil || len(order) == 0 {
+		if !req.L2 || d.l2.c == nil || len(order) == 0 {
 			return
 		}
 		probe := order[:min(tailL2Probe, len(order))]
