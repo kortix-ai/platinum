@@ -155,8 +155,12 @@ dbTest('a small save: the chunk claim and the head update wait on 2 round trips 
   await save(v);
   const seeded = { sha: sha('seed'), raw: 1000 };
   const upload = newCommitId();
-  // A first call teaches the control plane the volume's org; then the chunk is recorded and the filter holds it.
+  // Measure a warmed filter. Its first pass snapshots the heap's page count;
+  // a store during that pass can legitimately land beyond that snapshot.
+  // Wait for the initial pass before recording the chunk so its live filter
+  // receives the store, independent of CI's database scheduling.
   expect((await hostClaimChunks(hostId, { volumeId: v.id, upload, chunks: [seeded], gone: [] })).status).toBe(200);
+  await chunkFilter.settled();
   expect((await hostChunksStored(hostId, { volumeId: v.id, upload, refs: [{ ...seeded, pack: sha('pk'), off: 0, stored: 300, frameRaw: 1000, at: 0 }] })).status).toBe(200);
   await chunkFilter.settled();
   const next = body(v);
