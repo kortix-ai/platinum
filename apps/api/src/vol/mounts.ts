@@ -2958,7 +2958,7 @@ export async function reportMount(hostId: string, mountId: string, r: {
   state: 'mounted' | 'unflushed' | 'unmounted' | 'lost' | 'failed'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
   generation?: number; mountedCommitId?: string; baseCommitId?: string; deviceId?: string; serial?: string;
   code?: string; guestCaps?: string[];
-}): Promise<boolean> {
+}, opts: { onlyPending?: boolean } = {}): Promise<boolean> {
   // A start, a detach or a stop that moved the row between the read and the
   // write below makes the write miss (it re-checks what was read): the report
   // is then judged again against the row as it now stands. Written by id
@@ -2966,19 +2966,22 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // another host, and a mounted one rolled its generation (the commit fence of
   // a root or exclusive mount) back to the fenced host's.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const applied = await reportMountOnce(hostId, mountId, r);
+    const applied = await reportMountOnce(hostId, mountId, r, opts);
     if (applied !== 'moved') return applied;
   }
   return true;
 }
 
-async function reportMountOnce(hostId: string, mountId: string, r: Parameters<typeof reportMount>[2]): Promise<boolean | 'moved'> {
+async function reportMountOnce(hostId: string, mountId: string, r: Parameters<typeof reportMount>[2], opts: { onlyPending?: boolean } = {}): Promise<boolean | 'moved'> {
   const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)`,
     temporary: sql<boolean>`coalesce(${volumes.temporary}, false)` })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .leftJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
   if (!row) return false;
+  // A report carried by a boot's completion answers only the row that boot
+  // left pending (vol/hostApi.ts applyCarriedMountReports).
+  if (opts.onlyPending && row.m.state !== 'pending') return true;
   // An unmounted or unflushed report from an older device generation (the
   // one a pull just replaced, closing behind it) says nothing about the mount
   // as it now stands; taken as current it parked a live mount, and its next

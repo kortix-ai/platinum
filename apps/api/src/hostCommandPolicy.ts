@@ -836,6 +836,8 @@ export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox
 /** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
  *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
 export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
+/** Boot ops whose completion carries the boot's mounted reports (vol/hostApi.ts carriedMountReports). */
+export const VOL_CARRY_REPORT_OPS = new Set(['sandbox.create', 'sandbox.start']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
 export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
@@ -1344,7 +1346,13 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
     const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined, startContextP ? await startContextP : undefined));
-    if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
+    // A create or start carries its mounted reports in its completion
+    // (applied before its waiters wake: api/hosts.ts), one host round trip
+    // fewer than each report sent first. An older host ignores the flag.
+    if (vol.volMounts) {
+      payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts,
+        ...(VOL_CARRY_REPORT_OPS.has(args.op) ? { volReportsInDone: true } : {}) };
+    }
     volRw ??= vol.hasRw;
   }
   // The scratch disk's size (above). A caller's `scratch.from` (a fork's first boot) is kept.
