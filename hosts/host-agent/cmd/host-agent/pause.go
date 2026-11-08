@@ -2209,7 +2209,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		// start, or (an unflushed generation reopened with its overlays) at
 		// the mount's own last state: neither is head once other writers
 		// committed. Drive mounts catch up through the CP's volume.sync.
-		go volPullToHead(sandboxID, volBootPullTargets(bootMounts))
+		// Once the control plane knows the mounts: after the completion that
+		// carries their reports, when it does (vol_carry.go).
+		pull := func() { volPullToHead(sandboxID, volBootPullTargets(bootMounts)) }
+		if !volCarryAfter(sandboxID, pull) {
+			go pull()
+		}
 		// (Cold boot = fully-resident memory. startVM already reset the ondemand
 		// provenance for us — it owns that invariant for every cold-boot path.)
 		timing.begin("post_ready")

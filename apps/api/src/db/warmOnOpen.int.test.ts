@@ -79,11 +79,16 @@ afterAll(async () => {
 const run = url ? test : test.skip;
 
 type Warm = { eligible: number; sent: number; ok: number; failed: number; ms: number };
+// Described types (describedTypes.int.test.ts) also take the describe round
+// trips out of a cold connection; off where a test measures warm-up alone.
+const noDescribed = <T>(sql: T): T => { (sql as any).options.shared.described = null; return sql; };
+
 function client(warm: number, warms: Warm[] = []) {
-  return postgres(proxied, {
+  const sql = postgres(proxied, {
     max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
     warm_statements: warm, warm_min_per_min: 0, onwarm: (s: Warm) => warms.push(s),
   } as any);
+  return noDescribed(sql);
 }
 
 // Shaped like vol/rootVolume.ts assertSingleWriter: a lock, a row lock, four
@@ -141,10 +146,10 @@ run('the warm-up carries the TCP window primer: a padded SET the server accepts,
   await seed();
   const opened = async (pad: number) => {
     const warms: (Warm & { pad?: number })[] = [];
-    const sql = postgres(proxied, {
+    const sql = noDescribed(postgres(proxied, {
       max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
       warm_statements: 256, warm_min_per_min: 0, warm_pad_bytes: pad, onwarm: (s: Warm) => warms.push(s),
-    } as any);
+    } as any));
     try {
       await writerTx(sql, `pad${pad}`);              // the client learns what to warm
       const before = await pid(sql);
@@ -205,10 +210,10 @@ run('a recycled connection runs a rare transaction at warm speed, not ~2 round t
 run('a pinned transaction used once runs warm on a recycled connection; an unpinned one stays cold', async () => {
   await seed();
   const onNewConnection = async (pinned: boolean) => {
-    const sql = postgres(proxied, {
+    const sql = noDescribed(postgres(proxied, {
       max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
       warm_statements: 256, warm_pinned: warmPinned,   // the default warm_min_per_min: 1 a minute
-    } as any);
+    } as any));
     try {
       const first = await pid(sql);
       if (pinned) await pinWarm(() => writerTx(sql, 'p'));

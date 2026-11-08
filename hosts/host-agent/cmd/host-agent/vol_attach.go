@@ -1069,6 +1069,14 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		}()
 	}
 	early := rootReported()
+	// A disk's mounted report rides the boot's completion when the control
+	// plane asked for that (vol_carry.go); anything else goes now.
+	reportDisk := func(id string, r vold.MountReport) {
+		if refused == nil && volCarried(sandboxID, id, r) {
+			return
+		}
+		report(id, r)
+	}
 	for i, d := range disks {
 		if d.Mount.Root && early && refused == nil {
 			continue // reported mounted while the guest booted (volReportRootWhileBooting)
@@ -1093,7 +1101,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			// guest is up (sandbox.resize_boot).
 			r.GuestCaps = caps
 		}
-		report(d.Mount.MountID, r)
+		reportDisk(d.Mount.MountID, r)
 	}
 	for i, a := range shares {
 		r := vold.MountReport{State: "mounted"}
@@ -3209,6 +3217,15 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 		// Read-only mounts too: the start left every row pending.
 		r := vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
 			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
+		// Carried by the start's completion when the control plane asked
+		// for that (vol_carry.go), but only for a mount whose row already
+		// names the generation the image serves: until a report re-points
+		// the row, the daemon's commits of that generation are fenced
+		// (mount_fenced) and an exclusive mount's unsaved writes go with
+		// them, so those reports still land before the start completes.
+		if volResumeMayCarry(sandboxID, m) && volCarried(sandboxID, m.Mount.MountID, r) {
+			return
+		}
 		reports.Add(1)
 		go func() {
 			defer reports.Done()
@@ -3219,8 +3236,34 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// The memory image had to come back on the commit it was frozen at. Other
 	// mounts may have committed while the sandbox was stopped, and a merged
 	// final commit leaves the head past it, so each mount now pulls to head.
-	// Off the resume path; a mount with open files stays where it is.
-	go volPullAfterRestore(sandboxID, metas)
+	// Off the resume path; a mount with open files stays where it is. Only
+	// once the control plane knows the mounts: after the reports above, and
+	// after the completion that carries the rest (vol_carry.go).
+	pull := func() { volPullAfterRestore(sandboxID, metas) }
+	if !volCarryAfter(sandboxID, pull) {
+		go pull()
+	}
+}
+
+// volResumeMayCarry: a memory resume's mounted report of m may ride the
+// start's completion. Not for an exclusive mount, and not unless the start's
+// own mount set names m at the generation the image serves.
+func volResumeMayCarry(sandboxID string, m volMeta) bool {
+	if m.Mount.Exclusive {
+		return false
+	}
+	volBootMu.Lock()
+	start, known := volPendingStart[sandboxID]
+	volBootMu.Unlock()
+	if !known {
+		return false
+	}
+	for _, s := range start {
+		if s.MountID == m.Mount.MountID {
+			return !s.Exclusive && s.Generation == m.Mount.Generation
+		}
+	}
+	return false
 }
 
 // volPullAfterResumeFn is the pull of a resumed mount (replaced in tests).

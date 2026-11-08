@@ -2850,6 +2850,9 @@ func handle(ctx context.Context, c hostCommand) {
 		result      any
 		errMsg      string
 		stateUpdate map[string]any
+		// Set by a boot that carries its mounted volume reports in this
+		// completion (vol_carry.go); taken after the switch.
+		volCarryTake func() volCarriedSet
 	)
 	switch c.Op {
 	case "sandbox.create":
@@ -2893,6 +2896,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// Volume mounts: opened before the boot, attached as disks, and
 			// mounted in the guest once it answers (vol_attach.go).
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// The control plane applies the mounted reports this completion
+			// carries (vol_carry.go). Absent on an older one: each is sent on
+			// its own first, as before.
+			VolReportsInDone bool `json:"volReportsInDone,omitempty"`
 			// false: boot with no live-resize headroom (live_resize.go). Sent
 			// for warm-pool builders, whose snapshot every clone inherits.
 			// Absent means this host's PT_LIVE_RESIZE decides.
@@ -2915,6 +2922,11 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "sandbox.create refused: " + admission.reason
 			break
 		}
+		// Armed only for a create that goes on: a redelivered or refused one
+		// reports nothing of its own.
+		if p.VolReportsInDone && len(p.VolMounts) > 0 {
+			volCarryTake = volCarryReports(p.SandboxID)
+		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
@@ -2922,6 +2934,16 @@ func handle(ctx context.Context, c hostCommand) {
 		// a saturated disk queue (the ppwarm-build-during-boot failure, 2026-07-08).
 		addBootActive(1)
 		defer addBootActive(-1)
+		// Volume devices open beside the template check and the rootfs clone
+		// (vol_bootasync.go); startVMAt waits for them before the launch. A
+		// root volume still opens first, below.
+		volShareFromBoot(p.SandboxID, p.VolMounts)
+		bootMounts := volParseMounts(p.VolMounts)
+		volAsync := volBootPrepAsyncOK(bootMounts)
+		if volAsync {
+			volPrepareBootAsync(ctx, p.SandboxID, bootMounts)
+			defer volDropBootPrepare(p.SandboxID)
+		}
 		// Chunked-template fetch (no-op if file already present locally or
 		// if no manifest was supplied). Runs BEFORE startVM so the existing
 		// pre-flight stat check + reflink-clone path see a normal file.
@@ -2942,6 +2964,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}); err != nil {
 					errMsg = fmt.Sprintf("template materialize failed: %v", err)
 					stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+					volAbandonBootPrepare(p.SandboxID)
 					break
 				}
 				log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
@@ -2962,6 +2985,7 @@ func handle(ctx context.Context, c hostCommand) {
 			managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)
 			if err != nil {
 				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
+				volAbandonBootPrepare(p.SandboxID)
 				break
 			}
 			if env == nil {
@@ -2979,13 +3003,15 @@ func handle(ctx context.Context, c hostCommand) {
 			envVarsMu.Unlock()
 		}
 		// Volume devices open before the first boot attempt; every attempt's
-		// startVM attaches them (vol_attach.go).
-		volShareFromBoot(p.SandboxID, p.VolMounts)
-		if err := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); err != nil {
-			errMsg = fmt.Sprintf("sandbox.create: %v", err)
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-			clearPendingEnv(p.SandboxID)
-			break
+		// startVM attaches them (vol_attach.go). Opened beside the clone
+		// (above), startVMAt waits for them instead.
+		if !volAsync {
+			if err := volPrepareBoot(ctx, p.SandboxID, bootMounts); err != nil {
+				errMsg = fmt.Sprintf("sandbox.create: %v", err)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				clearPendingEnv(p.SandboxID)
+				break
+			}
 		}
 		// The scratch disk is rebuildable: one that cannot be made leaves the
 		// box without /scratch, never without its boot.
@@ -4774,6 +4800,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// Volume mounts at head, for a start that cold-boots. A memory
 			// resume reopens the mounts its vol-meta.json names instead.
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// The control plane applies the mounted reports this completion
+			// carries (vol_carry.go), for a memory resume and a cold one alike.
+			VolReportsInDone bool `json:"volReportsInDone,omitempty"`
 			// The guest address the control plane has on record for this box
 			// (sandboxes.internal_ip). A memory image carries that address and
 			// cannot be re-addressed, so it is also what reclaimGuestIP will
@@ -4783,6 +4812,9 @@ func handle(ctx context.Context, c hostCommand) {
 			IP string `json:"ip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.VolReportsInDone {
+			volCarryTake = volCarryReports(p.SandboxID)
+		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
 		defer volTakeStart(p.SandboxID)
@@ -5456,6 +5488,11 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		errMsg = "unknown op: " + c.Op
 	}
+	// A boot's mounted volume reports, carried by this completion (vol_carry.go).
+	var volCarriedOut *volCarriedSet
+	if volCarryTake != nil {
+		result, volCarriedOut = volCarryResult(volCarryTake(), result, errMsg == "" && stateUpdate["state"] == "running")
+	}
 
 	status := "done"
 	if errMsg != "" {
@@ -5542,8 +5579,13 @@ func handle(ctx context.Context, c hostCommand) {
 	// thinking the command is still executing → visibility-timeout failure +
 	// reconciler reaping a VM that's actually FINE. The complete endpoint is
 	// idempotent (first-write-wins), so retrying is safe.
+	// volMountedHandled: the control plane applied the mounted reports this
+	// completion carries (vol_carry.go); an older one does not say so.
+	var ack struct {
+		VolMountedHandled bool `json:"volMountedHandled"`
+	}
 	post := func() error {
-		return postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
+		return postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, &ack)
 	}
 	// Once the CP has the new state, a cell's peers learn it on this host's
 	// next beat: ask for that beat now (beatEarlyForCell). A no-op for every
@@ -5567,6 +5609,7 @@ func handle(ctx context.Context, c hostCommand) {
 	}
 	if cerr == nil {
 		delivered()
+		volCarryDelivered(volCarriedOut, ack.VolMountedHandled, true)
 	} else {
 		// The control plane is down for longer than the retries above (a
 		// restart): keep resending in the background. A completion that
@@ -5578,9 +5621,11 @@ func handle(ctx context.Context, c hostCommand) {
 		go func() {
 			if err := redeliverCompletion(post, completeRedeliverFor, time.Sleep); err != nil {
 				log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, err)
+				volCarryDelivered(volCarriedOut, false, false)
 			} else {
 				log.Printf("[host-agent] complete delivered late cmd=%s op=%s", c.ID, c.Op)
 				delivered()
+				volCarryDelivered(volCarriedOut, ack.VolMountedHandled, false)
 			}
 		}()
 	}
@@ -5905,6 +5950,11 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	msOther := msTotal - msCp - msFsck - msResize - msEnv
 	log.Printf("[perf] %s cloneRootfs=%dms (cp=%dms [queue=%dms work=%dms] e2fsck=%dms resize2fs=%dms env+ca=%dms other=%dms reflink=%s)",
 		sandboxID, msTotal, msCp, msCpQueue, msCpWork, msFsck, msResize, msEnv, msOther, reflinkMode)
+	// A create's volume devices, opened beside the clone (vol_bootasync.go):
+	// the disk list below needs them. Nothing past this point is set up yet.
+	if err := volAwaitBootPrepare(sandboxID); err != nil {
+		return "", fmt.Errorf("sandbox.create: %w", err)
+	}
 	tClone := time.Now()
 
 	// Network: allocate IP + create TAP attached to pt-br0
