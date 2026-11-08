@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
 import { SECURITY_HEADERS } from "./lib/security-headers";
+import { promoLinkRedirects } from "./lib/promo-links";
 
 // Every Vercel branch supplies its matching control-plane origin. Browser HTTP
 // stays same-origin while dev, staging, and production remain isolated.
@@ -42,6 +43,12 @@ const nextConfig: NextConfig = {
         },
       ],
     }];
+  },
+
+  // Printed QR short links (/G4J42, /0X4E) -> the dashboard with their promo
+  // code. Temporary on purpose: see lib/promo-links.ts.
+  async redirects() {
+    return promoLinkRedirects();
   },
 
   async rewrites() {

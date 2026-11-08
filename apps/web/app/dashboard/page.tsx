@@ -1608,6 +1608,26 @@ const takeLiftoff = () => {
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
 // `?next=/ptxp/app`: where a page that sent the user here to sign in wants
 // them back. Same-origin paths only (`/x`, never `//host` or a URL).
+// `?promo=<code>`: a printed QR short link (lib/promo-links.ts) or a shared
+// promo URL. Normalised the way the API stores codes (trimmed, uppercase);
+// anything outside the code charset is ignored rather than sent.
+function promoParam() {
+  try {
+    const c = (new URLSearchParams(window.location.search).get('promo') || '').trim().toUpperCase();
+    return /^[A-Z0-9_-]{1,64}$/.test(c) ? c : null;
+  } catch { return null; }
+}
+
+// Where an OAuth round trip lands: the dashboard, with the invite and promo
+// params that the authed effects consume.
+function dashboardReturn(inviteCode, promoCode) {
+  const q = new URLSearchParams();
+  if (inviteCode) q.set('invite', inviteCode);
+  if (promoCode) q.set('promo', promoCode);
+  const qs = q.toString();
+  return '/dashboard' + (qs ? '?' + qs : '');
+}
+
 function safeNext() {
   try {
     const n = new URLSearchParams(window.location.search).get('next');
@@ -1621,6 +1641,8 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('reset') === '1') return 'forgot';
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
+    // Most visitors from a promo QR have no account yet.
+    if (promoParam()) return 'signup';
     return 'login';
   })();
   const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'forgot'
@@ -1656,6 +1678,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
     return code && /^inv_[A-Za-z0-9]+$/.test(code) ? code : null;
   })();
   const [invitePreview, setInvitePreview] = useState(null);
+  const promoCode = typeof window === 'undefined' ? null : promoParam();
   useEffect(() => {
     if (!inviteCode) return;
     fetch(API + '/v1/auth/orgs/invites/' + encodeURIComponent(inviteCode) + '/preview')
@@ -1729,7 +1752,8 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
           // Carry the invite through the redirect, or the auto-accept on the
           // dashboard never sees it and the invitee lands in their personal
           // workspace with the invite still pending.
-          callbackURL: window.location.origin + (safeNext() ?? ('/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''))),
+          // The promo code rides along the same way, or the dashboard never redeems it.
+          callbackURL: window.location.origin + (safeNext() ?? dashboardReturn(inviteCode, promoCode)),
         }),
       });
       const j = await r.json();
@@ -1808,6 +1832,9 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
               h('span', { className: 'text-zinc-200 font-mono text-[12px]' }, invitePreview.email),
               mode === 'signup' ? '. Create your account to join.' : '. Sign in with that address to join.')
           : ({ login: 'Sign in to your account.', signup: 'Create your account.', forgot: 'Reset your password.' }[mode])),
+      promoCode && mode !== 'forgot' && h('div', { className: 'pt-login-promo text-[12px] text-zinc-400 -mt-3 mb-4' },
+        'Code ', h('span', { className: 'text-zinc-200 font-mono' }, promoCode),
+        mode === 'signup' ? ' saved. The credit is added when you sign up.' : ' saved. The credit is added when you sign in.'),
 
       // The reset screen is its own form below: the sign-in fields stay out of
       // it, or it shows two email boxes and a password with no button.
@@ -9825,6 +9852,7 @@ function App() {
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
   const [inviteHandled, setInviteHandled] = useState(false);
+  const [promoHandled, setPromoHandled] = useState(false);
   // Theme: 'light' | 'dark'. Dark-first — SSR-stable default 'dark' so the
   // server pass and first client render agree (reading localStorage in the
   // useState initializer would diverge and corrupt hydration). A mount effect
@@ -9976,6 +10004,36 @@ function App() {
       }
     })();
   }, [sessionAuthed, inviteHandled, api]);
+
+  // Redeem a promo link (`?promo=<code>`, lib/promo-links.ts). Fires once we're
+  // authed; signed out, the Login gate shows first (Sign up tab, "code saved")
+  // and this runs right after, because the param survives the in-place auth
+  // flip and rides the OAuth callbackURL. The param is OURS: always removed.
+  useEffect(() => {
+    if (!sessionAuthed || promoHandled || typeof window === 'undefined') return;
+    const code = promoParam();
+    if (!code) return;
+    setPromoHandled(true);
+    (async () => {
+      try {
+        // { quiet: true }: the promo-specific toast below is the only message.
+        const r = await api.post('/v1/billing/promotions/redeem', { code }, { quiet: true });
+        toast.success(`$${fmtUsd(r?.credit_usd)} in credits added.`);
+        window.dispatchEvent(new Event(BALANCE_CHANGED));   // clears the out-of-credits banner now
+      } catch (e) {
+        const status = e?.status;
+        toast.error(
+          status === 403 ? `Only an owner or admin can redeem a code. Ask one to enter ${code} in Billing.`
+          : status === 429 ? 'Too many attempts. Enter the code in Billing shortly.'
+          : status === 503 ? `Billing is temporarily unavailable. Enter ${code} in Billing later.`
+          : `Code ${code} is invalid, expired, or already used on this account.`
+        );
+      } finally {
+        const u = new URL(location.href); u.searchParams.delete('promo');
+        window.history.replaceState({}, '', u.toString());
+      }
+    })();
+  }, [sessionAuthed, promoHandled, api]);
 
   // Return leg of the email-verification link. The callbackURL we send is
   // `${origin}/dashboard?verified=1&tab=billing` (absolute and fragment-free —
