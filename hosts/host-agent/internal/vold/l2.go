@@ -162,25 +162,13 @@ type verifiedAtGetter interface {
 // ack wrote it), then from the whole ring. fs.ErrNotExist only when node
 // answered a definite 404 (see regionalcache.Client.GetVerifiedAt).
 func (t *l2Tier) getAt(ctx context.Context, org, sha, node string) ([]byte, error) {
-	raw, err := t.getObjectAt(ctx, org, sha, node)
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) != BlockSize {
-		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
-	}
-	return raw, nil
-}
-
-// getObjectAt is getAt for an object of any size (a landing record).
-func (t *l2Tier) getObjectAt(ctx context.Context, org, sha, node string) ([]byte, error) {
 	if t.c == nil {
 		return nil, ErrStoreDisabled
 	}
 	vg, ok := t.c.(verifiedAtGetter)
 	if !ok {
 		// A cache that cannot name its nodes cannot prove a miss.
-		b, err := t.getObject(ctx, org, sha)
+		b, err := t.get(ctx, org, sha)
 		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("l2 miss on an unnamed node: %w", errors.ErrUnsupported)
 		}
@@ -195,6 +183,9 @@ func (t *l2Tier) getObjectAt(ctx context.Context, org, sha, node string) ([]byte
 		if raw, err = L2Verify(key, blob); err != nil {
 			return nil, err
 		}
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
 	}
 	return raw, nil
 }
