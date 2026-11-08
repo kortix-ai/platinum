@@ -480,12 +480,17 @@ export async function finishConversion(vol: VolumeRecord, opts: Pick<ConvertOpts
 
 /** `sandboxes.metadata` key: a verified no-flip pass exists, so the next start is worth holding. Never trusted beyond that. */
 export const ROOT_PRECONVERT_KEY = 'rootPreconvert';
-/** The longest a start waits for the delta. Under the reconciler's START_CLAIM_GRACE_MS (90 s), which the hold's end re-stamps. */
-export const HOLD_MS = 60_000;
+/**
+ * The longest a start waits for the delta. Under Bun's request idle timeout
+ * (SERVER_IDLE_TIMEOUT_S, 60 s: past it a held POST /start loses its connection
+ * while the start goes on), and under the reconciler's START_CLAIM_GRACE_MS
+ * (90 s), which the hold's end re-stamps.
+ */
+export const HOLD_MS = 45_000;
 const SETTLE_MS = 15_000;
 const JOIN_PASS_MS = 10_000;
-/** The largest delta a held start converts, in 1 MiB blocks. A root disk 15 min behind is a few hundred. */
-export const HOLD_MAX_DELTA_BLOCKS = 2048;
+/** The largest delta a held start converts, in 1 MiB blocks: about 25 s at 60 MiB/s. A root disk 15 min behind is a few hundred. */
+export const HOLD_MAX_DELTA_BLOCKS = 1536;
 /** A verified pass this old no longer stands for the volume: the sweep keeps its packs for PRECONVERT_KEEP_DAYS. */
 export const PRECONVERT_BASE_MAX_DAYS = 7;
 export const PRECONVERT_KEEP_DAYS = 14;

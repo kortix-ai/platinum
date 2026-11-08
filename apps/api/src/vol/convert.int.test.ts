@@ -598,7 +598,7 @@ dbTest('a held start converts the delta, flips and clears the hint', async () =>
   const sbx = await stoppedRoot(volId, headId);
   await finishedPass(volId, { commitId: headId, imageSha });
   await pg`UPDATE sandboxes SET lifecycle_claimed_at = now() - interval '30 seconds', metadata = ${pg.json({ [ROOT_PRECONVERT_KEY]: { volumeId: volId } })} WHERE id = ${sbx}`;
-  const answered = answerConvert(volId, (c) => { expect(c.payload).toMatchObject({ atStart: true, base: { commitId: headId }, maxDeltaBlocks: 2048 }); return { status: 'done', result: verified(imageSha) }; });
+  const answered = answerConvert(volId, (c) => { expect(c.payload).toMatchObject({ atStart: true, base: { commitId: headId }, maxDeltaBlocks: 1536 }); return { status: 'done', result: verified(imageSha) }; });
   const out = await convertRootAtStart(sbx, orgId, volId);
   await answered;
   expect(out).toBe('flipped');
