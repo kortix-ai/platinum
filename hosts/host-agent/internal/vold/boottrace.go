@@ -490,6 +490,7 @@ func (m *Mount) startBootTrace() {
 // the image's trace first, else the commit's in S3) and prefetches its plan.
 func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	ref := st.MountedCommit
+	first := m.firstOpen(st)
 	doc, from := m.d.localTrace(ref.ImageSha), "local"
 	if doc == nil && m.d.cfg.Objects != nil {
 		from = "s3"
@@ -502,7 +503,9 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 		}
 	}
 	if doc == nil {
-		m.prefetchOpen(ctx, st, "no trace", 0)
+		if first {
+			m.prefetchOpen(ctx, st, "no trace", 0)
+		}
 		return
 	}
 	blks, boot := doc.plan(), 0
@@ -540,7 +543,7 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	// all tail and skipped once the guest waits. Checking for "no stable
 	// entry" missed exactly that open (a real guest's tar of a 267 MB
 	// workspace, 13.8 s from S3 with the open prefetch never running).
-	if doc.Skip == 0 {
+	if doc.Skip == 0 && first {
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -569,27 +572,37 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 // when it is more.
 var openWholeBlocks = traceRecentFirst
 
-// prefetchOpen is the prefetch of a fresh format 2 mount, beside its boot
-// trace's plan (or alone, with no trace). covered is the plan's boot set:
-// when that is at least half of the image's data blocks the trace already
-// knows the walk (a third open), and the data phase is left out. Otherwise
-// the first walk of a volume would fault its blocks in one store round trip
-// at a time, wherever the filesystem spread its files: a lineage's trace
-// mostly holds the empty filesystem's metadata and the writer's recent
-// blocks, which are fetched only while no read waits. It runs the
-// prewarm's order (prewarm.go): the ext4 metadata,
-// then the directory blocks (together at most openMetaBlocks), then, when
-// they are at most openWholeBlocks, the blocks holding file data (in use by
-// the block bitmaps, not the journal's) in ascending order. It runs in the
-// trace prefetch's lane and bounds (traceBudget, a quarter of the cache,
-// giving way to commit uploads) with a quarter of the host's batch memory,
-// gives its trace slot back before the data phase, which runs on slots of
-// its own (openRestSlots) and steps aside while any read on the host waits
-// on a fetch. Every block goes through the same verified, single-flight L1
-// path as a guest read. What it fetches is not recorded as the trace's
-// prefetch: the trace keeps learning what the guest reads, and once its
-// boot set covers the walk its plan alone runs. A mount whose policy
-// prewarms already fetches all of this.
+// firstOpen reports whether this is the first open of the image on this
+// host, as far as the cache can tell: the image's block 0 (its superblock)
+// is read by every mount, so it is in L1 from the first open on, and from
+// the commit that wrote it on the host that wrote it. Mounts that reopen
+// the same image every half hour and read a few local blocks stop here. It
+// must be asked before anything fetches block 0.
+func (m *Mount) firstOpen(st mountState) bool {
+	base := m.ls.Load().base
+	return len(base.Blocks) == 0 || base.Blocks[0].IsZero() || !m.d.l1.Has(st.OrgID, base.Blocks[0].String())
+}
+
+// prefetchOpen is the prefetch of the first open of a format 2 image on a
+// host, beside its boot trace's plan (or alone, with no trace). covered is
+// the plan's boot set. Without it the first walk of a volume faults its
+// blocks in one store round trip at a time, wherever the filesystem spread
+// its files: a lineage's trace mostly holds the empty filesystem's metadata
+// and the writer's recent blocks, which are fetched only while no read
+// waits. An empty filesystem fetches nothing.
+//
+// On open it fetches what any walk reads: the ext4 metadata and the
+// directory blocks, at most openMetaBlocks (prewarm.go), in the trace
+// prefetch's lane with a quarter of the host's batch memory. The file data
+// costs nothing until the guest walks (openwatch.go), and only when it is
+// at most openWholeBlocks and the plan's boot set covers less than half of
+// it: from the third open the trace knows the walk. A phase whose first
+// blocks the regional cache mostly holds reads through it, any other S3 in
+// batches, and every open prefetch of the host shares openRateBlocks. Every
+// block goes through the same verified, single-flight L1 path as a guest
+// read. What it fetches is not recorded as the trace's prefetch: the trace
+// keeps learning what the guest reads. A mount whose policy prewarms
+// already fetches all of this.
 func (m *Mount) prefetchOpen(ctx context.Context, st mountState, why string, covered int) {
 	if st.Policy.Format != FormatChunked || st.Policy.Prewarm || ctx.Err() != nil {
 		return
@@ -597,6 +610,13 @@ func (m *Mount) prefetchOpen(ctx context.Context, st mountState, why string, cov
 	ev0 := m.d.l1.Evictions.Load()
 	res, err := m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: st.MountedCommit, L2: st.Policy.L2,
 		Format: st.Policy.Format, MaxBytes: traceBudget, Open: true, Covered: covered})
+	if res.Whole {
+		go m.watchOpenData(st, res.Data)
+	}
+	if res.Empty {
+		log.Printf("[vold] %s open prefetch (%s): empty filesystem, nothing fetched", m.key(), why)
+		return
+	}
 	if res.Joined {
 		return
 	}

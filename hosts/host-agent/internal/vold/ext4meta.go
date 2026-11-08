@@ -210,6 +210,17 @@ func (g *ext4Geom) metaBlocks() []int64 {
 	return s.sorted()
 }
 
+// usedInodes is how many inodes the filesystem has ever used, by the
+// descriptors' high-water marks (every inode of a group whose descriptor
+// does not keep one, so a filesystem without them never reads as empty).
+func (g *ext4Geom) usedInodes() int64 {
+	var n int64
+	for _, gr := range g.groups {
+		n += gr.usedInodes
+	}
+	return n
+}
+
 // tableBlocks is the image blocks holding the used part of the inode tables:
 // what dirBlocks reads.
 func (g *ext4Geom) tableBlocks() []int64 {

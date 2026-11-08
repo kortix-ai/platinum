@@ -433,6 +433,8 @@ func TestColdReadExt4Tree(t *testing.T) {
 				}
 				extra = fmt.Sprintf("%d dirs %d files", w.dirs, w.files)
 			}
+			// S3 reads of the open and the walk, the data phase's last among them.
+			time.Sleep(time.Second)
 			t.Logf("%s rep %d: %.2fs %s, cold reads %d  %s", mode, rep, el.Seconds(), extra, m.coldReads.Load(), tr)
 			if mode == "first" {
 				// The same walk with every block local: the floor the

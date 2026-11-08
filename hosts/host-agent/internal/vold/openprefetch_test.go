@@ -7,64 +7,186 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// A fresh format 2 mount prefetches its image when it is small, and the
-// guest's reads of it are hits: with no trace, with a trace of one mount,
-// beside a trace's recent blocks, and beside a boot set too small to stand
-// for the walk. A large image gets its metadata only, a mount whose policy
-// prewarms leaves it to the prewarm, and a boot set covering half the data
-// is all a mount fetches.
+// A fresh format 2 mount fetches only its metadata on open, beside what its
+// trace plans: the file data waits for the guest (TestOpenDataFollowsTheGuest).
+// A large image and a boot set covering half the data arm no data phase, and
+// a mount whose policy prewarms leaves it all to the prewarm.
 func TestOpenPrefetchWithoutTrace(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		trace  *bootTraceDoc // this host's trace of the image
 		whole  int           // openWholeBlocks
 		policy bool          // Policy.Prewarm
-		want   int64
+		want   int64         // store reads of the open: not ext4, so block 0
+		armed  bool          // a data phase waits for the guest
 	}{
-		{"no trace", nil, 1024, false, 24},
-		{"nothing stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 1}, {Blk: 9, Seen: 1}}}, 1024, false, 24},
-		{"recent and nothing stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 1}}, Recent: []int64{20, 21}}, 1024, false, 24},
+		{"no trace", nil, 1024, false, 1, true},
+		{"nothing stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 1}, {Blk: 9, Seen: 1}}}, 1024, false, 1, true},
+		{"recent and nothing stable", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 1}}, Recent: []int64{20, 21}}, 1024, false, 3, true},
 		// A lineage's trace: a small stable boot set (the empty
 		// filesystem's metadata) does not stand for the walk.
-		{"small stable boot set", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 0b11}, {Blk: 9, Seen: 0b11}}}, 1024, false, 24},
+		{"small stable boot set", &bootTraceDoc{Entries: []traceEntry{{Blk: 3, Seen: 0b11}, {Blk: 9, Seen: 0b11}}}, 1024, false, 3, true},
 		// A boot set of at least half the data: the trace knows the walk.
-		{"covering boot set", &bootTraceDoc{Entries: coveringTrace(13)}, 1024, false, 13},
-		{"large image", nil, 8, false, 1}, // not ext4: block 0 only
-		{"policy prewarms", nil, 1024, true, 0},
+		{"covering boot set", &bootTraceDoc{Entries: coveringTrace(13)}, 1024, false, 13, false},
+		{"large image", nil, 8, false, 1, false},
+		{"policy prewarms", nil, 1024, true, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := openWholeBlocks
 			openWholeBlocks = tc.whole
 			t.Cleanup(func() { openWholeBlocks = old })
 			st := newLatStore(time.Millisecond, 64)
-			m, _, data := traceMount(t, 24, st, st.putter())
+			m, _, _ := traceMount(t, 24, st, st.putter())
 			m.st.Policy.Format = FormatChunked
 			m.st.Policy.Prewarm = tc.policy
 			if tc.trace != nil {
 				m.d.putLocalTrace(m.st.MountedCommit.ImageSha, encodeTrace(*tc.trace))
 			}
 			m.startBootTrace()
-			waitTrace(t, "the prefetch", func() bool { return st.gets.Load() >= tc.want })
 			m.trace.wg.Wait()
+			if tc.armed {
+				waitTrace(t, "the data phase to arm", func() bool { return m.openW.Load() != nil })
+			}
+			time.Sleep(20 * time.Millisecond)
 			if n := st.gets.Load(); n != tc.want {
 				t.Fatalf("%d store reads, want %d", n, tc.want)
 			}
-			for b := range int64(24) {
-				if got := readBlockOf(t, m, b); !bytes.Equal(got, data[b][8192:8192+4096]) {
-					t.Fatalf("block %d reads wrong bytes", b)
-				}
-			}
-			// The rest are read on demand (and by the stream readahead).
-			if cold := m.coldReads.Load(); (tc.want == 24) != (cold == 0) {
-				t.Fatalf("%d cold reads after a prefetch of %d blocks", cold, tc.want)
+			if got := m.openW.Load() != nil; got != tc.armed {
+				t.Fatalf("armed %v, want %v", got, tc.armed)
 			}
 		})
+	}
+}
+
+// openLimits sets the data phase's bounds for one test.
+func openLimits(t *testing.T, trigger, base int, idle time.Duration) {
+	a, b, c := openDataTrigger, openDataBase, openDataIdle
+	openDataTrigger, openDataBase, openDataIdle = trigger, base, idle
+	t.Cleanup(func() { openDataTrigger, openDataBase, openDataIdle = a, b, c })
+}
+
+// The file data waits for a walk and is fetched as far ahead as the guest
+// consumes it: a listing pays for no data, every block reads back whole, and
+// each is fetched once.
+func TestOpenDataFollowsTheGuest(t *testing.T) {
+	openLimits(t, 2, 4, 300*time.Millisecond)
+	st := newLatStore(time.Millisecond, 64)
+	m, _, data := traceMount(t, 24, st, st.putter())
+	m.st.Policy.Format = FormatChunked
+	m.startBootTrace()
+	m.trace.wg.Wait()
+	waitTrace(t, "the data phase to arm", func() bool { return m.openW.Load() != nil })
+	time.Sleep(20 * time.Millisecond)
+	if n := st.gets.Load(); n != 1 {
+		t.Fatalf("%d store reads before the guest read data, want 1 (block 0): a listing pays for no data", n)
+	}
+	readBlockOf(t, m, 5)
+	time.Sleep(20 * time.Millisecond)
+	if n := st.gets.Load(); n != 2 {
+		t.Fatalf("%d store reads after one data block, want 2", n)
+	}
+	readBlockOf(t, m, 11) // the second distinct cold block fires the trigger
+	waitTrace(t, "the first step", func() bool { return st.gets.Load() >= 3+4 })
+	time.Sleep(50 * time.Millisecond)
+	if n := st.gets.Load(); n != 3+4 {
+		t.Fatalf("%d store reads after a first step of 4 blocks, want %d: nothing was consumed", n, 3+4)
+	}
+	for _, b := range []int64{1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23} {
+		if got := readBlockOf(t, m, b); !bytes.Equal(got, data[b][8192:8192+4096]) {
+			t.Fatalf("block %d reads wrong bytes", b)
+		}
+	}
+	if n := st.gets.Load(); n > 24 {
+		t.Fatalf("%d store reads of 24 blocks: one was fetched twice", n)
+	}
+}
+
+// Each step waits for half of what was fetched to be consumed; a guest that
+// stops missing data ends it.
+func TestOpenWatchDoublesOnConsumption(t *testing.T) {
+	openLimits(t, 1, 4, 30*time.Millisecond)
+	w := newOpenWatch([]int64{0, 1, 2, 3, 4, 5, 6, 7, 60})
+	w.note(60, true) // the trigger, and the idle clock
+	w.issue([]int64{0, 1, 2, 3})
+	if w.waitConsumed(context.Background()) {
+		t.Fatal("went on with nothing consumed")
+	}
+	w.note(0, false)
+	if !w.waitConsumed(context.Background()) {
+		t.Fatal("did not go on with half consumed")
+	}
+}
+
+// The trigger counts distinct cold data misses inside its window, and not
+// metadata, a block already local or one already prefetched.
+func TestOpenWatchTrigger(t *testing.T) {
+	openLimits(t, 3, 1, time.Second)
+	w := newOpenWatch([]int64{1, 2, 3, 4, 5})
+	fired := func() bool {
+		select {
+		case <-w.gate:
+			return true
+		default:
+			return false
+		}
+	}
+	w.issue([]int64{5})
+	w.note(1, true)
+	w.note(1, true)  // the same block again
+	w.note(2, false) // already local
+	w.note(99, true) // not a data block: metadata, the journal
+	w.note(5, true)  // prefetched, joined in flight
+	w.note(3, true)
+	if fired() {
+		t.Fatal("fired on 2 counted misses")
+	}
+	w.note(4, true)
+	if !fired() {
+		t.Fatal("did not fire on 3 distinct cold data blocks")
+	}
+	old := newOpenWatch([]int64{1, 2, 3})
+	windowWas := openDataWindow
+	openDataWindow = time.Nanosecond
+	defer func() { openDataWindow = windowWas }()
+	old.note(1, true)
+	time.Sleep(time.Millisecond)
+	old.note(2, true)
+	old.note(3, true)
+	select {
+	case <-old.gate:
+		t.Fatal("fired on misses spread past the window")
+	default:
+	}
+}
+
+// A second open of an image finds its block 0 local and fetches nothing;
+// an empty filesystem is not worth its metadata.
+func TestOpenPrefetchOnlyFirstOpens(t *testing.T) {
+	st := newLatStore(time.Millisecond, 64)
+	m, _, _ := traceMount(t, 24, st, st.putter())
+	m.st.Policy.Format = FormatChunked
+	readBlockOf(t, m, 0)
+	n := st.gets.Load()
+	m.startBootTrace()
+	m.trace.wg.Wait()
+	time.Sleep(20 * time.Millisecond)
+	if got := st.gets.Load(); got != n || m.openW.Load() != nil {
+		t.Fatalf("a repeat open fetched %d blocks, armed %v", got-n, m.openW.Load() != nil)
+	}
+	d, _, ref := prewarmFixture(t)
+	was := openEmptyInodesFor
+	openEmptyInodesFor = 1 << 30
+	t.Cleanup(func() { openEmptyInodesFor = was })
+	r, err := d.Prewarm(context.Background(), PrewarmReq{OrgID: "org", VolumeID: "vol_1", Commit: ref, Open: true})
+	if err != nil || !r.Empty || r.Fetched != 0 || d.l1.Has("org", "") {
+		t.Fatalf("%+v, %v: want empty, nothing fetched", r, err)
 	}
 }
 
@@ -77,34 +199,92 @@ func coveringTrace(n int) []traceEntry {
 	return es
 }
 
-// An open prefetch's data phase waits while a read on the host waits on a
-// fetch, and it has given its trace slot back by then; it runs on a slot of
-// its own.
-func TestOpenPrefetchDataStepsAside(t *testing.T) {
+// openDataReq is one step of a data phase.
+func openDataReq(m *Mount, blks []int64) PrewarmReq {
+	return PrewarmReq{OrgID: m.st.OrgID, VolumeID: m.st.VolumeID, Commit: m.st.MountedCommit, Format: FormatChunked,
+		Blocks: blks, BootBlocks: len(blks), OpenData: true}
+}
+
+// A data phase waits while a read on the host waits on a fetch, for at most
+// openYieldMax a batch, and runs on a slot of its own, not a trace's.
+func TestOpenDataStepsAside(t *testing.T) {
 	old := openYieldMax
 	openYieldMax = 0 // as long as a read waits
 	t.Cleanup(func() { openYieldMax = old })
 	st := newLatStore(time.Millisecond, 64)
 	m, _, _ := traceMount(t, 24, st, st.putter())
-	m.st.Policy.Format = FormatChunked
+	blks := []int64{1, 2, 3, 4, 5, 6}
 	m.d.l1.Waiting.Store(1)
-	m.startBootTrace()
-	waitTrace(t, "the metadata", func() bool { return st.gets.Load() >= 1 })
+	done := make(chan PrewarmResult, 1)
+	go func() {
+		r, _ := m.d.Prewarm(context.Background(), openDataReq(m, blks))
+		done <- r
+	}()
 	waitTrace(t, "the data phase", func() bool { return len(openRestSlots) == 1 })
 	time.Sleep(50 * time.Millisecond)
-	if n := st.gets.Load(); n != 1 {
-		t.Fatalf("%d store reads while a read waits, want 1 (block 0)", n)
+	if n := st.gets.Load(); n != 0 {
+		t.Fatalf("%d store reads while a read waits, want 0", n)
 	}
 	if n := len(traceSlots); n != 0 {
-		t.Fatalf("%d trace slots held during the data phase, want 0", n)
+		t.Fatalf("%d trace slots held by a data phase, want 0", n)
 	}
-	m.d.l1.Waiting.Store(0)
-	m.trace.wg.Wait()
-	if n := st.gets.Load(); n != 24 {
-		t.Fatalf("%d store reads once no read waits, want 24", n)
+	openYieldMax = 5 * time.Millisecond // a read that keeps waiting slows it, never stops it
+	if r := <-done; r.Fetched != len(blks) {
+		t.Fatalf("%+v, want %d fetched", r, len(blks))
 	}
 	if n := len(openRestSlots); n != 0 {
 		t.Fatalf("%d open data slots still held", n)
+	}
+}
+
+// holdingL2 is a cache that says what it holds and counts its reads.
+type holdingL2 struct {
+	memL2
+	gets atomic.Int64
+}
+
+func (l *holdingL2) Get(ctx context.Context, key string) ([]byte, error) {
+	l.gets.Add(1)
+	return l.memL2.Get(ctx, key)
+}
+
+func (l *holdingL2) HasAny(_ context.Context, keys []string) ([]string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, k := range keys {
+		if _, ok := l.m[k]; ok {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+// What the regional cache holds comes from it; S3 serves only the rest.
+func TestOpenDataTakesTheL2First(t *testing.T) {
+	st := newLatStore(time.Millisecond, 64)
+	m, _, data := traceMount(t, 12, st, st.putter())
+	l2 := &holdingL2{memL2: memL2{m: map[string][]byte{}}}
+	m.d.l2 = newL2Tier(m.d.ctx, l2)
+	base := m.ls.Load().base
+	for _, b := range []int64{1, 2, 3, 4} {
+		if err := m.d.l2.put(context.Background(), m.st.OrgID, base.Blocks[b].String(), data[b]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := openDataReq(m, []int64{1, 2, 3, 4, 5, 6})
+	req.L2 = true
+	r, err := m.d.Prewarm(context.Background(), req)
+	if err != nil || r.Fetched != 6 || r.FromL2 != 4 {
+		t.Fatalf("%+v, %v: want 6 fetched, 4 of them from the L2", r, err)
+	}
+	if n := st.gets.Load(); n != 2 {
+		t.Fatalf("%d S3 reads, want the 2 blocks the cache lacks", n)
+	}
+	for b := int64(1); b <= 6; b++ {
+		if got := readBlockOf(t, m, b); !bytes.Equal(got, data[b][8192:8192+4096]) {
+			t.Fatalf("block %d reads wrong bytes", b)
+		}
 	}
 }
 
@@ -212,24 +392,5 @@ func TestOpenWorkers(t *testing.T) {
 		if got := openWorkers(); got != tc.want {
 			t.Fatalf("batch memory %d: %d workers, want %d", tc.mem, got, tc.want)
 		}
-	}
-}
-
-// A data phase steps aside for at most openYieldMax a batch: a read that
-// keeps waiting (the opening guest's own walk) slows it, never stops it.
-func TestOpenPrefetchYieldIsBounded(t *testing.T) {
-	old := openYieldMax
-	openYieldMax = 5 * time.Millisecond
-	t.Cleanup(func() { openYieldMax = old })
-	st := newLatStore(time.Millisecond, 64)
-	m, _, _ := traceMount(t, 24, st, st.putter())
-	m.st.Policy.Format = FormatChunked
-	m.d.l1.Waiting.Store(1)
-	t.Cleanup(func() { m.d.l1.Waiting.Store(0) })
-	m.startBootTrace()
-	waitTrace(t, "the prefetch", func() bool { return st.gets.Load() >= 24 })
-	m.trace.wg.Wait()
-	if n := st.gets.Load(); n != 24 {
-		t.Fatalf("%d store reads, want 24", n)
 	}
 }
