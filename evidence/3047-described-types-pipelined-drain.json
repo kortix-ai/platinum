@@ -1,0 +1,132 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "described-types-pipelined-drain",
+  "pr": 3047,
+  "commit": "c500b5f315afcb66d3a744a0487375e01638f470",
+  "claim": "A create whose statements warm-on-open has not prepared no longer pays a round trip per statement: at 14 ms to the database its transaction takes 87 ms with two mounts, not 571 ms.",
+  "metrics": [
+    {
+      "name": "create with 2 mounts + Idempotency-Key, in-transaction ms, statements not warmed (cap 0)",
+      "unit": "ms",
+      "before": 571,
+      "after": 87,
+      "n": 7,
+      "where": "local",
+      "window": "2026-11-08",
+      "source": "apps/api/scripts/cp-roundtrips.ts copy timing [create-timing] slot_begin..commit, CPRT_ONLY=create_mounts_opt CPRT_ITERATIONS=7 E2C_WARM=0 PT_DB_REQUEST_LIFETIME_S=8, 9 s idle before each measured request, Postgres 16 behind a proxy adding 7 ms each way; before = origin/main 69e9a7747 driver, after = this commit; p50 (before 542-581, after 67-96)"
+    },
+    {
+      "name": "plain create, in-transaction ms, statements not warmed (cap 0)",
+      "unit": "ms",
+      "before": 205,
+      "after": 44,
+      "n": 7,
+      "where": "local",
+      "window": "2026-11-08",
+      "source": "same harness and proxy, CPRT_ONLY=create, E2C_WARM=0; p50 (before 201-241, after 40-51)"
+    },
+    {
+      "name": "create with 2 mounts, in-transaction ms, warm-on-open cap 64 (statements warmed)",
+      "unit": "ms",
+      "before": 88,
+      "after": 86,
+      "n": 7,
+      "where": "local",
+      "window": "2026-11-08",
+      "source": "same harness and proxy, CPRT_ONLY=create_mounts_opt, applyWarmCap(64) as server.ts does; before = origin/main 69e9a7747 driver (74-95), after = this commit (77-124); no change when warm-on-open already prepared every statement"
+    },
+    {
+      "name": "pre-#3057 driver (72bc9de39), create with 2 mounts, in-transaction ms, not warmed",
+      "unit": "ms",
+      "before": 562,
+      "n": 7,
+      "where": "local",
+      "window": "2026-11-08",
+      "source": "same harness and proxy, driver from patches/postgres@3.4.9.patch at 72bc9de39, E2C_WARM=0 (a tenant under the warm-on-open rate floor before #3057); p50 550-573; plain create 203 ms (195-233)"
+    },
+    {
+      "name": "prod: create with one mount, spawn transaction (host_commands picked_at - created_at)",
+      "unit": "ms",
+      "before": 280,
+      "n": 18,
+      "where": "prod",
+      "window": "2026-11-07T13:51Z/PT37M",
+      "source": "read-only pg_stat_activity sampled every 5 ms in a DO loop, matched to host_commands by xact_start = created_at; 15-26 statement executions one round trip apart, each under 1 ms on the server; plain creates 64 ms (n=11)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/describedTypes.int.test.ts::a new connection runs a transaction of statements described elsewhere pipelined",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/e2c_fw bun test --timeout 60000 src/db/describedTypes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the origin/main driver: Expected < 4 round trips, Received 15"
+    },
+    {
+      "id": "apps/api/src/db/describedTypes.int.test.ts::statements queued behind a describe in a transaction go out together on its reply",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/e2c_fw bun test --timeout 60000 src/db/describedTypes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the origin/main driver: Expected < 6 writes, Received 9"
+    },
+    {
+      "id": "apps/api/src/db/describedTypes.int.test.ts::a statement sent with remembered types binds every value exactly like a described one",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/e2c_fw bun test --timeout 60000 src/db/describedTypes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the origin/main driver the client has no remembered types (options.shared.described is undefined)"
+    },
+    {
+      "id": "apps/api/src/db/describedTypes.int.test.ts::a statement whose remembered types went stale fails once, then describes afresh",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/e2c_fw bun test --timeout 60000 src/db/describedTypes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/db/bindErrorWedge.int.test.ts::a value that cannot be serialized fails its statement and ends the transaction (statement new to the connection)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/e2c_fw bun test --timeout 60000 src/db/bindErrorWedge.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/db/*.test.ts, every file in its own process on a fresh migrated Postgres 16",
+      "kind": "integration",
+      "command": "cd apps/api && for f in src/db/*.test.ts; do DATABASE_URL=postgres://localhost:5432/e2c_db_$$ (fresh, both migration lanes, dropped after) bun test --timeout 60000 $f; done (45 of 45 files pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "c500b5f315afcb66d3a744a0487375e01638f470",
+      "result": "pass",
+      "detail": "the real create route in process, 7 measured creates per scenario per driver, every check of the harness passed (201, one sandbox.create carrying both mounts, mount rows on the host, host report running); tsc --noEmit clean; a clean bun install reproduces the patched driver",
+      "source": "apps/api/scripts/cp-roundtrips.ts copy with wall and [create-timing] output, through a 14 ms round-trip proxy to Postgres 16"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: a giga check that a create on a cold pool connection runs pipelined",
+      "why": "The effect shows only on a pool connection that has not prepared the statements; a check through the live API cannot choose its connection, and the integration tests recycle connections with a 1 s idle timeout instead."
+    },
+    {
+      "what": "the prod effect on top of the warm-on-open pinning of #3057",
+      "why": "It needs the deploy. With every create statement pinned and inside the cap of 64 the bench shows no change (88 vs 86 ms); the gain is for statements outside the warm set."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run for this driver change; the bench and the src/db suite stand in for it."
+    }
+  ],
+  "rollback": "Revert the PR: the driver patch goes back to revision 11 (describe round trip per cold statement, one queued statement per reply). No schema or config change.",
+  "links": [
+    "apps/api/patches/postgres@3.4.9.patch",
+    "apps/api/src/db/describedTypes.int.test.ts"
+  ]
+}

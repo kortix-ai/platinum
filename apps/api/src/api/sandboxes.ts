@@ -3,7 +3,7 @@
 
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
-import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, type GuestFileErrorResponse } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
@@ -35,7 +35,7 @@ import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm'
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating } from '../invmAgent';
-import { retryWhileHostAgentRestarts, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
+import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -3219,6 +3219,29 @@ async function agentLacksReplaceFile(sandboxId: string): Promise<boolean> {
   }
 }
 
+// The answer for a file op that failed without the guest saying anything
+// about the path: its host did not answer (503), or a pull has the volume
+// under it unmounted past the guest's wait (409 volume_busy). Both are
+// retryable; neither is a 404 or a 500. A volume detached while the request
+// waited for it is a 409 volume_detached, not retryable. null for anything
+// else. A write takes the 503 only for a host that never took the connection:
+// one cut mid-write may have reached the guest.
+function fileOpRetryable(c: any, op: string, path: string, e: unknown): Response | null {
+  const msg = (e as { message?: unknown } | null | undefined)?.message ?? String(e);
+  const down = op === 'write' ? (isConnectionRefused(e) ? guestUnreachableResponse(e) : null) : guestUnreachableResponse(e);
+  const m: GuestFileErrorResponse | null = down
+    ?? (/^volume_(?:busy|detached):/.test(String(msg)) ? guestFileErrorResponse(op, path, String(msg)) : null);
+  return m ? fileErrorAnswer(c, m) : null;
+}
+
+// A mapped file-op failure. Its retry verdict also rides as Should-Retry, so a
+// client can decide without parsing the body.
+function fileErrorAnswer(c: any, m: GuestFileErrorResponse): Response {
+  if (m.body.retry_after) c.header('Retry-After', String(m.body.retry_after));
+  if (typeof m.body.retryable === 'boolean') c.header('Should-Retry', String(m.body.retryable));
+  return c.json(m.body, m.status);
+}
+
 async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   const sbx = await loadRunning(c);
   if (sbx instanceof Response) return sbx;
@@ -3308,6 +3331,8 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // names the path, so a full host spool stays ours). Only those: this message
     // can also be the transport's (a missing vsock socket says "no such file or
     // directory" too), which stays a 500.
+    const retry = fileOpRetryable(c, 'write', path, e);
+    if (retry) return retry;
     const mapped = guestFileErrorResponse('write', path, e?.message ?? String(e));
     if (mapped?.body.code === 'not_a_directory' || mapped?.body.code === 'not_a_file' || mapped?.body.code === 'disk_full') return c.json(mapped.body, mapped.status);
     return c.json({ error: e?.message ?? String(e) }, 500);
@@ -6956,6 +6981,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           'content-type': 'application/octet-stream', 'content-length': String(size), 'x-pt-mode': mode,
         } });
       } catch (e: any) {
+        const retry = fileOpRetryable(c, 'read', path, e);
+        if (retry) return retry;
         const msg = e?.message ?? String(e);
         if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
         return c.json({ error: msg }, 404);
@@ -6977,7 +7004,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     try {
       releaseTransfer = await acquireBodyTransfer(c.get('auth')?.orgId, BODY_BUDGET_WAIT_MS, signal);
-      const file = await readFileStream(sbx.id, path, 120000, undefined, range, signal);
+      // A read sends nothing the guest acts on, so a host-agent restart is
+      // ridden out as for the other verbs (rpcJSONViaProxy).
+      const file = await retryWhileHostAgentRestarts(() => readFileStream(sbx.id, path, 120000, undefined, range, signal), {
+        what: `read_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
+        budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS,
+      });
       releaseRead = file.release;
       // A slow reader leaves the socket write-blocked for longer than Bun's
       // idleTimeout while still making progress; see responseStream.ts.
@@ -7002,6 +7034,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       releaseAll();
       if (e?.name === 'AbortError') return fileClientGone('download aborted');
       if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
+      const retry = fileOpRetryable(c, 'read', path, e);
+      if (retry) return retry;
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
       // able to tell them apart. loadRunning tags a gone box `sandbox_not_found`;
       // here we tag a genuine guest ENOENT `path_not_found`. Only the ENOENT case
@@ -7025,8 +7059,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!path) return c.json({ error: 'path required' }, 400);
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
-    const r = await statFile(sbx.id, path);
-    if (!r.ok) return c.json({ error: r.error }, 404);
+    let r: Awaited<ReturnType<typeof statFile>>;
+    try { r = await statFile(sbx.id, path); } catch (e) {
+      const retry = fileOpRetryable(c, 'stat', path, e);
+      if (retry) return retry;
+      throw e;
+    }
+    if (!r.ok) return fileOpRetryable(c, 'stat', path, new Error(r.error ?? '')) ?? c.json({ error: r.error }, 404);
     // The agent's reply drops zero-valued fields (Go omitempty), so an empty
     // file came back with no `size` and SDKs read undefined/NaN (giga
     // files.deep.stat_empty_file_has_size). Absent means zero for all four.
@@ -7038,8 +7077,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
-    const r = await listDir(sbx.id, path);
-    if (!r.ok) return c.json({ error: r.error }, 404);
+    let r: Awaited<ReturnType<typeof listDir>>;
+    try { r = await listDir(sbx.id, path); } catch (e) {
+      const retry = fileOpRetryable(c, 'list', path, e);
+      if (retry) return retry;
+      throw e;
+    }
+    if (!r.ok) return fileOpRetryable(c, 'list', path, new Error(r.error ?? '')) ?? c.json({ error: r.error }, 404);
     return c.json(r);
   })
   .delete('/:id/files', async (c) => {
@@ -7052,10 +7096,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // and empty the guest. Refuse every spelling of the root here.
     if (isGuestRoot(path)) return err(c, 400, 'root_delete_refused', 'refusing to delete the root directory');
     const recurse = c.req.query('recurse') === 'true';
-    const r = await deletePath(sbx.id, path, recurse);
+    let r: Awaited<ReturnType<typeof deletePath>>;
+    try { r = await deletePath(sbx.id, path, recurse); } catch (e) {
+      const retry = fileOpRetryable(c, 'delete', path, e);
+      if (retry) return retry;
+      throw e;
+    }
     if (!r.ok) {
-      const { status, body } = guestDeleteErrorResponse(path, r.error);
-      return c.json(body, status);
+      const mapped = guestDeleteErrorResponse(path, r.error);
+      return fileErrorAnswer(c, mapped);
     }
     return c.json({ ok: true });
   })
@@ -7269,10 +7318,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0755', 8);
-    const r = await mkdir(sbx.id, path, mode);
+    let r: Awaited<ReturnType<typeof mkdir>>;
+    try { r = await mkdir(sbx.id, path, mode); } catch (e) {
+      const retry = fileOpRetryable(c, 'mkdir', path, e);
+      if (retry) return retry;
+      throw e;
+    }
     if (!r.ok) {
       const mapped = guestFileErrorResponse('mkdir', path, r.error);
-      return mapped ? c.json(mapped.body, mapped.status) : c.json({ error: r.error }, 500);
+      return mapped ? fileErrorAnswer(c, mapped) : c.json({ error: r.error }, 500);
     }
     return c.json({ ok: true });
   })

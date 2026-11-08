@@ -1967,6 +1967,43 @@ func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {
 	return volPull(ctx, p.SandboxID, p.MountID, p.Head)
 }
 
+// volPullSyncedClean syncs the guest's filesystem on mi's device and reads
+// the mount again: ok with the fresh MountInfo when that worked, false when
+// the sync or the read failed (the caller then takes the mount as dirty).
+func volPullSyncedClean(ctx context.Context, c *vold.Client, g volGuest, sandboxID, mountID string, mi vold.MountInfo) (vold.MountInfo, bool) {
+	if err := g.Sync(ctx, sandboxID, mi.Device.Serial); err != nil {
+		log.Printf("[host-agent] %s: pull %s: guest sync: %v; committing as if dirty", sandboxID, mountID, err)
+		return mi, false
+	}
+	fresh, err := c.Mount(ctx, mountID, 0)
+	if err != nil || fresh.Generation != mi.Generation || fresh.Closed {
+		return mi, false
+	}
+	return fresh, true
+}
+
+// volPullHeadAfterNoop is the head a pull opens at when its commit was a
+// noop on a base other than the request's head: the head once the mount's
+// own commits are on it, else the mount's base, which holds everything the
+// guest shows. Never the request's head alone: it may predate them.
+func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo, base, reqHead *vold.CommitRef) *vold.CommitRef {
+	if mi.SubPath == "" {
+		hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, base.CommitID, 10*time.Second)
+		// The same stale head again is no answer: the base is newer than it.
+		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && hr.Head.CommitID != reqHead.CommitID {
+			return &hr.Head
+		}
+		log.Printf("[host-agent] pull %s: no settled head after a noop on %s (%v, unsettled=%v); opening at the mount's base", mountID, base.CommitID, err, hr.Unsettled)
+		return base
+	}
+	// A sub_path mount's head is a derived image: ask for it again.
+	hr, err := (volCP{}).AwaitHeadFrom(ctx, mountID, base.CommitID, 10*time.Second)
+	if err == nil && hr.Head.ImageSha != "" {
+		return &hr.Head
+	}
+	return reqHead
+}
+
 // volPullLocks serializes pulls per sandbox: a device swap must not race another.
 var volPullLocks sync.Map
 
@@ -2047,6 +2084,18 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	}
 	out := map[string]any{"commit": nil, "generation": mi.Generation, "deviceId": mi.Device.CHID, "serial": mi.Device.Serial,
 		"mountedCommitId": shown.CommitID}
+	if !mi.ReadOnly && mi.Clean && h.ImageSha == shown.ImageSha {
+		// Clean is the device's view. A change the guest still holds in its
+		// page cache or journal (an unlink, a write not yet synced) is not
+		// on the device: answering "nothing to commit" here acknowledged a
+		// pull that left it out. Sync the guest's filesystem, then ask again.
+		if fresh, ok := volPullSyncedClean(ctx, c, g, sandboxID, mountID, mi); !ok {
+			mi.Clean = false
+		} else {
+			mi = fresh
+		}
+		steps.mark("sync")
+	}
 	if (mi.Clean || mi.ReadOnly) && h.ImageSha == shown.ImageSha {
 		return out, nil // the device already serves head
 	}
@@ -2062,7 +2111,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		}
 		return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
 	}
-	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+	if holders, err := g.UnmountHold(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
 		if len(holders) > 0 {
 			return nil, volBusy(holders)
 		}
@@ -2081,6 +2130,15 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		out["commit"] = &res
 		steps.mark("commit")
 		switch {
+		case res.Outcome == "noop" && ref != nil && ref.CommitID != h.CommitID:
+			// Nothing was committed now, but the mount's base is not the head
+			// the request carried: a save of its own landed after the control
+			// plane read that head (rig 2026-11-08: the request carried the
+			// head before the mount's fsync save, and the next generation
+			// opened there showed the guest without its own saved file).
+			// Open at the head once the mount's commits are on it.
+			h = volPullHeadAfterNoop(ctx, mountID, mi, ref, h)
+			steps.mark("head2")
 		case res.Outcome == "noop":
 			// Nothing was committed: the head as of the request stands.
 		case res.Outcome == "fast" && ref != nil && mi.SubPath == "":
@@ -2159,7 +2217,7 @@ func volSwapReadOnly(ctx context.Context, sandboxID, apiSock string, mi vold.Mou
 		return nmi, next, err
 	}
 	steps.mark("addDisk")
-	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+	if holders, err := g.UnmountHold(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
 		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
 		dropNext()
 		if len(holders) > 0 {
