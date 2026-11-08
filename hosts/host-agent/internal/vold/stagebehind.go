@@ -201,9 +201,9 @@ func (d *Daemon) lingerBytes() int64 {
 
 // stageOK reports whether the write-behind stages this mount's blocks
 // instead of storing them: a format 2 mount whose saves go behind the ack.
-func (m *Mount) stageOK(st mountState) bool {
-	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
-	return m.behindEligible(st, chunked, st.Policy.Format == FormatPacked)
+func (m *Mount) stageOK(p Policy) bool {
+	chunked := p.Format >= FormatChunked && m.d.cfg.Chunks != nil
+	return m.behindEligible(p, chunked, p.Format == FormatPacked)
 }
 
 // stagedBytes is what this mount has staged.

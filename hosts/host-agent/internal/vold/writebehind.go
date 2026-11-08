@@ -124,11 +124,12 @@ func (w *writeBehind) loop() {
 			if m.st.ReadOnly || m.closed.Load() {
 				continue
 			}
-			if !m.stageOK(m.st) && (!m.st.Policy.WriteBehind || m.st.Policy.Format >= FormatChunked) {
+			p := m.policy()
+			if !m.stageOK(p) && (!p.WriteBehind || p.Format >= FormatChunked) {
 				continue
 			}
 			w.scanGuarded(m)
-			if m.stageOK(m.st) {
+			if m.stageOK(p) {
 				// Off the loop: both return at once when there is nothing to do.
 				go w.refreshStaged(m)
 				w.seedStaged(m)
@@ -164,7 +165,7 @@ func (w *writeBehind) scan(m *Mount) {
 	if len(dirty) < wbMinDirty {
 		return
 	}
-	if m.stageOK(m.st) && !m.stageRoom() {
+	if m.stageOK(m.policy()) && !m.stageRoom() {
 		return // nothing more is staged until a commit frees the bound
 	}
 	s := &m.wb
@@ -267,7 +268,7 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 		return // written while composed: the next scan tries again
 	}
 	staged := false
-	if m.stageOK(m.st) {
+	if m.stageOK(m.policy()) {
 		if !sha.IsZero() && sha != base {
 			var over bool
 			if staged, over = w.stage(ctx, m, a.id, blk, base.IsZero(), sha, buf); over {

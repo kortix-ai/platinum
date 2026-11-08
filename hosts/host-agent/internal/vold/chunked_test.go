@@ -421,3 +421,66 @@ func TestSetFormatMovesALiveMount(t *testing.T) {
 		t.Fatalf("read back across formats: %v", err)
 	}
 }
+
+// A move to format 2 races nothing: guest reads, the write-behind's choice
+// and commits run beside it (go test -race).
+func TestSetFormatBesideReadsAndCommits(t *testing.T) {
+	const size = 8 * BlockSize
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, &testChunker{st: ms}, &fakeIndex{pageBytes: 64}
+	data := make([]byte, size)
+	rand.New(rand.NewSource(9)).Read(data)
+	if err := m.writeAt(ctx, data, 0); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { // guest reads
+		defer wg.Done()
+		buf := make([]byte, 4096)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := m.readAt(ctx, buf, int64(i%(size/4096))*4096); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() { // the write-behind loop's look at the policy
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p := m.policy()
+			_ = m.stageOK(p) || p.WriteBehind
+		}
+	}()
+	for i := 0; i < 3; i++ {
+		if err := m.writeAt(ctx, data[:4096], int64(i)*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			if _, err := m.SetFormat(ctx, FormatChunked, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if m.policy().Format != FormatChunked {
+		t.Fatal("the published policy does not show the move")
+	}
+}

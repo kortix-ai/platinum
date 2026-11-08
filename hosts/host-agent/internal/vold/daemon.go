@@ -162,8 +162,9 @@ func (d *Daemon) format(ctx context.Context, format int) context.Context {
 // readCtx tags ctx for the mount's own reads of its image: its format, and
 // for a chunked root disk the seed hint (Config.Seed).
 func (m *Mount) readCtx(ctx context.Context) context.Context {
-	ctx = m.d.format(ctx, m.st.Policy.Format)
-	if m.st.MountPath == "/" && m.st.Policy.Format >= FormatChunked && m.d.cfg.Seed != nil {
+	f := m.policy().Format
+	ctx = m.d.format(ctx, f)
+	if m.st.MountPath == "/" && f >= FormatChunked && m.d.cfg.Seed != nil {
 		ctx = m.d.cfg.Seed(ctx)
 	}
 	return ctx
