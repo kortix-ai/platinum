@@ -1959,6 +1959,21 @@ func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {
 	return volPull(ctx, p.SandboxID, p.MountID, p.Head)
 }
 
+// volPullSyncedClean syncs the guest's filesystem on mi's device and reads
+// the mount again: ok with the fresh MountInfo when that worked, false when
+// the sync or the read failed (the caller then takes the mount as dirty).
+func volPullSyncedClean(ctx context.Context, c *vold.Client, g volGuest, sandboxID, mountID string, mi vold.MountInfo) (vold.MountInfo, bool) {
+	if err := g.Sync(ctx, sandboxID, mi.Device.Serial); err != nil {
+		log.Printf("[host-agent] %s: pull %s: guest sync: %v; committing as if dirty", sandboxID, mountID, err)
+		return mi, false
+	}
+	fresh, err := c.Mount(ctx, mountID, 0)
+	if err != nil || fresh.Generation != mi.Generation || fresh.Closed {
+		return mi, false
+	}
+	return fresh, true
+}
+
 // volPullLocks serializes pulls per sandbox: a device swap must not race another.
 var volPullLocks sync.Map
 
@@ -2039,6 +2054,18 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	}
 	out := map[string]any{"commit": nil, "generation": mi.Generation, "deviceId": mi.Device.CHID, "serial": mi.Device.Serial,
 		"mountedCommitId": shown.CommitID}
+	if !mi.ReadOnly && mi.Clean && h.ImageSha == shown.ImageSha {
+		// Clean is the device's view. A change the guest still holds in its
+		// page cache or journal (an unlink, a write not yet synced) is not
+		// on the device: answering "nothing to commit" here acknowledged a
+		// pull that left it out. Sync the guest's filesystem, then ask again.
+		if fresh, ok := volPullSyncedClean(ctx, c, g, sandboxID, mountID, mi); !ok {
+			mi.Clean = false
+		} else {
+			mi = fresh
+		}
+		steps.mark("sync")
+	}
 	if (mi.Clean || mi.ReadOnly) && h.ImageSha == shown.ImageSha {
 		return out, nil // the device already serves head
 	}
@@ -2054,7 +2081,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		}
 		return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
 	}
-	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+	if holders, err := g.UnmountHold(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
 		if len(holders) > 0 {
 			return nil, volBusy(holders)
 		}
@@ -2151,7 +2178,7 @@ func volSwapReadOnly(ctx context.Context, sandboxID, apiSock string, mi vold.Mou
 		return nmi, next, err
 	}
 	steps.mark("addDisk")
-	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+	if holders, err := g.UnmountHold(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
 		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
 		dropNext()
 		if len(holders) > 0 {

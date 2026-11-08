@@ -231,6 +231,7 @@ type mountEntry struct {
 	dev        uint64
 	mountPoint string
 	fsType     string
+	source     string
 }
 
 // readMountinfo parses a mountinfo file. Only the fields the vol verbs need.
@@ -265,6 +266,9 @@ func parseMountinfoLine(line string) (mountEntry, bool) {
 	for i := 6; i < len(fs)-1; i++ {
 		if fs[i] == "-" {
 			e.fsType = fs[i+1]
+			if i+2 < len(fs) {
+				e.source = unescapeMountPath(fs[i+2])
+			}
 			break
 		}
 	}
@@ -393,6 +397,7 @@ func doVolMount(r req) resp {
 				if hasView {
 					out.ViewPath = view
 				}
+				volEndHold(r.MountPath)
 				return out
 			}
 		}
@@ -413,12 +418,10 @@ func doVolMount(r req) resp {
 			return volFail(volErrMountFailed, fmt.Sprintf("%s overlaps volume %s mounted at %s", r.MountPath, s, mp))
 		}
 	}
-	for _, m := range mounts {
-		if m.mountPoint == r.MountPath {
-			// Mounting over another filesystem would hide it and leave two
-			// things answering to one path. The customer's mount wins.
-			return volFail(volErrMountFailed, fmt.Sprintf("%s is already a mount point (%s)", r.MountPath, m.fsType))
-		}
+	if m, taken := volMountPathTaken(mounts, r.MountPath); taken {
+		// Mounting over another filesystem would hide it and leave two
+		// things answering to one path. The customer's mount wins.
+		return volFail(volErrMountFailed, fmt.Sprintf("%s is already a mount point (%s)", r.MountPath, m.fsType))
 	}
 
 	if st, err := os.Lstat(r.MountPath); err == nil && !st.IsDir() {
@@ -431,6 +434,7 @@ func doVolMount(r req) resp {
 	if view != "" {
 		out := volMountView(d, view, r.MountPath, mounts)
 		if out.OK {
+			volEndHold(r.MountPath)
 			return out
 		}
 		// A view that cannot be set up (no writable /run, a filesystem that
@@ -456,6 +460,7 @@ func doVolMount(r req) resp {
 		undo()
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
+	volEndHold(r.MountPath)
 	if !r.ReadOnly {
 		growMountedVolume(r.Serial, r.MountPath)
 	}
@@ -876,6 +881,35 @@ func doVolUnmount(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
+	if r.Hold && validVolMountPath(r.MountPath) == nil {
+		// From here until the volume is back, the mount point must not take
+		// writes: the file API refuses paths under it at once, and the hold
+		// covers the directory as soon as the volume is off it.
+		volBeginHold(r.MountPath)
+		out := doVolUnmountDisk(r)
+		if !out.OK {
+			volEndHold(r.MountPath) // still mounted: nothing to hold
+			return out
+		}
+		if err := volPlaceHold(r.MountPath); err != nil {
+			// The unmount stands (the host commits what it unmounted). The
+			// file API keeps refusing the path until the volume is mounted
+			// again or detached; guest processes are not covered.
+			log.Printf("[invm-agent] vol_unmount: %v", err)
+			return out
+		}
+		volEndHold(r.MountPath) // the hold covers it now
+		return out
+	}
+	out := doVolUnmountDisk(r)
+	if out.OK && r.MountPath != "" {
+		volDropHolds(r.MountPath)
+		volEndHold(r.MountPath)
+	}
+	return out
+}
+
+func doVolUnmountDisk(r req) resp {
 	d, ok := findVolDisk(r.Serial)
 	if !ok {
 		// The disk is gone, so nothing can be mounted from it.
