@@ -24,7 +24,7 @@ dbTest('a backend ended as its socket opens rejects nothing no one holds', async
   const proxy = createServer((client) => {
     const server = connect(Number(target.port || 5432), target.hostname);
     client.on('data', (b) => { server.write(b); });
-    server.on('data', (b) => {
+    server.on('data', (b: Buffer) => {
       if (ended === 0 && b.subarray(-6).equals(startupDone)) {
         ended++;
         client.end(Buffer.concat([b, fatal()]));
