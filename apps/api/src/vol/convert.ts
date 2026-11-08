@@ -448,8 +448,12 @@ export async function onConvertCommandComplete(cmd: { id: string; hostId: string
   if (p.noFlip) {
     // The next start of the sandbox reads this hint with the row it loads
     // anyway, so a start with nothing to convert pays nothing.
-    await db.execute(sql`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${ROOT_PRECONVERT_KEY}::text, ${JSON.stringify({ volumeId: p.volumeId, commitId: p.commit.commitId, at: new Date().toISOString() })}::jsonb)
-       WHERE id = (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${p.volumeId} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1)`);
+    // After PRECONVERT_MAX_MISSES holds that cost time and converted nothing
+    // it stops asking: a volume that keeps missing must not tax every start.
+    const hinted = await db.execute(sql`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${ROOT_PRECONVERT_KEY}::text, ${JSON.stringify({ volumeId: p.volumeId, commitId: p.commit.commitId, at: new Date().toISOString() })}::jsonb)
+       WHERE id = (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${p.volumeId} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1)
+         AND COALESCE((metadata->>${ROOT_PRECONVERT_MISSES_KEY})::int, 0) < ${PRECONVERT_MAX_MISSES} RETURNING id`) as Array<{ id: string }>;
+    if (!hinted.length) console.warn(`[vol] no-flip pass of ${p.volumeId} verified; no start hold asked for (no root mount, or ${PRECONVERT_MAX_MISSES} holds missed: rerun --preconvert-root to try again)`);
     await audit(vol, 'ok', { ...stats, no_flip: true, verified: true });
     return;
   }
@@ -489,20 +493,47 @@ export const ROOT_PRECONVERT_KEY = 'rootPreconvert';
 export const HOLD_MS = 45_000;
 const SETTLE_MS = 15_000;
 const JOIN_PASS_MS = 10_000;
+/** Batches of a held start's delta at once: its blocks are scattered, one or two per 1 GiB window. */
+const HOLD_PARALLEL = 8;
+/** Holds that cost real time and did not convert, in a row, before passes stop asking for another. */
+export const PRECONVERT_MAX_MISSES = 3;
+/** `sandboxes.metadata` key: those holds so far. A new `--preconvert-root` run clears it. */
+export const ROOT_PRECONVERT_MISSES_KEY = 'rootPreconvertMisses';
+/** How long a held start's whole request may run: the answer must beat Bun's 60 s idle timeout. */
+const HELD_REQUEST_MS = 55_000;
+/** What is left of a held request's time for its own wait after the hold. */
+export const heldWaitMs = (since: number, now = Date.now()): number => Math.max(0, HELD_REQUEST_MS - (now - since));
 /** The largest delta a held start converts, in 1 MiB blocks: about 25 s at 60 MiB/s. A root disk 15 min behind is a few hundred. */
 export const HOLD_MAX_DELTA_BLOCKS = 1536;
 /** A verified pass this old no longer stands for the volume: the sweep keeps its packs for PRECONVERT_KEEP_DAYS. */
 export const PRECONVERT_BASE_MAX_DAYS = 7;
 export const PRECONVERT_KEEP_DAYS = 14;
 
-/** The commit of the newest verified no-flip pass of the volume, if recent enough. */
+/** A host_commands row (alias `h`) whose conversion finished, verified the commit it was given, and was not aborted. */
+const acceptedPass = (h: string) => sql.raw(`(${h}.status = 'done' AND COALESCE((${h}.payload->>'aborted')::boolean, false) = false
+  AND ${h}.result->>'verified' = 'true' AND ${h}.result->>'imageSha' = ${h}.payload->'commit'->>'imageSha')`);
+
+/** What a pass's command row must say for its work to count (the loop's view of acceptedPass). */
+export const passAccepted = (c: { status?: string; result?: any; aborted?: unknown } | undefined): boolean =>
+  c?.status === 'done' && c.result?.verified === true && c.aborted !== true && c.aborted !== 'true';
+
+/**
+ * The commit of the newest accepted no-flip pass of the volume, if recent
+ * enough: every block it names has been read back from its recipe. A later
+ * conversion with no base rewrites the recipes of blocks that commit names;
+ * unless it was accepted (and so is the newer answer) those recipes were
+ * never verified, so the older commit stands for nothing any more and the
+ * next pass starts over.
+ */
 export async function preconvertedBase(volumeId: string): Promise<CommitRef | null> {
   const [r] = await db.execute(sql`
-    SELECT payload->'commit' AS commit FROM host_commands
-     WHERE payload->>'volumeId' = ${volumeId} AND op = ${VOL_CONVERT_OP} AND created_at > now() - make_interval(days => ${PRECONVERT_BASE_MAX_DAYS})
-       AND status = 'done' AND COALESCE((payload->>'noFlip')::boolean, false) AND COALESCE((payload->>'aborted')::boolean, false) = false
-       AND result->>'verified' = 'true' AND result->>'imageSha' = payload->'commit'->>'imageSha'
-     ORDER BY created_at DESC LIMIT 1
+    SELECT n.payload->'commit' AS commit FROM host_commands n
+     WHERE n.payload->>'volumeId' = ${volumeId} AND n.op = ${VOL_CONVERT_OP} AND n.created_at > now() - make_interval(days => ${PRECONVERT_BASE_MAX_DAYS})
+       AND COALESCE((n.payload->>'noFlip')::boolean, false) AND ${acceptedPass('n')}
+       AND NOT EXISTS (SELECT 1 FROM host_commands x
+             WHERE x.payload->>'volumeId' = ${volumeId} AND x.op = ${VOL_CONVERT_OP} AND x.created_at > n.created_at
+               AND x.payload->'base' IS NULL AND COALESCE((x.payload->>'verifyOnly')::boolean, false) = false AND NOT ${acceptedPass('x')})
+     ORDER BY n.created_at DESC LIMIT 1
   `) as Array<{ commit: CommitRef }>;
   return r?.commit ?? null;
 }
@@ -514,13 +545,15 @@ export async function preconvertRoot(vol: VolumeRecord, opts: Pick<ConvertOpts, 
   return startConversion(vol, { hostId: opts.hostId, batchBlocks: opts.batchBlocks, parallel: opts.parallel, allowRoot: true, noFlip: true, ...(base ? { base } : {}) });
 }
 
-export type HoldOutcome = 'flipped' | 'format1' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
+export type HoldOutcome = 'flipped' | 'format1' | 'not_root' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const openConvert = async (volumeId: string) => (await db.execute(sql`
   SELECT id FROM host_commands WHERE payload->>'volumeId' = ${volumeId} AND op = ${VOL_CONVERT_OP} AND status IN ('pending', 'in_progress') LIMIT 1`) as Array<{ id: string }>)[0]?.id ?? null;
 
 async function holdRun(vol: VolumeRecord, deadline: number): Promise<HoldOutcome> {
+  // Nothing to convert against: no wait, and nothing of the volume's touched.
+  if (!(await preconvertedBase(vol.id))) return 'no_base';
   // The stop's last commit lands a moment after the stop answers.
   const settleBy = Math.min(deadline, Date.now() + SETTLE_MS);
   for (;;) {
@@ -539,7 +572,7 @@ async function holdRun(vol: VolumeRecord, deadline: number): Promise<HoldOutcome
   }
   const base = await preconvertedBase(vol.id);
   if (!base) return 'no_base';
-  const started = await startConversion(vol, { allowRoot: true, atStart: true, base, maxDeltaBlocks: HOLD_MAX_DELTA_BLOCKS });
+  const started = await startConversion(vol, { allowRoot: true, atStart: true, base, maxDeltaBlocks: HOLD_MAX_DELTA_BLOCKS, parallel: HOLD_PARALLEL });
   if (!started.ok) return started.refusal.code === 'unavailable' ? 'no_host' : 'refused';
   if (started.state === 'converted' || started.state === 'flipped') return 'flipped';
   for (;;) {
@@ -569,12 +602,22 @@ export async function convertRootAtStart(sandboxId: string, orgId: string, volum
   try {
     const { resolveVolume } = await import('./service');
     const vol = await resolveVolume(orgId, volumeId);
-    out = vol ? await Promise.race([holdRun(vol, t0 + holdMs), sleep(holdMs + 2000).then((): HoldOutcome => 'timeout')]) : 'error';
+    // The hint is only a hint: it must name this sandbox's own root disk.
+    const [own] = await db.execute(sql`SELECT 1 AS x FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND volume_id = ${volumeId} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1`) as Array<{ x: number }>;
+    out = !vol || !own ? 'not_root' : await Promise.race([holdRun(vol, t0 + holdMs), sleep(holdMs + 2000).then((): HoldOutcome => 'timeout')]);
     if (out === 'timeout') await Promise.race([abortConversion(volumeId, 'the start hold ended'), sleep(1000)]);
   } catch (e: any) {
     console.warn(`[vol] start hold of ${sandboxId}: ${e?.message ?? e}`);
   }
-  await Promise.race([db.execute(sql`UPDATE sandboxes SET metadata = metadata - ${ROOT_PRECONVERT_KEY}::text, lifecycle_claimed_at = now() WHERE id = ${sandboxId} AND state IN ('starting', 'resuming')`).catch(() => {}), sleep(1000)]);
+  // A hold that cost real time and converted nothing counts against the next.
+  const missed = !['flipped', 'format1', 'no_base', 'not_root'].includes(out) && Date.now() - t0 >= 5000;
+  await Promise.race([db.execute(sql`UPDATE sandboxes
+      SET metadata = (COALESCE(metadata, '{}'::jsonb) - ${ROOT_PRECONVERT_KEY}::text - ${ROOT_PRECONVERT_MISSES_KEY}::text)
+            || CASE WHEN ${missed} THEN jsonb_build_object(${ROOT_PRECONVERT_MISSES_KEY}::text, COALESCE((metadata->>${ROOT_PRECONVERT_MISSES_KEY})::int, 0) + 1)
+                    WHEN ${out === 'flipped'} THEN '{}'::jsonb
+                    ELSE COALESCE(jsonb_build_object(${ROOT_PRECONVERT_MISSES_KEY}::text, (metadata->>${ROOT_PRECONVERT_MISSES_KEY})::int), '{}'::jsonb) END,
+          lifecycle_claimed_at = now()
+    WHERE id = ${sandboxId} AND state IN ('starting', 'resuming', 'unarchiving')`).catch((e: any) => console.warn(`[vol] start hold of ${sandboxId}: ${e?.message ?? e}`)), sleep(1000)]);
   console.log(`[vol] start hold of ${sandboxId} (${volumeId}): ${out} in ${Date.now() - t0} ms`);
   return out;
 }

@@ -638,7 +638,7 @@ dbTest('a start whose delta fails, is too large or runs out of time goes on with
   expect(await fmt(b.volId)).toBe(1);
   // A pass still running at the hold: aborted, no second conversion started.
   const c = await setup();
-  await pg`INSERT INTO host_commands (id, host_id, op, payload, status) VALUES (${`cmd_e14_${Math.random().toString(36).slice(2, 10)}`}, ${hostId}, 'volume.gateway.convert', ${pg.json({ orgId, volumeId: c.volId, noFlip: true, commit: { commitId: c.headId, imageSha: c.imageSha } })}, 'in_progress')`;
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status) VALUES (${`cmd_e14_${Math.random().toString(36).slice(2, 10)}`}, ${hostId}, 'volume.gateway.convert', ${pg.json({ orgId, volumeId: c.volId, noFlip: true, base: { commitId: c.headId, imageSha: c.imageSha }, commit: { commitId: c.headId, imageSha: c.imageSha } })}, 'in_progress')`;
   expect(await convertRootAtStart(c.sbx, orgId, c.volId, 400)).toBe('pass_running');
   const open = (await convertCommands(c.volId)).filter((x: any) => ['pending', 'in_progress'].includes(x.status));
   expect(open.map((x: any) => x.payload.aborted)).toEqual([true]);
@@ -655,4 +655,89 @@ dbTest('a start whose delta fails, is too large or runs out of time goes on with
   const sd = await stoppedRoot(d.volId, d.headId);
   expect(await convertRootAtStart(sd, orgId, d.volId)).toBe('no_base');
   expect(await convertCommands(d.volId)).toHaveLength(0);
+});
+
+dbTest('a newer base-less pass that was not accepted retires the base; an accepted one replaces it', async () => {
+  const { preconvertedBase, passAccepted } = await import('./convert');
+  await rootCapable();
+  const { volId, headId, imageSha } = await makeVolume({ mountPath: '/' });
+  await finishedPass(volId, { commitId: headId, imageSha });
+  expect(await preconvertedBase(volId)).toMatchObject({ commitId: headId });
+  const pass = async (status: string, extra: Record<string, unknown> = {}, result: any = {}) => {
+    const id = `cmd_e14_${Math.random().toString(36).slice(2, 12)}`;
+    await pg`INSERT INTO host_commands (id, host_id, op, payload, status, result, finished_at, created_at)
+             VALUES (${id}, ${hostId}, 'volume.gateway.convert', ${pg.json({ orgId, volumeId: volId, noFlip: true, commit: { commitId: 'vc_new', imageSha: sha('f') }, ...extra })}, ${status}, ${pg.json(result)}, now(), now() + interval '1 second')`;
+    return id;
+  };
+  // A delta that failed rewrote only blocks the base does not name: the base stands.
+  const delta = await pass('failed', { base: { commitId: headId, imageSha } });
+  expect(await preconvertedBase(volId)).toMatchObject({ commitId: headId });
+  await pg`DELETE FROM host_commands WHERE id = ${delta}`;
+  // A full pass that failed, was aborted or is still running did rewrite them.
+  for (const c of [['failed', {}, {}], ['done', { aborted: true }, verified(sha('f'))], ['in_progress', {}, {}]] as const) {
+    const id = await pass(c[0], c[1], c[2]);
+    expect(await preconvertedBase(volId)).toBeNull();
+    await pg`DELETE FROM host_commands WHERE id = ${id}`;
+  }
+  // An accepted full pass is the newer answer.
+  await pass('done', {}, verified(sha('f')));
+  expect(await preconvertedBase(volId)).toMatchObject({ commitId: 'vc_new' });
+  expect(passAccepted({ status: 'done', result: { verified: true }, aborted: true })).toBe(false);
+  expect(passAccepted({ status: 'done', result: { verified: true }, aborted: false })).toBe(true);
+});
+
+dbTest('a hint on a sandbox that does not mount that volume at / aborts nothing, and a held wait keeps inside the request', async () => {
+  const { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY } = await import('./convert');
+  await rootCapable();
+  const data = await makeVolume();
+  const mine = await makeVolume({ mountPath: '/' });
+  const sbx = await stoppedRoot(mine.volId, mine.headId);
+  const running = `cmd_e14_${Math.random().toString(36).slice(2, 10)}`;
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status) VALUES (${running}, ${hostId}, 'volume.gateway.convert', ${pg.json({ orgId, volumeId: data.volId, commit: { commitId: data.headId, imageSha: data.imageSha } })}, 'in_progress')`;
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ [ROOT_PRECONVERT_KEY]: { volumeId: data.volId } })} WHERE id = ${sbx}`;
+  expect(await convertRootAtStart(sbx, orgId, data.volId)).toBe('not_root');
+  const [c] = await pg`SELECT payload FROM host_commands WHERE id = ${running}`;
+  expect(c.payload.aborted).toBeUndefined();
+  expect((await metaOf(sbx))[ROOT_PRECONVERT_KEY]).toBeUndefined();
+  expect(heldWaitMs(1000, 1000 + 50_000)).toBe(5000);
+  expect(heldWaitMs(1000, 1000 + 70_000)).toBe(0);
+  const { stripReservedMetadata } = await import('../api/sandboxes');
+  expect(stripReservedMetadata({ [ROOT_PRECONVERT_KEY]: 1, rootPreconvertMisses: 2, a: 1 })).toEqual({ a: 1 });
+});
+
+dbTest('holds that keep missing stop being asked for after three, until a new run', async () => {
+  const { convertRootAtStart, onConvertCommandComplete, PRECONVERT_MAX_MISSES, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } = await import('./convert');
+  await rootCapable();
+  const { volId, headId, imageSha } = await makeVolume({ mountPath: '/' });
+  const sbx = await stoppedRoot(volId, headId, 'mounted');
+  await finishedPass(volId, { commitId: headId, imageSha });
+  await pg`UPDATE sandboxes SET state = 'starting', metadata = ${pg.json({ [ROOT_PRECONVERT_KEY]: { volumeId: volId }, [ROOT_PRECONVERT_MISSES_KEY]: PRECONVERT_MAX_MISSES - 1 })} WHERE id = ${sbx}`;
+  // The mount never settles, and the hold spends real time: its third miss.
+  await pg`UPDATE sandboxes SET lifecycle_claimed_at = now() WHERE id = ${sbx}`;
+  expect(await convertRootAtStart(sbx, orgId, volId, 5200)).toBe('not_settled');
+  expect((await metaOf(sbx))[ROOT_PRECONVERT_MISSES_KEY]).toBe(PRECONVERT_MAX_MISSES);
+  // The next verified pass writes no hint.
+  const id = `cmd_e14_${Math.random().toString(36).slice(2, 12)}`;
+  const payload = { orgId, volumeId: volId, noFlip: true, commit: { commitId: headId, imageSha, indexSha: sha('e'), sizeBytes: 1073741824 } };
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, result, finished_at) VALUES (${id}, ${hostId}, 'volume.gateway.convert', ${pg.json(payload)}, 'done', ${pg.json(verified(imageSha))}, now())`;
+  await onConvertCommandComplete({ id, hostId, payload }, 'done', verified(imageSha), null);
+  expect((await metaOf(sbx))[ROOT_PRECONVERT_KEY]).toBeUndefined();
+}, 20_000);
+
+dbTest('the reconciler pass does not wait on a restart whose start may hold', async () => {
+  const { advanceRestarts } = await import('../boxRestart');
+  const { ROOT_PRECONVERT_KEY } = await import('./convert');
+  await rootCapable();
+  const a = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'stopped' });
+  const b = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'stopped' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ restart: { phase: 'starting' }, [ROOT_PRECONVERT_KEY]: { volumeId: 'vol_x' } })} WHERE id = ${a}`;
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ restart: { phase: 'starting' } })} WHERE id = ${b}`;
+  const { sql } = await import('drizzle-orm');
+  const seen: string[] = []; let release = () => {};
+  const never = new Promise<null>((r) => { release = () => r(null); });
+  const pass = advanceRestarts(sql`s.id IN (${a}, ${b})`, (async (id: string) => { seen.push(id); return id === a ? never : null; }) as any);
+  await Promise.race([pass, new Promise((_, no) => setTimeout(() => no(new Error('the pass waited on the held box')), 3000))]);
+  expect(seen.sort()).toEqual([a, b].sort());
+  release();
+  await pg`DELETE FROM sandboxes WHERE id IN (${a}, ${b})`;
 });

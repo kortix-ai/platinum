@@ -25,7 +25,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { resolveVolume } from './service';
-import { abortConversion, preconvertRoot, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
+import { abortConversion, passAccepted, preconvertRoot, ROOT_PRECONVERT_MISSES_KEY, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
 import { ROOT_MOUNT_PATH } from './rootVolume';
 
 export type BulkClass = 'vulcan_source' | 'kortix_drive' | 'vulcan_fork' | 'kortix_other' | 'other';
@@ -385,6 +385,11 @@ export async function keepRootPreconverted(
   const done: PreconvertOutcome[] = [];
   const passes = new Map(volumeIds.map((id) => [id, 0]));
   const full = new Set<string>();
+  // A new run is a new try: holds missed by an earlier one no longer count.
+  for (const id of volumeIds) {
+    await db.execute(sql`UPDATE sandboxes SET metadata = metadata - ${ROOT_PRECONVERT_MISSES_KEY}::text
+       WHERE id = (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${id} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1)`);
+  }
   while (passes.size && !hooks.shouldStop?.()) {
     for (const id of [...passes.keys()]) {
       const [row] = await db.execute(sql`SELECT org_id, deleted_at, COALESCE(vol_format, 1) AS f, mount_path FROM volumes WHERE id = ${id}`) as Array<{ org_id: string; deleted_at: unknown; f: number; mount_path: string | null }>;
@@ -401,11 +406,11 @@ export async function keepRootPreconverted(
       if (started.state === 'converted' || started.state === 'flipped') continue;
       passes.set(id, passes.get(id)! + 1);
       for (;;) {
-        const [c] = await db.execute(sql`SELECT status, result, error_message FROM host_commands WHERE id = ${started.commandId}`) as Array<{ status: string; result: any; error_message: string | null }>;
+        const [c] = await db.execute(sql`SELECT status, result, error_message, COALESCE((payload->>'aborted')::boolean, false) AS aborted FROM host_commands WHERE id = ${started.commandId}`) as Array<{ status: string; result: any; error_message: string | null; aborted: boolean }>;
         if (!c || !['pending', 'in_progress'].includes(c.status)) {
-          if (c?.status === 'done' && c.result?.verified === true) {
+          if (passAccepted(c)) {
             full.delete(id);
-            log(`[preconvert] ${id}: ${started.commitId} verified: ${c.result.converted} blocks converted, ${c.result.baseDistinct ?? 0} already held, ${c.result.elapsedMs} ms`);
+            log(`[preconvert] ${id}: ${started.commitId} verified: ${c!.result.converted} blocks converted, ${c!.result.baseDistinct ?? 0} already held, ${c!.result.elapsedMs} ms`);
           } else {
             // The base is gone (retention, a failed load), or a verify failed: start over.
             if (/base_unavailable|load base/.test(c?.error_message ?? '') || c?.result?.verified === false) full.add(id);
