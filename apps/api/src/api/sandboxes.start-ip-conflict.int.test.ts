@@ -13,6 +13,7 @@ import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { hostsRoute } from './hosts';
+import { migrateSandbox } from '../migration';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -42,6 +43,7 @@ const reportFailure = (hostId: string, body: any) => {
 };
 
 const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+const resume = (id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
 const family = () => `start-ip-${process.pid}-${Date.now().toString(36)}-${seq++}`;
 
 async function host(fam: string, o: { alive?: boolean; s3?: boolean; ramMb?: number } = {}): Promise<string> {
@@ -298,6 +300,70 @@ describe('/start stateful relocation', () => {
     expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
     expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
     expect(await ops(src)).toEqual([]);
+  }, 20_000);
+
+  // /resume re-homes an archived box through its own placement (plain schedule()),
+  // and its own start-after-restore re-enters /resume: the same stale refusal.
+  dbTest('/resume: a restore re-homed off its source starts there, the old refusal left behind', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src, {
+      error: 'resume sbx: guest IP 10.42.1.183 is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate',
+      ip: '10.42.1.183',
+    });
+    await pg!`UPDATE sandboxes SET state = 'archived', archive_s3_key = ${`archive/${id}.tar.zst`},
+                                   snap_refs_uploaded_at = stopped_at - interval '1 minute'
+               WHERE id = ${id}`;
+    // A full source: /resume's scheduler places the restore on the peer.
+    await pg!`UPDATE hosts SET cpu_allocated = cpu_total WHERE id = ${src}`;
+    process.env.PT_UNARCHIVE_INLINE_WAIT_MS = '250';
+    try {
+      expect((await resume(id)).status).toBe(202);
+    } finally {
+      delete process.env.PT_UNARCHIVE_INLINE_WAIT_MS;
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'unarchiving', error_message: null });
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now()
+               WHERE host_id = ${tgt} AND sandbox_id = ${id} AND op = 'sandbox.unarchive'`;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !(await ops(tgt)).includes('sandbox.start')) await Bun.sleep(100);
+    expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
+    expect(await ops(src)).toEqual([]);
+  }, 20_000);
+
+  // migrateSandbox (rebalance, drain, fast migrate) moves STOPPED boxes too.
+  dbTest('a stopped box migrated off a refusing host starts on its new host, not back on the refuser', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    // Distinct public IPs: equal ones make migrateSandbox treat the pair as one box.
+    await pg!`UPDATE hosts SET public_ip = '198.51.100.71' WHERE id = ${src}`;
+    await pg!`UPDATE hosts SET public_ip = '198.51.100.72' WHERE id = ${tgt}`;
+    const id = await stopped(src, {
+      error: 'resume sbx: guest IP 10.42.1.184 is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate',
+      ip: '10.42.1.184',
+    });
+    const finish = fakeFetch(tgt, 'done');
+    try {
+      const out = await migrateSandbox(id, { targetHostId: tgt, keepStopped: true });
+      expect(out).toMatchObject({ ok: true, targetHostId: tgt });
+    } finally {
+      await finish();
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'stopped', error_message: null });
+    // Before the fix the next start relocated off the target, to the only peer:
+    // the source that had refused it (a fetch_snap there, then a 202).
+    process.env.PT_RELOCATION_INLINE_WAIT_MS = '250';
+    try {
+      expect((await start(id)).status).toBe(200);
+    } finally {
+      delete process.env.PT_RELOCATION_INLINE_WAIT_MS;
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
+    expect((await ops(tgt)).at(-1)).toBe('sandbox.start');
+    expect(await ops(src)).not.toContain('sandbox.fetch_snap');
   }, 20_000);
 
   dbTest('no alternate host returns retryable 503 and never retries the refusing source', async () => {
