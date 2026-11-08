@@ -271,3 +271,33 @@ dbTest('a restart joins what is in flight instead of starting it again, and coun
   expect(await convertCommands(a.volId)).toHaveLength(1);
   expect(await convertCommands(b.volId)).toHaveLength(1);
 });
+
+dbTest('a volume held only by archived, stopped or lost rows is eligible and its plan says so; an aborted one is skipped', async () => {
+  const { listBulkCandidates, buildPlan, bulkDefaults, renderPlan, abortBulk } = await import('./convertBulk');
+  const { startConversion } = await import('./convert');
+  await capableHosts();
+  const kortix = await newOrg();
+  const idle = await makeVolume({ org: kortix, syncMode: 'drive' });
+  for (const [state, sbxState] of [['parked', 'archived'], ['parked', 'stopped'], ['lost', 'archived']]) {
+    const sbx = await makeSandbox(pg, { orgId: kortix, templateId, hostId: hosts[0] }, { state: sbxState });
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             SELECT ${`vm_bk_${Math.random().toString(36).slice(2, 10)}`}, ${idle.volId}, ${kortix}, ${sbx}, ${hosts[0]}, '/data', 1, head_commit_id, head_commit_id, ${state} FROM volumes WHERE id = ${idle.volId}`;
+  }
+  const aborted = await makeVolume({ org: kortix, syncMode: 'drive' });
+  const opts = bulkDefaults({ kortixOrgs: [kortix] });
+  const { resolveVolume } = await import('./service');
+  expect(await startConversion((await resolveVolume(kortix, aborted.volId))!)).toMatchObject({ ok: true });
+  const logs: string[] = [];
+  await abortBulk([aborted.volId], (s) => logs.push(s));
+  expect(logs[0]).toContain('aborted 1 conversion(s); stays format 1');
+
+  const rows = (await listBulkCandidates(opts)).filter((r) => r.orgId === kortix);
+  const by = Object.fromEntries(rows.map((r) => [r.volumeId, r]));
+  expect(by[idle.volId]).toMatchObject({ skip: null, idleRows: 3 });
+  expect(by[aborted.volId].skip).toBe('aborted');
+  const text = renderPlan(buildPlan(rows, opts), opts);
+  expect(text).toContain(`${idle.volId}`);
+  expect(text).toContain('(3 parked/lost rows take format 2 at their next start)');
+  expect(text).toMatch(new RegExp(`${aborted.volId}.*aborted`));
+  expect(await formatOf(aborted.volId)).toBe(1);
+});

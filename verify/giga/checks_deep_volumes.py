@@ -872,3 +872,52 @@ def _two_writers(ctx, v, tpl):
     if ctx.exec(a, "cat /data/same.txt")[0].strip() != "same-from-b":
         bad.append("A does not converge on the merged file after pull")
     raise_bad(bad)
+
+
+@check("volume.deep.live_convert_finish_beside_writer", "volume", cost="heavy")
+def live_convert_finish(ctx):
+    """The last step of a live format conversion (POST /internal/admin/vol/convert finish=true)
+    runs while a sandbox writes to the volume: the host converts the head again, leaves the
+    recipes the mount stored as they are and verifies every block; the guest keeps writing
+    through it (no write stalls past 2 s) and its files read back byte-exact afterwards. Needs
+    the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("livecv")
+            sid, _ = ctx.create(volumes={"/data": {"volume": v}})
+            ctx.exec(sid, "mkdir -p /data/w && for i in $(seq 1 200); do head -c 65536 /dev/urandom > /data/w/s$i.bin; done; sync")
+            # A writer that times each write+fsync while the finish runs.
+            ctx.exec(sid, "nohup sh -c 'i=0; while [ ! -e /root/stop ]; do i=$((i+1)); t0=$(date +%s%N); "
+                          "head -c 65536 /dev/urandom > /data/w/l$i.bin; sync /data/w/l$i.bin; "
+                          "echo $(( ($(date +%s%N) - t0) / 1000000 )) >> /root/lat; sleep 0.2; done' >/dev/null 2>&1 &")
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
+            if code != 200:
+                raise Fail(f"commit -> {code}: {str(b)[:160]}")
+            org = ctx.req("GET", "/v1/me")[1].get("orgId")
+            r = admin_req(ctx, "POST", "/internal/admin/vol/convert", {"volume": made.get("id") or v, "org_id": org, "finish": True, "wait": True})
+            bad = []
+            if not isinstance(r, dict) or r.get("state") != "done":
+                bad.append(f"finish -> {str(r)[:200]}")
+            elif (r.get("result") or {}).get("verified") is not True or r.get("vol_format") != 2:
+                bad.append(f"finish did not verify: {str(r)[:200]}")
+            ctx.exec(sid, "touch /root/stop; sleep 1; sync")
+            worst = max([int(x) for x in ctx.exec(sid, "cat /root/lat")[0].split() if x.isdigit()] or [0])
+            ctx.metric("live_finish_write_max_ms", worst)
+            if worst > 2000:
+                bad.append(f"a guest write took {worst} ms while the finish ran")
+            want = ctx.exec(sid, "cd /data/w && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1")[0].strip()
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
+            if code != 200:
+                bad.append(f"final commit -> {code}")
+            ctx.delete(sid)
+            rd, _ = ctx.create(volumes={"/data": {"volume": v, "read_only": True}})
+            got = ctx.exec(rd, "cd /data/w && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1")[0].strip()
+            if got != want:
+                bad.append(f"files read back from the saved head differ (guest {want[:12]}, head {got[:12]})")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()

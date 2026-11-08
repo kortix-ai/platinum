@@ -1350,6 +1350,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.prewarm": volCmdPrewarm,
 	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
 	"volume.rpo": volCmdRpo,
+	// A live mount of a volume flipped to format 2 commits format 2 from
+	// its next commit (no reopen): vold SetFormat.
+	"volume.format": volCmdFormat,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
 }
@@ -1953,6 +1956,37 @@ func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
+}
+
+// volCmdFormat moves a live mount to the format its volume was flipped to
+// (vol/convert.ts). The generation pins the mount the flip saw: a later one
+// was opened from the flipped row, format 2 already.
+func volCmdFormat(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID  string `json:"sandboxId"`
+		MountID    string `json:"mountId"`
+		Generation int    `json:"generation"`
+		Format     int    `json:"format"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.MountID == "" || p.Format == 0 {
+		return nil, fmt.Errorf("volume.format: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, p.MountID, p.Generation)
+	if errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed) {
+		return nil, errVolMountGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := c.SetFormat(ctx, p.MountID, mi.Generation, p.Format)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"mountId": p.MountID, "generation": mi.Generation, "format": f}, nil
 }
 
 func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {
@@ -2943,6 +2977,14 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	b, rerr := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
+			// A stop that died between the memory snapshot and its volumes'
+			// finish (a host-agent crash) leaves an image whose VM config
+			// still holds the volume devices but no vol-meta.json to reopen
+			// them from: restored, CH exits on the missing device nodes and
+			// the start fails. It boots cold instead.
+			if devs := volSnapshotDevices(snapDir); len(devs) > 0 {
+				return true, fmt.Sprintf("the memory image holds volume devices (%s) but no %s: its stop did not finish", strings.Join(devs, ","), volMetaFile)
+			}
 			return false, ""
 		}
 		return true, fmt.Sprintf("%s unreadable: %v", volMetaFile, rerr)
@@ -2979,6 +3021,13 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		}
 		spec := volSpec(sandboxID, m.Mount)
 		spec.Restore = true
+		// The volume converted to format 2 while the sandbox was stopped:
+		// the start says so, the stop's meta does not. A root disk keeps its
+		// format until its next generation (its format 2 policy differs in
+		// more than the format).
+		if f := volStartFormat(sandboxID, m.Mount.MountID); f > spec.Policy.Format && !m.Mount.Root && m.Mount.MountPath != "/" {
+			spec.Policy.Format = f
+		}
 		if !m.Portable {
 			// Only this host's overlays can restore it.
 			if _, err := os.Stat(filepath.Join(volDataDir(), "mounts", m.Mount.MountID, fmt.Sprintf("g%d", m.Mount.Generation), "state.json")); err != nil {
@@ -3085,6 +3134,32 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	}
 	volEnsureHelperListener(sandboxID)
 	return false, ""
+}
+
+// volSnapshotDevices names the volume devices a memory image's VM config
+// holds (vold.DeviceNames: id vol-<mount>-g<gen>, node under the jail's vol/).
+// An unreadable config names none: the restore reports it.
+func volSnapshotDevices(snapDir string) []string {
+	b, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Disks []struct {
+			Path string `json:"path"`
+			ID   string `json:"id"`
+		} `json:"disks"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return nil
+	}
+	var out []string
+	for _, d := range cfg.Disks {
+		if strings.HasPrefix(d.ID, "vol-") || filepath.Base(filepath.Dir(d.Path)) == "vol" {
+			out = append(out, d.ID)
+		}
+	}
+	return out
 }
 
 // volReadMetas reads the vol-meta.json of a memory image (nil without one).
@@ -3432,6 +3507,21 @@ func volDetachedFromImage(sandboxID string, metas []volMeta) string {
 		}
 	}
 	return ""
+}
+
+// volStartFormat is the storage format the pending start names for a mount
+// (0 when the start is unknown or does not name it). A memory resume reopens
+// its mounts from the stop's vol-meta.json, whose policy predates a
+// conversion of the volume while the sandbox was stopped.
+func volStartFormat(sandboxID, mountID string) int {
+	volBootMu.Lock()
+	defer volBootMu.Unlock()
+	for _, m := range volPendingStart[sandboxID] {
+		if m.MountID == mountID {
+			return m.Policy.Format
+		}
+	}
+	return 0
 }
 
 func volTakeStart(sandboxID string) []vold.VolMount {

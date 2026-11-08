@@ -2179,7 +2179,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	// Format 2 with fast ack: acknowledged once the changed blocks are on L1
 	// and the L2, the chunk write behind the ack (chunkbehind.go).
-	behindOK := m.behindEligible(st, chunked, packed) && !e.carrier
+	behindOK := m.behindEligible(st.Policy, chunked, packed) && !e.carrier
 	org := st.OrgID
 	// One hold of the host's commit memory for the try: what the index
 	// build keeps past its walk and what the chunk write plans stay charged

@@ -170,7 +170,7 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha, base *ImageMap
 			return
 		}
 		_ = safely(func() error {
-			_, err := d.ensureAt(ctx, org, base, blk, sha, useL2, m.st.Policy.Format, func(c context.Context) ([]byte, error) {
+			_, err := d.ensureAt(ctx, org, base, blk, sha, useL2, m.policy().Format, func(c context.Context) ([]byte, error) {
 				b, err := d.fetch(c, org, h, useL2)
 				if err != nil && !useL2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 					// A fast-acked block is on the L2 before it is in S3.
@@ -203,7 +203,7 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 				return ctx.Err()
 			}
 		}
-		_, err := m.d.readBlockAt(ctx, org, base, blk, s, p, in, useL2, m.st.Policy.Format)
+		_, err := m.d.readBlockAt(ctx, org, base, blk, s, p, in, useL2, m.policy().Format)
 		return err
 	}
 	return func(off int64, p []byte) error {
