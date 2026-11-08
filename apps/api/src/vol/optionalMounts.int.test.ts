@@ -581,9 +581,16 @@ dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_
   expect(line!).toMatch(/ wm_insert=\d+ wm_writer=\d+ w_mount_rows=\d+/);
   // [create-wm]: the INSERTs' replies alone, which come in before (or with) the checks behind them.
   const wm = lines.find((l) => l.startsWith('[create-wm]'));
-  expect(wm, lines.join('\n')).toMatch(/^\[create-wm\] sbx_\w+ rows=\d+ insert=\d+ writer=\d+$/);
+  // spawn=: when each spawn write ahead of the mount INSERTs answered, and when the mount pass
+  // began, ms from their dispatch (prod 2026-11-08: Kortix rows p50 107 ms included them).
+  expect(wm, lines.join('\n')).toMatch(/^\[create-wm\] sbx_\w+ rows=\d+ insert=\d+ writer=\d+ spawn=(\w+:\d+,)*pass:\d+$/);
   const n = (k: string) => Number(wm!.match(new RegExp(` ${k}=(\\d+)`))![1]);
   expect(n('rows')).toBeLessThanOrEqual(n('insert'));
+  const at = Object.fromEntries(wm!.split(' spawn=')[1]!.split(',').map((kv) => kv.split(':')).map(([k, v]) => [k, Number(v)]));
+  expect(Object.keys(at)).toEqual(expect.arrayContaining(['sbx', 'wmark', 'pass']));
+  // One connection answers in order: the sandbox row's reply is in no later than the mount
+  // INSERTs' that rode behind it (1 ms of rounding).
+  expect(at.sbx!).toBeLessThanOrEqual(at.pass! + n('rows') + 1);
 });
 
 dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and enq_insert, carved out of writes', async () => {

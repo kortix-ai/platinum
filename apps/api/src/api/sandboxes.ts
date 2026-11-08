@@ -4940,6 +4940,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, idemWrite];
       let pendingSpawnWrites: Promise<unknown> | null = null;
       let pendingMountRows: Promise<unknown> | null = null;
+      // When each pipelined spawn write answered, ms from their dispatch (mounted creates only).
+      // They ride ahead of the mount INSERTs on one connection, so [create-wm] rows (the
+      // INSERTs' reply) includes their time: this says which one the wait belongs to.
+      let spawnAt: { t0: number; at: Record<string, number> } | null = null;
       if (collapseSpawnWrites) {
         // The terminal enqueue can carry COMMIT before these replies arrive.
         // Dispatch every lazy builder NOW, in FK order, so none can be sent
@@ -4959,8 +4963,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // DELETE exactly once with the row batch; rows must contain only
         // dispatched promises, since both joins below observe each entry.
         // Drain every reply and prefer row failure to aborted mount queries.
+        const t0 = performance.now();
         const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
+        // Timing only: settles never change, and both handlers swallow, so nothing here can
+        // reject or reorder the joins below.
+        const at: Record<string, number> = {};
+        spawnAt = { t0, at };
+        const mark = (k: string) => () => { at[k] = performance.now() - t0; };
+        const names = ['sbx', ...(admissionConsume ? ['adm'] : []), ...(idemWrite ? ['idem'] : [])];
+        ordered.forEach((q, i) => { void Promise.resolve(q).then(mark(names[i]!), mark(names[i]!)); });
+        void Promise.resolve(watermarkWrite).then(mark('wmark'), mark('wmark'));
         // Keep Promise.all's original first-error precedence, but join every
         // sibling before letting that error escape the transaction callback.
         const first = Promise.all(rows);
@@ -5167,13 +5180,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
+        const passAt = spawnAt ? performance.now() - spawnAt.t0 : null;
         tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
         if (tm.ms) {
           timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer);
           // Its own line, not a phase: the clock caps charged parts at the time left, so a
           // part of wm_insert would always read 0 there. rows = the INSERTs' replies alone.
-          console.log(`[create-wm] ${sbxId} rows=${Math.round(tm.ms.rows)} insert=${Math.round(tm.ms.insert)} writer=${Math.round(tm.ms.writer)}`);
+          // spawn: each spawn write's reply and the mount pass's start, ms from the writes' dispatch.
+          const sp = spawnAt ? ` spawn=${Object.entries(spawnAt.at).map(([k, v]) => `${k}:${Math.round(v)}`).join(',')}`
+            + `${passAt != null ? `,pass:${Math.round(passAt)}` : ''}` : '';
+          console.log(`[create-wm] ${sbxId} rows=${Math.round(tm.ms.rows)} insert=${Math.round(tm.ms.insert)} writer=${Math.round(tm.ms.writer)}${sp}`);
         }
         timing.mark('w_mount_rows');
         timing.mark('w_single_writer');
