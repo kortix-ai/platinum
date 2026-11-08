@@ -16,7 +16,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { resolveVolume } from './service';
-import { finishConversion, liveWriterMoves, moveLiveWriters, startConversion, VOL_CONVERT_OP } from './convert';
+import { finishConversion, liveWriterMoves, moveLiveWriters, startConversion, VOL_CONVERT_OP, VOL_FORMAT_OP } from './convert';
 
 export type LiveOutcome = {
   volumeId: string;
@@ -149,10 +149,15 @@ export async function convertLive(orgId: string, volumeId: string, hooks: Hooks 
 }
 
 /**
- * Volumes of these orgs whose live conversion is not finished: flipped by a
- * conversion in the last 7 days, and either a live writer not yet moved at
- * the generation it runs, or no verified finish since the flip. Derived from
- * host_commands, so a runner that stopped half way finds them again.
+ * Volumes of these orgs whose live conversion is not finished: flipped in the
+ * last 7 days with volume.format sent to a live writer, and either a live
+ * writer not yet moved at the generation it runs, or no verified finish since
+ * the flip. Derived from host_commands, so a runner that stopped half way
+ * finds them again. A flip that sent no volume.format owes nothing: it took
+ * the head it converted, with no writer on it (flipVolumeFormat), so there is
+ * no delta for a finish to convert. Every look-up names the volume in
+ * payload->>'volumeId', which host_commands_volume_idx serves; mountId alone
+ * is a sequential scan.
  */
 export async function liveConversionsOwed(orgIds: string[]): Promise<Array<{ id: string; org_id: string; unmoved: number; finished: boolean }>> {
   if (!orgIds.length) return [];
@@ -163,11 +168,12 @@ export async function liveConversionsOwed(orgIds: string[]): Promise<Array<{ id:
              AND h.result->>'verified' = 'true' AND COALESCE((h.payload->>'finish')::boolean, false) = false
              AND COALESCE((h.payload->>'verifyOnly')::boolean, false) = false AND h.finished_at > now() - interval '7 days'
        WHERE v.deleted_at IS NULL AND COALESCE(v.vol_format, 1) >= 2
+         AND EXISTS (SELECT 1 FROM host_commands x WHERE x.op = ${VOL_FORMAT_OP} AND x.payload->>'volumeId' = v.id)
          AND v.org_id = ANY(ARRAY[${sql.join(orgIds.map((o) => sql`${o}`), sql`, `)}]::text[])
        GROUP BY v.id, v.org_id)
     SELECT f.id, f.org_id,
            (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = f.id AND m.unmounted_at IS NULL AND m.state = 'mounted' AND NOT m.read_only
-               AND NOT EXISTS (SELECT 1 FROM host_commands x WHERE x.op = 'volume.format' AND x.payload->>'mountId' = m.id
+               AND NOT EXISTS (SELECT 1 FROM host_commands x WHERE x.op = ${VOL_FORMAT_OP} AND x.payload->>'volumeId' = m.volume_id AND x.payload->>'mountId' = m.id
                                 AND (x.payload->>'generation')::int = m.generation AND x.status = 'done')) AS unmoved,
            EXISTS (SELECT 1 FROM host_commands x WHERE x.op = ${VOL_CONVERT_OP} AND x.payload->>'volumeId' = f.id AND x.status = 'done'
                     AND x.result->>'verified' = 'true' AND COALESCE((x.payload->>'finish')::boolean, false) AND x.created_at > f.at) AS finished
