@@ -8383,9 +8383,38 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
       // One statement: the node rows, the private rows and the source host's
       // unflushed list (vol/nodeShareMove.ts startMountPins).
-      const { nodeAttachments, privateMounts } = nsm
-        ? await nsm.startMountPins(id, sbx.hostId)
-        : { nodeAttachments: 0, privateMounts: 0 };
+      // Pins decide whether a REFUSED source can relocate, not whether this
+      // healthy resident can book its own host. Even a pinned box books here
+      // later. Join the booking with the read on this narrow local path.
+      // A refused booking always asks pins AGAIN afterwards: a queued booking
+      // may outlive a mount report, and old zero-pin evidence must never
+      // authorize moving an image whose source now holds unflushed data.
+      let pins = { nodeAttachments: 0, privateMounts: 0 };
+      const joinResident = nsm && origAlive && !ipConflict && !wedged && !cpuIncompatibleHere
+        && !sbx.worker && refsFresh && immutableRefs;
+      if (joinResident) {
+        const joined = await Promise.allSettled([
+          nsm.startMountPins(id, sbx.hostId),
+          reserveResidentStart(sbx.hostId, {
+            cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+            gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+          }, admitCtx),
+        ]);
+        // Drain both before error/return. A successful booking belongs to us
+        // even when the pin query failed and must be returned before throwing.
+        if (joined[0].status === 'rejected') {
+          if (joined[1].status === 'fulfilled' && joined[1].value.ok) {
+            await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0);
+          }
+          throw joined[0].reason;
+        }
+        if (joined[1].status === 'rejected') throw joined[1].reason;
+        sourceReservation = joined[1].value;
+        pins = joined[0].value;
+        if (!sourceReservation.ok) pins = await nsm.startMountPins(id, sbx.hostId);
+        timing.mark('reserve');
+      } else if (nsm) pins = await nsm.startMountPins(id, sbx.hostId);
+      const { nodeAttachments, privateMounts } = pins;
       if (nsm) timing.mark('vol_mounts');
       // Never book a wedged source: the box is leaving it regardless.
       // A cell starts where its Worker's live cells run, or waits: on any other
@@ -8405,7 +8434,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           earlyStartAsked = Date.now();
           earlyStart = prepareStart(taken ?? sbx, true);
         }
-        sourceReservation = await reserveResidentStart(sbx.hostId, {
+        sourceReservation ??= await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
         }, admitCtx);
