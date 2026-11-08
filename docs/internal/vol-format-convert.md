@@ -42,7 +42,10 @@ the sha of its bytes whichever way it is stored. So converting never touches a c
 What holds a conversion back is a writer: a read/write mount row in a live state (pending, mounted,
 pulling, unmounting, unflushed), or an open node replica. A row parked by a stop or an archive, or lost
 with its host, has no device and no format of its own: the next start builds the mount's policy from
-`vol_format` as it is then, and a kept generation reopened by that start takes the policy too. So a
+`vol_format` as it is then. A generation the stop kept (so a memory resume can reattach it) takes it
+too: a closed one through its reopen, an open one through `Mount.SetFormat`, which the reattach applies
+between commits (a host without it keeps writing format 1 on the format 2 volume until the mount's next
+generation; valid, below). So a
 volume whose rows all belong to stopped, archived or failed-start sandboxes converts and flips while they
 stay down; their next start mounts format 2. A read-only mount commits nothing and holds nothing.
 

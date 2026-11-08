@@ -31,7 +31,8 @@
 // parked by a stop or archive, or lost with its host, has no device and no
 // format of its own: the next start builds the mount's policy from vol_format
 // as it is then (mounts.ts bootMounts, optionalMounts.ts, nodeReplicas.ts),
-// and a kept generation reopened by it takes that policy (vold reopenLocked).
+// and a generation a stop kept takes it too when the start reattaches it
+// (vold reopenLocked for a closed one, Mount.SetFormat for an open one).
 // So a volume whose rows are all parked or lost converts and flips while its
 // sandboxes stay down, and nothing about them changes but the format their
 // next start mounts. A start never waits on a conversion: one that attaches
