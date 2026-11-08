@@ -1646,6 +1646,9 @@ function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): 
  * tests only; production uses the unarchive budget (Caddy's 90 s header timeout).
  */
 const relocationInlineWaitMs = () => Number(process.env.PT_RELOCATION_INLINE_WAIT_MS) || UNARCHIVE_INLINE_WAIT_MS;
+// The same override for the inline wait on an unarchive, so a test can reach the
+// 202 branch (stillUnarchiving) without sitting through 45 s.
+const unarchiveInlineWaitMs = () => Number(process.env.PT_UNARCHIVE_INLINE_WAIT_MS) || UNARCHIVE_INLINE_WAIT_MS;
 // fetch_snap's own visibility timeout fails it long before this; it only bounds the waiter.
 const RELOCATION_BACKGROUND_WAIT_MS = 10 * 60_000;
 
@@ -8099,7 +8102,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.hostId !== sbx.hostId || locked.state !== claim.state || locked.token !== claim.token) {
           throw new AdmissionConflictError('restore_state_changed', 'sandbox restore placement changed while it was being re-homed');
         }
-        await tx.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        // A new host starts with a clean error, as every relocation's host move
+        // does (startWhenRelocated, the fetch_snap hand-off, the reconciler's
+        // failovers). error_message holds the OLD host's last refusal. Kept across
+        // the move, the start that follows the restore read it as this host's
+        // (refusedHereBefore), refused the host that had just restored the box and
+        // answered 503 relocation_snapshot_unavailable. Prod 2026-11-08 00:58, a
+        // Kortix box: unarchive placed it on a host that does not hold its guest
+        // IP, and a refusal from before it was archived bounced it anyway.
+        await tx.update(sandboxes).set({
+          hostId: targetHostId, state: 'unarchiving',
+          ...(targetHostId !== sbx.hostId ? { errorMessage: null } : {}),
+        }).where(eq(sandboxes.id, id));
       });
       claim = { ...claim, state: 'unarchiving' };
       holdStartClaim(c, id, claim);
@@ -8115,7 +8129,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         payload: unarchivePayloadFor(id, sbx as any),
       });
       handOffStartClaim(c); // queued: the unarchive and its finisher own the claim
-      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
+      const cmd = await waitForCommand(unCmd, unarchiveInlineWaitMs());
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     }
@@ -9855,7 +9869,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!locked || locked.hostId !== sbx.hostId || locked.state !== 'unarchiving') {
             throw new AdmissionConflictError('restore_state_changed', 'sandbox restore placement changed while it was being re-homed');
           }
-          await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
+          // A clean error on the new host: the old host's refusal is not this one's (see /start).
+          await tx.update(sandboxes).set({ hostId: targetHostId, errorMessage: null }).where(eq(sandboxes.id, id));
         });
       }
       // The refs as of the claim, not as of the load at the top: the archive
@@ -9885,7 +9900,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // for every host that has not yet rolled the reader.
         payload: unarchivePayloadFor(id, (atClaim ?? sbx) as any),
       });
-      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
+      const cmd = await waitForCommand(unCmd, unarchiveInlineWaitMs());
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     } else {

@@ -261,6 +261,45 @@ describe('/start stateful relocation', () => {
     }
   });
 
+  // PROD 2026-11-08 00:57-00:58, a Kortix box archived after a guest-IP refusal:
+  // /start unarchived it onto a host that does not hold the address, the restore
+  // outlived the inline wait (202), and the start that followed it read the OLD
+  // host's refusal, still in error_message, as this host's. With its stop-snap
+  // refs older than its stop it could not relocate either: 503
+  // relocation_snapshot_unavailable, the box left stopped on the host that had
+  // just restored it.
+  dbTest('a restore re-homed off a refusing host starts there: the old refusal does not follow it', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src, {
+      error: 'resume sbx: guest IP 10.42.1.181 is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate',
+      ip: '10.42.1.181',
+    });
+    await pg!`UPDATE sandboxes SET state = 'archived', archive_s3_key = ${`archive/${id}.tar.zst`},
+                                   snap_refs_uploaded_at = stopped_at - interval '1 minute'
+               WHERE id = ${id}`;
+    process.env.PT_UNARCHIVE_INLINE_WAIT_MS = '250';
+    try {
+      // Nothing completes the unarchive inside the wait: the 202 branch, as on prod.
+      const first = await start(id);
+      expect(first.status).toBe(202);
+    } finally {
+      delete process.env.PT_UNARCHIVE_INLINE_WAIT_MS;
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'unarchiving', error_message: null });
+    expect(await ops(src)).toEqual([]);
+    // The restore lands; startWhenRestored re-enters /start as the caller.
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now()
+               WHERE host_id = ${tgt} AND sandbox_id = ${id} AND op = 'sandbox.unarchive'`;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !(await ops(tgt)).includes('sandbox.start')) await Bun.sleep(100);
+    // Before the fix: ['sandbox.unarchive'] and the row 'stopped' on tgt.
+    expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
+    expect(await ops(src)).toEqual([]);
+  }, 20_000);
+
   dbTest('no alternate host returns retryable 503 and never retries the refusing source', async () => {
     const fam = family();
     const src = await host(fam);
