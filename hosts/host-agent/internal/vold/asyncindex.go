@@ -131,8 +131,8 @@ var softIndexBudget = 5 * time.Second
 // commit, because the chunk plan cuts blocks along the files it names, but
 // a failed build no longer fails the save: the commit goes without it, its
 // blocks are cut as plain pieces, and the late index follows (asyncindex.go).
-func (m *Mount) softIndexOK(st mountState, e *epoch, chunked, packed bool, adopt []AdoptEntry) bool {
-	return chunked && !packed && m.singleWriterIndexOK(st, e, adopt)
+func (m *Mount) softIndexOK(st mountState, e *epoch, chunked bool, adopt []AdoptEntry) bool {
+	return chunked && m.singleWriterIndexOK(st, e, adopt)
 }
 
 // singleWriterIndexOK: what both of the above need of a mount.

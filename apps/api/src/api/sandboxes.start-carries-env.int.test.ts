@@ -239,6 +239,12 @@ describe('a start whose env is big', () => {
 
   dbTest('the poll route runs the env decorator on every claim', async () => {
     const src = await Bun.file(new URL('./hosts.ts', import.meta.url)).text();
-    expect(src).toContain('const claim = async () => attachEnvByRef(await attachArchiveRefs(await claimHostCommands(id, max)));');
+    // Each step is timed now ([poll-timing]); the order is the fence: claim, archive refs, env.
+    const claim = src.slice(src.indexOf('const claim = async () => {'), src.indexOf('const answer = '));
+    const at = (s: string) => claim.indexOf(s);
+    expect(at('const claimed = await claimHostCommands(id, max);')).toBeGreaterThan(0);
+    expect(at('const refs = await attachArchiveRefs(claimed);')).toBeGreaterThan(at('claimHostCommands'));
+    expect(at('const out = await attachEnvByRef(refs);')).toBeGreaterThan(at('attachArchiveRefs'));
+    expect(claim).toContain('return out;');
   });
 });

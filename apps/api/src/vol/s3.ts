@@ -49,11 +49,10 @@ export const commitTrashKey = (cfg: S3Cfg, day: string, org: string, volumeId: s
   `${commitTrashRoot(cfg)}${day}/${org}/${volumeId}/${commitId}/${pass}/${file}`;
 export const platformEmptyDir = (cfg: S3Cfg, sizeGiB: number) => `${volRoot(cfg)}_platform/empty/${sizeGiB}/`;
 /**
- * Content-addressed namespaces: blocks, map segments and index pages, format
- * 2's recipes (keyed by their block's sha) and packs, and format 3's locators
- * (keyed by their map segment's sha).
+ * Content-addressed namespaces: blocks, map segments and index pages, and
+ * format 2's recipes (keyed by their block's sha) and packs.
  */
-export type ObjKind = 'blocks' | 'maps' | 'idx' | 'recipes' | 'packs' | 'locs';
+export type ObjKind = 'blocks' | 'maps' | 'idx' | 'recipes' | 'packs';
 export const objKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}${kind}/${sha.slice(0, 2)}/${sha}`;
 export const platformObjKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>

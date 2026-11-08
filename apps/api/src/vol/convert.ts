@@ -173,7 +173,7 @@ export async function moveLiveWriters(volumeId: string, tx?: any): Promise<strin
  * failed for those generations.
  */
 export async function liveWriterMoves(volumeId: string): Promise<{ live: number; moved: number; pending: number; failed: number }> {
-  const at = (st: string) => `EXISTS (SELECT 1 FROM host_commands h WHERE h.op = '${VOL_FORMAT_OP}' AND h.payload->>'mountId' = m.id
+  const at = (st: string) => `EXISTS (SELECT 1 FROM host_commands h WHERE h.op = '${VOL_FORMAT_OP}' AND h.payload->>'volumeId' = m.volume_id AND h.payload->>'mountId' = m.id
       AND (h.payload->>'generation')::int = m.generation AND h.status IN (${st}))`;
   const [r] = await db.execute(sql`
     SELECT count(*) AS live,

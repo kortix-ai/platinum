@@ -295,7 +295,7 @@ func (s *studyState) compress(t *testing.T, c studyCfg) {
 		level := frameLevelTail
 		if c.level == 0 {
 			// level=0 runs the production policy (packLevel) per write.
-			level = packLevel(pb.Len() >= PackTarget, false, newBytes)
+			level = packLevel(pb.Len() >= PackTarget, newBytes)
 		}
 		body, _, refs := pb.FinishAt(level)
 		packs++

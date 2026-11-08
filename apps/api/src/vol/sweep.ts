@@ -328,11 +328,8 @@ export const DEFAULT_SHARDS_PER_PASS = 16;
 export const MAX_RUN_AGE_MS = 7 * 24 * 3_600_000;
 const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
-/**
- * Format 2 and 3 kinds. A locator (format 3) is named by the sha of the map
- * segment it describes, so it is live exactly while its segment is reached.
- */
-const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs', 'locs'];
+/** Format 2 kinds. */
+const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs'];
 
 /** Runs fn over items, at most `limit` at a time; the first failure rejects. */
 export async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
@@ -1342,9 +1339,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     }
     return { kinds: kindsOut, billed, billedHeads, logical: logicalLive, at: now, ...(headObjs ? { headSampleLevel: headObjs.level } : {}), ...(heads ? { heads: { measured: heads.all.volumes, of: headVols.length } } : {}) };
   };
-  // Later non-locator kinds shadow earlier ones of the same sha in the bill (sizes below).
-  const nonLocs = kinds.filter((k) => k !== 'locs');
-  const laterOf = new Map<ObjKind, ObjKind[]>(nonLocs.map((k, i) => [k, nonLocs.slice(i + 1)]));
+  // Later kinds shadow earlier ones of the same sha in the bill (sizes below).
+  const laterOf = new Map<ObjKind, ObjKind[]>(kinds.map((k, i) => [k, kinds.slice(i + 1)]));
   const HEAD_KINDS = new Set<ObjKind>(['blocks', 'recipes', 'packs']);
 
   const todo = prefixes.map((_, i) => i).filter((i) => !done.has(i));
@@ -1773,8 +1769,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
             // A listing with few candidates drains rarely: progress, a page at a time.
             if (++counters.listed % 1000 === 0) alive();
-            // A locator shares its segment's sha: billed beside it, not over it.
-            ks.set(sha, kind === 'locs' ? (ks.get(sha) ?? 0) + o.size : o.size);
+            ks.set(sha, o.size);
             if (!candidate(o, sha)) continue;
             if (opts.dryRun) {
               const k = (wouldQuarantine.kinds[kind] ??= { objects: 0, bytes: 0 });
@@ -1816,7 +1811,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           await drain(tpage, handle);
         });
         for (const kind of kinds) {
-          for (const [sha, size] of sizesOf.get(kind) ?? []) sizes.set(sha, kind === 'locs' ? (sizes.get(sha) ?? 0) + size : size);
+          for (const [sha, size] of sizesOf.get(kind) ?? []) sizes.set(sha, size);
         }
         // The catalog must not send a writer to a pack that is gone (a
         // writer that finds one gone also drops its rows).

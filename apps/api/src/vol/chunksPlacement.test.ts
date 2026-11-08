@@ -2,7 +2,7 @@
 // mounts only on a host that reads chunked blocks, and its mounts are told
 // the format and get no write-behind.
 import { describe, expect, test } from 'bun:test';
-import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, volMountPayload, VOL_CHUNK_PACKED_V, VOL_CHUNK_READ_V } from './mounts';
+import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
 
 const vol = (volFormat: number | null, fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat } as any });
@@ -28,14 +28,8 @@ describe('format 2 placement', () => {
     expect(hostChunkV(undefined)).toBe(0);
   });
 
-  test('a format 3 volume among the mounts needs a host that reads and writes packed blocks', () => {
-    const f3 = mountPlacement([vol(2), vol(3)]);
-    expect(f3.minVolChunkV).toBe(VOL_CHUNK_PACKED_V);
-    expect(hostMeetsVol(host(1), f3)).toBe(false);
-    expect(hostMeetsVol(host(2), f3)).toBe(false);
-    expect(hostMeetsVol(host(3), f3)).toBe(true);
-    expect(volHostRefusal(f3)).toContain(`volChunkV ${VOL_CHUNK_PACKED_V}`);
-    expect(volHostRefusal(mountPlacement([vol(2)]))).toBe('no capacity on a host that can mount these volumes');
+  test('a format 2 volume refuses with the plain capacity message', () => {
+    expect(volHostRefusal()).toBe('no capacity on a host that can mount these volumes');
   });
 });
 
@@ -64,8 +58,6 @@ describe('format 2 mount policy', () => {
     expect(p.format).toBeUndefined();
     expect(p.writeBehind).toBe(true);
     expect(p.inlineMeta).toBe(true);
-    // Format 3 already stores whole blocks and reads through locators: unchanged.
-    expect(mountPolicy('org_x', 9, false, 3, false, true).format).toBe(3);
     expect(mountPolicy('org_x', 9, false, 1, false, true).format).toBeUndefined();
   });
 
@@ -92,7 +84,6 @@ describe('format 2 mount policy', () => {
     expect(volMountPayload(base, ref, 9, 'git', 2, undefined, false).policy.format).toBe(2);
     expect(volMountPayload(base, ref, 9, 'drive', 2, undefined, true).policy.format).toBe(2);
     expect(volMountPayload({ ...base, exclusive: true }, ref, 9, 'git', 2, undefined, true).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, 9, 'git', 3, undefined, true).policy.format).toBe(3);
   });
 });
 

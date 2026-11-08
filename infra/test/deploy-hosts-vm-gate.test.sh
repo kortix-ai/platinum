@@ -67,7 +67,11 @@ vm_lost "$pre" "$pre" ""
 # kill). live_vms skips what exiting_pid names: zombies and PF_EXITING tasks.
 grep -E '^ *exiting_pid\(\) \{' "$remote" > "$fixture/exiting_pid.sh"
 [ "$(grep -c . "$fixture/exiting_pid.sh")" -eq 1 ] || { echo 'expected exactly one exiting_pid definition' >&2; exit 1; }
-grep -qE '^ *live_vms\(\) \{ for p in \$\(ch_pids\); do exiting_pid \$p && continue;' "$remote" || { echo 'live_vms does not skip exiting VMMs' >&2; exit 1; }
+grep -qE '^ *live_vms\(\) \{ for p in \$\(ch_pids\); do exiting_pid \$p && continue; young_pid \$p && continue;' "$remote" || { echo 'live_vms does not skip exiting and booting VMMs' >&2; exit 1; }
+# A VMM younger than 120 s is a boot in progress (node-4's stuck failed starts aborted the
+# 2026-11-08 17:35 prod roll at 17 -> 12): young_pid names it; an old process is not young.
+grep -E '^ *young_pid\(\) \{' "$remote" > "$fixture/young_pid.sh"
+[ "$(grep -c . "$fixture/young_pid.sh")" -eq 1 ] || { echo 'expected exactly one young_pid definition' >&2; exit 1; }
 if [ -r /proc/self/stat ]; then
   # shellcheck disable=SC1090
   . "$fixture/exiting_pid.sh"
@@ -83,6 +87,16 @@ open(sys.argv[1], "w").write(str(pid)); time.sleep(5)' "$fixture/zpid" &
   zpid=$(cat "$fixture/zpid")
   for _ in $(seq 50); do [ "$(awk '{print $3}' /proc/$zpid/stat 2>/dev/null)" = Z ] && break; sleep 0.1; done
   exiting_pid "$zpid" || { echo "zombie $zpid not counted as exiting ($(cat /proc/$zpid/stat 2>/dev/null | cut -c1-60))" >&2; exit 1; }
+  # shellcheck disable=SC1090
+  . "$fixture/young_pid.sh"
+  sleep 30 & young=$!
+  young_pid "$young" || { echo "a process started now is not young ($(cut -d' ' -f22 /proc/$young/stat 2>/dev/null))" >&2; exit 1; }
+  kill "$young" 2>/dev/null || true
+  # The oldest process on the machine (systemd on a runner; in a fresh container nothing may be
+  # 120 s old yet, and then there is nothing old to check).
+  oldest=$(ps -eo pid=,etimes= --sort=-etimes | awk 'NR == 1 && $2 >= 120 { print $1 }')
+  if [ -n "$oldest" ] && young_pid "$oldest"; then echo "pid $oldest ($(ps -o etimes= -p "$oldest") s old) counted as young" >&2; exit 1; fi
+  if young_pid 999999999; then echo 'a missing pid counted as young' >&2; exit 1; fi
   # A process that is gone is not exiting either (live_vms then finds no cgroup).
   if exiting_pid 999999999; then echo 'a missing pid counted as exiting' >&2; exit 1; fi
   kill "$zparent" 2>/dev/null || true

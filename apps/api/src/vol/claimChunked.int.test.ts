@@ -126,7 +126,7 @@ function readBlock(s: string): Uint8Array {
   return out;
 }
 
-type Seeded = { vol: string; head: string; expired: string; blocks: Map<string, Uint8Array>; recipes: string[]; packs: string[]; stray: string; seg: string };
+type Seeded = { vol: string; head: string; expired: string; blocks: Map<string, Uint8Array>; recipes: string[]; packs: string[]; stray: string };
 
 /**
  * A format 2 volume whose head reaches one whole block, and an earlier commit
@@ -176,7 +176,6 @@ async function seed(tag: string, opts: { packGone?: boolean } = {}): Promise<See
     shas.forEach((s, i) => m.write(s, 12 + i * 32, 32, 'hex'));
     return new Uint8Array(m);
   };
-  let seg = '';
   const commitFiles = (commit: string, shas: string[], t: string): string => {
     const m = map(shas);
     const mapSha = sha(m);
@@ -189,8 +188,6 @@ async function seed(tag: string, opts: { packGone?: boolean } = {}): Promise<See
     put(`${dir}image.json`, img, old);
     put(`${dir}index.bin`, new Uint8Array(idx), old);
     put(ok('maps', mapSha), m, old);
-    // The expired commit's segment has a format 3 locator, quarantined with the rest.
-    if (t === 'expired') { seg = mapSha; put(tk('locs', mapSha), new TextEncoder().encode('PTVL'), trashed); }
     put(ok('idx', page), new Uint8Array(16), old);
     return sha(img);
   };
@@ -206,7 +203,7 @@ async function seed(tag: string, opts: { packGone?: boolean } = {}): Promise<See
            VALUES (${expired}, ${vol}, ${orgId}, 1, NULL, true, 'fast', 'system', ${expiredImage}, ${sha('x1')}, 1073741824, true, ${new Date(now - 60 * H)}, ${at}),
                   (${head}, ${vol}, ${orgId}, 2, ${expired}, true, 'fast', 'system', ${headImage}, ${sha('x2')}, 1073741824, true, NULL, ${new Date(old + 1000)})`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
-  return { vol, head, expired, blocks, recipes: [bSha, cSha], packs: [p1, p2, p3], stray, seg };
+  return { vol, head, expired, blocks, recipes: [bSha, cSha], packs: [p1, p2, p3], stray };
 }
 
 async function app() {
@@ -224,7 +221,6 @@ const post = (a: any, path: string, body: unknown, method = 'POST') =>
 function restorable(s: Seeded) {
   expect(s.recipes.map((r) => where('recipes', r))).toEqual(['org', 'org']);
   expect(s.packs.map((p) => where('packs', p))).toEqual(['org', 'org', 'org']);
-  expect(where('locs', s.seg)).toBe('org');
   for (const [k, b] of s.blocks) expect(Buffer.compare(Buffer.from(readBlock(k)), Buffer.from(b))).toBe(0);
 }
 
@@ -271,7 +267,6 @@ dbTest('format 2: restoring an expired commit claims its recipes and packs, and 
   expect(where('packs', s.stray)).toBe('trash');
   expect(s.recipes.map((x) => where('recipes', x))).toEqual(['org', 'org']);
   expect(s.packs.map((p) => where('packs', p))).toEqual(['org', 'org', 'org']);
-  expect(where('locs', s.seg)).toBe('org');
   restorable(s);
 }, 60_000);
 

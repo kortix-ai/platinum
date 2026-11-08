@@ -1,4 +1,4 @@
-Platinum patch revision 12. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 13. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 index 1b1cccd..624359f 100644
 --- a/src/connection.js
@@ -716,7 +716,8 @@ index 1b1cccd..624359f 100644
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
 @@ -564,6 +1077,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
-         return fetchArrayTypes()
+-        return fetchArrayTypes()
++        return fetchArrayTypes().catch(noop) // Platinum: no caller holds it; a socket lost under it is reported by closed()
        }
  
 +      if (!warmed && (warmed = true) && startWarm())

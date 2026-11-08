@@ -430,7 +430,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 						continue
 					}
 					for _, t := range todo {
-						raw, err := d.ensureAt(lctx, req.OrgID, m, t.blk, t.sha, req.L2, req.Format, fallback(req.OrgID, t.sha.String()))
+						raw, err := d.ensureImageBlock(lctx, req.OrgID, m, t.sha, req.Format, fallback(req.OrgID, t.sha.String()))
 						if err != nil {
 							failed.Add(1)
 							continue

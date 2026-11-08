@@ -8,8 +8,8 @@
  * the sweep, dedupe and every writer use: a bundle never makes a pack or a
  * block reachable, a host that cannot read one reads the recipes, and a host
  * that finds one stale or damaged drops it for them. So the sweep neither
- * lists nor reads this namespace (sweep.ts lists blocks, maps, idx, recipes,
- * packs and locs), and nothing here can hold back a delete.
+ * lists nor reads this namespace (sweep.ts lists blocks, maps, idx, recipes and
+ * packs), and nothing here can hold back a delete.
  *
  * What they cost is storage: a commit writes one per group it changed and the
  * keys name the group's contents, so every change leaves its group's earlier
