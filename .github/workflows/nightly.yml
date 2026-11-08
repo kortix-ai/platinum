@@ -48,6 +48,7 @@ jobs:
       actions: read
       pull-requests: write
       issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   # Turn on the TOCTOU stress demonstrator that self-skips everywhere else.
   # `-run TestShare` targets the whole adversarial share suite in
