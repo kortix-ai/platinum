@@ -25,13 +25,20 @@
 //
 // Writes that land during a conversion move the head, which the flip refuses
 // (head_moved); the next round converts only the blocks the new head changed,
-// up to MAX_ROUNDS rounds. A volume under constant writes is not a candidate:
-// a mounted volume is refused up front.
+// up to MAX_ROUNDS rounds.
 //
-// Root disks are refused unless allow_root: converting one needs its box
-// stopped, and is a decision of its own. Every new volume, root disks and
-// forks of a format 1 volume included, is made format 2 (vol/service.ts
-// NEW_VOLUME_FORMAT); only volumes made before that are format 1.
+// What holds a volume back is a writer, not a mount row (writers()). A row
+// parked by a stop or archive, or lost with its host, has no device and no
+// format of its own: the next start builds the mount's policy from vol_format
+// as it is then (mounts.ts bootMounts, optionalMounts.ts, nodeReplicas.ts),
+// and a kept generation reopened by it takes that policy (vold reopenLocked).
+// So a volume whose rows are all parked or lost converts and flips while its
+// sandboxes stay down, and nothing about them changes but the format their
+// next start mounts. A start never waits on a conversion: one that attaches
+// a writer before the flip makes the flip refuse (volume_mounted, retried
+// later); one whose read of vol_format raced the flip's commit mounts format
+// 1 on a format 2 volume, which reads and writes correctly (whole blocks, as
+// a fork of a format 1 volume) until its next mount.
 
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -44,6 +51,7 @@ import { refOf, type VolumeRecord } from './commits';
 import { resolveRef, volumeFormat } from './service';
 import type { CommitRef } from './format';
 import { ROOT_MOUNT_PATH } from './rootVolume';
+import { LIVE_MOUNT_STATES } from './volumeMountState';
 
 export const VOL_CONVERT_OP = 'volume.gateway.convert';
 export const VOL_CONVERT_V = 1;
@@ -70,12 +78,20 @@ export type ConvertStarted =
 
 const refuse = (status: ConvertRefusal['status'], code: string, error: string): ConvertStarted => ({ ok: false, refusal: { status, code, error } });
 
-/** Live mounts or node replicas of a volume: a conversion's flip waits for none. */
-async function holders(volumeId: string): Promise<number> {
-  const [r] = await db.execute(sql`
-    SELECT (SELECT count(*) FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL)
-         + (SELECT count(*) FROM volume_node_replicas WHERE volume_id = ${volumeId} AND closed_at IS NULL) AS n
-  `) as Array<{ n: number | string }>;
+/**
+ * A mount row with a writer: attached to a running guest or being attached,
+ * detached or saved (LIVE_MOUNT_STATES). A row parked or lost has no writer;
+ * a read-only one commits nothing.
+ */
+const writer = (m: string) => `(${m}.unmounted_at IS NULL AND NOT ${m}.read_only AND ${m}.state IN (${LIVE_MOUNT_STATES.map((x) => `'${x}'`).join(', ')}))`;
+
+/** SQL counting what holds the flip of volume `vol` (a column) back: writers and open node replicas. */
+export const writersSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})
+    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+
+/** Writers and node replicas of one volume (writersSql). */
+async function writers(volumeId: string): Promise<number> {
+  const [r] = await db.execute(sql`SELECT ${writersSql('v.id')} AS n FROM volumes v WHERE v.id = ${volumeId}`) as Array<{ n: number | string }>;
   return Number(r?.n ?? 0);
 }
 
@@ -103,8 +119,8 @@ export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFing
 
 /**
  * Flip a volume to format 2: one statement, which only takes effect while the
- * volume is still format 1, its head is `commitId` and durable, and nothing
- * holds it. Returns why it did not.
+ * volume is still format 1, its head is `commitId` and durable, and no writer
+ * or node replica holds it (writers()). Returns why it did not.
  */
 export async function flipVolumeFormat(volumeId: string, commitId: string): Promise<'flipped' | 'converted' | 'head_moved' | 'volume_mounted' | 'gone'> {
   // Under the volume's mount lock, exclusive (rootVolume.ts assertSingleWriter,
@@ -112,15 +128,15 @@ export async function flipVolumeFormat(volumeId: string, commitId: string): Prom
   // mount being created is either committed and seen below, or waits for the
   // flip and mounts format 2. Without it a mount whose transaction had not
   // committed was invisible to the NOT EXISTS, and went on reading and
-  // writing the volume as format 1 after the flip.
+  // writing the volume as format 1 after the flip. A start's re-point of a
+  // parked row does not take it: see the header for that race.
   const rows = await db.transaction(async (tx: any) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${volumeId}`}))`);
     return tx.execute(sql`
     UPDATE volumes SET vol_format = 2, updated_at = now()
      WHERE id = ${volumeId} AND deleted_at IS NULL AND COALESCE(vol_format, 1) = 1
        AND head_commit_id = ${commitId} AND durable_seq >= commit_seq
-       AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND m.unmounted_at IS NULL)
-       AND NOT EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = volumes.id AND r.closed_at IS NULL)
+       AND ${writersSql('volumes.id')} = 0
     RETURNING id
   `);
   }) as Array<{ id: string }>;
@@ -168,7 +184,7 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   if (!head) return refuse(409, 'no_head', 'the volume has no head commit');
   if (!head.imageSha || !(Number(head.sizeBytes) > 0)) return refuse(409, 'no_image', 'the head commit has no image');
   if (Number(cur.durable_seq) < Number(cur.commit_seq)) return refuse(409, 'head_not_durable', 'the head commit has blocks that are not in object storage yet; retry shortly');
-  if (!opts.verifyOnly && (await holders(vol.id)) > 0) return refuse(409, 'volume_mounted', 'a mount or node replica holds the volume; stop it first');
+  if (!opts.verifyOnly && (await writers(vol.id)) > 0) return refuse(409, 'volume_mounted', 'a running sandbox mounts the volume read/write (or a node replica holds it); retry once it has stopped');
   const ref: CommitRef = refOf(head);
   // A conversion that finished verified for this very head but was never
   // flipped (the control plane restarted between the host's answer and the
@@ -197,6 +213,24 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   if (!enq.joined) wakeHost(hostId);
   const [c] = await db.execute(sql`SELECT host_id, status, payload FROM host_commands WHERE id = ${enq.id}`) as Array<any>;
   return { ok: true, state: enq.joined || c?.status === 'in_progress' ? 'running' : 'queued', commandId: enq.id, hostId: c?.host_id ?? hostId, commitId: c?.payload?.commit?.commitId ?? head.id };
+}
+
+/**
+ * Stops a volume's conversion before its flip: the open command is ended as
+ * failed (result.aborted), so the host's late answer is ignored (a completion only lands
+ * on an unfinished command), its chunk catalog calls stop being served
+ * (chunks.ts convertingSql) and no verified answer is left to flip on. The
+ * volume stays format 1. A flipped volume is not taken back (see the header).
+ */
+export async function abortConversion(volumeId: string, why = 'aborted by an operator'): Promise<{ cancelled: number; volFormat: number | null }> {
+  const rows = await db.execute(sql`
+    UPDATE host_commands SET status = 'failed', finished_at = now(), error_message = ${`aborted: ${why}`}, result = '{"aborted": true}'::jsonb
+     WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${volumeId} AND status IN ('pending', 'in_progress') AND finished_at IS NULL
+    RETURNING id
+  `) as Array<{ id: string }>;
+  const [v] = await db.execute(sql`SELECT org_id, vol_format FROM volumes WHERE id = ${volumeId}`) as Array<{ org_id: string; vol_format: number | null }>;
+  if (v && rows.length) await audit({ id: volumeId, orgId: v.org_id }, 'error', { aborted: true, commands: rows.map((r) => r.id), why });
+  return { cancelled: rows.length, volFormat: v ? Number(v.vol_format ?? 1) : null };
 }
 
 async function audit(vol: Pick<VolumeRecord, 'id' | 'orgId'>, status: 'ok' | 'error', metadata: Record<string, unknown>): Promise<void> {

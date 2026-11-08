@@ -253,3 +253,76 @@ dbTest('verify-only never flips and runs while the volume is mounted', async () 
   const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
   expect(v.vol_format).toBe(1);
 });
+
+async function mountRow(volId: string, headId: string, state: string, sbxState: string, extra: { readOnly?: boolean } = {}) {
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId }, { state: sbxState });
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, read_only)
+           VALUES (${`vm_cv_${Math.random().toString(36).slice(2, 10)}`}, ${volId}, ${orgId}, ${sbx}, ${hostId}, '/data', 1, ${headId}, ${headId}, ${state}, ${extra.readOnly === true})`;
+}
+
+dbTest('rows parked or lost by stopped or archived sandboxes, and a read-only mount, hold nothing: the volume converts and flips', async () => {
+  const { startConversion, onConvertCommandComplete } = await import('./convert');
+  await capable();
+  const { volId, headId, imageSha } = await makeVolume();
+  await mountRow(volId, headId, 'parked', 'archived');
+  await mountRow(volId, headId, 'parked', 'stopped');
+  await mountRow(volId, headId, 'lost', 'archived');
+  await mountRow(volId, headId, 'mounted', 'running', { readOnly: true });
+  expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'queued' });
+  const [cmd] = await convertCommands(volId);
+  await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(2);
+  // The rows are untouched: each sandbox's next start mounts format 2.
+  const rows = await pg`SELECT state FROM volume_mounts WHERE volume_id = ${volId} AND unmounted_at IS NULL ORDER BY state`;
+  expect(rows.map((r: any) => r.state)).toEqual(['lost', 'mounted', 'parked', 'parked']);
+});
+
+dbTest('a writer that comes back during the conversion (a start, a save still running) holds the flip', async () => {
+  const { startConversion, onConvertCommandComplete } = await import('./convert');
+  for (const state of ['mounted', 'unflushed', 'unmounting', 'pulling']) {
+    await capable();
+    const { volId, headId, imageSha } = await makeVolume();
+    await mountRow(volId, headId, 'parked', 'archived');
+    expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true });
+    await pg`UPDATE volume_mounts SET state = ${state} WHERE volume_id = ${volId}`;
+    const [cmd] = await convertCommands(volId);
+    await pg`UPDATE host_commands SET status = 'done', finished_at = now(), result = ${pg.json(verified(imageSha))} WHERE id = ${cmd.id}`;
+    await onConvertCommandComplete({ id: cmd.id, hostId, payload: cmd.payload }, 'done', verified(imageSha), null);
+    const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+    expect([state, v.vol_format]).toEqual([state, 1]);
+    // Parked again (the sandbox stopped): asking again flips on the answer already given.
+    await pg`UPDATE volume_mounts SET state = 'parked' WHERE volume_id = ${volId}`;
+    expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'flipped' });
+  }
+});
+
+dbTest('an aborted conversion leaves the volume format 1: the late answer is ignored and nothing flips it', async () => {
+  const { startConversion, abortConversion } = await import('./convert');
+  await capable();
+  const { volId, imageSha } = await makeVolume();
+  await startConversion(await volOf(volId));
+  const [cmd] = await convertCommands(volId);
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${cmd.id}`;
+  expect(await abortConversion(volId)).toEqual({ cancelled: 1, volFormat: 1 });
+  // The host answers anyway, verified: the completion lands on nothing.
+  const { Hono } = await import('hono');
+  const { hostsRoute } = await import('../api/hosts');
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId, apiKeyId: 'key_test', orgId: 'org_admin' }); await next(); });
+  app.route('/h', hostsRoute);
+  const res = await app.request(`/h/${hostId}/commands/complete`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandId: cmd.id, status: 'done', result: verified(imageSha) }),
+  });
+  expect(res.status).toBe(200);
+  const [c] = await convertCommands(volId);
+  expect(c.status).toBe('failed');
+  const [v] = await pg`SELECT vol_format FROM volumes WHERE id = ${volId}`;
+  expect(v.vol_format).toBe(1);
+  // Its catalog calls are no longer let in.
+  const { hostConverting } = await import('./chunks');
+  expect(await hostConverting(hostId, volId)).toBe(false);
+  // Aborting again finds nothing in flight.
+  expect(await abortConversion(volId)).toEqual({ cancelled: 0, volFormat: 1 });
+});

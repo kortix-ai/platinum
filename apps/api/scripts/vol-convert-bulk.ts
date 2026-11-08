@@ -4,6 +4,7 @@
 //
 //   bun scripts/vol-convert-bulk.ts --vulcan-org <id|slug> --kortix-org <id|slug>            # plan
 //   bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute --budget-gib-per-hour 200
+//   bun scripts/vol-convert-bulk.ts --abort vol_a,vol_b      # end their conversions before the flip; they stay format 1
 //
 // Flags: --include vulcan_source,kortix_drive,vulcan_fork,kortix_other,other
 //        --max-per-host N  --max-in-flight N  --budget-gib-per-hour N (0 = none)
@@ -11,7 +12,7 @@
 //        --state-file path (progress JSON, rewritten each pass)  --rows N  --json
 import { writeFileSync } from 'node:fs';
 import { loadConfig } from '../src/config';
-import { BULK_CLASS_ORDER, buildPlan, bulkDefaults, gib, listBulkCandidates, renderPlan, runBulkConvert, type BulkClass, type BulkOpts } from '../src/vol/convertBulk';
+import { abortBulk, BULK_CLASS_ORDER, buildPlan, bulkDefaults, gib, listBulkCandidates, renderPlan, runBulkConvert, type BulkClass, type BulkOpts } from '../src/vol/convertBulk';
 
 const argv = process.argv.slice(2);
 const flag = (n: string) => argv.includes(`--${n}`);
@@ -36,6 +37,10 @@ const opts: BulkOpts = bulkDefaults({
 if (opts.maxPerHost < 1 || opts.maxInFlight < 1) throw new Error('--max-per-host and --max-in-flight must be >= 1');
 
 await loadConfig();
+if (val('abort')) {
+  await abortBulk(list('abort'));
+  process.exit(0);
+}
 if (!flag('execute')) {
   const plan = buildPlan(await listBulkCandidates(opts), opts);
   if (flag('json')) console.log(JSON.stringify({ ...plan, eligible: plan.eligible.slice(0, num('rows', 50)) }, null, 2));
