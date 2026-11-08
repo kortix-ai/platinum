@@ -6,7 +6,7 @@
 //   bun scripts/vol-convert-live.ts --org <id>[,<id>]                       # list
 //   bun scripts/vol-convert-live.ts --org <id> --volume <id>[,<id>] --execute
 //
-// Rerunnable: a --volume already flipped (format 2) resumes at its writers'
+// --host <id> runs the conversions on that host. Rerunnable: a --volume already flipped (format 2) resumes at its writers'
 // move and the finish.
 //
 // A candidate is a live format 1 vold data volume whose every holder is a
@@ -21,6 +21,7 @@ const list = (n: string) => (val(n) ?? '').split(',').map((s) => s.trim()).filte
 const orgs = list('org');
 const only = new Set(list('volume'));
 const parallel = Math.max(1, Number(val('parallel') ?? 1));
+const hostId = val('host') ?? null;
 if (!orgs.length) throw new Error('--org is required');
 
 await loadConfig();
@@ -60,7 +61,7 @@ for (const id of only) {
 const results: any[] = [];
 const queue = [...todo];
 await Promise.all(Array.from({ length: Math.min(parallel, queue.length) }, async () => {
-  for (let r = queue.shift(); r; r = queue.shift()) results.push(await convertLive(r.org_id, r.id));
+  for (let r = queue.shift(); r; r = queue.shift()) results.push(await convertLive(r.org_id, r.id, { hostId }));
 }));
 console.log(JSON.stringify(results, null, 2));
 process.exit(results.every((r) => r.result === 'done') ? 0 : 2);
