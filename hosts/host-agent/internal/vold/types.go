@@ -278,10 +278,9 @@ const VolCapability = 16
 // blocks (mounts, the gateway, prewarm). The control plane places format 2
 // volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
 // changed blocks as recipes (Config.Chunks), deduplicated through the chunk
-// catalog. 3: format 3 (packed blocks, volimg/locator.go): a format 3 mount
-// reads its blocks through the segment locators, a pack range at a time, and
-// commits its changed blocks whole into packs, with a locator per changed
-// segment.
+// catalog. 3 is the highest step any host has reported: its meaning (a format
+// that is gone) is retired, and the number stays so the ladder never steps
+// back during a host roll.
 const VolChunkV = 3
 
 // VolRecipeSpansV is the heartbeat's volRecipeSpansV: 1 once the host reads
@@ -1011,9 +1010,6 @@ type ChunkedReq struct {
 	Files []FileExtents
 	// Known looks up a chunk an earlier try of this commit stored.
 	Known func(Sha) (ChunkRef, bool)
-	// Whole (format 3): each block is stored whole, one chunk, packed in
-	// block order; Files is not needed.
-	Whole bool
 	// DenseRecipes (Policy.DenseRecipes): the write may produce recipes above
 	// 4096 spans. False: it plans within that bound.
 	DenseRecipes bool
@@ -1058,8 +1054,6 @@ type ChunkedResult struct {
 	// catalog wall time per lane and the summed reports.
 	PlanBlockedMs, PlanDrainMs          int64
 	ClaimsMs, RegMs, PollsMs, ReportsMs int64
-	// Placed (Whole): each block stored as one whole-block chunk, by block.
-	Placed map[int64]ChunkRef
 	// Seeded (Seed): each checked recipe, encoded, by block.
 	Seeded map[int64][]byte
 	// Prepared: the blocks stored from ChunkedReq.Prepared.

@@ -212,10 +212,9 @@ func (d *Daemon) behindFilesPath(key string) string {
 
 // behindEligible reports whether a format 2 commit of this mount may be
 // acknowledged before its chunk write: the policy's fast ack (the operator
-// flag and the L2), a host that can write chunks, and a format 2 mount
-// (format 3 stores whole blocks into packs with locators).
-func (m *Mount) behindEligible(p Policy, chunked, packed bool) bool {
-	return chunked && !packed && p.FastAck && p.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
+// flag and the L2) and a host that can write chunks.
+func (m *Mount) behindEligible(p Policy, chunked bool) bool {
+	return chunked && p.FastAck && p.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
 }
 
 // behindBounds are the bounds on a mount's and the host's unsaved bytes:

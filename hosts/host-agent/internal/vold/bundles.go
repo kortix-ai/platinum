@@ -25,6 +25,20 @@ type RecipeBundler interface {
 	PutRecipeBundles(ctx context.Context, org string, n int, at func(i int) [32]byte, changed []int64) (int, error)
 }
 
+// readImageBlock reads p at off within block sha of base through L1, naming
+// base's blocks to the store first (hintBase).
+func (d *Daemon) readImageBlock(ctx context.Context, org string, base *ImageMap, sha Sha, p []byte, off int64, useL2 bool, format int) (bool, error) {
+	d.hintBase(org, base, format)
+	return d.readBlock(ctx, org, sha, p, off, useL2)
+}
+
+// ensureImageBlock makes block sha of base present in L1, naming base's
+// blocks to the store first. raw is set when this call fetched it.
+func (d *Daemon) ensureImageBlock(ctx context.Context, org string, base *ImageMap, sha Sha, format int, fallback func(context.Context) ([]byte, error)) ([]byte, error) {
+	d.hintBase(org, base, format)
+	return d.l1.Ensure(ctx, org, sha.String(), fallback)
+}
+
 // hintBase names base's blocks to the store, once per image and hint
 // generation, before a read of a format 2 block of it: the store takes the
 // recipes of a group from its bundle.

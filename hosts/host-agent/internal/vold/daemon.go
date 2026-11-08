@@ -47,11 +47,7 @@ type Config struct {
 	Index            IndexBuilder
 	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
 	// such a mount commits whole blocks, which its volume reads as well.
-	Chunks ChunkWriter
-	// Packs reads and writes format 3 locators and reads blocks out of
-	// packs (packed.go). Without it a format 3 mount reads its blocks
-	// through their recipes and writes no locators.
-	Packs       PackStore
+	Chunks      ChunkWriter
 	Journal     JournalReplayer
 	Backend     string // "ublk"
 	Parallelism int
@@ -108,10 +104,8 @@ type HoldReq struct {
 	Since time.Time
 	// Need is the most the commit's earlier tries held.
 	Need int64
-	// Blocks are the dirty blocks a format 2 or 3 commit will chunk.
+	// Blocks are the dirty blocks a format 2 commit will chunk.
 	Blocks int
-	// Whole: they are stored whole (format 3), one chunk each.
-	Whole bool
 }
 
 // startMountDevice brings up a mount's block device (Mount.startDevice); a
@@ -203,7 +197,6 @@ type Daemon struct {
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
 	raSem   chan struct{}
-	packs   packState // format 3 reads (packed.go)
 	l2      *l2Tier
 	s3Queue chan fastAckPut
 
@@ -703,9 +696,6 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	m.startLoop()
 	if serr != nil && traceable(spec) {
 		m.startBootTrace()
-	}
-	if d.packed(spec.Policy.Format) {
-		go d.warmLocators(m.org(), m.ls.Load().base)
 	}
 	// Only a new mount's start is warmed: a reopened or recovered mount's
 	// reads are already warm, in its L1 and the recipe cache.
@@ -1231,27 +1221,6 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 				}
 				return b, err
 			})
-			return err
-		})
-	}()
-}
-
-// prefetchAt is prefetch for block blk of base of a format 3 mount: through
-// its pack, and the rest of the pack with it (packAhead).
-func (d *Daemon) prefetchAt(org string, base *ImageMap, blk int64, sha Sha) {
-	h := sha.String()
-	if d.l1.Has(org, h) || !d.l1.admits() {
-		return
-	}
-	select {
-	case d.raSem <- struct{}{}:
-	default:
-		return
-	}
-	go func() {
-		defer func() { <-d.raSem }()
-		_ = safely(func() error {
-			_, err := d.l1.Ensure(d.ctx, org, h, d.fetchAt(org, base, blk, sha, false))
 			return err
 		})
 	}()
