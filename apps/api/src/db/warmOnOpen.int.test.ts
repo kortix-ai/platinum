@@ -154,13 +154,13 @@ run('the warm-up carries the TCP window primer: a padded SET the server accepts,
       await writerTx(sql, `pad${pad}`);              // the client learns what to warm
       const before = await pid(sql);
       await Bun.sleep(1500);                           // idle_timeout recycles the connection
-      let bytes = 0;
-      onClientBytes = (chunk) => { bytes += chunk.length; };
+      const chunks: Uint8Array[] = [];
+      onClientBytes = (chunk) => { chunks.push(chunk); };
       let after = 0;
       try { after = await pid(sql); } finally { onClientBytes = null; }
       expect(after).not.toBe(before);
       await writerTx(sql, `pad${pad}-after`);        // and the warmed connection still serves a transaction
-      return { bytes, warm: warms.at(-1)! };
+      return { wire: Buffer.concat(chunks).toString('utf8'), warm: warms.at(-1)! };
     } finally {
       await sql.end({ timeout: 2 });
     }
@@ -172,8 +172,12 @@ run('the warm-up carries the TCP window primer: a padded SET the server accepts,
   expect(on.warm).toMatchObject({ pad: 64 * 1024 + 5, failed: 0 });
   expect(on.warm.ok).toBe(on.warm.sent);
   expect(on.warm.sent).toBeGreaterThan(0);
-  // The primer went upstream on the new socket, before its first query.
-  expect(on.bytes - off.bytes).toBeGreaterThanOrEqual(64 * 1024);
+  // Inspect the actual SET sent before the first query. Total traffic also
+  // includes generated statement names, whose lengths differ between clients;
+  // subtracting those totals intermittently undercounts a complete primer.
+  const primer = ' /*' + 'x'.repeat(64 * 1024) + '*/';
+  expect(off.wire).not.toContain(primer);
+  expect(on.wire).toContain('SET lock_timeout = 5' + primer + '\0');
 });
 
 run('a recycled connection runs a rare transaction at warm speed, not ~2 round trips per statement', async () => {
