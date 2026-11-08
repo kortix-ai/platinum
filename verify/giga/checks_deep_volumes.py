@@ -818,6 +818,46 @@ def _persists(ctx, v, tpl):
     raise_bad(bad)
 
 
+@check("volume.deep.large_save_many_paths_reads_back", "volume", cost="heavy")
+def large_save_many_paths(ctx):
+    """A mount saves thousands of changed paths and tens of MiB of new data, twice. Each commit
+    lands, and the volume then reads back byte for byte from another sandbox and the files API."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("largesave")
+            _large_save(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+def _large_save(ctx, v):
+    bad = []
+    a, _ = ctx.create(volumes={"/data": {"volume": v}})
+    ma = mount_of(ctx, a, "/data")
+    wait_mounted(ctx, a, ma["id"])
+    want1 = ctx.exec(a, "cd /data && mkdir -p t && i=0; while [ $i -lt 4000 ]; do echo v1-$i > t/f$i; i=$((i+1)); done; "
+                        "head -c 64M /dev/urandom > big.bin && sha256sum big.bin | cut -d' ' -f1", timeout_ms=240000)[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    want2 = ctx.exec(a, "cd /data && i=0; while [ $i -lt 3000 ]; do echo v2-$i > t/f$i; i=$((i+1)); done; "
+                        "head -c 64M /dev/urandom > big2.bin && sha256sum big2.bin | cut -d' ' -f1", timeout_ms=240000)[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    for path, want in (("/big.bin", want1), ("/big2.bin", want2)):
+        if sha(get(ctx, v, path)[1]) != want:
+            bad.append(f"the files API has other bytes for {path} after the save")
+    for path, want in (("/t/f17", b"v2-17\n"), ("/t/f3500", b"v1-3500\n")):
+        got = get(ctx, v, path)[1]
+        if got != want:
+            bad.append(f"{path} reads {got[:20]!r}, wanted {want!r}")
+    b, _ = ctx.create(volumes={"/data": {"volume": v}})
+    mb = mount_of(ctx, b, "/data")
+    wait_mounted(ctx, b, mb["id"])
+    out = ctx.exec(b, "ls /data/t | wc -l; cat /data/t/f2999; sha256sum /data/big2.bin | cut -d' ' -f1", timeout_ms=120000)[0].split()
+    if out != ["4000", "v2-2999", want2]:
+        bad.append(f"a second sandbox sees {out!r}")
+    raise_bad(bad)
+
+
 @check("volume.deep.two_writers_merge", "volume", cost="heavy")
 def two_writers(ctx):
     """Two read/write mounts: different files from each both survive the two commits (each sees
