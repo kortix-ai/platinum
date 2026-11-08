@@ -2570,7 +2570,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const orgId = body.data.org_id ?? auth?.orgId;
     if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
-    const { resolveVolume, resolveRef } = await import('../vol/service');
+    const { resolveVolume, resolveRef, VOL_FORMAT_CHUNKED } = await import('../vol/service');
     const { refOf } = await import('../vol/commits');
     const vol = await resolveVolume(orgId, body.data.volume);
     if (!vol) return c.json({ error: 'volume not found', code: 'not_found' }, 404);
@@ -2578,7 +2578,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!commit) return c.json({ error: 'ref not found', code: 'not_found' }, 404);
     const pw = await import('../vol/prewarm');
     if (!(await pw.hostTakesPrewarm(body.data.host_id))) return c.json({ error: 'the host does not run volume.prewarm (heartbeat volPrewarmV)', code: 'conflict' }, 409);
-    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit), format: Number(vol.volFormat ?? 1) },
+    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit), format: VOL_FORMAT_CHUNKED },
       { force: true, drop: body.data.drop, maxBytes: body.data.max_bytes });
     if (!id) return c.json({ error: 'could not queue volume.prewarm', code: 'unavailable' }, 503);
     await auditRaw({

@@ -922,14 +922,14 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
 /**
  * The org a host may use the chunk catalog for: the volume's, when the host
  * mounts it, holds a node replica of it or is its gateway (the hosts that
- * commit it). Only format 2 volumes write chunks.
+ * commit it).
  */
 async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId: string } | HostReply> {
   // The mount read goes out with the volume's (one round trip, not two): a
   // committing mount's host is the usual caller, and the gateway's answer
   // just does not use it.
   const [[vol], [m]] = await Promise.all([
-    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
     // A mount closed within the grace still counts (chunks.ts CLOSED_MOUNT_CATALOG_GRACE_MIN):
     // its host may still be storing the chunks of the save it acked last.
     db.select({ id: volumeMounts.id, open: sql<boolean>`${volumeMounts.unmountedAt} IS NULL` }).from(volumeMounts)
@@ -948,12 +948,9 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   if (vol.gw !== hostId) {
     if (!mounts && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
   }
-  if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
   return { orgId: vol.orgId };
 }
-
-const formatOne: HostReply = { status: 409, body: { error: 'the volume stores whole blocks (format 1)', code: 'conflict' } };
 
 /**
  * The org of a volume a host has asked the catalog about: a volume's org never
@@ -970,10 +967,9 @@ function rememberVolumeOrg(volumeId: string, orgId: string): void {
 }
 
 /** The answer for a host the catalog refused: what chunkAuthority would have said. */
-function chunkRefusal(why: 'missing' | 'denied' | 'format'): HostReply {
+function chunkRefusal(why: 'missing' | 'denied'): HostReply {
   if (why === 'missing') return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
-  if (why === 'denied') return deny('this host neither mounts that volume nor is its gateway');
-  return formatOne;
+  return deny('this host neither mounts that volume nor is its gateway');
 }
 
 /**
@@ -989,7 +985,7 @@ async function servedCall(hostId: string, volumeId: string, busy: boolean, call:
   try { return await call(orgId); } catch (e) {
     if (!(e instanceof ChunkRefused)) throw e;
     if (e.why === 'stale') { volumeOrgs.delete(volumeId); return null; }
-    return chunkRefusal(e.why);
+    return chunkRefusal(e.why as 'missing' | 'denied');
   }
 }
 

@@ -26,6 +26,7 @@ import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts } from '../db/schema';
 import { cfgBool, cfgNumber, K, volPrewarmEnabled } from '../config';
+import { VOL_FORMAT_CHUNKED } from './service';
 import type { CommitRef } from './format';
 
 type Tx = any;
@@ -101,12 +102,12 @@ export async function prewarmVolumeOnHost(t: PrewarmTarget, opts: { force?: bool
  * volume's image there while the box boots. Root disks are left out (a boot
  * reads a sliver of them; the cache is better spent elsewhere).
  */
-export async function prewarmForPlacement(hostId: string, orgId: string, mounts: Array<{ vol: { id: string; volFormat?: number | null }; commit: CommitRef; mountPath: string }>): Promise<void> {
+export async function prewarmForPlacement(hostId: string, orgId: string, mounts: Array<{ vol: { id: string }; commit: CommitRef; mountPath: string }>): Promise<void> {
   if (!mounts.length || !volPrewarmEnabled(orgId)) return;
   const seen = new Set<string>();
   for (const m of mounts) {
     if (m.mountPath === '/' || seen.has(m.commit.imageSha)) continue;
     seen.add(m.commit.imageSha);
-    await prewarmVolumeOnHost({ hostId, orgId, volumeId: m.vol.id, commit: m.commit, format: Number(m.vol.volFormat ?? 1) });
+    await prewarmVolumeOnHost({ hostId, orgId, volumeId: m.vol.id, commit: m.commit, format: VOL_FORMAT_CHUNKED });
   }
 }

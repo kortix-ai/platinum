@@ -220,9 +220,9 @@ export async function withinBudget<T>(upload: string, fallback: T, run: (tx: any
  * is not served.
  */
 export type ChunkServes = { hostId: string; volumeId: string };
-/** Why a host may not ask: the volume is gone, it neither mounts nor gateways it, it is format 1, or its org is not the one the caller expected. */
+/** Why a host may not ask: the volume is gone, it neither mounts nor gateways it, or its org is not the one the caller expected. */
 export class ChunkRefused extends Error {
-  constructor(readonly why: 'missing' | 'denied' | 'format' | 'stale') { super(`chunk catalog refused: ${why}`); }
+  constructor(readonly why: 'missing' | 'denied' | 'stale') { super(`chunk catalog refused: ${why}`); }
 }
 
 /**
@@ -263,26 +263,24 @@ const holdsSql = (s: ChunkServes) => dsql`(v.gateway_host_id = ${s.hostId}
 
 const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (
   SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId}
-     AND CASE WHEN COALESCE(v.vol_format, 1) >= 2 AND ${holdsSql(s)} THEN true ELSE ${convertingSql(s)} END)`;
+     AND (${holdsSql(s)} OR ${convertingSql(s)}))`;
 
 /** What judgeServed decides from: the volume row, if any, and how this host stands to it. */
 const standingSql = (s: ChunkServes) => dsql`SELECT v.org_id AS org,
-  (CASE WHEN COALESCE(v.vol_format, 1) >= 2 THEN COALESCE(v.vol_format, 1) WHEN ${convertingSql(s)} THEN 2 ELSE 1 END)::int AS format,
   CASE WHEN ${holdsSql(s)} THEN true ELSE ${convertingSql(s)} END AS served
   FROM volumes v WHERE v.id = ${s.volumeId}`;
 
 /** Throws ChunkRefused unless the standing row says this host may ask of this org's volume. */
-function judgeServed(orgId: string, rows: Array<{ org: string; format: number; served: boolean }>): void {
+function judgeServed(orgId: string, rows: Array<{ org: string; served: boolean }>): void {
   const r = rows[0];
   if (!r) throw new ChunkRefused('missing');
   if (!r.served) throw new ChunkRefused('denied');
-  if (r.format < 2) throw new ChunkRefused('format');
   if (r.org !== orgId) throw new ChunkRefused('stale');
 }
 
 /** The check on its own, for a call that has no statement of its own to carry it. */
 async function assertServed(orgId: string, s: ChunkServes): Promise<void> {
-  judgeServed(orgId, await db.execute(standingSql(s)) as unknown as Array<{ org: string; format: number; served: boolean }>);
+  judgeServed(orgId, await db.execute(standingSql(s)) as unknown as Array<{ org: string; served: boolean }>);
 }
 
 export const ChunkClaimBody = z.object({
