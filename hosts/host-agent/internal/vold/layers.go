@@ -51,6 +51,12 @@ type epoch struct {
 	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
+	// firstWriteNoise: the look found only thaw noise, so state.json holds
+	// no first write for this epoch; the next write that counts records one.
+	firstWriteNoise atomic.Bool
+	// ageUnknown: recovered with no record of its first write: its age is
+	// the last commit's, the most it could be (see rpoCheck).
+	ageUnknown atomic.Bool
 	// journal: what earlier tries to commit the epoch stored (format 2), so
 	// a try that fails part way leaves the next less to upload, in this
 	// process or after a restart (chunkjournal.go). Set by the first try,

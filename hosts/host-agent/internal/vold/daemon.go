@@ -901,6 +901,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		BaseCommitID: spec.Commit.CommitID, BaseRef: spec.Commit, NextEpoch: 1, DevID: -1, BootID: d.bootID,
 		LocalWrites: spec.ReadOnly && spec.View, Drive: !spec.ReadOnly && spec.Drive && !spec.Root,
 	}
+	m.rpoOn.Store(spec.Policy.recordsFirstWrite())
 	policyApplied(spec.Policy)
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID
@@ -958,6 +959,8 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	if err := json.Unmarshal(b, &m.st); err != nil {
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
+	m.loadedAt.Store(time.Now().UnixNano())
+	m.rpoOn.Store(m.st.Policy.recordsFirstWrite())
 	base, err := d.loadBase(dir, m.st)
 	if err != nil {
 		return nil, err
@@ -976,6 +979,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		e.firstWrite.Store(r.FirstWrite)
 		switch r.State {
 		case epActive:
+			e.ageUnknown.Store(r.FirstWrite == 0)
 			if ls.active != nil { // two actives: the older one is frozen
 				ls.active.commitID = NewID("vc")
 				frozen = append(frozen, ls.active)

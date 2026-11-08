@@ -211,6 +211,12 @@ func (p Policy) rpoTargetWith(def int64) int64 {
 	return max(def, 0)
 }
 
+// recordsFirstWrite reports whether a mount of this policy keeps its epochs'
+// first writes in state.json as they happen.
+func (p Policy) recordsFirstWrite() bool {
+	return p.rpoTarget() > 0 || p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave
+}
+
 // Flush durability levels (Policy.Durability).
 const (
 	DurabilityCommit = "commit"

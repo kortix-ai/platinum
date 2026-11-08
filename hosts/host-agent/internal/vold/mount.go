@@ -41,8 +41,10 @@ type epochRec struct {
 	// kernel replays its journal at the next mount), rather than replay it
 	// into the base under the running guest.
 	LiveCrash bool `json:"liveCrash,omitempty"`
-	// FirstWrite (unix ns) is the epoch's first write, recorded when it is
-	// frozen: the age of the oldest unsaved write survives a restart.
+	// FirstWrite (unix ns) is the epoch's first write, recorded as it
+	// happens and when the epoch is frozen: the age of the oldest unsaved
+	// write survives a restart. An active epoch holding only thaw noise has
+	// none (noteWrite, unsavedSince).
 	FirstWrite int64 `json:"firstWrite,omitempty"`
 }
 
@@ -397,7 +399,10 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
-	bpMu  sync.Mutex  // guards bpNext
+	// loadedAt (unix ns): when this process recovered the mount (0: created
+	// here), the floor of an epoch of unknown age (rpoCheck).
+	loadedAt atomic.Int64
+	bpMu     sync.Mutex // guards bpNext
 	// bpRate is the write rate backpressure allows, bytes/s (0: none);
 	// bpNext is when the next throttled byte may go (unix nanos, the token
 	// bucket's clock).
