@@ -2172,6 +2172,25 @@ export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: str
   return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true) };
 }
 
+/** All-held START rows carry no boot devices. Their ordinary guarded writes may
+ * share the final fenced command statement, never an earlier admission read. */
+export type HeldStartRepoints = {
+  sandboxId: string; hostId: string; at: Date;
+  rows: Array<{ id: string; state: string; resetRetry: boolean }>;
+};
+export function heldStartRepointSQL(plan: HeldStartRepoints, gate: SQL = sql`TRUE`): SQL {
+  return sql`UPDATE ${volumeMounts} m
+    SET state = CASE WHEN p.reset_retry THEN 'pending' ELSE m.state END,
+        host_id = ${plan.hostId},
+        retry_at = CASE WHEN p.reset_retry THEN ${plan.at.toISOString()}::timestamptz ELSE m.retry_at END,
+        updated_at = ${plan.at.toISOString()}::timestamptz
+    FROM jsonb_to_recordset(${JSON.stringify(plan.rows.map((r) => ({ id: r.id, state: r.state, reset_retry: r.resetRetry })))}::jsonb)
+      AS p(id text, state text, reset_retry boolean)
+    WHERE m.id = p.id AND m.sandbox_id = ${plan.sandboxId}
+      AND m.state = p.state AND m.unmounted_at IS NULL AND ${gate}
+    RETURNING m.id`;
+}
+
 /** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
 export const VOL_V_RESTORE_MOUNTS = 4;
 
@@ -2183,7 +2202,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext, deferHeldStart?: (plan: HeldStartRepoints) => void): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   if (!boot) {
     // One narrow read: the overwhelming majority of sandboxes have no
     // mounts, and for them this is the only query (an index probe).
@@ -2208,6 +2227,12 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   const { rows, volV, modes, sbx: sbxRow, subimages } = startContext?.data ?? createSnapshot?.data ?? await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
+  if (deferHeldStart && startContext && op === 'sandbox.start' && volV >= VOL_V_INLINE_META && rows.every(isHeld)) {
+    const writes = rows.filter((r) => (r.state !== 'pending' && r.state !== 'failed') || r.hostId !== hostId)
+      .map((r) => ({ id: r.id, state: r.state, resetRetry: r.state !== 'pending' && r.state !== 'failed' }));
+    if (writes.length) deferHeldStart({ sandboxId, hostId, at: new Date(), rows: writes });
+    return { volMounts: [], hasRw };
+  }
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
   // re-pointed here, the rows would wait for a boot that never opens them.
   if (op === 'sandbox.restore' && volV < VOL_V_RESTORE_MOUNTS) return { volMounts: null, hasRw };

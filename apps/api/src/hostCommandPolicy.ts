@@ -1248,23 +1248,33 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   // Early resident preparation may only READ. A concurrently attached volume
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
-  const row = commandRow(args, undefined, opts.readOnlyStart, opts.mountedStart);
+  let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
+  const row = commandRow(args, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; });
   row.catch(() => {});
   const ready = async () => (await row) ?? (await commandRow(args));
   return {
-    insert: async () => insertCommand(args, (await ready())!),
+    insert: async () => {
+      const command = (await ready())!;
+      // Ordinary prepared insert retains the pre-enqueue repoint contract.
+      if (heldStart) await db.execute((await import('./vol/mounts')).heldStartRepointSQL(heldStart));
+      return insertCommand(args, command);
+    },
     insertStartIfClaim: async (claimWhere: SQL): Promise<boolean> => {
       if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
       const command = (await ready())!;
       // The final claim and its command are ONE autocommitted statement. A
       // stale token or tombstone produces no command; an INSERT failure also
       // rolls back the claim refresh. No retry and no wake before durability.
+      const heldWrite = heldStart
+        ? (await import('./vol/mounts')).heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`)
+        : null;
       const rows = await db.execute(sql`
         WITH claimed AS (
           UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
            WHERE id = ${args.sandboxId} AND ${claimWhere}
           RETURNING id
         )
+        ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
         INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
                ${JSON.stringify(command.payload)}::jsonb, ${command.status},
@@ -1283,8 +1293,8 @@ type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: st
 
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
-async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean): Promise<CommandRow | null>;
-async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false): Promise<CommandRow | null> {
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1350,7 +1360,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined, startContextP ? await startContextP : undefined));
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined, startContextP ? await startContextP : undefined, deferHeldStart));
     // A create or start carries its mounted reports in its completion
     // (applied before its waiters wake: api/hosts.ts), one host round trip
     // fewer than each report sent first. An older host ignores the flag.
