@@ -1,6 +1,6 @@
-Platinum patch revision 11. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 12. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccd..938bcc0 100644
+index 1b1cccd..624359f 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -75,6 +75,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -156,11 +156,62 @@ index 1b1cccd..938bcc0 100644
    function describe(q) {
      return Buffer.concat([
        Parse(q.statement.string, q.parameters, q.statement.types, q.statement.name),
-@@ -241,6 +331,182 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
-       : { string, types, name: q.prepare ? statementId + statementCount++ : '' }
+@@ -235,12 +325,231 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     q.onlyDescribe && (delete statements[q.signature])
+     q.parameters = q.parameters || parameters
+     q.prepared = q.prepare && q.signature in statements
+-    q.describeFirst = q.onlyDescribe || (parameters.length && !q.prepared)
++    // Platinum: parameter types this process already described (described()).
++    const known = !q.prepared && q.prepare && parameters.length && !q.onlyDescribe && !q.cursorFn && !q.options.simple
++      && knownTypes(q.signature, parameters.length)
++    known && (q.knownTypes = true)
++    q.describeFirst = q.onlyDescribe || (parameters.length && !q.prepared && !q.knownTypes)
+     q.statement = q.prepared
+       ? statements[q.signature]
+-      : { string, types, name: q.prepare ? statementId + statementCount++ : '' }
++      : { string, types: q.knownTypes ? known.slice() : types, name: q.prepare ? statementId + statementCount++ : '' }
  
      typeof options.debug === 'function' && options.debug(id, string, parameters, types)
 +    q.prepare && types.length && options.warm && !q.onlyDescribe && !q.options.simple && remember(q.signature, string, types, q.inTx === true, q.pinned)
++  }
++
++  // Platinum: described types. A parameterized statement a connection has not
++  // prepared is sent Parse + Describe and nothing else; its Bind + Execute wait
++  // for the parameter types to come back, and every statement pipelined behind
++  // it waits too. That is a full round trip per cold statement, and on short
++  // lived pool connections a statement used a few times a minute is cold on
++  // most of them: prod 2026-11-07, a create with a volume mount ran ~20
++  // statements one round trip apart in its transaction.
++  //
++  // The types the server describes depend only on the statement's text and the
++  // types the driver inferred, which together are its signature, so the first
++  // describe in this process answers for every connection. A connection that
++  // meets the statement cold again sends Parse with those types, Describe,
++  // Bind and Execute in one write, as it already does for a statement without
++  // parameters: the same messages the describe path sends, with the Bind
++  // serialized from the same types, without waiting in between. A value the
++  // types cannot take fails in execute() before anything is written, as for a
++  // prepared statement. An error on a statement sent this way forgets its
++  // types (a migration may have changed them), so its next run describes
++  // again. At most 4096 statements, least recently used out first, and none
++  // past warm-on-open's size limits.
++  function described(signature, types) {
++    const map = options.shared.described
++    if (!map || !types.length || types.length > 256 || signature.length > 16384 || types.some(t => !t))
++      return
++    map.delete(signature)
++    map.set(signature, types.slice())
++    map.size > 4096 && map.delete(map.keys().next().value)
++  }
++
++  function knownTypes(signature, length) {
++    const map = options.shared.described
++    const types = map && map.get(signature)
++    if (!types || types.length !== length)
++      return null
++    map.delete(signature) // a hit is the most recently used
++    map.set(signature, types)
++    return types
 +  }
 +
 +  // Platinum: warm on open. A connection prepares a statement the first time
@@ -339,7 +390,7 @@ index 1b1cccd..938bcc0 100644
    }
  
    function write(x, fn) {
-@@ -252,9 +518,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +561,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -365,7 +416,7 @@ index 1b1cccd..938bcc0 100644
      return x
    }
  
-@@ -286,9 +568,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,9 +611,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -384,7 +435,7 @@ index 1b1cccd..938bcc0 100644
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -299,6 +589,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -299,6 +632,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function data(x) {
@@ -392,7 +443,7 @@ index 1b1cccd..938bcc0 100644
      if (incomings) {
        incomings.push(x)
        remaining -= x.length
-@@ -320,6 +611,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -320,6 +654,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          break
        }
  
@@ -400,7 +451,7 @@ index 1b1cccd..938bcc0 100644
        try {
          handle(incoming.subarray(0, length + 1))
        } catch (e) {
-@@ -330,6 +622,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -330,6 +665,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -445,7 +496,7 @@ index 1b1cccd..938bcc0 100644
    }
  
    async function connect() {
-@@ -365,9 +695,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -365,9 +738,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -457,7 +508,7 @@ index 1b1cccd..938bcc0 100644
        lifeTimer.start()
        socket.on('data', data)
        keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
-@@ -378,7 +710,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -378,7 +753,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      }
    }
  
@@ -478,7 +529,7 @@ index 1b1cccd..938bcc0 100644
      if (connection.queue === queues.connecting && options.host[retries + 1])
        return
  
-@@ -425,6 +770,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +813,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -487,7 +538,7 @@ index 1b1cccd..938bcc0 100644
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +780,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +823,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -593,7 +644,7 @@ index 1b1cccd..938bcc0 100644
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +888,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +931,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -608,7 +659,7 @@ index 1b1cccd..938bcc0 100644
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +902,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +945,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -619,7 +670,7 @@ index 1b1cccd..938bcc0 100644
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +980,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +1023,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -648,7 +699,7 @@ index 1b1cccd..938bcc0 100644
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -549,8 +1012,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,8 +1055,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -664,7 +715,7 @@ index 1b1cccd..938bcc0 100644
      if (initial) {
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
-@@ -564,6 +1034,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -564,6 +1077,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -674,7 +725,7 @@ index 1b1cccd..938bcc0 100644
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -576,6 +1049,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -576,6 +1092,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (query)
        return // Consider opening if able and sent.length < 50
  
@@ -690,7 +741,7 @@ index 1b1cccd..938bcc0 100644
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
          ? ending
-@@ -605,6 +1087,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -605,6 +1130,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
        return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
  
@@ -702,7 +753,15 @@ index 1b1cccd..938bcc0 100644
      if (query.options.simple)
        return BindComplete()
  
-@@ -763,6 +1250,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -630,6 +1160,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       !query.statement.types[i] && (query.statement.types[i] = x.readUInt32BE(7 + i * 4))
+ 
+     query.prepare && (statements[query.signature] = query.statement)
++    query.prepare && !query.knownTypes && described(query.signature, query.statement.types)
+     query.describeFirst && !query.onlyDescribe && (write(prepared(query)), query.describeFirst = false)
+   }
+ 
+@@ -763,6 +1294,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function BackendKeyData(x) {
      backend.pid = x.readUInt32BE(5)
      backend.secret = x.readUInt32BE(9)
@@ -710,7 +769,7 @@ index 1b1cccd..938bcc0 100644
    }
  
    async function fetchArrayTypes() {
-@@ -810,11 +1298,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1342,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -720,6 +779,8 @@ index 1b1cccd..938bcc0 100644
      if (query) {
 -      (query.cursorFn || query.describeFirst) && write(Sync)
 -      errorResponse = Errors.postgres(parseError(x))
++      // A statement sent with remembered types describes afresh next time.
++      query.knownTypes && options.shared.described && options.shared.described.delete(query.signature)
 +      // In a group the group's Sync ends the error (see inGroup).
 +      query.grouped || (query.cursorFn || query.describeFirst) && write(Sync)
 +      errorResponse = Errors.postgres(e)
@@ -733,7 +794,7 @@ index 1b1cccd..938bcc0 100644
      }
    }
  
-@@ -855,6 +1351,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1397,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -754,7 +815,7 @@ index 1b1cccd..938bcc0 100644
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1373,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1419,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -767,7 +828,7 @@ index 1b1cccd..938bcc0 100644
          final = callback
          stream = null
        }
-@@ -921,7 +1433,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1479,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
@@ -777,7 +838,7 @@ index 1b1cccd..938bcc0 100644
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3d..74d6584 100644
+index c7fba3d..5e2abe2 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -107,9 +107,14 @@ function Postgres(a, b) {
@@ -951,19 +1012,35 @@ index c7fba3d..74d6584 100644
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -299,7 +399,7 @@ function Postgres(a, b) {
+@@ -299,9 +399,19 @@ function Postgres(a, b) {
      function onexecute(c) {
        connection = c
        move(c, reserved)
 -      c.reserved = () => queries.length
-+      c.reserved = ownReserved = () => queries.length
-         ? c.execute(queries.shift())
-         : move(c, reserved)
+-        ? c.execute(queries.shift())
+-        : move(c, reserved)
++      // Platinum: statements queued behind one that could not be pipelined (a
++      // describe round trip) all go out on its ReadyForQuery, in order, up to
++      // the next one that cannot; stock sent one per ReadyForQuery, so a single
++      // cold statement early in a transaction cost every statement behind it a
++      // round trip of its own (prod 2026-11-07: a create with a volume mount,
++      // 15 statements one round trip apart). Once the queue is empty the
++      // connection takes statements directly again, as before.
++      c.reserved = ownReserved = () => {
++        while (queries.length)
++          if (!c.execute(queries.shift()))
++            return
++        move(c, reserved)
++      }
      }
-@@ -496,6 +596,48 @@ function parseOptions(a, b) {
+   }
+ 
+@@ -495,7 +605,49 @@ function parseOptions(a, b) {
+     socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
-     shared          : { retries: 0, typeArrayMap: {} },
+-    shared          : { retries: 0, typeArrayMap: {} },
++    shared          : { retries: 0, typeArrayMap: {}, described: new Map() },
 +    // Platinum: warm on open (connection.js startWarm). `warm_statements` is how
 +    // many recently used prepared statements a new connection prepares before
 +    // its first query; 0 or unset turns it off.
