@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+- The client retries a request the server refused before doing any work or asked to be
+  retried (429, 503, an answer with `Should-Retry: true` or `retryable: true`), with exponential
+  backoff and jitter within the request's timeout. `retries` (default 3, `0` disables) is the only knob.
+
 ### Added
 - `residential_proxy` in the network config (create and `update_network`): `True`, or
   `{"country": "us", "bypass": [...]}`. The sandbox's web traffic exits through a residential IP

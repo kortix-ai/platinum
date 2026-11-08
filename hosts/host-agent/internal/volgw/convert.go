@@ -80,6 +80,10 @@ type ConvertReq struct {
 	Parallel    int `json:"parallel,omitempty"`
 	// VerifyOnly stores nothing: it only verifies the recipes that exist.
 	VerifyOnly bool `json:"verifyOnly,omitempty"`
+	// SkipStored leaves a block that has a recipe already as it is (the
+	// finish of a live conversion: a moved mount stored it), so a recipe a
+	// live writer just wrote is never written over. It is verified like any.
+	SkipStored bool `json:"skipStored,omitempty"`
 }
 
 // ConvertResult says what a conversion did. Verified is the only field the
@@ -436,6 +440,19 @@ func (g *Gateway) convertBlocks(ctx context.Context, req ConvertReq, cw volimg.C
 					todo = append(todo, blk)
 				}
 				mu.Unlock()
+				if req.SkipStored {
+					kept := todo[:0]
+					for _, blk := range todo {
+						if _, err := cw.GetRecipe(ctx, req.OrgID, shaOf[blk].String()); err == nil {
+							mu.Lock()
+							res.Skipped++
+							mu.Unlock()
+							continue
+						}
+						kept = append(kept, blk)
+					}
+					todo = kept
+				}
 				if len(todo) == 0 {
 					continue
 				}

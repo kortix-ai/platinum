@@ -179,6 +179,7 @@ jobs:
       actions: read
       pull-requests: write
       issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   # NEVER ROLL THE FLEET BACKWARDS. The group above never cancels an in-flight
   # roll, and a push run that queued behind one can start after a NEWER push run

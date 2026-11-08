@@ -292,19 +292,25 @@ export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<Pin
   }
 }
 
+// How long the in-VM agent holds a file request whose path is under a volume a
+// pull has unmounted, waiting for the remount (volhold.go volAwaitBound). The
+// file verbs' deadlines leave room for it, so the wait ends in an answer, not
+// a timeout.
+export const GUEST_VOLUME_WAIT_MS = 10_000;
+
 export async function statFile(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; size?: number; mode?: number; is_dir?: boolean; mtime?: number; error?: string }>(
-    sandboxId, { op: "stat_file", path }, 5000);
+    sandboxId, { op: "stat_file", path }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function listDir(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; entries?: Array<{ name: string; size: number; mode: number; is_dir: boolean }>; error?: string }>(
-    sandboxId, { op: "list_dir", path }, 5000);
+    sandboxId, { op: "list_dir", path }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function deletePath(sandboxId: string, path: string, recurse = false) {
-  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "delete_path", path, recurse }, 10000);
+  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "delete_path", path, recurse }, 10000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function mkdir(sandboxId: string, path: string, mode = 0o755) {
-  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "mkdir", path, mode }, 5000);
+  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "mkdir", path, mode }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 
 // Self-heal: invokes the invm-agent's free_temp_space sweep over vsock.

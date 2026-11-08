@@ -901,7 +901,7 @@ export class ProcessHandle {
     if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort); }
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const res = await this.client.request<Response>('GET', path, undefined, {
+      const res = await this.client.requestOnce<Response>('GET', path, undefined, {
         query: {
           stdout_offset: stdoutOffset,
           stderr_offset: stderrOffset,

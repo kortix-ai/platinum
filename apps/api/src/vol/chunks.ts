@@ -243,9 +243,22 @@ export async function hostConverting(hostId: string, volumeId: string): Promise<
   return !!r?.ok;
 }
 
-/** The host mounts the volume, holds a node replica of it or is its gateway. */
+/**
+ * How long after its mount closed a host may still use the catalog for the
+ * volume. A save is acked before its chunks are in S3 (fast ack, chunk
+ * behind), so a sandbox deleted right after a save closes the mount while the
+ * host is still storing that save's chunks. Refused, the host stores them
+ * without recording them: the data is safe, but the org's catalog never
+ * learns those chunks and later writes cannot dedupe against them. A host
+ * that never served the volume is still refused, and a deleted volume gets
+ * no grace: its chunks are garbage.
+ */
+export const CLOSED_MOUNT_CATALOG_GRACE_MIN = 30;
+
+/** The host mounts the volume (or closed its mount within the grace), holds a node replica of it or is its gateway. */
 const holdsSql = (s: ChunkServes) => dsql`(v.gateway_host_id = ${s.hostId}
-  OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId} AND m.unmounted_at IS NULL)
+  OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId}
+    AND (m.unmounted_at IS NULL OR (v.deleted_at IS NULL AND m.unmounted_at > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int)))
   OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL))`;
 
 const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (

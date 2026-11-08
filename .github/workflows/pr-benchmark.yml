@@ -35,7 +35,9 @@ jobs:
   # Benchmaxxer status, so this read-only check on a GitHub-hosted runner
   # decides from the GitHub API alone whether `feedback` needs a CI runner.
   # It fails open: if the check errors, `feedback` runs.
-  gate:
+  # Not named `gate`: tests.yml's `gate` is the main ruleset's required check, and this job's
+  # skipped run lands on every PR head under the same name, where a skip reads as a pass.
+  outstanding:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -60,11 +62,11 @@ jobs:
         run: python3 verify/giga/pr_benchmark_github.py pending
 
   feedback:
-    needs: gate
+    needs: outstanding
     if: >-
       !cancelled() &&
       (github.event_name != 'schedule' ||
-       needs.gate.result != 'success' || needs.gate.outputs.work == 'true') &&
+       needs.outstanding.result != 'success' || needs.outstanding.outputs.work == 'true') &&
       (github.event_name != 'pull_request_target' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        !github.event.pull_request.draft &&

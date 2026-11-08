@@ -330,3 +330,139 @@ func TestChunkedPolicyWithoutWriter(t *testing.T) {
 		t.Fatal("a mount without a chunk writer did not store the block whole")
 	}
 }
+
+// A mount opened format 1 that is moved to format 2 (its volume was
+// converted while a stop kept it open): what it committed before stays
+// whole and reads back, what it commits after goes up as recipes, and the
+// new format survives in state.json. A second move is a no-op; a read-only
+// mount is left alone.
+func TestSetFormatBetweenCommits(t *testing.T) {
+	const size = 6 * BlockSize
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	ch := &testChunker{st: ms}
+	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, &fakeIndex{pageBytes: 64}
+	model := make([]byte, size)
+	rng := rand.New(rand.NewSource(11))
+	write := func(off int64, n int) {
+		b := make([]byte, n)
+		rng.Read(b)
+		if err := m.writeAt(ctx, b, off); err != nil {
+			t.Fatal(err)
+		}
+		copy(model[off:], b)
+	}
+	commit := func() {
+		t.Helper()
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(BlockSize, BlockSize)
+	commit()
+	whole := m.ls.Load().base.Blocks[1]
+	if ok, _ := ms.Has(ctx, "org", whole.String()); !ok || len(ch.reqs) != 0 {
+		t.Fatal("format 1 did not store the block whole")
+	}
+	write(2*BlockSize, 4096) // dirty in the live epoch while the format moves
+	if f, err := m.SetFormat(ctx, FormatChunked); err != nil || f != FormatChunked {
+		t.Fatalf("SetFormat: %d %v", f, err)
+	}
+	if f, err := m.SetFormat(ctx, FormatChunked); err != nil || f != FormatChunked {
+		t.Fatalf("SetFormat again: %d %v", f, err)
+	}
+	write(3*BlockSize, BlockSize)
+	commit()
+	if len(ch.reqs) != 1 {
+		t.Fatalf("the commit after the move did not go through the chunk writer (%d)", len(ch.reqs))
+	}
+	for _, blk := range []int{2, 3} {
+		if _, err := ms.GetRecipe(ctx, "org", m.ls.Load().base.Blocks[blk].String()); err != nil {
+			t.Fatalf("block %d has no recipe: %v", blk, err)
+		}
+	}
+	for _, s := range m.ls.Load().base.Blocks {
+		if !s.IsZero() {
+			m.d.l1.Evict("org", s.String())
+		}
+	}
+	got := make([]byte, size)
+	if err := m.readAt(ctx, got, 0); err != nil || !bytes.Equal(got, model) {
+		t.Fatalf("read back after the move: %v", err)
+	}
+	if st := m.snapshotState(); st.Policy.Format != FormatChunked {
+		t.Fatal("the format is not in the state")
+	}
+	ro, _, _ := newFastMount(t, size, true)
+	ro.st.ReadOnly = true
+	if f, err := ro.SetFormat(ctx, FormatChunked); err != nil || f != 0 {
+		t.Fatalf("read-only: %d %v", f, err)
+	}
+	if _, err := m.SetFormat(ctx, 3); err == nil {
+		t.Fatal("a move to format 3 was taken")
+	}
+}
+
+// A move to format 2 races nothing: guest reads, the write-behind's choice
+// and commits run beside it (go test -race).
+func TestSetFormatBesideReadsAndCommits(t *testing.T) {
+	const size = 8 * BlockSize
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, &testChunker{st: ms}, &fakeIndex{pageBytes: 64}
+	data := make([]byte, size)
+	rand.New(rand.NewSource(9)).Read(data)
+	if err := m.writeAt(ctx, data, 0); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { // guest reads
+		defer wg.Done()
+		buf := make([]byte, 4096)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := m.readAt(ctx, buf, int64(i%(size/4096))*4096); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() { // the write-behind loop's look at the policy
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p := m.policy()
+			_ = m.stageOK(p) || p.WriteBehind
+		}
+	}()
+	for i := 0; i < 3; i++ {
+		if err := m.writeAt(ctx, data[:4096], int64(i)*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			if _, err := m.SetFormat(ctx, FormatChunked); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if m.policy().Format != FormatChunked {
+		t.Fatal("the published policy does not show the move")
+	}
+}

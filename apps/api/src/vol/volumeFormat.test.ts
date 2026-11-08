@@ -8,7 +8,7 @@ mock.module('../db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { volumeFormat, newVolumeFormat, VOL_FORMAT_PACKED } = await import('./service');
+const { volumeFormat, assertNewVolumeFormat, NEW_VOLUME_FORMAT, VOL_FORMAT_PACKED } = await import('./service');
 const { mountPolicy, volMountPayload } = await import('./mounts');
 const { VOL_V_CHUNK_BEHIND } = await import('./meta');
 const { loadConfig, K } = await import('../config');
@@ -17,7 +17,6 @@ const { loadConfig, K } = await import('../config');
 const VOLS_ON = (): Array<{ key: string; value: unknown }> => [{ key: K.VOLUMES_ENABLED, value: true }, { key: K.VOL_V1_ENABLED, value: true }];
 async function seed(rows: Array<{ key: string; value: unknown }>) { cfgRows = [...VOLS_ON(), ...rows]; await loadConfig(); }
 const ORG = 'org_fmt3';
-const ov = (volChunked?: unknown) => seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: volChunked === undefined ? {} : { volChunked } } }]);
 
 beforeAll(async () => { await seed([]); });
 afterAll(async () => { cfgRows = []; await loadConfig(); });
@@ -34,28 +33,16 @@ describe('volumeFormat', () => {
   });
 });
 
-describe('newVolumeFormat', () => {
-  test('override 3 -> 3, true -> 2, false -> 1, absent -> flag (off: 1)', async () => {
-    await ov(3); expect(newVolumeFormat(ORG)).toBe(3);
-    await ov(true); expect(newVolumeFormat(ORG)).toBe(2);
-    await ov(false); expect(newVolumeFormat(ORG)).toBe(1);
-    await ov(); expect(newVolumeFormat(ORG)).toBe(1);
-    await seed([]); expect(newVolumeFormat(ORG)).toBe(1);
-  });
-  test('a format 3 override still needs volumes v1 for the org', async () => {
-    await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volChunked: 3, volV1: false } } }]);
-    expect(newVolumeFormat(ORG)).toBe(1);
-  });
-  test('other orgs are unaffected; override beats the global flag only when set', async () => {
-    await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volChunked: 3 } } }]);
-    expect(newVolumeFormat('org_other')).toBe(1);
-    await seed([{ key: K.VOL_CHUNKED, value: true }, { key: K.ORG_OVERRIDES, value: { [ORG]: { volChunked: false } } }]);
-    expect(newVolumeFormat(ORG)).toBe(1);
-    expect(newVolumeFormat('org_other')).toBe(2);
-    await seed([{ key: K.VOL_CHUNKED, value: true }, { key: K.ORG_OVERRIDES, value: { [ORG]: { volChunked: 3 } } }]);
-    expect(newVolumeFormat(ORG)).toBe(3);
-    await seed([{ key: K.VOL_CHUNKED, value: true }]);
-    expect(newVolumeFormat(ORG)).toBe(2);
+describe('a new volume is format 2', () => {
+  test('NEW_VOLUME_FORMAT is 2; formats 1 and 3 are refused as retired', () => {
+    expect(NEW_VOLUME_FORMAT).toBe(2);
+    expect(assertNewVolumeFormat(2)).toBe(2);
+    for (const f of [0, 1, 3, 4]) {
+      let err: any = null;
+      try { assertNewVolumeFormat(f); } catch (e) { err = e; }
+      expect(err?.status).toBe(409);
+      expect(err?.code).toBe('volume_format_retired');
+    }
   });
 });
 

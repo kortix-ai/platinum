@@ -79,11 +79,16 @@ afterAll(async () => {
 const run = url ? test : test.skip;
 
 type Warm = { eligible: number; sent: number; ok: number; failed: number; ms: number };
+// Described types (describedTypes.int.test.ts) also take the describe round
+// trips out of a cold connection; off where a test measures warm-up alone.
+const noDescribed = <T>(sql: T): T => { (sql as any).options.shared.described = null; return sql; };
+
 function client(warm: number, warms: Warm[] = []) {
-  return postgres(proxied, {
+  const sql = postgres(proxied, {
     max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
     warm_statements: warm, warm_min_per_min: 0, onwarm: (s: Warm) => warms.push(s),
   } as any);
+  return noDescribed(sql);
 }
 
 // Shaped like vol/rootVolume.ts assertSingleWriter: a lock, a row lock, four
@@ -134,6 +139,48 @@ async function seed() {
   await admin!`insert into warm_probe (id, v) values (1, 'x'), (2, 'y')`;
 }
 
+// The TCP window primer: warm_pad_bytes of comment ride the warm-up's first SET,
+// so a new socket's window opens before it serves anyone (prod 2026-11-08: a
+// 180 KB statement took 51-77 ms on a fresh connection, 14-19 after one like it).
+run('the warm-up carries the TCP window primer: a padded SET the server accepts, before the first query', async () => {
+  await seed();
+  const opened = async (pad: number) => {
+    const warms: (Warm & { pad?: number })[] = [];
+    const sql = noDescribed(postgres(proxied, {
+      max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+      warm_statements: 256, warm_min_per_min: 0, warm_pad_bytes: pad, onwarm: (s: Warm) => warms.push(s),
+    } as any));
+    try {
+      await writerTx(sql, `pad${pad}`);              // the client learns what to warm
+      const before = await pid(sql);
+      await Bun.sleep(1500);                           // idle_timeout recycles the connection
+      const chunks: Uint8Array[] = [];
+      onClientBytes = (chunk) => { chunks.push(chunk); };
+      let after = 0;
+      try { after = await pid(sql); } finally { onClientBytes = null; }
+      expect(after).not.toBe(before);
+      await writerTx(sql, `pad${pad}-after`);        // and the warmed connection still serves a transaction
+      return { wire: Buffer.concat(chunks).toString('utf8'), warm: warms.at(-1)! };
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  };
+  const off = await opened(0);
+  const on = await opened(64 * 1024);
+  expect(off.warm).toMatchObject({ pad: 0, failed: 0 });
+  // ' /*' + 64 KiB + '*/': accepted by the server, and every warmed statement still prepared.
+  expect(on.warm).toMatchObject({ pad: 64 * 1024 + 5, failed: 0 });
+  expect(on.warm.ok).toBe(on.warm.sent);
+  expect(on.warm.sent).toBeGreaterThan(0);
+  // Inspect the actual SET sent before the first query. Total traffic also
+  // includes generated statement names, whose lengths differ between clients;
+  // subtracting those totals intermittently undercounts a complete primer.
+  const primer = ' /*' + 'x'.repeat(64 * 1024) + '*/';
+  expect(off.wire).not.toContain(primer);
+  expect(on.wire).toContain('SET lock_timeout = 5' + primer + '\0');
+}, 30_000); // two recycles through a proxy delaying every server byte 30 ms, 1.5 s idle each: past bun's 5 s
+            // default on a loaded runner (Dev deploy-cp 42475428220 at 65bc6de94)
+
 run('a recycled connection runs a rare transaction at warm speed, not ~2 round trips per statement', async () => {
   await seed();
   const timeOnNewConnection = async (warm: number) => {
@@ -158,6 +205,58 @@ run('a recycled connection runs a rare transaction at warm speed, not ~2 round t
   expect(warm.warms.length).toBe(1);
   expect(warm.warms[0].failed).toBe(0);
   expect(warm.warms[0].ok).toBeGreaterThanOrEqual(7);
+}, 30_000);
+
+// A RARE TENANT'S CREATE PATH. Kortix's mounted creates ran about 0.5 a minute
+// on prod 2026-11-07, under the default rate floor of 1 a minute, so their
+// pinned statements were never warmed and wm_insert paid ~200 ms on every
+// recycled connection. A pinned statement used once is warmed; an unpinned one
+// used once is not, which keeps the server memory cap for everything else.
+run('a pinned transaction used once runs warm on a recycled connection; an unpinned one stays cold', async () => {
+  await seed();
+  const onNewConnection = async (pinned: boolean) => {
+    const sql = noDescribed(postgres(proxied, {
+      max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+      warm_statements: 256, warm_pinned: warmPinned,   // the default warm_min_per_min: 1 a minute
+    } as any));
+    try {
+      const first = await pid(sql);
+      if (pinned) await pinWarm(() => writerTx(sql, 'p'));
+      else await writerTx(sql, 'u');
+      await recycle(sql, first);
+      return await sends(() => writerTx(sql, 'q'));
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  };
+  expect(await onNewConnection(false)).toBeGreaterThan(10);
+  expect(await onNewConnection(true)).toBeLessThan(4);
+}, 30_000);
+
+// The rule lives twice: the driver's warmList decides what a connection warms,
+// and warmEntries/seedWarm decide what survives a swap. A rare pinned statement
+// must pass both, or a swap drops what the driver would have warmed.
+run('a rare pinned transaction survives a swap: the seeded client runs it warm on its first connection', async () => {
+  await seed();
+  const opts = { max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {}, warm_statements: 256, warm_pinned: warmPinned } as any;
+  const old = postgres(proxied, opts);   // the default warm_min_per_min: 1 a minute
+  let entries: ReturnType<typeof warmEntries>;
+  try {
+    await pinWarm(() => writerTx(old, 'p'));   // once: under the rate floor
+    entries = warmEntries(old);
+  } finally {
+    await old.end({ timeout: 2 });
+  }
+  expect(entries.length).toBeGreaterThanOrEqual(7);
+  expect(entries.every((e) => e.pin)).toBe(true);
+  const sql = postgres(proxied, opts);
+  try {
+    expect(seedWarm(sql as any, entries)).toBe(entries.length);
+    await pid(sql);   // the first connection opens, and warms, here
+    expect(await sends(() => writerTx(sql, 'q'))).toBeLessThan(4);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
 }, 30_000);
 
 run('a warmed statement binds jsonb, arrays, timestamps, booleans and bigints exactly like a cold one', async () => {

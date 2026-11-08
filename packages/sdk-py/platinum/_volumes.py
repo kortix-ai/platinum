@@ -776,7 +776,7 @@ class Volume(_VolumeBase):
             command_ids: Optional[List[str]] = None
             while True:
                 body, headers = _publish_poll(deadline, command_ids, mount_id, path)
-                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
+                r = self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -795,7 +795,7 @@ class Volume(_VolumeBase):
         while True:
             left = max(0.0, min(50.0, end - time.monotonic()))
             try:
-                return dict(self._c.request("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
+                return dict(self._c._request_once("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
             except PlatinumError as e:
                 if e.status != 408:
                     raise
@@ -906,7 +906,7 @@ class _VolumeFiles:
              length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """A file's bytes, or the window ``[offset, offset+length)``. Symlinks
         are never followed (``not_a_file``)."""
-        return _read_whole(lambda: self._c.request(
+        return _read_whole(lambda: self._c._request_once(
             "GET", f"{self._v._base}/files/content", query={"path": _abs_path(path), "at": at},
             headers=_range_header(offset, length), raw_response=True, timeout=timeout), path)
 
@@ -1001,7 +1001,7 @@ class _VolumeFiles:
                             raise PlatinumConnectionError(None, "upload stopped")
                         pacer.acquire()
                         try:
-                            self._c.request("PUT", route, content=_read_slice(f, off, n),
+                            self._c._request_once("PUT", route, content=_read_slice(f, off, n),
                                             headers={"content-type": "application/octet-stream"},
                                             timeout=pacer.timeout(n))
                             with pacer.cv:
@@ -1044,7 +1044,7 @@ class _VolumeFiles:
                 # before, and three times without that.
                 stale, left = 0, -1
                 while True:
-                    plan = _sync_while_refused(lambda: self._c.request(
+                    plan = _sync_while_refused(lambda: self._c._request_once(
                         "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                     uid = _resource_id_segment(plan["upload_id"], "upload id")
                     n_left = len(plan.get("missing") or [])
@@ -1096,7 +1096,7 @@ class _VolumeFiles:
 
     def _commit_upload(self, route: str) -> Dict[str, Any]:
         return dict(_sync_commit_retry(lambda: _sync_while_refused(
-            lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S),
+            lambda: self._c._request_once("POST", route, json={}, timeout=_LONG_CALL_S),
             _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
 
     def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
@@ -1307,7 +1307,7 @@ class SandboxVolume:
         mount raises :class:`ReadOnlyMountError`."""
         path = f"{self._base}/commit"
         if not wait:
-            return dict(_sync_commit_retry(lambda: self._c.request(
+            return dict(_sync_commit_retry(lambda: self._c._request_once(
                 "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
         deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
 
@@ -1315,7 +1315,7 @@ class SandboxVolume:
             command_id: Optional[str] = None
             while True:
                 body, headers = _commit_poll(deadline, command_id, path)
-                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                r = self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1337,7 +1337,7 @@ class SandboxVolume:
             command_id: Optional[str] = None
             while True:
                 body, headers = _pull_poll(deadline, command_id, path)
-                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                r = self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1374,7 +1374,7 @@ class _SandboxVolumes:
         mount held (``state`` ``"pending"`` or ``"failed"`` with a ``code``)
         instead of an error; the platform attaches it once it can."""
         body = _attach_body(path, volume, share, share_fallback, required)
-        return dict(_sync_while_refused(lambda: self._c.request(
+        return dict(_sync_while_refused(lambda: self._c._request_once(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
@@ -1507,7 +1507,7 @@ class AsyncVolume(_VolumeBase):
             command_ids: Optional[List[str]] = None
             while True:
                 body, headers = _publish_poll(deadline, command_ids, mount_id, path)
-                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
+                r = await self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1523,7 +1523,7 @@ class AsyncVolume(_VolumeBase):
         while True:
             left = max(0.0, min(50.0, end - time.monotonic()))
             try:
-                return dict(await self._c.request("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
+                return dict(await self._c._request_once("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
             except PlatinumError as e:
                 if e.status != 408:
                     raise
@@ -1635,7 +1635,7 @@ class _AsyncVolumeFiles:
 
     async def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
                    length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
-        return await _aread_whole(lambda: self._c.request(
+        return await _aread_whole(lambda: self._c._request_once(
             "GET", f"{self._v._base}/files/content", query={"path": _abs_path(path), "at": at},
             headers=_range_header(offset, length), raw_response=True, timeout=timeout), path)
 
@@ -1721,7 +1721,7 @@ class _AsyncVolumeFiles:
                         await pacer.acquire()
                         try:
                             chunk = await asyncio.to_thread(_read_slice, f, off, n)
-                            await self._c.request("PUT", route, content=chunk,
+                            await self._c._request_once("PUT", route, content=chunk,
                                                   headers={"content-type": "application/octet-stream"},
                                                   timeout=pacer.timeout(n))
                             pacer.landed(n)
@@ -1755,7 +1755,7 @@ class _AsyncVolumeFiles:
             # before, and three times without that.
             stale, left = 0, -1
             while True:
-                plan = await _async_while_refused(lambda: self._c.request(
+                plan = await _async_while_refused(lambda: self._c._request_once(
                     "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                 uid = _resource_id_segment(plan["upload_id"], "upload id")
                 route = f"{base}/files/upload/{uid}/commit"
@@ -1768,7 +1768,7 @@ class _AsyncVolumeFiles:
                     while True:
                         try:
                             commits.append(await _async_commit_retry(lambda: _async_while_refused(
-                                lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S),
+                                lambda: self._c._request_once("POST", route, json={}, timeout=_LONG_CALL_S),
                                 _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
                             break
                         except PlatinumError as e:
@@ -1906,7 +1906,7 @@ class AsyncSandboxVolume(SandboxVolume):
     async def commit(self, *, wait: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
         path = f"{self._base}/commit"
         if not wait:
-            return dict(await _async_commit_retry(lambda: self._c.request(
+            return dict(await _async_commit_retry(lambda: self._c._request_once(
                 "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
         deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
 
@@ -1914,7 +1914,7 @@ class AsyncSandboxVolume(SandboxVolume):
             command_id: Optional[str] = None
             while True:
                 body, headers = _commit_poll(deadline, command_id, path)
-                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                r = await self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1930,7 +1930,7 @@ class AsyncSandboxVolume(SandboxVolume):
             command_id: Optional[str] = None
             while True:
                 body, headers = _pull_poll(deadline, command_id, path)
-                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                r = await self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1951,7 +1951,7 @@ class _AsyncSandboxVolumes:
     async def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None,
                      required: Optional[bool] = None) -> Dict[str, Any]:
         body = _attach_body(path, volume, share, share_fallback, required)
-        return dict(await _async_while_refused(lambda: self._c.request(
+        return dict(await _async_while_refused(lambda: self._c._request_once(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 

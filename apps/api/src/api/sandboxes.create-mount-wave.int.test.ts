@@ -2,9 +2,11 @@
 // template caps; one alone leaves the other's reply as a serial barrier.
 import { beforeAll, afterAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
+import { __resetBucketsForTest } from '../rateLimit';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { db } from '../db/client';
+import { newVolumeId } from '../vol/paths';
 import { templates } from '../db/schema';
 import { K, setConfig } from '../config';
 import * as service from '../vol/service';
@@ -34,13 +36,18 @@ async function template(name?: string) {
   await pg`UPDATE templates SET org_id = ${org}, default_cpu = 2, name = ${name ?? id} WHERE id = ${id}`;
   return id;
 }
+let prevIpRate: string | undefined;
 beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg); tpl = await template();
+  // These creates are one burst, so the spawn rate limiter must not decide a test.
+  prevIpRate = process.env.PT_SPAWN_RATE_PER_S;
+  process.env.PT_SPAWN_RATE_PER_S = '0';
   beforeFlags = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
   for (const k of flags) await setConfig(k, true, 'mount-wave.int');
 });
 afterAll(async () => {
+  if (prevIpRate === undefined) delete process.env.PT_SPAWN_RATE_PER_S; else process.env.PT_SPAWN_RATE_PER_S = prevIpRate;
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${org}`;
   await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
@@ -67,7 +74,7 @@ dbTest('[create-timing] says which of the two early reads went out', async () =>
   const marks = async (template: string) => {
     seen.length = 0;
     await create(mounted(template));
-    return seen.filter((n) => n === 'mount_wave' || n === 'route_wave');
+    return seen.filter((n) => n === 'mount_wave' || n === 'route_wave' || n === 'opening_wave');
   };
   try {
     expect(await marks(tpl)).toEqual(['mount_wave', 'route_wave']);
@@ -76,6 +83,9 @@ dbTest('[create-timing] says which of the two early reads went out', async () =>
     regional.mockReturnValue(true);
     expect(await marks(await template('wave-by-name'))).toEqual(['mount_wave', 'route_wave']);
     expect(await marks('wave-by-name')).toEqual([]);
+    seen.length = 0;
+    await create({ ...mounted(tpl), volumes: { '/a': { volume: newVolumeId() } } });
+    expect(seen.filter((n) => n.endsWith('_wave'))).toEqual(['mount_wave', 'route_wave', 'opening_wave']);
   } finally { clock.mockRestore(); caps.mockRestore(); resolve.mockRestore(); regional.mockRestore(); }
 });
 
@@ -246,6 +256,19 @@ dbTest('mixed mounts start only the required routing read before spec refusal', 
   } finally { caps.mockRestore(); resolve.mockRestore(); regional.mockRestore(); }
 });
 
+dbTest('a root volume create keeps the ordinary routing reads', async () => {
+  const regional = spyOn(directory, 'directoryMatters').mockReturnValue(true);
+  const wave = spyOn(mounts, 'resolveMountVolumes');
+  const caps = spyOn(mounts, 'templateVolumeSupport').mockResolvedValue(true);
+  const resolve = spyOn(service, 'resolveVolume').mockResolvedValue(null);
+  const vol = newVolumeId();
+  try {
+    expect((await create({ ...mounted(), cpu: 1, root_volume: true, volumes: { '/a': { volume: vol } } })).status).toBe(400);
+    expect(resolve.mock.calls[0]).toEqual([org, vol]);
+    expect(wave).not.toHaveBeenCalled();
+  } finally { wave.mockRestore(); caps.mockRestore(); resolve.mockRestore(); regional.mockRestore(); }
+});
+
 dbTest('valid replay survives held failing caps and routing siblings', async () => {
   const { sha256hex } = await import('../idempotency');
   const idem = await import('../idempotency');
@@ -273,3 +296,40 @@ dbTest('valid replay survives held failing caps and routing siblings', async () 
     } finally { gate.resolve(); await pending; resolve.mockRestore(); }
   } finally { digest.mockRestore(); caps.mockRestore(); regional.mockRestore(); }
 });
+
+
+for (const outcome of ['refusal', 'key-mismatch'] as const) {
+  dbTest(`complete ID opening wave drains snapshot/affinity failure on ${outcome}`, async () => {
+    __resetBucketsForTest(); // earlier wave cases intentionally exhaust the shared unknown-IP burst
+    const id = newVolumeId(), key = `opening-${outcome}-${Date.now()}`;
+    if (outcome === 'key-mismatch') {
+      const sbx = await makeSandbox(pg, { orgId: org, templateId: tpl });
+      await pg`INSERT INTO sandbox_idempotency_keys (org_id, actor_key, key, sandbox_id, request_hash)
+        VALUES (${org}, 'org', ${key}, ${sbx}, 'other-hash')`;
+    }
+    const regional = spyOn(directory, 'directoryMatters').mockReturnValue(true);
+    const gate = deferred(), entered = deferred();
+    const real = db.select.bind(db);
+    const hook = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      if (!fields?.departingMounts$) return real(fields);
+      expect(fields.affinity$).toBeDefined();
+      const block: any = new Proxy({}, { get(_t, k) {
+        if (k === 'then') return (yes: any, no: any) => (async () => {
+          entered.resolve(); await gate.promise; throw new Error('unused complete opening failure');
+        })().then(yes, no);
+        return () => block;
+      }});
+      return block;
+    }) as any);
+    const caps = spyOn(mounts, 'templateVolumeSupport').mockResolvedValue(true);
+    let done = false;
+    const body = { ...mounted(), cpu: outcome === 'refusal' ? 1 : 2, volumes: { '/data': { volume: id } } };
+    const pending = Promise.resolve(create(body, outcome === 'key-mismatch' ? key : undefined)).then((r) => { done = true; return r; });
+    try {
+      await bounded(Promise.race([entered.promise, pending.then(async (r) => { throw new Error('early response: ' + r.status + ' ' + await r.clone().text()); })])); await Bun.sleep(20); expect(done).toBe(false);
+      gate.resolve(); const r = await pending;
+      expect(r.status).toBe(outcome === 'refusal' ? 400 : 422);
+      expect(await r.text()).toContain(outcome === 'refusal' ? 'template minimum' : 'idempotency_key_reused');
+    } finally { gate.resolve(); await pending; hook.mockRestore(); caps.mockRestore(); regional.mockRestore(); }
+  });
+}

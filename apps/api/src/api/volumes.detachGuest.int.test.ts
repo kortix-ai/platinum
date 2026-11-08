@@ -43,6 +43,7 @@ const detach = (sbx: string, path: string) => app.request(`/v1/sandboxes/${sbx}/
 let hostRunning = true;
 type Failure = { code: string; message: string };
 let unmountFailure = null as Failure | null;
+let completionLagMs = 0;
 const hostLoop = (async () => {
   while (hostRunning) {
     if (DB_READY && hostId) {
@@ -59,6 +60,9 @@ const hostLoop = (async () => {
           : { status: 'done' as const, result: { finalCommit: null } };
         await pg`UPDATE host_commands SET status = ${body.status}, result = ${pg.json(body.result)},
                    error_message = ${fail?.message ?? null}, finished_at = now() WHERE id = ${u.id}`;
+        // Prod's order, made wide: the command reads finished well before its completion moves the
+        // mount row (hosts.ts runs onVolCommandComplete after the commit, unawaited, for an unmount).
+        await Bun.sleep(completionLagMs);
         await onVolCommandComplete({ id: u.id, op: 'volume.unmount', hostId, sandboxId: u.sandbox_id, payload: u.payload }, body, null);
       }
     }
@@ -129,7 +133,12 @@ dbTest('a detach the guest did not answer stays mounted, and the retry sends it 
 dbTest('the same failure answered as commit_failed parks the mount, and the retry sends nothing', async () => {
   const { sbx, mountId } = await mountedSandbox('/drives/parked');
   unmountFailure = { code: 'commit_failed', message: 'guest vsock unreachable after 3s: EOF' };
-  expect((await detach(sbx, '/drives/parked')).status).toBe(503);
+  completionLagMs = 300;   // the 503 must wait for the parking, not race it
+  try {
+    expect((await detach(sbx, '/drives/parked')).status).toBe(503);
+  } finally {
+    completionLagMs = 0;
+  }
   expect((await mountRow(mountId)).state).toBe('unflushed');
   const again = await detach(sbx, '/drives/parked');
   expect(again.status).toBe(503);

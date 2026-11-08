@@ -20,6 +20,28 @@ import check  # noqa: E402
 from gate_eval import gate_eval  # noqa: E402
 
 MARKER = "<!-- platinum-pr-report -->"
+# The PR runner's status: a feature PR's dynamic tests on the load lane, on its own head, before merge
+# (research_notes/autoeng-loop/preprod/pr-dynamic.py; infra/ci/test_lanes.py pr_verdict requires it).
+DYNAMIC_CONTEXT = "Benchmaxxer / dynamic"
+PR_DYNAMIC_EMBED = re.compile(r"<!-- pr-dynamic:(\{.*?\}) -->", re.S)
+
+
+def pr_dynamic_embed(d):
+    """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
+    keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
+            "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms")} for c, r in (d.get("checks") or {}).items()}}
+    return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
+
+
+def pr_dynamic_from(body, sha):
+    m = PR_DYNAMIC_EMBED.search(body or "")
+    if not m:
+        return None
+    try:
+        d = json.loads(m.group(1))
+    except ValueError:
+        return None
+    return d if d.get("sha") == sha else None
 API = "https://api.github.com"
 TESTS_WORKFLOW = "tests.yml"
 
@@ -228,6 +250,30 @@ class GitHub:
                     out.append((f["path"], {"$invalid": str(e)}))
         return out
 
+    def dynamic_status(self, sha):
+        """The head's newest `Benchmaxxer / dynamic` status (the PR runner, pr-dynamic.py): (state, description) or None."""
+        try:
+            rows = self._req("GET", f"/repos/{self.repo}/commits/{urllib.parse.quote(sha)}/statuses?per_page=100")
+        except RuntimeError:
+            return None
+        rows = [r for r in rows or [] if r.get("context") == DYNAMIC_CONTEXT]
+        if not rows:
+            return None
+        r = max(rows, key=lambda r: r.get("created_at") or "")
+        return r.get("state"), r.get("description") or ""
+
+    def report_body(self, pr_number):
+        """The body of this PR's report comment, or ''."""
+        page = 1
+        while True:
+            cs = self._req("GET", f"/repos/{self.repo}/issues/{pr_number}/comments?per_page=100&page={page}")
+            for c in cs:
+                if MARKER in (c.get("body") or ""):
+                    return c.get("body") or ""
+            if len(cs) < 100:
+                return ""
+            page += 1
+
     def contains(self, head, base):
         """Whether commit `head` contains `base` (base is head or an ancestor of it)."""
         c = self._req("GET", f"/repos/{self.repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}")
@@ -303,10 +349,12 @@ def effect_chart(doc):
     flat = len(group) >= 2 and max(peaks) > SCALE_SPREAD_MAX * max(min(peaks), 1e-9)
     if (len(group) < 2 or flat) and len(rel) >= 2:
         rel = rel[:6]
-        pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
+        pct = [_relative(m) for m in rel]
         top = max(pct)
         capped = top > RELATIVE_CAP
-        return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
+        rates = any(_is_rate(m) for m in rel)
+        return chart(f"Effect: {feature}, after as % of before (line 100 %{'; rates drawn as time per unit' if rates else ''}"
+                     f"{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
                      _axis_labels([m.get("name") for m in rel], 24), [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
     group = group[:6]
     return chart(f"Effect: {feature} in {unit} (bars after, line before)",
@@ -315,6 +363,21 @@ def effect_chart(doc):
 
 # A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
 RELATIVE_CAP = 400
+# A rate is better higher; a time or a count better lower. On one "% of before" axis #3048 drew a
+# 15x throughput gain as a capped 400 % bar beside a 3x latency cut at 33 %, so the gain read as a
+# regression. A rate draws inverted, as time per unit, and below 100 % means better for every bar.
+RATE_UNIT = re.compile(r"(/|\bper\s+)\s*(s|sec|second|min|minute|h|hr|hour)\b", re.I)
+
+
+def _is_rate(m):
+    return bool(RATE_UNIT.search(str(m.get("unit") or "")))
+
+
+def _relative(m):
+    """after as % of before; for a rate, before as % of after (time per unit)."""
+    if _is_rate(m):
+        return round(100 * m["before"] / m["after"], 1) if m["after"] else float(RELATIVE_CAP * 2)
+    return round(100 * m["after"] / m["before"], 1)
 # Two metrics of one unit further apart than this share no axis: the smaller draws as nothing.
 SCALE_SPREAD_MAX = 20
 
@@ -442,7 +505,92 @@ def measured_latency(gate):
     return {k: r for k, r in (gate.get("latency_p50_ms") or {}).items() if isinstance(r, dict) and r.get("candidate")}
 
 
-def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None):
+GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
+
+
+def gate_checks(run_dir):
+    """Every check a gate run reported (giga.jsonl, then giga-full.jsonl): {check: row}."""
+    out = {}
+    for name in ("giga.jsonl", "giga-full.jsonl"):
+        try:
+            with open(os.path.join(run_dir, name)) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and r.get("check"):
+                        out[r["check"]] = r
+        except OSError:
+            continue
+    return out
+
+
+def _measured(row):
+    """A few numbers a dynamic test recorded: its timings' median and its metrics, one level deep."""
+    nums = []
+    for k, v in (row.get("timings") or {}).items():
+        if isinstance(v, list) and v and all(isinstance(x, (int, float)) for x in v):
+            nums.append((k, sorted(v)[len(v) // 2]))
+    for k, v in (row.get("metrics") or {}).items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            nums.append((k, v))
+        elif isinstance(v, dict):
+            nums += [(f"{k2}", v2) for k2, v2 in v.items() if isinstance(v2, (int, float)) and not isinstance(v2, bool)]
+    return " · ".join(f"{k} {_n(round(v, 1) if isinstance(v, float) else v)}" for k, v in nums[:4])
+
+
+def dynamic_results(docs, gates):
+    """This PR's dynamic tests and what the release gate saw for each: [(check, status, measured)].
+    status: pass/fail/error/skip, 'not run' (the gate carried the PR and never ran it), or None (no gate yet)."""
+    checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
+    out = []
+    for _, d, _ in docs:
+        for t in d.get("tests") or []:
+            m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+            if not m:
+                continue
+            row = (checks or {}).get(m.group(1))
+            status = None if checks is None else (row.get("status") if row else "not run")
+            out.append((m.group(1), status, _measured(row) if row else ""))
+    return out
+
+
+def dynamic_chart(docs, gates):
+    """The panel image of this PR's dynamic tests as the release gate ran them on the lane: each
+    check's own timings (median, ms; at most 3 per check), or its wall time when it records none.
+    Empty before a gate carried the PR, or when no check it names recorded a number."""
+    checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
+    if not checks:
+        return ""
+    names, bars, ok, bad = [], [], 0, 0
+    for _, d, _ in docs:
+        for t in d.get("tests") or []:
+            m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+            row = checks.get(m.group(1)) if m else None
+            if not row:
+                bad += 1 if m else 0
+                continue
+            ok, bad = (ok + 1, bad) if row.get("status") == "pass" else (ok, bad + 1)
+            check = m.group(1).rsplit(".", 1)[-1]   # the label names the check and its timing; the table has the full id
+            tim = [(k, sorted(v)[len(v) // 2]) for k, v in (row.get("timings") or {}).items()
+                   if isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)]
+            if tim:
+                for k, v in tim[:3]:
+                    names.append((check, k)); bars.append(round(v, 1))
+            elif isinstance(row.get("wall_ms"), (int, float)) and not isinstance(row.get("wall_ms"), bool):
+                names.append((check, "wall")); bars.append(round(row["wall_ms"], 1))
+    if not bars:
+        return ""
+    # One check: its timing names say it all (the table above names the check). Several: each
+    # label leads with its check.
+    one = len({c for c, _ in names}) == 1
+    labels = [k if one and k != "wall" else f"{c} {k}" for c, k in names[:8]]
+    return chart(f"Dynamic tests on the lane, release gate: {ok} pass, {bad} not passing (median ms)",
+                 _axis_labels(labels, 40), bars[:8], y="ms", colors="#2a9d8f, #af8de8")
+
+
+def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None):
     """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
     `evidence` is [(path, doc, problems)]."""
     s = summarize_jobs(jobs)
@@ -455,19 +603,32 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
     ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
     gate_ok = all(g.get("verdict") == "PASS" for g in gates)
+    dyn = dynamic_results(docs, gates)
+    dyn_bad = [c for c, st, _ in dyn if st is not None and st != "pass"]
+    gate_ok = gate_ok and not dyn_bad
+    # This PR's own head on the lane (the PR runner): a feature merges only once it is green.
+    pdst = (pr_dyn_status or (None, ""))[0]
+    pr_dyn_needed = feature or bool(pr_dyn_status)
+    pr_dyn_ok = (not pr_dyn_needed) or pdst == "success"
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
     ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
     gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
+    if dyn and any(st is not None for _, st, _ in dyn):
+        gt += f" · dynamic test{'s' if len(dyn) > 1 else ''} " + ("PASS" if not dyn_bad else f"FAIL ({', '.join(dyn_bad[:2])})")
     if live:
         gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
+    if pr_dyn_needed:
+        gt += " · on the lane " + {"success": "PASS", "failure": "FAIL", "error": "ERROR", "pending": "running"}.get(pdst, "not run yet")
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
     elif s["cancelled"] and not s["failed"]:
         icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
                             f" (superseded or stopped: no result) · {ev} · {gt}")
     else:
-        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) else "❌"
+        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) and pr_dyn_ok else "❌"
+        if icon == "❌" and pr_dyn_needed and pdst in (None, "pending") and not s["failed"] and ev_ok and gate_ok and not (live and live["new"]):
+            icon = "⏳"   # only the lane run is outstanding
         head = f"{ci} · {ev} · {gt}"
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
     run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
@@ -500,15 +661,31 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
                      + (f"{len(lv['new'])} new fail: {', '.join('`' + c + '`' for c in lv['new'][:3])}" if lv["new"] else "0 new fail")
                      + (f" · {lv['known']} known" if lv["known"] else "") + f" · {_n(lv['skip'])} skip"
                      + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
-        L += [f"| CI | Evidence | Pre-prod gate | Live {lv['target']} |", "|---|---|---|---|",
-              f"| {ci_cell} | {ev_cell} | {gate_cell} | {live_cell} |", ""]
-    else:
-        L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
-    # The panel.
+    # One table, one row per stage: what a reviewer reads to know whether this ships.
+    L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |", f"| Evidence | {ev_cell} |"]
+    if pr_dyn_needed:
+        icon_pd = {"success": "✅", "failure": "❌", "error": "❌", "pending": "⏳"}.get(pdst, "⏳")
+        desc = (pr_dyn_status or (None, ""))[1] or "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"
+        L += [f"| Dynamic test on this PR | {icon_pd} {_cell(desc.lstrip('✅❌ '), 160)} |"]
+    # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
+    if dyn:
+        icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ runs at the release gate"}
+        L += [f"| Dynamic test | {icon_of.get(st, st)} `{_cell(c, 70)}`" + (f" · {_cell(m, 120)}" if m else "") + " |" for c, st, m in dyn]
+    elif feature:
+        L += ["| Dynamic test | ❌ none named: a feature names its verify/giga check in its evidence, and the release gate must pass it |"]
+    L += [f"| Pre-prod gate | {gate_cell} |"] + ([f"| Live {live['target']} | {live_cell} |"] if live else []) + [""]
+    # Problems stay visible; everything else folds.
+    for p, d, probs in docs:
+        if probs:
+            L += [f"**Evidence problems** (`python3 evidence/check.py --pr {pr['number']} --git`):", ""] + [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    # One chart on the screen, the one that says the most: the feature's effect, else its dynamic test
+    # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
-    charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
-                    [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
-    charts += [effect_chart(d) for _, d, _ in docs]
+    charts = [effect_chart(d) for _, d, _ in docs]
+    if pr_dyn and pr_dyn.get("checks"):
+        named = [(None, {"tests": [{"kind": "giga", "id": f"verify/giga/checks_pr.py::{c}"} for c in pr_dyn["checks"]]}, None)]
+        charts.append(dynamic_chart(named, [{"checks": pr_dyn["checks"]}]).replace("Dynamic tests on the lane, release gate", "Dynamic tests on the lane, this PR"))
+    charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))
         lat = measured_latency(g)
@@ -519,11 +696,13 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
         charts.append(chart(f"Live {live['target']} dynamic tests ({_n(live['pass'])} pass, {len(live['new'])} new fail)",
                             ["pass", "known fail", "new fail", "skip"],
                             [live["pass"], live["known"], len(live["new"]), live["skip"]], y="checks"))
-    L += [x for c in charts if c for x in (c, "")]
-    # Problems stay visible; everything else folds.
-    for p, d, probs in docs:
-        if probs:
-            L += [f"**Evidence problems** (`python3 evidence/check.py --pr {pr['number']} --git`):", ""] + [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    charts.append(chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
+                        [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests"))
+    charts = [c for c in charts if c]
+    if charts:
+        L += [charts[0], ""]
+    if charts[1:]:
+        L += [f"<details><summary><b>More charts</b> ({len(charts) - 1})</summary>", ""] + [x for c in charts[1:] for x in (c, "")] + ["</details>", ""]
     for p, d, _ in docs:
         D = []
         ms = [m for m in d.get("metrics") or [] if isinstance(m, dict)]
@@ -556,6 +735,8 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None)
         cell = " · ".join(x for x in [counts, "; ".join(t.get("notes") or [])] if x) or ("—" if j.get("conclusion") == "skipped" else "")
         L.append(f"| [{_cell(_short(j['name']), 40)}]({j.get('html_url', '')}) | {ICON.get(j.get('conclusion'), '⏳')} | {_cell(cell, 120)} | {_dur(j.get('started_at'), j.get('completed_at'))} |")
     L += ["", "</details>", ""]
+    if pr_dyn:
+        L += [pr_dynamic_embed(pr_dyn), ""]
     return "\n".join(L) + "\n"
 
 
@@ -614,6 +795,7 @@ def main(argv=None):
     ap.add_argument("--live-base", metavar="GIGA_JSONL", help="a baseline run of the same target: only failures new against it count")
     ap.add_argument("--live-sha", help="the build the live run tested")
     ap.add_argument("--live-target", default="staging")
+    ap.add_argument("--pr-dynamic", metavar="JSON", help="the PR runner's result for this head (pr-dynamic.py): per-check rows and the chart")
     a = ap.parse_args(argv)
     gh = GitHub(a.repo)
     pr, run, jobs, evidence = build(gh, a.pr, a.run)
@@ -624,12 +806,26 @@ def main(argv=None):
         mine = pr.get("merge_commit_sha") if pr.get("merged_at") else pr["head"]["sha"]
         if not g.get("commit") or not gh.contains(g["commit"], mine):
             sys.exit(f"pr-report: gate {path} ({str(g.get('commit'))[:9]}) does not contain PR #{a.pr} ({mine[:9]})")
+        g["checks"] = gate_checks(os.path.dirname(os.path.abspath(path)))
         release_gates.append(g)
     live = None
     if a.live:
         rows = lambda p: [json.loads(l) for l in open(p) if l.strip()] if p else []
         live = live_summary(rows(a.live), rows(a.live_base), a.live_sha, a.live_target)
-    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live)
+    head = pr["head"]["sha"]
+    pr_dyn = None
+    if a.pr_dynamic:
+        with open(a.pr_dynamic) as f:
+            pr_dyn = json.load(f)
+        if pr_dyn.get("sha") != head:
+            pr_dyn = None   # a run of an older head says nothing about this one
+    else:
+        try:
+            pr_dyn = pr_dynamic_from(gh.report_body(a.pr), head)
+        except RuntimeError:
+            pr_dyn = None
+    body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live,
+                  pr_dyn=pr_dyn, pr_dyn_status=gh.dynamic_status(head))
     if a.out:
         with open(a.out, "a") as f:
             f.write(body)

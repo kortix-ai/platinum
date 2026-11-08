@@ -9,7 +9,7 @@
         print(r.stdout)
         await sbx.delete()
 
-Same contracts as the sync client: no automatic retries, redirects followed,
+Same contracts as the sync client: the same retries, redirects followed,
 typed PlatinumError subclasses, PT_TOKEN/PT_API_URL env fallbacks.
 """
 
@@ -23,6 +23,8 @@ import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 
 import httpx
+
+from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
 
 from . import (
     _pinnable_origin,
@@ -97,13 +99,17 @@ _Bytes = Union[bytes, bytearray, str]
 class AsyncPlatinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
-                 transport: Optional[httpx.AsyncBaseTransport] = None):
+                 transport: Optional[httpx.AsyncBaseTransport] = None,
+                 retries: int = 3):
+        """``retries``: as for :class:`Platinum`."""
+        self._retries = retries_option(retries)
+        self._timeout = timeout
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("AsyncPlatinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
                         or DEFAULT_API_URL).rstrip("/")
-        # Same no-retry / follow-redirects contract as the sync client.
+        # Same retry / follow-redirects contract as the sync client.
         self._http = httpx.AsyncClient(timeout=timeout, follow_redirects=True,
                                        headers={"authorization": f"Bearer {self.token}"},
                                        transport=transport)
@@ -165,6 +171,26 @@ class AsyncPlatinum:
                       raw_response: bool = False,
                       timeout: Optional[float] = None) -> Any:
         """Async twin of Platinum.request — same semantics and error mapping."""
+        return await self._call(self._retries, method, path, json=json, query=query, content=content, files=files, data=data,
+                                headers=headers, raw=raw, raw_response=raw_response, timeout=timeout)
+
+    async def _request_once(self, method: str, path: str, **kw: Any) -> Any:
+        """One attempt, never retried: for the SDK's own loops that already
+        retry (volume uploads and commits), where the client's retries on
+        top would multiply the waits."""
+        return await self._call(0, method, path, **kw)
+
+    async def _call(self, tries: int, method: str, path: str, *,
+                          json: Optional[dict[str, Any]] = None,
+                          query: Optional[Dict[str, Any]] = None,
+                          content: Optional[Any] = None,
+                          files: Optional[Dict[str, Any]] = None,
+                          data: Optional[Dict[str, Any]] = None,
+                          headers: Optional[Dict[str, str]] = None,
+                          raw: bool = False,
+                          raw_response: bool = False,
+                          timeout: Optional[float] = None) -> Any:
+
         kwargs: dict[str, Any] = {}
         if json is not None:
             kwargs["json"] = json
@@ -182,25 +208,38 @@ class AsyncPlatinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
-        try:
+        # Retries (_retry.py): their waits stay inside the request's timeout.
+        if not resendable(content, files):
+            tries = 0
+        deadline = runtime.now() + retry_budget(timeout, self._timeout)
+        attempt = 0
+        while True:
             try:
-                r = await self._http.request(method, self.api_url + path, **kwargs)
-            except httpx.TimeoutException as e:
-                raise PlatinumTimeoutError(
-                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-            except httpx.HTTPError as e:
-                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-            if r.status_code >= 400:
                 try:
-                    body: Any = r.json()
-                except Exception:
-                    body = r.text
-                ra = r.headers.get("retry-after")
-                retry_after = int(ra) if ra and ra.isdigit() else None
-                raise _error_from_response(method, path, r.status_code, body, retry_after)
-        except PlatinumError as e:
-            _attach_idempotency_key(e, headers)
-            raise
+                    r = await self._http.request(method, self.api_url + path, **kwargs)
+                except httpx.TimeoutException as e:
+                    raise PlatinumTimeoutError(
+                        None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+                except httpx.HTTPError as e:
+                    raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if r.status_code >= 400:
+                    try:
+                        body: Any = r.json()
+                    except Exception:
+                        body = r.text
+                    ra = r.headers.get("retry-after")
+                    retry_after = int(ra) if ra and ra.isdigit() else None
+                    raise note_response(_error_from_response(method, path, r.status_code, body, retry_after), r.headers)
+                break
+            except PlatinumError as e:
+                if attempt < tries and should_retry(e, method):
+                    wait = retry_delay(e, attempt)
+                    if runtime.now() + wait <= deadline:
+                        await runtime.asleep(wait)
+                        attempt += 1
+                        continue
+                _attach_idempotency_key(e, headers)
+                raise
         if raw_response:
             return r
         if raw:
@@ -214,11 +253,9 @@ class AsyncPlatinum:
         """Identity + role of the current bearer token."""
         return cast("dict[str, Any]", await self.request("GET", "/v1/me"))
 
-
 class _AsyncSandboxes:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
-
     async def create(self, *,
                      template: Optional[str] = None,
                      image: Optional[Union[Template, dict[str, Any]]] = None,
@@ -290,7 +327,6 @@ class _AsyncSandboxes:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
         if volumes is not None:
             body["volumes"] = serialize_volume_mounts(volumes)
-
         query = None
         rpc_timeout = None
         if wait_for_running or wait_timeout_ms is not None:
@@ -306,7 +342,6 @@ class _AsyncSandboxes:
             await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                                   poll_past_deadline=False, last=r)
         return sbx
-
     async def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
 
@@ -330,19 +365,16 @@ class _AsyncSandboxes:
                                      query={"paginated": "true", "limit": limit,
                                             "offset": offset, "state": state, "runtime": runtime, "worker": worker,
                                             "parent_id": "none" if roots_only else parent_id}))
-
     # Annotated with typing.List, not the builtin: `list` is shadowed by the
     # list() method above it in this class body, and lowercase `list[...]` here
     # resolves to that method under mypy (--strict trips on it).
     async def children(self, sandbox_id: str) -> List[dict[str, Any]]:
         """The direct children of one sandbox.
-
         Raises ``NotFoundError`` for a sandbox you do not own, rather than
         returning an empty list.
         """
         return cast("List[dict[str, Any]]",
                     await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}/children"))
-
     async def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> AsyncIterator[dict[str, Any]]:
         """Async-iterate ALL sandboxes (auto-pagination over list()):
 
@@ -358,7 +390,6 @@ class _AsyncSandboxes:
             if not page.get("has_more") or not rows:
                 return
             offset += len(rows)
-
     async def delete(self, sandbox_id: str) -> None:
         await self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}")
 
@@ -384,17 +415,14 @@ class _AsyncSandboxes:
         return cast("dict[str, Any]", await self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json=body))
 
-
 class _AsyncTemplates:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
-
     async def list(self) -> list[dict[str, Any]]:
         return cast("list[dict[str, Any]]", await self._c.request("GET", "/v1/templates"))
 
     async def get(self, template_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/templates/{_resource_id_segment(template_id, 'template id')}"))
-
     async def delete(self, template_id: str) -> None:
         await self._c.request("DELETE", f"/v1/templates/{_resource_id_segment(template_id, 'template id')}")
 
@@ -434,13 +462,11 @@ class _AsyncTemplates:
             f"templates.build: template {tid} still building after {wait_ms}ms "
             f"(build continues server-side; poll templates.get('{tid}'))")
 
-
 class _AsyncSecrets:
     """Org secrets — async twin of Platinum.secrets. Same contracts: the value
     goes in once and is never returned, ``allow`` is exact hostnames only and
     IS the security boundary, and editing the routing decision needs
     ``secrets:use`` on top of ``secrets:write``."""
-
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
@@ -454,7 +480,6 @@ class _AsyncSecrets:
         if on_echo is not None:
             body["on_echo"] = on_echo
         return _to_secret(await self._c.request("POST", "/v1/secrets", json=body))
-
     async def list(self, *, limit: Optional[int] = None,
                    cursor: Optional[str] = None) -> dict[str, Any]:
         return _to_secret_page(await self._c.request("GET", "/v1/secrets",
@@ -466,7 +491,6 @@ class _AsyncSecrets:
         bindings = (raw or {}).get("bindings") if isinstance(raw, dict) else None
         out["bindings"] = [_to_binding(b) for b in bindings] if isinstance(bindings, list) else []
         return out
-
     async def update(self, secret_id: str, *, name: Optional[str] = None,
                      description: Optional[str] = None,
                      allow: Optional[List[str]] = None, headers: Optional[List[str]] = None,
@@ -486,11 +510,9 @@ class _AsyncSecrets:
             body["on_echo"] = on_echo
         return _to_secret(await self._c.request(
             "PATCH", f"/v1/secrets/{_secret_path(secret_id)}", json=body))
-
     async def rotate(self, secret_id: str, value: str) -> dict[str, Any]:
         return _to_secret(await self._c.request(
             "POST", f"/v1/secrets/{_secret_path(secret_id)}/versions", json={"value": value}))
-
     async def delete(self, secret_id: str) -> dict[str, Any]:
         r = await self._c.request("DELETE", f"/v1/secrets/{_secret_path(secret_id)}")
         r = r if isinstance(r, dict) else {}
@@ -524,27 +546,21 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
-
 class _AsyncRegions:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
-
     async def list(self) -> list[dict[str, Any]]:
         return cast("list[dict[str, Any]]", await self._c.request("GET", "/v1/regions"))
-
 
 class _AsyncHealth:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
-
     async def check(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", "/health"))
-
 
 class _AsyncWebhooks:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
-
     async def create(self, url: str, secret: Optional[str] = None,
                      events: Optional[List[str]] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", "/v1/webhooks",
@@ -558,13 +574,11 @@ class _AsyncWebhooks:
                      url: Optional[str] = None, events: Optional[List[str]] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}",
                                      json=_compact({"enabled": enabled, "url": url, "events": events})))
-
     async def delete(self, webhook_id: str) -> None:
         await self._c.request("DELETE", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}")
 
     async def test(self, webhook_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/test", json={}))
-
     async def deliveries(self, webhook_id: str, status: Optional[str] = None,
                          limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries",
@@ -574,9 +588,7 @@ class _AsyncWebhooks:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
-
 # ───────────────────────── sandbox handle ─────────────────────────
-
 
 class AsyncSandbox:
     def __init__(self, client: AsyncPlatinum, sandbox_id: str, *,
@@ -602,7 +614,6 @@ class AsyncSandbox:
 
     def __repr__(self) -> str:
         return f"<AsyncSandbox id={self.id}>"
-
     # ── lifecycle ──
     async def refresh(self) -> dict[str, Any]:
         s = await self._c.sandboxes.get(self.id)
@@ -612,13 +623,11 @@ class AsyncSandbox:
 
     async def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         return await self.wait_state("running", timeout=timeout, interval=interval)
-
     async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         """Async twin of ``Sandbox.wait_state``. Each poll is bounded by the
         time left (and cancelled at the deadline), so the whole wait is bounded
         by ``timeout``; cancelling the awaiting task stops it at once."""
         return await self._wait_until(target, time.time() + timeout, interval, fail_fast_settled=True)
-
     async def _wait_until(self, target: str, deadline: float, interval: float, *,
                           poll_past_deadline: bool = True,
                           fail_fast_settled: bool = False,
@@ -662,11 +671,9 @@ class AsyncSandbox:
 
     async def delete(self) -> None:
         await self._c.sandboxes.delete(self.id)
-
     async def kill(self) -> None:
         """Alias of delete()."""
         await self.delete()
-
     async def pause(self, wait_timeout_ms: int = 30_000) -> None:
         """Pause the sandbox (alias of stop(): memory and disk are kept) and
         return once it has settled. A paused sandbox reports state 'stopped';
@@ -680,7 +687,6 @@ class AsyncSandbox:
 
     async def resume(self) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
-
     async def stop(self, wait_for_stopped: bool = False,
                    wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_stopped or wait_timeout_ms is not None
@@ -710,7 +716,6 @@ class AsyncSandbox:
         s = await self._wait_until("running", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
                                    poll_past_deadline=False, last=r)
         return _settled(r, s, self.id)
-
     async def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
                      disk_gb: Optional[int] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
@@ -752,7 +757,6 @@ class AsyncSandbox:
 
     async def archive(self) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/archive", json={})
-
     async def rename(self, name: Optional[str]) -> dict[str, Any]:
         s = await self._c.sandboxes.rename(self.id, name)
         self.name = s.get("name")
@@ -762,7 +766,6 @@ class AsyncSandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return await self._c.sandboxes.update(self.id, auto_resume=enabled)
-
     async def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Async twin of Sandbox.set_env — see its docstring for semantics."""
         return cast("dict[str, Any]", await self._c.request(
@@ -786,7 +789,6 @@ class AsyncSandbox:
                           exit_code=rr.get("exit_code", 0), error=rr.get("error"),
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
-
     async def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
 
@@ -802,7 +804,6 @@ class AsyncSandbox:
                           duration_ms=r.get("duration_ms"), lang=r.get("lang"),
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
-
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,
                      ttl_seconds: Optional[int] = None,
@@ -820,23 +821,18 @@ class AsyncSandbox:
                                  "token": res.get("token"), "public": res.get("token") is None}
         self.exposed = [e for e in self.exposed if e.get("port") != port] + [entry]
         return res
-
     async def unexpose(self, port: int) -> None:
         await self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose/{_port_segment(port)}")
         self.exposed = [e for e in self.exposed if e.get("port") != port]
-
     async def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose/revoke",
                                      json=_compact({"token": token, "reason": reason})))
-
     async def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/egress-policy",
                                      json={"mode": mode, "cidrs": cidrs}))
-
     async def update_network(self, network: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
-
     async def get_network(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
 
@@ -851,7 +847,6 @@ class AsyncSandbox:
     async def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/usage",
                                      query={"since_ms": since_ms}))
-
 
 class _AsyncSandboxFiles:
     """vsock file ops — async twin of Sandbox.files."""
@@ -898,7 +893,6 @@ class _AsyncSandboxFiles:
             if atomic and e.code != "sandbox_not_found":
                 raise _atomic_route_missing(route, e) from e
             raise
-
     async def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.
 
@@ -906,21 +900,17 @@ class _AsyncSandboxFiles:
         find/replace across many files.
         """
         await self.write(path, body, timeout=timeout, atomic=True)
-
     async def delete(self, path: str, recurse: bool = False) -> None:
         await self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                               query={"path": path, "recurse": "true" if recurse else None})
-
     async def list(self, path: str) -> list[dict[str, Any]]:
         r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/list", query={"path": path})
         if isinstance(r, dict) and r.get("ok") is False:
             raise PlatinumError(0, r, r.get("error") or f"files.list {path} failed")
         return cast("list[dict[str, Any]]", (r or {}).get("entries") or [])
-
     async def stat(self, path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
             "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/stat", query={"path": path}))
-
     async def exists(self, path: str) -> bool:
         try:
             await self.stat(path)
@@ -932,7 +922,6 @@ class _AsyncSandboxFiles:
 
     async def mkdir(self, path: str) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/mkdir", query={"path": path})
-
     async def find(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
         r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/find",
                                   query={"path": path, "pattern": pattern, "max": max})
@@ -942,11 +931,9 @@ class _AsyncSandboxFiles:
         r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/grep",
                                   query={"path": path, "pattern": pattern, "max": max})
         return cast("list[str]", r.get("lines") or [])
-
     async def replace(self, path: str, find: str, replace: str, glob: str = "*") -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/replace",
                                      json={"path": path, "find": find, "replace": replace, "glob": glob}))
-
     async def watch(self, path: str, interval_ms: Optional[int] = None,
                     max_seconds: int = 300) -> AsyncIterator[dict[str, Any]]:
         """Async generator of file-change events — twin of the sync watch()."""
@@ -987,7 +974,6 @@ class _AsyncSandboxFiles:
         except httpx.HTTPError as e:
             raise PlatinumConnectionError(None, f"GET {route} failed: {e}") from e
 
-
 class _AsyncSandboxSecrets:
     """Org secrets attached to THIS sandbox — async twin of the sync
     ``_SandboxSecrets``. Same contract: keyed on the alias you chose, not a
@@ -1002,7 +988,6 @@ class _AsyncSandboxSecrets:
         """GET /:id/secrets — what this box can spend, and whether it is live
         yet. Descriptors only: no value, no placeholder."""
         return _to_sandbox_secrets(await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets"))
-
     async def set(self, secrets: List[Any]) -> dict[str, Any]:
         """PUT /:id/secrets — make the attached set be EXACTLY this. See
         ``Sandbox.secrets.set`` for the declarative-diff contract."""
@@ -1016,7 +1001,6 @@ class _AsyncSandboxSecrets:
         return _to_sandbox_secrets(await self._c.request(
             "DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets/{_secret_path(alias)}"))
 
-
 # ───────────────────────── managed processes ─────────────────────────
 #
 # Async twin of the sync ``Process`` / ``_SandboxProcesses``. Same routes, same
@@ -1026,11 +1010,9 @@ class _AsyncSandboxSecrets:
 # encoded) lives in the shared helpers imported at the top of this module, so
 # the two clients cannot drift.
 
-
 class AsyncProcess:
     """Handle on one managed process — async twin of :class:`platinum.Process`.
     Obtained from ``sandbox.process.start()``, ``.get()`` or ``.list()``."""
-
     def __init__(self, client: "AsyncPlatinum", sandbox_id: str, raw: Any, *,
                  cmd: Optional[List[str]] = None):
         self._c = client
@@ -1072,7 +1054,6 @@ class AsyncProcess:
 
     async def wait(self, timeout_ms: int = 300_000) -> "AsyncProcess":
         """Block until the process exits, then return this handle (updated).
-
         Server-side wait, spent as consecutive 55s slices below the control
         plane's HTTP edge — see ``Process.wait`` for the full contract.
         Raises ``PlatinumTimeoutError`` on expiry; the process is left running.
@@ -1090,7 +1071,6 @@ class AsyncProcess:
                     None, f"process {_resource_id_segment(self.handle, 'process handle')} still running after {timeout_ms}ms "
                           f"(it was NOT killed — signal() or kill() to stop it)",
                     "process_wait_timeout")
-
     async def logs(self, stdout_offset: int = 0, stderr_offset: int = 0,
                    limit: Optional[int] = None, encoding: str = "utf8") -> ProcessLogs:
         """Read output from an absolute byte offset — see ``Process.logs``.
@@ -1102,7 +1082,6 @@ class AsyncProcess:
             query=_compact({"stdout_offset": stdout_offset, "stderr_offset": stderr_offset,
                             "limit": limit, "encoding": _PROC_WIRE_ENCODING})),
             text=encoding != "base64")
-
     async def stream(self, stdout_offset: int = 0, stderr_offset: int = 0,
                      encoding: str = "utf8", max_seconds: int = 1800,
                      max_reconnects: int = _PROC_STREAM_RECONNECTS) -> AsyncIterator[ProcessEvent]:
@@ -1164,7 +1143,6 @@ class AsyncProcess:
             # Only an empty connection is backed off — see Process.stream.
             if delay:
                 await asyncio.sleep(delay)
-
     async def stdin(self, data: _Bytes, close: bool = False) -> int:
         """Write to stdin; returns bytes written. ``str`` goes as text, ``bytes``
         as base64 (exact) — see ``Process.stdin``. ``close=True`` sends EOF after
@@ -1172,17 +1150,14 @@ class AsyncProcess:
         r = await self._c.request("POST", f"{self._route}/stdin",
                                   json=_proc_stdin_body(data, close))
         return int((r or {}).get("written") or 0)
-
     async def close_stdin(self) -> None:
         """Send EOF without writing anything — ``stdin(b"", close=True)``."""
         await self.stdin(b"", close=True)
-
     async def signal(self, signal: Union[int, str], group: Optional[bool] = None) -> None:
         """Signal by number (``15``) or name (``"SIGTERM"``). ``group`` unset
         leaves the guest's default (the whole process group) in charge."""
         await self._c.request("POST", f"{self._route}/signal",
                               json=_compact({"signal": signal, "group": group}))
-
     async def kill(self) -> None:
         """SIGKILL the group; the record (final logs + exit code) is retained.
         Idempotent."""
@@ -1193,10 +1168,8 @@ class AsyncProcess:
         await self._c.request("POST", f"{self._route}/resize",
                               json={"cols": cols, "rows": rows})
 
-
 class _AsyncSandboxProcesses:
     """``sandbox.process`` — async twin of the sync ``_SandboxProcesses``.
-
         p = await sbx.process.start(["python", "-m", "http.server", "8000"])
         async for chunk in p.stream():
             ...
@@ -1233,18 +1206,15 @@ class _AsyncSandboxProcesses:
         return AsyncProcess(self._c, self._id, await self._c.request(
             "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes/{_resource_id_segment(handle, 'process handle')}"))
 
-
 class _AsyncWorkers:
     """``client.workers`` — deploy without storage credentials."""
     def __init__(self, c: "AsyncPlatinum") -> None:
         self._c = c
-
     async def list(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/workers"))
 
     async def get(self, name: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/workers/{_resource_id_segment(name, 'worker name')}"))
-
     async def deploy_version(self, name: str, *, bundle: bytes, manifest: Dict[str, Any]) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/versions",

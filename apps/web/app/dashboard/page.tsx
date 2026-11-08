@@ -33,14 +33,14 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 
 const h = React.createElement as any;
 // Where an email-verification link returns: absolute and fragment-free (the
-// relative-callback allowlist has no '#'; see sendVerification below).
+// relative-callback allowlist has no '#'; see useVerificationMail below).
 // Sent here from another page (?next=, e.g. a promo claim page at /<code>): the
 // verification link returns THERE, flagged ?verified=1, so the visitor lands on
-// the step they were on instead of the dashboard's Billing tab.
-const verifyReturnUrl = () => {
+// the step they were on instead of the dashboard tab that sent the mail.
+const verifyReturnUrl = (tab = 'billing') => {
   const next = safeNext();
   if (next) return `${location.origin}${next}${next.includes('?') ? '&' : '?'}verified=1`;
-  return `${location.origin}/dashboard?verified=1&tab=billing`;
+  return `${location.origin}/dashboard?verified=1&tab=${tab}`;
 };
 // Fired on window when the org's balance changes in this tab (a redeemed promo),
 // so the out-of-credits banner re-reads it instead of waiting for its poll.
@@ -6580,6 +6580,100 @@ const bannerForce = () => {
 // real message under ten identical ones.
 const VERIFY_COOLDOWN_MS = 30_000;
 
+// The credit verifying still unlocks for THIS viewer, or 0. The server's
+// trial_on_verify_usd does not know whether the address is verified: an org
+// that predates the trial reads as owed even after its owner verified, and
+// verifying again grants nothing. So the promise needs an unverified address too.
+function verifyPitchUsd(acct, me) {
+  const usd = Number(acct?.trial_on_verify_usd);
+  return me?.user?.emailVerified === false && usd > 0 ? usd : 0;
+}
+
+// "Send verification email": one flow for the Billing strip and the first-run
+// banner. `enabled` gates the one config read, so a verified viewer costs no
+// request. `returnTab` is where the emailed link lands.
+function useVerificationMail({ api, me, enabled = true, returnTab = 'billing' }) {
+  // Whether this deployment can actually DELIVER mail. A 200 from
+  // send-verification-email does not mean sent: with no provider configured the
+  // server logs a skip and still returns 200, so "check your inbox" would be a
+  // promise the deployment cannot keep. Same signal the Organization tab reads
+  // for invites. null = unknown (config read failed), and unknown never promises.
+  // Deployment-wide and unauthenticated, so it is read once, not per org switch.
+  const [emailEnabled, setEmailEnabled] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [sentAt, setSentAt] = useState(0);
+  const [, setCooldownTick] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let dead = false;
+    api.get('/v1/auth/config', { quiet: true })
+      .then((c) => { if (!dead) setEmailEnabled(!!c?.emailEnabled); })
+      .catch(() => {});
+    return () => { dead = true; };
+  }, [api, enabled]);
+
+  // Tick the cooldown label down, then stop: clearing sentAt tears the interval
+  // down through this effect's own cleanup.
+  useEffect(() => {
+    if (!sentAt) return;
+    const iv = setInterval(() => {
+      if (Date.now() >= sentAt + VERIFY_COOLDOWN_MS) setSentAt(0);
+      setCooldownTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [sentAt]);
+  const cooldown = sentAt ? Math.max(0, Math.ceil((sentAt + VERIFY_COOLDOWN_MS - Date.now()) / 1000)) : 0;
+
+  const send = async () => {
+    const email = me?.user?.email;
+    if (!email || busy || cooldown > 0) return;
+    setBusy(true);
+    try {
+      // Better Auth's own endpoint. `callbackURL` is where it drops the user
+      // after the link is clicked, and it has three hard constraints:
+      //   - ABSOLUTE. Better Auth's redirect is a literal Location header, so a
+      //     relative path resolves against the API origin and lands on a host
+      //     that serves no dashboard. location.origin is the dashboard the user
+      //     is already on, so dev and prod are both right with no hardcoded host
+      //     (it must be a trusted origin: prod is baked in, local dev comes from
+      //     PT_AUTH_TRUSTED_ORIGINS).
+      //   - NO fragment. The relative-callback allowlist regex has no '#' in
+      //     either character class, so a '#' 403s the POST outright before any
+      //     mail is rendered.
+      //   - the tab travels as a QUERY param for the same reason, and because
+      //     the failure leg appends `error=<CODE>` blindly: anything after a '#'
+      //     would swallow it and the return leg would read `error` as null.
+      const r = await fetch(API + '/api/auth/send-verification-email', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, callbackURL: verifyReturnUrl(returnTab) }),
+      });
+      if (r.ok) {
+        // 200 means accepted, not delivered. Only promise an inbox when the
+        // deployment is positively known to send mail.
+        toast.success(emailEnabled === true
+          ? 'Verification email sent. Check your inbox.'
+          : 'Verification email requested.');
+        setSentAt(Date.now());
+      } else {
+        let msg = '';
+        try { const b = await r.json(); msg = String(b?.message || b?.error || ''); } catch {}
+        toast.error(msg || 'Could not send the verification email.');
+      }
+    } catch {
+      toast.error('Could not send the verification email.');
+    } finally { setBusy(false); }
+  };
+  return { emailEnabled, busy, cooldown, send };
+}
+
+function verifyMailButton(mail) {
+  return h('button', {
+    type: 'button', onClick: mail.send, disabled: mail.busy || mail.cooldown > 0,
+    className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
+  }, mail.busy ? 'sending…' : mail.cooldown > 0 ? `Sent, resend in ${mail.cooldown}s` : 'Send verification email');
+}
+
 // Two quiet, actionable strips above the Billing tab. Both are nudges, not
 // alarms, so they use the neutral frame idiom rather than the red/amber ones
 // that are reserved for money actually going wrong.
@@ -6599,16 +6693,9 @@ const VERIFY_COOLDOWN_MS = 30_000;
 function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   const [acct, setAcct] = useState(null);          // null = not answered yet
   const [cardsEmpty, setCardsEmpty] = useState(null);   // null = unknown, never "no"
-  // Whether this deployment can actually DELIVER mail. A 200 from
-  // send-verification-email does not mean sent: with no provider configured the
-  // server logs a skip and still returns 200, so "check your inbox" would be a
-  // promise the deployment cannot keep. Same signal the Organization tab reads
-  // for invites. null = unknown (config read failed), and unknown never promises.
-  const [emailEnabled, setEmailEnabled] = useState(null);
+  const mail = useVerificationMail({ api, me });
+  const emailEnabled = mail.emailEnabled;
   const [addBusy, setAddBusy] = useState(false);
-  const [sendBusy, setSendBusy] = useState(false);
-  const [sentAt, setSentAt] = useState(0);
-  const [, setCooldownTick] = useState(0);
   // Read once, on mount: the harness is a review aid, not live state.
   const [forced] = useState(bannerForce);
 
@@ -6633,28 +6720,6 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
     return () => { dead = true; };
   }, [api, canManage, authedAt, reloadKey]);
 
-  // Deployment-wide and unauthenticated, so it is read once and not re-read per
-  // org switch.
-  useEffect(() => {
-    let dead = false;
-    api.get('/v1/auth/config', { quiet: true })
-      .then((c) => { if (!dead) setEmailEnabled(!!c?.emailEnabled); })
-      .catch(() => {});
-    return () => { dead = true; };
-  }, [api]);
-
-  // Tick the cooldown label down, then stop: clearing sentAt tears the interval
-  // down through this effect's own cleanup.
-  useEffect(() => {
-    if (!sentAt) return;
-    const iv = setInterval(() => {
-      if (Date.now() >= sentAt + VERIFY_COOLDOWN_MS) setSentAt(0);
-      setCooldownTick((t) => t + 1);
-    }, 1000);
-    return () => clearInterval(iv);
-  }, [sentAt]);
-  const cooldown = sentAt ? Math.max(0, Math.ceil((sentAt + VERIFY_COOLDOWN_MS - Date.now()) / 1000)) : 0;
-
   // Same flow the panel below uses: Stripe's hosted page collects the card
   // against a SetupIntent, nothing is charged. Busy stays true through the
   // redirect on success, so the button cannot be double-fired mid-navigation.
@@ -6666,50 +6731,6 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       if (url) window.location.assign(url);
       else setAddBusy(false);
     } catch { setAddBusy(false); /* useApi toasted */ }
-  };
-
-  const sendVerification = async () => {
-    const email = me?.user?.email;
-    if (!email || sendBusy || cooldown > 0) return;
-    setSendBusy(true);
-    try {
-      // Better Auth's own endpoint. `callbackURL` is where it drops the user
-      // after the link is clicked, and it has three hard constraints:
-      //   - ABSOLUTE. Better Auth's redirect is a literal Location header, so a
-      //     relative path resolves against the API origin and lands on a host
-      //     that serves no dashboard. location.origin is the dashboard the user
-      //     is already on, so dev and prod are both right with no hardcoded host
-      //     (it must be a trusted origin: prod is baked in, local dev comes from
-      //     PT_AUTH_TRUSTED_ORIGINS).
-      //   - NO fragment. The relative-callback allowlist regex has no '#' in
-      //     either character class, so a '#' 403s the POST outright before any
-      //     mail is rendered.
-      //   - the tab travels as a QUERY param for the same reason, and because
-      //     the failure leg appends `error=<CODE>` blindly: anything after a '#'
-      //     would swallow it and the return leg would read `error` as null.
-      const r = await fetch(API + '/api/auth/send-verification-email', {
-        method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          email,
-          callbackURL: verifyReturnUrl(),
-        }),
-      });
-      if (r.ok) {
-        // 200 means accepted, not delivered. Only promise an inbox when the
-        // deployment is positively known to send mail.
-        toast.success(emailEnabled === true
-          ? 'Verification email sent. Check your inbox.'
-          : 'Verification email requested.');
-        setSentAt(Date.now());
-      } else {
-        let msg = '';
-        try { const b = await r.json(); msg = String(b?.message || b?.error || ''); } catch {}
-        toast.error(msg || 'Could not send the verification email.');
-      }
-    } catch {
-      toast.error('Could not send the verification email.');
-    } finally { setSendBusy(false); }
   };
 
   const muted = forced === 'none';
@@ -6751,7 +6772,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
         className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
       }, addBusy ? 'opening Stripe…' : 'Add card')),
     showEmail && strip('email',
-      acct?.trial_on_verify_usd > 0 ? `Verify your email to get $${acct.trial_on_verify_usd} of free credit.` : 'Verify your email address.',
+      verifyPitchUsd(acct, me) > 0 ? `Verify your email to get $${verifyPitchUsd(acct, me)} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
       // Sign-up mails the first link; accounts older than that have none yet,
@@ -6760,12 +6781,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       // No mail provider on this deployment means the button would return 200 and
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
-      emailEnabled === false
-        ? null
-        : h('button', {
-            type: 'button', onClick: sendVerification, disabled: sendBusy || cooldown > 0,
-            className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
-          }, sendBusy ? 'sending…' : cooldown > 0 ? `Sent, resend in ${cooldown}s` : 'Send verification email')),
+      emailEnabled === false ? null : verifyMailButton(mail)),
   );
 }
 
@@ -9694,8 +9710,11 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
 // and once that deadline has passed this is the ONLY place in the product that
 // explains why running sandboxes were stopped. The 60s refetch also ticks the
 // countdown down.
-function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
+function LowCreditBanner({ api, authedAt, onGoBilling, canManage, me, onBilling }) {
   const [acct, setAcct] = useState(null);
+  // Above every early return (hook order). Reads the mail config only for an
+  // unverified viewer; the emailed link lands back on Sandboxes.
+  const mail = useVerificationMail({ api, me, enabled: me?.user?.emailVerified === false, returnTab: 'sandboxes' });
   useEffect(() => {
     let dead = false;
     const load = () => api.get('/v1/billing/account', { quiet: true })
@@ -9730,6 +9749,22 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   // $0 that never went negative is a new org: users pay, nothing is free, and
   // its first screen should say how to start, not warn about stopped sandboxes.
   const fresh = out && !negative && !acct.negative_since;
+  // A new org whose owner has not verified, while verifying still grants credit:
+  // the first step is the email, not a purchase. "Add credits to start." hid the
+  // free credit from everyone who never opened Billing (prod, 2026-11-08). On
+  // Billing the strip there carries the same line, so this one steps aside.
+  const pitch = fresh && mail.emailEnabled !== false ? verifyPitchUsd(acct, me) : 0;
+  if (pitch > 0) {
+    if (onBilling) return null;
+    return h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-5 flex flex-wrap items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-amber-300' },
+        h('strong', { className: 'font-medium' }, `Verify your email to get $${pitch} of free credit.`),
+        h('span', { className: 'text-amber-400/90 ml-2' },
+          'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.'),
+      ),
+      verifyMailButton(mail),
+    );
+  }
 
   const headline = fired ? 'Sandboxes stopped: out of credits.'
     // Under half a cent rounds to "$0.00 overdrawn", which reads as nonsense.
@@ -10152,7 +10187,9 @@ function App() {
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
         h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
-          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
+          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
+          // These three tabs mount Billing, whose own strip carries the verify line.
+          me, onBilling: tab === 'billing' || tab === 'limits' || tab === 'invoices' }),
         // Page-top description strips removed (user feedback: the one-liner
         // under every heading read as clutter and mis-aligned pages like Audit
         // log). TAB_META keeps titles; descriptions stay for tooltips later.

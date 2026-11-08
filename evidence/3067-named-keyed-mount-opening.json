@@ -1,0 +1,58 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "named-keyed-mount-opening",
+  "pr": 3067,
+  "commit": "3b106fb8b46c8f21adcc47bf7ae652fa736e38f5",
+  "claim": "Named keyed mounted creates use 9 sequential database round trips instead of 10 by overlapping org-scoped volume routing with template lookup; refusal and replay order stay intact.",
+  "metrics": [
+    {
+      "name": "bench: named keyed mounted create sequential database round trips",
+      "unit": "RT",
+      "before": 10,
+      "after": 9,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/rt: base 6f439238c059 run 20261108T005550-6f439238c059-16504; candidate 3b106fb8b46c run 20261108T010314-3b106fb8b46c-25576. Other 12 official scenarios unchanged; pre-enqueue 9 to 8."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.named-mount-opening.int.test.ts::named keyed routing starts before template reply, uses org scope and deduplicates",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.named-mount-opening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring the original mountReadId-only condition fails at line61: expected one org-scoped resolveVolume call for named-opening-missing while the template reply is held, received []. Restoring the change passes all11 tests against migrated local Postgres."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted_by_name",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check volume.deep.keyed_create_named_mounted_by_name",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3b106fb8b46c8f21adcc47bf7ae652fa736e38f5",
+      "result": "pass",
+      "detail": "Official named keyed mounted create count10 to9 and pre-enqueue9 to8; twelve other scenarios unchanged, host and guest trees identical. Local focused137 tests and TypeScript check pass after migrating the throwaway database.",
+      "source": "bin/rt runs 20261108T005550-6f439238c059-16504 and 20261108T010314-3b106fb8b46c-25576; local /tmp/3067-*.log."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "3b106fb8b46c8f21adcc47bf7ae652fa736e38f5",
+      "result": "pass",
+      "detail": "Operator ran candidate giga code against Development main34b1cc2cc without PR3067: PASS,27.6s,keyed_create2726ms. Named template and volume, sub-path file and replay were checked. This proves the TEST behavior, not the candidate latency effect.",
+      "source": "Operator bench note01:12Z; giga run20261108T011144-61e255."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency effect and candidate release-lane gate",
+      "why": "The official measurement counts sequential database round trips. Development exercised the dynamic check against main without this feature; the release lane must exercise the candidate before production promotion."
+    }
+  ],
+  "rollback": "Revert PR3067. No schema or host/guest changes; named keyed mounted creates return to serial volume routing after the opening reads."
+}

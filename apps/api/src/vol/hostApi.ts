@@ -10,7 +10,7 @@ import { decodeTime } from 'ulid';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMergeJobs, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
-import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
+import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S, VOL_CARRY_REPORT_OPS } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, dirtySeqOf, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
@@ -24,7 +24,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, hostConverting } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -938,9 +938,13 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   // committing mount's host is the usual caller, and the gateway's answer
   // just does not use it.
   const [[vol], [m]] = await Promise.all([
-    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
-    db.select({ id: volumeMounts.id }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1),
+    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    // A mount closed within the grace still counts (chunks.ts CLOSED_MOUNT_CATALOG_GRACE_MIN):
+    // its host may still be storing the chunks of the save it acked last.
+    db.select({ id: volumeMounts.id, open: sql<boolean>`${volumeMounts.unmountedAt} IS NULL` }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId),
+        sql`(${volumeMounts.unmountedAt} IS NULL OR ${volumeMounts.unmountedAt} > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int)`))
+      .orderBy(sql`${volumeMounts.unmountedAt} IS NULL DESC`).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
   // A conversion of the volume running on this host writes its recipes
@@ -948,8 +952,10 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   // convertingSql): let in, asked only when the answer would be a refusal.
   let converting: boolean | null = null;
   const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
+  // A closed mount's grace is for a volume that still exists (holdsSql).
+  const mounts = !!m && (m.open || !vol.deletedAt);
   if (vol.gw !== hostId) {
-    if (!m && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
+    if (!mounts && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
   }
   if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
@@ -1194,6 +1200,46 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
     if (m && b.state !== 'mounted' && (await authority(hostId, m.volumeId, mountId))) return ok({ ignored: true });
     return deny('this host does not own that mount');
   } catch (e) { return fail(e); }
+}
+
+export type CarriedMountReport = z.infer<typeof ReportBody> & { mountId: string };
+
+/**
+ * The mounted reports a boot's completion carries (result.volMounted): a host
+ * the enqueue told volReportsInDone sends them there instead of one report
+ * round trip each before the completion. Only a done boot that reports its
+ * sandbox running carries any; anything malformed is left out.
+ */
+export function carriedMountReports(op: string | undefined, body: { status: string; result?: unknown; sandboxStateUpdate?: { state: string } | null }): CarriedMountReport[] {
+  if (!op || !VOL_CARRY_REPORT_OPS.has(op) || body.status !== 'done' || body.sandboxStateUpdate?.state !== 'running') return [];
+  const raw = (body.result as { volMounted?: unknown } | null | undefined)?.volMounted;
+  if (!Array.isArray(raw)) return [];
+  const out: CarriedMountReport[] = [];
+  for (const r of raw.slice(0, 64)) {
+    const mountId = (r as { mountId?: unknown } | null)?.mountId;
+    if (typeof mountId !== 'string' || !mountId || mountId.length > 64 || isReplicaId(mountId)) continue;
+    const parsed = ReportBody.safeParse(r);
+    if (!parsed.success || parsed.data.state !== 'mounted') continue;
+    out.push({ ...parsed.data, mountId });
+  }
+  return out;
+}
+
+/**
+ * Applies carried mounted reports as hostReportMount would have, all at once
+ * (each touches only its own row), but only to rows still pending: a carried
+ * report can arrive late (a completion resent for up to 30 minutes), and a
+ * row a stop or a reaper parked since must stay parked. The completion awaits
+ * this before it commits the boot's running state.
+ */
+export async function applyCarriedMountReports(hostId: string, reports: CarriedMountReport[]): Promise<void> {
+  await Promise.all(reports.map(async ({ mountId, ...r }) => {
+    try {
+      await reportMount(hostId, mountId, r, { onlyPending: true });
+    } catch (e: any) {
+      console.warn(`[vol] carried mounted report of ${mountId} on ${hostId}: ${e?.message ?? e}`);
+    }
+  }));
 }
 
 export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<HostReply> {

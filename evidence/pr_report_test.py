@@ -76,9 +76,9 @@ DOC = {"feature": "db-econnreset-transient", "claim": "A socket reset answers 50
 
 
 class RenderTests(unittest.TestCase):
-    def render(self, jobs, evidence=None, pr=PR):
+    def render(self, jobs, evidence=None, pr=PR, pr_dyn_status=("success", "✅ create_named PASS (keyed_create 900) · light 153/153 · lane e5419d1af")):
         return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
-                                generated="2026-11-02 17:00 UTC")
+                                generated="2026-11-02 17:00 UTC", pr_dyn_status=pr_dyn_status)
 
     def test_a_cancelled_run_is_no_result_not_green(self):
         # #2583: a push superseded the first Tests run; its 15 cancelled jobs read "✅ 0/15 CI jobs".
@@ -93,9 +93,11 @@ class RenderTests(unittest.TestCase):
     def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))
-        self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS", md)
+        self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS · on the lane PASS", md)
         self.assertIn("> A socket reset answers 503; 2 prod 500s in 24 h.", md)
-        self.assertIn("| ✅ 20 pass · 0 fail · 2 skip | ✅ 1 metric · 1 test fails without the change | ✅ PASS · 213/214 dynamic · latency 1/1 steady |", md)
+        for row in ("| CI | ✅ 20 pass · 0 fail · 2 skip |", "| Evidence | ✅ 1 metric · 1 test fails without the change |",
+                    "| Pre-prod gate | ✅ PASS · 213/214 dynamic · latency 1/1 steady |"):
+            self.assertIn(row, md.split("<details>")[0])   # one table, one row per stage, on the screen
         visible = md.split("<details>")[0]
         self.assertLessEqual(len([l for l in visible.splitlines() if l and not l.startswith(("%%", "  ", "x", "```"))]), 12)
         self.assertIn("without the change, 500 instead of 503", md)   # folded, still there
@@ -211,6 +213,21 @@ class RenderTests(unittest.TestCase):
             {"name": "a", "unit": "ms", "before": 400, "after": 300}, {"name": "b", "unit": "ms", "before": 40, "after": 30}]}
         self.assertIn('title "Effect: f in ms (bars after, line before)"', pr_report.effect_chart(near))
 
+    def test_a_rate_draws_as_time_per_unit_beside_a_latency(self):
+        # #3048: a cold restore 6,100 -> 2,012 ms beside 888 -> 13,489 chunks/s drew the rate as a
+        # capped 400 % bar, which read as the change making it four times worse.
+        d = {"feature": "cas-zstd-decoder", "metrics": [
+            {"name": "cold restore", "unit": "ms", "before": 6100, "after": 2012},
+            {"name": "chunks decoded", "unit": "chunks/s", "before": 888, "after": 13489},
+            {"name": "restore rate", "unit": "MB per second", "before": 392, "after": 620},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: cas-zstd-decoder, after as % of before (line 100 %; rates drawn as time per unit)"', c)
+        self.assertIn("  bar [33.0, 6.6, 63.2]\n  line [100, 100, 100]", c)
+        # A count is not a rate, so it keeps after over before.
+        self.assertFalse(pr_report._is_rate({"unit": "requests"}))
+        self.assertTrue(pr_report._is_rate({"unit": "req/s"}))
+
     def test_axis_labels_drop_the_shared_lead_and_never_repeat(self):
         # #2578: three metrics named "cp-roundtrips ..." drew as "cp-roundtrips…" twice.
         d = {"feature": "f", "metrics": [
@@ -294,6 +311,8 @@ class FakeGitHub(pr_report.GitHub):
             return log(" 3 pass", " 0 fail")
         if "/contents/evidence" in path:
             raise RuntimeError("HTTP 404")
+        if "/statuses" in path and method == "GET":
+            return []
         if "/issues/2487/comments" in path and method == "GET":
             return copy.deepcopy(self.comments)
         if method == "POST":
@@ -346,6 +365,55 @@ GATE_METRICS = {"verdict": "PASS",
                 "latency": [{"key": "client.start", "candidate": 112, "reference": 115, "state": "steady"}]}
 
 
+class ConciseTests(unittest.TestCase):
+    """The screen a reviewer reads: the verdict, the claim, one table of stages and one chart. Every
+    other chart, the evidence and the CI jobs fold."""
+
+    def test_one_table_and_one_chart_on_the_screen(self):
+        g = pr_report.gate_eval(GATE_METRICS)
+        md = pr_report.render(PR, RUN, [job("api-int"), job("api-unit")], [("evidence/x.json", DOC, [])], generated="g", release_gates=[g])
+        screen = md.split("<details>")[0]
+        self.assertEqual(screen.count("```mermaid"), 1, screen)
+        self.assertEqual(screen.count("| Stage | Result |"), 1)
+        self.assertIn("<summary><b>More charts</b>", md)
+        self.assertLessEqual(len([l for l in screen.splitlines() if l.strip() and not l.startswith(("%%", "  ", "xychart", "```"))]), 14, screen)
+
+
+class PrDynamicTests(unittest.TestCase):
+    """A feature PR's dynamic tests run on the lane on its own head before merge (pr-dynamic.py posts
+    `Benchmaxxer / dynamic`); the report shows that status and its numbers, and is never ✅ without it."""
+
+    def render(self, status, pr_dyn=None):
+        return pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g",
+                                pr_dyn=pr_dyn, pr_dyn_status=status)
+
+    def test_not_run_yet_waits_and_says_so(self):
+        md = self.render(None)
+        self.assertTrue(md.splitlines()[1].startswith("## ⏳"), md.splitlines()[1])
+        self.assertIn("on the lane not run yet", md.splitlines()[1])
+        self.assertIn("| Dynamic test on this PR | ⏳ not run yet", md)
+
+    def test_a_failure_on_the_lane_is_red_with_what_failed(self):
+        md = self.render(("failure", "❌ live_convert FAIL · light 153/153 · lane e5419d1af"))
+        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
+        self.assertIn("| Dynamic test on this PR | ❌ live_convert FAIL · light 153/153 · lane e5419d1af |", md)
+
+    def test_a_pass_draws_its_numbers_and_survives_a_later_ci_post(self):
+        d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 153/153", "at": "t",
+             "checks": {"lifecycle.create_named_unkeyed": {"status": "pass", "timings": {"unkeyed_named_create": [568.7]}}}}
+        md = self.render(("success", "✅ create_named_unkeyed PASS (unkeyed_named_create 569) · light 153/153"), d)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+        self.assertIn('title "Dynamic tests on the lane, this PR: 1 pass, 0 not passing (median ms)"', md)
+        self.assertEqual(pr_report.pr_dynamic_from(md, PR["head"]["sha"])["checks"]["lifecycle.create_named_unkeyed"]["status"], "pass")
+        self.assertIsNone(pr_report.pr_dynamic_from(md, "f" * 40))   # another head: nothing carried over
+
+    def test_a_fix_pr_needs_no_lane_run(self):
+        plain = dict(PR, labels=[{"name": "ready-for-test"}])
+        md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
+        self.assertNotIn("Dynamic test on this PR", md)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+
+
 class ReleaseGateTests(unittest.TestCase):
     """A PR whose own head was not gated shows the dynamic tests of the release gate that carried it."""
 
@@ -356,6 +424,58 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("evidence valid · release gate PASS", md.splitlines()[1])
         self.assertIn("✅ PASS · 209/210 dynamic · latency 1/1 steady · release `6758f8861` carrying this PR", md)
         self.assertIn("xychart-beta", md.split("<details>")[0])
+
+    def test_the_prs_own_dynamic_test_is_read_from_the_release_gate(self):
+        # The stage that blocks: the release gate ran this PR's named check on the lane. A gate that
+        # carried the PR and did not pass (or never ran) its check turns the report red.
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        doc["tests"] = list(doc.get("tests") or []) + [{"id": "verify/giga/checks_startkind.py::startkind.resume.remote_decode", "kind": "giga"}]
+        def gate(row):
+            g = pr_report.gate_eval(GATE_METRICS)
+            g["checks"] = {"startkind.resume.remote_decode": row} if row else {}
+            return g
+        ok = {"check": "startkind.resume.remote_decode", "status": "pass", "timings": {"resume_decode_ttfc": [2501.6, 2413.2]},
+              "metrics": {"resume_decode_host_p50": {"fetch_decode_ms": 3.4, "fetch_decoded_chunks": 2650.0}}}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(ok)],
+                              pr_dyn_status=("success", "✅ create_named PASS (keyed_create 900) · light 153/153 · lane e5419d1af"))
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+        self.assertIn("dynamic test PASS", md.splitlines()[1])
+        self.assertIn("| Dynamic test | ✅ PASS `startkind.resume.remote_decode` · resume_decode_ttfc 2,501.6 · fetch_decode_ms 3.4", md)
+        for row, word in ((dict(ok, status="fail"), "❌ FAIL"), (dict(ok, status="skip"), "❌ SKIPPED"), (None, "❌ NOT RUN")):
+            md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(row)])
+            self.assertTrue(md.splitlines()[1].startswith("## ❌"), (word, md.splitlines()[1]))
+            self.assertIn(word, md)
+        # Before any gate carried it, the test is listed as waiting, not as a pass.
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertIn("⏳ runs at the release gate", md)
+
+    def test_the_panel_draws_the_prs_dynamic_tests_from_the_release_gate(self):
+        # The panel image of the PR's own dynamic tests: each check's timings (median ms) as the
+        # release gate measured them on the lane, or its wall time when it records none.
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        doc["tests"] = list(doc.get("tests") or []) + [
+            {"id": "verify/giga/checks_startkind.py::startkind.resume.remote_decode", "kind": "giga"},
+            {"id": "verify/giga/checks_keyed_create.py::lifecycle.create_named_unkeyed", "kind": "giga"}]
+        g = pr_report.gate_eval(GATE_METRICS)
+        g["checks"] = {
+            "startkind.resume.remote_decode": {"status": "pass", "timings": {"resume_decode_ttfc": [2501.6, 2413.2, 2450.0]}},
+            "lifecycle.create_named_unkeyed": {"status": "fail", "timings": {}, "wall_ms": 1830.4}}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g])
+        top = md.split("<details>")[0]
+        self.assertIn('title "Dynamic tests on the lane, release gate: 1 pass, 1 not passing (median ms)"', top)
+        self.assertIn("bar [2450.0, 1830.4]", top)
+        self.assertIn('x-axis ["remote_decode resume_decode_ttfc", "create_named_unkeyed wall"]', top)
+        # No gate yet, or a gate that carried none of them: no chart (the table says why).
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertNotIn("Dynamic tests on the lane", md)
+        g["checks"] = {}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g])
+        self.assertNotIn("Dynamic tests on the lane", md)
+
+    def test_a_feature_without_a_dynamic_test_says_so(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
+        self.assertIn("| Dynamic test | ❌ none named", md)
 
     def test_without_one_the_report_still_says_no_gate_run(self):
         doc = {k: v for k, v in DOC.items() if k != "eval"}
