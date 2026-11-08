@@ -77,7 +77,8 @@ import {
   resumeHostHops, resumeFlapHostCap,
   hostInflightUnarchiveCount, unarchiveHomeSpillMax,
 } from '../scheduler';
-import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { withSpawnSlot, SpawnBusyError, spawnAdmissionCap } from '../spawnAdmission';
+import { requestPoolMax } from '../db/poolSize';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
 import { effectiveOrgPool, orgPoolViolation, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
@@ -4537,6 +4538,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Set once a spawn transaction has begun; see the finally.
     let spawnTxBegan = false;
     let plainIdentityAttempt = false;
+    let keyOnlyTransaction = false;
+    let gateRefusal: Response | null = null;
+    let gateError: { error: unknown } | null = null;
 
     timing.mark('pre');
     try {
@@ -4544,34 +4548,65 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // host reservation can run beside the org admission, not a flight after it.
     // Join BOTH before judging a denial/error and record all acquired resources
     // first: the finally must return a late reservation or admission as well.
-    // Denied requests may briefly reserve capacity, never start a transaction.
-    const [admission, reservation] = await Promise.allSettled([
-      (async () => {
-        if (!skipSpawnLock) return null;
-        const pool = effectiveOrgPool(auth.orgId, await regionSupply());
-        return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
-          cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-          maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
-        });
-      })(),
-      reserveEarly ? reserveHost(unpinnedPlacement(undefined, null)) : Promise.resolve(undefined),
-    ]);
-    if (reservation.status === 'fulfilled') early = reservation.value;
-    const adm = admission.status === 'fulfilled' ? admission.value : null;
-    if (adm?.admitted) {
-      inflightAdmissionId = adm.id;
-      inflightGated = adm.gated;
-    }
-    if (admission.status === 'rejected') throw admission.reason;
-    if (adm && !adm.admitted) {
-      if (adm.kind === 'pool') {
-        auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
-        return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
+    // Ordinary denied requests never start a transaction; the bounded keyed
+    // path below may hold only a SELECT, never a downstream write.
+    // A plain keyed spawn may carry only its authoritative key SELECT while
+    // these external autocommit gates run. Never hold a request connection
+    // waiting on another when the spawn bound is disabled (or the pool is too
+    // small). Capability-bearing creates keep the ordinary late read wave.
+    const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
+      && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
+      && attachSet.length === 0 && !netPolicy && !scratchReq
+      && preparedMounts.length === 0 && heldMounts.length === 0
+      && !snapshotConfigForTemplate(tpl.name, tpl.id);
+    let gates: Promise<Response | null> | undefined;
+    // Owned by the request, not a transaction callback: read-only backend and
+    // connection retries must never acquire a second admission/reservation.
+    const acquireGates = () => gates ??= (async (): Promise<Response | null> => {
+      const [admission, reservation] = await Promise.allSettled([
+        (async () => {
+          if (!skipSpawnLock) return null;
+          const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+          return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
+            cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+            maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
+          });
+        })(),
+        reserveEarly ? reserveHost(unpinnedPlacement(undefined, null)) : Promise.resolve(undefined),
+      ]);
+      if (reservation.status === 'fulfilled') early = reservation.value;
+      const adm = admission.status === 'fulfilled' ? admission.value : null;
+      if (adm?.admitted) {
+        inflightAdmissionId = adm.id;
+        inflightGated = adm.gated;
       }
-      return inflightExceeded(adm.inflight, adm.cap);
+      if (admission.status === 'rejected') throw admission.reason;
+      if (adm && !adm.admitted) {
+        if (adm.kind === 'pool') {
+          auditPoolExceeded(auth, c, adm.resource, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap });
+          return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
+        }
+        return inflightExceeded(adm.inflight, adm.cap);
+      }
+      if (reservation.status === 'rejected') throw reservation.reason;
+      if (reserveEarly) timing.mark('reserve');
+      return null;
+    })();
+    if (!overlapKeyGates) {
+      const refusal = await acquireGates();
+      if (refusal) return refusal;
     }
-    if (reservation.status === 'rejected') throw reservation.reason;
-    if (reserveEarly) timing.mark('reserve');
+    const authoritativeKeyQuery = (tx: any) => tx.select({
+      sandboxId: sandboxIdempotencyKeys.sandboxId,
+      requestHash: sandboxIdempotencyKeys.requestHash,
+      response: sandboxIdempotencyKeys.response,
+    }).from(sandboxIdempotencyKeys).where(and(
+      eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+      eq(sandboxIdempotencyKeys.actorKey, actorKey),
+      eq(sandboxIdempotencyKeys.key, idemKey!),
+    )).limit(1);
+    // A throw before any downstream transaction work has started proves that
+    // this optimized key-only transaction cannot have consumed the reservation.
     let firstAttempt = true;
     while (true) {
     // Reconciliation retries need a NEW reservation, including after a null
@@ -4608,8 +4643,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     await withSpawnSlot(() => withRetry(() => pipelinedTransaction(db, spawnBody(async (tx: any) => {
       timing.mark('slot_begin');
-      spawnTxBegan = true;
       const firstSpawnAttempt = ++spawnAttempts === 1;
+      let openingKey: any[] | undefined;
+      if (overlapKeyGates) {
+        keyOnlyTransaction = true;
+        const [key] = inOrder(tx, [authoritativeKeyQuery(tx)]);
+        // A gate refusal/error must win over a speculative key error, but no
+        // pending query may outlive the transaction callback.
+        const [gate, read] = await Promise.allSettled([acquireGates(), key]);
+        if (gate.status === 'rejected') { gateError = { error: gate.reason }; throw gate.reason; }
+        if (gate.value) { gateRefusal = gate.value; return; }
+        if (read.status === 'rejected') throw read.reason;
+        openingKey = read.value;
+      }
+      keyOnlyTransaction = false;
+      spawnTxBegan = true;
       plainIdentityAttempt = false;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
@@ -4697,20 +4745,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // concurrent duplicate returns 429 (cap or inflight) or 503 (no
         // capacity) before ever reaching the key INSERT below.
         if (idemKey) {
-          const keyQuery = tx.select({
-            sandboxId: sandboxIdempotencyKeys.sandboxId,
-            requestHash: sandboxIdempotencyKeys.requestHash,
-            response: sandboxIdempotencyKeys.response,
-          }).from(sandboxIdempotencyKeys).where(and(
-            eq(sandboxIdempotencyKeys.orgId, auth.orgId),
-            eq(sandboxIdempotencyKeys.actorKey, actorKey),
-            eq(sandboxIdempotencyKeys.key, idemKey),
-          )).limit(1);
+          const keyQuery = authoritativeKeyQuery(tx);
           // Dispatch the key query first, before the speculative read wave.
           // inOrder hands it to postgres-js synchronously, unlike a lazy
           // builder's .then(), so the original lookup stays first on the wire.
-          let keyRead: PromiseLike<any> = keyQuery;
-          if (early && skipSpawnLock) {
+          let keyRead: PromiseLike<any> = openingKey ? Promise.resolve(openingKey) : keyQuery;
+          if (!openingKey && early && skipSpawnLock) {
             [keyRead] = inOrder(tx, [keyQuery]);
             earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
             // Says in [create-timing] that this create took this path: a keyed
@@ -4808,13 +4848,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
-      // Plain unkeyed creates need no host capability or snapshot inventory.
+      // Plain cold creates need no host capability or snapshot inventory.
       // The live name/CID unique indexes, not their advisory probes, arbitrate
       // concurrent owners. Only the first admitted, unlocked attempt may omit
       // that read wave: retries retain the ordinary fresh CID allocator and
       // host/name reads. The INSERT below reads region and its existing trigger
       // stamps placed_pool, so neither fact is reused from the reservation.
-      const plainIdentity = !!early && firstSpawnAttempt && !idemKey
+      const plainIdentity = !!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
         && preparedMounts.length === 0 && heldMounts.length === 0
@@ -5376,6 +5416,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         await earlyPlacement;
       }
     })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e)) }));
+    if (gateRefusal) return gateRefusal;
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.
@@ -5399,7 +5440,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     break;
     }
-    } catch (e: any) {
+    } catch (caught: any) {
+      // A speculative key SQL error may also reject the driver's transaction
+      // scope. External gates still decide first, exactly as before overlap.
+      if (gateRefusal) return gateRefusal;
+      const e: any = (gateError as { error: unknown } | null)?.error ?? caught;
       // Spawn admission shed. This control plane is already running as many
       // spawn transactions as it can without starving the rest of its database
       // pool. 503 (not 429): nothing about the CALLER is wrong and nothing was
@@ -5461,6 +5506,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
           early = undefined;
         }
+        // Identity-at-INSERT can encounter the name index before the key
+        // index for an identical keyed racer. After proven rollback, the
+        // winner's authoritative actor-scoped key decides replay/mismatch.
+        if (plainIdentityAttempt && idemKey) {
+          const [winner] = await db.select().from(sandboxIdempotencyKeys).where(and(
+            eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+            eq(sandboxIdempotencyKeys.actorKey, actorKey),
+            eq(sandboxIdempotencyKeys.key, idemKey),
+          )).limit(1);
+          if (winner) {
+            if (winner.requestHash !== requestHash) return c.json({
+              error: 'this Idempotency-Key was already used with a different request body',
+              code: 'idempotency_key_reused',
+            }, 422);
+            const replay = await resolveReplay(winner.sandboxId, (winner.response as any) ?? null);
+            if (replay) return replay;
+          }
+        }
         return c.json({ error: `name '${raw.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: raw.name }, 409);
       }
       // A vsock-cid collision that survived every in-tx retry means the host is
@@ -5484,7 +5547,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this reservation is the only allocation for. Releasing it would undercount
       // the host, which admits more than fits; keeping it overcounts until the
       // reconciler's per-cycle recompute, which is the safe direction.
-      if (early && !earlyKept && !spawnTxBegan) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
+      if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
 
