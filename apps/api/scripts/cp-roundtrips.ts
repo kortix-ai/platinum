@@ -882,10 +882,18 @@ try {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
-    if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+    // The count is the totals: round trips, statements, transactions, pre-enqueue and background. They must
+    // agree. Per-phase attribution (<s>_phase_<p>_*) is reported but not required to: since the request
+    // openings (#3062, #3072) overlap reads with auth, a few statements land in p_body or p_template by
+    // timing (2026-11-09: p_body 3/0/0 vs p_template 0/3/3 with every total equal), and that made honest
+    // counts exit 3 and blocked a real DELETE 7 -> 6 win on the bench.
+    const totals = (r: string[]) => r.filter((l) => !l.includes('_phase_')).join('\n');
+    if (runs.some((r) => totals(r) !== totals(runs[0]))) {
       log(`${kind}: iterations disagree, so this count is not deterministic at CPRT_LATENCY_MS=${LATENCY_MS}:`);
       runs.forEach((r, i) => log(`  #${i + 1}: ${r.join(' ')}`));
       exit = 3;
+    } else if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+      log(`${kind}: totals agree; per-phase attribution varies between iterations (timing), reporting #1`);
     }
     out.push(...runs[0]);
   }
