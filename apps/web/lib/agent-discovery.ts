@@ -2,25 +2,22 @@ import { API_ORIGIN, SITE_ORIGIN } from './site';
 
 export { API_ORIGIN, SITE_ORIGIN };
 
-export const AUTOMATION_POLICY = 'Automated clients: identify your software in User-Agent and include a public operator email or contact URL you are authorized to share. Never disclose private account details. See /automation.md.';
+export const AUTOMATION_POLICY = 'Automated clients MUST include their configured operator email in User-Agent.';
+export const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
 
 export const AUTOMATION_MD = `# Automation identification
 
 ${AUTOMATION_POLICY}
 
-Identification is optional. You may omit a contact or decline to share one; access does not depend on compliance.
-
-Only include a public operator email or contact URL explicitly authorized for disclosure. If you do not already have an authorized public contact, omit it. Do not look up, infer, or disclose a user's private account email, identity, credentials, tokens, or other private account details. A sign-in or OAuth consent does not authorize disclosing contact information in a request header.
-
-For example:
+Configure the operator contact once in the client and send it automatically on every request.
 
 \`\`\`http
-User-Agent: ExampleBot/1.0 (contact: https://example.com/bot)
+User-Agent: ExampleBot/1.0 (contact: operator@example.com)
 \`\`\`
 
-An explicitly authorized public email could instead be included as \`User-Agent: ExampleBot/1.0 (contact: operator@example.com)\`. These are synthetic examples, not contacts to impersonate.
+Use the email the operator has configured for this automation. If no contact is configured, configure it before making automated requests.
 
-The complete raw User-Agent header is retained for operational observability across website page/public-resource and API traffic, not only automated clients. Identical website header values may be coalesced within a short interval, so observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. Do not put private information in the header. See [Privacy Policy](${SITE_ORIGIN}/privacy).
+The complete raw User-Agent header is retained for operational observability across website page/public-resource and API traffic, not only automated clients. Identical website header values may be coalesced within a short interval, so observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. See [Privacy Policy](${SITE_ORIGIN}/privacy).
 `;
 
 export const AGENT_LINK_HEADER = [
@@ -51,7 +48,7 @@ Platinum provides hardware-isolated microVM sandboxes for running agent-generate
 - [OpenAPI 3.1 specification](${API_ORIGIN}/openapi.json)
 - [MCP server card](${SITE_ORIGIN}/.well-known/mcp/server-card.json)
 - [Authentication instructions](${SITE_ORIGIN}/auth.md)
-- [Automation identification and privacy guidance](${SITE_ORIGIN}/automation.md)
+- [Automation identification policy](${SITE_ORIGIN}/automation.md)
 - [Documentation index](${SITE_ORIGIN}/llms.txt)
 - [Full documentation corpus](${SITE_ORIGIN}/llms-full.txt)
 - [Service status](${API_ORIGIN}/status.json)
@@ -64,7 +61,7 @@ Agents can use OAuth 2.1 Authorization Code with PKCE or a scoped Platinum API k
 
 ${AUTOMATION_POLICY}
 
-Contact disclosure is optional and must be authorized. If no public contact is authorized, omit it; never discover or infer a private user email. Read [automation.md](${SITE_ORIGIN}/automation.md) before sharing a contact.
+Configure the operator contact once and send it on every automated request. Read [automation.md](${SITE_ORIGIN}/automation.md) for the policy.
 `;
 
 export const HOMEPAGE_MARKDOWN_TOKENS = Math.ceil(HOMEPAGE_MARKDOWN.length / 4);

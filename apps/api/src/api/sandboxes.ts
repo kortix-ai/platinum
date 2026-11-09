@@ -3576,7 +3576,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // row uncached for this request so the later caps gate need not ask twice.
     // Explicit ids and ordinary names retain their existing opening wave.
     const freshNamedCaps = !!(mountSpecs.length && tplEarlyKey && !tplEarlyKey.startsWith('tpl_'));
-    const tplEarly = tplEarlyKey ? (freshNamedCaps ? lookupFreshTemplate(tplEarlyKey, auth)
+    const mountedOpening = freshNamedCaps ? await createOpening?.mounts?.(mountSpecs) : undefined;
+    const tplEarly = tplEarlyKey ? (freshNamedCaps ? (mountedOpening ? createOpening!.template() : lookupFreshTemplate(tplEarlyKey, auth))
       : createOpening && createOpening.key === tplEarlyKey
         ? createOpening.template() : lookupTemplate(tplEarlyKey, auth)) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
@@ -3585,7 +3586,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the caps read as the same reply barrier. Caps stay fresh per request, not
     // in tplCache; a deprecated-id redirect uses the resolved template's later
     // read instead. Names/defaults/images keep their original lookup path.
-    const resolvedVolumes: ResolvedVolumes = new Map();
+    const resolvedVolumes: ResolvedVolumes = mountedOpening?.resolved ?? new Map();
     const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
     const mountReadId = mountSpecs.length && !raw.image && typeof raw.template === 'string'
       && raw.template.startsWith('tpl_') && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
@@ -3594,7 +3595,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Say in [create-timing] that these reads went early: a mounted create by
     // name passes every test and never gets here. No time, no phase moved.
     if (mountReadId) timing.charge('mount_wave', 0);
-    let openingAffinity: { ids: string[]; read: Promise<Awaited<ReturnType<typeof volumeAffinityHosts>> | null> } | null = null;
+    let openingAffinity: { ids: string[]; read: Promise<Awaited<ReturnType<typeof volumeAffinityHosts>> | null> } | null = mountedOpening ? { ids: mountedOpening.ids, read: mountedOpening.read } : null;
     // Routing's org-scoped volume inputs do not depend on the template's ID.
     // A keyed named-template lookup can carry the same opening snapshot; caps
     // still wait for its resolved ID below (including deprecated redirects).
@@ -3607,7 +3608,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const routingSpecs = requiredSpecs.length ? requiredSpecs : mountSpecs;
       if (!raw.root_volume && mountSpecs.every((s) => VOLUME_ID_RE.test(s.volume) && !s.ref)) {
         const ids = [...new Set(routingSpecs.map((s) => s.volume))];
-        resolveMountVolumes(auth.orgId, routingSpecs, resolvedVolumes, ids);
+        if (!mountedOpening) resolveMountVolumes(auth.orgId, routingSpecs, resolvedVolumes, ids);
         const read = openingVolumeAffinity(auth.orgId, routingSpecs, resolvedVolumes)!;
         read.catch(() => {});
         openingAffinity = { ids, read };
@@ -8005,7 +8006,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const retryableFailedStart = sbx.state === 'failed-start' && !!sbx.startedAt;
     // A required sub_path mount with no image to boot on gets one first, bounded
     // under the request's idle timeout (SERVER_IDLE_TIMEOUT_S).
-    if (sbx.state === 'stopped' || sbx.state === 'archived' || retryableFailedStart) await settleBootImages(id);
+    if (sbx.state === 'stopped' || sbx.state === 'archived' || retryableFailedStart) await settleBootImages(id, undefined, sbx.bootImageMounts);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
       // A start in flight is joined, a running box answers 200 (see joinOrRefuseStart).
       // No credit gate here on purpose: nothing new starts. A box that is NOT

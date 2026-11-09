@@ -31,6 +31,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `PT_CP_ADVERTISE_IP` | `PT_PRIVATE_IP`. Hosts accept `:18048` only from it. |
 | `PT_EDGE_DATABASE_URL` | Postgres at `PT_PRIVATE_IP`. Given to each host's edge proxy. |
 | `PT_S3_ENDPOINT` | `http://<PT_PRIVATE_IP>:<PT_S3_PORT>`, the bundled store |
+| `PT_EDGE_PORT` | `80`. The port each host's edge proxy listens on and the server dials. `8080` on [one machine](single-server.md). |
 
 ## Set endpoints and images
 
@@ -96,6 +97,8 @@ Without a provider, the server logs each message's subject and recipient and sen
 | Setting | Default | Meaning |
 |---|---|---|
 | `PT_S3_ENDPOINT` | the bundled store | `host[:port]` (HTTPS) or a full `http(s)://host[:port]` URL |
+| `PT_S3_PUBLIC_ENDPOINT` | `PT_S3_ENDPOINT` | Endpoint API clients upload to, for Dockerfile build contexts. Same forms as `PT_S3_ENDPOINT`. Set it when `PT_S3_ENDPOINT` is private. The server and hosts keep `PT_S3_ENDPOINT` |
+| `PT_S3_PUBLIC_DOMAIN` | empty | Public hostname Caddy serves the bundled store on, when you enable the optional Caddyfile block |
 | `PT_S3_REGION` | `us-east-1` | |
 | `PT_S3_BUCKET` | `platinum` | |
 | `PT_S3_PREFIX` | empty | Key prefix inside the bucket |
