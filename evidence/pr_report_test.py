@@ -446,6 +446,42 @@ class PrDynamicTests(unittest.TestCase):
         self.assertIn("bars after, line before", md)
         self.assertIn('"before"', pr_report.pr_dynamic_embed(d))   # a later CI post keeps the before
 
+    LC = {"before": {"create": {"p50": 704, "p90": 762, "n": 10}, "start": {"p50": 285, "n": 10}, "stop": {"p50": 513, "n": 10},
+                     "exec1": {"p50": 58, "n": 10}, "exec2": {"p50": 24, "n": 10}, "cp_start": {"p50": 263, "n": 10}},
+          "after": {"create": {"p50": 690, "p90": 750, "n": 10}, "start": {"p50": 420, "n": 10}, "stop": {"p50": 380, "n": 10},
+                    "exec1": {"p50": 60, "n": 10}, "exec2": {"p50": 25, "n": 10}, "host_stop": {"p50": 300, "n": 10}}}
+
+    def test_every_lane_run_shows_create_resume_stop_before_and_after(self):
+        # 2026-11-09 (user): "why only 1 metric, where is create resume": #3141's report showed only the check
+        # its evidence named. The runner measures lane-perf on every head; the report shows it.
+        d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 158/158", "at": "t", "baseline": "f8d2ffbe378f-x",
+             "lifecycle": self.LC, "checks": {"lifecycle.delete_twice_then_404": {"status": "pass", "wall_ms": 887}}}
+        md = self.render(("success", "✅ PASS · light 158/158"), d)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])   # a worse resume blocks nothing
+        self.assertIn("| `lifecycle` | create p50 | 704 ms | 690 ms | -14 ms (-2%) |", md)
+        self.assertIn("| `lifecycle` | resume p50 | 285 ms | 420 ms | 🔴 +135 ms (+47%) |", md)
+        self.assertIn("| `lifecycle` | stop p50 | 513 ms | 380 ms | 🟢 -133 ms (-26%) |", md)
+        self.assertNotIn("CP start p50", md)       # measured by one run only: no row
+        self.assertNotIn("host stop p50", md)
+        self.assertIn('title "Lifecycle on the lane, this PR (p50 ms of 10; bars after, line before)"', md)
+        self.assertIn('x-axis ["create", "resume", "stop", "first exec", "exec after resume"]', md)
+        self.assertIn("bar [690, 420, 380, 60, 25]", md)
+        self.assertIn("line [704, 285, 513, 58, 24]", md)
+        self.assertEqual(pr_report.pr_dynamic_from(pr_report.pr_dynamic_embed(d), PR["head"]["sha"])["lifecycle"], self.LC)
+
+    def test_no_reference_lifecycle_draws_the_bars_alone_and_no_rows(self):
+        d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 158/158", "at": "t",
+             "lifecycle": {"after": self.LC["after"], "before": None}, "checks": {}}
+        md = self.render(("success", "✅ PASS · light 158/158"), d)
+        self.assertIn('title "Lifecycle on the lane, this PR (p50 ms of 10)"', md)
+        self.assertNotIn("| `lifecycle` |", md)
+        self.assertEqual(pr_report.lifecycle_chart(None), "")
+        self.assertEqual(pr_report.lifecycle_rows({"after": None, "before": None}), [])
+
+    def test_a_skipped_job_has_no_negative_time(self):
+        self.assertEqual(pr_report._dur("2026-11-09T09:00:00Z", "2026-11-09T08:16:45Z"), "—")
+        self.assertEqual(pr_report._dur("2026-11-09T09:00:00Z", "2026-11-09T09:07:00Z"), "7m 00s")
+
     def test_a_feature_merged_before_pr_runs_is_not_outstanding(self):
         merged = dict(PR, merged_at="2026-11-08T11:00:00Z")
         md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g")

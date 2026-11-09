@@ -36,7 +36,7 @@ import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { specSteps } from './templateSpecSteps';
-import { s3Cfg, presignObjectUrl } from '../s3';
+import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
@@ -1152,8 +1152,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const contextS3Key = `build-contexts/${ulid()}.tar.gz`;
     // 1h to upload — generous for a multi-100MB context over a slow link.
     // presignObjectUrl, not Bun's presign(): that one 403s for an access key
-    // holding a reserved character (Scaleway's key@project form), see s3.ts.
-    const uploadUrl = await presignObjectUrl(s3, contextS3Key, { method: 'PUT', expiresIn: 3600 });
+    // holding a reserved character (Scaleway's key@project form), see s3.ts. Signed for the
+    // client-facing endpoint (PT_S3_PUBLIC_ENDPOINT); hosts keep PT_S3_ENDPOINT.
+    const uploadUrl = await presignObjectUrl(clientS3Cfg(s3), contextS3Key, { method: 'PUT', expiresIn: 3600 });
     await audit(c, 'template.upload_presigned', { resourceType: 'template',
       metadata: { context_s3_key: contextS3Key } });
     return c.json({ context_s3_key: contextS3Key, upload_url: uploadUrl });

@@ -299,11 +299,12 @@ DYNAMIC_CONTEXT = "Benchmaxxer / dynamic"
 
 
 def dynamic_problem(state):
-    """What a feature PR's head lacks, from its `Benchmaxxer / dynamic` status ((state, description) or
-    None): None when it passed on the lane."""
+    """What a PR's head lacks, from its `Benchmaxxer / dynamic` status ((state, description) or None): None
+    when it passed on the lane."""
     if state is None:
-        return ("the dynamic test has not run on this head: the lane runner rolls the PR head onto the load lane, "
-                "runs its evidence's giga checks and posts `Benchmaxxer / dynamic` (pr-dynamic.py)")
+        return ("the lane run has not happened on this head: the bench rolls the PR head onto the load lane, runs "
+                "the light suite (and a feature's evidence giga checks) and posts `Benchmaxxer / dynamic`; a PR "
+                "idle over 48 h is submitted once it moves (push, or update the branch)")
     st, desc = state
     if st == "success":
         return None
@@ -340,20 +341,20 @@ def live_pr(repo, number, token):
 def pr_verdict(needs, title, labels, prior, dynamic=None, draft=False):
     """verdict() for a pull_request event: the suite, the PR's own rules, and on an event that did not
     run the suite, the verdict of the run that did. prior: a callable returning that run's gate.
-    dynamic: a callable returning the head's `Benchmaxxer / dynamic` status; a feature PR merges only
-    once its dynamic tests passed on the lane on this exact head (no callable: not proven)."""
+    dynamic: a callable returning the head's `Benchmaxxer / dynamic` status; every PR merges only once its
+    lane run passed on this exact head (no callable: not proven). Owner, 2026-11-09: "enforced before
+    merge, all should pass": a feature's named dynamic tests, every PR's light suite (pr_dynamic_controller)."""
     ok, problems, proven = verdict(needs)
     problems = list(problems) + pr_rules(title, labels)
     if draft:   # a skipped gate reads as green to GitHub, so a draft's gate runs and is red
         problems.insert(0, "a draft: mark it ready for review to be judged (a draft's gate is never green)")
-    if "feature" in set(labels or []) or FEATURE_TITLE.match(title or ""):
-        try:
-            state = dynamic() if dynamic else None
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            state = ("error", f"status unreadable ({e.__class__.__name__})")
-        p = dynamic_problem(state)
-        if p:
-            problems.append(p)
+    try:
+        state = dynamic() if dynamic else None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        state = ("error", f"status unreadable ({e.__class__.__name__})")
+    p = dynamic_problem(state)
+    if p:
+        problems.append(p)
     if (needs.get("changes") or {}).get("result") == "skipped" and "ready-for-test" in set(labels or []):
         try:
             last = prior()

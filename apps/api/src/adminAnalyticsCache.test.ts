@@ -24,3 +24,14 @@ test('capacity.json keeps its history reads cached with a stale window', () => {
   for (const key of ['admin:capacity:states', 'admin:capacity:rejections', 'admin:capacity:hourly']) expect(body).toContain(`cachedAnalytics('${key}'`);
   expect(body.match(/staleMs: CAPACITY_HISTORY_STALE_MS/g)?.length).toBe(3);
 });
+
+test('the top-orgs warmer fills the SAME cache entry the route reads', () => {
+  const warmer = src.slice(src.indexOf('export function startAdminWarmers'), src.indexOf('export function startAdminWarmers') + 900);
+  const body = route('/top-orgs.json');
+  const call = "cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(topOrgsQuery()), { staleMs: TOP_ORGS_STALE_MS })";
+  expect(body).toContain(call);
+  expect(warmer).toContain(call);
+  // Inside the stale window, so a warm entry never expires between two warms.
+  expect(warmer).toMatch(/setInterval\(warm, 50 \* 60_000\)/);
+  expect(src).toContain('const TOP_ORGS_STALE_MS = 60 * 60_000;');
+});

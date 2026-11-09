@@ -27,6 +27,7 @@ import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { mountPlacementForRows } from '../vol/mounts';
+import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -4573,11 +4574,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A plain keyed spawn may carry only its authoritative key SELECT while
     // these external autocommit gates run. Never hold a request connection
     // waiting on another when the spawn bound is disabled (or the pool is too
-    // small). Capability-bearing creates keep the ordinary late read wave.
+    // small). Secrets/policy/scratch/snapshot creates keep the late read wave.
+    // Mounts retain their reservation requirements and locked write pass below.
     const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
-      && preparedMounts.length === 0 && heldMounts.length === 0
       && !snapshotConfigForTemplate(tpl.name, tpl.id);
     let gates: Promise<Response | null> | undefined;
     // Owned by the request, not a transaction callback: read-only backend and
@@ -4868,7 +4869,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
-      // Plain cold creates need no host capability or snapshot inventory.
+      // Capability-free cold creates need no host/snapshot inventory read.
+      // Mount capabilities were required by reservation; mount rows and their
+      // locked freshness/single-writer checks still run unchanged below.
       // The live name/CID unique indexes, not their advisory probes, arbitrate
       // concurrent owners. Only the first admitted, unlocked attempt may omit
       // that read wave: retries retain the ordinary fresh CID allocator and
@@ -4877,7 +4880,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const plainIdentity = !!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
-        && preparedMounts.length === 0 && heldMounts.length === 0
         && !snapshotConfigForTemplate(tpl.name, tpl.id);
       plainIdentityAttempt = plainIdentity;
       let placement: Awaited<ReturnType<typeof schedule>>;
@@ -5083,6 +5085,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Drain every reply and prefer row failure to aborted mount queries.
         const t0 = performance.now();
         const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        if (plainIdentity) plainInserted = ordered[0];
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         // Timing only: settles never change, and both handlers swallow, so nothing here can
         // reject or reorder the joins below.
@@ -7390,6 +7393,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       mem_limit_mb: live?.mem_limit_mb ?? null,
       disk_used_mb: live?.disk_used_mb ?? null,
     });
+  })
+
+  // GET /:id/events — what happened to this sandbox (failed starts, retries,
+  // memory not restored, disk pressure, ...), newest first. The customer view
+  // of the operator timeline: same query (sandboxTimeline.ts), but only an
+  // allowlist of kinds, each as a fixed type + message + numeric detail; host
+  // ids, addresses and command errors never leave. ?limit= (default 50, max
+  // 200) and ?before=<event id> page backwards; next_cursor is the id to pass.
+  .get('/:id/events', async (c) => {
+    const { sbx } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const limit = Math.min(Math.max(Number.parseInt(c.req.query('limit') ?? '50') || 50, 1), SANDBOX_EVENTS_MAX);
+    const before = c.req.query('before') || undefined;
+    const rows = await sandboxEventRows(sbx.id, { limit: limit + 1, before, kinds: PUBLIC_EVENT_KINDS });
+    const page = rows.slice(0, limit);
+    const events = page.map(publicSandboxEvent).filter((e): e is NonNullable<typeof e> => e !== null);
+    return c.json({ events, next_cursor: rows.length > limit ? page[page.length - 1].id : null });
   })
 
   // GET /:id/usage — cumulative billed usage for THIS sandbox (cpu-hours,

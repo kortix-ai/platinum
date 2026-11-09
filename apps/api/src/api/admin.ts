@@ -58,6 +58,8 @@ import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArc
 import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { adminUserAgentsRoute } from './adminUserAgents';
+import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -93,6 +95,23 @@ const TOP_ORGS_TTL_MS = 5 * 60_000;
 const CAPACITY_PLAN_TTL_MS = 60_000;
 const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
+
+/**
+ * Keep this process's top-orgs answer warm. Its cold read is ~5 s on prod
+ * (2026-11-09: the archived count walks ~69k index entries, each a heap visit
+ * on a hot table), so the first viewer after a deploy or an idle hour waited for
+ * it. Once 90 s after start, then every 50 minutes: inside the stale window, so
+ * every viewer gets an answer at once while cachedAnalytics refreshes behind it.
+ * Same key and read as the route below, so they share one cache entry.
+ */
+export function startAdminWarmers(): void {
+  const warm = () => {
+    void cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(topOrgsQuery()), { staleMs: TOP_ORGS_STALE_MS })
+      .catch((e: any) => console.warn(`[admin] top-orgs warm failed: ${e?.message ?? e}`));
+  };
+  setTimeout(warm, 90_000).unref?.();
+  setInterval(warm, 50 * 60_000).unref?.();
+}
 /** profitability.json: fresh for a minute, served stale up to 15 min while it refreshes. */
 const PROFITABILITY_TTL_MS = 60_000;
 const PROFITABILITY_STALE_MS = 15 * 60_000;
@@ -372,6 +391,8 @@ export function summarizeCpuProfile(raw: unknown, top = 40) {
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
+
+  .route('/', adminUserAgentsRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
@@ -3180,15 +3201,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Useful for "why did this sandbox fail" investigations — joins the
   // failed_start + invm_unreachable + phantom_reaped events in one place.
   .get('/sandboxes/:id/events', async (c) => {
-    const id = c.req.param('id');
-    const rows = await db.execute(sql`
-      SELECT id, ts, host_id, sandbox_id, kind, severity, message, context
-        FROM host_events
-       WHERE sandbox_id = ${id}
-       ORDER BY ts DESC
-       LIMIT 200
-    `);
-    return c.json(rows);
+    return c.json(await sandboxEventRows(c.req.param('id')));
   })
   // GET /internal/admin/events — fleet-wide event search. Same filters as
   // per-host, plus host_id and severity. Use this for "what's broken right

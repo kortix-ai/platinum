@@ -1663,6 +1663,14 @@ class Sandbox:
         ~30s after start)."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/metrics"))
 
+    def events(self, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        """GET /:id/events — what happened to this sandbox (failed starts,
+        retries, disk pressure, ...), newest first, as ``{"events": [...],
+        "next_cursor": ...}``. ``limit`` defaults to 50 (max 200); ``before`` is
+        the previous page's ``next_cursor``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/events",
+                               query={"limit": limit, "before": before}))
+
     def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
         cost) plus live utilisation; ``since_ms`` bounds the window."""

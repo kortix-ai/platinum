@@ -29,7 +29,7 @@ PR_DYNAMIC_EMBED = re.compile(r"<!-- pr-dynamic:(\{.*?\}) -->", re.S)
 def pr_dynamic_embed(d):
     """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
     keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
-            "baseline": d.get("baseline"),
+            "baseline": d.get("baseline"), "lifecycle": d.get("lifecycle"),
             "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms", "before")} for c, r in (d.get("checks") or {}).items()}}
     return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
 
@@ -439,6 +439,8 @@ def _dur(a, b):
         return ""
     t = lambda s: time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
     s = int(t(b) - t(a))
+    if s < 0:        # a skipped job: GitHub stamps it completed before it 'started' (#3141's report read -2595s)
+        return "—"
     return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
@@ -599,6 +601,53 @@ def before_after_rows(checks):
     return out
 
 
+# lane-perf.py's steps, as the PR runner records them (lifecycle.after: this head; lifecycle.before: the release
+# gate's reference run). The client's round trips first: what a user of the API waits for.
+LIFECYCLE = (("create", "create"), ("start", "resume"), ("stop", "stop"), ("exec1", "first exec"),
+             ("exec2", "exec after resume"), ("cp_create", "CP create"), ("cp_start", "CP start"),
+             ("host_create", "host create"), ("host_start", "host start"), ("host_stop", "host stop"))
+CLIENT_STEPS = 5
+
+
+def _p50(d, k):
+    v = ((d or {}).get(k) or {}).get("p50") if isinstance((d or {}).get(k), dict) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def lifecycle_rows(lc):
+    """[('lifecycle', step, before, after, change cell)] of every step both runs measured (p50 ms), flagged as
+    before_after_rows flags a time. Informational, like every before/after."""
+    if not isinstance(lc, dict):
+        return []
+    out = []
+    for k, label in LIFECYCLE:
+        b, v = _p50(lc.get("before"), k), _p50(lc.get("after"), k)
+        if b is None or v is None:
+            continue
+        d = v - b
+        pct = f" ({d / b * 100:+.0f}%)" if b else ""
+        mark = "🔴 " if v > b * WORSE_RATIO and d > WORSE_MS else ("🟢 " if v * WORSE_RATIO < b and -d > WORSE_MS else "")
+        out.append(("lifecycle", f"{label} p50", f"{round(b, 1):g} ms", f"{round(v, 1):g} ms", f"{mark}{d:+.0f} ms{pct}"))
+    return out
+
+
+def lifecycle_chart(lc):
+    """Create / resume / stop / exec on the lane, this head (bars) against the reference run (line)."""
+    if not isinstance(lc, dict):
+        return ""
+    after, before = lc.get("after"), lc.get("before")
+    steps = [(k, label) for k, label in LIFECYCLE[:CLIENT_STEPS] if _p50(after, k) is not None]
+    if not steps:
+        return ""
+    n = next((after[k].get("n") for k, _ in steps if isinstance(after[k].get("n"), int)), None)
+    line = [_p50(before, k) for k, _ in steps]
+    line = line if all(v is not None for v in line) else None
+    title = (f"Lifecycle on the lane, this PR (p50 ms{f' of {n}' if n else ''}"
+             f"{'; bars after, line before' if line else ''})")
+    return chart(title, [label for _, label in steps], [_p50(after, k) for k, _ in steps], line, y="ms",
+                 colors="#e76f51, #af8de8")
+
+
 def dynamic_chart(docs, gates):
     """The panel image of this PR's dynamic tests as the release gate ran them on the lane: each
     check's own timings (median, ms; 8 bars shared by the checks, at least 3 each); else its numeric metrics (a check like
@@ -748,7 +797,9 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [effect_chart(d) for _, d, _ in docs]
-    ba = before_after_rows(pr_dyn.get("checks")) if pr_dyn else []
+    ba = (lifecycle_rows(pr_dyn.get("lifecycle")) + before_after_rows(pr_dyn.get("checks"))) if pr_dyn else []
+    if pr_dyn:
+        charts.append(lifecycle_chart(pr_dyn.get("lifecycle")))
     if pr_dyn and pr_dyn.get("checks"):
         named = [(None, {"tests": [{"kind": "giga", "id": f"verify/giga/checks_pr.py::{c}"} for c in pr_dyn["checks"]]}, None)]
         charts.append(dynamic_chart(named, [{"checks": pr_dyn["checks"]}]).replace("Dynamic tests on the lane, release gate", "Dynamic tests on the lane, this PR"))
@@ -760,7 +811,7 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
               + "informational: a worse number is flagged for the author, never a blocker; only a failing check blocks the merge. "
               + "🔴 = a time worse by more than 25 % and 50 ms (two lane runs of the same code differ by up to ~25 %).", "",
               "| Check | Metric | Before | After | Change |", "|---|---|---:|---:|---|"]
-        L += [f"| `{c}` | {k} | {b} | {a} | {d} |" for c, k, b, a, d in ba[:12]] + [""]
+        L += [f"| `{c}` | {k} | {b} | {a} | {d} |" for c, k, b, a, d in ba[:20]] + [""]
     charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))
