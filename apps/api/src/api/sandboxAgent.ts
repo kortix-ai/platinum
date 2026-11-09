@@ -292,7 +292,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     let body: z.infer<typeof UpgradeBody>;
     try { body = UpgradeBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     // Probe BEFORE upgrading, for two reasons that both matter later: an agent
     // too old for `agent_info` is too old for `agent_upgrade` (they shipped

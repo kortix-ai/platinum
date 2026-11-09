@@ -348,6 +348,9 @@ export const auth = betterAuth({
       oauthAccessToken:  schema.bauthOAuthAccessToken,
       oauthConsent:      schema.bauthOAuthConsent,
       jwks:              schema.bauthJwks,
+      oauthResource:        schema.bauthOAuthResource,
+      oauthClientResource:  schema.bauthOAuthClientResource,
+      oauthClientAssertion: schema.bauthOAuthClientAssertion,
     },
   })),
 
@@ -1050,12 +1053,21 @@ export const auth = betterAuth({
       loginPage: `${BASE_URL}/oauth/login`,
       consentPage: `${BASE_URL}/oauth/consent`,
       scopes: [...OAUTH_SUPPORTED_SCOPES],
-      validAudiences: [oauthResource(), `${oauthResource()}/mcp`],
+      // The two audiences a token may name. Seeded into bauth_oauth_resource
+      // at boot (insert-only). Every client may request either, as before:
+      // per-client resource links are not kept, so enforcement stays off.
+      resources: [oauthResource(), `${oauthResource()}/mcp`],
+      enforcePerClientResources: false,
       grantTypes: ['authorization_code', 'refresh_token'],
       accessTokenExpiresIn: 15 * 60,
       refreshTokenExpiresIn: 30 * 24 * 60 * 60,
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,
+      // Agents register without application_type and with a loopback http or
+      // custom-scheme callback (RFC 8252). The provider's default reads a
+      // missing type as `web`, which accepts only https and refuses them;
+      // `infer` registers those as `native`. A type the client sends is kept.
+      clientRegistrationDefaultApplicationType: 'infer',
       clientRegistrationDefaultScopes: ['openid', 'profile', 'email'],
       clientRegistrationAllowedScopes: [...OAUTH_SUPPORTED_SCOPES],
       storeClientSecret: 'hashed',
@@ -1085,8 +1097,8 @@ export const auth = betterAuth({
           return orgId;
         },
       },
-      customAccessTokenClaims: async ({ user, referenceId, resource }) => {
-        if (!resource) return {};
+      customAccessTokenClaims: async ({ user, referenceId, resources }) => {
+        if (!resources?.length) return {};
         if (!user?.id || !referenceId) {
           throw new APIError('FORBIDDEN', { message: 'API access requires an active organization.' });
         }
@@ -1102,10 +1114,6 @@ export const auth = betterAuth({
       advertisedMetadata: {
         scopes_supported: [...OAUTH_SUPPORTED_SCOPES],
         claims_supported: ['sub', 'iss', 'aud', 'exp', 'iat', 'sid', 'scope', 'azp', 'org_id'],
-      },
-      silenceWarnings: {
-        oauthAuthServerConfig: true,
-        openidConfig: true,
       },
     }),
 

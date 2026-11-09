@@ -118,7 +118,7 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 
 // runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
 // values are encrypted at rest; build_env is plain (travels the build channel).
-const EnvInZ = z.record(z.object({ value: z.string(), secret: z.boolean().optional() }));
+const EnvInZ = z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() }));
 
 function isPinned(image: string): boolean {
   if (image.includes('@sha256:')) return true;
