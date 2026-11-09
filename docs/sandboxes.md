@@ -248,6 +248,32 @@ curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 
 `get` returns the record; `connect` returns a handle for further calls. Live metrics and billed usage are separate endpoints: `GET /v1/sandboxes/:id/metrics` and `GET /v1/sandboxes/:id/usage`.
 
+## Events
+
+What happened to a sandbox, newest first: failed starts and retries, memory that was not restored on start, disk pressure and resizes.
+
+```ts
+const sbx = await client.sandboxes.connect("sbx_01K…");
+const { events, next_cursor } = await sbx.events({ limit: 50 });
+const older = next_cursor && (await sbx.events({ before: next_cursor }));
+```
+
+```python
+sbx = client.sandboxes.connect("sbx_01K…")
+page = sbx.events(limit=50)
+older = sbx.events(before=page["next_cursor"]) if page["next_cursor"] else None
+```
+
+```bash
+pt sandbox events sbx_01K… --limit 50
+```
+
+```curl
+curl "$PT_API_URL/v1/sandboxes/$SBX/events?limit=50" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+Each event is `{ id, time, type, severity, message, detail }`. `type` is a stable name such as `start_failed`, `start_retried`, `memory_not_restored`, `disk_pressure` or `disk_resized`; `severity` is `info`, `warn` or `error`; `detail` holds numeric facts for some types (for example `used_pct` on `disk_pressure`) and is empty otherwise. `limit` defaults to 50 (max 200); `next_cursor` is the id to pass as `before` for older events, and is `null` at the end. Events are kept for about a week. A sandbox in another organization, or a deleted one, is a 404.
+
 ## Rename
 
 Pass `null` (Python: `None`) to clear the name.

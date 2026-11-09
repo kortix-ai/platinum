@@ -824,6 +824,27 @@ export interface SandboxSnapshotRow {
   [k: string]: unknown;
 }
 
+/** One entry of a sandbox's event timeline. */
+export interface SandboxEvent {
+  /** Opaque; pass the last one of a page as `before` to read older events. */
+  id: string;
+  /** ISO 8601. */
+  time: string;
+  /** e.g. `start_failed`, `memory_not_restored`, `disk_pressure`. New types may appear. */
+  type: string;
+  severity: 'info' | 'warn' | 'error';
+  message: string;
+  /** Numeric facts for some types (`used_pct`, `disk_gb`, ...); empty otherwise. */
+  detail: Record<string, number>;
+}
+
+export interface SandboxEventsPage {
+  /** Newest first. */
+  events: SandboxEvent[];
+  /** Pass as `before` for the next (older) page; null at the end. */
+  next_cursor: string | null;
+}
+
 export interface SandboxMetrics {
   ts: string;
   state: string;
@@ -1956,6 +1977,13 @@ export class Sandbox {
    *  (live values are null until the first heartbeat sample, ~30 s after start). */
   async metrics(): Promise<SandboxMetrics> {
     return this.client.request('GET', `/v1/sandboxes/${this.id}/metrics`);
+  }
+  /** GET /:id/events — what happened to this sandbox (failed starts, retries,
+   *  disk pressure, ...), newest first. `limit` defaults to 50 (max 200);
+   *  `before` is the previous page's `next_cursor`. */
+  async events(opts?: { limit?: number; before?: string }): Promise<SandboxEventsPage> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/events`, undefined,
+      { query: { limit: opts?.limit, before: opts?.before } });
   }
   /** GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours, cost)
    *  plus live utilisation; `sinceMs` bounds the window (epoch millis). */

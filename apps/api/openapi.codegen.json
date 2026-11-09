@@ -1250,6 +1250,74 @@
           "truncated"
         ]
       },
+      "SandboxEvent": {
+        "type": "object",
+        "description": "One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Opaque event id; pass the last one as ?before= for the next page."
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "type": {
+            "type": "string",
+            "description": "start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational."
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warn",
+              "error"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "A short sentence for people. Do not parse it; use `type`."
+          },
+          "detail": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise."
+          }
+        },
+        "required": [
+          "id",
+          "time",
+          "type",
+          "severity",
+          "message",
+          "detail"
+        ]
+      },
+      "SandboxEvents": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SandboxEvent"
+            },
+            "description": "Newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as ?before= to read older events; null when there are none."
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor"
+        ]
+      },
       "SandboxState": {
         "type": "object",
         "properties": {
@@ -5565,6 +5633,71 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/events": {
+      "get": {
+        "operationId": "getV1SandboxesIdEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "An event id: only older events come back."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxEvents"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }

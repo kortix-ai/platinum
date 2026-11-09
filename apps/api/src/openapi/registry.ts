@@ -382,6 +382,30 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['source', 'path', 'sources', 'exists', 'lines', 'truncated'],
   },
+  SandboxEvent: {
+    type: 'object',
+    description: 'One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.',
+    properties: {
+      id: { type: 'string', description: 'Opaque event id; pass the last one as ?before= for the next page.' },
+      time: { type: 'string', format: 'date-time' },
+      type: {
+        type: 'string',
+        description: 'start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational.',
+      },
+      severity: { type: 'string', enum: ['info', 'warn', 'error'] },
+      message: { type: 'string', description: 'A short sentence for people. Do not parse it; use `type`.' },
+      detail: { type: 'object', additionalProperties: { type: 'number' }, description: 'Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.' },
+    },
+    required: ['id', 'time', 'type', 'severity', 'message', 'detail'],
+  },
+  SandboxEvents: {
+    type: 'object',
+    properties: {
+      events: { type: 'array', items: ref('SandboxEvent'), description: 'Newest first.' },
+      next_cursor: { type: ['string', 'null'], description: 'Pass as ?before= to read older events; null when there are none.' },
+    },
+    required: ['events', 'next_cursor'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -1398,6 +1422,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
   'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
+  'GET /v1/sandboxes/{id}/events': { '200': ref('SandboxEvents'), '404': ref('ApiError') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {
       type: 'object',
@@ -1807,6 +1832,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
+  'GET /v1/sandboxes/{id}/events': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('before', 'string', false, { description: 'An event id: only older events come back.' })],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),
