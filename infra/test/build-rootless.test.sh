@@ -33,11 +33,14 @@ for f in scripts/host-install.sh 01-bootstrap.sh deploy-hosts.sh; do
   if printf '%s\n' "$blk" | grep -qE '^[^#]*scripts/ensure-build-rootless\.sh'; then pass "$f runs ensure-build-rootless.sh in its own block"
   else bad "$f has no build-rootless block running ensure-build-rootless.sh"; fi
 done
-# 01-bootstrap chowns all of /var/platinum to platinum; the store must come after.
-chown_ln=$(grep -n '^chown -R platinum:platinum /var/platinum$' 01-bootstrap.sh | cut -d: -f1)
+# 01-bootstrap chowns /var/platinum to platinum; the store must come after, and
+# the chown must leave the store alone (a re-run used to hand it to platinum).
+chown_ln=$(grep -n '^find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +$' 01-bootstrap.sh | cut -d: -f1)
+if grep -qE '^[^#]*chown -R[^|]*/var/platinum([[:space:]]|$)' 01-bootstrap.sh; then bad "01-bootstrap chowns /var/platinum recursively, pt-builder's store included"
+else pass "01-bootstrap's chown of /var/platinum skips pt-builder's store"; fi
 ens_ln=$(grep -n '^[^#]*scripts/ensure-build-rootless\.sh' 01-bootstrap.sh | cut -d: -f1)
-if [ -n "$chown_ln" ] && [ -n "$ens_ln" ] && [ "$ens_ln" -gt "$chown_ln" ]; then pass "01-bootstrap provisions the store after its chown -R of /var/platinum"
-else bad "01-bootstrap: ensure-build-rootless.sh (line ${ens_ln:-?}) must follow chown -R /var/platinum (line ${chown_ln:-?})"; fi
+if [ -n "$chown_ln" ] && [ -n "$ens_ln" ] && [ "$ens_ln" -gt "$chown_ln" ]; then pass "01-bootstrap provisions the store after its chown of /var/platinum"
+else bad "01-bootstrap: ensure-build-rootless.sh (line ${ens_ln:-?}) must follow the chown of /var/platinum (line ${chown_ln:-?})"; fi
 if grep -E '^HOST_CARRY=\$\(carry_keys ' scripts/host-install.sh | grep -qw PT_BUILD_ROOTLESS; then pass "a reinstall carries PT_BUILD_ROOTLESS"
 else bad "PT_BUILD_ROOTLESS missing from host-install.sh HOST_CARRY"; fi
 
@@ -79,6 +82,8 @@ snap > "$T/snap1"
 ensure >/dev/null 2>&1; ensure >/dev/null 2>&1
 snap > "$T/snap2"
 cmp -s "$T/snap1" "$T/snap2" && pass "re-running changes nothing" || bad "a re-run changed the provisioned files"
+grep -qxF "dry: find $T/data/pt-builder -user platinum -exec chown -h pt-builder:pt-builder {} +" "$T/out1" \
+  && pass "it hands back to pt-builder whatever in its store platinum owns, and nothing else" || bad "no store repair: $(cat "$T/out1")"
 printf 'pt-builder:5000000:65536\n' > "$T/etc/subgid"
 cp "$T/etc/subgid" "$T/g.before"
 if ensure >/dev/null 2>&1; then bad "a different pt-builder range was accepted"
