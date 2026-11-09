@@ -522,7 +522,8 @@ async function privatePortVerdict(req: Request, url: URL, route: RouteRow, port:
   if (cfg.public) return null;
   const token = extractPreviewToken(req.headers, url);
   if (!token) return notFound('token-required');
-  if (!(await verifyPreviewToken(token, previewTokenSecret(), route.sbxId, port, cfg.generation ?? 0))) {
+  const secret = previewTokenSecret();
+  if (!secret || !(await verifyPreviewToken(token, secret, route.sbxId, port, cfg.generation ?? 0))) {
     await new Promise((r) => setTimeout(r, 50)); // the edge's bad-token delay
     return notFound('bad-token');
   }
