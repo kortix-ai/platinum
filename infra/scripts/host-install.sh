@@ -186,7 +186,7 @@ nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain ine
 # The bridge, NAT, metadata guard and forward rules, plus platinum-network.service,
 # which rebuilds them on boot. This step used to build them by hand with no unit,
 # so after a reboot pt-br0 was gone and no sandbox could get a TAP.
-PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}" bash "$REPO_DIR/infra/03-network.sh"
+PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-reject}" bash "$REPO_DIR/infra/03-network.sh"
 systemctl enable platinum-network.service >/dev/null 2>&1 || true
 
 log "3b/7 I/O scheduler = mq-deadline on NVMe (makes build ionice load-bearing)"
