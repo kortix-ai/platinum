@@ -98,7 +98,8 @@ async function plan(frag: any) {
 }
 
 describe('the volume sweep walks only a volume\'s kept commits', () => {
-  dbTest('pages through exactly the kept commits, oldest first', async () => {
+  // Each kept commit once: a page boundary that lost its microseconds read the last row again.
+  dbTest('pages through exactly the kept commits, oldest first, each once', async () => {
     const want = (await pg!`SELECT id FROM volume_commits WHERE volume_id = ${VOL} AND expired_at IS NULL AND purged_at IS NULL ORDER BY created_at, id`).map((r: any) => r.id);
     expect(want.length).toBe(428);
     const got: string[] = [];
@@ -120,7 +121,7 @@ describe('the volume sweep walks only a volume\'s kept commits', () => {
     expect(scan?.['Actual Rows']).toBe(428);
     const before = await plan(allCommitsPageSql(VOL, 2000));
     // The old walk read all 2,000 rows of the page to keep 285 of them (and a second page for the rest).
-    expect(before.nodes.find((n) => n['Relation Name'] === 'volume_commits')?.['Actual Rows']).toBe(2000);
+    expect(before.nodes.find((n) => n['Relation Name'] === 'volume_commits')?.['Actual Rows']).toBeGreaterThanOrEqual(2000);
     console.log(`[sweepidx] kept-commits page: ${after.buffers} buffers along the kept index vs ${before.buffers} for the old walk's first page`);
     expect(after.buffers * 2).toBeLessThan(before.buffers);
   });

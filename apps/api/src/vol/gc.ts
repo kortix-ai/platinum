@@ -956,10 +956,14 @@ export function keptCommitsPageSql(volumeId: string, from: { at: string; id: str
     SELECT id, created_at::text AS at, image_sha, index_sha, (expired_at IS NULL AND purged_at IS NULL) AS kept
       FROM volume_commits
      WHERE volume_id = ${volumeId} AND expired_at IS NULL AND purged_at IS NULL
-       ${from ? sql`AND created_at >= ${from.at}::timestamptz AND (created_at, id) > (${from.at}::timestamptz, ${from.id})` : sql``}
+       ${from ? sql`AND created_at >= ${from.at}::text::timestamptz AND (created_at, id) > (${from.at}::text::timestamptz, ${from.id})` : sql``}
      ORDER BY created_at, id
      LIMIT ${limit}`;
 }
+// The page boundary goes in as text (created_at::text, microseconds) and is cast in SQL. Cast as
+// `$n::timestamptz`, the server types the parameter timestamptz and postgres.js sends it through a JS
+// Date, milliseconds: the boundary fell below the last row's created_at and every page read that row
+// again (backgroundSweepIndexes.int.test.ts, 2 duplicates in 428 rows over pages of 150).
 /** Volumes recordSweep takes at once: its catch-up reads every commit of them since their last sweep. */
 const RECORD_PAGE = 20;
 
