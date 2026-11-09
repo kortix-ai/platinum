@@ -262,8 +262,8 @@ const l2HoldingTimeout = 500 * time.Millisecond
 // readThrough is a demand fault: L2 first, S3 hedged in behind it. Once one
 // side returns a verified block the other is canceled: an L2 hit slower than
 // the hedge delay must not still run a whole S3 GET, with its retries, for a
-// block it already has.
-func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, error) {
+// block it already has. The bool says the L2 served the block.
+func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, bool, error) {
 	t.gets.Add(1)
 	// The caller's ctx is often detached from the guest read (L1 fetches
 	// under WithoutCancel), so returning alone would leave the loser running.
@@ -308,7 +308,7 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 				case r.err == nil:
 					t.hits.Add(1)
 					t.bytesHit.Add(uint64(len(r.raw)))
-					return r.raw, nil
+					return r.raw, true, nil
 				case errors.Is(r.err, fs.ErrNotExist):
 					t.misses.Add(1)
 					l2Missed = true
@@ -335,7 +335,7 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 			if l2Missed {
 				t.fill(org, sha, r.raw)
 			}
-			return r.raw, nil
+			return r.raw, false, nil
 		case <-timer.C:
 			if !s3Started {
 				hedged = true
@@ -343,13 +343,13 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 				startS3()
 			}
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("block %s: not found in the L2 or the store", sha)
 	}
-	return nil, lastErr
+	return nil, false, lastErr
 }
 
 // fill queues a background write of one block. It never blocks: when the
@@ -685,7 +685,13 @@ func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte
 	}
 	get := s3
 	if useL2 && d.l2.c != nil {
-		get = func(c context.Context) ([]byte, error) { return d.l2.readThrough(c, org, sha, s3) }
+		get = func(c context.Context) ([]byte, error) {
+			b, fromL2, err := d.l2.readThrough(c, org, sha, s3)
+			if fromL2 {
+				d.l1.markFromL2(org, sha)
+			}
+			return b, err
+		}
 	}
 	b, err := get(ctx)
 	if err == nil || !errors.Is(err, fs.ErrNotExist) || !useL2 {

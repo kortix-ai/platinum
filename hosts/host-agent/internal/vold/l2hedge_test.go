@@ -57,7 +57,7 @@ func TestL2HitCancelsTheS3Hedge(t *testing.T) {
 		close(canceled)
 		return nil, ctx.Err()
 	}
-	got, err := tr.readThrough(context.WithoutCancel(context.Background()), "org", sha, s3)
+	got, _, err := tr.readThrough(context.WithoutCancel(context.Background()), "org", sha, s3)
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("readThrough = %d bytes, %v", len(got), err)
 	}
@@ -83,7 +83,7 @@ func TestS3WinCancelsTheL2Read(t *testing.T) {
 	l2 := &slowL2{memL2: &memL2{m: map[string][]byte{}}, block: true, canceled: make(chan struct{})}
 	tr := newHedgeTier(t, l2)
 	s3 := func(context.Context) ([]byte, error) { return raw, nil }
-	got, err := tr.readThrough(context.WithoutCancel(context.Background()), "org", sha, s3)
+	got, _, err := tr.readThrough(context.WithoutCancel(context.Background()), "org", sha, s3)
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("readThrough = %d bytes, %v", len(got), err)
 	}

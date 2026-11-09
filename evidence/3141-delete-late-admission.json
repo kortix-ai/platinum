@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "delete-late-admission",
+  "pr": 3141,
+  "commit": "c4d38da8e278bddb7637d1a3ede5e0397ccfaf30",
+  "claim": "Sandbox DELETE removes 1 sequential database round trip: 7 to 6, with late admission and atomic terminal writes preserved.",
+  "metrics": [
+    {
+      "name": "delete_db_rt",
+      "unit": "round trips",
+      "before": 7,
+      "after": 6,
+      "n": 3,
+      "where": "bench",
+      "source": "/workspace/bin/rt at base 9db51fa5680ff5b95f425a8f37650d9d986b8c54: 20261109T043411-9db51fa5680f-16640; candidate c4d38da8e278bddb7637d1a3ede5e0397ccfaf30: 20261109T041912-c4d38da8e278-11591. All 13 official scenarios counted; other 12 unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.delete-admission-batch.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.delete-admission-batch.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Base 9db51fa5680f fails at missing set_config('pt.delete_admitted'; candidate passes all 3 assertions. This source guard proves wiring, not latency; official bench counts prove the 7 to 6 reduction."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.delete-late-admission.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.delete-late-admission.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.delete_twice_then_404",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check lifecycle.delete_twice_then_404 --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "c4d38da8e278bddb7637d1a3ede5e0397ccfaf30",
+      "result": "pass",
+      "detail": "Independent gate ACCEPT: delete 7 -> 6, delete_pre_enqueue 3 -> 2; host/guest identical, all other 12 official scenarios unchanged. No production latency measurement claimed.",
+      "source": "bench ship: 20261109T045211-climb_delete-late-admission-fresh-c4d38da8e278.md; full13 runs 20261109T043411-9db51fa5680f-16640 and 20261109T041912-c4d38da8e278-11591"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "049b189d385b320710cbef80e18003f0485843ca",
+      "result": "pass",
+      "detail": "Operator ran lifecycle.delete_twice_then_404 from this PR head against Development: PASS in 1.5 s. Development ran main adb370dc9 without PR3141, so this verifies the registered lifecycle test, not the candidate latency effect. Official bench counts separately measure that effect.",
+      "source": "Operator bench note 2026-11-09 07:19 UTC; giga run 20261109T071629-ab7d2a"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Exact-candidate live lane evaluation",
+      "why": "The Development lifecycle check passed against main without PR3141. It proves the test and existing DELETE contract, not this candidate effect. The next PR lane run must evaluate the new head; the prior lane light proof failed ch_round exit 1 and the operator is investigating."
+    },
+    {
+      "what": "Production end-to-end latency and preprod release gate",
+      "why": "No production access or promotion. Official bench round-trip counts isolate the removed dependency; the release controller owns the live lane and preprod gate."
+    }
+  ],
+  "rollback": "Revert PR #3141. No database schema, host-agent or guest change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3141"
+  ]
+}

@@ -233,7 +233,7 @@ cd "$REPO_DIR"
 # build-host-binaries.sh use (libext2fs 1.47.2), on the podman installed above.
 pt_volfs_build() {
   make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs 2>/dev/null && return 0
-  _img=public.ecr.aws/docker/library/debian:trixie-slim
+  _img=mirror.gcr.io/library/debian:trixie-slim
   podman run --rm -v "$REPO_DIR/hosts/host-agent/cmd/pt-volfs":/src:ro -v /tmp:/out "$_img" sh -ec '
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null

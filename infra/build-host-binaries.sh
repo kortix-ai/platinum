@@ -34,7 +34,7 @@ docker run --rm \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
   -e VERSION="$VERSION" \
   -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
-  public.ecr.aws/docker/library/golang:1.26.10 bash -euo pipefail -c '
+  mirror.gcr.io/library/golang:1.26.10 bash -euo pipefail -c '
     git config --global --add safe.directory /src || true
     cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/host-agent ./cmd/host-agent
     cd /src/hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/cache-agent ./cmd/cache-agent
@@ -49,7 +49,7 @@ docker run --rm --platform linux/amd64 \
   "${network[@]}" \
   -v "$REPO_ROOT/hosts/host-agent/cmd/pt-volfs":/src:ro \
   -v "$BUILD_OUT":/out \
-  public.ecr.aws/docker/library/debian:trixie-slim sh -ec '
+  mirror.gcr.io/library/debian:trixie-slim sh -ec '
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
     cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/pt-volfs

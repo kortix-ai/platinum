@@ -90,6 +90,7 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
+import { chunkReportsDrained } from './vol/chunks';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
@@ -4057,6 +4058,9 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Chunk reports the hosts were told are taken; what does not drain in time
+  // costs later writers its dedup (vol/chunkReportQueue.ts).
+  try { await chunkReportsDrained(5_000); } catch {}
   // Stop admission/timer, join any current flush and drain before pools close.
   // Report counts only: DB errors can contain raw header parameters.
   const userAgentTail = await userAgentCollector.drain();
