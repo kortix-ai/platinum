@@ -1122,7 +1122,9 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
     # FLEET_KVER, and only if it is a module tree. A host's own differing bundle
     # of that name is kept aside, never overwritten in place.
     MB="$INSTALL_DIR/bin/modules-$FLEET_KVER.tar.zst"
-    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Eq '(^|/)modules\\.dep$'; then
+    # grep -c, not -q: -q exits on the first match, tar dies of SIGPIPE (141) and
+    # pipefail turns a real module tree into a false negative.
+    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Ec '(^|/)modules\\.dep$' >/dev/null; then
       if [ -f "$K/modules-$FLEET_KVER.tar.zst" ] && ! cmp -s "$MB" "$K/modules-$FLEET_KVER.tar.zst"; then
         mv "$K/modules-$FLEET_KVER.tar.zst" "$K/modules-$FLEET_KVER.tar.zst.prev-\$(date -u +%Y%m%dT%H%M%SZ)"
         echo "[install] kept this host's previous modules-$FLEET_KVER.tar.zst aside (.prev-<time>)"
@@ -1247,7 +1249,7 @@ fi
 FLEET_ENV=\$(bash infra/scripts/fleet-profile-env.sh) || FLEET_ENV=""
 # PT_CH_UID names a user 01-bootstrap.sh creates; the agent refuses to start if
 # it is missing, so drop the flag rather than leave a host that never boots.
-if printf '%s\\n' "\$FLEET_ENV" | grep -q '^PT_CH_UID=' && ! id platinum-vmm >/dev/null 2>&1; then
+if grep -q '^PT_CH_UID=' <<<"\$FLEET_ENV" && ! id platinum-vmm >/dev/null 2>&1; then
   echo "[install] WARNING: no platinum-vmm user, so Cloud Hypervisor keeps running as root"
   FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
 fi

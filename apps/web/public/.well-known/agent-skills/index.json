@@ -6,7 +6,7 @@
       "type": "skill-md",
       "description": "Use Platinum to run code and manage files in hardware-isolated microVM sandboxes.",
       "url": "/.well-known/agent-skills/platinum/SKILL.md",
-      "digest": "sha256:023db4d2d2c2bb87d5db3d5d138a0b93cb8ffd547f3ba6de563f8a39e97a6954"
+      "digest": "sha256:2a03bbd4873af982859c202c1b488c5314f9ec6f90bfa5c1f7a3d357687911e8"
     }
   ]
 }

@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "native-egress-absence-probe",
+  "commit": "0e87fec86b9c311dafa5bcef71d235f2dc90a947",
+  "claim": "Native kernel absence probing reduces local-resume network setup from 18.5 to 16 ms, preserving full cleanup for present or unknown chains.",
+  "metrics": [
+    {
+      "name": "resume_phase_resume_network_setup_ms",
+      "unit": "ms",
+      "before": 18.5,
+      "after": 16,
+      "n": 3,
+      "where": "bench",
+      "source": "TWIN_EPOCH=parity5 /workspace/bin/measure resume; climb x1 additionally kept over five interleaved pairs (+13.9% +/-6.7%). Baseline runs 20261109T112242-27b2387548a3-25162, 20261109T112648-27b2387548a3-3273, 20261109T113054-27b2387548a3-12363. Candidate runs include 20261109T134050-0e87fec86b9c-11754, 20261109T134659-0e87fec86b9c-14318, 20261109T135547-0e87fec86b9c-27728; complete paired values in .climb/export.json record g-reduce-local-resume-critical-2/x1."
+    },
+    {
+      "name": "resume_ms",
+      "unit": "ms",
+      "before": 147,
+      "after": 147,
+      "n": 3,
+      "where": "bench",
+      "source": "climb x1 resume_ms hold, same /workspace/bin/measure resume runs; ship gate aggregates 8 base / 11 candidate runs as 146 to 147 ms, held within 5.8% noise. No host-total reduction claimed."
+    },
+    {
+      "name": "resume_fails",
+      "unit": "failures",
+      "before": 0,
+      "after": 0,
+      "n": 3,
+      "where": "bench",
+      "source": "climb x1 failure hold; /workspace/bin/measure resume, same baseline and candidate runs."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/egress_absent_native_test.go::TestEgressAbsenceSkipsOnlyKernelConfirmedAbsent",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./cmd/host-agent -run TestEgressAbsenceSkipsOnlyKernelConfirmedAbsent -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replacing network.go with the base version fails absent: it forks nft forward listing, chain listing and deletion despite confirmed absence. Candidate passes, with proxy cleanup and unknown/present ordered fallback verified. Logs /tmp/b-egress-without.log and /tmp/b-egress-final-tests.log."
+    },
+    {
+      "id": "verify/giga/test_resume_egress.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_resume_egress -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_resume_egress.py::network.resume_open_and_policy_egress",
+      "kind": "giga",
+      "command": "operator-authorized Development giga run 20261109T155618-5cba84, check source 4f93392cc93ecf18557539a70cb8bf80d1e4d507",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "0e87fec86b9c311dafa5bcef71d235f2dc90a947",
+      "result": "pass",
+      "detail": "Climb kept x1 on network_setup phase: +13.9% +/-6.7% across five interleaved pairs, host-total and zero-failure holds. Updated ship gate ACCEPT (phase, totals held). No host-total reduction claimed.",
+      "source": "climb_measure g-reduce-local-resume-critical-2 x1; .climb/export.json; /workspace/bin/measure resume; candidate run 20261109T135547-0e87fec86b9c-27728 verifies 8/8."
+    },
+    {
+      "kind": "giga",
+      "commit": "4f93392cc93ecf18557539a70cb8bf80d1e4d507",
+      "result": "pass",
+      "detail": "Operator reported Development run PASS in 13.9 s. This commit identifies the check source, not a deployed host-agent: Dev ran main. Validates the dynamic check and baseline egress behavior, not candidate deployment or effect.",
+      "source": "Operator Development giga run 20261109T155618-5cba84; network.resume_open_and_policy_egress; operator bench note 2026-11-09 15:56Z/16:00Z."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live-Dev deployment and cold-load validation",
+      "why": "Development giga ran main host-agent; it validates the test and baseline behavior, not the candidate effect. Candidate cold-load hold and a full pre-prod gate have not been run."
+    }
+  ],
+  "rollback": "Revert the native absence-probe commit; all resumes return to existing nft subprocess cleanup. No schema or guest change.",
+  "pr": 3190
+}

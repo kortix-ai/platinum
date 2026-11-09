@@ -596,8 +596,14 @@ describe('a hedge that wins ends the first send\'s connection when the server sa
 
   test('a byte arrives while the server is asked: left alone', async () => {
     const since = performance.now();
-    const c = conn(0); const db = checker([{ state: 'idle' }], 30);
-    setTimeout(() => { c.lastData = performance.now(); }, 10);
+    const c = conn(0);
+    // The byte lands inside the check, just before the server answers. A separate 10 ms timer against a 30 ms
+    // answer left 20 ms of quiet against the 30 ms window, and a CI runner 10 ms late read it as silent
+    // (main a0d347a89, run 42657288305: destroyed 1).
+    const db = { asked: [] as unknown[][], unsafe: (_text: string, params: unknown[]) => {
+      db.asked.push(params);
+      return new Promise((r) => setTimeout(() => { c.lastData = performance.now(); r([{ state: 'idle' }]); }, 10));
+    } };
     await recycleSilent(db, stuck(c), since);
     expect(c.destroyed).toBe(0);
     expect(silentStats.answered).toBe(1);
