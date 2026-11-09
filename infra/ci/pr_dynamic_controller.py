@@ -166,8 +166,31 @@ class Bench:
         os.rmdir(self.dir)
 
 
+# ------------------------------------------------------------------ the PR report's lane panel
+def post_report(pr_number, result, log=print, script="evidence/pr_report.py"):
+    """Refresh the PR's report comment with this head's lane result (evidence/pr_report.py --pr-dynamic): its
+    per-check rows and chart. The Mac runner did this after every settled run; without it the reports kept only
+    the status line once the runner moved to the bench (2026-11-09: #3107, #3118, #3124). pr_report checks the
+    result's sha against the head itself. A failure is logged, never fatal: the status is already posted."""
+    fd, path = tempfile.mkstemp(prefix="pr-dynamic-result-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(result, f)
+        r = subprocess.run([sys.executable, script, "--repo", os.environ.get("GITHUB_REPOSITORY", ""),
+                            "--pr", str(int(pr_number)), "--pr-dynamic", path, "--post"],
+                           capture_output=True, text=True, timeout=180)
+        return "report refreshed" if r.returncode == 0 else f"report refresh failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[-200:]}"
+    except Exception as e:
+        return f"report refresh failed: {type(e).__name__}: {e}"
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------------ one pass
-def handle(pr, gh, bench, now, log=print):
+def handle(pr, gh, bench, now, log=print, report=post_report):
     sha, n = pr["head"]["sha"], pr["number"]
     if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         return log(f"#{n}: skipped, head is not a 40-hex sha")
@@ -180,7 +203,7 @@ def handle(pr, gh, bench, now, log=print):
         log(f"#{n} {sha[:12]}: {action} -> pending")
     elif action == "post":
         gh.post(sha, state, desc)
-        log(f"#{n} {sha[:12]}: {state} posted ({desc}); {gh.rerun_gate(sha)}")
+        log(f"#{n} {sha[:12]}: {state} posted ({desc}); {gh.rerun_gate(sha)}; {report(n, status)}")
     else:
         log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})")
 

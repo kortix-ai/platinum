@@ -34,7 +34,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write # the PR report comment (evidence/pr_report.py)
+      issues: write        # the report comment is an issue comment
       statuses: write # Benchmaxxer / dynamic on the PR head
       actions: write  # rerun that head's gate job once the verdict is posted
     steps:
@@ -43,7 +44,9 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-          sparse-checkout: infra/ci
+          sparse-checkout: |
+            infra/ci
+            evidence
       - name: Submit heads and publish verdicts
         env:
           GITHUB_TOKEN: ${{ github.token }}
