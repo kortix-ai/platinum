@@ -157,8 +157,13 @@ bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
 # The unprivileged user, subordinate range and data-volume image store that a
 # PT_BUILD_ROOTLESS=1 template build runs `podman build` as. Inert until the
 # flag is set; a flag-on build refuses a host where this did not finish.
-bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh" \
-  || echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+if ! bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh"; then
+  if [ "${PT_BUILD_ROOTLESS:-}" != 0 ] && { [ "${PT_FLEET_PROFILE:-1}" != 0 ] || [ "${PT_BUILD_ROOTLESS:-}" = 1 ]; }; then
+    echo "FATAL: could not provision the rootless build user, so every template build on this host would be refused. Fix the error above and re-run." >&2
+    exit 1
+  fi
+  echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+fi
 # ── END build-rootless ───────────────────────────────────────────────────────
 
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"

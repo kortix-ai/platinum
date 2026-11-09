@@ -1,6 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
-import { discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -835,6 +835,13 @@ fi
   // The region the bootstrap token was minted for: the installer's fallback
   // when the operator passes none (installRegion.ts).
   const tokenRegion = await bootstrapTokenRegion(readBootstrapToken(c));
+  // The closing line of the installer: the console when this install has one
+  // (PT_PUBLIC_APP_ORIGIN), otherwise the admin hosts API. Validated because it
+  // is written into a shell echo.
+  const appOrigin = configuredPublicAppOrigin()?.trim().replace(/\/+$/, '');
+  const watchTarget = appOrigin && /^https?:\/\/[A-Za-z0-9.:\[\]-]+$/.test(appOrigin)
+    ? `${appOrigin}/admin`
+    : `curl -H 'Authorization: Bearer <ADMIN_TOKEN>' $API_URL/v1/admin/hosts`;
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
@@ -1289,14 +1296,7 @@ if [ "\${PT_INSTALL_REBOOT:-1}" = "1" ]; then
   echo " ✅ Bundle installed, GRUB updated. Rebooting in 8 s to apply hardening."
   echo "    After reboot, platinum-host-agent will start automatically and"
   echo "    register with $API_URL."
-  # Only the production api.<domain> form maps to a dashboard origin by stripping
-  # the api. host; anything else (an IP, a tunnel, a staging URL) is already the
-  # origin. Unconditionally prefixing https:// printed "https://http://127.0.0.1:3002/admin".
-  case "$API_URL" in
-    https://api.*) PT_DASH_URL="https://\${API_URL#https://api.}" ;;
-    *)             PT_DASH_URL="$API_URL" ;;
-  esac
-  echo "    Watch:  \$PT_DASH_URL/admin → topology"
+  echo "    Watch:  ${watchTarget}"
   echo "═══════════════════════════════════════════════════════════════════════"
   sleep 8
   systemctl reboot

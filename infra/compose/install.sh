@@ -9,7 +9,8 @@
 # creates your account and an API key, and prints the command that enrolls a
 # sandbox host. Safe to re-run: setup.sh keeps every secret, the account and the
 # API key are kept, and only the host enrollment command is new each time.
-# Re-running with a newer --version upgrades.
+# Re-running with a newer --version upgrades. The closing summary (URLs and the
+# host enrollment command, no password or key) is saved next to --dir, root-only.
 #
 # Options:
 #   --domain NAME          API hostname; its DNS must point at this machine (first run)
@@ -19,7 +20,8 @@
 #                          release, else edge)
 #   --build                build the images from the checkout instead of pulling
 #                          them (setup.sh --build); --version then picks the commit,
-#                          and a re-run without it rebuilds the checkout as it is
+#                          and a re-run without it rebuilds the checkout as it is,
+#                          skipping the build when nothing changed
 #   --source-version git:<12 hex>  the commit a --build image is stamped with
 #                          (default: the checkout's)
 #   --sbx-domain NAME      preview URLs <port>-<sandbox>.NAME (needs *.NAME pointing here)
@@ -223,9 +225,22 @@ compose_fail() {
   dc logs --tail 40 migrate server >&2 2>/dev/null || true
   die "$1"
 }
+# The version a clean tree last built. A re-run only rebuilds when the source
+# or the images changed; a tree with local changes always builds.
+images_built() {
+  "${DOCKER[@]}" image inspect platinum-api:local >/dev/null 2>&1 || return 1
+  has_profile console && ! "${DOCKER[@]}" image inspect platinum-web:local >/dev/null 2>&1 && return 1
+  return 0
+}
 if [ "$BUILD" = 1 ]; then
-  step "Building the images from source ($VERSION)"
-  dc build || compose_fail "cannot build the images"
+  built="$(env_get "$CREDS" PT_BUILT_VERSION)"
+  if git -C "$DIR" diff --quiet HEAD -- && [ "$built" = "$VERSION" ] && images_built; then
+    step "Images already built at $VERSION; skipping the build"
+  else
+    step "Building the images from source ($VERSION)"
+    dc build || compose_fail "cannot build the images"
+    if git -C "$DIR" diff --quiet HEAD --; then cred_set PT_BUILT_VERSION "$VERSION"; else cred_set PT_BUILT_VERSION ""; fi
+  fi
 else
   step "Pulling the images"
   dc pull -q || compose_fail "cannot pull the images at $VERSION"
@@ -391,6 +406,26 @@ few minutes; later ones start from it.
 
 Settings live in $ENV_FILE; after editing it: cd $COMPOSE_DIR && ${DOCKER[*]} compose up -d
 EOF
+
+# The same facts, root-only, without the password or the API key. Kept outside
+# the checkout: an unreadable file inside would break a --build's context.
+SUMMARY="$(dirname "$DIR")/platinum-install-summary.txt"
+{
+  echo "Platinum control plane $VERSION, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo
+  echo "API       $API_URL"
+  echo "Console   $console_line"
+  echo "Previews  $previews_line"
+  echo "Account   $email"
+  echo "Password and API key: $CREDS"
+  echo "Settings: $ENV_FILE"
+  echo
+  echo "Enroll a sandbox host (single use, expires $HOST_EXP):"
+  echo
+  echo "  $HOST_CMD"
+} | as_root sh -c 'umask 077; cat > "$1" && chmod 600 "$1"' _ "$SUMMARY" \
+  && { echo; echo "Saved this summary to $SUMMARY (root only)."; } \
+  || warn "could not save the summary to $SUMMARY"
 
 if [ "$PUBLIC_OK" != 1 ]; then
   echo

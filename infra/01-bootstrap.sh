@@ -199,11 +199,23 @@ mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wir
 # subordinate ids: a re-run that chowned it too left rootless podman unable to
 # open its own database (storage/libpod/bolt_state.db: permission denied).
 find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +
+# Podman's image store and layer staging dir (podman_storage.go), root's: on the
+# data volume, so they exist only once it is mounted.
+install -d -m 0700 /var/platinum/data/podman-storage /var/platinum/data/podman-tmp
 # ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ─────────
 # The unprivileged user, subordinate range and data-volume image store that a
 # PT_BUILD_ROOTLESS=1 template build runs `podman build` as. After the data dir
-# and its chown: the store holds pt-builder's own ids. Inert until the flag is set.
-bash "$(dirname "$0")/scripts/ensure-build-rootless.sh" || warn "could not provision the rootless build user (PT_BUILD_ROOTLESS=1 builds will refuse)"
+# and its chown: the store holds pt-builder's own ids. Inert until the flag is set,
+# so a failure stops the install only where the flag will be on: the fleet profile
+# sets it on every sandbox host the served installer enrolls.
+if ! bash "$(dirname "$0")/scripts/ensure-build-rootless.sh"; then
+  if [ "$HOST_ROLE" = sandbox ] && [ "${PT_BUILD_ROOTLESS:-}" != 0 ] \
+     && { [ "${PT_FLEET_PROFILE:-1}" != 0 ] || [ "${PT_BUILD_ROOTLESS:-}" = 1 ]; }; then
+    echo "FAILED: could not provision the rootless build user, so every template build on this host would be refused. Fix the error above and re-run the installer." >&2
+    exit 1
+  fi
+  warn "could not provision the rootless build user (PT_BUILD_ROOTLESS=1 builds will refuse)"
+fi
 # ── END build-rootless ───────────────────────────────────────────────────────
 
 log "8/10 disable services we don't need"
