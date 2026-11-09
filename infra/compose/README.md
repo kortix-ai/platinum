@@ -6,7 +6,8 @@ and the web console. Nothing is compiled.
 
 **Topology.** The control plane runs in Docker. Sandboxes do not: each sandbox is
 a micro-VM on a separate Linux machine with KVM (`/dev/kvm`), enrolled with the
-installer the control plane serves. Running both on one machine is not supported.
+installer the control plane serves. To run both on one machine, add
+`docker-compose.single-server.yml` to `COMPOSE_FILE` (docs/self-hosting/single-server.md).
 
 | Image | What it is |
 | --- | --- |
@@ -29,7 +30,17 @@ and that commit's `sha-` tag are the same image.
 
 ## Install
 
-On a Linux machine with Docker Engine and the Compose plugin, with DNS for your
+One command on a fresh Ubuntu machine installs Docker, checks out this repository
+in `/opt/platinum`, runs `setup.sh`, starts the stack, creates the bucket, your
+account and an API key, and prints a host enrollment command. Re-running it keeps
+everything; `--version X.Y.Z` upgrades. `install.sh --help` lists the options.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \
+  | bash -s -- --domain api.example.com --email you@example.com
+```
+
+By hand, on a Linux machine with Docker Engine and the Compose plugin, with DNS for your
 API hostname pointing at it and ports 80/443 open:
 
 ```bash

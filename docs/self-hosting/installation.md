@@ -10,10 +10,36 @@ The control plane runs on one Linux machine from prebuilt images: Postgres, migr
 
 | Need | Detail |
 |---|---|
-| A Linux machine | `linux/amd64`, with Docker Engine and the Compose plugin |
+| A Linux machine | `linux/amd64`, with Docker Engine and the Compose plugin (the one-command install adds them) |
 | A DNS name for the API | An `A` record such as `api.example.com` pointing at this machine |
 | Open ports | 80 and 443, for the API and the Let's Encrypt HTTP-01 challenge |
 | A private address | The address your sandbox hosts reach this machine on (VPC, VPN or tailnet) |
+
+## Install with one command
+
+On a fresh Ubuntu machine, as a user with `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \
+  | bash -s -- --domain api.example.com --email you@example.com
+```
+
+It installs Docker if it is missing, checks out the repository in `/opt/platinum`, writes `.env` with `setup.sh`, starts the stack, creates the bucket in the bundled object store, creates your account and an API key, and prints the command that enrolls a sandbox host. It takes a few minutes, most of them pulling images.
+
+| Flag | Effect |
+|---|---|
+| `--domain`, `--email` | As for `setup.sh` below. Required on the first run. `--email` is also your account. |
+| `--version` | `X.Y.Z`, `edge` or `sha-<12 hex>`. Defaults to the installed version, else the latest release. |
+| `--sbx-domain`, `--console-domain`, `--private-ip`, `--no-s3` | Passed to `setup.sh`. |
+| `--region` | The region the printed host command joins. Default `eu-west`. |
+| `--dir` | Where the repository goes. Default `/opt/platinum`. |
+| `--yes` | Install Docker and packages without asking. |
+
+The password and API key are printed once and kept in `infra/compose/admin.env` (mode 600). Run the command again at any time: it keeps every secret, the account and a working key, prints no kept secret again, and mints a fresh host command. Pass a newer `--version` to upgrade.
+
+The account is the first one on the control plane. It becomes platform admin once its address is verified by email, which needs [email sending](configuration.md#send-email).
+
+The sections below are the same steps by hand.
 
 ## Pick a version
 
@@ -68,7 +94,7 @@ A failed migration stops the rollout: the server never starts against a schema i
 
 ## Create the bucket
 
-With the bundled object store, create the bucket once after the first start.
+With the bundled object store, create the bucket once after the first start. The store takes a few seconds to accept it: if the command fails right after `docker compose up -d`, run it again.
 
 ```bash
 docker compose exec s3 sh -c 'echo "s3.bucket.create -name platinum" | weed shell'
