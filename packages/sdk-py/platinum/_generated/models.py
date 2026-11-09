@@ -697,8 +697,8 @@ class VolumeMount(BaseModel):
     code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
     retry_at: str | None = Field(None, description='When the platform next tries a held "pending" optional mount; null otherwise.')
     attempts: int | None = Field(None, description='How many times the platform has tried a held optional mount again.')
-    bytes: int | None = Field(None, description='sub_path_too_large: the size of the folder.')
-    max_bytes: int | None = Field(None, description='sub_path_too_large: the largest folder a sub_path mount may take.')
+    bytes: int | None = Field(None, description='Older mounts only (sub_path_too_large): the size of the folder.')
+    max_bytes: int | None = Field(None, description='Older mounts only (sub_path_too_large): the folder cap they were judged by.')
     created_at: str | None = None
 
 
@@ -762,11 +762,11 @@ class ApiError(BaseModel):
 
 class VolumeLimitsOfVolume(BaseModel):
     """
-    The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.
+    The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.
     """
     size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
     stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".')
-    sub_path_max_bytes: int = Field(..., description='The folder-mount cap: the sum of file sizes a sub_path mount may hold.')
+    sub_path_max_bytes: int = Field(..., description='The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.')
     max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
     single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')
 

@@ -38,3 +38,13 @@ test('the reconciler runs the audit retention on that client', () => {
   expect(src).toContain('auditRetentionPass(retentionDb(), minRows, minAge, orgLimits)');
   expect(src).not.toContain('auditRetentionPass(db,');
 });
+
+test('the org growth snapshot reads on that client too, not the request pool', () => {
+  // A 5-6 s scan for an org with many volumes: on a request connection the statements queued behind it
+  // waited for the 5 s hedge (prod 2026-11-09, 16 GET /v1/sandboxes/:id at ~5.04 s).
+  const src = readFileSync(join(import.meta.dir, 'vol', 'service.ts'), 'utf8');
+  const at = src.indexOf('function readGrowthSnap');
+  const body = src.slice(at, src.indexOf('\n}\n', at));
+  expect(body).toContain('await retentionDb().execute(sql`');
+  expect(body).not.toContain('await db.execute(');
+});

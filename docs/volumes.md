@@ -158,9 +158,9 @@ The created sandbox lists its mounts in `volume_mounts`.
 By default every mount is required: if one cannot be mounted, the create fails and nothing is created. Mark a mount `required: false` when the sandbox is useful without it, for example a shared drive folder next to the sandbox's own work. An optional mount never fails the create. When it cannot be mounted, the sandbox starts without it and the platform holds the mount:
 
 - `state: "pending"`: the cause can clear on its own. The platform retries the mount after 2 s, then doubles the wait up to 5 minutes, for as long as the sandbox runs. `retry_at` says when, `attempts` how many times so far.
-- `state: "failed"`: the cause is in the data or the request, such as a folder too large for a `subdir` mount. The platform tries again when the volume gets a new commit.
+- `state: "failed"`: the cause is in the data or the request, such as a `subdir` that is a file. The platform tries again when the volume gets a new commit.
 
-`code` names the cause and `error` explains it. A `sub_path_too_large` mount also carries `bytes` (the folder's size) and `max_bytes` (the limit). When a retry works, the platform attaches the mount to the running sandbox: its `state` becomes `mounted` and `code` becomes `null`. Until then nothing is at the mount path: a program that opens it gets "no such file or directory", never an empty folder. An optional mount does not make the create wait for a `subdir` image that is still being built. A required mount waits up to 20 s.
+`code` names the cause and `error` explains it. A `subdir` mount never fails for the size of its folder: a folder past the limit mounts, and when its image is still being built past a create's (20 s) or a start's (50 s) wait the mount is held `pending` with `code: "sub_path_deriving"`, even a required one, the sandbox starts, and the mount attaches when the image is built. Until it attaches, `mounts` shows it pending and the mount path is an empty directory. When a retry works, the platform attaches the mount to the running sandbox: its `state` becomes `mounted` and `code` becomes `null`. Until then nothing is at the mount path: a program that opens it gets "no such file or directory", never an empty folder. An optional mount does not make the create wait for a `subdir` image that is still being built. A required mount waits up to 20 s.
 
 ```ts
 const sbx = await client.sandboxes.create({
@@ -200,7 +200,6 @@ The create answers `201`. Each optional mount is in `volume_mounts` with its sta
 | `volume_flushing`, `volume_busy`, `volume_in_use`, `root_volume_in_use` | pending | Another sandbox is still saving to the volume, or holds it. |
 | `quota_exceeded` | pending | The sandbox has its most private mounts. |
 | `host_cannot_mount`, `device_open_failed`, `guest_mount_failed`, `volume_daemon_unavailable`, `attach_failed` | pending | The sandbox's host or guest could not attach the mount. |
-| `sub_path_too_large` | failed | The folder is over the `subdir` limit (`bytes`, `max_bytes`). |
 | `sub_path_not_found`, `not_a_directory` | failed | The folder does not exist, or is a file. |
 | `ref_not_found`, `ref_expired`, `conflict` | failed | The `ref` does not resolve, or cannot be mounted. |
 | `template_lacks_volume_support` | failed | The template predates volumes. |
@@ -505,7 +504,7 @@ They are not a live shared folder:
 
 | Other limits | Value |
 |---|---|
-| A `subdir` mount's directory | 10 GiB |
+| A folder a `subdir` mount serves: what the file API may put into it (`sub_path_max_bytes`, read it from `client.volumes.limits()`). A folder past this still mounts: only further file-API writes into it are refused | set per organization |
 | One `write` request over the REST API | 64 MiB (the SDKs switch to an upload above this) |
 | Tags per volume | 100 |
 | Stored data per volume, counting history and tags | 4 times its size |
@@ -529,7 +528,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `not_a_file` | 409 | You read a directory or a symlink as a file. | Read a regular file. |
 | `not_a_directory` | 409 | A parent in the path, or a `subdir`, is a file. | Fix the path. |
 | `directory_not_empty` | 409 | You removed a non-empty directory without `recursive`. | Pass `recursive: true`. |
-| `sub_path_too_large` | 422 | The `subdir` holds more than 10 GiB. | Mount the whole volume, or a smaller directory. |
+| `sub_path_too_large` | 422 | A file-API write would take a folder that sandboxes mount past `sub_path_max_bytes` (`path`, `max`, `used`, `requested`). The mount itself is never refused for its folder's size. | Write elsewhere, or remove files from that folder first. |
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
 | `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |
 | `sandbox_not_running` | 409 | Attach, commit, and pull need a running sandbox. | Start the sandbox. |

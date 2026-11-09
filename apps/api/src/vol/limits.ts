@@ -12,11 +12,12 @@
 // Invariants between them, and how each is kept:
 //   1. A folder cap never exceeds its volume's size cap (resolveVolLimits and
 //      subPathMaxBytes clamp it): a folder cannot hold more than its volume.
-//   2. Data accepted into a mounted folder stays mountable: a file-API write
-//      that would take a folder some sandbox mounts (sub_path) past the
-//      folder cap is refused with the downstream code, sub_path_too_large
-//      (folderUsage.ts). A folder nobody mounts is not capped at write time;
-//      mounting it later answers the same 422 with its size in it.
+//   2. The folder cap limits the file API, never a mount: a write that would
+//      take a mounted folder (sub_path) past it is refused with the downstream
+//      code, sub_path_too_large (folderUsage.ts), and a folder that is past it
+//      anyway (a guest wrote there, or nobody had mounted it yet) still
+//      mounts, since a derivation takes what its volume can hold
+//      (subPathImageMaxBytes).
 //   3. One file never exceeds its volume (upload plans refuse file_too_large).
 //   4. Every refusal names the limit and its numbers: {code, limit, max,
 //      used, requested}, never a bare message (limitRefusal).
@@ -55,6 +56,11 @@ export function subPathMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'si
   const cap = volLimits(v.orgId).volSubPathMaxBytes;
   const size = volumeSizeCap(v);
   return size > 0 ? Math.min(cap, size) : cap;
+}
+
+/** The most a sub_path derivation takes: whatever its volume can hold. The folder cap is the file API's limit, not a mount's. */
+export function subPathImageMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb'>): number {
+  return Math.max(volumeSizeCap(v), subPathMaxBytes(v));
 }
 
 /** The per-volume limits a client needs before it writes (GET /v1/volumes/:v `limits`). */

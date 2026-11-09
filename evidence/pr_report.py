@@ -29,7 +29,8 @@ PR_DYNAMIC_EMBED = re.compile(r"<!-- pr-dynamic:(\{.*?\}) -->", re.S)
 def pr_dynamic_embed(d):
     """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
     keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
-            "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms")} for c, r in (d.get("checks") or {}).items()}}
+            "baseline": d.get("baseline"), "lifecycle": d.get("lifecycle"),
+            "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms", "before")} for c, r in (d.get("checks") or {}).items()}}
     return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
 
 
@@ -438,6 +439,8 @@ def _dur(a, b):
         return ""
     t = lambda s: time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
     s = int(t(b) - t(a))
+    if s < 0:        # a skipped job: GitHub stamps it completed before it 'started' (#3141's report read -2595s)
+        return "—"
     return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
@@ -556,6 +559,95 @@ def dynamic_results(docs, gates):
     return out
 
 
+def _row_numbers(row, per=8):
+    """(name, value, is_time) of a check row: its timings' medians, else its numeric metrics, else its wall time."""
+    if not isinstance(row, dict):
+        return []
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    tim = [(k, sorted(v)[len(v) // 2], True) for k, v in (row.get("timings") or {}).items()
+           if isinstance(v, list) and v and all(num(x) for x in v)]
+    if tim:
+        return tim[:per]
+    met = [(k, v, False) for k, v in (row.get("metrics") or {}).items() if num(v)]
+    if met:
+        return met[:per]
+    return [("wall", row["wall_ms"], True)] if num(row.get("wall_ms")) else []
+
+
+# A time is flagged worse past both: an informational mark for the author (or the agent) reading the report.
+# Generous on purpose: the before is another lane run (the release gate's reference, another hour, another
+# load), and two runs of the same code differ by up to ~25 % on the lane.
+WORSE_RATIO, WORSE_MS = 1.25, 50
+
+
+def before_after_rows(checks):
+    """[(check, metric, before, after, change cell)] for every number a PR's dynamic test recorded that its
+    before (the release gate's reference run of the same check) also has. 🔴 marks a time that got worse past
+    25 % and 50 ms (two lane runs of the same code differ by up to ~25 %); a metric in its own unit shows its change unmarked (its direction is the check's to say)."""
+    out = []
+    for c, row in (checks or {}).items():
+        before = {k: v for k, v, _ in _row_numbers((row or {}).get("before"))}
+        for k, v, is_time in _row_numbers(row):
+            if k not in before:
+                continue
+            b = before[k]
+            d = v - b
+            pct = f" ({d / b * 100:+.0f}%)" if b else ""
+            worse = is_time and v > b * WORSE_RATIO and d > WORSE_MS
+            better = is_time and v * WORSE_RATIO < b and -d > WORSE_MS
+            unit = " ms" if is_time else ""
+            mark = "🔴 " if worse else ("🟢 " if better else "")
+            out.append((c.rsplit(".", 1)[-1], k, f"{round(b, 1):g}{unit}", f"{round(v, 1):g}{unit}", f"{mark}{d:+.0f}{unit}{pct}"))
+    return out
+
+
+# lane-perf.py's steps, as the PR runner records them (lifecycle.after: this head; lifecycle.before: the release
+# gate's reference run). The client's round trips first: what a user of the API waits for.
+LIFECYCLE = (("create", "create"), ("start", "resume"), ("stop", "stop"), ("exec1", "first exec"),
+             ("exec2", "exec after resume"), ("cp_create", "CP create"), ("cp_start", "CP start"),
+             ("host_create", "host create"), ("host_start", "host start"), ("host_stop", "host stop"))
+CLIENT_STEPS = 5
+
+
+def _p50(d, k):
+    v = ((d or {}).get(k) or {}).get("p50") if isinstance((d or {}).get(k), dict) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def lifecycle_rows(lc):
+    """[('lifecycle', step, before, after, change cell)] of every step both runs measured (p50 ms), flagged as
+    before_after_rows flags a time. Informational, like every before/after."""
+    if not isinstance(lc, dict):
+        return []
+    out = []
+    for k, label in LIFECYCLE:
+        b, v = _p50(lc.get("before"), k), _p50(lc.get("after"), k)
+        if b is None or v is None:
+            continue
+        d = v - b
+        pct = f" ({d / b * 100:+.0f}%)" if b else ""
+        mark = "🔴 " if v > b * WORSE_RATIO and d > WORSE_MS else ("🟢 " if v * WORSE_RATIO < b and -d > WORSE_MS else "")
+        out.append(("lifecycle", f"{label} p50", f"{round(b, 1):g} ms", f"{round(v, 1):g} ms", f"{mark}{d:+.0f} ms{pct}"))
+    return out
+
+
+def lifecycle_chart(lc):
+    """Create / resume / stop / exec on the lane, this head (bars) against the reference run (line)."""
+    if not isinstance(lc, dict):
+        return ""
+    after, before = lc.get("after"), lc.get("before")
+    steps = [(k, label) for k, label in LIFECYCLE[:CLIENT_STEPS] if _p50(after, k) is not None]
+    if not steps:
+        return ""
+    n = next((after[k].get("n") for k, _ in steps if isinstance(after[k].get("n"), int)), None)
+    line = [_p50(before, k) for k, _ in steps]
+    line = line if all(v is not None for v in line) else None
+    title = (f"Lifecycle on the lane, this PR (p50 ms{f' of {n}' if n else ''}"
+             f"{'; bars after, line before' if line else ''})")
+    return chart(title, [label for _, label in steps], [_p50(after, k) for k, _ in steps], line, y="ms",
+                 colors="#e76f51, #af8de8")
+
+
 def dynamic_chart(docs, gates):
     """The panel image of this PR's dynamic tests as the release gate ran them on the lane: each
     check's own timings (median, ms; 8 bars shared by the checks, at least 3 each); else its numeric metrics (a check like
@@ -565,7 +657,7 @@ def dynamic_chart(docs, gates):
     checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
     if not checks:
         return ""
-    names, bars, ok, bad, ms_only = [], [], 0, 0, True
+    names, bars, ok, bad, ms_only, befores = [], [], 0, 0, True, []
     # The panel holds 8 bars: a PR that names one check shows all of its numbers (#3124's
     # repeat_env_start, the one its change is about, was its 4th timing), several share them.
     named = sum(1 for _, d, _ in docs for t in d.get("tests") or []
@@ -584,15 +676,16 @@ def dynamic_chart(docs, gates):
                    if isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)]
             num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
             met = [(k, v) for k, v in (row.get("metrics") or {}).items() if num(v)]
+            prev = {k: v for k, v, _ in _row_numbers(row.get("before"))}
             if tim:
                 for k, v in tim[:per]:
-                    names.append((check, k)); bars.append(round(v, 1))
+                    names.append((check, k)); bars.append(round(v, 1)); befores.append(prev.get(k))
             elif met:
                 ms_only = False
                 for k, v in met[:per]:
-                    names.append((check, k)); bars.append(round(v, 2) if isinstance(v, float) else v)
+                    names.append((check, k)); bars.append(round(v, 2) if isinstance(v, float) else v); befores.append(prev.get(k))
             elif num(row.get("wall_ms")):
-                names.append((check, "wall")); bars.append(round(row["wall_ms"], 1))
+                names.append((check, "wall")); bars.append(round(row["wall_ms"], 1)); befores.append(prev.get("wall"))
     if not bars:
         return ""
     # One check: its timing names say it all (the table above names the check). Several: each
@@ -600,8 +693,10 @@ def dynamic_chart(docs, gates):
     one = len({c for c, _ in names}) == 1
     labels = [k if one and k != "wall" else f"{c} {k}" for c, k in names[:8]]
     unit = "median ms" if ms_only else "median ms; a metric in its own unit, named on its bar"
-    return chart(f"Dynamic tests on the lane, release gate: {ok} pass, {bad} not passing ({unit})",
-                 _axis_labels(labels, 40), bars[:8], y="ms" if ms_only else "value", colors="#2a9d8f, #af8de8")
+    # A line for the before when every bar has one (the release gate's reference run of the same check).
+    line = befores[:8] if befores and all(b is not None for b in befores[:len(bars[:8])]) else None
+    title = f"Dynamic tests on the lane, release gate: {ok} pass, {bad} not passing ({unit}{'; bars after, line before' if line else ''})"
+    return chart(title, _axis_labels(labels, 40), bars[:8], line, y="ms" if ms_only else "value", colors="#2a9d8f, #af8de8")
 
 
 def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None):
@@ -702,9 +797,21 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [effect_chart(d) for _, d, _ in docs]
+    ba = (lifecycle_rows(pr_dyn.get("lifecycle")) + before_after_rows(pr_dyn.get("checks"))) if pr_dyn else []
+    if pr_dyn:
+        charts.append(lifecycle_chart(pr_dyn.get("lifecycle")))
     if pr_dyn and pr_dyn.get("checks"):
         named = [(None, {"tests": [{"kind": "giga", "id": f"verify/giga/checks_pr.py::{c}"} for c in pr_dyn["checks"]]}, None)]
         charts.append(dynamic_chart(named, [{"checks": pr_dyn["checks"]}]).replace("Dynamic tests on the lane, release gate", "Dynamic tests on the lane, this PR"))
+    if ba:
+        ref = str(pr_dyn.get("baseline") or "")[:12]
+        worse = sum(1 for r in ba if r[4].startswith("🔴"))
+        L += [f"**Before → after on the lane** (before: the release gate's reference run{f' `{ref}`' if ref else ''}; after: this head). "
+              + ("🔴 " + f"{worse} number(s) got worse — " if worse else "")
+              + "informational: a worse number is flagged for the author, never a blocker; only a failing check blocks the merge. "
+              + "🔴 = a time worse by more than 25 % and 50 ms (two lane runs of the same code differ by up to ~25 %).", "",
+              "| Check | Metric | Before | After | Change |", "|---|---|---:|---:|---|"]
+        L += [f"| `{c}` | {k} | {b} | {a} | {d} |" for c, k, b, a, d in ba[:20]] + [""]
     charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))

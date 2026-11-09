@@ -1,30 +1,32 @@
-// Folder sizes against the folder-mount cap (sub_path).
+// Folder sizes against the folder cap (sub_path_max_bytes).
 //
-// A sub_path mount derives an image of one folder, and the derivation refuses
-// a folder whose files sum past the cap (subPathMaxBytes) with 422
-// sub_path_too_large. Prod 2026-11-01: a folder of media was accepted through
-// the file API, and every sandbox that mounted it then failed. So:
+// The cap is the most the file API puts into a folder a sandbox mounts by
+// sub_path. It does not decide whether a folder can be mounted: a derivation
+// takes anything its volume can hold (limits.ts subPathImageMaxBytes), so a
+// folder past the cap, however it got there (a guest writes to its own disk,
+// or the folder was filled before it was mounted), still mounts. So:
 //
 //   - measureFolder: the folder's size at one commit, summed exactly as the
 //     derivation sums it (regular files' sizes under the folder), from the
 //     commit's index through the gateway's recursive listing, or from the
 //     derived image when one exists for that commit. Commits are immutable,
 //     so a measurement is cached by commit id and never goes stale.
-//   - assertFolderFits: a file-API write into a folder some sandbox mounts
-//     is refused with the same 422 when it would take that folder past the
-//     cap. A folder nobody mounts is not capped here: mounting it later gets
-//     the 422 with its size. The check never makes a write less available:
-//     when the size cannot be read (index pending, gateway down) the write
-//     goes ahead and the derivation stays the backstop.
+//   - assertFolderFits: the one owner of the cap. A file-API write that would
+//     take a mounted folder past it is refused 422 sub_path_too_large. The
+//     write holds its bytes against the folder until it has landed, so
+//     concurrent writes that fit alone cannot pass together on this replica.
+//     When the size cannot be read (gateway unreachable, index still pending)
+//     the folder's last derived size answers; with none, the write gets a
+//     retryable 503.
 //
-// Not covered: writes a sandbox makes through its own mount (its guest's
-// filesystem is the volume's size), and concurrent writes that each fit alone
-// (at most the in-flight writes of one volume over). Both still meet the 422
-// at the next derivation.
+// Not covered, because the cap does not need them: a sandbox writing through
+// its own mount (its guest's filesystem is the volume's size), a folder no
+// sandbox mounts, and in-flight writes on another replica. A folder that ends
+// up past the cap this way still mounts; the file API then refuses more.
 import { and, eq, gt, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeMounts, volumeSubimages } from '../db/schema';
-import { commitById, type CommitRecord, type VolumeRecord } from './commits';
+import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { GatewayError } from './gateway';
 import { listFiles, statFile } from './files';
 import { limitRefusal, subPathMaxBytes } from './limits';
@@ -143,7 +145,7 @@ export async function mountedFolderSizes(vol: VolumeRecord): Promise<Array<{ pat
     const bytes = r ? Number(r.content_bytes) : null;
     return {
       path: `/${f}`, bytes, commit_id: r?.commit_id ?? null, measured_at: r ? new Date(r.created_at).toISOString() : null,
-      max_bytes: cap, mountable: bytes === null ? null : bytes <= cap,
+      max_bytes: cap, mountable: true,
     };
   });
 }
@@ -152,47 +154,112 @@ const covers = (folder: string, rel: string) => rel === folder || rel.startsWith
 
 /**
  * Refuse a file-API write that would take a mounted folder past the folder
- * cap. `requested` is what the write adds under one folder (a number, or a
- * function of the folder, for a move within it that adds nothing).
- * `reclaim` is asked only when a write does not fit: what it would replace
- * (an overwritten file's size). Fails open when a size cannot be read.
+ * cap, and hold what it adds until the write has landed: call the returned
+ * function when it has. `requested` is what the write adds under one folder
+ * (a number, or a function of the folder, for a move within it that adds
+ * nothing). `reclaim` is asked only when a write does not fit: what it would
+ * replace (an overwritten file's size).
  */
-export async function assertFolderFits(vol: VolumeRecord, rel: string, requested: number | ((folder: string) => Promise<number>), reclaim?: () => Promise<number>): Promise<void> {
-  if (!vol.headCommitId) return;
+export async function assertFolderFits(vol: VolumeRecord, rel: string, requested: number | ((folder: string) => Promise<number>), reclaim?: () => Promise<number>): Promise<() => void> {
+  if (!vol.headCommitId) return NOTHING_HELD;
   const folders = (await mountedFolders(vol.id, MOUNTED_TTL_MS)).filter((f) => covers(f, rel));
-  await checkFolders(vol, folders, requested, reclaim);
+  return checkFolders(vol, folders, requested, reclaim);
 }
 
 /** The same for an upload plan: what its files add under each mounted folder (an overwrite counted in full). */
-export async function assertPlanFits(vol: VolumeRecord, plan: { files: Array<{ path: string; size: number }> }): Promise<void> {
-  if (!vol.headCommitId || !plan.files.length) return;
+export async function assertPlanFits(vol: VolumeRecord, plan: { files: Array<{ path: string; size: number }> }): Promise<() => void> {
+  if (!vol.headCommitId || !plan.files.length) return NOTHING_HELD;
   const rels = plan.files.map((f) => ({ rel: f.path.replace(/^\/+/, ''), size: f.size }));
-  const folders = (await mountedFolders(vol.id, MOUNTED_TTL_MS)).filter((f) => rels.some((x) => covers(f, x.rel)));
-  await checkFolders(vol, folders, async (f) => rels.reduce((a, x) => (covers(f, x.rel) ? a + x.size : a), 0));
+  const folders = (await mountedFolders(vol.id)).filter((f) => rels.some((x) => covers(f, x.rel)));
+  return checkFolders(vol, folders, async (f) => rels.reduce((a, x) => (covers(f, x.rel) ? a + x.size : a), 0));
 }
 
-async function checkFolders(vol: VolumeRecord, folders: string[], requested: number | ((folder: string) => Promise<number>), reclaim?: () => Promise<number>): Promise<void> {
-  if (!folders.length || !vol.headCommitId) return;
-  const cap = subPathMaxBytes(vol);
+/**
+ * The same for a copy or move of `src` onto `dst`: what it adds to the mounted
+ * folders around dst, and what it puts in place of the mounted folders under
+ * dst (`dst/x` becomes `src/x`, so such a folder is judged by what arrives).
+ * A move within one mounted folder adds nothing to it. `sizeAt` is the size
+ * of a path at head (a missing path is 0).
+ */
+export async function assertTreeFits(vol: VolumeRecord, dst: string, src: string, o: { move: boolean }, sizeAt: (path: string) => Promise<number>): Promise<() => void> {
+  if (!vol.headCommitId) return NOTHING_HELD;
+  const all = await mountedFolders(vol.id);
+  const under = (f: string) => f.startsWith(`${dst}/`);
+  const folders = all.filter((f) => covers(f, dst) || under(f));
+  return checkFolders(vol, folders, async (f) => {
+    if (under(f)) return sizeAt(src + f.slice(dst.length));
+    return o.move && covers(f, src) ? 0 : sizeAt(src);
+  }, undefined, under);
+}
+
+const NOTHING_HELD = () => {};
+// replica-local: bytes of writes on their way into a folder, against the cap.
+const inFlight = new Map<string, number>();
+// replica-local: an upload's hold, from its plan to its commit, cancel or lease end.
+const planHolds = new Map<string, { release: () => void; until: number }>();
+
+/** Keep a plan's hold until its upload ends (`releasePlan`) or its lease does. */
+export function holdPlan(uploadId: string, release: () => void, expiresAt: string | Date): void {
+  const now = Date.now();
+  for (const [id, h] of planHolds) if (h.until <= now) { h.release(); planHolds.delete(id); }
+  planHolds.set(uploadId, { release, until: new Date(expiresAt).getTime() });
+}
+export function releasePlan(uploadId: string): void {
+  planHolds.get(uploadId)?.release();
+  planHolds.delete(uploadId);
+}
+
+/** What a folder holds at `head`: measured, or its last derived size when it cannot be read. */
+async function folderBytes(vol: VolumeRecord, head: CommitRecord, f: string, cap: number): Promise<number> {
   try {
-    const head = await commitById(vol.headCommitId);
-    if (!head) return;
+    return (await measureFolder(vol, head, f, cap)).bytes;
+  } catch (e) {
+    if (!(e instanceof GatewayError) && !(e instanceof VolConflict && e.code === 'index_pending')) throw e;
+    const [last] = await db.select({ b: volumeSubimages.contentBytes }).from(volumeSubimages)
+      .where(and(eq(volumeSubimages.volumeId, vol.id), eq(volumeSubimages.subPath, f), gt(volumeSubimages.contentBytes, 0)))
+      .orderBy(sql`${volumeSubimages.createdAt} DESC`).limit(1);
+    if (last) return Number(last.b);
+    throw new VolConflict(503, 'unavailable', `the size of folder /${f} cannot be read right now, and the write was not taken; retry shortly`, { retryable: true, retry_after: 2, path: `/${f}` });
+  }
+}
+
+async function checkFolders(vol: VolumeRecord, folders: string[], requested: number | ((folder: string) => Promise<number>), reclaim?: () => Promise<number>, replaced?: (folder: string) => boolean): Promise<() => void> {
+  if (!folders.length || !vol.headCommitId) return NOTHING_HELD;
+  const head = await commitById(vol.headCommitId);
+  if (!head) return NOTHING_HELD;
+  const cap = subPathMaxBytes(vol);
+  const held: Array<[string, number]> = [];
+  const release = () => {
+    for (const [k, n] of held.splice(0)) {
+      const left = (inFlight.get(k) ?? 0) - n;
+      if (left > 0) inFlight.set(k, left); else inFlight.delete(k);
+    }
+  };
+  try {
     for (const f of folders) {
       const want = typeof requested === 'number' ? requested : await requested(f);
       if (want <= 0) continue;
-      const used = (await measureFolder(vol, head, f, cap)).bytes;
-      if (used + want <= cap) continue;
-      if (reclaim && used + want - (await reclaim()) <= cap) continue;
-      throw limitRefusal(422, 'sub_path_too_large', 'sub_path_bytes', { max: cap, used, requested: want },
-        `folder /${f} is mounted by sub_path and holds ${used} bytes; this write adds ${want} and a mounted folder holds at most ${cap}. Write elsewhere, or remove files from /${f} first`,
-        { path: `/${f}` });
+      // A folder the write replaces starts from nothing.
+      const measured = replaced?.(f) ? 0 : await folderBytes(vol, head, f, cap);
+      const key = `${vol.id}\0${f}`;
+      const over = () => measured + (inFlight.get(key) ?? 0) + want - cap;
+      const freed = over() > 0 && reclaim ? await reclaim() : 0;
+      // No await from this reading to the hold below: two writes cannot both pass on it.
+      if (over() - freed > 0) {
+        const used = measured + (inFlight.get(key) ?? 0);
+        throw limitRefusal(422, 'sub_path_too_large', 'sub_path_bytes', { max: cap, used, requested: want },
+          `folder /${f} is mounted by sub_path and holds ${used} bytes; this write adds ${want} and the file API puts at most ${cap} into a mounted folder. Write elsewhere, or remove files from /${f} first`,
+          { path: `/${f}` });
+      }
+      inFlight.set(key, (inFlight.get(key) ?? 0) + want);
+      held.push([key, want]);
     }
+    return release;
   } catch (e) {
-    if (!(e instanceof GatewayError)) throw e;
-    // The cap is a mountability guard, not a reason to lose a write.
-    console.warn(`[vol] folder-cap check skipped for ${vol.id} ${folders.join(',')}: ${e.code} ${e.message}`);
+    release();
+    throw e;
   }
 }
 
 /** For tests. */
-export function resetFolderUsageCache(): void { cache.clear(); mountedCache.clear(); }
+export function resetFolderUsageCache(): void { cache.clear(); mountedCache.clear(); inFlight.clear(); planHolds.clear(); }

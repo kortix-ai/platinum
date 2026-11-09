@@ -281,7 +281,10 @@ dbTest('a saved snapshot past its age limit, or a damaged file, is a cold start:
 // now run one at a time (nobody awaits them), and each org retakes at its own age.
 dbTest('the snapshot reads of several orgs run one at a time, and every org still gets its snapshot', async () => {
   const { orgStoredBytes, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
-  const { db } = await import('../db/client');
+  // The snapshot reads run on the background client (retentionDb.ts), never the request pool: spying
+  // on it also proves where they go (a read on db would leave this count at 0).
+  const { retentionDb } = await import('../retentionDb');
+  const db = retentionDb();
   const orgs: string[] = [];
   for (let i = 0; i < 5; i++) {
     const o = await makeOrg(pg!);
