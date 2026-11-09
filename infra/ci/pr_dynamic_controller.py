@@ -325,7 +325,14 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         return "skipped"
     if current is False:
         current = gh.dynamic_state(sha)
-    status = bench.status(sha) if current == "pending" else None
+    status = bench.status(sha) if current in ("pending", None) else None
+    # A head the bench already has while GitHub shows no status was put there by hand (bridge submit, or a
+    # head re-queued after a lane flake): follow it as in flight, never hold it as new. 2026-11-09: #3194,
+    # submitted by hand to run first, sat "held" by the regress cap and its result was never read.
+    if current is None and (status or {}).get("state") in ("queued", "running", "success", "failure", "error"):
+        gh.post(sha, "pending", "queued on the load lane (submitted on the bench)")
+        log(f"#{n} {sha[:12]}: on the bench already ({status.get('state')}): followed as in flight -> pending")
+        current = "pending"
     action, state, desc = decide(current, status, now)
     if action in ("submit", "resubmit") and mode(pr) is None:
         log(f"#{n} {sha[:12]}: not submitted (a feat or perf title without the feature label)")

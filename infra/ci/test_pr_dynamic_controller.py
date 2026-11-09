@@ -218,6 +218,32 @@ class Handle(unittest.TestCase):
 GOOD = {"sha": SHA, "state": "success", "description": "gate PASS", "report_url": "https://claude.ai/artifact/x", "at": "2026-11-08T17:59:00Z"}
 
 
+class FollowsBenchHeads(unittest.TestCase):
+    """A head submitted on the bench by hand has no status on GitHub: it is followed, never held (#3194)."""
+
+    def fix(self):
+        return dict(pr(labels=("ready-for-test",), title="chore(env): rotate", number=3194, sha=SHA), updated_at="2026-11-08T12:00:00Z")
+
+    def test_a_queued_hand_submitted_head_is_followed_not_held(self):
+        g, b = FakeGitHub(None), FakeBench({"state": "queued"})
+        self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "wait")
+        self.assertEqual(b.submitted, [])                       # not queued a second time
+        self.assertEqual([p[1] for p in g.posted], ["pending"])  # GitHub now shows it in flight
+
+    def test_a_settled_hand_submitted_head_gets_its_result_posted(self):
+        g, b = FakeGitHub(None), FakeBench({"state": "success", "description": "light 163/163", "sha": SHA})
+        self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False,
+                                    report=lambda n, r: "ok"), "post")
+        self.assertEqual([p[1] for p in g.posted], ["pending", "success"])
+        self.assertEqual(g.reruns, 1)
+
+    def test_a_head_the_bench_does_not_know_is_still_held_without_room(self):
+        for bench in (None, {"state": "none"}):
+            g, b = FakeGitHub(None), FakeBench(bench)
+            self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "held")
+            self.assertEqual((b.submitted, g.posted), ([], []))
+
+
 class DecideGate(unittest.TestCase):
     def test_no_status_submits(self):
         self.assertEqual(pdc.decide_gate(None, None, SHA, NOW)[:2], ("submit", "pending"))
