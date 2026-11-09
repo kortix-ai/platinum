@@ -589,8 +589,9 @@ dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_
   const at = Object.fromEntries(wm!.split(' spawn=')[1]!.split(',').map((kv) => kv.split(':')).map(([k, v]) => [k, Number(v)]));
   expect(Object.keys(at)).toEqual(expect.arrayContaining(['sbx', 'wmark', 'pass']));
   // One connection answers in order: the sandbox row's reply is in no later than the mount
-  // INSERTs' that rode behind it (1 ms of rounding).
-  expect(at.sbx!).toBeLessThanOrEqual(at.pass! + n('rows') + 1);
+  // INSERTs' that rode behind it. Each number is a whole ms taken when its callback ran, so a loaded
+  // runner's event loop shifts them by a few ms: 1 ms of slack failed #3108's api-int (sbx 5 > 4).
+  expect(at.sbx!).toBeLessThanOrEqual(at.pass! + n('rows') + 5);
 });
 
 dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and enq_insert, carved out of writes', async () => {

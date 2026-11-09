@@ -191,7 +191,10 @@ def main():
         return 0
     repo = os.environ["GITHUB_REPOSITORY"]
     gh = GitHub(repo, os.environ["GITHUB_TOKEN"])
-    prs = [p for p in gh.open_prs(os.environ.get("PR_DYNAMIC_EVENT_PR") or None) if eligible(p, repo)]
+    # Every run sweeps every eligible PR, not only the one whose event fired it: a result the bench finished
+    # just after a scheduled pass otherwise waited for the next one (GitHub starts those 5-10 min late),
+    # 2026-11-09 #3084: done on the bench 01:07, still pending at 01:17 while event runs handled other PRs.
+    prs = [p for p in gh.open_prs() if eligible(p, repo)]
     if not prs:
         print("no eligible feature PR")
         return 0

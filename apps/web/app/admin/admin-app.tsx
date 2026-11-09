@@ -3937,6 +3937,8 @@ const OrgsView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
   const { data: regionData, err: regionErr } = useFetch('/internal/admin/regions.json', token, 0);
   const [busyOrgId, setBusyOrgId] = useState(null);
+  const [q, setQ] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
   // Workers (the `cell` runtime) for one org: limits.org_overrides[org].cell.
   const setWorkers = async (org, enabled) => {
     if (!(await uiConfirm({
@@ -4072,9 +4074,23 @@ const OrgsView = ({ token }) => {
   if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'workers', 'billable', 'access', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
+  // Archived (soft-deleted) orgs hold nothing to toggle: hidden unless asked for.
+  const needle = q.trim().toLowerCase();
+  const archivedN = data.filter((o) => o.archived).length;
+  const rows = data.filter((o) => (showArchived || !o.archived)
+    && (!needle || o.id.toLowerCase().includes(needle) || (o.name || '').toLowerCase().includes(needle)));
   return html`
+    <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+      <div class="search-wrap flex-1 max-w-md min-w-[240px]">
+        <${Search} />
+        <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search org · id…" class="input" />
+      </div>
+      <span class="text-[11px] text-zinc-500 tabular-nums">${rows.length} of ${data.length}</span>
+      ${archivedN > 0 && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-200" onClick=${() => setShowArchived(!showArchived)}>
+        ${showArchived ? 'hide' : 'show'} ${archivedN} archived</button>`}
+    </div>
     <div class="table-scroll">
-    <table class="w-full text-xs data-table">
+    <table class="w-full text-xs data-table [&_.badge]:whitespace-nowrap">
       <!-- the last two columns are the internal/billable toggle and a purge
            button; they were labelled "revenue" and "storage", which described
            neither what they show nor what clicking them does. -->
@@ -4082,10 +4098,10 @@ const OrgsView = ({ token }) => {
         <th>org</th><th>name</th><th>kind</th>
         <th>active</th><th>gpus in use</th><th>gpu access</th><th>workers</th><th>regions</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
-      <tbody class="divide-y divide-zinc-900">${data.map(o => html`
-        <tr key=${o.id}>
+      <tbody class="divide-y divide-zinc-900">${rows.map(o => html`
+        <tr key=${o.id} class=${o.archived ? 'opacity-50' : ''}>
           <td class="font-mono text-zinc-300">${o.id}</td>
-          <td class="text-zinc-200">${o.name || '—'}</td>
+          <td class="text-zinc-200">${o.name || '—'}${o.archived ? html` <span class="text-[10px] text-zinc-500">archived</span>` : ''}</td>
           <td class="text-zinc-500">${o.personal ? 'personal' : 'team'}</td>
           <td class="tabular-nums text-zinc-400">${o.activeSandboxes ?? 0}</td>
           <td class="tabular-nums text-zinc-400">${o.gpusInUse ?? 0}</td>
@@ -4139,7 +4155,7 @@ const OrgsView = ({ token }) => {
           </td>
           <td>
             <button
-              class="badge b-err"
+              class="text-[11px] text-red-400/70 hover:text-red-300 whitespace-nowrap"
               style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':purge' ? 0.5 : 1 }}
               disabled=${busyOrgId === o.id + ':purge'}
               onClick=${() => purge(o)}
@@ -4147,6 +4163,7 @@ const OrgsView = ({ token }) => {
             >${busyOrgId === o.id + ':purge' ? '…' : 'purge storage'}</button>
           </td>
         </tr>`)}
+        ${!rows.length && html`<tr><td colspan="11" class="text-center text-zinc-600 py-4">no org matches</td></tr>`}
       </tbody>
     </table></div>`;
 };
@@ -4859,6 +4876,7 @@ const ConfigView = ({ token }) => {
   // field being typed.
   const { data, err, loading, reload } = useFetch('/internal/admin/config.json', token, 15000);
   const [edits, setEdits] = useState({});
+  const [openDesc, setOpenDesc] = useState({});
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
   // Category chip + free-text filter. The only excluded key is the protected
@@ -5012,7 +5030,10 @@ const ConfigView = ({ token }) => {
                 <tr key=${item.key} class="border-b border-zinc-900 align-top">
                   <td class="py-2 px-3 w-2/5">
                     <div class="font-mono text-zinc-200">${item.key}</div>
-                    <div class="text-zinc-600 text-[11px]">${item.description}</div>
+                    ${/* Two lines until clicked: 188 keys with 5-8 line descriptions made this a 22,000 px page. */''}
+                    <div class=${'text-zinc-600 text-[11px] cursor-pointer ' + (openDesc[item.key] ? '' : 'line-clamp-2')}
+                      title=${openDesc[item.key] ? '' : 'click to read all'}
+                      onClick=${() => setOpenDesc((o) => ({ ...o, [item.key]: !o[item.key] }))}>${item.description}</div>
                   </td>
                   <td class="px-3 py-2">
                     ${item.key === KEY_BILLING_MODE

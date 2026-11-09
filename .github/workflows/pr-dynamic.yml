@@ -15,7 +15,7 @@ on:
   pull_request_target:
     types: [opened, reopened, synchronize, labeled, ready_for_review]
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/5 * * * *' # GitHub's shortest; each run also sweeps every eligible PR
   workflow_dispatch:
 
 permissions:
@@ -52,5 +52,4 @@ jobs:
           PR_DYNAMIC_SSH_KEY: ${{ secrets.PR_DYNAMIC_SSH_KEY }}
           PR_BENCH_SSH_HOST: ${{ vars.PR_BENCH_SSH_HOST }}
           PR_BENCH_KNOWN_HOSTS: ${{ vars.PR_BENCH_KNOWN_HOSTS }}
-          PR_DYNAMIC_EVENT_PR: ${{ github.event.pull_request.number }}
         run: python3 infra/ci/pr_dynamic_controller.py

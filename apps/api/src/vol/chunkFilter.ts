@@ -107,6 +107,13 @@ export const FILTER_CATCHUP_MS = 10 * 60_000;
 export const FILTER_SAVE_EVERY_MS = 60 * 60_000;
 /** Pages before the end of the last read that a catch-up reads again (their free space took rows since). */
 export const FILTER_CATCHUP_OVERLAP = 8;
+/**
+ * Shas this process records while a pass reads the table's size and the
+ * orgs' statistics, before it has a filter to take them: kept for the pass,
+ * at most this many (two round trips' worth; past it, a sha is a lookup that
+ * finds nothing until the next catch-up).
+ */
+export const FILTER_SIZING_HOLD_MAX = 65_536;
 
 const fmix32 = (x: number) => {
   x ^= x >>> 16; x = Math.imul(x, 0x85ebca6b);
@@ -295,6 +302,9 @@ export class ChunkFilters {
   private passAt = -Infinity;
   /** Starts of the passes new orgs started, within the last rebuildMs. */
   private early: number[] = [];
+  /** Non-null while a pass sizes its filters: what stored() recorded meanwhile, by org. */
+  private sizing: Map<string, string[]> | null = null;
+  private sizingHeld = 0;
   private caughtUpAt = -Infinity;
   /** Heap pages read so far: a catch-up reads from here (less the overlap). */
   private pages = 0;
@@ -345,6 +355,19 @@ export class ChunkFilters {
   stored(orgId: string, shas: string[]): void {
     const e = this.orgs.get(orgId);
     if (!e) return;
+    // A pass that has not built its filters yet would replace this org's
+    // filter with one that never saw these rows (they may sit past the pages
+    // it read): until the next catch-up, each of them would be uploaded again.
+    if (this.sizing && !e.gather) {
+      const room = FILTER_SIZING_HOLD_MAX - this.sizingHeld;
+      if (room > 0) {
+        const got = this.sizing.get(orgId) ?? [];
+        const take = shas.length <= room ? shas : shas.slice(0, room);
+        got.push(...take);
+        this.sizing.set(orgId, got);
+        this.sizingHeld += take.length;
+      }
+    }
     for (const s of shas) {
       if (e.set?.add(s) && e.set.filled) this.growLive(e.set);
       if (e.gather?.add(s) && e.gather.filled) this.growPass(e.gather);
@@ -580,6 +603,8 @@ export class ChunkFilters {
     let failed: unknown = null;
     let pages = 0;
     let bits = FILTER_BITS_PER_ENTRY;
+    this.sizing = new Map();
+    this.sizingHeld = 0;
     try {
       pages = await this.src.pages();
       // Every org claimed by now is read: the orgs a burst of claims brings
@@ -598,7 +623,11 @@ export class ChunkFilters {
       }
       const sizing = this.passSizing(taking, est);
       bits = sizing.bits;
-      for (const [k, e] of taking) e.gather = ShaBloom.sized(sizing.caps.get(k)!, bits);
+      for (const [k, e] of taking) {
+        const g = e.gather = ShaBloom.sized(sizing.caps.get(k)!, bits);
+        for (const s of this.sizing.get(k) ?? []) if (g.add(s) && g.filled) this.growPass(g);
+      }
+      this.sizing = null;
       for (let p = 0; p < pages && taking.size; p += this.o.scanPages) {
         if (p > 0) await sleep(this.o.pauseMs);
         for (const [k, e] of taking) if (this.orgs.get(k) !== e || e.state === 'off') { e.gather = null; taking.delete(k); }
@@ -612,6 +641,8 @@ export class ChunkFilters {
     } catch (err) {
       failed = err;
     }
+    this.sizing = null;
+    this.sizingHeld = 0;
     if (failed) {
       for (const e of taking.values()) e.gather = null;
       // The orgs keep what they had; the ones waiting wait for the next pass.
