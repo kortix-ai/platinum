@@ -36,8 +36,10 @@ if [ "\$svc" = s3 ]; then
   # The store refuses the shell for its first few calls after start.
   [ "\$n" -gt 3 ] || { echo "error: dial tcp 127.0.0.1:9333: connection refused"; exit 1; }
   case "\$in" in
-    s3.bucket.list*) [ -f "\$ST/bucket" ] && printf '  %s\tsize:0\tchunk:0\n' "\$(cat "\$ST/bucket")"; exit 0 ;;
-    "s3.bucket.create -name "*) echo "\${in#s3.bucket.create -name }" > "\$ST/bucket"; echo "created bucket"; exit 0 ;;
+    # As SeaweedFS 3.80 answers: the master line, then the prompt before each answer line.
+    s3.bucket.list*) echo ".master: localhost:9333 filers: [172.18.0.2:8888]"
+      [ -f "\$ST/bucket" ] && printf '>   %s\tsize:0\tchunk:0\n' "\$(cat "\$ST/bucket")"; echo "> "; exit 0 ;;
+    "s3.bucket.create -name "*) echo "\${in#s3.bucket.create -name }" > "\$ST/bucket"; echo "> created bucket \$(cat "\$ST/bucket")"; exit 0 ;;
   esac
   exit 1
 fi

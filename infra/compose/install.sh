@@ -212,7 +212,8 @@ if has_profile s3; then
   bucket="$(env_get "$ENV_FILE" PT_S3_BUCKET)"; bucket="${bucket:-platinum}"
   step "Creating the bucket $bucket"
   weed() { printf '%s\n' "$1" | dc exec -T s3 weed shell 2>&1; }
-  has_bucket() { weed s3.bucket.list | grep -qE "^[[:space:]]*$bucket([[:space:]]|\$)"; }
+  # The shell prints its "> " prompt before each answer line: ">   platinum<TAB>size:0".
+  has_bucket() { weed s3.bucket.list | grep -E "^[>[:space:]]*$bucket([[:space:]]|\$)" >/dev/null; }
   ok=0
   for _ in $(seq 1 60); do
     if has_bucket; then ok=1; break; fi
