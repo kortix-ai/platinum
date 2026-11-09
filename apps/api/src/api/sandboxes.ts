@@ -1808,8 +1808,6 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   // A verified no-flip conversion of this root disk (vol/convert.ts): the
   // delta to the stopped head is converted here, inside a bound, so the boot
   // mounts format 2. Read from the row loaded already: other starts pay nothing.
-  // A required sub_path mount with no image to boot on gets one first, bounded.
-  await settleBootImages(id);
   const preconverted = (sbx.metadata as Record<string, any> | null)?.[ROOT_PRECONVERT_KEY];
   const held = preconverted?.volumeId ? await convertRootAtStart(id, sbx.orgId, String(preconverted.volumeId)) : null;
   // A flip raises what the mount needs of its host.
@@ -7985,6 +7983,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // though the data was intact. Never-ran failed-starts (failed CREATE,
     // no disk) stay non-startable.
     const retryableFailedStart = sbx.state === 'failed-start' && !!sbx.startedAt;
+    // A required sub_path mount with no image to boot on gets one first, bounded
+    // under the request's idle timeout (SERVER_IDLE_TIMEOUT_S).
+    if (sbx.state === 'stopped' || sbx.state === 'archived' || retryableFailedStart) await settleBootImages(id);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
       // A start in flight is joined, a running box answers 200 (see joinOrRefuseStart).
       // No credit gate here on purpose: nothing new starts. A box that is NOT

@@ -2485,7 +2485,7 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?
  * bound the boot holds the mount (state pending, sub_path_deriving) and the
  * retry loop attaches it. Never throws: a start is not refused for an image.
  */
-export async function settleBootImages(sandboxId: string, waitMs = 20_000): Promise<void> {
+export async function settleBootImages(sandboxId: string, waitMs = 50_000): Promise<void> {
   const rows = await db.select({ volumeId: volumeMounts.volumeId, orgId: volumeMounts.orgId, subPath: volumeMounts.subPath, mountedCommitId: volumeMounts.mountedCommitId })
     .from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.subPath, ''), sql`${volumeMounts.required} IS NOT FALSE`, isNull(volumeMounts.pinnedCommitId)));
   await Promise.all(rows.map(async (m) => {
