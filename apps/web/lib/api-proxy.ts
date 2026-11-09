@@ -5,6 +5,10 @@ const API_PATHS = ['/openapi.json', '/mcp', '/status', '/status.json', '/telemet
 const API_MARKDOWN_DOCS = /^\/docs\/.+\.md$/;
 
 export function isApiProxyPath(pathname: string): boolean {
+  // These filesystem routes win before Next's API rewrites; they never reach
+  // the control plane, so the web must retain their observations.
+  if (pathname === '/api/chat' || pathname === '/api/chat/' ||
+      pathname === '/api/search' || pathname === '/api/search/') return false;
   for (const prefix of API_PREFIXES) {
     if (pathname.startsWith(prefix) && (pathname.length === prefix.length || pathname[prefix.length] === '/')) return true;
   }

@@ -112,9 +112,10 @@ credentials, or identity from session data to comply.
 
 The control plane records complete header values from all client types before
 authentication, including rejected requests and proxy traffic. The website
-reports public requests in the background, excluding framework static bundles
-and image optimization; API rewrites are collected only by the control plane.
-Identical web values are coalesced for 60 seconds per warm runtime.
+reports public requests in the background, including the Next-owned `/api/chat`
+and `/api/search` routes. Framework static bundles and image optimization are
+excluded; API rewrites are collected only by the control plane. Identical web
+values are coalesced for 60 seconds per warm runtime.
 
 Operators can read the global `user_agents` table: `raw_user_agent` is unparsed,
 case-preserving text; `fingerprint` is its SHA-256 key; `first_seen`, `last_seen`,

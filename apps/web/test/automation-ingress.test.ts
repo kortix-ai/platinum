@@ -22,6 +22,7 @@ test('only API-bound routes are excluded from a second observation', () => {
     assert.equal(isApiProxyPath(path), true, path);
   }
   for (const path of ['/', '/automation.md', '/docs/agents', '/docs/quickstart', '/docs/guide.mdx', '/docs/guide.md/more',
+    '/api/chat', '/api/chat/', '/api/search', '/api/search/',
     '/apiary', '/v10', '/internal-notes', '/mcp-info', '/status-page', '/telemetry/user-agent-extra',
     '/.well-known/mcp/server-card.json', '/ptxp/docs/move.md', '/_next/static/main.js']) {
     assert.equal(isApiProxyPath(path), false, path);
