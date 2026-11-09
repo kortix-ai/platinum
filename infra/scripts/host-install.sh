@@ -287,7 +287,7 @@ VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
 VSOCK_KEY=/etc/platinum/tls/host-vsock.key
 if [ "$PT_VSOCK_RPC" = "1" ]; then
   log "4.5/7 vsock-rpc :18048 (cert + firewall) via shared setup-vsock-rpc.sh"
-  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" \
+  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" PT_API_URL="$PT_API_URL" \
     PUBLIC_IP="${PUBLIC_IP:-}" PT_INTERNAL_IP="${PT_INTERNAL_IP:-}" \
     bash "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/setup-vsock-rpc.sh"
 fi

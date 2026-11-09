@@ -112,6 +112,39 @@ Each host row carries its `state` and `hb_age_s`, the seconds since its last hea
 sudo systemctl disable --now platinum-host-agent platinum-edge-proxy platinum-edge-env-sync
 ```
 
+## Re-enroll a host
+
+To move a host to another control plane, or to reinstall it, mint a new install command and run it on the host. Nothing needs removing first.
+
+The control plane pins each host's `:18048` certificate. The installer records which control plane the certificate was set up for:
+
+| Case | Certificate |
+|---|---|
+| Same control plane | Kept, so it stays pinned |
+| Another control plane | Replaced with a fresh one, which the new control plane pins |
+| Refused by the control plane | Replaced once, then sent again |
+
+After the reboot, check the new control plane trusts it:
+
+```bash
+# on the sandbox host
+sudo journalctl -u platinum-host-agent -b | grep 'vsock cert'
+# [host-agent] vsock cert republished to CP — trusted
+```
+
+If the control plane still logs `[host-health] CP->…:18048 probe failed: self signed certificate`, make a fresh certificate by hand and restart the agent:
+
+```bash
+# on the sandbox host
+sudo rm /etc/platinum/tls/host-vsock.crt /etc/platinum/tls/host-vsock.key
+sudo bash -c 'set -a; . /etc/platinum/host.env; set +a
+  PT_VSOCK_RPC_TOKEN=$PT_VSOCK_RPC_TOKEN PT_CP_IP=<control-plane-ip> \
+  bash /opt/platinum/infra/scripts/setup-vsock-rpc.sh'
+sudo systemctl restart platinum-host-agent
+```
+
+To replace a machine, [remove the old host](#remove-a-host), then enroll the new one.
+
 ## Add more hosts
 
 Mint a new command and run it on each machine. Before a second host, connect [object storage](object-storage.md): without it a template exists only on the host that built it.
