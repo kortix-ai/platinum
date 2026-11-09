@@ -168,6 +168,21 @@ class Handle(unittest.TestCase):
         self.assertNotIn("reverse=True", src)
         self.assertGreaterEqual(pdc.REGRESS_INFLIGHT, 5)
 
+    def test_a_submit_reads_the_pr_first_so_github_computes_its_merge(self):
+        order = []
+        g, b = FakeGitHub(None), FakeBench(None)
+        g.touch_merge = lambda n: order.append(("read", n))
+        orig = b.submit
+        b.submit = lambda pr, sha, mode="": (order.append(("submit", pr)), orig(pr, sha, mode))
+        pdc.handle(pr(labels=("ready-for-test",), title="fix(x): y"), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(order, [("read", 3107), ("submit", 3107)])
+        calls = []
+        gh = pdc.GitHub.__new__(pdc.GitHub)
+        gh.repo = REPO
+        gh.call = lambda m, path, body=None: calls.append((m, path)) or (200, {})
+        gh.touch_merge(3170)
+        self.assertEqual(calls, [("GET", f"/repos/{REPO}/pulls/3170")])
+
     def test_a_fix_head_is_submitted_as_regress(self):
         g, b = FakeGitHub(None), FakeBench(None)
         pdc.handle(pr(labels=("ready-for-test",), title="fix(vol): a"), g, b, NOW, log=lambda *_: None)

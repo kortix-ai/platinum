@@ -159,6 +159,13 @@ class GitHub:
             out += prs
         return out
 
+    def touch_merge(self, number):
+        """Read one PR: GitHub then (re)computes its merge commit, refs/pull/<n>/merge. Best effort."""
+        try:
+            self.call("GET", f"/repos/{self.repo}/pulls/{int(number)}")
+        except Exception:
+            pass
+
     def committed_at(self, sha):
         """The commit's committer date (ISO), or None when unreadable."""
         st, c = self.call("GET", f"/repos/{self.repo}/commits/{sha}")
@@ -329,6 +336,11 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         return "held"
     if action in ("submit", "resubmit"):
         m = mode(pr)
+        # GitHub computes refs/pull/<n>/merge only when the PR itself is read (a listing does not). The bench rolls
+        # that merge (what CI tests) when it is this head's; unread, #3170 sat queued 16 min with none and was
+        # rolled as its bare head, red on a check main had just added. Reading it now has the merge ready.
+        if hasattr(gh, "touch_merge"):
+            gh.touch_merge(n)
         bench.submit(n, sha, m)
         gh.post(sha, state, desc)
         log(f"#{n} {sha[:12]}: {action}{' (regress)' if m else ''} -> pending")
