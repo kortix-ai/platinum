@@ -891,8 +891,10 @@ def catalog_cache_same_bytes(ctx):
     """One sandbox mounts two volumes and saves the same 24 MiB of random bytes to each, one after the
     other. The first save stores them; the second's chunks are answered by the host's chunk-catalog
     cache (the first save's stored chunks, same org, same host), not asked of the control plane's
-    catalog, and it stores next to nothing. Both volumes read back byte for byte through the files API
-    and from the guest: a cached chunk ref that pointed anywhere wrong would corrupt the second."""
+    catalog, and it stores at most a fifth of what the first stored (block edges and file system
+    metadata differ between the two volumes; a missed dedup stores about as much as the first). Both
+    volumes read back byte for byte through the files API and from the guest: a cached chunk ref that
+    pointed anywhere wrong would corrupt the second."""
     tid, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
@@ -925,7 +927,7 @@ def _catalog_cache_same_bytes(ctx, va, vb, tpl):
     ctx.note(f"first save {ca}: new={new_a} dedup={dedup_a}; second save {cb}: new={new_b} dedup={dedup_b}")
     if new_a < 64:
         bad.append(f"the first save stored {new_a} new chunks for 24 MiB of random bytes: they did not go through the chunk writer")
-    if new_b > max(8, new_a // 20):
+    if new_b > max(32, new_a // 5):
         bad.append(f"the second save stored {new_b} new chunks of the {new_a} the first stored on the same host (dedup {dedup_b})")
     got = {}
 
