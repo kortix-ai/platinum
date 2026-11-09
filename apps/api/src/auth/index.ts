@@ -1229,4 +1229,38 @@ export async function reconcileAdminEmails(): Promise<void> {
   }
 }
 
+export type ConfirmAdminResult =
+  | { ok: true; email: string; userId: string }
+  | { ok: false; code: 'not_listed' | 'no_account' | 'password_mismatch' };
+
+// Operator path to a proven admin address when no mail can prove it: an install
+// with no email provider and no Google sign-in has no verification link to
+// follow, so its listed address could never become admin.
+//
+// The caller (POST /internal/admin/admin-emails/confirm) already holds operator
+// credentials. Listing alone is not enough: anyone may register a listed
+// address, so whoever signed up first would win. The account's own password is
+// what ties it to the operator: a squatter's account was made with another
+// password and is refused. Only PT_ADMIN_EMAILS addresses qualify, so this can
+// never mint an admin the env did not name. The role itself still comes from
+// reconcileAdminEmails, the same rule every other path uses.
+export async function confirmAdminEmail(rawEmail: string, password: string): Promise<ConfirmAdminResult> {
+  const email = rawEmail.trim().toLowerCase();
+  const listed = (process.env.PT_ADMIN_EMAILS ?? '')
+    .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  if (!email || !listed.includes(email)) return { ok: false, code: 'not_listed' };
+  const [user] = await dbGlobal.select({ id: schema.bauthUser.id }).from(schema.bauthUser)
+    .where(eq(sql`lower(${schema.bauthUser.email})`, email)).limit(1);
+  if (!user) return { ok: false, code: 'no_account' };
+  const [acct] = await dbGlobal.select({ password: schema.bauthAccount.password }).from(schema.bauthAccount)
+    .where(and(eq(schema.bauthAccount.userId, user.id), eq(schema.bauthAccount.providerId, 'credential')))
+    .limit(1);
+  // @ts-ignore — Bun-only API
+  const match = !!acct?.password && await Bun.password.verify(password, acct.password).catch(() => false);
+  if (!match) return { ok: false, code: 'password_mismatch' };
+  await dbGlobal.update(schema.bauthUser).set({ emailVerified: true }).where(eq(schema.bauthUser.id, user.id));
+  await reconcileAdminEmails();
+  return { ok: true, email, userId: user.id };
+}
+
 export type Auth = typeof auth;
