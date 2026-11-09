@@ -137,6 +137,12 @@ const url = process.env.DATABASE_URL ?? '';
 // sandbox's host region; a single-region CP skips that).
 process.env.PT_REGION ??= 'eu-west';
 process.env.PT_DB_POOL_MONITOR ??= '0';
+// The request pool recycles a connection after 120-150 s (db/poolSize.ts
+// requestLifetimeS). A full run lasts longer, and with replies held back a
+// recycle landed inside a transaction: `write CONNECTION_CLOSED`, HTTP 500, on
+// two of three full runs at 60 ms on the bench (2026-11-09). Recycling guards
+// prod's plan cache and write-dead backends; a count needs neither.
+process.env.PT_DB_REQUEST_LIFETIME_S ??= '3600';
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 
 // A stand-in volume gateway for sub_path mounts. A create stats each mount's
