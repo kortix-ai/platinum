@@ -92,6 +92,10 @@ for k in POSTGRES_PASSWORD ADMIN_TOKEN EDGE_HMAC_SECRET PT_BAUTH_SECRET PT_SECRE
   v=$(envv "$k" "$ENVF"); [ -n "$v" ] && printf '%s' "$OUT" | grep -qF "$v" && leak="$leak $k"
 done
 [ -z "$leak" ] && pass "no .env secret appears in the output" || fail "printed:$leak"
+SUMF="$T/platinum-install-summary.txt"
+[ "$(mode "$SUMF")" = 600 ] && grep -q "sudo bash -s -- htok_1" "$SUMF" && grep -q "API       https://api.test.example" "$SUMF" \
+  && ! grep -qF "$PW" "$SUMF" && ! grep -qF "$K1" "$SUMF" && printf '%s' "$OUT" | grep -qF "Saved this summary to $SUMF (root only)" \
+  && pass "the summary is saved root-only with the host command and URLs, no password or key" || fail "summary: $(cat "$SUMF" 2>/dev/null)"
 grep -q "compose up -d --remove-orphans" "$ST/docker.log" && pass "the stack is started" || fail "no compose up"
 grep -qx "compose pull -q" "$ST/docker.log" && ! grep -q "compose build" "$ST/docker.log" \
   && pass "it pulls the published images and builds nothing" || fail "docker calls: $(tr '\n' '|' < "$ST/docker.log")"
@@ -126,6 +130,10 @@ MAIN12=$(git -C "$SRC" rev-parse --short=12 main)
   && [ "$(envv PT_VERSION "$BENV")" = "git:$MAIN12" ] && [ "$(git -C "$BD" rev-parse --short=12 HEAD)" = "$MAIN12" ] \
   && pass "--build --version edge checks out main and stamps the images with its commit" || fail "env: $(cat "$BENV")"
 printf '%s' "$OUT" | grep -q "control plane git:$MAIN12 is running" && pass "the summary names the commit it built" || fail "summary: $OUT"
+: > "$ST/docker.log"
+OUT=$(brun); RC=$?
+[ $RC -eq 0 ] && ! grep -qx "compose build" "$ST/docker.log" && printf '%s' "$OUT" | grep -q "skipping the build" \
+  && pass "a re-run with nothing changed does not rebuild the images" || fail "exit $RC, docker calls: $(tr '\n' '|' < "$ST/docker.log") $OUT"
 echo "# a local change" >> "$BD/infra/compose/docker-compose.yml"; : > "$ST/docker.log"
 OUT=$(brun); RC=$?
 [ $RC -eq 0 ] && grep -qx "compose build" "$ST/docker.log" && [ "$(envv PLATINUM_VERSION "$BENV")" = local ] \

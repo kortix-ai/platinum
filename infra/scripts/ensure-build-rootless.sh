@@ -26,8 +26,8 @@
 #
 # host-install.sh and 01-bootstrap.sh run this at install, deploy-hosts.sh on
 # every roll. Test seams: PT_SUBID_DIR, PT_ROOTLESS_DATA, PT_ROOTLESS_ETC,
-# PT_ROOTLESS_SYSTEMD, PT_ROOTLESS_TMPFILES, PT_ROOTLESS_DRY (skip useradd,
-# chown, systemctl and mount).
+# PT_ROOTLESS_SYSTEMD, PT_ROOTLESS_TMPFILES, PT_ROOTLESS_HOME, PT_ROOTLESS_DRY
+# (skip useradd, chown, systemctl and mount).
 set -eu
 user=pt-builder
 ids="1073741824:268435456"
@@ -37,7 +37,7 @@ etc=${PT_ROOTLESS_ETC:-/etc/pt-builder}
 unitdir=${PT_ROOTLESS_SYSTEMD:-/etc/systemd/system}
 tmpfiles=${PT_ROOTLESS_TMPFILES:-/etc/tmpfiles.d}
 dry=${PT_ROOTLESS_DRY:-0}
-home=/var/lib/pt-builder
+home=${PT_ROOTLESS_HOME:-/var/lib/pt-builder}
 store="$data/pt-builder"
 unit='var-lib-pt\x2dbuilder.mount'
 
@@ -126,7 +126,16 @@ if [ "$dry" != 1 ]; then
   install -d -m 0700 -o "$user" -g "$user" "$home"
   systemctl daemon-reload
   systemctl enable --now "$unit" >/dev/null 2>&1 || systemctl start "$unit"
+  # An active bind mount outlives its source: after the store dir is removed or
+  # the data volume re-created, $home still points at the old directory, and the
+  # install -d below fails with ENOENT. Remount only then, so a normal roll
+  # never touches a live mount.
+  if [ ! "$home" -ef "$store" ]; then
+    echo "build rootless: $home does not point at $store; remounting" >&2
+    systemctl restart "$unit"
+  fi
   mountpoint -q "$home" || { echo "build rootless: $home is not mounted" >&2; exit 1; }
+  [ "$home" -ef "$store" ] || { echo "build rootless: $home is mounted but is not $store" >&2; exit 1; }
   # The bind mount's root is the store dir itself; podman's dirs go inside it.
   install -d -m 0700 -o "$user" -g "$user" "$home/storage" "$home/tmp"
 fi

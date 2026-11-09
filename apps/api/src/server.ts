@@ -1,6 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
-import { discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -835,6 +835,13 @@ fi
   // The region the bootstrap token was minted for: the installer's fallback
   // when the operator passes none (installRegion.ts).
   const tokenRegion = await bootstrapTokenRegion(readBootstrapToken(c));
+  // The closing line of the installer: the console when this install has one
+  // (PT_PUBLIC_APP_ORIGIN), otherwise the admin hosts API. Validated because it
+  // is written into a shell echo.
+  const appOrigin = configuredPublicAppOrigin()?.trim().replace(/\/+$/, '');
+  const watchTarget = appOrigin && /^https?:\/\/[A-Za-z0-9.:\[\]-]+$/.test(appOrigin)
+    ? `${appOrigin}/admin`
+    : `curl -H 'Authorization: Bearer <ADMIN_TOKEN>' $API_URL/v1/admin/hosts`;
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
@@ -1122,7 +1129,9 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
     # FLEET_KVER, and only if it is a module tree. A host's own differing bundle
     # of that name is kept aside, never overwritten in place.
     MB="$INSTALL_DIR/bin/modules-$FLEET_KVER.tar.zst"
-    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Eq '(^|/)modules\\.dep$'; then
+    # grep -c, not -q: -q exits on the first match, tar dies of SIGPIPE (141) and
+    # pipefail turns a real module tree into a false negative.
+    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Ec '(^|/)modules\\.dep$' >/dev/null; then
       if [ -f "$K/modules-$FLEET_KVER.tar.zst" ] && ! cmp -s "$MB" "$K/modules-$FLEET_KVER.tar.zst"; then
         mv "$K/modules-$FLEET_KVER.tar.zst" "$K/modules-$FLEET_KVER.tar.zst.prev-\$(date -u +%Y%m%dT%H%M%SZ)"
         echo "[install] kept this host's previous modules-$FLEET_KVER.tar.zst aside (.prev-<time>)"
@@ -1247,7 +1256,7 @@ fi
 FLEET_ENV=\$(bash infra/scripts/fleet-profile-env.sh) || FLEET_ENV=""
 # PT_CH_UID names a user 01-bootstrap.sh creates; the agent refuses to start if
 # it is missing, so drop the flag rather than leave a host that never boots.
-if printf '%s\\n' "\$FLEET_ENV" | grep -q '^PT_CH_UID=' && ! id platinum-vmm >/dev/null 2>&1; then
+if grep -q '^PT_CH_UID=' <<<"\$FLEET_ENV" && ! id platinum-vmm >/dev/null 2>&1; then
   echo "[install] WARNING: no platinum-vmm user, so Cloud Hypervisor keeps running as root"
   FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
 fi
@@ -1289,14 +1298,7 @@ if [ "\${PT_INSTALL_REBOOT:-1}" = "1" ]; then
   echo " ✅ Bundle installed, GRUB updated. Rebooting in 8 s to apply hardening."
   echo "    After reboot, platinum-host-agent will start automatically and"
   echo "    register with $API_URL."
-  # Only the production api.<domain> form maps to a dashboard origin by stripping
-  # the api. host; anything else (an IP, a tunnel, a staging URL) is already the
-  # origin. Unconditionally prefixing https:// printed "https://http://127.0.0.1:3002/admin".
-  case "$API_URL" in
-    https://api.*) PT_DASH_URL="https://\${API_URL#https://api.}" ;;
-    *)             PT_DASH_URL="$API_URL" ;;
-  esac
-  echo "    Watch:  \$PT_DASH_URL/admin → topology"
+  echo "    Watch:  ${watchTarget}"
   echo "═══════════════════════════════════════════════════════════════════════"
   sleep 8
   systemctl reboot
