@@ -41,18 +41,16 @@ var coldReadWindow = 60 * time.Second
 var coldReadSettle = guestReadTimeout + 5*time.Second
 
 const (
-	coldIdle int32 = iota // no guest read yet
-	coldOpen
-	coldOver
-
 	// coldBuckets covers waits to 2^28 us (about 268 s, past any read's
 	// deadline), four buckets to each power of two.
 	coldBuckets = 108
 )
 
-// coldWindow is one mount's measurement.
+// coldWindow is one mount's measurement. It is its own allocation because the
+// timers that close it outlive the unmount, and they must not keep a Mount and
+// everything it references alive for minutes.
 type coldWindow struct {
-	state atomic.Int32
+	over atomic.Bool
 
 	mu        sync.Mutex
 	reads     uint64
@@ -64,22 +62,37 @@ type coldWindow struct {
 // coldStart is called before a guest read of the base. The returned time,
 // handed to coldEnd if the read missed L1, is zero once the window is over.
 func (m *Mount) coldStart() time.Time {
-	c := &m.cold
-	switch c.state.Load() {
-	case coldOver:
-		return time.Time{}
-	case coldIdle:
-		if c.state.CompareAndSwap(coldIdle, coldOpen) {
-			time.AfterFunc(coldReadWindow, func() {
-				c.state.Store(coldOver)
-				time.AfterFunc(coldReadSettle, func() {
-					log.Printf("[vold] %s cold_read root=%t %s", m.key(), m.isRoot(), c.line())
-				})
-			})
+	c := m.cold.Load()
+	if c == nil {
+		c = new(coldWindow)
+		if m.cold.CompareAndSwap(nil, c) {
+			c.open(m.key(), m.isRoot())
+		} else {
+			c = m.cold.Load()
 		}
+	}
+	if c.over.Load() {
+		return time.Time{}
 	}
 	return time.Now()
 }
+
+// open starts the window's clock.
+func (c *coldWindow) open(key string, root bool) {
+	time.AfterFunc(coldReadWindow, func() {
+		c.over.Store(true)
+		time.AfterFunc(coldReadSettle, func() {
+			log.Printf("[vold] %s cold_read root=%t %s", key, root, c.line())
+		})
+	})
+}
+
+// coldRecovered is the window of a mount recovered by a new daemon: already over.
+var coldRecovered = func() *coldWindow {
+	c := new(coldWindow)
+	c.over.Store(true)
+	return c
+}()
 
 // coldEnd records a read that coldStart timed and that waited for block sha.
 func (m *Mount) coldEnd(t0 time.Time, sha Sha) {
@@ -87,7 +100,7 @@ func (m *Mount) coldEnd(t0 time.Time, sha Sha) {
 		return
 	}
 	held, fromL2 := m.d.l1.filledBy(m.org(), sha.String())
-	m.cold.add(time.Since(t0), held, fromL2)
+	m.cold.Load().add(time.Since(t0), held, fromL2)
 }
 
 func (c *coldWindow) add(wait time.Duration, held, fromL2 bool) {

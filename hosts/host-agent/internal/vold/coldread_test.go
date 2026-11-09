@@ -28,7 +28,7 @@ func TestColdReadWindow(t *testing.T) {
 	readBlockOf(t, m, 0) // S3
 	readBlockOf(t, m, 0) // an L1 hit: not counted
 	readBlockOf(t, m, 9) // L2
-	c := &m.cold
+	c := m.cold.Load()
 	c.mu.Lock()
 	reads, l2, s3 := c.reads, c.l2, c.s3
 	c.mu.Unlock()
@@ -36,7 +36,7 @@ func TestColdReadWindow(t *testing.T) {
 		t.Fatalf("reads=%d l2=%d s3=%d, want 2, 1, 1", reads, l2, s3)
 	}
 
-	waitTrace(t, "the window to close", func() bool { return c.state.Load() == coldOver })
+	waitTrace(t, "the window to close", func() bool { return c.over.Load() })
 	readBlockOf(t, m, 20) // a cold read after the window
 	if n := m.coldReads.Load(); n != 3 {
 		t.Fatalf("%d cold reads on the mount, want 3", n)

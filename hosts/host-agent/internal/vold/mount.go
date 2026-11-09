@@ -445,7 +445,7 @@ type Mount struct {
 	reads, writes, flushes, coldReads atomic.Int64
 	// cold: this mount's guest reads that waited on a block not in L1, over its
 	// first minute (coldread.go).
-	cold coldWindow
+	cold atomic.Pointer[coldWindow]
 }
 
 func (m *Mount) key() string { return mountKey(m.st.MountID, m.st.Generation) }
