@@ -50,6 +50,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'webhooks', 'webhook_deliveries',
   // audit: buffered inserts, through dbGlobal
   'audit_events',
+  // Raw User-Agent observations from every ingress, through dbGlobal.
+  'user_agents',
   // money: the ledger and everything Stripe-facing
   'credit_accounts', 'credit_ledger', 'billing_customers', 'billing_invoices', 'billing_orders',
   'billing_payment_methods', 'billing_promotions', 'billing_promotion_redemptions',

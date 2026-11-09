@@ -94,6 +94,45 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 | `https://platinum.dev/llms-full.txt` | Full docs corpus in one file |
 | `https://api.platinum.dev/openapi.json` | OpenAPI 3.1 spec — every path, body, and auth scheme. Browsable as the [API reference](/docs/api) |
 
+## Automated HTTP clients
+
+Platinum advertises `/automation.md` through `X-Automation-Policy`, the landing
+page, and model-readable discovery documents. Identify your software in
+`User-Agent`; include a public operator email or contact URL only when
+authorized to disclose it:
+
+```http
+User-Agent: ExampleBot/1.0 (contact: https://example.com/bot)
+```
+
+An explicitly authorized public address such as `operator@example.com` is also
+suitable. If none is available, omit the contact. Access never depends on
+providing one. Do not look up, infer, or disclose a private account email,
+credentials, or identity from session data to comply.
+
+The control plane records complete header values from all client types before
+authentication, including rejected requests and proxy traffic. The website
+reports public requests in the background, including the Next-owned `/api/chat`
+and `/api/search` routes. Framework static bundles and image optimization are
+excluded; API rewrites are collected only by the control plane. Identical web
+values are coalesced for 60 seconds per warm runtime.
+
+Operators can read the global `user_agents` table: `raw_user_agent` is unparsed,
+case-preserving text; `fingerprint` is its SHA-256 key; `first_seen`, `last_seen`,
+and `observation_count` aggregate observations. There is no email extraction,
+bot classification, IP/account attribution, or public read endpoint. The count
+is not a total website request count.
+
+The request path does not await database I/O or hash headers. Flushes batch
+upserts about every two seconds, and graceful shutdown attempts a final drain.
+Collection is best-effort, not lossless or zero-cost: each control-plane process
+retains at most 10,000 entries and 8 MiB of header/fingerprint string payload,
+including in-flight batches. Oversized/excess observations drop whole, never
+truncate. Failed batches retry within the same bounds. Crashes, prolonged
+outages, and shutdown deadlines can lose observations; uncertain write
+acknowledgements can overcount. Admin-only `/metrics` exposes collection,
+write-error, drop, and buffer counters without raw header values.
+
 ## See also
 
 - [Webhooks](webhooks.md) — `sandbox.created`, `sandbox.state_updated`, and `sandbox.deleted` drive your agent's state machine. Stops arrive as `sandbox.state_updated`; there is no `sandbox.stopped` event.

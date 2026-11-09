@@ -141,7 +141,8 @@ test('the batch stays a literal in the statement, and is the number the drain co
 
 test('the reconciler goes through the pass, not the scan directly', () => {
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
-  expect(src).toContain('auditRetentionPass(db, minRows, minAge, orgLimits)');
+  // On its own connection, never the request pool (retentionDb.ts, retentionDb.int.test.ts).
+  expect(src).toContain('auditRetentionPass(retentionDb(), minRows, minAge, orgLimits)');
   expect(src).not.toContain('auditOverCapOrgsQuery');
   expect(src).not.toContain('auditTrimOrgQuery');
 });

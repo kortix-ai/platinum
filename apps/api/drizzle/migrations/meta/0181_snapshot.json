@@ -16917,6 +16917,7 @@
       },
       "isRLSEnabled": false
     },
+
     "public.user_spend_limits": {
       "name": "user_spend_limits",
       "schema": "",

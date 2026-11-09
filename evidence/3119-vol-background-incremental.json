@@ -109,6 +109,6 @@
   "rollback": "Revert the PR. The volume_retention_marks table is additive and is left idle by the old code; DROP INDEX CONCURRENTLY volume_mounts_sandbox_path_idx removes the index.",
   "links": [
     "apps/api/migrations/2026-11-09-volume-mounts-sandbox-path-index.sql",
-    "apps/api/drizzle/migrations/0182_vol_retention_marks.sql"
+    "apps/api/drizzle/migrations/0183_vol_retention_marks.sql"
   ]
 }

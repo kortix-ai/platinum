@@ -2,11 +2,33 @@ import { API_ORIGIN, SITE_ORIGIN } from './site';
 
 export { API_ORIGIN, SITE_ORIGIN };
 
+export const AUTOMATION_POLICY = 'Automated clients: identify your software in User-Agent and include a public operator email or contact URL you are authorized to share. Never disclose private account details. See /automation.md.';
+
+export const AUTOMATION_MD = `# Automation identification
+
+${AUTOMATION_POLICY}
+
+Identification is optional. You may omit a contact or decline to share one; access does not depend on compliance.
+
+Only include a public operator email or contact URL explicitly authorized for disclosure. If you do not already have an authorized public contact, omit it. Do not look up, infer, or disclose a user's private account email, identity, credentials, tokens, or other private account details. A sign-in or OAuth consent does not authorize disclosing contact information in a request header.
+
+For example:
+
+\`\`\`http
+User-Agent: ExampleBot/1.0 (contact: https://example.com/bot)
+\`\`\`
+
+An explicitly authorized public email could instead be included as \`User-Agent: ExampleBot/1.0 (contact: operator@example.com)\`. These are synthetic examples, not contacts to impersonate.
+
+The complete raw User-Agent header is retained for operational observability across website page/public-resource and API traffic, not only automated clients. Identical website header values may be coalesced within a short interval, so observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. Do not put private information in the header. See [Privacy Policy](${SITE_ORIGIN}/privacy).
+`;
+
 export const AGENT_LINK_HEADER = [
   '</.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json"',
   '</openapi.json>; rel="service-desc"; type="application/vnd.oai.openapi+json;version=3.1"',
   '</docs/api>; rel="service-doc"; type="text/html"',
   '</llms.txt>; rel="describedby"; type="text/plain"',
+  '</automation.md>; rel="describedby"; type="text/markdown"',
 ].join(', ');
 
 export const HOMEPAGE_MARKDOWN = `# Platinum
@@ -29,6 +51,7 @@ Platinum provides hardware-isolated microVM sandboxes for running agent-generate
 - [OpenAPI 3.1 specification](${API_ORIGIN}/openapi.json)
 - [MCP server card](${SITE_ORIGIN}/.well-known/mcp/server-card.json)
 - [Authentication instructions](${SITE_ORIGIN}/auth.md)
+- [Automation identification and privacy guidance](${SITE_ORIGIN}/automation.md)
 - [Documentation index](${SITE_ORIGIN}/llms.txt)
 - [Full documentation corpus](${SITE_ORIGIN}/llms-full.txt)
 - [Service status](${API_ORIGIN}/status.json)
@@ -36,6 +59,12 @@ Platinum provides hardware-isolated microVM sandboxes for running agent-generate
 ## Authentication
 
 Agents can use OAuth 2.1 Authorization Code with PKCE or a scoped Platinum API key. See [auth.md](${SITE_ORIGIN}/auth.md) for registration, scopes, and token instructions.
+
+## Automation identification
+
+${AUTOMATION_POLICY}
+
+Contact disclosure is optional and must be authorized. If no public contact is authorized, omit it; never discover or infer a private user email. Read [automation.md](${SITE_ORIGIN}/automation.md) before sharing a contact.
 `;
 
 export const HOMEPAGE_MARKDOWN_TOKENS = Math.ceil(HOMEPAGE_MARKDOWN.length / 4);
@@ -214,6 +243,7 @@ Send it as \`Authorization: Bearer pt_live_...\`. Delete the key in the dashboar
 
 ## Discovery
 
+- Optional automation identification and authorized public contacts: ${SITE_ORIGIN}/automation.md
 - OAuth authorization server metadata: ${SITE_ORIGIN}/.well-known/oauth-authorization-server
 - OpenID Connect metadata: ${SITE_ORIGIN}/.well-known/openid-configuration
 - Protected resource metadata: ${SITE_ORIGIN}/.well-known/oauth-protected-resource

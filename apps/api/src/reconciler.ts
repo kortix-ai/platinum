@@ -37,6 +37,7 @@ import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { auditRetentionPass } from './auditRetention';
+import { retentionDb } from './retentionDb';
 import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
@@ -2222,7 +2223,9 @@ async function cycle(): Promise<void> {
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
       const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      const audit = await auditRetentionPass(db, minRows, minAge, orgLimits);
+      // On its own connection (retentionDb.ts): the hourly scan is 24-29 s and must not
+      // hold up request statements or be re-sent by the hedge.
+      const audit = await auditRetentionPass(retentionDb(), minRows, minAge, orgLimits);
       if (audit.reaped > 100) {
         console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
       }

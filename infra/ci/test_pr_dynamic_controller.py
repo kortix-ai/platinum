@@ -95,11 +95,23 @@ class Handle(unittest.TestCase):
         self.assertEqual(b.submitted, [(3107, SHA)])
         self.assertEqual(g.posted[0][1], "pending")
 
-    def test_finished_head_posts_and_reruns_the_gate(self):
-        g, b = FakeGitHub("pending"), FakeBench({"state": "failure", "description": "no dynamic test"})
-        pdc.handle(pr(), g, b, NOW, log=lambda *_: None)
+    def test_finished_head_posts_reruns_the_gate_and_refreshes_the_report(self):
+        result = {"state": "failure", "description": "no dynamic test", "sha": SHA}
+        g, b, reported = FakeGitHub("pending"), FakeBench(result), []
+        pdc.handle(pr(), g, b, NOW, log=lambda *_: None, report=lambda n, r: reported.append((n, r)) or "ok")
         self.assertEqual(g.posted, [(SHA, "failure", "no dynamic test")])
         self.assertEqual((g.reruns, b.submitted), (1, []))
+        self.assertEqual(reported, [(3107, result)])
+
+    def test_report_is_not_refreshed_while_pending(self):
+        g, b, reported = FakeGitHub("pending"), FakeBench({"state": "running"}), []
+        pdc.handle(pr(), g, b, NOW, log=lambda *_: None, report=lambda n, r: reported.append(n) or "ok")
+        self.assertEqual(reported, [])
+
+    def test_report_failure_is_not_fatal(self):
+        # Never the real evidence/pr_report.py: it posts to GitHub (a first draft of this test refreshed #3107's report).
+        msg = pdc.post_report(3107, {"sha": SHA, "state": "success"}, script="/nonexistent/pr_report.py")
+        self.assertTrue(msg.startswith("report refresh failed"), msg)
 
     def test_settled_head_touches_nothing(self):
         g, b = FakeGitHub("success"), FakeBench({"state": "failure"})

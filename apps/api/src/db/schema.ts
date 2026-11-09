@@ -12,6 +12,20 @@ import { bauthOrganization, bauthUser } from '../auth/schema';
 
 const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
 
+// Operator-only operational observations. Never expose raw values via public
+// routes or journals; a fixed-size digest avoids PostgreSQL text-index limits.
+export const userAgents = pgTable('user_agents', {
+  fingerprint: text('fingerprint').primaryKey(),
+  rawUserAgent: text('raw_user_agent').notNull(),
+  firstSeen: timestamp('first_seen', { withTimezone: true }).notNull(),
+  lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
+  observationCount: bigint('observation_count', { mode: 'bigint' }).notNull(),
+}, (t) => ({
+  fingerprintCk: check('user_agents_fingerprint_ck', sql`${t.fingerprint} ~ '^[0-9a-f]{64}$'`),
+  countCk: check('user_agents_count_ck', sql`${t.observationCount} > 0`),
+  seenCk: check('user_agents_seen_ck', sql`${t.firstSeen} <= ${t.lastSeen}`),
+}));
+
 export const apiKeys = pgTable('api_keys', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),

@@ -1,5 +1,5 @@
 {
-  "id": "2b9d6be2-58b1-4c1b-ae1b-880f86902b08",
+  "id": "5306f360-dffb-49e3-9bb1-3f9302b9b254",
   "prevId": "743865ea-5729-4d1e-a5cf-b4af0afab3f8",
   "version": "7",
   "dialect": "postgresql",
@@ -16917,6 +16917,62 @@
       },
       "isRLSEnabled": false
     },
+    "public.user_agents": {
+      "name": "user_agents",
+      "schema": "",
+      "columns": {
+        "fingerprint": {
+          "name": "fingerprint",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "raw_user_agent": {
+          "name": "raw_user_agent",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "first_seen": {
+          "name": "first_seen",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_seen": {
+          "name": "last_seen",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "observation_count": {
+          "name": "observation_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "user_agents_fingerprint_ck": {
+          "name": "user_agents_fingerprint_ck",
+          "value": "\"user_agents\".\"fingerprint\" ~ '^[0-9a-f]{64}$'"
+        },
+        "user_agents_count_ck": {
+          "name": "user_agents_count_ck",
+          "value": "\"user_agents\".\"observation_count\" > 0"
+        },
+        "user_agents_seen_ck": {
+          "name": "user_agents_seen_ck",
+          "value": "\"user_agents\".\"first_seen\" <= \"user_agents\".\"last_seen\""
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.user_spend_limits": {
       "name": "user_spend_limits",
       "schema": "",
@@ -20350,37 +20406,6 @@
           ]
         }
       },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.volume_retention_marks": {
-      "name": "volume_retention_marks",
-      "schema": "",
-      "columns": {
-        "volume_id": {
-          "name": "volume_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "visited_at": {
-          "name": "visited_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "next_at": {
-          "name": "next_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

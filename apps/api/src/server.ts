@@ -9,6 +9,7 @@ import { proxyAdmissionStats } from './proxyAdmission';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
+import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
@@ -89,6 +90,8 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
+import { automationIngress, automationRoute } from './automationPolicy';
+import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
@@ -177,7 +180,7 @@ const app = new Hono<{ Variables: Variables }>();
 // 2026-07-27 drain incident, which is how two real user creates were lost
 // without a trace. c.get('auth') is read AFTER next(), so the later auth
 // middleware has already populated it.
-const REQLOG_SKIP = /^\/(health|metrics)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
+const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -388,6 +391,7 @@ app.notFound((c: any) => {
 });
 
 app.onError(apiOnError);
+app.route('/', automationRoute);
 
 // Installer for new sandbox hosts. The operator runs
 //   curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" https://api.<dom>/install.sh \
@@ -2888,6 +2892,7 @@ app.get('/metrics', async (c) => {
     ...volLines,
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
+    ...userAgentMetricsLines(),
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -3011,6 +3016,7 @@ app.get('/', (c) => c.json({
   sourceVersion: SOURCE_VERSION,
   routes: {
     health: '/health', openapi: '/openapi.json',
+    automation: '/automation.md',
     metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
   },
   docs: 'https://github.com/kortix-ai/platinum',
@@ -3396,7 +3402,7 @@ const server = Bun.serve(scopeServe({
   // is the transport backstop — streamed routes reject oversize earlier on the
   // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
-  async fetch(req, srv) {
+  fetch: automationIngress<Server<any>>(userAgentCollector.observe, async (req, srv) => {
     let url: URL;
     try {
       url = new URL(req.url);
@@ -3640,7 +3646,7 @@ const server = Bun.serve(scopeServe({
         { status: 400, headers: { 'content-type': 'application/json' } });
     }
     return app.fetch(reqWithPeer, srv);
-  },
+  }),
   websocket: {
     async open(ws) {
       liveWS.add(ws);
@@ -4051,6 +4057,12 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Stop admission/timer, join any current flush and drain before pools close.
+  // Report counts only: DB errors can contain raw header parameters.
+  const userAgentTail = await userAgentCollector.drain();
+  if (userAgentTail.retainedEntries || userAgentTail.errors || userAgentTail.dropped) {
+    console.warn('[user-agent] best-effort shutdown', userAgentTail);
+  }
   // A template copy this process owns is handed back fenced with its cooldown
   // already elapsed, so the next request after the deploy resumes it at once
   // instead of waiting out STALE_REPLICATING_MS (us-east 2026-10-02: 17 min).

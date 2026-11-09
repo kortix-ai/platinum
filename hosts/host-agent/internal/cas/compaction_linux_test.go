@@ -23,6 +23,7 @@ func TestMaterializeCompactsTemplateInBackgroundAtomically(t *testing.T) {
 	r := newRig(t, "tpl_compact_background")
 	blob, _ := zeroChunkContent()
 	r.publish(blob)
+	r.stub.fn = alwaysETag(r.fake.etagOf(r.manifest))
 
 	beforeRename := make(chan struct{})
 	releaseRename := make(chan struct{})
@@ -97,6 +98,13 @@ func TestMaterializeCompactsTemplateInBackgroundAtomically(t *testing.T) {
 	// must neither wait for this blocked background rewrite nor launch another.
 	if err := r.m.MaterializeFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, int64(len(blob))); err != nil {
 		t.Fatalf("fresh materialize while compaction is running: %v", err)
+	}
+	freshInfo, err := os.Stat(r.rootfs)
+	if err != nil {
+		t.Fatalf("stat rootfs after fresh materialize: %v", err)
+	}
+	if !os.SameFile(oldInfo, freshInfo) {
+		t.Fatal("fresh materialize replaced the inode while compaction was blocked")
 	}
 	if got := compactCalls.Load(); got != 1 {
 		t.Fatalf("compactions started = %d, want exactly 1", got)
