@@ -196,11 +196,11 @@ dbTest('GET /:v/files/usage sums a folder across pages, against the folder cap',
 
   expect(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=/nothing-here`))).toMatchObject({ type: null, bytes: 0, mountable: true });
   expect(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=/docs/readme.md`))).toMatchObject({ type: 'file', bytes: 2000, mountable: false });
-  // Over the cap (the setting, with no org override): not mountable.
+  // Over the cap (the setting, with no org override): still mountable.
   await patchOrgOverride(orgId, { unset: ['volSubPathMaxGiB'] }, ACTOR);
   await setConfig(K.VOL_SUBDIR_MAX_BYTES, 512 * MiB, ACTOR);
   await loadConfig();
-  expect(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=/media&at=${c2}`))).toMatchObject({ bytes: 990 * MiB, sub_path_max_bytes: 512 * MiB, mountable: false });
+  expect(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=/media&at=${c2}`))).toMatchObject({ bytes: 990 * MiB, sub_path_max_bytes: 512 * MiB, mountable: true });
   await setConfig(K.VOL_SUBDIR_MAX_BYTES, 10 * GIB, ACTOR);
   await loadConfig();
   await patchOrgOverride(orgId, { set: { volSubPathMaxGiB: 1 } }, ACTOR);

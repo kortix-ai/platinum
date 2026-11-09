@@ -54,8 +54,6 @@ Use your own hostname: `setup.sh` refuses the `api.example.com` placeholder.
 
 Re-running `setup.sh` keeps every secret, and a flag you leave out keeps its current value. So it is safe to run again to change one setting.
 
-> **Warning:** `--force` on an existing install generates a new `POSTGRES_PASSWORD`, which no longer opens the existing database. Back up `.env` before anything else: it holds the keys that encrypt stored secrets.
-
 ## Start the stack
 
 Compose starts `postgres`, then `migrate`, then `server`, then `caddy`.

@@ -26,8 +26,6 @@ Open `https://app.example.com/dashboard` and sign up with an address listed in `
 
 A listed address can always sign up, even in `invite-only` mode. It becomes a platform admin once the address is verified: through the emailed link, or by signing in with Google.
 
-> **Warning:** With no email provider configured, the verification email is never sent, so a listed address stays a regular account. Set `RESEND_API_KEY` or `MAILTRAP_API_TOKEN` and `EMAIL_FROM_EMAIL` before you sign up. See [Configuration](configuration.md#send-email).
-
 A regular account still creates sandboxes and API keys in its own organization. The `ADMIN_TOKEN` covers operator tasks either way.
 
 ## Create an API key

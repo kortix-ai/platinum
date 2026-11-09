@@ -82,8 +82,6 @@ The change is live with no restart. See [Volumes](../volumes.md) for using them.
 
 ## Keep the bucket safe
 
-> **Warning:** Never add lifecycle or expiry rules to the bucket. Storage chunks are shared across templates and snapshots, so an expiry rule deletes data that live sandboxes still need.
-
 - The control plane removes unreferenced chunks itself, nightly (`PT_CAS_GC_IN_PROCESS=1`).
 - Never change `PT_S3_BUCKET` or `PT_S3_PREFIX` on a running install. Keep them identical on the control plane and every host.
 - Use a key limited to this one bucket.

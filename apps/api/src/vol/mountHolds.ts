@@ -28,7 +28,7 @@ export type HoldDecision = {
   code: string;
   /** Human sentence. */
   error: string;
-  /** Extra fields the caller sees: bytes and max_bytes for sub_path_too_large. */
+  /** Extra fields the caller sees. */
   detail: Record<string, unknown>;
 };
 
@@ -47,7 +47,7 @@ export function withHoldCode<E extends Error>(e: E, code: string): E {
 
 /** Codes whose cause is in the data or the request: no retry clears them while nothing changes. */
 const DETERMINISTIC = new Set([
-  'sub_path_too_large', 'sub_path_not_found', 'not_a_directory', 'volume_not_found', 'volume_in_other_region',
+  'sub_path_not_found', 'not_a_directory', 'volume_not_found', 'volume_in_other_region',
   'ref_not_found', 'ref_expired', 'conflict', 'template_lacks_volume_support', 'volume_store_mismatch',
   'bad_request', 'insufficient_scope', 'read_only_mount', 'path_exists', 'mount_path_invalid',
 ]);
@@ -72,10 +72,6 @@ export function classifyMountFailure(e: unknown): HoldDecision {
   const error = String(any?.message ?? e ?? 'the mount could not be prepared').slice(0, 1000);
   const extra = any?.extra ?? {};
   const detail: Record<string, unknown> = {};
-  if (code === 'sub_path_too_large') {
-    if (extra.bytes !== undefined) detail.bytes = Number(extra.bytes);
-    if (extra.max_bytes !== undefined) detail.max_bytes = Number(extra.max_bytes);
-  }
   if (typeof extra.retry_after === 'number') detail.retry_after = extra.retry_after;
   return { state: DETERMINISTIC.has(code) ? 'failed' : 'pending', code, error, detail };
 }

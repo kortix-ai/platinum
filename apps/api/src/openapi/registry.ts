@@ -382,6 +382,30 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['source', 'path', 'sources', 'exists', 'lines', 'truncated'],
   },
+  SandboxEvent: {
+    type: 'object',
+    description: 'One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.',
+    properties: {
+      id: { type: 'string', description: 'Opaque event id; pass the last one as ?before= for the next page.' },
+      time: { type: 'string', format: 'date-time' },
+      type: {
+        type: 'string',
+        description: 'start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational.',
+      },
+      severity: { type: 'string', enum: ['info', 'warn', 'error'] },
+      message: { type: 'string', description: 'A short sentence for people. Do not parse it; use `type`.' },
+      detail: { type: 'object', additionalProperties: { type: 'number' }, description: 'Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.' },
+    },
+    required: ['id', 'time', 'type', 'severity', 'message', 'detail'],
+  },
+  SandboxEvents: {
+    type: 'object',
+    properties: {
+      events: { type: 'array', items: ref('SandboxEvent'), description: 'Newest first.' },
+      next_cursor: { type: ['string', 'null'], description: 'Pass as ?before= to read older events; null when there are none.' },
+    },
+    required: ['events', 'next_cursor'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -670,8 +694,8 @@ export const COMPONENTS: Record<string, JSON> = {
       code: { type: ['string', 'null'], description: 'Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.' },
       retry_at: { type: ['string', 'null'], description: 'When the platform next tries a held "pending" optional mount; null otherwise.' },
       attempts: { type: 'integer', description: 'How many times the platform has tried a held optional mount again.' },
-      bytes: { type: ['integer', 'null'], description: 'sub_path_too_large: the size of the folder.' },
-      max_bytes: { type: ['integer', 'null'], description: 'sub_path_too_large: the largest folder a sub_path mount may take.' },
+      bytes: { type: ['integer', 'null'], description: 'Older mounts only (sub_path_too_large): the size of the folder.' },
+      max_bytes: { type: ['integer', 'null'], description: 'Older mounts only (sub_path_too_large): the folder cap they were judged by.' },
       created_at: { type: 'string' },
     },
     required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
@@ -722,11 +746,11 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeLimitsOfVolume: {
     type: 'object',
-    description: 'The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.',
+    description: 'The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.',
     properties: {
       size_bytes: { type: 'integer', description: 'The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".' },
       stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".' },
-      sub_path_max_bytes: { type: 'integer', description: 'The folder-mount cap: the sum of file sizes a sub_path mount may hold.' },
+      sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.' },
       max_file_bytes: { type: 'integer', description: 'One file, at most. Past it an upload plan answers 413 file_too_large.' },
       single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.' },
     },
@@ -1398,6 +1422,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
   'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
+  'GET /v1/sandboxes/{id}/events': { '200': ref('SandboxEvents'), '404': ref('ApiError') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {
       type: 'object',
@@ -1595,7 +1620,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         max_stored_bytes: { type: ['integer', 'null'], description: 'Organization budget for stored volume bytes, history and pending uploads included. null = unlimited.' },
         max_mounts_per_sandbox: { type: 'integer', description: 'Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count.' }, max_total_mounts_per_sandbox: { type: 'integer', description: 'Mounts per sandbox of any share.' }, node_share: { type: 'boolean', description: 'True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox.' }, subdir_max_bytes: { type: 'integer', description: 'The older name of sub_path_max_bytes; the same number.' }, used_volumes: { type: 'integer' },
         used_stored_bytes: { type: 'integer', description: 'Against max_stored_bytes: the live volumes\' unique bytes (last sweep) plus open write and upload reservations.' },
-        sub_path_max_bytes: { type: 'integer', description: 'The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit "sub_path_bytes".' },
+        sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit "sub_path_bytes". A larger folder still mounts.' },
         max_file_bytes: { type: 'integer', description: 'One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large.' },
         single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large). Larger files use the upload protocol.' },
         max_request_body_bytes: { type: 'integer', description: 'The API server\'s cap on any request body.' },
@@ -1807,6 +1832,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
+  'GET /v1/sandboxes/{id}/events': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('before', 'string', false, { description: 'An event id: only older events come back.' })],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),

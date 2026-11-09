@@ -324,6 +324,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/files/find": {
         parameters: {
             query?: never;
@@ -1619,6 +1635,29 @@ export interface components {
             /** @description The file has more lines than were returned. */
             truncated: boolean;
         };
+        /** @description One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on. */
+        SandboxEvent: {
+            /** @description Opaque event id; pass the last one as ?before= for the next page. */
+            id: string;
+            /** Format: date-time */
+            time: string;
+            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational. */
+            type: string;
+            /** @enum {string} */
+            severity: "info" | "warn" | "error";
+            /** @description A short sentence for people. Do not parse it; use `type`. */
+            message: string;
+            /** @description Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise. */
+            detail: {
+                [key: string]: number;
+            };
+        };
+        SandboxEvents: {
+            /** @description Newest first. */
+            events: components["schemas"]["SandboxEvent"][];
+            /** @description Pass as ?before= to read older events; null when there are none. */
+            next_cursor: string | null;
+        };
         SandboxState: {
             id: string;
             name: string | null;
@@ -1949,9 +1988,9 @@ export interface components {
             retry_at?: string | null;
             /** @description How many times the platform has tried a held optional mount again. */
             attempts?: number;
-            /** @description sub_path_too_large: the size of the folder. */
+            /** @description Older mounts only (sub_path_too_large): the size of the folder. */
             bytes?: number | null;
-            /** @description sub_path_too_large: the largest folder a sub_path mount may take. */
+            /** @description Older mounts only (sub_path_too_large): the folder cap they were judged by. */
             max_bytes?: number | null;
             created_at?: string;
         };
@@ -2025,13 +2064,13 @@ export interface components {
             /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
             reason?: string;
         };
-        /** @description The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large. */
+        /** @description The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts. */
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
             /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
-            /** @description The folder-mount cap: the sum of file sizes a sub_path mount may hold. */
+            /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
             /** @description One file, at most. Past it an upload plan answers 413 file_too_large. */
             max_file_bytes: number;
@@ -3613,6 +3652,47 @@ export interface operations {
             };
         };
     };
+    getV1SandboxesIdEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                before?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxEvents"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1SandboxesIdFilesFind: {
         parameters: {
             query?: {
@@ -4261,7 +4341,7 @@ export interface operations {
                         used_volumes: number;
                         /** @description Against max_stored_bytes: the live volumes' unique bytes (last sweep) plus open write and upload reservations. */
                         used_stored_bytes?: number;
-                        /** @description The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit "sub_path_bytes". */
+                        /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit "sub_path_bytes". A larger folder still mounts. */
                         sub_path_max_bytes: number;
                         /** @description One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large. */
                         max_file_bytes: number;

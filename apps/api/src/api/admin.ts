@@ -58,6 +58,8 @@ import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArc
 import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { adminUserAgentsRoute } from './adminUserAgents';
+import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -93,6 +95,23 @@ const TOP_ORGS_TTL_MS = 5 * 60_000;
 const CAPACITY_PLAN_TTL_MS = 60_000;
 const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
+
+/**
+ * Keep this process's top-orgs answer warm. Its cold read is ~5 s on prod
+ * (2026-11-09: the archived count walks ~69k index entries, each a heap visit
+ * on a hot table), so the first viewer after a deploy or an idle hour waited for
+ * it. Once 90 s after start, then every 50 minutes: inside the stale window, so
+ * every viewer gets an answer at once while cachedAnalytics refreshes behind it.
+ * Same key and read as the route below, so they share one cache entry.
+ */
+export function startAdminWarmers(): void {
+  const warm = () => {
+    void cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(topOrgsQuery()), { staleMs: TOP_ORGS_STALE_MS })
+      .catch((e: any) => console.warn(`[admin] top-orgs warm failed: ${e?.message ?? e}`));
+  };
+  setTimeout(warm, 90_000).unref?.();
+  setInterval(warm, 50 * 60_000).unref?.();
+}
 /** profitability.json: fresh for a minute, served stale up to 15 min while it refreshes. */
 const PROFITABILITY_TTL_MS = 60_000;
 const PROFITABILITY_STALE_MS = 15 * 60_000;
@@ -372,6 +391,8 @@ export function summarizeCpuProfile(raw: unknown, top = 40) {
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
+
+  .route('/', adminUserAgentsRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
@@ -1325,36 +1346,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ramRatio = Number(cap.ram_total_mb ?? 0) > 0
         ? Number(cap.ram_sellable_mb) / Number(cap.ram_total_mb)
         : cfgNumber(K.RAM_ALLOC_RATIO);
-      const [dem] = (await read.execute(sql`
-        SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
-               COUNT(*)::int AS n
-          FROM ${sandboxes}
-         WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
-      `)) as any[];
-      const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
-      const capRamMb = Number(cap.ram_total_mb ?? 0);
-      // What one vCPU can actually be paired with, after the placement reserve.
-      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
-      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
-      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
-      // claim) rather than dividing by zero and inventing a number.
-      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
-        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
-      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
-      const capacityShape = {
-        demand_mb_per_vcpu: demandMbPerVcpu,
-        demand_sample_n: Number(dem?.n ?? 0),
-        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
-        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
-        ram_alloc_ratio: ramRatio,
-        binding_resource: bindingResource,
-        sellable_cpu_frac: sellableCpuFrac,
-        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
-        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
-        // The burn attributable to CPU we can never sell at this workload mix.
-        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
-        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
-      };
       // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
       // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
       // internal (bauth_organization.metadata.internal) plus the warm pool are
@@ -1407,6 +1398,39 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
       const u = sumUse(usageRows.filter((r) => !internalIds.has(r.org_id)));    // external → revenue
       const uin = sumUse(usageRows.filter((r) => internalIds.has(r.org_id)));  // internal → spend
+      // DEMAND SHAPE from the compute that RAN in the window (the rollup rows above,
+      // every org): Σ RAM GiB-seconds × 1024 / Σ vCPU-seconds. Weighted by runtime,
+      // which is what hosts must supply: a sandbox that lived a minute no longer
+      // counts as much as one that ran all week. It replaced an AVG(ram_mb / cpu)
+      // over every sandbox CREATED in the window, a heap fetch per row: 3.2 s for
+      // 24 h and past the 30 s statement timeout for 7 days on prod (2026-11-09),
+      // so the 7-day page never answered.
+      const ran = sumUse(usageRows);
+      const demandMbPerVcpu = ran.cpu_s > 0 ? (ran.ram_gib_s * 1024) / ran.cpu_s : 0;
+      const capRamMb = Number(cap.ram_total_mb ?? 0);
+      // What one vCPU can actually be paired with, after the placement reserve.
+      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
+      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
+      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
+      // claim) rather than dividing by zero and inventing a number.
+      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
+        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
+      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
+      const capacityShape = {
+        demand_mb_per_vcpu: demandMbPerVcpu,
+        // vCPU-hours of compute the ratio is weighted by (0 = no sample, no claim).
+        demand_sample_n: Math.round(ran.cpu_s / 3600),
+        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
+        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
+        ram_alloc_ratio: ramRatio,
+        binding_resource: bindingResource,
+        sellable_cpu_frac: sellableCpuFrac,
+        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
+        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
+        // The burn attributable to CPU we can never sell at this workload mix.
+        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
+        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
+      };
       const useOf = (r: any) => ({
         cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
         requests: Number(r.requests ?? 0),
@@ -1953,12 +1977,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN org_suspensions sus
           ON sus.org_id = o.id AND sus.expires_at > now()
    LEFT JOIN (
-              -- The live set in WHERE, not in a FILTER: the FILTER form aggregated
-              -- all 275k sandboxes, deleted included (3.6 s on prod, 2026-11-09);
-              -- this reads only live rows (sandboxes_live_state_idx).
+              -- THE ALLOCATED SET, stated verbatim as the live-disk partial indexes'
+              -- predicate (and as capacitySampler.ts / orgPool.ts count it), so the
+              -- planner reads only the ~100 sandboxes holding a host. With the old
+              -- predicate (no 'archiving') it walked all 70k live rows of
+              -- sandboxes_live_state_idx with a heap fetch each: 3.7 s on prod,
+              -- 0.9 ms this way (2026-11-09). An archiving sandbox is not active.
               SELECT org_id, COUNT(*) AS active, COALESCE(SUM(gpus), 0) AS gpus_in_use
                 FROM sandboxes
-               WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')
+               WHERE deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
                GROUP BY org_id
              ) s ON s.org_id = o.id
        WHERE o.id != 'org_pool_warm_internal'
@@ -2430,7 +2457,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
-  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?}
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?, retain_volume?}
   // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
   // then the block sweep (daily) for one org, or every org under the sweep
   // lease. A big org's sweep takes minutes, so this answers 202 with a run id
@@ -2441,14 +2468,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // trash cycle); the sweep still keeps anything an active intent or the live
   // set holds, so it can only reclaim what is unreachable. One org at now_ms
   // records no progress, bill or reach (gc.ts sweepOrgHoldingLease).
+  // retain_volume runs that one volume's turn of the hourly pass and nothing
+  // else: read only if the pass would, answered at once as {retention:
+  // {volumes: 0|1, expired}}, no sweep and no lease.
   .post('/vol/gc/run', async (c) => {
     const body = z.object({
       org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
       dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(), wait: z.boolean().default(false),
+      retain_volume: z.string().min(1).max(128).optional(),
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait } = body.data;
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait, retain_volume: retainOne } = body.data;
     const gc = await import('../vol/gc');
+    if (retainOne) return c.json({ retention: await gc.retainVolumeIfDue(retainOne, nowMs) });
     // One org: under the sweep lease, never beside the real run (gc.ts acquireOrgSweep).
     const run = await gc.startAdminGc({ org: orgId, retention, dryRun, now: nowMs });
     if (!run) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
@@ -2470,6 +2502,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     return c.json({ run_id: run.id, state: 'running', status_url: `/internal/admin/vol/gc/run/${run.id}` }, 202);
+  })
+
+  // GET /internal/admin/vol/stored-budget-alerts/preview?org_id=&budget_gib=
+  // What the stored-bytes alert pass would decide for an org that has not been
+  // mailed yet (vol/storedBudgetAlerts.ts). Sends nothing and records nothing.
+  .get('/vol/stored-budget-alerts/preview', async (c) => {
+    const body = z.object({ org_id: z.string().min(1).max(128), budget_gib: z.coerce.number().positive().optional() }).safeParse(c.req.query());
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const out = await (await import('../vol/storedBudgetAlerts')).previewStoredAlert(body.data.org_id, body.data.budget_gib);
+    return out ? c.json(out) : c.json({ error: 'this org has no stored-bytes budget', code: 'not_found' }, 404);
   })
 
   // GET /internal/admin/vol/gc/run/:id: a gc/run's state, result and progress.
@@ -3159,15 +3201,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Useful for "why did this sandbox fail" investigations — joins the
   // failed_start + invm_unreachable + phantom_reaped events in one place.
   .get('/sandboxes/:id/events', async (c) => {
-    const id = c.req.param('id');
-    const rows = await db.execute(sql`
-      SELECT id, ts, host_id, sandbox_id, kind, severity, message, context
-        FROM host_events
-       WHERE sandbox_id = ${id}
-       ORDER BY ts DESC
-       LIMIT 200
-    `);
-    return c.json(rows);
+    return c.json(await sandboxEventRows(c.req.param('id')));
   })
   // GET /internal/admin/events — fleet-wide event search. Same filters as
   // per-host, plus host_id and severity. Use this for "what's broken right

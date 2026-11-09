@@ -287,7 +287,7 @@ jobs:
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -797,7 +797,7 @@ jobs:
             -e GOMODCACHE=/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
             -e GOPROXY=off -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
             -e PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            public.ecr.aws/docker/library/debian:trixie-slim sh -ec '
+            mirror.gcr.io/library/debian:trixie-slim sh -ec '
               apt-get update -qq >/dev/null
               apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev e2fsprogs >/dev/null
               dpkg-query -W -f "libext2fs-dev \${Version}\n" libext2fs-dev

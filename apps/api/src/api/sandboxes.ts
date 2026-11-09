@@ -27,6 +27,7 @@ import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { mountPlacementForRows } from '../vol/mounts';
+import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -146,7 +147,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows, type ScratchPageRow } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -4573,11 +4574,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A plain keyed spawn may carry only its authoritative key SELECT while
     // these external autocommit gates run. Never hold a request connection
     // waiting on another when the spawn bound is disabled (or the pool is too
-    // small). Capability-bearing creates keep the ordinary late read wave.
+    // small). Secrets/policy/scratch/snapshot creates keep the late read wave.
+    // Mounts retain their reservation requirements and locked write pass below.
     const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
-      && preparedMounts.length === 0 && heldMounts.length === 0
       && !snapshotConfigForTemplate(tpl.name, tpl.id);
     let gates: Promise<Response | null> | undefined;
     // Owned by the request, not a transaction callback: read-only backend and
@@ -4868,7 +4869,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
-      // Plain cold creates need no host capability or snapshot inventory.
+      // Capability-free cold creates need no host/snapshot inventory read.
+      // Mount capabilities were required by reservation; mount rows and their
+      // locked freshness/single-writer checks still run unchanged below.
       // The live name/CID unique indexes, not their advisory probes, arbitrate
       // concurrent owners. Only the first admitted, unlocked attempt may omit
       // that read wave: retries retain the ordinary fresh CID allocator and
@@ -4877,7 +4880,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const plainIdentity = !!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
-        && preparedMounts.length === 0 && heldMounts.length === 0
         && !snapshotConfigForTemplate(tpl.name, tpl.id);
       plainIdentityAttempt = plainIdentity;
       let placement: Awaited<ReturnType<typeof schedule>>;
@@ -5083,6 +5085,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Drain every reply and prefer row failure to aborted mount queries.
         const t0 = performance.now();
         const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        if (plainIdentity) plainInserted = ordered[0];
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         // Timing only: settles never change, and both handlers swallow, so nothing here can
         // reject or reorder the joins below.
@@ -7392,6 +7395,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     });
   })
 
+  // GET /:id/events — what happened to this sandbox (failed starts, retries,
+  // memory not restored, disk pressure, ...), newest first. The customer view
+  // of the operator timeline: same query (sandboxTimeline.ts), but only an
+  // allowlist of kinds, each as a fixed type + message + numeric detail; host
+  // ids, addresses and command errors never leave. ?limit= (default 50, max
+  // 200) and ?before=<event id> page backwards; next_cursor is the id to pass.
+  .get('/:id/events', async (c) => {
+    const { sbx } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const limit = Math.min(Math.max(Number.parseInt(c.req.query('limit') ?? '50') || 50, 1), SANDBOX_EVENTS_MAX);
+    const before = c.req.query('before') || undefined;
+    const rows = await sandboxEventRows(sbx.id, { limit: limit + 1, before, kinds: PUBLIC_EVENT_KINDS });
+    const page = rows.slice(0, limit);
+    const events = page.map(publicSandboxEvent).filter((e): e is NonNullable<typeof e> => e !== null);
+    return c.json({ events, next_cursor: rows.length > limit ? page[page.length - 1].id : null });
+  })
+
   // GET /:id/usage — cumulative billed usage for THIS sandbox (cpu-hours,
   // ram-gb-hours, $ cost) over an optional window. Sourced from billing_events
   // (the 60s uptime sampler) so it costs one indexed aggregate, no guest RPC.
@@ -7983,6 +8003,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // though the data was intact. Never-ran failed-starts (failed CREATE,
     // no disk) stay non-startable.
     const retryableFailedStart = sbx.state === 'failed-start' && !!sbx.startedAt;
+    // A required sub_path mount with no image to boot on gets one first, bounded
+    // under the request's idle timeout (SERVER_IDLE_TIMEOUT_S).
+    if (sbx.state === 'stopped' || sbx.state === 'archived' || retryableFailedStart) await settleBootImages(id);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
       // A start in flight is joined, a running box answers 200 (see joinOrRefuseStart).
       // No credit gate here on purpose: nothing new starts. A box that is NOT
@@ -10836,51 +10859,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    // The live-children read (below) needs only the id, so it goes out beside the row load:
-    // one round trip, not two. Its answer is used only once the row proved this caller's
-    // sandbox exists and may be deleted.
-    // (.then once: a drizzle query runs again on every then/catch, so it must become one promise.)
-    const childrenRead = db.select({ id: sandboxes.id }).from(sandboxes)
-      .where(and(eq(sandboxes.parentId, id), sqlExpr`deleted_at IS NULL`)).then((rows) => rows);
-    childrenRead.catch(() => {});
-    const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-
-    // A `sandbox:<id>` key may delete its CHILDREN but never the sandbox it is
-    // scoped to — which is the machine the agent holding that key is running
-    // on. Self-deletion is not a capability anyone wants delegated: the agent
-    // kills its own host mid-command, and whatever was uncommitted goes with
-    // it. (This is not hypothetical. A cleanup loop that scraped ids out of
-    // `children -o json` picked up the parentId field, called DELETE on the
-    // scope root, and was authorized — the sandbox had to be recovered from an
-    // S3 backup.) Unscoped credentials — a session, a full-access key — are
-    // unaffected: deleting your own box deliberately is still allowed.
+    // Admission remains AFTER every auth/scope/routing gate. Its fresh read
+    // travels with the terminal writes, not during authentication. A local
+    // transaction fence makes every write a no-op when admission refuses.
     const scopeRoots = scopedSandboxIds(auth.scopes);
-    if (scopeRoots.includes(id)) {
-      return c.json({
-        error: 'this API key is scoped to this sandbox and cannot delete it',
-        code: 'cannot_delete_scope_root',
-        detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
-      }, 403);
-    }
-
-    // A parent never disappears out from under its children: silently orphaning
-    // them leaves billable compute running that nothing points at any more. So
-    // this refuses, and names the children so the caller can act on the answer
-    // (delete them, then retry — two calls, and the CLI does it in one command).
-    // Deliberately NOT a ?cascade=true flag: recursive destruction of live
-    // compute deserves its own change with its own tests, not a query
-    // parameter bolted onto the billing-critical delete path.
-    const children = await childrenRead;
-    if (children.length) {
-      return c.json({
-        error: 'sandbox has children',
-        code: 'sandbox_has_children',
-        detail: `${children.length} live child sandbox(es) must be deleted first`,
-        children: children.map((r) => r.id),
-      }, 409);
-    }
-
     // Set deleted_at NOW (not just state='stopping'). If the host-agent's
     // 'deleted' completion is lost, a stopping + deleted_at-null row would be
     // matched by reconcileStuckTransitions on its stale prior start/stop cmd,
@@ -10923,12 +10905,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // that has to follow it stays adjacent to it — the 2026-07-30 stale-cache
     // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
     // precisely because that adjacency is what nobody remembers to preserve.
+    const admission = sqlExpr`
+          WITH target AS MATERIALIZED (
+            SELECT jsonb_build_object(
+              'id', id, 'orgId', org_id, 'createdBy', created_by,
+              'state', state, 'deletedAt', deleted_at, 'stoppedAt', stopped_at,
+              'metadata', metadata, 'cpu', cpu, 'ramMb', ram_mb, 'diskGb', disk_gb,
+              'hostId', host_id) AS row, deleted_at
+              FROM sandboxes WHERE id = ${id} AND ${isCrossOrgActor(auth) ? sqlExpr`true` : sqlExpr`org_id = ${auth.orgId}`}
+          ), children AS MATERIALIZED (
+            SELECT COALESCE(jsonb_agg(id), '[]'::jsonb) AS ids
+              FROM sandboxes WHERE parent_id = ${id} AND deleted_at IS NULL
+          )
+          SELECT (SELECT row FROM target) AS sandbox, (SELECT ids FROM children) AS children,
+            set_config('pt.delete_admitted', CASE
+              WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL)
+               AND NOT ${scopeRoots.includes(id)} AND jsonb_array_length((SELECT ids FROM children)) = 0
+              THEN ${id} ELSE '' END, true) AS admitted
+        `;
     const [prev] = await pipelinedTransaction(db, async (tx) => {
       const tombstone = sqlExpr`
         WITH revoked AS (
           UPDATE ${sandboxSecretBindings}
              SET revoked_at = now()
            WHERE sandbox_id = ${id} AND revoked_at IS NULL
+             AND current_setting('pt.delete_admitted', true) = ${id}
           RETURNING id
         ), prev AS (
           SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
@@ -10938,7 +10939,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
            -- A row with no host goes straight to 'deleted': see below.
            SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
                secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
-         WHERE id = ${id}
+         WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,
                   (SELECT stopped_at FROM prev) AS prev_stopped_at,
                   (SELECT billable_since FROM prev) AS prev_billable_since,
@@ -10953,9 +10954,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         destroys: 'user-delete-sandbox',
         sandboxId: id,
         op: 'sandbox.delete',
-        payload: { sandboxId: id, vsockCid: sbx.vsockCid },
+        payload: { sandboxId: id },
+        admission,
       }, tx, tombstone);
     });
+    const sbx = prev?.sandbox;
+    const children: string[] = prev?.children ?? [];
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // Exact historical precedence: absence, scope root, then live children.
+    if (scopeRoots.includes(id)) return c.json({
+      error: 'this API key is scoped to this sandbox and cannot delete it',
+      code: 'cannot_delete_scope_root',
+      detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
+    }, 403);
+    if (children.length) return c.json({
+      error: 'sandbox has children', code: 'sandbox_has_children',
+      detail: `${children.length} live child sandbox(es) must be deleted first`, children,
+    }, 409);
     // Wake only after the terminal batch made tombstone and command durable.
     const hostId: string | null = prev?.host_id ?? null;
     if (hostId) wakeHost(hostId);

@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-background-incremental",
+  "pr": 3119,
+  "commit": "ecd6e408d679d40fe0730bc33b12347247cbb7c8",
+  "claim": "Hourly retention reads 0 of 100000 idle volumes instead of all of them, 20.6 s down to 1.2 s; the 5 minute directory pass drops from 25.2 s to 0.075 s.",
+  "metrics": [
+    {
+      "name": "retention pass, 100000 volumes, none changed",
+      "unit": "ms",
+      "before": 20612,
+      "after": 1178,
+      "n": 1,
+      "where": "local",
+      "source": "bun bench.ts on Postgres 16 with 100000 volumes, 500000 commits, 59000 mounts: gc.runRetention with and without all, directory.reconcileVolumeDirectory and directoryPass, EXPLAIN ANALYZE of the billingFinalize root_volume EXISTS"
+    },
+    {
+      "name": "retention pass, 100000 volumes, 5000 with a new commit",
+      "unit": "ms",
+      "before": 20612,
+      "after": 1884,
+      "n": 1,
+      "where": "local",
+      "source": "bun bench.ts on Postgres 16 with 100000 volumes, 500000 commits, 59000 mounts: gc.runRetention with and without all, directory.reconcileVolumeDirectory and directoryPass, EXPLAIN ANALYZE of the billingFinalize root_volume EXISTS"
+    },
+    {
+      "name": "volumes read by a retention pass, none changed",
+      "unit": "volumes",
+      "before": 100000,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun bench.ts on Postgres 16 with 100000 volumes, 500000 commits, 59000 mounts: gc.runRetention with and without all, directory.reconcileVolumeDirectory and directoryPass, EXPLAIN ANALYZE of the billingFinalize root_volume EXISTS"
+    },
+    {
+      "name": "directory pass, 100000 volumes, none changed",
+      "unit": "ms",
+      "before": 25232,
+      "after": 75,
+      "n": 1,
+      "where": "local",
+      "source": "bun bench.ts on Postgres 16 with 100000 volumes, 500000 commits, 59000 mounts: gc.runRetention with and without all, directory.reconcileVolumeDirectory and directoryPass, EXPLAIN ANALYZE of the billingFinalize root_volume EXISTS"
+    },
+    {
+      "name": "billing root_volume lookup, cold cache",
+      "unit": "ms",
+      "before": 55.421,
+      "after": 1.558,
+      "n": 1,
+      "where": "local",
+      "source": "bun bench.ts on Postgres 16 with 100000 volumes, 500000 commits, 59000 mounts: gc.runRetention with and without all, directory.reconcileVolumeDirectory and directoryPass, EXPLAIN ANALYZE of the billingFinalize root_volume EXISTS"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/retentionIncremental.int.test.ts: an idle volume is skipped until a commit lands, a commit ages, or a day passes",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/retentionIncremental.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With retentionDueVolumes forced to read every volume, the pass one minute later still returned the volume: Expected to not contain vol_01M6Z0XRH0DEDWH7YVG0Y3WXQ2; 2 pass, 1 fail."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.retention_reads_only_what_changed",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.deep.retention_reads_only_what_changed",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With retentionDueVolumes forced to read every volume, on the rig: FAIL, a volume nothing changed on was read again; the volume stayed due after its daily re-read."
+    },
+    {
+      "id": "apps/api/src/vol/directory.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/directory.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ecd6e408d679d40fe0730bc33b12347247cbb7c8",
+      "result": "pass",
+      "detail": "The check passed in 16.4 s against this code on a control plane sharing the rig's database, with the rig's hosts serving the volume writes.",
+      "source": "giga run 20261109T020620-f79409 on the local rig; forced-read control run 20261109T020640-33c825 failed"
+    },
+    {
+      "kind": "bench",
+      "commit": "ecd6e408d679d40fe0730bc33b12347247cbb7c8",
+      "result": "pass",
+      "detail": "The five metrics above, one run each, measured on this commit on local Postgres 16 with 100000 seeded volumes.",
+      "source": "bun bench.ts on Postgres 16 with 100000 volumes, 500000 commits, 59000 mounts: gc.runRetention with and without all, directory.reconcileVolumeDirectory and directoryPass, EXPLAIN ANALYZE of the billingFinalize root_volume EXISTS"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pass durations on the prod database at 100000 volumes",
+      "why": "prod holds 4527 live volumes today, so 100000 exists only in a seeded local database"
+    },
+    {
+      "what": "recordSweep at 100000 volumes",
+      "why": "this change leaves recordSweep as it is; it remains linear in volumes and resumes by page"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the load lane runs the dynamic check on this head after the feature label is applied; the gate itself runs at release"
+    }
+  ],
+  "rollback": "Revert the PR. The volume_retention_marks table is additive and is left idle by the old code; DROP INDEX CONCURRENTLY volume_mounts_sandbox_path_idx removes the index.",
+  "links": [
+    "apps/api/migrations/2026-11-09-volume-mounts-sandbox-path-index.sql",
+    "apps/api/drizzle/migrations/0183_vol_retention_marks.sql"
+  ]
+}

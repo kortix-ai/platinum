@@ -43,6 +43,7 @@ import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, no
 import { patchOrgOverride } from './org-override-client';
 import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
+import UserAgentsView from './admin-user-agents';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -1471,13 +1472,13 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
         <div class="flex items-center gap-0.5 justify-end">
           <${IconBtn} icon=${TerminalIcon} label=${canShell ? 'open shell' : 'shell needs running compute unit + ip'} disabled=${!canShell} tone="primary" onClick=${() => onShell?.(s)} />
           ${s.state === 'running' && html`
-            <${IconBtn} icon=${Pause}  label="pause"    loading=${busy === 'pause'}    onClick=${() => do_('pause')} />
-            <${IconBtn} icon=${Camera} label="snapshot" loading=${busy === 'snapshot'} onClick=${() => do_('snapshot')} />
-            <${IconBtn} icon=${GitFork} label="fork"    loading=${busy === 'fork'}     tone="primary" onClick=${() => do_('fork')} />
+            <${IconBtn} key="pause" icon=${Pause}  label="pause"    loading=${busy === 'pause'}    onClick=${() => do_('pause')} />
+            <${IconBtn} key="snapshot" icon=${Camera} label="snapshot" loading=${busy === 'snapshot'} onClick=${() => do_('snapshot')} />
+            <${IconBtn} key="fork" icon=${GitFork} label="fork"    loading=${busy === 'fork'}     tone="primary" onClick=${() => do_('fork')} />
           `}
           ${s.state === 'stopped' && html`
-            <${IconBtn} icon=${Play}    label="resume"  loading=${busy === 'resume'}  tone="success" onClick=${() => do_('resume')} />
-            <${IconBtn} icon=${Archive} label="archive" loading=${busy === 'archive'} onClick=${() => do_('archive')} />
+            <${IconBtn} key="resume" icon=${Play}    label="resume"  loading=${busy === 'resume'}  tone="success" onClick=${() => do_('resume')} />
+            <${IconBtn} key="archive" icon=${Archive} label="archive" loading=${busy === 'archive'} onClick=${() => do_('archive')} />
           `}
           ${s.state === 'archived' && html`
             <${IconBtn} icon=${Play} label="unarchive" loading=${busy === 'start'} tone="success" onClick=${() => do_('start')} />
@@ -1502,7 +1503,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
           ${filters.map(f => html`
             <button key=${f} onClick=${() => setFilter(f)}
               class=${`px-2 py-1 text-[11px] border transition ${filter===f ? 'border-zinc-300/60 bg-zinc-100/10 text-zinc-200' : 'border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'}`}>
-              ${f}${f !== 'all' && counts[f] !== undefined ? html` <span class="text-zinc-500">${counts[f]}</span>` : ''}
+              ${f}${f !== 'all' && counts[f] !== undefined ? html`<span class="ml-1 text-zinc-500">${counts[f]}</span>` : ''}
             </button>`)}
         </div>
         <div class="flex-1"></div>
@@ -3659,7 +3660,7 @@ const CapacityPlanView = ({ token }) => {
             ${active.map((o) => html`<tr key=${o.org_id}>
               <td><div class="text-zinc-200">${o.name || '—'}</div><div class="font-mono text-[10px] text-zinc-600">${o.org_id}</div></td>
               <td class="font-mono text-zinc-400">${o.tier || 'default'}</td>
-              <td class="tabular-nums">${resText(o.cap)}<div class="text-[10px] text-zinc-600">${o.cap.diskGb.toLocaleString()} GB disk${o.clamped ? html` · <span class="text-amber-300" title=${`tier/override: ${resText(o.configured_cap)}; region share ceiling: ${resText(o.share_ceiling)}`}>held to region share</span>` : ''}</div></td>
+              <td class="tabular-nums">${resText(o.cap)}<div class="text-[10px] text-zinc-600">${o.cap.diskGb.toLocaleString()} GB disk${o.clamped ? html`<span> · <span class="text-amber-300" title=${`tier/override: ${resText(o.configured_cap)}; region share ceiling: ${resText(o.share_ceiling)}`}>held to region share</span></span>` : ''}</div></td>
               <td class="tabular-nums">${resText(o.now)}</td>
               <td class="tabular-nums">${resText(o.p95)}</td>
               <td class="tabular-nums">${resText(o.peak)}</td>
@@ -4079,7 +4080,7 @@ const OrgsView = ({ token }) => {
   const archivedN = data.filter((o) => o.archived).length;
   const rows = data.filter((o) => (showArchived || !o.archived)
     && (!needle || o.id.toLowerCase().includes(needle) || (o.name || '').toLowerCase().includes(needle)));
-  return html`
+  return html`<div>
     <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
       <div class="search-wrap flex-1 max-w-md min-w-[240px]">
         <${Search} />
@@ -4165,7 +4166,8 @@ const OrgsView = ({ token }) => {
         </tr>`)}
         ${!rows.length && html`<tr><td colspan="11" class="text-center text-zinc-600 py-4">no org matches</td></tr>`}
       </tbody>
-    </table></div>`;
+    </table></div>
+  </div>`;
 };
 
 // ── ORGS — tiers + per-org limits ──────────────────────────────────────────
@@ -6819,7 +6821,7 @@ const MetricRow = ({ title, sub, data, avgKey, p99Key, onClick, open }) => {
         </div>
         <div class=${'text-[12px] text-zinc-500 mt-1 tabular-nums ' + (sub ? 'pl-9' : 'pl-5')}>
           ${latest
-            ? html`${fmtMetricDay(latest.day)} · avg ${fmtLatency(latest[avgKey])} · p99 ${fmtLatency(latest[p99Key])} · ${latest.n} sample${latest.n === 1 ? '' : 's'}${!sub && failed ? html` · <span class="text-red-400">${failed} failed</span>` : null}`
+            ? html`<span>${fmtMetricDay(latest.day)} · avg ${fmtLatency(latest[avgKey])} · p99 ${fmtLatency(latest[p99Key])} · ${latest.n} sample${latest.n === 1 ? '' : 's'}${!sub && failed ? html`<span> · <span class="text-red-400">${failed} failed</span></span>` : null}</span>`
             : 'no samples in window'}
         </div>
       </div>
@@ -7366,6 +7368,7 @@ const NAV = [
     { id: 'commands',  label: 'commands' },
     { id: 'events',    label: 'events' },
     { id: 'audit',     label: 'audit' },
+    { id: 'user-agents', label: 'user agents' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
@@ -7512,6 +7515,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'observability':
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
+        if (activeSub === 'user-agents') return html`<${Card} title="user agents · raw client headers"><${UserAgentsView} token=${token} apiJSON=${apiJSON} Pager=${Pager} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;

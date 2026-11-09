@@ -414,8 +414,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // sits there, it is a file, or it is not a usable path). The caller gets a
   // 409/400 naming the path; prod 2026-10-09 21:36 paged on one of these.
   //
-  // sub_path_too_large: the folder a sub_path mount asked for is over the
-  // cap; the mount gets a 422 with the size and the cap in it.
+  // sub_path_too_large: a host before the folder cap left mounts reported a
+  // folder over its old limit (a volume.gateway.subimage result).
   //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.

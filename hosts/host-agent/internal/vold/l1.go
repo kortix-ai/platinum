@@ -68,6 +68,8 @@ type l1Entry struct {
 	f     *os.File
 	fdEl  *list.Element
 	since time.Time
+	// fromL2: the fetch that filled it took the block from the L2 (markFromL2).
+	fromL2 bool
 }
 
 type l1Call struct {
@@ -84,6 +86,8 @@ type l1Call struct {
 	// read of the block joins that, not fetches again).
 	since  time.Time
 	demand *l1Call
+	// fromL2: the block came from the L2, not S3 (markFromL2). Under L1.mu.
+	fromL2 bool
 }
 
 // demandJoinGrace is how long a guest read that finds its block claimed by a
@@ -633,9 +637,32 @@ func (l *L1) insert(org, sha string, raw []byte) (bool, error) {
 		_ = os.Remove(tmp)
 		return false, err
 	}
-	l.adopt(key, int64(len(raw)))
+	e := l.adopt(key, int64(len(raw)))
+	l.mu.Lock()
+	if c := l.flight[key]; c != nil {
+		e.fromL2 = c.fromL2
+	}
+	l.mu.Unlock()
 	l.maybeEvict()
 	return true, nil
+}
+
+// markFromL2 notes that the fetch in flight for block sha got it from the L2.
+func (l *L1) markFromL2(org, sha string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if c := l.flight[l1Key(org, sha)]; c != nil {
+		c.fromL2 = true
+	}
+}
+
+// filledBy reports whether L1 holds block sha and whether the fetch that
+// filled it took it from the L2.
+func (l *L1) filledBy(org, sha string) (held, fromL2 bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.entries[l1Key(org, sha)]
+	return e != nil, e != nil && e.fromL2
 }
 
 func (l *L1) drop(key string) {

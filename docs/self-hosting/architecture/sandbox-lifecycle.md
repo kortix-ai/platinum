@@ -80,8 +80,6 @@ These need object storage.
 - **Restore from backup.** `POST /v1/sandboxes/:id/restore-from-backup` cold-boots the backed-up disk on a new placement. Memory is not restored.
 - **Host loss.** A host silent for 5 minutes becomes `lost`. After a further 10 minutes, each running sandbox on it that has a backup is restored on another host. The rest become `failed-start`.
 
-> **Warning:** A running sandbox on a lost host with no backup is not recovered. Configure object storage before you rely on host-loss recovery.
-
 ## Let the reconciler converge
 
 The leader runs the reconciler every 10 seconds (`apps/api/src/reconciler.ts`). Each pass is idempotent. It:

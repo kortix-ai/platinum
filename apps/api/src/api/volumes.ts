@@ -57,7 +57,7 @@ import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModePa
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
-import { assertFolderFits, assertPlanFits, measureFolder, mountedFolderSizes } from '../vol/folderUsage';
+import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
@@ -762,8 +762,8 @@ export const volumesRoute = new Hono<Env>()
       path: `/${path}`, commit_id: at.id, type: u.kind === 'missing' ? null : u.kind,
       bytes: u.bytes, files: u.files, dirs: u.dirs, complete: u.complete, stopped: u.stopped,
       sub_path_max_bytes: cap,
-      // A sub_path mount needs a directory (a missing one starts empty) whose files fit.
-      mountable: u.kind === 'file' || path === '' ? false : u.bytes > cap ? false : u.complete ? true : null,
+      // A sub_path mount needs a directory (a missing one starts empty); any size mounts.
+      mountable: u.kind !== 'file' && path !== '',
     });
   }))
 
@@ -821,7 +821,8 @@ export const volumesRoute = new Hono<Env>()
     const mode = parseModeParam(c.req.query('mode'));
     const overwrite = boolQ(c.req.query('overwrite'), true);
     // An overwrite frees the file it replaces; asked only when the write does not fit otherwise.
-    const fits = (n: number) => assertFolderFits(vol, path, n, overwrite ? () => replacedSize(vol, path) : undefined);
+    let releaseFit = () => {};
+    const fits = async (n: number) => { releaseFit = await assertFolderFits(vol, path, n, overwrite ? () => replacedSize(vol, path) : undefined); };
     // Before a byte is read: an undeclared length counts as the whole cap.
     const r = await withTransfer(vol.orgId, vol.id, len ?? SINGLE_PUT_MAX_BYTES, async () => {
       if (len !== undefined) await fits(len);
@@ -841,7 +842,7 @@ export const volumesRoute = new Hono<Env>()
       // read ETag); otherwise 412 and nothing is written.
       const ifMatch = c.req.header('if-match');
       return withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth), path, body, { overwrite, mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
-    }, (w) => Number(w.extra.size ?? len ?? 0));
+    }, (w) => Number(w.extra.size ?? len ?? 0)).finally(() => releaseFit());
     await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
     const version = r.extra.version ?? r.commit_id;
     if (r.extra.version) c.header('ETag', `"${r.extra.version}"`);
@@ -854,8 +855,9 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
     // What the plan adds under each mounted folder (overwrites counted in full).
-    await assertPlanFits(vol, plan);
-    const r = await planUpload(vol, plan);
+    const release = await assertPlanFits(vol, plan);
+    const r = await planUpload(vol, plan).catch((e) => { release(); throw e; });
+    holdPlan(r.upload_id, release, r.expires_at);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
   }))
@@ -865,6 +867,7 @@ export const volumesRoute = new Hono<Env>()
   .delete('/:v/files/upload/:uploadId', wrap(async (c) => {
     const vol = await loadVolume(c);
     const r = await cancelUpload(vol, c.req.param('uploadId'));
+    releasePlan(c.req.param('uploadId'));
     await audit(c, 'volume.upload.cancel', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, staged_bytes: r.staged_bytes } });
     return c.json(r);
   }))
@@ -893,7 +896,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId')));
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId'))).finally(() => releasePlan(c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))
@@ -905,9 +908,8 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
     const t = copyTarget(b);
-    let srcBytes: Promise<number> | null = null;
-    await assertFolderFits(vol, finalDst(t), () => (srcBytes ??= sizeAtHead(vol, t.src)));
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...t, recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]));
+    const release = await assertTreeFits(vol, finalDst(t), t.src, { move: false }, (p) => sizeAtHead(vol, p));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...t, recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
     await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -917,10 +919,8 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
     const t = copyTarget(b);
-    let srcBytes: Promise<number> | null = null;
-    // A move within one mounted folder adds nothing to it.
-    await assertFolderFits(vol, finalDst(t), (f) => (t.src === f || t.src.startsWith(`${f}/`) ? Promise.resolve(0) : (srcBytes ??= sizeAtHead(vol, t.src))));
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }]));
+    const release = await assertTreeFits(vol, finalDst(t), t.src, { move: true }, (p) => sizeAtHead(vol, p));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
     await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -1140,7 +1140,6 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
   switch (r.code) {
     case 'volume_busy': return new VolConflict(409, 'volume_busy', msg, { holders: Array.isArray(r.holders) ? r.holders : [] });
-    case 'sub_path_too_large': return new VolConflict(422, 'sub_path_too_large', msg, { max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r.bytes ?? 0) });
     case 'read_only_mount': return new VolConflict(409, 'read_only_mount', msg);
     case 'template_lacks_volume_support': return new VolConflict(409, 'template_lacks_volume_support', msg);
     // The guest refused the mount path itself: the caller picks another.
