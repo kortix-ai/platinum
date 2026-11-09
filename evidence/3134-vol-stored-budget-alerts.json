@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "vol-stored-budget-alerts",
   "pr": 3134,
-  "commit": "184ffa3c5e303102b111e5cf675e6ed9a177c4ea",
+  "commit": "6caeaa81298ef4a7606a41a18f4c1ac1c178fd93",
   "claim": "An org crossing 70% and then 90% of its stored-bytes budget now gets 2 emails, one per level, where it used to get 0 before refusals began at 100%.",
   "metrics": [
     {
@@ -43,10 +43,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "184ffa3c5e303102b111e5cf675e6ed9a177c4ea",
+      "commit": "6caeaa81298ef4a7606a41a18f4c1ac1c178fd93",
       "result": "pass",
-      "detail": "The check passed in 3.6 s against this code on a control plane sharing the rig's database, after a 1 MiB write through a rig host.",
-      "source": "giga run 20261109T050125-e2424e on the local rig"
+      "detail": "The check passed in 4.3 s against this code on a control plane sharing the rig's database, after a 1 MiB write through a rig host.",
+      "source": "giga run 20261109T052222-b44023 on the local rig"
     }
   ],
   "not_measured": [
