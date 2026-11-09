@@ -30,7 +30,7 @@
 // Setup, fixtures and the fake host run outside any context and are not counted.
 //
 // Sequencing is a virtual clock. Every counted statement's reply is held back by
-// the same latency (CPRT_LATENCY_MS, default 25; prod is ~14), so the run behaves
+// the same latency (CPRT_LATENCY_MS, default 60; prod is ~14), so the run behaves
 // like prod: the database is the slow part and CPU is free. A statement's depth
 // is 1 + the highest depth among the request's statements that had COMPLETED
 // when it was issued:
@@ -39,11 +39,16 @@
 //   an early read awaited later    overlaps whatever ran beside it
 //   BEGIN + first statement        same depth (BEGIN is pipelined); COMMIT is +1
 // <s>_db_rt is the clock (highest completed depth) when the response returns.
-// Fire-and-forget work cannot inflate it: at a fixed latency a detached chain
-// cannot complete a deeper statement before the awaited chain gets that deep.
 // The count depends only on the order of events, as long as the CPU between two
-// statements stays well under the injected latency; every scenario runs several
-// times and the run fails (exit 3) if they disagree.
+// statements stays well under the injected latency. Past it, detached work CAN
+// inflate the count: a subpath-mount create issues two volume_subimages touches
+// it never awaits, and when the work before its next read ran past 25 ms the
+// touches completed first and that read counted one level deeper. On the busy
+// bench CP create_mounts_subpath and create_named_idem_mounts came back 8/9 in
+// 31 of 117 runs at 25 ms; at 60 ms 12 of 12 iterations agreed, and every
+// scenario's totals are the same at 25 and 60 ms (2026-11-09). Hence 60, which
+// costs nothing (the gaps between iterations dominate the run). Every scenario
+// runs several times and the run fails (exit 3) if their totals disagree.
 //
 // One statement is one round trip. A cold prepared statement costs a second one
 // on the wire (Parse/Describe); prod's warm-on-open pool hides most of those, and
@@ -96,7 +101,7 @@
 //   cd apps/api && DATABASE_URL=postgres://u:p@127.0.0.1:PORT/db bun scripts/cp-roundtrips.ts
 //     (a loopback, migrated database with no live hosts but this script's own)
 //
-// Env: CPRT_LATENCY_MS (25), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
+// Env: CPRT_LATENCY_MS (60), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
 // CPRT_TRACE=1 (every statement with its depth and phase, to stderr),
 // CPRT_ONLY=create_mounts_subpath,... (count only these scenarios).
 
@@ -107,7 +112,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const API_DIR = join(import.meta.dir, '..');
-const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 25));
+const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 60));
 const ITERATIONS = Math.max(1, Number(process.env.CPRT_ITERATIONS ?? 3));
 const GAP_MS = Math.max(0, Number(process.env.CPRT_GAP_S ?? 10)) * 1000;
 const TRACE = process.env.CPRT_TRACE === '1';
@@ -132,6 +137,12 @@ const url = process.env.DATABASE_URL ?? '';
 // sandbox's host region; a single-region CP skips that).
 process.env.PT_REGION ??= 'eu-west';
 process.env.PT_DB_POOL_MONITOR ??= '0';
+// The request pool recycles a connection after 120-150 s (db/poolSize.ts
+// requestLifetimeS). A full run lasts longer, and with replies held back a
+// recycle landed inside a transaction: `write CONNECTION_CLOSED`, HTTP 500, on
+// two of three full runs at 60 ms on the bench (2026-11-09). Recycling guards
+// prod's plan cache and write-dead backends; a count needs neither.
+process.env.PT_DB_REQUEST_LIFETIME_S ??= '3600';
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 
 // A stand-in volume gateway for sub_path mounts. A create stats each mount's

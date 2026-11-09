@@ -110,14 +110,14 @@ dbTest('a parked job is answered too: the host still has to resubmit it', async 
   expect((r.body as Record<string, any>).jobState).toBe('failed');
 });
 
-dbTest('a read of the files still gets the refusal: there is no image to give it', async () => {
+dbTest('a read of the files is told the image is being built: the folder derives again', async () => {
   const v = await mountWithJob('done');
   await refuseFolder(v.id, v.head);
 
   const r = await read(v.mount);
 
-  expect(r.status).toBe(422);
-  expect((r.body as Record<string, any>).code).toBe('sub_path_too_large');
+  expect(r.status).toBe(503);
+  expect((r.body as Record<string, any>).code).toBe('unavailable');
 });
 
 dbTest('a job still pending is not answered as finished', async () => {
@@ -126,5 +126,5 @@ dbTest('a job still pending is not answered as finished', async () => {
 
   const r = await read(v.mount, v.job);
 
-  expect(r.status).toBe(422);
+  expect(r.status).toBe(503);
 });

@@ -1079,3 +1079,39 @@ def root_disk_restart_no_hold(ctx):
     if got != want:
         raise Fail(f"the file changed across the restart: {want} -> {got}")
     ctx.metric("root_restart_s", round(took, 2))
+
+
+@check("volume.deep.folder_cap_limits_the_file_api", "volume", kind="correctness", cost="light")
+def folder_cap_limits_the_file_api(ctx):
+    """The folder cap (sub_path_max_bytes) limits the file API, not a mount: an upload plan past it
+    into a folder a sandbox mounts is 422 sub_path_too_large with its numbers, the same plan into a
+    folder nobody mounts is accepted, and the folder reports mountable."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+            cap, top = int(lim["sub_path_max_bytes"]), int(lim["max_bytes_per_volume"])
+            if cap >= top:
+                raise Skip(f"this org's folder cap {cap} is its volume size {top}: no plan fits between them")
+            v, _ = vols.make("foldercap", size_gb=top // (1 << 30))
+            _folder_cap(ctx, v, cap)
+        finally:
+            vols.cleanup()
+
+
+def _folder_cap(ctx, v, cap):
+    must_put(ctx, v, "/held/readme.txt", b"held")
+    a, _ = ctx.create(volumes={"/m": {"volume": v, "subdir": "/held"}})
+    n = cap + (1 << 30)
+    blocks = [hashlib.sha256(b"x").hexdigest()] * ((n + (1 << 20) - 1) // (1 << 20))
+    plan = lambda p: ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"overwrite": True, "files": [{"path": p, "size": n, "blocks": blocks}]}, timeout=60)
+    code, b, _ = plan("/held/huge.bin")
+    if code != 422 or not isinstance(b, dict) or b.get("code") != "sub_path_too_large" or int(b.get("max", -1)) != cap or b.get("path") != "/held":
+        raise Fail(f"a plan past the cap into a mounted folder -> {code}: {str(b)[:200]}")
+    code, b, _ = plan("/open/huge.bin")
+    if code != 200 or not isinstance(b, dict) or not b.get("upload_id"):
+        raise Fail(f"the same plan into a folder nobody mounts -> {code}: {str(b)[:200]}")
+    ctx.req("DELETE", f"/v1/volumes/{v}/files/upload/{b['upload_id']}", timeout=30)
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
+    if code != 200 or b.get("mountable") is not True:
+        raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")

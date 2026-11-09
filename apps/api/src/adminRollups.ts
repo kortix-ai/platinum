@@ -50,6 +50,12 @@ export const RETAIN_DAYS = 30;
 /** Rows older than this are pruned. */
 export const KEEP_DAYS = 90;
 export const STATE_KEY = 'admin.rollups';
+/**
+ * Bumped when the inference rows change meaning, so the leader rebuilds the
+ * history it already covered. 2: skipped_open trail entries of served first
+ * attempts are counted (v1 dropped them).
+ */
+export const INFERENCE_V = 2;
 
 // ── Histograms ────────────────────────────────────────────────────────────────
 
@@ -219,9 +225,12 @@ export async function rebuildInference(ex: Exec, fromMs: number, toMs: number): 
            input_tokens, cached_input_tokens, output_tokens, charge_micros, upstream_cost_micros,
            ttft_ms, total_ms,
            CASE WHEN status = 'served' THEN phases END AS phases,
-           -- A served request on its first attempt has nothing in its trail to count;
-           -- every other request may (a single failed attempt counts too).
-           CASE WHEN status <> 'served' OR attempts > 1 THEN trail END AS trail
+           -- A served request whose trail is that one serving attempt has nothing to
+           -- count. Every other trail may: a single failed attempt, and the breaker's
+           -- skipped_open entries, which ride along a served FIRST attempt without
+           -- counting as attempts (prod 2026-11-09: 208 of 374 in a day were those).
+           CASE WHEN status <> 'served'
+                  OR (jsonb_typeof(trail) = 'array' AND jsonb_array_length(trail) > 1) THEN trail END AS trail
       FROM inference_requests
      WHERE ts >= ${ts(fromMs)}::timestamptz AND ts < ${ts(toMs)}::timestamptz`)) as InfRaw[];
   const { groups, upstreams } = aggregateInference(raw);
@@ -291,6 +300,8 @@ export async function rebuildOpDay(ex: Exec, day: string, generalPool: string): 
 export type RollupState = {
   usage?: { from: string; to: string };
   inference?: { from: string; to: string };
+  /** Version of the inference rows; a bump rebuilds the covered history (INFERENCE_V). */
+  inference_v?: number;
   /** Closed days already stored exactly (YYYY-MM-DD), newest first, capped. */
   op_days?: string[];
   /** When today's op latency row was last rebuilt. */
@@ -354,6 +365,11 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
     try { await fn(); } catch (e: any) { console.error(`[admin-rollups] ${name} failed: ${e?.message ?? e}`); }
     await save();
   };
+  if ((st.inference_v ?? 1) !== INFERENCE_V) {
+    // Rebuild from scratch: the covered range is dropped, the backfill walks it again.
+    delete st.inference;
+    st.inference_v = INFERENCE_V;
+  }
   await step('inference', () => advance('inference', st, run, now, rebuildInference));
   await step('usage', () => advance('usage', st, run, now, rebuildUsage));
   await step('op days', async () => {

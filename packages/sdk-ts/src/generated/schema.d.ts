@@ -1949,9 +1949,9 @@ export interface components {
             retry_at?: string | null;
             /** @description How many times the platform has tried a held optional mount again. */
             attempts?: number;
-            /** @description sub_path_too_large: the size of the folder. */
+            /** @description Older mounts only (sub_path_too_large): the size of the folder. */
             bytes?: number | null;
-            /** @description sub_path_too_large: the largest folder a sub_path mount may take. */
+            /** @description Older mounts only (sub_path_too_large): the folder cap they were judged by. */
             max_bytes?: number | null;
             created_at?: string;
         };
@@ -2025,13 +2025,13 @@ export interface components {
             /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
             reason?: string;
         };
-        /** @description The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large. */
+        /** @description The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts. */
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
             /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
-            /** @description The folder-mount cap: the sum of file sizes a sub_path mount may hold. */
+            /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
             /** @description One file, at most. Past it an upload plan answers 413 file_too_large. */
             max_file_bytes: number;
@@ -4261,7 +4261,7 @@ export interface operations {
                         used_volumes: number;
                         /** @description Against max_stored_bytes: the live volumes' unique bytes (last sweep) plus open write and upload reservations. */
                         used_stored_bytes?: number;
-                        /** @description The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit "sub_path_bytes". */
+                        /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit "sub_path_bytes". A larger folder still mounts. */
                         sub_path_max_bytes: number;
                         /** @description One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large. */
                         max_file_bytes: number;

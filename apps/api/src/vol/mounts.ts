@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { inOrder } from '../db/pipeline';
@@ -12,7 +12,7 @@ import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volu
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { subPathMaxBytes } from './limits';
+import { subPathImageMaxBytes } from './limits';
 import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
@@ -304,8 +304,7 @@ export async function recordSubimage(volumeId: string, commitId: string, subPath
 /**
  * The derived image of (commit, subPath), building it on the gateway when it
  * does not exist yet and waiting up to `waitMs`. Null on timeout — the build
- * keeps running and the next call finds it. A build that fails with
- * sub_path_too_large raises that error.
+ * keeps running and the next call finds it.
  *
  * `follow` (a caller that wants the folder at head, and `commit` was head
  * when it looked): an image of the folder at any later head serves too, and
@@ -363,7 +362,7 @@ export async function ensureSubimage(
   const start = (target: CommitRecord) => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
-      SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes,
+      SELECT id, status, error_message, result->>'code' AS code, payload->>'maxBytes' AS max_bytes,
              created_at > now() - make_interval(secs => ${Math.max(0, opts.reuseFailureS ?? 0)}) AS recent
         FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
@@ -371,9 +370,13 @@ export async function ensureSubimage(
          AND created_at > now() - interval '1 hour'
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
-    if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
-    if (subimageTooLarge(existing[0], subPathMaxBytes(vol))) {
-      throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result, subPathMaxBytes(vol), subPath));
+    // Done but with no image row (the hit above found none): a retention sweep took it, or its result was lost; ask again (a cached image answers at once).
+    if (existing[0]?.id && existing[0].status !== 'failed' && existing[0].status !== 'done') return { cmdId: existing[0].id as string, enqueued: false };
+    // Refused at everything the volume can hold: the same build refuses the
+    // same way, so it answers at once. One refused under a smaller limit (the
+    // folder cap, from a control plane before this one) is built again.
+    if (existing[0]?.status === 'failed' && existing[0].code === 'sub_path_too_large' && Number(existing[0].max_bytes) >= subPathImageMaxBytes(vol)) {
+      throw deriveFailed(existing[0].error_message);
     }
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
@@ -392,7 +395,7 @@ export async function ensureSubimage(
     const from = await subimageReuseSource(tx, vol.id, target, subPath);
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
-      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(target), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(target), subPath, maxBytes: subPathImageMaxBytes(vol), ...(from ? { from } : {}) },
     }, tx);
     subimageDerives.enqueued++;
     return { cmdId: id as string | null, enqueued: true };
@@ -413,11 +416,8 @@ export async function ensureSubimage(
       if (enqueued) wakeHost(gw.id);
       return null;
     }
-    const [cmd] = await db.execute(sql`SELECT status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands WHERE id = ${cmdId}`) as any[];
+    const [cmd] = await db.execute(sql`SELECT status, error_message FROM host_commands WHERE id = ${cmdId}`) as any[];
     if (cmd?.status === 'failed') {
-      if (subimageTooLarge(cmd, subPathMaxBytes(vol))) {
-        throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result, subPathMaxBytes(vol), subPath));
-      }
       throw deriveFailed(cmd.error_message);
     }
     return null;
@@ -484,20 +484,6 @@ const deriveFailed = (msg: string | null | undefined) =>
 /** The head's sub_path image is not derived yet. */
 const stillDeriving = () =>
   withHoldCode(new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 }), 'sub_path_deriving');
-
-const subPathTooLargeExtra = (r: any, cap: number, subPath: string) => {
-  const bytes = Number(r?.bytes ?? 0);
-  return { limit: 'sub_path_bytes', max: cap, used: bytes, path: `/${subPath}`, max_bytes: cap, bytes };
-};
-
-/**
- * A derivation refused as sub_path_too_large fails the same way for as long as
- * its commit, folder and cap are the same, so it is not asked for again (a new
- * commit or cap may be); every other failure is.
- */
-const subimageTooLarge = (cmd: any, cap: number): boolean =>
-  cmd?.status === 'failed' && cmd.result?.code === 'sub_path_too_large'
-  && Number(cmd.max_bytes) === cap;
 
 /** How recently a derived image must have been used to be offered for reuse. */
 const SUBIMAGE_REUSE_MAX_IDLE = sql`interval '1 day'`;
@@ -745,7 +731,8 @@ export async function prepareMountSet(orgId: string, specs: MountSpec[], opts: P
   const settled = await Promise.allSettled(specs.map((s, i) => (isOptionalSpec(s)
     ? prepareOne(orgId, s, optionalBy, optionalOpts, clocks[i]!)
     : prepareOne(orgId, s, settleBy, opts, clocks[i]!))));
-  const failed = settled.find((r, i): r is PromiseRejectedResult => r.status === 'rejected' && !isOptionalSpec(specs[i]!));
+  const over = await Promise.all(settled.map((r, i) => (r.status === 'rejected' && !isOptionalSpec(specs[i]!) ? overCapDeriving(orgId, specs[i]!, r.reason) : false)));
+  const failed = settled.find((r, i): r is PromiseRejectedResult => r.status === 'rejected' && !isOptionalSpec(specs[i]!) && !over[i]);
   if (failed) throw failed.reason;
   // The [create-timing] clock gets the slowest spec's steps: that chain is
   // the time the create waited.
@@ -765,6 +752,30 @@ export async function prepareMountSet(orgId: string, specs: MountSpec[], opts: P
     held.push(await holdFor(orgId, specs[i]!, r.reason, opts.mayCreateSubdirs));
   }
   return { prepared, held };
+}
+
+/**
+ * A required mount whose sub_path image is not ready after the wait is
+ * normally refused 503 and retried by its caller; the build lands and the
+ * retry mounts. A folder past the folder cap is the exception: its build can
+ * take minutes, and a folder too large for the file API must never be what
+ * stops a sandbox starting. It is held like an optional mount and attached
+ * when the image lands.
+ */
+async function overCapDeriving(orgId: string, spec: MountSpec, e: unknown): Promise<boolean> {
+  if (!spec.subdir) return false;
+  const code = classifyMountFailure(e).code;
+  if (code !== 'sub_path_deriving' && code !== 'sub_path_derive_failed') return false;
+  try {
+    const vol = await resolveVolume(orgId, spec.volume);
+    const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+    if (!vol || !head) return false;
+    const [{ measureFolder }, { subPathMaxBytes }] = await Promise.all([import('./folderUsage'), import('./limits')]);
+    const cap = subPathMaxBytes(vol);
+    return (await measureFolder(vol, head, spec.subdir, cap)).bytes > cap;
+  } catch {
+    return false; // Not known to be over: the ordinary refusal stands.
+  }
 }
 
 /**
@@ -1696,7 +1707,7 @@ export function heldRowValues(h: HeldMount, sandboxId: string, orgId: string, ho
     id: newMountId(), volumeId: h.vol!.id, orgId, sandboxId, hostId, mountPath: h.spec.mountPath, subPath: h.spec.subdir,
     readOnly: h.spec.readOnly, generation: 1, baseCommitId: null, mountedCommitId: null, pinnedCommitId: null, exclusive: false,
     state: h.state, shareRequested: h.spec.share ?? null, shareEffective: null, shareFallbackReason: null, replicaId: null,
-    required: false, errorCode: h.code, error: h.error, errorDetail: { ...h.detail, request },
+    required: h.spec.required === false ? false : true, errorCode: h.code, error: h.error, errorDetail: { ...h.detail, request },
     // A failed hold is looked at again only when its head or cap changed;
     // a pending one after the first backoff step.
     retryAt: new Date(Date.now() + (h.state === 'pending' ? holdBackoffMs(0) : 0)), attempts: 0,
@@ -2360,7 +2371,19 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
-    if (!at) continue;
+    if (!at) {
+      // A sub_path mount with no image to boot on (its head's is not built and
+      // its last one has aged out): held, not silently left out. The box
+      // starts, and the retry loop derives the image and attaches the mount.
+      if (row.subPath) {
+        repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], {
+          state: 'pending', hostId, retryAt: new Date(), errorCode: 'sub_path_deriving',
+          error: 'the sub_path image of this folder is being derived; the mount attaches when it is ready', updatedAt: new Date(),
+        }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
+      }
+      continue;
+    }
     // Each mount's re-point goes out now and is answered with the others': the
     // rows are independent, and the payload keeps the mounts' order (its slot).
     const slot = out.length;
@@ -2459,6 +2482,30 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?
   if (!row.mountedCommitId) return null;
   const last = subimages?.get(subimageKey3(row.volumeId, row.mountedCommitId, row.subPath)) ?? await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
   return last ? { ref: last, base: row.mountedCommitId } : null;
+}
+
+/**
+ * Build the sub_path images a start's required mounts have nothing to boot on
+ * (no image at the head, none at the commit each last served), and wait for
+ * them, bounded, so the sandbox is not reported running without its mount: a
+ * guest's writes to the empty path would be hidden when it attached. Past the
+ * bound the boot holds the mount (state pending, sub_path_deriving) and the
+ * retry loop attaches it. Never throws: a start is not refused for an image.
+ */
+export async function settleBootImages(sandboxId: string, waitMs = 50_000): Promise<void> {
+  const rows = await db.select({ volumeId: volumeMounts.volumeId, orgId: volumeMounts.orgId, subPath: volumeMounts.subPath, mountedCommitId: volumeMounts.mountedCommitId })
+    .from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.subPath, ''), sql`${volumeMounts.required} IS NOT FALSE`, isNull(volumeMounts.pinnedCommitId)));
+  await Promise.all(rows.map(async (m) => {
+    try {
+      const vol = await resolveVolume(m.orgId, m.volumeId);
+      const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+      if (!vol || !head || await subimageOf(vol.id, head.id, m.subPath)) return;
+      if (m.mountedCommitId && await subimageOf(vol.id, m.mountedCommitId, m.subPath)) return;
+      await ensureSubimage(vol, head, m.subPath, waitMs);
+    } catch (e) {
+      console.warn(`[vol] start of ${sandboxId}: the image of /${m.subPath} is not ready: ${(e as Error)?.message ?? e}`);
+    }
+  }));
 }
 
 /** A pinned mount's image: its own commit (the derived image for a sub_path mount), never the head. */

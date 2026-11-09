@@ -65,6 +65,11 @@ dbTest('inference: the rollup answers what the raw rows answer', async () => {
       trail: i % 25 === 0 ? [{ upstream: 'zen', outcome: 'header_timeout' }, { upstream: 'morph', outcome: 'served' }] : [{ upstream: 'morph', outcome: 'served' }],
     });
   }
+  // The breaker's skips ride along a served FIRST attempt (attempts = 1); they are
+  // failovers the panel must count (v1 of the rollup dropped them).
+  for (let i = 0; i < 5; i++) {
+    await ins(b, at(2, 30 + i), { attempts: 1, trail: [{ upstream: 'zen', outcome: 'skipped_open' }, { upstream: 'morph', outcome: 'served' }] });
+  }
   for (let i = 0; i < 7; i++) {
     await ins(a, at(1, i), { status: 'failed', http: 429, upstream: null, attempts: 2, ttft: null, total: 9, err: 'rate_limited',
       charge: 0, cost: 0, trail: [{ upstream: 'morph', outcome: 'status', status: 429 }, { upstream: 'zen', outcome: 'status', status: 429 }] });
@@ -111,6 +116,7 @@ dbTest('inference: the rollup answers what the raw rows answer', async () => {
     SELECT upstream, split_part(f.key, '|', 1) AS outcome, split_part(f.key, '|', 2) AS status, sum(f.value::int)::int AS n
       FROM admin_inference_upstream_hourly, jsonb_each_text(failovers) f
      WHERE bucket >= ${new Date(from)} AND bucket < ${new Date(to)} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`;
+  expect(fRaw.find((r) => r.upstream === 'zen' && r.outcome === 'skipped_open')?.n).toBe(5);
   // Other suites may write inference rows in these hours too: ours must be fully in the rollup.
   for (const r of fRaw) {
     const hit = fRoll.find((x) => x.upstream === r.upstream && x.outcome === r.outcome && x.status === r.status);

@@ -2454,14 +2454,14 @@
               "integer",
               "null"
             ],
-            "description": "sub_path_too_large: the size of the folder."
+            "description": "Older mounts only (sub_path_too_large): the size of the folder."
           },
           "max_bytes": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "sub_path_too_large: the largest folder a sub_path mount may take."
+            "description": "Older mounts only (sub_path_too_large): the folder cap they were judged by."
           },
           "created_at": {
             "type": "string"
@@ -2628,7 +2628,7 @@
       },
       "VolumeLimitsOfVolume": {
         "type": "object",
-        "description": "The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.",
+        "description": "The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.",
         "properties": {
           "size_bytes": {
             "type": "integer",
@@ -2640,7 +2640,7 @@
           },
           "sub_path_max_bytes": {
             "type": "integer",
-            "description": "The folder-mount cap: the sum of file sizes a sub_path mount may hold."
+            "description": "The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts."
           },
           "max_file_bytes": {
             "type": "integer",
@@ -6683,7 +6683,7 @@
                     },
                     "sub_path_max_bytes": {
                       "type": "integer",
-                      "description": "The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit \"sub_path_bytes\"."
+                      "description": "The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit \"sub_path_bytes\". A larger folder still mounts."
                     },
                     "max_file_bytes": {
                       "type": "integer",
