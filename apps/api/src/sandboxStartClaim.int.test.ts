@@ -69,7 +69,8 @@ dbTest('batch returns a mapped authoritative row, exact token, narrow host and n
   expect(out.facts!.rootSandbox).toBe(false); expect(out.facts!.minSecretPolicyV).toBe(0);
   expect(mountPlacementForRows(out.facts!.placementRows)).toEqual({ minVolV: 0, volFingerprint: null });
 });
-for (const [format, expected] of [[null, 0], [1, 0], [2, 1], [3, 3]] as const) dbTest(`placement mapping keeps format ${format} and held root semantics`, async () => {
+// Format 3 is gone (#3115 removed packed-block volumes), so its row went with it.
+for (const [format, expected] of [[null, 0], [1, 0], [2, 1]] as const) dbTest(`placement mapping keeps format ${format} and held root semantics`, async () => {
   const id = await fixture(); await mount(id, '/', format);
   const out = await claimResidentStart(id, claim(id));
   expect(out.facts!.rootSandbox).toBe(true);
