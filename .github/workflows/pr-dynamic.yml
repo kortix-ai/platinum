@@ -1,0 +1,56 @@
+name: PR dynamic test controller
+
+# Hands every feature PR head to the bench's lane worker and posts its verdict as
+# `Benchmaxxer / dynamic` (test_lanes.py pr_verdict requires success for a feature PR,
+# so a feature merges only once its own head's dynamic tests passed on the load lane).
+#
+# It runs main's controller only (infra/ci/pr_dynamic_controller.py): it never checks out
+# or runs PR code, and it sends the bench nothing but a PR number and a 40-hex commit, over
+# a key the bench confines to `submit` and `status` (/opt/pr-dynamic-bridge/bridge.sh).
+# The bench worker fetches that head itself and reads its evidence as data.
+#
+# Off until the repo variable PR_DYNAMIC_CONTROLLER is 'on' (set it when the bench worker
+# replaces the Mac runner, so nothing runs a head twice).
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize: one pass at a time posts statuses and submits heads.
+concurrency:
+  group: pr-dynamic-controller
+  cancel-in-progress: false
+
+jobs:
+  # Not named `gate`: tests.yml's `gate` is the main ruleset's required check.
+  controller:
+    if: vars.PR_DYNAMIC_CONTROLLER == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write # Benchmaxxer / dynamic on the PR head
+      actions: write  # rerun that head's gate job once the verdict is posted
+    steps:
+      - name: Check out the trusted controller only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: infra/ci
+      - name: Submit heads and publish verdicts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_DYNAMIC_CONTROLLER: ${{ vars.PR_DYNAMIC_CONTROLLER }}
+          PR_DYNAMIC_SSH_KEY: ${{ secrets.PR_DYNAMIC_SSH_KEY }}
+          PR_BENCH_SSH_HOST: ${{ vars.PR_BENCH_SSH_HOST }}
+          PR_BENCH_KNOWN_HOSTS: ${{ vars.PR_BENCH_KNOWN_HOSTS }}
+          PR_DYNAMIC_EVENT_PR: ${{ github.event.pull_request.number }}
+        run: python3 infra/ci/pr_dynamic_controller.py
