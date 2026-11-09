@@ -17,6 +17,9 @@ import { GUEST_NODEFS_CAP, GUEST_VOL_CAP } from '../vol/mounts';
 import { VOL_V_NODE_REPLICA } from '../vol/meta';
 import { submitCommit } from '../vol/commits';
 import { sandboxVolumesRoute, volumesRoute } from './volumes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -24,7 +27,7 @@ const FP = 'f'.repeat(64);
 let ORG = '', hostA = '', hostB = '', tpl = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN] as const;
+const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -91,8 +94,6 @@ async function withNodeShare(on: boolean, fn: () => Promise<void>) {
 beforeAll(async () => {
   if (!DB_READY) return;
   flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, 'volumes.shareFallback.int');
-  await setConfig(K.VOL_V1_ENABLED, true, 'volumes.shareFallback.int');
   await setConfig(K.VOL_NODE_SHARE, true, 'volumes.shareFallback.int');
   await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.shareFallback.int');
   ORG = await makeOrg(pg);

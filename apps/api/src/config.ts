@@ -25,6 +25,7 @@ import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
+import { s3Cfg } from './s3';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
@@ -830,13 +831,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
-  // Volumes. flags.volumes_enabled is the namespace switch; flags.vol_v1_enabled
-  // dark-launches this implementation under it (per-org override .volV1 wins).
-  'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
-  'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
-  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
+  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
+  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
   'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
@@ -1301,8 +1298,6 @@ export const K = {
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
-  VOLUMES_ENABLED:  'flags.volumes_enabled',
-  VOL_V1_ENABLED:   'flags.vol_v1_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
   VOL_EXCLUSIVE_MOUNTS: 'flags.vol_exclusive_mounts_enabled',
@@ -2097,39 +2092,36 @@ export function namedInferenceAllowed(orgId: string): boolean {
   catch { return true; }
 }
 
-// Volumes namespace gate — same shape as appsEnabled(): master off → nobody,
-// admin bypasses when on, otherwise an explicit per-org `volumes: false` opts out.
-export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
-  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
-  if (isAdmin) return true;
-  try {
-    const map = cfgJson<Record<string, { volumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.volumes !== false;
-  } catch { return true; }
-}
-
 /**
- * Volumes v1 gate: the namespace switch AND (the org's explicit volV1 override,
- * else the global dark-launch flag). An override of `true` enables one org while
- * flags.vol_v1_enabled is off; `false` disables one org while it is on. Every
- * /v1/volumes* route and the `volumes` field on sandbox create go through it.
+ * Volumes are available exactly when this control plane has object storage
+ * (PT_S3_*): every volume is a chain of commits in the bucket. Without it every
+ * /v1/volumes* route, the sandbox volume routes and the `volumes` field on
+ * sandbox create answer 503 with VOLUMES_UNAVAILABLE_MESSAGE.
  */
-export function volV1Enabled(orgId: string): boolean {
-  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volV1?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volV1; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_V1_ENABLED);
+export function volumesAvailable(): boolean {
+  return s3Cfg() !== null;
+}
+
+export const VOLUMES_UNAVAILABLE_MESSAGE = 'volumes need object storage: set PT_S3_BUCKET, PT_S3_ENDPOINT, PT_S3_ACCESS_KEY and PT_S3_SECRET_KEY on the control plane';
+
+/**
+ * Volumes for one org: object storage (volumesAvailable) AND no explicit
+ * opt-out. limits.org_overrides[orgId].volV1 = false switches one org off (its
+ * volume routes answer 404); any other value, `true` included, changes nothing.
+ * Every per-org volume gate below starts here.
+ */
+export function orgVolumesEnabled(orgId: string): boolean {
+  if (!volumesAvailable()) return false;
+  try { return (cfgJson<Record<string, { volV1?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volV1 !== false; }
+  catch { return true; }
 }
 
 /**
- * Root volumes (create option root_volume): volumes v1 for the org AND (the
+ * Root volumes (create option root_volume): volumes for the org AND (the
  * org's rootVolume override, else flags.vol_root_volume_enabled).
  */
 export function rootVolumeEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { rootVolume?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.rootVolume; }
   catch { override = undefined; }
@@ -2154,11 +2146,11 @@ export function rootSeedPolicy(): RootSeedPolicy {
 
 /**
  * Exclusive mounts (a create's volumes entry with exclusive: true, the PTXP v2
- * work volume): volumes v1 for the org AND (the org's exclusiveMounts
+ * work volume): volumes for the org AND (the org's exclusiveMounts
  * override, else flags.vol_exclusive_mounts_enabled).
  */
 export function exclusiveMountsEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { exclusiveMounts?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.exclusiveMounts; }
   catch { override = undefined; }
@@ -2168,13 +2160,13 @@ export function exclusiveMountsEnabled(orgId: string): boolean {
 }
 
 /**
- * Node share (attach option share: "node"): volumes v1 for the org AND (the
+ * Node share (attach option share: "node"): volumes for the org AND (the
  * org's volNodeShare override, else flags.vol_node_share_enabled). Only the
  * first condition of the effective-mode rule (vol/nodeShare.ts); a true here
  * never means a mount runs node-shared.
  */
 export function volNodeShareEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { volNodeShare?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volNodeShare; }
   catch { override = undefined; }
@@ -2220,7 +2212,7 @@ export function volSeqStream(orgId: string): boolean {
 
 /** An org's boolean override of a volume flag: true/false, else the flag. */
 function volOrgFlag(orgId: string, field: string, key: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.[field]; }
   catch { override = undefined; }
@@ -2231,7 +2223,7 @@ function volOrgFlag(orgId: string, field: string, key: string): boolean {
 
 /**
  * ptxp-v2 P1, the index off the save path (vol/mounts.ts policy.asyncIndex):
- * volumes v1 for the org AND (the org's volAsyncIndex override, else
+ * volumes for the org AND (the org's volAsyncIndex override, else
  * flags.vol_async_index_enabled).
  */
 export function volAsyncIndexEnabled(orgId: string): boolean {
@@ -2240,7 +2232,7 @@ export function volAsyncIndexEnabled(orgId: string): boolean {
 
 /**
  * ptxp-v2 P1, the enforced work RPO (vol/mounts.ts policy.rpo*, the
- * heartbeat's volSave, root_disk.unsaved_age_s): volumes v1 for the org AND
+ * heartbeat's volSave, root_disk.unsaved_age_s): volumes for the org AND
  * (the org's volRpo override, else flags.vol_rpo_enabled).
  */
 export function volRpoEnabled(orgId: string): boolean {
@@ -2260,7 +2252,7 @@ export function volRpoLimits(): { targetS: number; warnS: number; alertS: number
 }
 
 /**
- * Volume prewarm (vol/prewarm.ts): volumes v1 for the org AND (the org's
+ * Volume prewarm (vol/prewarm.ts): volumes for the org AND (the org's
  * volPrewarm override, else flags.vol_prewarm_enabled).
  */
 /**
@@ -2323,7 +2315,7 @@ export const SCRATCH_MAX_GB = 400;
 export const SCRATCH_KEEP_STOPPED_MS = 7 * 86_400_000;
 
 export function volPrewarmEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { volPrewarm?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volPrewarm; }
   catch { override = undefined; }
@@ -2353,11 +2345,11 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
 }
 
 /**
- * Volume format 2 for an org's new volumes (vol/chunks.ts): volumes v1 for
+ * Volume format 2 for an org's new volumes (vol/chunks.ts): volumes for
  * the org AND (the org's volChunked override, else flags.vol_chunked_format).
  */
 export function volChunkedEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
   catch { override = undefined; }

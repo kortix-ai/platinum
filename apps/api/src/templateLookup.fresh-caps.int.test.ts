@@ -7,9 +7,11 @@ import { templates } from './db/schema';
 import { db } from './db/client';
 import * as lookup from './templateLookup';
 import * as idem from './idempotency';
-import { K, setConfig } from './config';
 import * as mounts from './vol/mounts';
 import { sandboxesRoute } from './api/sandboxes';
+import { objectStorageForFile } from './test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 let org = '', other = '';
@@ -18,8 +20,6 @@ const boxes: string[] = [];
 const auth = () => ({ role: 'org' as const, orgId: org, apiKeyId: null });
 let seq = 0;
 const name = () => `fresh-caps-${process.pid}-${++seq}`;
-const flags = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED];
-let saved: any[] = [];
 let oldRate: string | undefined;
 async function template(n = name(), owner = org) {
   const id = await makeTemplate(pg); ids.push(id);
@@ -41,8 +41,6 @@ beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg); other = await makeOrg(pg);
   oldRate = process.env.PT_SPAWN_RATE_PER_S; process.env.PT_SPAWN_RATE_PER_S = '0';
-  saved = await pg`SELECT key,value FROM app_config WHERE key=ANY(${flags})`;
-  for (const k of flags) await setConfig(k, true, 'fresh-caps');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();
@@ -51,10 +49,6 @@ afterAll(async () => {
   await pg`DELETE FROM sandboxes WHERE id=ANY(${boxes})`;
   await pg`DELETE FROM templates WHERE id=ANY(${ids})`;
   await cleanupOrg(pg, org); await cleanupOrg(pg, other);
-  for (const k of flags) {
-    const r = saved.find(r => r.key === k);
-    if (r) await setConfig(k, r.value, 'fresh-caps-restore'); else await pg`DELETE FROM app_config WHERE key=${k}`;
-  }
   await pg.end();
 });
 

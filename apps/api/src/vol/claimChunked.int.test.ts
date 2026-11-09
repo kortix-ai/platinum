@@ -13,6 +13,9 @@ import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { newCommitId, newVolumeId } from './paths';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const H = 3_600_000;
 const store = new Map<string, { body: Uint8Array; mtime: number }>();
@@ -55,11 +58,8 @@ process.env.PT_S3_PREFIX = 'it';
 process.env.PT_S3_ACCESS_KEY = 'test';
 process.env.PT_S3_SECRET_KEY = 'test';
 
-const { K, loadConfig, setConfig } = await import('../config');
+const { loadConfig } = await import('../config');
 const pg = intPg();
-const ACTOR = 'claim-chunked-int-test';
-const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let snapshot: any[] = [];
 /** The org of the volume seeded last: each seed is its own org (an org holds three volumes). */
 let orgId = '';
 const orgs: string[] = [];
@@ -226,9 +226,6 @@ function restorable(s: Seeded) {
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-  await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
   await loadConfig();
 });
 
@@ -242,10 +239,6 @@ afterAll(async () => {
     await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
     await pg`DELETE FROM volumes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
-  }
-  await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
-  for (const r of snapshot) {
-    await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value)}, ${r.updated_by}, ${r.updated_at}::timestamptz)`;
   }
   await loadConfig();
   await pg.end();

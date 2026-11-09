@@ -26,7 +26,7 @@ import { AppsTab } from './AppsTab';
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
-import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volumes   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
@@ -105,6 +105,11 @@ const API = ''; // same-origin
 // Closed-beta access requests from the sign-in screen.
 const ACCESS_MAILTO = `mailto:marko@kortix.ai?subject=${encodeURIComponent('Platinum access request')}`;
 const stateColour = stateBadgeClass;
+
+// Volumes are on when the control plane has object storage and the org is not
+// switched off. volV1Enabled is the same value under the name a control plane
+// served before `volumes`.
+const volumesOn = (me) => !!(me?.features?.volumes ?? me?.features?.volV1Enabled);
 
 function fmtBytes(n) {
   if (!n && n !== 0) return '';
@@ -2033,9 +2038,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
       ['templates', 'Templates',     'layers'],
-      // Volumes only when this org has them (me.features.volV1Enabled, the same
-      // resolution every /v1/volumes route answers 404 behind).
-      ...(me?.features?.volV1Enabled ? [['volumes', 'Volumes', 'disk']] : []),
+      // Volumes only when this org has them (me.features.volumes: object storage
+      // on the control plane, the same check every /v1/volumes route answers behind).
+      ...(volumesOn(me) ? [['volumes', 'Volumes', 'disk']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -2344,7 +2349,7 @@ function Sandboxes({ api, me, authedAt }) {
   const [secrets,  setSecrets]    = useState([]);
   const [volumes,  setVolumes]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
-  const volumesEnabled = !!me?.features?.volV1Enabled;
+  const volumesEnabled = volumesOn(me);
   const residentialProxyEnabled = !!me?.features?.residentialProxyEnabled;
 
   const [query, setQuery]     = useState('');
@@ -10112,9 +10117,9 @@ function App() {
     // a refresh on #volumes does not bounce while the features are loading.
     if (!me) {
       body = null;
-    } else if (!me.features?.volV1Enabled) {
+    } else if (!volumesOn(me)) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
-      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes are not enabled for this organization.');
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes need object storage on the control plane.');
     } else {
       body = h(VolumesTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, Drawer, Modal } });
     }

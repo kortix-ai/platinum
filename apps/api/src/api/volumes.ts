@@ -2,8 +2,8 @@
 //
 // A volume is a chain of commits in object storage. Nothing here touches file
 // bytes except by streaming them to or from the volume's gateway host; sandbox
-// mounts are host commands. Every route is behind volV1Enabled(org): off, the
-// whole surface answers 404 as if it did not exist.
+// mounts are host commands. Every route is behind volumeGate: without object
+// storage the whole surface answers 503; for an org opted out it answers 404.
 
 import { Hono } from 'hono';
 import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
@@ -17,7 +17,7 @@ import { drainBeforeRefusal } from '../drainBody';
 import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
+import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
 import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -301,12 +301,20 @@ const fileRateGate = async (c: any, next: () => Promise<void>) => {
   return next();
 };
 
+/**
+ * In front of every volume route: no object storage is 503 naming PT_S3_*, an
+ * org switched off (orgVolumesEnabled) is 404 as if the routes did not exist.
+ */
+async function volumeGate(c: any, next: () => Promise<void>) {
+  const auth = c.get('auth');
+  if (!auth) return err(c, 404, 'not_found', 'no such route');
+  if (!volumesAvailable()) return err(c, 503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
+  if (!orgVolumesEnabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
+  return next();
+}
+
 export const volumesRoute = new Hono<Env>()
-  .use('*', async (c, next) => {
-    const auth = c.get('auth');
-    if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
-    return next();
-  })
+  .use('*', volumeGate)
   // One pattern: Hono's `/:v/files/*` also matches `/:v/files`, and a second
   // `.use('/:v/files')` charged every list call twice.
   .use('/:v/files/*', fileRateGate)
@@ -1206,16 +1214,8 @@ async function enqueueTx(hostId: string, sandboxId: string, op: string, payload:
 }
 
 export const sandboxVolumesRoute = new Hono<Env>()
-  .use('/:id/volumes', async (c, next) => {
-    const auth = c.get('auth');
-    if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
-    return next();
-  })
-  .use('/:id/volumes/*', async (c, next) => {
-    const auth = c.get('auth');
-    if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
-    return next();
-  })
+  .use('/:id/volumes', volumeGate)
+  .use('/:id/volumes/*', volumeGate)
 
   .get('/:id/volumes', wrap(async (c) => {
     const sbx = await loadSandbox(c);

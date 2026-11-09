@@ -14,6 +14,9 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -104,7 +107,7 @@ const liveMounts = (sandbox: string) => pg`
   SELECT id, volume_id, mount_path, exclusive, generation, state, host_id, mounted_commit_id
     FROM volume_mounts WHERE sandbox_id = ${sandbox} AND unmounted_at IS NULL ORDER BY mount_path`;
 
-const overrides = (o: Record<string, unknown>) => setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, ...o } }, 'int-test');
+const overrides = (o: Record<string, unknown>) => setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true, ...o } }, 'int-test');
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -115,7 +118,6 @@ beforeAll(async () => {
                             vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);
-  await setConfig(K.VOLUMES_ENABLED, true, 'int-test');
   await overrides({ exclusiveMounts: true });
 });
 
@@ -123,7 +125,6 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   try {
     await resetConfig(K.ORG_OVERRIDES, 'int-test');
-    await resetConfig(K.VOLUMES_ENABLED, 'int-test');
     const sbx = (await pg`SELECT id FROM sandboxes WHERE org_id = ${ORG}`).map((r: any) => r.id);
     for (const v of vols) {
       await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
