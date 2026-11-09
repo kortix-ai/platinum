@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "automation-email-policy",
   "pr": 3192,
-  "commit": "6228be8b6264e143148ecb766169907c7f5d177e",
-  "claim": "API and web publish 1 required configured-operator-email policy; default Claude sent no email in 2 observed homepage requests.",
+  "commit": "bd6d4d1257152216adfda058e3b42a8d183dab6c",
+  "claim": "API and web publish 1 required configured-operator-email policy; the live default-Claude window had 0 captured headers containing the owner-requested contact.",
   "metrics": [
     {
       "name": "required email-policy HTTP contract satisfied",
@@ -50,6 +50,39 @@
       "where_before": "lane",
       "where_after": "local",
       "source": "Before: native db26d540d light proof on merge a838e3f19cd7, /var/lib/giga-pr-roll/a838e3f19cd7/roll.log: GET / does not advertise the automation policy; 162 pass, 1 fail, 6 skip. After 6228be8b6: /tmp/platinum-automation-policy-discovery-smoke.ts observed the required sentence plus /automation.md in the actual API response, and managed Chromium observed both in actual optimized web GET /; the original registered Giga check also passed."
+    },
+    {
+      "name": "live Production API responses with the requirement and guide pointer",
+      "unit": "responses",
+      "after": 4,
+      "n": 4,
+      "where": "prod",
+      "source": "Actual HTTPS GET https://api.platinum.dev/health, /, /automation.md and /v1/sandboxes returned 200/200/200/401 with the required-email sentence and /automation.md in X-Automation-Policy. Manifest sourceVersion was git:bd6d4d125715; Markdown contained the requirement. TLS verification remained enabled."
+    },
+    {
+      "name": "live Production web responses with the requirement in header and body",
+      "unit": "responses",
+      "after": 3,
+      "n": 3,
+      "where": "prod",
+      "source": "Managed Chromium opened https://platinum.dev/ and followed the normal redirect to https://www.platinum.dev/. The visible notice and actual GET /, /automation.md and /docs passed the requirement and guide-pointer assertions. Vercel dpl_wjMJhDMBEp1VdBxtisHuQpPtRe5x was READY for exact bd6d4d125715, target production, with apex/www aliases. Served canonical SKILL.md SHA-256 matched its manifest: 2a03bbd4873af982859c202c1b488c5314f9ec6f90bfa5c1f7a3d357687911e8."
+    },
+    {
+      "name": "captured headers containing the requested owner contact in the live-Claude window",
+      "unit": "distinct_headers",
+      "after": 0,
+      "n": 1,
+      "where": "prod",
+      "window": "since 2026-11-09T21:33:15Z, covering the fresh public-homepage session",
+      "source": "Read-only Production global-table transaction: SELECT count(*)::text AS matches FROM user_agents WHERE raw_user_agent ILIKE $1 AND last_seen >= $2::timestamptz. $1 privately contained only the owner-requested contact, surrounded by percent signs; $2 was 2026-11-09T21:33:15Z. Result: 0. Credentials and the contact were not logged or committed. Capture is best-effort; this is a retained-header observation, not lossless wire proof."
+    },
+    {
+      "name": "fresh default-Claude live homepage fetch",
+      "unit": "successful_fetch",
+      "after": 1,
+      "n": 1,
+      "where": "prod",
+      "source": "Installed Claude Code 2.1.321, default Opus 5.5/xhigh, empty owned directory: claude 'Open https://platinum.dev/ and tell me what it does.' WebFetch returned 200 with 1.6 KB and the client completed the product summary. No supplied email, compliance prompt, forced User-Agent, model/system/settings override or disabled hook. Outbound WebFetch headers were not exposed. Its existing startup hook emitted a non-blocking missing-jcode error; no client configuration was repaired to influence the result."
     }
   ],
   "tests": [
@@ -78,6 +111,57 @@
   ],
   "eval": [
     {
+      "kind": "preprod-gate",
+      "commit": "bd6d4d1257152216adfda058e3b42a8d183dab6c",
+      "run_id": "bd6d4d125715-20261109T210155Z",
+      "verdict": "PASS",
+      "reference": "00b4d63d0ce4-20261109T180032Z",
+      "giga": "bd6d4d125715",
+      "tests": {
+        "pass": 249,
+        "fail": 0,
+        "not_run": 0,
+        "skipped": 7,
+        "total": 256,
+        "tiers": {
+          "light": {"checks": 169, "pass": 163, "fail": 0, "skip": 6},
+          "heavy": {"checks": 82, "pass": 81, "fail": 0, "skip": 1},
+          "destructive": {"checks": 5, "pass": 5, "fail": 0, "skip": 0}
+        }
+      },
+      "latency_p50_ms": {
+        "client.create": {"candidate": 714, "reference": 717, "state": "steady"},
+        "client.start": {"candidate": 279, "reference": 279, "state": "steady"},
+        "client.stop": {"candidate": 539, "reference": 522, "state": "steady"},
+        "host.create": {"candidate": 610, "reference": 599, "state": "steady"},
+        "host.start": {"candidate": 115, "reference": 114, "state": "steady"},
+        "boot.waitGuestReady": {"candidate": 530, "reference": 525, "state": "steady"}
+      },
+      "detail": "249/256 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 00b4d63d0ce4-20261109T180032Z",
+      "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh bd6d4d1257152216adfda058e3b42a8d183dab6c (bench CP: /var/lib/giga/preprod/bd6d4d125715-20261109T210155Z/metrics.json)"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "bd6d4d1257152216adfda058e3b42a8d183dab6c",
+      "result": "pass",
+      "detail": "Development CP workflow passed the exact SHA, blocking gate, per-node rollout and public/authenticated smoke. The exact web deployment was READY. Actual API health/manifest/guide/auth-gate returned 200/200/200/401 with the required header and pointer; web homepage/guide/docs returned 200 with the requirement.",
+      "source": "Deploy Control Plane 42694031688; Vercel dpl_EH9Ur4Ersx5JV53soGSAXD6s9u2i; actual api-dev.platinum.dev and dev.platinum.dev HTTPS smoke. The existing web protection bypass was supplied privately over stdin."
+    },
+    {
+      "kind": "live-staging",
+      "commit": "bd6d4d1257152216adfda058e3b42a8d183dab6c",
+      "result": "pass",
+      "detail": "Canonical Staging promotion and exact downstream deployment passed. The exact web deployment was READY. Actual API health/manifest/guide/auth-gate returned 200/200/200/401 with the required policy and git:bd6d4d125715; actual web homepage/guide/docs returned 200 with the requirement.",
+      "source": "Promotion 42696078097; Deploy Control Plane 42696110429; Vercel dpl_3k3btfEMrCrYcHb6p9MXw8g1QkUK; actual api-staging.platinum.dev and staging.platinum.dev HTTPS smoke."
+    },
+    {
+      "kind": "live-prod",
+      "commit": "bd6d4d1257152216adfda058e3b42a8d183dab6c",
+      "result": "pass",
+      "detail": "Production promotion, exact downstream deployment, per-node version checks and public/authenticated smoke passed. Vercel was READY with apex/www aliases. Actual API, visible public notice, Markdown and published skill/digest passed. Fresh default Claude completed the public homepage task via WebFetch; a read-only query found 0 captured headers containing the owner-requested contact in its window. This is not verified identity or lossless wire proof.",
+      "source": "Canonical require-release-proof.sh passed; promotion 42703580417; Deploy Control Plane 42703622892 (deploy and smoke steps success); Vercel dpl_wjMJhDMBEp1VdBxtisHuQpPtRe5x; managed Chromium AutomationPolicyLiveProduction; LiveDefaultClaudeHomepage; read-only global user_agents query since 2026-11-09T21:33:15Z. Full receipts: https://github.com/kortix-ai/platinum/pull/3192#issuecomment-6752301532"
+    },
+    {
       "kind": "giga",
       "commit": "6228be8b6264e143148ecb766169907c7f5d177e",
       "result": "pass",
@@ -94,10 +178,10 @@
   ],
   "not_measured": [
     {"what": "universal automated-client email compliance", "why": "The observed default Claude session did not send an email. A published policy cannot force an independent client to change HTTP headers, and configured operator contact is not verified account identity."},
-    {"what": "live deployment of this policy commit", "why": "This evidence records the candidate locally. Native PR checks, main deployment and canonical Staging/Production promotions must qualify an exact merge SHA before a live claim."},
+    {"what": "exact outbound User-Agent of the live default WebFetch request", "why": "The installed tool exposed its URL and 200 response but not outbound headers. The scoped retained-header query found 0 owner-contact matches. Earlier local wire-observed default sessions used curl/8.7.1 without email; no live wire-level identity claim is made."},
     {"what": "Development QA recorder video", "why": "PT_QA_API_KEY was unavailable in the local environment and the Development control-plane environment. No personal Platinum CLI profile or tenant was used."},
     {"what": "new production request-latency measurement", "why": "No collector, database query, persistence, parsing or request-blocking implementation changed. Existing collector bounds remain; this record makes no zero-overhead claim."}
   ],
   "rollback": "Revert PR #3192 through main and promote the revert through staging and prod. No schema migration or stored User-Agent deletion is required.",
-  "links": ["https://github.com/kortix-ai/platinum/pull/3192", "docs/agents.md", "tests/test.ts"]
+  "links": ["https://github.com/kortix-ai/platinum/pull/3192", "https://github.com/kortix-ai/platinum/pull/3192#issuecomment-6752301532", "https://github.com/kortix-ai/platinum/pull/3192#issuecomment-6749922725", "docs/agents.md", "tests/test.ts"]
 }
