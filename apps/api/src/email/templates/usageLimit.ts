@@ -13,7 +13,10 @@
 
 export type UsageEmailProps =
   | { kind: 'limit'; pct: number; spendUsd: number; limitUsd: number; manageUrl: string; recipientEmail: string }
-  | { kind: 'alert'; spendUsd: number; alertUsd: number; manageUrl: string; recipientEmail: string };
+  | { kind: 'alert'; spendUsd: number; alertUsd: number; manageUrl: string; recipientEmail: string }
+  | { kind: 'stored'; pct: number; usedGiB: number; limitGiB: number; manageUrl: string; recipientEmail: string };
+
+type SpendProps = Exclude<UsageEmailProps, { kind: 'stored' }>;
 
 function esc(s: string): string {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -67,6 +70,7 @@ const SEV = {
 } satisfies Record<string, Sev>;
 
 function sevFor(p: UsageEmailProps): Sev {
+  if (p.kind === 'stored') return p.pct >= 90 ? SEV.red : SEV.amber;
   if (p.kind === 'alert') return SEV.info;
   if (p.pct >= 100) return SEV.block;
   if (p.pct >= 90) return SEV.red;
@@ -74,8 +78,7 @@ function sevFor(p: UsageEmailProps): Sev {
   return SEV.green;
 }
 
-export function renderUsageEmail(p: UsageEmailProps): { subject: string; html: string; text: string } {
-  const s = sevFor(p);
+function spendCopy(p: SpendProps) {
   const blocked = p.kind === 'limit' && p.pct >= 100;
 
   const subject = p.kind === 'alert'
@@ -103,6 +106,36 @@ export function renderUsageEmail(p: UsageEmailProps): { subject: string; html: s
     : (blocked
         ? `${usd(p.spendUsd)} of ${usd(p.limitUsd)} used. New sandboxes stay blocked until the limit is raised or the period resets.`
         : `${usd(p.spendUsd)} of ${usd(p.limitUsd)} used this month. At 100% new spend-increasing requests are blocked.`);
+
+  const text = p.kind === 'alert'
+    ? [`Usage alert`, ``, `Your team's usage crossed the ${usd(p.alertUsd)} alert threshold (currently ${usd(p.spendUsd)} this month). Informational only — nothing is blocked.`, ``, `Manage limits: ${p.manageUrl}`].join('\n')
+    : [heading, ``, body.replace(/<[^>]+>/g, ''), ``, `Manage limits: ${p.manageUrl}`].join('\n');
+
+  return { subject, heading, body, bigFigure, preview, text, eyebrow: p.kind === 'alert' ? 'Usage alert' : 'Usage limit', cta: 'Manage limits',
+    why: `because you're a member of this organization. Manage thresholds anytime under Billing &rarr; Limits.` };
+}
+
+const gib = (n: number) => `${Math.round(n).toLocaleString('en-US')} GiB`;
+
+// What the budget refuses is vol/service.ts assertStoredBudget: writes and
+// uploads, org-wide. A save from a mounted volume is never refused.
+function storedCopy(p: Extract<UsageEmailProps, { kind: 'stored' }>) {
+  const subject = `You've used ${p.pct}% of your volume storage budget`;
+  const heading = `You've used ${p.pct}% of your volume storage`;
+  const used = `<span style="color:${C.text};">${gib(p.usedGiB)}</span>`;
+  const limit = `<span style="color:${C.text};">${gib(p.limitGiB)}</span>`;
+  const body = `Your organization stores ${used} of its ${limit} volume storage budget (${p.pct}%). `
+    + `At 100%, file writes and uploads through the API are refused for the whole organization. Saves from mounted volumes keep working. `
+    + `To stay under it, delete volumes or tags you no longer need, or contact us to raise the budget.`;
+  const preview = `${gib(p.usedGiB)} of ${gib(p.limitGiB)} used. At 100%, file writes and uploads are refused.`;
+  const text = [heading, ``, body.replace(/<[^>]+>/g, ''), ``, `Dashboard: ${p.manageUrl}`].join('\n');
+  return { subject, heading, body, bigFigure: `${p.pct}%`, preview, text, eyebrow: 'Volume storage', cta: 'Open dashboard',
+    why: `because you're an owner or admin of this organization.` };
+}
+
+export function renderUsageEmail(p: UsageEmailProps): { subject: string; html: string; text: string } {
+  const s = sevFor(p);
+  const { subject, heading, body, bigFigure, preview, text, eyebrow, cta, why } = p.kind === 'stored' ? storedCopy(p) : spendCopy(p);
 
   const url = esc(p.manageUrl);
   const to = esc(p.recipientEmail);
@@ -163,13 +196,13 @@ ${preheader(preview)}
       </td></tr>
       <!-- body -->
       <tr><td class="pt-pad" style="padding:30px 28px 8px;">
-        <div style="font-family:${MONO};font-size:10px;letter-spacing:0.18em;text-transform:uppercase;color:${C.faint};margin:0 0 8px;">${p.kind === 'alert' ? 'Usage alert' : 'Usage limit'}</div>
+        <div style="font-family:${MONO};font-size:10px;letter-spacing:0.18em;text-transform:uppercase;color:${C.faint};margin:0 0 8px;">${eyebrow}</div>
         <h1 class="pt-title" style="font-family:${MONO};font-size:22px;line-height:1.3;font-weight:500;color:${C.metalA};margin:0 0 18px;">${esc(heading)}</h1>
         <p style="font-family:${MONO};font-size:14px;line-height:1.6;color:${C.dim};margin:0 0 24px;">${body}</p>
         <!-- CTA -->
         <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;">
           <tr><td bgcolor="${C.metalA}" style="background:${C.metalA};background-color:${C.metalA};border-radius:0;">
-            <a href="${url}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${MONO};font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#0a0a0c;text-decoration:none;">Manage limits</a>
+            <a href="${url}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${MONO};font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#0a0a0c;text-decoration:none;">${cta}</a>
           </td></tr>
         </table>
         <p style="font-family:${MONO};font-size:12px;line-height:1.6;color:${C.faint};margin:0 0 4px;">Or paste this link into your browser:</p>
@@ -178,7 +211,7 @@ ${preheader(preview)}
       <!-- footer -->
       <tr><td class="pt-pad" style="padding:24px 28px;border-top:1px solid ${C.hair};">
         <p style="font-family:${MONO};font-size:11px;line-height:1.6;color:${C.faint};margin:0;">
-          This alert was sent to ${to} because you're a member of this organization. Manage thresholds anytime under Billing &rarr; Limits.
+          This alert was sent to ${to} ${why}
         </p>
       </td></tr>
     </table>
@@ -187,10 +220,6 @@ ${preheader(preview)}
 </table>
 </body>
 </html>`;
-
-  const text = p.kind === 'alert'
-    ? [`Usage alert`, ``, `Your team's usage crossed the ${usd(p.alertUsd)} alert threshold (currently ${usd(p.spendUsd)} this month). Informational only — nothing is blocked.`, ``, `Manage limits: ${p.manageUrl}`].join('\n')
-    : [heading, ``, body.replace(/<[^>]+>/g, ''), ``, `Manage limits: ${p.manageUrl}`].join('\n');
 
   return { subject, html, text };
 }

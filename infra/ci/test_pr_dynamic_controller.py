@@ -124,14 +124,94 @@ class Handle(unittest.TestCase):
         self.assertEqual((g.posted, b.submitted), ([], []))
 
 
+GOOD = {"sha": SHA, "state": "success", "description": "gate PASS", "report_url": "https://claude.ai/artifact/x", "at": "2026-11-08T17:59:00Z"}
+
+
+class DecideGate(unittest.TestCase):
+    def test_no_status_submits(self):
+        self.assertEqual(pdc.decide_gate(None, None, SHA, NOW)[:2], ("submit", "pending"))
+
+    def test_posts_only_a_result_for_this_exact_commit(self):
+        self.assertEqual(pdc.decide_gate("pending", GOOD, SHA, NOW)[:2], ("post", "success"))
+        other = dict(GOOD, sha="f" * 40)
+        self.assertEqual(pdc.decide_gate("pending", other, SHA, NOW)[0], "wait")
+        self.assertEqual(pdc.decide_gate("pending", dict(GOOD, sha=None), SHA, NOW)[0], "wait")
+
+    def test_target_url_only_https(self):
+        self.assertEqual(pdc.decide_gate("pending", GOOD, SHA, NOW)[3], "https://claude.ai/artifact/x")
+        self.assertIsNone(pdc.decide_gate("pending", dict(GOOD, report_url="javascript:alert(1)"), SHA, NOW)[3])
+
+    def test_infra_error_is_never_a_final_status(self):
+        young = {"sha": SHA, "state": "error", "description": "lane down", "at": "2026-11-08T17:55:00Z"}
+        old = dict(young, at="2026-11-08T17:00:00Z")
+        self.assertEqual(pdc.decide_gate("pending", young, SHA, NOW)[0], "wait")
+        self.assertEqual(pdc.decide_gate("pending", old, SHA, NOW)[:2], ("resubmit", "pending"))
+
+    def test_settled_is_left_alone(self):
+        for s in ("success", "failure"):
+            self.assertEqual(pdc.decide_gate(s, GOOD, SHA, NOW)[0], "settled")
+
+
+class FakeGateGitHub(FakeGitHub):
+    def __init__(self, state, head=SHA):
+        super().__init__(state)
+        self.head, self.contexts, self.deployed = head, [], True
+
+    def branch_head(self, branch):
+        return self.head
+
+    def deploy_ok(self, sha, branch):
+        return self.deployed
+
+    def dynamic_state(self, sha, context=None):
+        return self.state
+
+    def post(self, sha, state, desc, target=None, context=None):
+        self.posted.append((sha, state, desc, target)); self.contexts.append(context)
+        return True
+
+
+class FakeGateBench(FakeBench):
+    def gate_status(self, sha):
+        return self.status_v
+
+    def gate_submit(self, sha):
+        self.submitted.append(sha)
+
+
+class ReleaseGatePass(unittest.TestCase):
+    def test_new_staging_head_is_submitted_under_preprod_gate(self):
+        g, b = FakeGateGitHub(None), FakeGateBench(None)
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual((b.submitted, g.contexts), ([SHA], ["preprod-gate"]))
+        self.assertEqual(g.posted[0][1], "pending")
+
+    def test_verdict_is_posted_with_its_report(self):
+        g, b = FakeGateGitHub("pending"), FakeGateBench(GOOD)
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual(g.posted, [(SHA, "success", "gate PASS", "https://claude.ai/artifact/x")])
+
+    def test_undeployed_staging_head_is_not_submitted(self):
+        g, b = FakeGateGitHub(None), FakeGateBench(None)
+        g.deployed = False
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual((g.posted, b.submitted), ([], []))
+
+    def test_malformed_head_does_nothing(self):
+        g, b = FakeGateGitHub(None, head="main; rm -rf /"), FakeGateBench(None)
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual((g.posted, b.submitted), ([], []))
+
+
 class Off(unittest.TestCase):
-    def test_off_unless_the_variable_says_on(self):
-        old = os.environ.pop("PR_DYNAMIC_CONTROLLER", None)
+    def test_off_unless_a_variable_says_on(self):
+        saved = {k: os.environ.pop(k, None) for k in ("PR_DYNAMIC_CONTROLLER", "RELEASE_GATE_CONTROLLER")}
         try:
             self.assertEqual(pdc.main(), 0)  # returns before reading any credential
         finally:
-            if old is not None:
-                os.environ["PR_DYNAMIC_CONTROLLER"] = old
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

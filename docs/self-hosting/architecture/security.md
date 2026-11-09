@@ -32,8 +32,6 @@ The boundaries that must hold:
 - **Resource limits.** Each VM runs in its own systemd scope under `pt-vms.slice`, with memory, CPU and task limits. The slice caps all VMs together at 90% of host memory.
 - **No TCP control path.** The in-VM agent listens only on vsock port `18047`.
 
-> **Warning:** With `PT_FLEET_PROFILE=0`, or with `PT_CH_UID` and `PT_CH_PRIVDROP` unset, Cloud Hypervisor runs as root with every capability. A guest that escapes the VMM then holds the host.
-
 If a host cannot apply per-VM cgroup limits, it starts VMs without them and logs itself as degraded.
 
 `PT_CH_UID_PER_VM=1` goes further and gives each VM launch a uid of its own, so one escaped VMM cannot open another sandbox's files.
@@ -76,8 +74,6 @@ An organization secret is never placed inside the sandbox. There is no environme
 - **At rest.** Values are encrypted with AES-256-GCM under a keyring (`PT_SECRETS_ACTIVE_KID`, `PT_SECRETS_KEY_<KID>`). Changing a secret's allowlist or headers re-seals it.
 - **To the host.** Each delivery is sealed to one host's X25519 key with HKDF-SHA256 and AES-256-GCM (`apps/api/src/orgSecrets/seal.ts`).
 - **On the host.** Values live in locked memory excluded from core dumps (`hosts/host-agent/cmd/host-agent/secretmem_linux.go`).
-
-> **Warning:** Code in the sandbox can use a bound secret but cannot read it. Anyone who controls an allowlisted hostname can still capture it. Plain environment variables are written to `/etc/pt-env` and are readable inside the sandbox, so never put credentials there.
 
 ## Sign what crosses a boundary
 

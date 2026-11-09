@@ -19,8 +19,6 @@ Back up the database and `.env` together, and the object storage bucket with you
 
 With the bundled store, all stored sandbox data lives on the control plane machine. Replicate `s3data` off the machine, or use an external bucket.
 
-> **Warning:** A database dump restored without its original `.env` holds values you cannot decrypt. Keep each dump with the `.env` it came from, encrypted and off the machine.
-
 ## Dump the database
 
 ```bash
