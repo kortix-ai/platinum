@@ -1325,36 +1325,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ramRatio = Number(cap.ram_total_mb ?? 0) > 0
         ? Number(cap.ram_sellable_mb) / Number(cap.ram_total_mb)
         : cfgNumber(K.RAM_ALLOC_RATIO);
-      const [dem] = (await read.execute(sql`
-        SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
-               COUNT(*)::int AS n
-          FROM ${sandboxes}
-         WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
-      `)) as any[];
-      const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
-      const capRamMb = Number(cap.ram_total_mb ?? 0);
-      // What one vCPU can actually be paired with, after the placement reserve.
-      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
-      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
-      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
-      // claim) rather than dividing by zero and inventing a number.
-      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
-        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
-      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
-      const capacityShape = {
-        demand_mb_per_vcpu: demandMbPerVcpu,
-        demand_sample_n: Number(dem?.n ?? 0),
-        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
-        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
-        ram_alloc_ratio: ramRatio,
-        binding_resource: bindingResource,
-        sellable_cpu_frac: sellableCpuFrac,
-        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
-        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
-        // The burn attributable to CPU we can never sell at this workload mix.
-        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
-        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
-      };
       // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
       // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
       // internal (bauth_organization.metadata.internal) plus the warm pool are
@@ -1407,6 +1377,39 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
       const u = sumUse(usageRows.filter((r) => !internalIds.has(r.org_id)));    // external → revenue
       const uin = sumUse(usageRows.filter((r) => internalIds.has(r.org_id)));  // internal → spend
+      // DEMAND SHAPE from the compute that RAN in the window (the rollup rows above,
+      // every org): Σ RAM GiB-seconds × 1024 / Σ vCPU-seconds. Weighted by runtime,
+      // which is what hosts must supply: a sandbox that lived a minute no longer
+      // counts as much as one that ran all week. It replaced an AVG(ram_mb / cpu)
+      // over every sandbox CREATED in the window, a heap fetch per row: 3.2 s for
+      // 24 h and past the 30 s statement timeout for 7 days on prod (2026-11-09),
+      // so the 7-day page never answered.
+      const ran = sumUse(usageRows);
+      const demandMbPerVcpu = ran.cpu_s > 0 ? (ran.ram_gib_s * 1024) / ran.cpu_s : 0;
+      const capRamMb = Number(cap.ram_total_mb ?? 0);
+      // What one vCPU can actually be paired with, after the placement reserve.
+      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
+      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
+      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
+      // claim) rather than dividing by zero and inventing a number.
+      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
+        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
+      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
+      const capacityShape = {
+        demand_mb_per_vcpu: demandMbPerVcpu,
+        // vCPU-hours of compute the ratio is weighted by (0 = no sample, no claim).
+        demand_sample_n: Math.round(ran.cpu_s / 3600),
+        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
+        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
+        ram_alloc_ratio: ramRatio,
+        binding_resource: bindingResource,
+        sellable_cpu_frac: sellableCpuFrac,
+        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
+        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
+        // The burn attributable to CPU we can never sell at this workload mix.
+        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
+        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
+      };
       const useOf = (r: any) => ({
         cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
         requests: Number(r.requests ?? 0),
