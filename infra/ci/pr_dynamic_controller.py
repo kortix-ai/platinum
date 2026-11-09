@@ -17,6 +17,11 @@ Per eligible PR (feature + ready-for-test, same repository, not a draft), on the
     success|failure|error         settled: leave it
 Off unless PR_DYNAMIC_CONTROLLER is "on" (repo variable), so nothing double-runs a head before the worker
 replaces the Mac runner.
+
+The same controller drives the bench's RELEASE gate on staging's head (RELEASE_GATE_CONTROLLER = "on"): bench
+verbs gate-submit <sha40> / gate-status <sha40>, status context `preprod-gate`, the prod-promotion authority
+(infra/scripts/require-release-proof.sh). It posts a verdict only when the result names that exact commit, and
+an infra error is re-submitted, never posted as a final `error`.
 """
 import datetime as dt
 import json
@@ -103,15 +108,25 @@ class GitHub:
             out += prs
         return out
 
-    def dynamic_state(self, sha):
+    def dynamic_state(self, sha, context=CONTEXT):
         st, s = self.call("GET", f"/repos/{self.repo}/commits/{sha}/status")
         if st != 200:
             raise RuntimeError(f"cannot read statuses of {sha[:12]} (HTTP {st})")
-        mine = [x for x in s.get("statuses", []) if x.get("context") == CONTEXT]
+        mine = [x for x in s.get("statuses", []) if x.get("context") == context]
         return mine[0]["state"] if mine else None  # newest first
 
-    def post(self, sha, state, description, target=None):
-        body = {"state": state, "context": CONTEXT, "description": description[:139]}
+    def deploy_ok(self, sha, branch):
+        """The newest deploy-cp run of `sha` on `branch` succeeded: the gate needs that commit deployed there."""
+        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/deploy-cp.yml/runs?head_sha={sha}&branch={branch}&per_page=5")
+        r = (runs or {}).get("workflow_runs") or [] if st == 200 else []
+        return bool(r) and r[0].get("status") == "completed" and r[0].get("conclusion") == "success"
+
+    def branch_head(self, branch):
+        st, ref = self.call("GET", f"/repos/{self.repo}/git/ref/heads/{branch}")
+        return ref["object"]["sha"] if st == 200 and ref else None
+
+    def post(self, sha, state, description, target=None, context=CONTEXT):
+        body = {"state": state, "context": context, "description": description[:139]}
         if target:
             body["target_url"] = target
         st, _ = self.call("POST", f"/repos/{self.repo}/statuses/{sha}", body)
@@ -157,6 +172,12 @@ class Bench:
     def status(self, sha):
         return self.run("status", sha)
 
+    def gate_submit(self, sha):
+        return self.run("gate-submit", sha)
+
+    def gate_status(self, sha):
+        return self.run("gate-status", sha)
+
     def close(self):
         for f in (self.key, self.kh):
             try:
@@ -166,6 +187,50 @@ class Bench:
         os.rmdir(self.dir)
 
 
+# ------------------------------------------------------------------ the release gate (staging's head)
+GATE_CONTEXT = "preprod-gate"  # the prod-promotion authority: infra/scripts/require-release-proof.sh
+GATE_BRANCH = "staging"
+
+
+def decide_gate(current, result, sha, now):
+    """The release gate's decision for staging's head `sha`. Stricter than decide(): a result is posted only when
+    it names this exact commit, and an infra error never becomes a final `error` (it would block promotion)."""
+    if result is not None and result.get("state") in FINAL and result.get("sha") != sha:
+        return ("wait", None, None, None)  # a result for another commit is never posted on this one
+    action, state, desc = decide(current, result, now)
+    if action == "post" and result.get("state") == "error":  # decide() maps error to resubmit; belt and braces
+        return ("wait", None, None, None)
+    target = None
+    if action == "post":
+        url = result.get("report_url") or ""
+        target = url if url.startswith("https://") else None
+        if action == "post" and state == "success" and not (desc or "").strip():
+            desc = "pre-prod gate passed"
+    if action == "submit":
+        desc = "queued on the bench release gate"
+    return (action, state, desc, target)
+
+
+def release_gate_pass(gh, bench, now, log=print):
+    sha = gh.branch_head(GATE_BRANCH)
+    if not sha or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        return log(f"release gate: no usable {GATE_BRANCH} head")
+    current = gh.dynamic_state(sha, GATE_CONTEXT)
+    if current is None and not gh.deploy_ok(sha, GATE_BRANCH):
+        # The gate runs against the deployed staging lane: a head whose staging deploy is not green (still running,
+        # or red like 9c4748aea, which predates the #3123 test fix) would sit "pending" for ever. Wait for it.
+        return log(f"release gate {sha[:12]}: staging deploy not green yet, not submitted")
+    result = bench.gate_status(sha) if current == "pending" else None
+    action, state, desc, target = decide_gate(current, result, sha, now)
+    if action in ("submit", "resubmit"):
+        bench.gate_submit(sha)
+        gh.post(sha, "pending", desc, context=GATE_CONTEXT)
+        log(f"release gate {sha[:12]}: {action} -> pending")
+    elif action == "post":
+        gh.post(sha, state, desc, target=target, context=GATE_CONTEXT)
+        log(f"release gate {sha[:12]}: {state} posted ({desc})")
+    else:
+        log(f"release gate {sha[:12]}: {action} (status {current}, bench {(result or {}).get('state')})")
 # ------------------------------------------------------------------ the PR report's lane panel
 def post_report(pr_number, result, log=print, script="evidence/pr_report.py"):
     """Refresh the PR's report comment with this head's lane result (evidence/pr_report.py --pr-dynamic): its
@@ -209,20 +274,33 @@ def handle(pr, gh, bench, now, log=print, report=post_report):
 
 
 def main():
-    if os.environ.get("PR_DYNAMIC_CONTROLLER") != "on":
-        print("pr-dynamic controller is off (repo variable PR_DYNAMIC_CONTROLLER != 'on')")
+    prs_on = os.environ.get("PR_DYNAMIC_CONTROLLER") == "on"
+    gate_on = os.environ.get("RELEASE_GATE_CONTROLLER") == "on"
+    if not prs_on and not gate_on:
+        print("pr-dynamic and release-gate controllers are off (repo variables PR_DYNAMIC_CONTROLLER, RELEASE_GATE_CONTROLLER)")
         return 0
     repo = os.environ["GITHUB_REPOSITORY"]
     gh = GitHub(repo, os.environ["GITHUB_TOKEN"])
+    bad = 0
+    if gate_on:
+        bench = Bench(os.environ["PR_BENCH_SSH_HOST"], os.environ["PR_DYNAMIC_SSH_KEY"], os.environ["PR_BENCH_KNOWN_HOSTS"])
+        try:
+            release_gate_pass(gh, bench, dt.datetime.now(dt.timezone.utc))
+        except Exception as e:
+            bad += 1
+            print(f"release gate: {type(e).__name__}: {e}")
+        finally:
+            bench.close()
+    if not prs_on:
+        return 1 if bad else 0
     # Every run sweeps every eligible PR, not only the one whose event fired it: a result the bench finished
     # just after a scheduled pass otherwise waited for the next one (GitHub starts those 5-10 min late),
     # 2026-11-09 #3084: done on the bench 01:07, still pending at 01:17 while event runs handled other PRs.
     prs = [p for p in gh.open_prs() if eligible(p, repo)]
     if not prs:
         print("no eligible feature PR")
-        return 0
+        return 1 if bad else 0
     bench = Bench(os.environ["PR_BENCH_SSH_HOST"], os.environ["PR_DYNAMIC_SSH_KEY"], os.environ["PR_BENCH_KNOWN_HOSTS"])
-    bad = 0
     try:
         now = dt.datetime.now(dt.timezone.utc)
         for pr in prs:

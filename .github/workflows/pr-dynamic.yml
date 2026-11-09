@@ -29,14 +29,14 @@ concurrency:
 jobs:
   # Not named `gate`: tests.yml's `gate` is the main ruleset's required check.
   controller:
-    if: vars.PR_DYNAMIC_CONTROLLER == 'on'
+    if: vars.PR_DYNAMIC_CONTROLLER == 'on' || vars.RELEASE_GATE_CONTROLLER == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write # the PR report comment (evidence/pr_report.py)
       issues: write        # the report comment is an issue comment
-      statuses: write # Benchmaxxer / dynamic on the PR head
+      statuses: write # Benchmaxxer / dynamic on a PR head; preprod-gate on staging's head
       actions: write  # rerun that head's gate job once the verdict is posted
     steps:
       - name: Check out the trusted controller only
@@ -52,6 +52,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_DYNAMIC_CONTROLLER: ${{ vars.PR_DYNAMIC_CONTROLLER }}
+          RELEASE_GATE_CONTROLLER: ${{ vars.RELEASE_GATE_CONTROLLER }}
           PR_DYNAMIC_SSH_KEY: ${{ secrets.PR_DYNAMIC_SSH_KEY }}
           PR_BENCH_SSH_HOST: ${{ vars.PR_BENCH_SSH_HOST }}
           PR_BENCH_KNOWN_HOSTS: ${{ vars.PR_BENCH_KNOWN_HOSTS }}
