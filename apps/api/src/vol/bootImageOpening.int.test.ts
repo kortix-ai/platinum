@@ -11,7 +11,7 @@ import * as mounts from './mounts';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 import { sandboxesRoute } from '../api/sandboxes';
 import { sandboxVolumesRoute } from '../api/volumes';
-import { K, setConfig } from '../config';
+import { objectStorageForFile } from '../test/objectStorage';
 import * as billing from '../billingGate';
 import { roundTrips } from '../test/roundTrips';
 
@@ -19,8 +19,7 @@ const pg = intPg();
 const FP = 'b'.repeat(64), sha = 'c'.repeat(64);
 let org = '', other = '', host = '', tpl = '';
 const ids: string[] = [], vols: string[] = [];
-const flags = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let savedFlags: Array<{ key: string; value: unknown }> = [];
+objectStorageForFile();
 let beforeRoute: (id: string) => Promise<void> = async () => {};
 let stale = false;
 let clock = 0;
@@ -87,8 +86,6 @@ const derivations = async (v: string) => pg`SELECT payload FROM host_commands WH
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  savedFlags = await pg`SELECT key, value FROM app_config WHERE key IN ${pg([...flags])}` as any;
-  for (const key of flags) await setConfig(key, true, 'bootImageOpening.int');
   org = await makeOrg(pg); other = await makeOrg(pg); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
@@ -117,11 +114,6 @@ afterAll(async () => {
   }
   await pg`DELETE FROM templates WHERE id = ${tpl}`; await pg`DELETE FROM hosts WHERE id = ${host}`;
   await cleanupOrg(pg, org); await cleanupOrg(pg, other);
-  for (const key of flags) {
-    const before = savedFlags.find(f => f.key === key);
-    if (before) await setConfig(key, before.value, 'bootImageOpening.int restore');
-    else { await setConfig(key, false, 'bootImageOpening.int restore'); await pg`DELETE FROM app_config WHERE key = ${key}`; }
-  }
   await pg.end();
 });
 
