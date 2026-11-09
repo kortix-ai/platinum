@@ -431,6 +431,21 @@ class PrDynamicTests(unittest.TestCase):
         self.assertIn("repeat_env_start", md)
         self.assertIn("bar [970.6, 970.6, 946.7, 320.9]", md)
 
+    def test_before_after_flags_only_a_clearly_worse_time_and_never_blocks(self):
+        row = {"status": "pass", "timings": {"keyed_create": [970.6], "repeat_env_start": [420.0], "tiny": [30.0]},
+               "metrics": {}, "before": {"status": "pass", "timings": {"keyed_create": [900.0], "repeat_env_start": [200.0], "tiny": [10.0]}}}
+        d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 155/155", "at": "t", "baseline": "f8d2ffbe378f-x",
+             "checks": {"lifecycle.large_env_repeat_values": row}}
+        md = self.render(("success", "✅ PASS · light 155/155"), d)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])   # a worse number is not a failure
+        self.assertIn("**Before → after on the lane**", md)
+        self.assertIn("never a blocker", md)
+        self.assertIn("| `large_env_repeat_values` | repeat_env_start | 200 ms | 420 ms | 🔴 +220 ms (+110%) |", md)
+        self.assertIn("| `large_env_repeat_values` | keyed_create | 900 ms | 970.6 ms | +71 ms (+8%) |", md)   # within the noise band
+        self.assertIn("| `large_env_repeat_values` | tiny | 10 ms | 30 ms | +20 ms (+200%) |", md)       # under 50 ms: not flagged
+        self.assertIn("bars after, line before", md)
+        self.assertIn('"before"', pr_report.pr_dynamic_embed(d))   # a later CI post keeps the before
+
     def test_a_feature_merged_before_pr_runs_is_not_outstanding(self):
         merged = dict(PR, merged_at="2026-11-08T11:00:00Z")
         md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g")
