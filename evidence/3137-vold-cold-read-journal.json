@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vold-cold-read-journal",
+  "pr": 3137,
+  "commit": "06f0977ba47887170b6a6df63d5e5ed590bd7ff4",
+  "claim": "Operators get one cold_read journal line about 155 s after a fresh mount's first guest read: 3 of 3 rig mounts wrote it, 0 of 1 before the change.",
+  "metrics": [
+    {
+      "name": "cold_read journal lines written for a fresh mount read by its guest",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "journalctl -u platinum-host-agent | grep cold_read on the rig host allen-metal: giga runs 20261109T050353-19d849 and 20261109T051723-af3402 and one manual run on 06f0977ba478 (1 line per mount); giga run 20261109T051133-1b3e56 on fbe15c20eb2c (0 lines)"
+    },
+    {
+      "name": "delay from the first guest read to the line, slowest of 2 runs",
+      "unit": "ms",
+      "after": 156819,
+      "n": 2,
+      "where": "local",
+      "source": "cold_read_line_after_first_read timing of giga runs 20261109T050353-19d849 (155144 ms) and 20261109T051723-af3402 (156819 ms) against the rig host allen-metal"
+    },
+    {
+      "name": "guest reads that waited, 24 MiB cold file",
+      "unit": "reads",
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "reads= field of the cold_read line of mount vm_01M6ZBX69FHK1798SYFFW4T3MQ, giga run 20261109T051723-af3402, journalctl on the rig host allen-metal"
+    },
+    {
+      "name": "total guest wait on those reads",
+      "unit": "ms",
+      "after": 2558,
+      "n": 1,
+      "where": "local",
+      "source": "wait_ms= field of the cold_read line of mount vm_01M6ZBX69FHK1798SYFFW4T3MQ, giga run 20261109T051723-af3402, journalctl on the rig host allen-metal"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_vold_cold_read.py::volume.cold_read_journal_line",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig3192 --check volume.cold_read_journal_line",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With host-agent built from the base commit fbe15c20eb2c on allen-metal, run 20261109T051133-1b3e56: FAIL, the cold_read journal line not reached in 210s (last=None); the box ran on that host and the journal held 0 cold_read lines."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/coldread_test.go::TestColdReadWindow",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestColdReadWindow ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the m.coldEnd call removed from readBaseOf, on allen-metal: FAIL, coldread_test.go:36: reads=0 l2=0 s3=0, want 2, 1, 1."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/coldread_test.go::TestColdReadLine",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestColdReadLine ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "06f0977ba47887170b6a6df63d5e5ed590bd7ff4",
+      "result": "pass",
+      "detail": "The check passed in 197.4 s and 245.0 s against this build on allen-metal behind the rig control plane; a third mount, its volume written through the same host's gateway, wrote the line too, with reads=3 s3=3.",
+      "source": "giga runs 20261109T050353-19d849 and 20261109T051723-af3402 on the local rig; base-commit control run 20261109T051133-1b3e56 failed"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Pre-prod gate run on this head",
+      "why": "The gate was not run for this PR; the eval above is from the rig on the same commit."
+    },
+    {
+      "what": "The registered check on the load lane",
+      "why": "Only the lane runner posts that verdict; every run recorded here used the rig, with one host running this build."
+    },
+    {
+      "what": "The l2= field on a real mount",
+      "why": "All 3 rig mounts read from S3 (l2=0), so only the unit test TestColdReadWindow exercised a block served by the L2."
+    },
+    {
+      "what": "A root=true line on a real root volume",
+      "why": "All 3 observed lines were for data volumes, root=false."
+    },
+    {
+      "what": "No line for a mount recovered by a new daemon",
+      "why": "No rig run restarted the daemon while a mount was open."
+    },
+    {
+      "what": "Cold read waits on production volumes",
+      "why": "The PR is not deployed; the 3 samples are 24 MiB files on one rig host."
+    }
+  ],
+  "rollback": "Revert the PR: the journal line goes with it. No schema, flag or stored data changes; only vold's log output and the L2 read return value change.",
+  "links": [
+    "hosts/host-agent/internal/vold/coldread.go",
+    "verify/giga/checks_vold_cold_read.py"
+  ]
+}
