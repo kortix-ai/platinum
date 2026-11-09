@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -2901,16 +2901,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // billing.mode moves several rows at once; the audit row records all of it.
       const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
       const { old, value } = change ?? await setConfig(key, body.value, by);
+      // A secret's old and new values are never echoed or audited: only whether each is set.
+      const secret = isSecretKey(key);
+      const shownOld = redactConfigValue(key, old);
+      const shownNew = redactConfigValue(key, value);
       await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.set', resourceType: 'config', resourceId: key,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: {
-          old, new: value, actor_role: auth?.role ?? 'unknown',
+          old: shownOld.value, new: shownNew.value,
+          ...(secret ? { secret: true, old_set: shownOld.set, new_set: shownNew.set } : {}),
+          actor_role: auth?.role ?? 'unknown',
           ...(change ? { write_mode: change.writeMode, projected: change.projected, topups_suspended: change.topupsSuspended } : {}),
         },
       }, { sync: true });
-      return c.json({ ok: true, key, old, value, ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
+      return c.json({ ok: true, key, old: shownOld.value, value: shownNew.value,
+        ...(secret ? { secret: true, old_set: shownOld.set, set: shownNew.set } : {}), ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid value' }, 400);
     }

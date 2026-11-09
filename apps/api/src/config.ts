@@ -49,6 +49,13 @@ interface CfgDef {
    */
   validate?: (v: unknown) => string | null;
   /**
+   * Holds a credential (private key, client secret, webhook secret). The value
+   * and the default are WRITE-ONLY through every operator read path: the admin
+   * listing and the write responses/audit rows carry `set: boolean` instead
+   * (see redactSecret). Reading the value inside the control plane is unchanged.
+   */
+  secret?: boolean;
+  /**
    * Owned by code, never by an operator. The row exists because SQL (fence and
    * volume-billing triggers) or an older build in a blue-green overlap reads it,
    * so it keeps its key, its validator and its cache entry. It is absent from the
@@ -1091,10 +1098,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Empty = the App connect flow is disabled; PAT connections still work.
   'github.app_id':          { type: 'string', default: process.env.GITHUB_APP_ID ?? '',          category: 'github', description: 'GitHub App id (or client id) — iss claim for installation-token JWTs.' },
   'github.app_slug':        { type: 'string', default: process.env.GITHUB_APP_SLUG ?? '',        category: 'github', description: 'GitHub App slug → the install URL github.com/apps/<slug>/installations/new.' },
-  'github.app_private_key': { type: 'string', default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
+  'github.app_private_key': { type: 'string', secret: true, default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
   'github.app_client_id':     { type: 'string', default: process.env.GITHUB_APP_CLIENT_ID ?? '',     category: 'github', description: 'GitHub App OAuth client id (verify installer via code→user token).' },
-  'github.app_client_secret': { type: 'string', default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
-  'github.webhook_secret':  { type: 'string', default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
+  'github.app_client_secret': { type: 'string', secret: true, default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
+  'github.webhook_secret':  { type: 'string', secret: true, default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -2567,18 +2574,38 @@ export function orgMaxApps(orgId: string): number {
 export function effectiveConfig() {
   return Object.entries(REGISTRY).filter(([, def]) => !def.internal).map(([key, def]) => {
     const derived = key === K.BILLING_MODE;
+    const effective = derived ? billingMode() : cache.has(key) ? cache.get(key) : def.default;
+    // A secret's value and default never leave the server: only whether each is set.
+    const secret: { secret?: true; set?: boolean; default_set?: boolean } = def.secret
+      ? { secret: true, set: isSecretSet(effective), default_set: isSecretSet(def.default) } : {};
     return {
       key,
       category: def.category,
       type: def.type,
       description: def.description,
-      default: def.default,
-      value: derived ? billingMode() : cache.has(key) ? cache.get(key) : def.default,
+      default: def.secret ? null : def.default,
+      value: def.secret ? null : effective,
       source: derived ? 'derived' : cache.has(key) ? 'db' : 'default',
       ...(def.min !== undefined ? { min: def.min } : {}),
       ...(def.max !== undefined ? { max: def.max } : {}),
+      ...secret,
     };
   });
+}
+
+const isSecretSet = (v: unknown): boolean => typeof v === 'string' ? v.length > 0 : v != null;
+
+/** Is this registry key a credential whose value must never leave the server? */
+export function isSecretKey(key: string): boolean {
+  return !!REGISTRY[key]?.secret;
+}
+
+/**
+ * The shape an operator-facing response or audit row may carry for a key's
+ * value: the value itself, or for a secret key `{ value: null, set }`.
+ */
+export function redactConfigValue(key: string, v: unknown): { value: unknown; set?: boolean } {
+  return isSecretKey(key) ? { value: null, set: isSecretSet(v) } : { value: v };
 }
 
 /** May an operator write this key through the admin API? */
