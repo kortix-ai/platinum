@@ -29,7 +29,7 @@ PR_DYNAMIC_EMBED = re.compile(r"<!-- pr-dynamic:(\{.*?\}) -->", re.S)
 def pr_dynamic_embed(d):
     """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
     keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
-            "baseline": d.get("baseline"), "lifecycle": d.get("lifecycle"),
+            "baseline": d.get("baseline"), "lifecycle": d.get("lifecycle"), "suite": d.get("suite"), "full": d.get("full"),
             "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms", "before")} for c, r in (d.get("checks") or {}).items()}}
     return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
 
@@ -648,6 +648,26 @@ def lifecycle_chart(lc):
                  colors="#e76f51, #af8de8")
 
 
+def full_suite_row(pr_dyn):
+    """The heavy and destructive tiers of this PR's lane run (owner 2026-11-09: every runtime PR runs the whole
+    suite before merge), as the runner judged them: only a check that passes on the reference run fails it."""
+    if not isinstance(pr_dyn, dict) or not pr_dyn.get("suite"):
+        return ""
+    if pr_dyn["suite"] == "light":
+        return "| Heavy + destructive on this PR | — light suite only: no runtime code changed |"
+    f = pr_dyn.get("full")
+    if not isinstance(f, dict):
+        return "| Heavy + destructive on this PR | ⏳ not finished, or the light suite failed first |"
+    ran = (f.get("total") or 0) - (f.get("skip") or 0)
+    new = [str(c) for c in f.get("new") or []]
+    known = len(f.get("known") or [])
+    tail = f" · {known} also failing on the reference (not this PR's)" if known else ""
+    if new:
+        names = ", ".join(f"`{_cell(c.rsplit('.', 1)[-1], 40)}`" for c in new[:6])
+        return f"| Heavy + destructive on this PR | ❌ {len(new)} failing that pass on the reference: {names}{tail} |"
+    return f"| Heavy + destructive on this PR | ✅ {f.get('pass', 0)}/{ran} pass{tail} |"
+
+
 def dynamic_chart(docs, gates):
     """The panel image of this PR's dynamic tests as the release gate ran them on the lane: each
     check's own timings (median, ms; 8 bars shared by the checks, at least 3 each); else its numeric metrics (a check like
@@ -782,6 +802,9 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
         icon_pd = {"success": "✅", "failure": "❌", "error": "❌", "pending": "⏳"}.get(pdst, "⏳")
         desc = (pr_dyn_status or (None, ""))[1] or "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"
         L += [f"| Dynamic test on this PR | {icon_pd} {_cell(desc.lstrip('✅❌ '), 160)} |"]
+        row = full_suite_row(pr_dyn)
+        if row:
+            L += [row]
     # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
     if dyn:
         icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ runs at the release gate"}
