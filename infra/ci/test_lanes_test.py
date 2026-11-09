@@ -256,7 +256,7 @@ class PullRequestRules(unittest.TestCase):
             self.assertFalse(ok, title)
             self.assertTrue(any("label it `feature`" in p for p in problems), title)
         for title in ("fix(api): a", "test(giga): b", "docs: c", "evidence: d", "featured(x): e"):
-            self.assertTrue(tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None)[0], title)
+            self.assertTrue(tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None, lambda: ("success", "✅ · light 158/158"))[0], title)
         self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "perf(cas): b", ["ready-for-test", "feature"], lambda: None, lambda: ("success", "✅ x PASS · light 153/153"))[0])
 
     def test_a_label_event_repeats_the_suite_verdict_instead_of_greening_over_it(self):
@@ -319,7 +319,7 @@ class PullRequestRules(unittest.TestCase):
         n, labels = self.needs(feature_evidence="success"), ["ready-for-test", "feature"]
         ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: None)
         self.assertFalse(ok)
-        self.assertIn("has not run on this head", problems[-1])
+        self.assertIn("has not happened on this head", problems[-1])
         ok, problems, _ = tl.pr_verdict(n, "perf(x): y", labels, lambda: None, lambda: ("pending", "rolling the lane"))
         self.assertFalse(ok)
         self.assertIn("running on the lane: rolling the lane", problems[-1])
@@ -332,8 +332,14 @@ class PullRequestRules(unittest.TestCase):
             raise tl.urllib.error.URLError("down")
         self.assertFalse(tl.pr_verdict(n, "perf(x): y", labels, lambda: None, boom)[0])     # unreadable: not a pass
         self.assertFalse(tl.pr_verdict(n, "perf(x): y", labels, lambda: None)[0])           # no lookup: not proven
-        # A fix needs none: the rule is for features (the label, or a feat/perf title).
-        self.assertTrue(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None)[0])
+        # Owner, 2026-11-09 ("enforced before merge, all should pass"): a fix needs its lane run too, the light
+        # suite as the bench ran it on this head (submitted as regress: no named check).
+        ok, problems, _ = tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None)
+        self.assertFalse(ok)
+        self.assertIn("lane run has not happened on this head", problems[-1])
+        self.assertFalse(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None, lambda: ("failure", "❌ light suite failed"))[0])
+        self.assertTrue(tl.pr_verdict(self.needs(), "fix(x): y", ["ready-for-test"], lambda: None,
+                                      lambda: ("success", "✅ light suite + lifecycle (no named check) · light 158/158"))[0])
         self.assertFalse(tl.pr_verdict(self.needs(), "feat(x): y", ["ready-for-test", "feature"], lambda: None, lambda: None)[0])
 
     def test_a_feature_pr_with_red_evidence_is_red(self):

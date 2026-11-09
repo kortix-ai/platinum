@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""pr-dynamic controller: hands every feature PR head to the bench's lane worker and posts its verdict.
+"""pr-dynamic controller: hands every PR head to the bench's lane worker and posts its verdict.
 
-A feature PR merges only once its own head's dynamic tests passed on the load lane (test_lanes.py pr_verdict
-reads the `Benchmaxxer / dynamic` status). The lane run itself happens on the bench (bench/preprod-gate's
+Every PR merges only once its own head passed on the load lane (owner, 2026-11-09: "enforced before merge,
+all should pass"; test_lanes.py pr_verdict reads the `Benchmaxxer / dynamic` status). A feature runs the light
+suite, the lifecycle probe and the dynamic tests its evidence names; any other PR is submitted as `regress`:
+the light suite and the lifecycle probe (create / resume / stop / exec, before -> after, informational). The lane run itself happens on the bench (bench/preprod-gate's
 pr-dynamic worker). This controller runs in .github/workflows/pr-dynamic.yml from the DEFAULT branch only:
 it never checks out or runs PR code. It reads PR metadata from the GitHub API and sends the bench nothing
 but a PR number and a 40-hex head, over a key the bench confines to two verbs
 (/opt/pr-dynamic-bridge/bridge.sh):
-    submit <pr> <sha40>   queue that head
+    submit <pr> <sha40> [regress]   queue that head (regress: not a feature, no named check needed)
     status <sha40>        {"state": "queued|running|success|failure|error|none", "description": ..., "at": ...}
-Per eligible PR (feature + ready-for-test, same repository, not a draft), on the head's current status:
+Per eligible PR (ready-for-test, same repository, not a draft), on the head's current status:
     none                          submit, post pending
     pending + success|failure     post it as is, then rerun that head's gate so pr_verdict reads it
     pending + error (infra)       re-submit once the error is RESUBMIT_ERROR_MIN old; failure means the PR
@@ -38,12 +40,42 @@ UA = "platinum-pr-dynamic-controller"  # the edge 403s Python-urllib's default a
 FINAL = ("success", "failure", "error")
 
 
+# test_lanes.py's: a feat or perf title is a feature whatever its labels (pr_rules then asks for the label).
+FEATURE_TITLE = __import__("re").compile(r"^(feat|perf)(\([^)]*\))?!?:")
+
+
 # ------------------------------------------------------------------ decisions (pure, unit-tested)
 def eligible(pr, repo):
     labels = {l["name"] for l in pr.get("labels", [])}
     return (pr.get("state") == "open" and not pr.get("draft")
-            and {"feature", "ready-for-test"} <= labels
+            and "ready-for-test" in labels
             and (pr.get("head", {}).get("repo") or {}).get("full_name") == repo)
+
+
+def mode(pr):
+    """'' for a feature (it must name its dynamic test), 'regress' for any other PR."""
+    labels = {l["name"] for l in pr.get("labels", [])}
+    return "" if "feature" in labels or FEATURE_TITLE.match(pr.get("title") or "") else "regress"
+
+
+# One lane serves PR heads and release gates first come, first served: 27 admitted PRs submitted at once
+# (2026-11-09, most idle for weeks) would hold a release gate ~4.5 h. A regress head is submitted only for a
+# PR that moved in the last 48 h (an idle one is submitted once it is pushed or its branch updated), and at
+# most 3 are in flight; a feature is always submitted.
+REGRESS_RECENT_H = 48
+REGRESS_INFLIGHT = 3
+
+
+def regress_room(prs, states):
+    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane."""
+    return REGRESS_INFLIGHT - sum(1 for p in prs if mode(p) == "regress" and states.get(p["head"]["sha"]) == "pending")
+
+
+def may_submit(pr, now, room):
+    if mode(pr) != "regress":
+        return True
+    at = parse_at(pr.get("updated_at"))
+    return room > 0 and at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
 
 
 def decide(current, bench, now):
@@ -166,8 +198,8 @@ class Bench:
         except (ValueError, IndexError):
             raise RuntimeError(f"bench {args[0]}: no JSON (exit {r.returncode})")
 
-    def submit(self, pr, sha):
-        return self.run("submit", str(int(pr)), sha)
+    def submit(self, pr, sha, mode=""):
+        return self.run("submit", str(int(pr)), sha, *(["regress"] if mode == "regress" else []))
 
     def status(self, sha):
         return self.run("status", sha)
@@ -255,22 +287,31 @@ def post_report(pr_number, result, log=print, script="evidence/pr_report.py"):
 
 
 # ------------------------------------------------------------------ one pass
-def handle(pr, gh, bench, now, log=print, report=post_report):
+def handle(pr, gh, bench, now, log=print, report=post_report, current=False, allowed=True):
+    """One PR head. current: its status as already read (False: read it here). allowed: False holds a new
+    submission (regress room or age); a head already in flight is always followed. Returns the action."""
     sha, n = pr["head"]["sha"], pr["number"]
     if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
-        return log(f"#{n}: skipped, head is not a 40-hex sha")
-    current = gh.dynamic_state(sha)
+        log(f"#{n}: skipped, head is not a 40-hex sha")
+        return "skipped"
+    if current is False:
+        current = gh.dynamic_state(sha)
     status = bench.status(sha) if current == "pending" else None
     action, state, desc = decide(current, status, now)
+    if action == "submit" and current is None and not allowed:
+        log(f"#{n} {sha[:12]}: held (regress: {REGRESS_INFLIGHT} in flight, or idle over {REGRESS_RECENT_H} h)")
+        return "held"
     if action in ("submit", "resubmit"):
-        bench.submit(n, sha)
+        m = mode(pr)
+        bench.submit(n, sha, m)
         gh.post(sha, state, desc)
-        log(f"#{n} {sha[:12]}: {action} -> pending")
+        log(f"#{n} {sha[:12]}: {action}{' (regress)' if m else ''} -> pending")
     elif action == "post":
         gh.post(sha, state, desc)
         log(f"#{n} {sha[:12]}: {state} posted ({desc}); {gh.rerun_gate(sha)}; {report(n, status)}")
     else:
         log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})")
+    return action
 
 
 def main():
@@ -298,14 +339,28 @@ def main():
     # 2026-11-09 #3084: done on the bench 01:07, still pending at 01:17 while event runs handled other PRs.
     prs = [p for p in gh.open_prs() if eligible(p, repo)]
     if not prs:
-        print("no eligible feature PR")
+        print("no eligible PR")
         return 1 if bad else 0
     bench = Bench(os.environ["PR_BENCH_SSH_HOST"], os.environ["PR_DYNAMIC_SSH_KEY"], os.environ["PR_BENCH_KNOWN_HOSTS"])
     try:
         now = dt.datetime.now(dt.timezone.utc)
+        states = {}
         for pr in prs:
             try:
-                handle(pr, gh, bench, now)
+                states[pr["head"]["sha"]] = gh.dynamic_state(pr["head"]["sha"])
+            except Exception as e:
+                bad += 1
+                print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
+        room = regress_room(prs, states)
+        # The most recently moved PR gets the room first.
+        for pr in sorted(prs, key=lambda p: p.get("updated_at") or "", reverse=True):
+            sha = pr["head"]["sha"]
+            if sha not in states:
+                continue
+            try:
+                action = handle(pr, gh, bench, now, current=states[sha], allowed=may_submit(pr, now, room))
+                if action == "submit" and states[sha] is None and mode(pr) == "regress":
+                    room -= 1
             except Exception as e:  # one PR's failure must not stop the others
                 bad += 1
                 print(f"#{pr['number']}: {type(e).__name__}: {e}")
