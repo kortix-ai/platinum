@@ -26,10 +26,20 @@
 #   PT_INTERNAL_IP      (optional) private-net IP, added to the SAN when set (CP may dial it)
 #   PT_CP_PRIVATE_IPS   (optional) space-separated CP private IPv4s; each one on-link on
 #                       PT_INTERNAL_IP's interface is allowed to :18048 too
+#   PT_EDGE_PORT        (optional) the edge proxy's port, default 80. :80 stays open to
+#                       everyone (base ruleset). Any other port, used when :80 is taken
+#                       on this machine, is the control plane's alone: it is firewalled
+#                       to the same addresses as :18048, loopback excepted.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "setup-vsock-rpc: must run as root"; exit 1; }
 : "${PT_VSOCK_RPC_TOKEN:?need PT_VSOCK_RPC_TOKEN = the CP PT_VSOCK_PROXY_TOKEN}"
 : "${PT_CP_IP:?need PT_CP_IP = control-plane IP allowed to reach :18048}"
+EDGE_PORT="${PT_EDGE_PORT:-80}"
+case "$EDGE_PORT" in ''|*[!0-9]*) echo "setup-vsock-rpc: PT_EDGE_PORT must be a port number, got '$EDGE_PORT'"; exit 1 ;; esac
+[ "$EDGE_PORT" -ge 1 ] && [ "$EDGE_PORT" -le 65535 ] || { echo "setup-vsock-rpc: PT_EDGE_PORT out of range: $EDGE_PORT"; exit 1; }
+EDGE_PORT=$((10#$EDGE_PORT))
+EDGE_FW=""   # set: the edge port is firewalled like :18048
+[ "$EDGE_PORT" = 80 ] || [ "$EDGE_PORT" = 18048 ] || EDGE_FW=1
 
 # PT_VSOCK_TLS_DIR / PT_NFTABLES_CONF: test seams only (host.env hard-codes the paths).
 TLS_DIR="${PT_VSOCK_TLS_DIR:-/etc/platinum/tls}"
@@ -98,6 +108,12 @@ if ! nft list chain inet platinum_filter input | grep 'jump vsock_rpc' >/dev/nul
     nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
   fi
 fi
+# A non-80 edge port goes first in the chain: the base ruleset accepts some ports
+# (8080 among them) from anyone further down. Loopback is left to the base
+# ruleset, so the installer's own probe of the edge still answers.
+if [ -n "$EDGE_FW" ] && ! nft list chain inet platinum_filter input | grep "tcp dport $EDGE_PORT jump vsock_rpc" >/dev/null; then
+  nft insert rule inet platinum_filter input iifname != '"lo"' tcp dport "$EDGE_PORT" jump vsock_rpc
+fi
 # The CP dials a host with an internal_ip on THAT address (probeHostProxy in
 # invmAgent.ts), so the SYN comes from the CP's own address on the private
 # network, not from PT_CP_IP. Allow each CP private address the installer passes
@@ -165,6 +181,9 @@ fi
 # Another file's `flush ruleset` (the distro default has one) would wipe the
 # block above it and other software's rules; keep it as a comment.
 rest=$(sed -E 's/^([[:space:]]*)flush ruleset/\1# flush ruleset  (disabled by setup-vsock-rpc.sh: keeps other tables)/' <<<"$rest")
+# The edge port's jump, first in the persisted input chain (empty for :80).
+EDGE_RULE=""
+[ -z "$EDGE_FW" ] || EDGE_RULE="        iifname != \"lo\" tcp dport $EDGE_PORT jump vsock_rpc comment \"pt-vsock-rpc-edge\""$'\n'
 tmp="$NFT_CONF.pt-new"
 {
   printf '#!/usr/sbin/nft -f\n%s\n' "$BEGIN_MARK"
@@ -174,7 +193,7 @@ table inet platinum_filter {
     }
     chain input {
         type filter hook input priority 0; policy accept;
-        tcp dport 18048 jump vsock_rpc comment "pt-vsock-rpc"
+${EDGE_RULE}        tcp dport 18048 jump vsock_rpc comment "pt-vsock-rpc"
     }
     chain forward {
         type filter hook forward priority 0; policy accept;
@@ -194,7 +213,7 @@ NFT
 chmod 600 "$tmp"
 mv "$tmp" "$NFT_CONF"
 nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
-  && echo "setup-vsock-rpc: firewalled :18048 to ${CP_ALLOW[*]} + persisted $NFT_CONF" \
+  && echo "setup-vsock-rpc: firewalled :18048${EDGE_FW:+ and :$EDGE_PORT} to ${CP_ALLOW[*]} + persisted $NFT_CONF" \
   || echo "setup-vsock-rpc: WARN $NFT_CONF failed validation — check before reboot"
 
 # 3. Auto-trust: hand the cert to the CP so it trusts this host LIVE — no manual

@@ -8005,7 +8005,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const retryableFailedStart = sbx.state === 'failed-start' && !!sbx.startedAt;
     // A required sub_path mount with no image to boot on gets one first, bounded
     // under the request's idle timeout (SERVER_IDLE_TIMEOUT_S).
-    if (sbx.state === 'stopped' || sbx.state === 'archived' || retryableFailedStart) await settleBootImages(id);
+    if (sbx.state === 'stopped' || sbx.state === 'archived' || retryableFailedStart) await settleBootImages(id, undefined, sbx.bootImageMounts);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
       // A start in flight is joined, a running box answers 200 (see joinOrRefuseStart).
       // No credit gate here on purpose: nothing new starts. A box that is NOT
