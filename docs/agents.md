@@ -123,6 +123,16 @@ and `observation_count` aggregate observations. There is no email extraction,
 bot classification, IP/account attribution, or public read endpoint. The count
 is not a total website request count.
 
+Platform admins can browse these observations at
+`/admin#observability/user-agents` under **Observability → User agents**.
+The default view includes every client type, with complete raw text, first/last
+seen, and precise observation counts. Search matches literal header text; the
+optional email-containing filter matches email-like text already in the header,
+not verified identities or account email addresses. Filters run only when this
+admin list is requested; ingestion does not parse emails or perform extra work.
+Pages and manual refresh use the admin-only
+`GET /internal/admin/user-agents.json` endpoint. No raw header list is public.
+
 The request path does not await database I/O or hash headers. Flushes batch
 upserts about every two seconds, and graceful shutdown attempts a final drain.
 Collection is best-effort, not lossless or zero-cost: each control-plane process

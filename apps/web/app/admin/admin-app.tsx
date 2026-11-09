@@ -43,6 +43,7 @@ import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, no
 import { patchOrgOverride } from './org-override-client';
 import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
+import UserAgentsView from './admin-user-agents';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -7366,6 +7367,7 @@ const NAV = [
     { id: 'commands',  label: 'commands' },
     { id: 'events',    label: 'events' },
     { id: 'audit',     label: 'audit' },
+    { id: 'user-agents', label: 'user agents' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
@@ -7512,6 +7514,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'observability':
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
+        if (activeSub === 'user-agents') return html`<${Card} title="user agents · raw client headers"><${UserAgentsView} token=${token} apiJSON=${apiJSON} Pager=${Pager} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
