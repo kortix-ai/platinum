@@ -4,10 +4,11 @@ endpoint, the host-install bundle's bootstrap-token gate, and the OAuth login/co
 an agent's browser lands on. Each check asserts the contract its handler documents
 (apps/api/src/server.ts, status.ts, hostBootstrapAuth.ts, oauth.ts), never just a 200.
 
-Prod: every check here is a pure read of a public endpoint with no key, the target's own key
-or a junk credential, EXCEPT the two marked mutating(): minting a host bootstrap token (admin,
-Dev only) and POSTing the OAuth forms. Those Skip on prod. No check prints a credential, a
-minted token or the body of /metrics (it names hosts and their IPs).
+Prod checks read endpoints with no key, the target's key, an operator key, or a junk
+credential. The automation-policy and raw-header checks also record bounded, owned
+synthetic User-Agents. The two checks marked mutating() (minting a host bootstrap token
+and POSTing OAuth forms) Skip on prod. No check prints a credential, a minted token,
+unrelated clients' raw headers, or the body of /metrics (it names hosts and their IPs).
 
 Every request goes through _http(), which records it in ctx.calls so `giga.py coverage`
 sees it, and never follows a redirect: where an answer sends the browser is part of it.
@@ -182,6 +183,62 @@ def automation_policy(ctx):
     if code != 204 or body:
         raise Fail(f"raw User-Agent observation -> HTTP {code}, body bytes {len(body)}; wanted empty 204")
     ctx.metric("accepted_user_agent_bytes", len(ua.encode()))
+
+
+@check("meta.admin_user_agents", "meta", kind="correctness", cost="light")
+def admin_user_agents(ctx):
+    """Observe two owned synthetic headers, then read their exact stored values through the
+    real admin API. The email-only toggle is a text filter, never account identity discovery."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target's raw-header admin check")
+    path = "/internal/admin/user-agents.json"
+    code, _, _ = _http(ctx, "GET", path, key=False)
+    if code not in (401, 403):
+        raise Fail(f"anonymous User-Agent list -> {code}, wanted refusal")
+    marker = f"AdminUserAgentGiga-{uuid.uuid4().hex}"
+    ordinary = f"{marker} Browser/1.0 (opaque client)"
+    contact = f"{marker} Bot/1.0 (contact: operator@example.com; {'Ab09+/=;' * 400})"
+    for raw in (ordinary, contact):
+        code, _, _ = _http(ctx, "POST", "/telemetry/user-agent", key=False,
+                          data=b"", headers={"User-Agent": raw})
+        if code != 204:
+            raise Fail(f"synthetic header observation -> {code}, wanted 204")
+    query = urllib.parse.urlencode({"q": marker, "limit": "100"})
+    deadline = time.monotonic() + 15
+    while True:
+        code, _, body = _http(ctx, "GET", path + "?" + query, key=admin)
+        page = _json(body)
+        if code != 200 or not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+            raise Fail(f"admin User-Agent list -> {code}, wanted a paged JSON list")
+        rows = page["rows"]
+        if any(not isinstance(row, dict) for row in rows):
+            raise Fail("admin User-Agent list contains a non-object row")
+        if len(rows) == 2 and {row.get("rawUserAgent") for row in rows} == {ordinary, contact}:
+            break
+        if time.monotonic() >= deadline:
+            raise Fail("admin list did not retain both complete synthetic headers")
+        time.sleep(0.25)
+    for row in rows:
+        count = row.get("observationCount")
+        if not isinstance(count, str) or not count.isdigit() or int(count) < 1:
+            raise Fail("admin observation count is not a precise positive decimal string")
+    code, _, body = _http(ctx, "GET", path + "?" + query + "&email=1", key=admin)
+    email_page = _json(body)
+    if code != 200 or not isinstance(email_page, dict):
+        raise Fail(f"email-containing list -> {code}, wanted JSON")
+    email_rows = email_page.get("rows")
+    if (not isinstance(email_rows, list) or len(email_rows) != 1
+            or not isinstance(email_rows[0], dict) or email_rows[0].get("rawUserAgent") != contact):
+        raise Fail("email filter did not preserve only the complete contact-bearing header")
+    code, _, body = _http(ctx, "GET", path + "?" + urllib.parse.urlencode(
+        {"q": marker, "limit": "1"}), key=admin)
+    one = _json(body)
+    if (code != 200 or not isinstance(one, dict) or not isinstance(one.get("rows"), list)
+            or len(one["rows"]) != 1 or one.get("has_more") is not True):
+        raise Fail("bounded admin page did not report its remaining synthetic observation")
+    ctx.metric("raw_user_agent_bytes", len(contact.encode()))
+    ctx.metric("matched_header_variants", len(rows))
 
 
 @check("meta.health_liveness", "meta")

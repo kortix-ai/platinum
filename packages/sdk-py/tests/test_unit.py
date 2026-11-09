@@ -112,6 +112,31 @@ def test_resource_ids_preserve_valid_routes_and_low_level_escape_hatch():
     assert paths == ["/v1/sandboxes/sbx_valid-1", "/v1/templates/by-name"]
 
 
+def test_events_sends_limit_and_before_and_omits_them_when_unset():
+    seen = []
+    page = {"events": [], "next_cursor": None}
+
+    def handler(request):
+        seen.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json=page)
+
+    with make_client(handler) as dn:
+        sbx = Sandbox(dn, "sbx_1")
+        assert sbx.events(limit=2, before="evt_9") == page
+        sbx.events()
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").events(limit=3) == page
+
+    run(scenario())
+    assert seen == [
+        ("/v1/sandboxes/sbx_1/events", {"limit": "2", "before": "evt_9"}),
+        ("/v1/sandboxes/sbx_1/events", {}),
+        ("/v1/sandboxes/sbx_1/events", {"limit": "3"}),
+    ]
+
+
 def test_async_resource_id_rejects_before_http():
     calls = []
 

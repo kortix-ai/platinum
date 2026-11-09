@@ -12,8 +12,8 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 NOW = dt.datetime(2026, 11, 8, 18, 0, tzinfo=dt.timezone.utc)
 
 
-def pr(labels=("feature", "ready-for-test"), draft=False, fork=False, state="open", number=3107, sha=SHA):
-    return {"number": number, "state": state, "draft": draft, "labels": [{"name": l} for l in labels],
+def pr(labels=("feature", "ready-for-test"), draft=False, fork=False, state="open", number=3107, sha=SHA, title="perf(x): y"):
+    return {"number": number, "state": state, "draft": draft, "labels": [{"name": l} for l in labels], "title": title,
             "head": {"sha": sha, "repo": {"full_name": "someone/fork" if fork else REPO}}}
 
 
@@ -22,9 +22,21 @@ class Eligible(unittest.TestCase):
         self.assertTrue(pdc.eligible(pr(), REPO))
 
     def test_not_eligible(self):
-        for p in (pr(labels=("feature",)), pr(labels=("ready-for-test",)), pr(draft=True), pr(fork=True),
-                  pr(state="closed")):
+        for p in (pr(labels=("feature",)), pr(labels=()), pr(draft=True), pr(fork=True), pr(state="closed")):
             self.assertFalse(pdc.eligible(p, REPO), p)
+
+    def test_every_admitted_pr_is_eligible_and_a_pr_that_is_not_a_feature_runs_as_regress(self):
+        # Owner, 2026-11-09: every PR's lane run is enforced before merge, "all should pass".
+        fix = pr(labels=("ready-for-test",), title="fix(vol): a")
+        self.assertTrue(pdc.eligible(fix, REPO))
+        self.assertEqual(pdc.mode(fix), "regress")
+        self.assertEqual(pdc.mode(pr()), "")                                              # the feature label
+        self.assertEqual(pdc.mode(pr(labels=("ready-for-test",), title="feat(api): b")), "")  # a feature title
+        self.assertEqual(pdc.mode(pr(labels=("ready-for-test",), title="featured(x): c")), "regress")
+
+    def test_the_feature_title_rule_is_the_merge_verdicts(self):
+        import test_lanes
+        self.assertEqual(pdc.FEATURE_TITLE.pattern, test_lanes.FEATURE_TITLE.pattern)
 
 
 class Decide(unittest.TestCase):
@@ -84,16 +96,84 @@ class FakeBench:
     def status(self, sha):
         return self.status_v
 
-    def submit(self, pr, sha):
-        self.submitted.append((pr, sha))
+    def submit(self, pr, sha, mode=""):
+        self.submitted.append((pr, sha, mode))
 
 
 class Handle(unittest.TestCase):
     def test_new_head_is_submitted_and_marked_pending(self):
         g, b = FakeGitHub(None), FakeBench(None)
         pdc.handle(pr(), g, b, NOW, log=lambda *_: None)
-        self.assertEqual(b.submitted, [(3107, SHA)])
+        self.assertEqual(b.submitted, [(3107, SHA, "")])
         self.assertEqual(g.posted[0][1], "pending")
+
+    def test_regress_heads_wait_for_room_and_only_a_pr_that_moved_lately_is_submitted(self):
+        recent, old = "2026-11-08T12:00:00Z", "2026-10-01T00:00:00Z"
+        fix = lambda n, at: dict(pr(labels=("ready-for-test",), title="fix(x): y", number=n, sha=f"{n:040x}"), updated_at=at)
+        prs = [fix(1, recent), fix(2, recent), fix(3, recent), fix(4, recent), pr()]
+        states = {p["head"]["sha"]: None for p in prs}
+        self.assertEqual(pdc.regress_room(prs, states), 3)
+        states[prs[0]["head"]["sha"]] = states[prs[1]["head"]["sha"]] = "pending"
+        self.assertEqual(pdc.regress_room(prs, states), 1)                 # the feature never counts
+        self.assertTrue(pdc.may_submit(fix(5, old), NOW, 1, recent))       # pushed lately, whatever updated_at says
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 0, recent))   # no room
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, old))      # a head weeks old, though the PR was touched
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, None))     # commit date unreadable: hold
+        self.assertTrue(pdc.may_submit(pr(), NOW, 0))                      # a feature always goes
+        g, b = FakeGitHub(None), FakeBench(None)
+        self.assertEqual(pdc.handle(fix(5, recent), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "held")
+        self.assertEqual((b.submitted, g.posted), ([], []))                # held: nothing queued, nothing posted
+        # A head already in flight is followed whatever the room.
+        g, b = FakeGitHub("pending"), FakeBench({"state": "success", "description": "✅", "sha": SHA})
+        self.assertEqual(pdc.handle(fix(5, old), g, b, NOW, log=lambda *_: None, current="pending", allowed=False,
+                                    report=lambda n, r: "ok"), "post")
+
+    def test_no_gate_rerun_while_a_run_of_the_head_is_going_and_never_a_cancelled_runs(self):
+        # 2026-11-09 #3156: a gate rerun of the run cancelled at its start cancelled the live run (api-int 13 min in).
+        live = [{"id": 2, "status": "in_progress", "conclusion": None},
+                {"id": 1, "status": "completed", "conclusion": "cancelled"}]
+        self.assertEqual(pdc.gate_run(live), (None, "suite still running (its gate reads the status itself)"))
+        done = [{"id": 1, "status": "completed", "conclusion": "success"},
+                {"id": 2, "status": "completed", "conclusion": "cancelled"},
+                {"id": 3, "status": "completed", "conclusion": "failure"}]
+        self.assertEqual(pdc.gate_run(done)[0]["id"], 3)                       # newest that was not cancelled
+        self.assertIsNone(pdc.gate_run([{"id": 1, "status": "completed", "conclusion": "cancelled"}])[0])
+
+    def test_rerun_gate_posts_nothing_while_the_suite_runs(self):
+        calls = []
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        def call(method, path, body=None):
+            calls.append((method, path))
+            if "/runs?head_sha=" in path:
+                return 200, {"workflow_runs": [{"id": 2, "status": "queued", "conclusion": None},
+                                               {"id": 1, "status": "completed", "conclusion": "cancelled"}]}
+            return 200, {"jobs": [{"id": 9, "name": "gate", "status": "completed"}]}
+        g.call = call
+        self.assertIn("still running", g.rerun_gate(SHA))
+        self.assertEqual([m for m, _ in calls], ["GET"])                       # no jobs read, no rerun posted
+
+    def test_the_commit_date_is_read_from_the_commit(self):
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        g.call = lambda m, path: (200, {"commit": {"committer": {"date": "2026-11-09T11:00:00Z"}}}) if path.endswith(SHA) else (404, None)
+        self.assertEqual(g.committed_at(SHA), "2026-11-09T11:00:00Z")
+        self.assertIsNone(g.committed_at("f" * 40))
+
+    def test_a_fix_head_is_submitted_as_regress(self):
+        g, b = FakeGitHub(None), FakeBench(None)
+        pdc.handle(pr(labels=("ready-for-test",), title="fix(vol): a"), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(b.submitted, [(3107, SHA, "regress")])
+
+    def test_the_bench_hears_regress_only_for_regress(self):
+        sent = []
+        class B(pdc.Bench):
+            def __init__(self):
+                pass
+            def run(self, *args):
+                sent.append(args)
+        B().submit(3154, SHA, "regress"); B().submit(3141, SHA); B().submit(3141, SHA, "rm -rf")
+        self.assertEqual(sent, [("submit", "3154", SHA, "regress"), ("submit", "3141", SHA), ("submit", "3141", SHA)])
 
     def test_finished_head_posts_reruns_the_gate_and_refreshes_the_report(self):
         result = {"state": "failure", "description": "no dynamic test", "sha": SHA}

@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-user-agents",
+  "pr": 3155,
+  "commit": "c65c439eedd4360dd80c4d0c21afa4eef1e25648",
+  "claim": "Platform admins can browse complete User-Agents with 100-row bounds and an optional email-like-text filter, without changing ingestion.",
+  "metrics": [
+    {
+      "name": "authenticated admin list response status",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 200,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "Run /tmp/platinum-admin-ua-live-smoke.ts with Bun, ADMIN_TOKEN in the process environment and PT_ADMIN_SMOKE_API selecting the target. Production git:f8d2ffbe378f exited 1 with 404; the isolated local API exited 0 with 200 and a valid page."
+    },
+    {
+      "name": "complete long header in browser and native clipboard",
+      "unit": "bytes",
+      "after": 70057,
+      "n": 1,
+      "where": "local",
+      "source": "Actual production-built /admin#observability/user-agents with real BetterAuth session: compare Full raw User-Agent DOM text and clipboardRead(source=page) against the entire AdminUserAgentSmoke/Big fixture. Both exact comparisons passed."
+    },
+    {
+      "name": "distinct observations across successive browser pages",
+      "unit": "headers",
+      "after": 64,
+      "n": 2,
+      "where": "local",
+      "source": "Actual browser search AdminUserAgentSmoke: page 1 returned 50 and page 2 returned 14; union size 64, intersection empty."
+    },
+    {
+      "name": "idle background User-Agent list requests",
+      "unit": "requests",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "window": "6.5 seconds after initial table load",
+      "source": "Puppeteer request listener restricted to /internal/admin/user-agents.json on the actual production-built admin page: zero requests during the idle window."
+    }
+  ],
+  "tests": [
+    {
+      "id": "authenticated-admin-list-live-contract",
+      "kind": "e2e",
+      "command": "bun --no-env-file /tmp/platinum-admin-ua-live-smoke.ts (operator credential from environment, PT_ADMIN_SMOKE_API selects target)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The identical HTTP contract smoke against pre-feature Production git:f8d2ffbe378f exited 1: authenticated list 404, pageValid=false, health 200. With the local feature it exited 0: list 200, pageValid=true, health 200."
+    },
+    {
+      "id": "apps/api/src/api/adminUserAgents.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/adminUserAgents.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/adminUserAgents.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55478/platinum_admin_ua bun test src/api/adminUserAgents.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "admin-user-agent-observability actual browser",
+      "kind": "visual",
+      "command": "Managed Chromium against production-built local web :3008 and real API :3334, isolated PostgreSQL, owned BetterAuth admin fixture; all/default, email filter, literal search, pagination, native clipboard, escaped HTML, mobile, deep-link, idle requests, actual API outage and Refresh recovery",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.admin_user_agents",
+      "kind": "giga",
+      "command": "python3 /tmp/platinum-admin-ua-native.py (imports committed checks_meta.admin_user_agents; real local HTTP and PostgreSQL)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c65c439eedd4360dd80c4d0c21afa4eef1e25648",
+      "result": "pass",
+      "detail": "meta.admin_user_agents passed against the real isolated API and database: anonymous 401, two synthetic observations 204, full 3293-byte raw contact header retained, ordinary client retained, email filter and bounded-page continuation passed.",
+      "source": "git rev-parse HEAD && python3 /tmp/platinum-admin-ua-native.py; HEAD c65c439eedd4360dd80c4d0c21afa4eef1e25648; matched_header_variants=2, raw_user_agent_bytes=3293"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Exact-merge pre-production and live deployment evaluation",
+      "why": "The PR is not merged. The canonical full gate and exact-SHA deployments are release steps; no lane or Production success is claimed by this local evidence."
+    },
+    {
+      "what": "Dedicated Development browser recorder",
+      "why": "PT_QA_API_KEY and PT_QA_VERCEL_BYPASS are unavailable. Browser verification used an isolated local API/database with an owned synthetic admin and no personal profile."
+    },
+    {
+      "what": "Production ingestion latency attributable to this admin view",
+      "why": "No collector, telemetry route, migration, index, or ingestion implementation changed. The admin view performs demand-only reads; the local idle-request window is not a Production ingestion benchmark."
+    }
+  ],
+  "rollback": "Revert the feature on main and promote that revert through Staging and Production. No migration or data deletion is required; raw User-Agent collection continues unchanged.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3155",
+    "docs/agents.md",
+    "tests/test.ts",
+    "verify/giga/checks_meta.py"
+  ]
+}
