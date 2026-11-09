@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 
 export const AUTOMATION_POLICY = 'Automated clients MUST include their configured operator email in User-Agent.';
+const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
 
 export const AUTOMATION_GUIDANCE = `# Automation identification
 
@@ -37,13 +38,13 @@ export function automationIngress<S>(
     // Undefined is a successful Bun WebSocket upgrade; leave it untouched.
     if (!response) return response;
     try {
-      response.headers.set('X-Automation-Policy', AUTOMATION_POLICY);
+      response.headers.set('X-Automation-Policy', AUTOMATION_POLICY_HEADER);
       return response;
     } catch {
       // Fetch/proxy responses may have immutable headers. Preserve the stream,
       // status and headers without consuming or buffering the response body.
       const headers = new Headers(response.headers);
-      headers.set('X-Automation-Policy', AUTOMATION_POLICY);
+      headers.set('X-Automation-Policy', AUTOMATION_POLICY_HEADER);
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
   };

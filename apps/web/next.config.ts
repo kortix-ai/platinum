@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
-import { AGENT_LINK_HEADER, AUTOMATION_POLICY } from "./lib/agent-discovery";
+import { AGENT_LINK_HEADER, AUTOMATION_POLICY_HEADER } from "./lib/agent-discovery";
 import { SECURITY_HEADERS } from "./lib/security-headers";
 import { apiRewrites } from "./lib/api-proxy";
 
@@ -32,7 +32,7 @@ const nextConfig: NextConfig = {
       // (security review M3/LM3). Why each one, and why there is no
       // script-src or HSTS here: lib/security-headers.ts.
       source: "/:path*",
-      headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY }],
+      headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY_HEADER }],
     }, {
       source: "/",
       headers: [

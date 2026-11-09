@@ -3,6 +3,7 @@ import { API_ORIGIN, SITE_ORIGIN } from './site';
 export { API_ORIGIN, SITE_ORIGIN };
 
 export const AUTOMATION_POLICY = 'Automated clients MUST include their configured operator email in User-Agent.';
+export const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
 
 export const AUTOMATION_MD = `# Automation identification
 

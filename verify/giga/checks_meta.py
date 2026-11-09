@@ -168,8 +168,8 @@ def automation_policy(ctx):
                                    headers={"User-Agent": marker})
         if code not in expected:
             raise Fail(f"contact-free GET {path} -> {code}, wanted {expected}")
-        if "x-automation-policy" not in headers:
-            raise Fail(f"GET {path} omits the automation policy header")
+        if "/automation.md" not in headers.get("x-automation-policy", ""):
+            raise Fail(f"GET {path} does not advertise the automation policy")
         if marker.encode() in body:
             raise Fail(f"GET {path} reflects the caller's raw User-Agent")
     code, headers, body = _http(ctx, "GET", "/automation.md", key=False)
