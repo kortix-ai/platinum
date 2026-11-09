@@ -592,6 +592,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // several admins may hold that tab at once. Recomputing a GROUP BY over a
     // day of billing_events per poll, per tab, is work the product never asked
     // for — see analyticsCache.ts. Keyed on `hours`, its only input.
+    // From the hourly rollup (adminRollups.ts): whole hours, the current one
+    // included. The raw read took 9.7 s for 24 h on prod (2026-11-08).
+    const fromIso = new Date(Math.floor(Date.now() / 3600_000) * 3600_000 - (hours - 1) * 3600_000).toISOString();
     const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => adminReadDb().execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
@@ -599,9 +602,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
-             SUM(${usageMicros()})::bigint AS micros_total
-      FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
-      GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
+             SUM(micros)::bigint AS micros_total
+        FROM admin_usage_hourly
+       WHERE bucket >= ${fromIso}::timestamptz
+       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
     return c.json(camelizeAll(r as any[]));
   })
@@ -1247,18 +1251,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // competitor reference × pricing.platinum_target_factor (default 0.67). ?hours
   // window (default 30d).
   .get('/profitability.json', async (c) => {
-    // WINDOW CAP. This handler runs FOUR separate aggregations over
-    // billing_events (external usage, internal usage, per-org internal, and the
-    // revenue series). The default was 720 h and the ceiling 2160 h — against a
-    // table holding ~30 days of rows, a 30-day window IS the whole table, so one
-    // page load scanned all of it four times. `event_type='sandbox.uptime'`
-    // does not help: 99% of rows are that type, so the predicate selects
-    // everything and no index can rescue the shape.
-    //
-    // 24 h by default, 7 days maximum. Anything longer is a finance question,
-    // and finance questions belong on a pre-aggregated rollup, not on the raw
-    // event table on a request path. (prod incident 2026-08-08)
-    const hours = Math.max(1, Math.min(24 * 7, parseInt(c.req.query('hours') ?? '24') || 24));
+    // Usage comes from the hourly rollup (adminRollups.ts). The raw reads it
+    // replaced ran five aggregations over the usage events: 55.6 s for 24 h,
+    // 7 and 30 days ended 503 (prod 2026-11-08, after the 2026-08-08 incident
+    // that first capped this window). The rollup makes 30 days as cheap as 24 h.
+    const hours = Math.max(1, Math.min(24 * 30, parseInt(c.req.query('hours') ?? '24') || 24));
     // The panel polls this and a reload starts it again, so without this every
     // load ran the whole aggregate, on request connections. Prod 2026-11-07 12:04-12:08:
     // one open panel, 7 overlapping loads of 53-128 s, 4 ended 503 at the statement
@@ -1365,27 +1362,39 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // be the only surface that could not see request revenue at all — requests
       // were metered, priced, charged and shown on the customer's dashboard, and
       // reported here as nothing.
+      // FROM THE HOURLY ROLLUP (adminRollups.ts), not the raw usage: whole hours,
+      // the current one included, so the window is `hours` buckets ending now.
+      // One read of at most hours × (orgs × classes) small rows replaces five
+      // scans of the raw events (prod 2026-11-08: 55.6 s for 24 h; 7 and 30
+      // days never answered).
       const toMs = Date.now();
-      const fromMs = toMs - hours * 3600_000;
-      const usageQ = (pred: any) => sql`
-        SELECT
-          COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
-          COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
-                            WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-          COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
-          COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-          -- Requests are priced per request, not per unit-second, so they cannot be
-          -- recomputed from a quantity and a current rate the way cpu/ram/storage
-          -- are. The µ$ the receipt froze is the only honest figure, and it is
-          -- summed here rather than modelled.
-          COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-          -- Egress, template builds and user snapshots: likewise summed at the
-          -- price each settlement stamped, never modelled.
-          COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
-        FROM ${usageWindow(fromMs)} usage_events
-        WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${pred}`;
-      const [u]   = (await read.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
-      const [uin] = (await read.execute(usageQ(internalPred))) as any[];               // internal → spend
+      const fromMs = Math.floor(toMs / 3600_000) * 3600_000 - (hours - 1) * 3600_000;
+      const F = sql`bucket >= ${new Date(fromMs).toISOString()}::timestamptz`;
+      const usageRows = (await read.execute(sql`
+        SELECT org_id, event_type, size_class,
+               COALESCE(SUM(quantity), 0)::float8 AS q, COALESCE(SUM(micros), 0)::float8 AS m, COALESCE(SUM(qty_price), 0)::float8 AS qp
+          FROM admin_usage_hourly
+         WHERE ${F} AND event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()})
+         GROUP BY 1, 2, 3`)) as any[];
+      const internalIds = new Set<string>(['org_pool_warm_internal', ...internalRows.map((r: any) => String(r.id))]);
+      const METER = new Set(['sandbox.egress', 'sandbox.residential_proxy', 'template.build', 'sandbox.snapshot', 'inference.tokens']);
+      // The same sums the raw read made, per org: cpu/ram/storage unit-seconds,
+      // requests at their frozen price, meters at the price each settlement stamped.
+      const sumUse = (rs: any[]) => {
+        const o = { cpu_s: 0, ram_gib_s: 0, storage_gib_s: 0, requests: 0, request_micros: 0, meter_micros: 0 };
+        for (const r of rs) {
+          const q = Number(r.q) || 0;
+          if (r.size_class === 'cpu') o.cpu_s += q;
+          else if (r.size_class === 'ram_gib') o.ram_gib_s += q;
+          else if (r.size_class === 'ram_mb') o.ram_gib_s += (q * 10) / 1024;
+          else if (r.size_class === 'storage' && r.event_type === 'sandbox.uptime') o.storage_gib_s += q;
+          if (r.size_class === 'requests') { o.requests += q; o.request_micros += Number(r.qp) || 0; }
+          if (METER.has(r.event_type)) o.meter_micros += Number(r.m) || 0;
+        }
+        return o;
+      };
+      const u = sumUse(usageRows.filter((r) => !internalIds.has(r.org_id)));    // external → revenue
+      const uin = sumUse(usageRows.filter((r) => internalIds.has(r.org_id)));  // internal → spend
       const useOf = (r: any) => ({
         cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
         requests: Number(r.requests ?? 0),
@@ -1406,19 +1415,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
       const internalSpendUsd = costOf(intUse, cur);
       // per-internal-org spend at current rates, for the finance panel breakdown.
-      const intByOrg = (await read.execute(sql`
-        SELECT org_id,
-               COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
-               COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
-                                 WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-               COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
-               COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-               COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-               COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
-          FROM ${usageWindow(fromMs)} usage_events
-         WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${internalPred}
-         GROUP BY org_id
-      `)) as any[];
+      const intByOrg = [...internalIds].map((org_id) => ({ org_id, ...sumUse(usageRows.filter((r) => r.org_id === org_id)) }))
+        .filter((r) => r.cpu_s || r.ram_gib_s || r.storage_gib_s || r.requests || r.meter_micros);
       const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
       intName.set('org_pool_warm_internal', 'warm pool');
       const internalOrgs = intByOrg
@@ -1439,10 +1437,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // frozen on each event) + the live per-host cost list for the inline editor.
       const bucket = hours <= 48 ? 'hour' : 'day';
       const seriesRows = (await read.execute(sql`
-        SELECT date_trunc(${bucket}, ts) AS bucket,
-               SUM(${usageMicros()})/1e6 AS revenue_usd
-          FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-         WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
+        SELECT date_trunc(${bucket}, bucket AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket, SUM(micros)/1e6 AS revenue_usd
+          FROM admin_usage_hourly
+         WHERE ${F} AND event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
          GROUP BY 1 ORDER BY 1
       `)) as any[];
       const hostRows = (await read.execute(sql`

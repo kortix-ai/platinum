@@ -1553,6 +1553,11 @@ export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Pro
   const rows = await ex.select({ fp: volumes.storageConfigFingerprint, format: volumes.volFormat }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
+  return mountPlacementForRows(rows);
+}
+
+/** Shared by the ordinary read and the ordered resident START batch. */
+export function mountPlacementForRows(rows: Array<{ fp: string | null; format: number | null }>): VolNeeds {
   if (!rows.length) return { minVolV: 0, volFingerprint: null };
   const minChunkV = minChunkVFor(rows.map((r: { format: number | null }) => volumeFormat({ volFormat: r.format })));
   return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
