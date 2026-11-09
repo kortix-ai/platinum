@@ -324,6 +324,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/files/find": {
         parameters: {
             query?: never;
@@ -1618,6 +1634,29 @@ export interface components {
             lines: string[];
             /** @description The file has more lines than were returned. */
             truncated: boolean;
+        };
+        /** @description One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on. */
+        SandboxEvent: {
+            /** @description Opaque event id; pass the last one as ?before= for the next page. */
+            id: string;
+            /** Format: date-time */
+            time: string;
+            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational. */
+            type: string;
+            /** @enum {string} */
+            severity: "info" | "warn" | "error";
+            /** @description A short sentence for people. Do not parse it; use `type`. */
+            message: string;
+            /** @description Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise. */
+            detail: {
+                [key: string]: number;
+            };
+        };
+        SandboxEvents: {
+            /** @description Newest first. */
+            events: components["schemas"]["SandboxEvent"][];
+            /** @description Pass as ?before= to read older events; null when there are none. */
+            next_cursor: string | null;
         };
         SandboxState: {
             id: string;
@@ -3610,6 +3649,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                before?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxEvents"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
