@@ -272,8 +272,8 @@ func volIsTimeout(err error) bool {
 const volCatalogStoredMax = 512
 
 // hostCatalogCache: one per host-agent process, shared by every commit and upload on the host. 100k refs
-// (~290 B each with the list and map, ~30 MB) for 30 minutes: a burst of boxes from one template commits
-// well inside that, and it is far inside the sweep's quarantine-then-trash window.
+// (292 B each with the list and map, 27.8 MiB for 100k: measured with runtime.MemStats on the bench) for
+// 30 minutes, against a pack trash window of at least 48 h (vol/gc.ts trashMs).
 var hostCatalogCache = volimg.NewCatalogCache(100_000, 30*time.Minute)
 
 var volCatalogCacheLogStart sync.Once

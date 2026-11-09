@@ -12,10 +12,10 @@ import (
 // "stored" and what this host's uploads stored themselves. A write asks the catalog only about the chunks
 // the cache does not know.
 //
-// Why: hundreds of near-identical boxes (one template, one boot) committing in a burst ask the catalog
-// about the same chunks again and again. Prod 2026-11-09 14:53-15:23: claims looked up 20-39k chunks a
-// minute, ~100% of them already stored (the catalog's own tallies), about 650 cold index reads a second on
-// the 79 M-row catalog table, and every database write on the control plane got slower meanwhile.
+// Why: near-identical boxes (one template, one boot) committing in a burst ask the catalog about the same
+// chunks again and again. Prod 2026-11-09, the catalog's own tallies ([vol] catalog: lines): 14:53-15:23
+// claims looked up as many as 42.6k chunks a minute (p50 14.3k), every one of them already stored, in the
+// 81 M-row catalog table; 16:45-17:30 hosts reported 4.0 M stored chunks, 3.68 M of them already there.
 //
 // Why it is safe: an answer from here is a hint exactly like the catalog's. Every pack a write reuses is
 // claimed in the object store once per write (claimPack), and a pack that is missing marks itself gone,
@@ -159,10 +159,11 @@ const cacheNothingMax = 2
 // A claim the catalog answers nothing still answers the hits: that is when the cache matters most. The
 // catalog answers nothing when it is busy (no database connection within its wait, or a call past its
 // 3 s bound) or the upload's budget there is spent, and after two such answers in a row the writer stores
-// the rest of its write without asking. Prod 2026-11-09 17:08-17:13, the pi batch: big commits (up to
-// ~47k chunks, ~1 GB) were answered nothing that way, one after another, and stored their chunks again;
-// the catalog counted 95% of the chunks reported in the peak minutes as already stored. After
-// cacheNothingMax such answers in a row this write asks the catalog nothing more and answers from here.
+// the rest of its write without asking. Prod 2026-11-09 17:08-17:13, host .125: big commits (up to 55.5k
+// new chunks, or 1.0 GB raw, a commit) logged two nothing answers in a row, one commit after another, and
+// stored the rest of their chunks again; in the three biggest report minutes the catalog counted 95.0-96.8%
+// of the reported chunks as already stored. After cacheNothingMax such answers in a row this write asks the
+// catalog nothing more and answers from here.
 func (cc *cachedCatalog) Claim(ctx context.Context, org, volumeID, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
 	cc.c.forgetPacks(org, gone)
 	var hits []CatalogEntry

@@ -70,8 +70,8 @@ func catStates(es []CatalogEntry) map[SHA]string {
 	return m
 }
 
-// The pi-batch shape (prod 2026-11-09): box after box commits the same chunks. The first box asks the
-// catalog; the boxes after it ask only about what is new to them.
+// A burst of near-identical boxes (prod 2026-11-09): box after box commits the same chunks. The first box
+// asks the catalog; the boxes after it ask only about what is new to them.
 func TestCatalogCacheAnswersRepeatedChunksWithoutAskingTheCatalog(t *testing.T) {
 	inner := &countingCatalog{stored: map[string]map[SHA]ChunkRef{"org_a": {
 		catSha(1): catRef(1, 9, 100), catSha(2): catRef(2, 9, 100), catSha(3): catRef(3, 9, 100)}}}
@@ -231,8 +231,8 @@ func (k *nothingCatalog) Claim(ctx context.Context, org, v, u string, chunks []C
 	return nil, nil
 }
 
-// The pi batch's big commits (prod 2026-11-09): the busy catalog answered their claims nothing, and the
-// writer stored the rest of each commit again. The hits are still answered here; after cacheNothingMax
+// Big commits on prod (2026-11-09 17:08-17:13, host .125): the catalog answered their claims nothing twice in
+// a row, and the writer stored the rest of each commit again. The hits are still answered here; after cacheNothingMax
 // nothing answers in a row the write asks the catalog no more; a claim with no hit is still answered
 // nothing, so the writer's own streak sees the catalog as it is.
 func TestCatalogCacheAnswersHitsWhenTheCatalogAnswersNothing(t *testing.T) {
