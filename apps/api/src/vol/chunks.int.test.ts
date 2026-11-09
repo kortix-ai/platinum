@@ -303,27 +303,38 @@ dbTest('a claim that runs past its time answers nothing and costs its own time, 
   // A stored row of a pack the writer found gone, held by an open
   // transaction: the claim's delete of it waits on its row lock (one row, so
   // suites running beside this one are not held up).
-  await reported(orgId, 'vc_budget_holder', [ref(c, p, 100)]);
+  // Every precondition of the wait is asserted, not assumed: on main's Dev deploy of 8db3f9e78
+  // (2026-11-09) the claim below answered 'mine' in 3.8 ms, i.e. it never waited on the lock, and the
+  // test died with the lock still held, which hung the file's cleanup for bun's 5 s default.
+  expect(await reported(orgId, 'vc_budget_holder', [ref(c, p, 100)])).toBe(1);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(1);
   chunkFilter.reset();
   chunkFilter.probable(orgId, []);
   await chunkFilter.settled();
+  // The claim must go to the database for c: a filter that does not hold it would answer 'mine' at once.
+  const f = chunkFilter.probable(orgId, [c]);
+  expect(f === null || f.has(c), 'the filter must hold the stored chunk (or not be read yet)').toBe(true);
   let release!: () => void;
   const held = new Promise<void>((r) => { release = r; });
-  let locked!: () => void;
-  const isLocked = new Promise<void>((r) => { locked = r; });
+  let locked!: (n: number) => void;
+  const isLocked = new Promise<number>((r) => { locked = r; });
   const holder = pg.begin(async (tx) => {
-    await tx`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c} FOR UPDATE`;
-    locked();
+    const rows = await tx`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c} FOR UPDATE`;
+    locked(rows.length);
     await held;
   });
-  await isLocked;
-  const t0 = Date.now();
-  expect(await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [p], { callMs: 300 })).toEqual([]);
-  expect(Date.now() - t0).toBeLessThan(2_500);
-  // Charged what it spent, not the whole budget.
-  expect(catalogBudgetLeft(up)).toBeGreaterThan(CATALOG_UPLOAD_BUDGET_MS - 2_500);
-  release();
-  await holder;
+  try {
+    expect(await isLocked, 'the holder must hold the stored row').toBe(1);
+    const t0 = Date.now();
+    expect(await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [p], { callMs: 300 })).toEqual([]);
+    expect(Date.now() - t0).toBeLessThan(2_500);
+    // Charged what it spent, not the whole budget.
+    expect(catalogBudgetLeft(up)).toBeGreaterThan(CATALOG_UPLOAD_BUDGET_MS - 2_500);
+  } finally {
+    // However the test ends, the lock goes: a held row lock hung afterAll's DELETE (5 s default).
+    release();
+    await holder.catch(() => {});
+  }
   // The upload's next claim is answered from the database, gone pack and all.
   expect((await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [p]))[0]!.state).toBe('mine');
   expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(0);
@@ -334,7 +345,7 @@ dbTest('a claim that runs past its time answers nothing and costs its own time, 
     expect(await claimChunks(orgId, 'vc_budget_spent', [{ sha: sha('budget-new'), raw: 100 }], [p])).toEqual([]);
     expect(Date.now() - t1).toBeLessThan(50);
   } finally { restore(); resetCatalogBudgets(); }
-});
+}, 30_000);
 
 dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-sized batches, stored, then found stored by a retry', async () => {
   const { claimChunks, chunksStored, chunkReportsDrained, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget } = await import('./chunks');
