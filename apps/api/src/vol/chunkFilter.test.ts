@@ -115,6 +115,35 @@ describe('ChunkFilters', () => {
     expect(t.scans.length).toBe(3);
   });
 
+  test('a chunk recorded while a pass still reads the table\'s size is kept: the next claim finds it, for a new org and on a rebuild', async () => {
+    const t = table();
+    let open: () => void = () => {};
+    let held: Promise<void> | null = null;
+    // The size is read before the row lands; the pass then waits, as on a
+    // round trip, before it builds its filters.
+    const src: FilterSource = { ...t.src, async pages() { const n = await t.src.pages(); if (held) await held; return n; } };
+    const hold = () => { held = new Promise((r) => { open = () => { held = null; r(); }; }); };
+    let now = 0;
+    const f = new ChunkFilters(src, { scanPages: 1, pauseMs: 0, now: () => now });
+    hold();
+    expect(f.probable('org_a', [sha('x')])).toBeNull();
+    t.insert('org_a', sha('x'));
+    f.stored('org_a', [sha('x')]);
+    open();
+    await f.settled();
+    expect([...f.probable('org_a', [sha('x')])!]).toEqual([sha('x')]);
+    // A rebuild replaces a ready org's filter: a row recorded while it sizes
+    // must not go with the old one.
+    now += FILTER_REBUILD_MS;
+    hold();
+    f.probable('org_a', [sha('y')]);
+    t.insert('org_a', sha('y'));
+    f.stored('org_a', [sha('y')]);
+    open();
+    await f.settled();
+    expect([...f.probable('org_a', [sha('x'), sha('y')])!].sort()).toEqual([sha('x'), sha('y')].sort());
+  });
+
   test('one pass reads the heap once for every org waiting; an org first claimed after it waits for the next, at most one per interval', async () => {
     const t = table(1);
     for (const o of ['o1', 'o2', 'o3', 'o4']) for (let i = 0; i < 5; i++) t.insert(o, sha(`${o}-${i}`));
