@@ -4573,11 +4573,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A plain keyed spawn may carry only its authoritative key SELECT while
     // these external autocommit gates run. Never hold a request connection
     // waiting on another when the spawn bound is disabled (or the pool is too
-    // small). Capability-bearing creates keep the ordinary late read wave.
+    // small). Secrets/policy/scratch/snapshot creates keep the late read wave.
+    // Mounts retain their reservation requirements and locked write pass below.
     const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
-      && preparedMounts.length === 0 && heldMounts.length === 0
       && !snapshotConfigForTemplate(tpl.name, tpl.id);
     let gates: Promise<Response | null> | undefined;
     // Owned by the request, not a transaction callback: read-only backend and
@@ -4868,7 +4868,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
 
-      // Plain cold creates need no host capability or snapshot inventory.
+      // Capability-free cold creates need no host/snapshot inventory read.
+      // Mount capabilities were required by reservation; mount rows and their
+      // locked freshness/single-writer checks still run unchanged below.
       // The live name/CID unique indexes, not their advisory probes, arbitrate
       // concurrent owners. Only the first admitted, unlocked attempt may omit
       // that read wave: retries retain the ordinary fresh CID allocator and
@@ -4877,7 +4879,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const plainIdentity = !!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
-        && preparedMounts.length === 0 && heldMounts.length === 0
         && !snapshotConfigForTemplate(tpl.name, tpl.id);
       plainIdentityAttempt = plainIdentity;
       let placement: Awaited<ReturnType<typeof schedule>>;
@@ -5083,6 +5084,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Drain every reply and prefer row failure to aborted mount queries.
         const t0 = performance.now();
         const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        if (plainIdentity) plainInserted = ordered[0];
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         // Timing only: settles never change, and both handlers swallow, so nothing here can
         // reject or reorder the joins below.
