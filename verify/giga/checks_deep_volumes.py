@@ -860,8 +860,10 @@ def _large_save(ctx, v):
     raise_bad(bad)
 
 
-# The host's stored line for one mount commit (vold: "commit vc_... behind: ... new=N (B) dedup=M ...").
-STORED_LINE = re.compile(r"commit (vc_\w+) behind: .*? new=(\d+) \(\d+ B\) dedup=(\d+)")
+# The host's stored line for one mount commit: vold logs "commit vc_... behind: ... new=N (B) dedup=M" for a
+# save stored after its ack (chunkbehind.go) and "commit vc_... chunked: ... new=N (B) dedup=M" for one
+# stored before it (commit.go).
+STORED_LINE = re.compile(r"commit (vc_\w+) (?:behind|chunked): .*? new=(\d+) \(\d+ B\) dedup=(\d+)")
 # The host's chunk-catalog cache, once a minute while claims run (host-agent vol_chunks.go).
 CACHE_LINE = re.compile(r"vol chunk catalog cache: last minute (\d+) chunks answered here, (\d+) asked of the catalog")
 
@@ -876,7 +878,7 @@ def _stored(ctx, sid, since, commit, timeout=240):
     seen = {}
 
     def ok():
-        for line in _host_log(ctx, sid, since, f"commit {commit} behind:").splitlines():
+        for line in _host_log(ctx, sid, since, f"commit {commit} ").splitlines():
             m = STORED_LINE.search(line)
             if m and m.group(1) == commit:
                 seen["v"] = (int(m.group(2)), int(m.group(3)))
