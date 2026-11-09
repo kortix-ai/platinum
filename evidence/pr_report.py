@@ -558,12 +558,19 @@ def dynamic_results(docs, gates):
 
 def dynamic_chart(docs, gates):
     """The panel image of this PR's dynamic tests as the release gate ran them on the lane: each
-    check's own timings (median, ms; at most 3 per check), or its wall time when it records none.
-    Empty before a gate carried the PR, or when no check it names recorded a number."""
+    check's own timings (median, ms; 8 bars shared by the checks, at least 3 each); else its numeric metrics (a check like
+    root_disk_restart records root_restart_s, automation_policy accepted_user_agent_bytes, no
+    timing: their panels were empty); else its wall time. Empty before a gate carried the PR, or
+    when no check it names recorded a number."""
     checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
     if not checks:
         return ""
-    names, bars, ok, bad = [], [], 0, 0
+    names, bars, ok, bad, ms_only = [], [], 0, 0, True
+    # The panel holds 8 bars: a PR that names one check shows all of its numbers (#3124's
+    # repeat_env_start, the one its change is about, was its 4th timing), several share them.
+    named = sum(1 for _, d, _ in docs for t in d.get("tests") or []
+                if isinstance(t, dict) and t.get("kind") == "giga" and GIGA_ID.search(str(t.get("id", ""))))
+    per = max(3, 8 // max(named, 1))
     for _, d, _ in docs:
         for t in d.get("tests") or []:
             m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
@@ -575,10 +582,16 @@ def dynamic_chart(docs, gates):
             check = m.group(1).rsplit(".", 1)[-1]   # the label names the check and its timing; the table has the full id
             tim = [(k, sorted(v)[len(v) // 2]) for k, v in (row.get("timings") or {}).items()
                    if isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)]
+            num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+            met = [(k, v) for k, v in (row.get("metrics") or {}).items() if num(v)]
             if tim:
-                for k, v in tim[:3]:
+                for k, v in tim[:per]:
                     names.append((check, k)); bars.append(round(v, 1))
-            elif isinstance(row.get("wall_ms"), (int, float)) and not isinstance(row.get("wall_ms"), bool):
+            elif met:
+                ms_only = False
+                for k, v in met[:per]:
+                    names.append((check, k)); bars.append(round(v, 2) if isinstance(v, float) else v)
+            elif num(row.get("wall_ms")):
                 names.append((check, "wall")); bars.append(round(row["wall_ms"], 1))
     if not bars:
         return ""
@@ -586,8 +599,9 @@ def dynamic_chart(docs, gates):
     # label leads with its check.
     one = len({c for c, _ in names}) == 1
     labels = [k if one and k != "wall" else f"{c} {k}" for c, k in names[:8]]
-    return chart(f"Dynamic tests on the lane, release gate: {ok} pass, {bad} not passing (median ms)",
-                 _axis_labels(labels, 40), bars[:8], y="ms", colors="#2a9d8f, #af8de8")
+    unit = "median ms" if ms_only else "median ms; a metric in its own unit, named on its bar"
+    return chart(f"Dynamic tests on the lane, release gate: {ok} pass, {bad} not passing ({unit})",
+                 _axis_labels(labels, 40), bars[:8], y="ms" if ms_only else "value", colors="#2a9d8f, #af8de8")
 
 
 def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None):

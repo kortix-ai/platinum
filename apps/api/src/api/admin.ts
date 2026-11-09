@@ -266,8 +266,18 @@ export async function pageRows(rowsQuery: any, limit: number, offset: number): P
  * and its next button is driven by has_more, so an understated total cannot
  * strand it. The new bundle renders "50+" and suppresses the page count.
  */
-export async function boundedCount(countable: any | null, atLeast: number): Promise<{ total: number; exact: boolean }> {
+export async function boundedCount(countable: any | null, atLeast: number, opts: { table?: string } = {}): Promise<{ total: number; exact: boolean }> {
   if (!countable) return { total: atLeast, exact: false };
+  // A LIMITED COUNT IS NOT CHEAP ON A HOT TABLE. Counting 10,001 rows of
+  // host_commands took 11.7 s on prod (2026-11-09): an index-only scan, but the
+  // table is updated constantly, so every entry was a random heap fetch. When the
+  // planner's estimate for the table is far past the cap, the answer is "more
+  // than COUNT_CAP" without reading a row. 5× keeps a stale estimate from
+  // claiming that for a table that really holds fewer.
+  if (opts.table) {
+    const [e] = (await db.execute(sql`SELECT reltuples::float8 AS n FROM pg_class WHERE oid = to_regclass(${opts.table})`)) as any[];
+    if (Number(e?.n ?? -1) > COUNT_CAP * 5) return { total: COUNT_CAP, exact: false };
+  }
   const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${countable} LIMIT ${COUNT_CAP + 1}) t`);
   const n = Number((r as any[])[0]?.count ?? 0);
   return n > COUNT_CAP ? { total: COUNT_CAP, exact: false } : { total: n, exact: true };
@@ -497,6 +507,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { total, exact } = await boundedCount(
       q ? null : sql`SELECT 1 FROM audit_events`,
       offset + rows.length + (hasMore ? 1 : 0),
+      { table: 'audit_events' },
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
@@ -567,6 +578,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { total, exact } = await boundedCount(
       q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`,
       offset + rows.length + (hasMore ? 1 : 0),
+      { table: 'host_commands' },
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
@@ -1932,6 +1944,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              -- request path uses, so the admin list can never show a tenant as
              -- frozen after the freeze has already lapsed.
              (sus.org_id IS NOT NULL) AS suspended,
+             -- Archived (soft-deleted): the panel hides these by default.
+             EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id) AS archived,
              sus.reason AS suspension_reason,
              sus.expires_at AS suspension_expires_at,
              sus.cleanup_grace_hours AS suspension_cleanup_grace_hours
@@ -1939,10 +1953,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN org_suspensions sus
           ON sus.org_id = o.id AND sus.expires_at > now()
    LEFT JOIN (
-              SELECT org_id,
-                     COUNT(*) FILTER (WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')) AS active,
-                     COALESCE(SUM(CASE WHEN deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted') THEN gpus ELSE 0 END), 0) AS gpus_in_use
+              -- The live set in WHERE, not in a FILTER: the FILTER form aggregated
+              -- all 275k sandboxes, deleted included (3.6 s on prod, 2026-11-09);
+              -- this reads only live rows (sandboxes_live_state_idx).
+              SELECT org_id, COUNT(*) AS active, COALESCE(SUM(gpus), 0) AS gpus_in_use
                 FROM sandboxes
+               WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')
                GROUP BY org_id
              ) s ON s.org_id = o.id
        WHERE o.id != 'org_pool_warm_internal'

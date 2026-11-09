@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "claim-env-by-version",
+ "pr": 3124,
+ "commit": "13392317c90429afc8ce9e81b5a31fa2022b1886",
+ "claim": "A start of a box whose by-reference env this process delivered before, at the same env_version, attaches the env with no database query (before: one round trip, 54 ms p50 for Kortix starts on prod).",
+ "metrics": [
+  {
+   "name": "database queries the poll makes to attach a by-reference env on a repeat start at the same env_version",
+   "unit": "queries",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/hostCommandEnv.value-cache.int.test.ts, db.execute counted around attachEnvByRef; before = the same test on the parent commit"
+  },
+  {
+   "name": "prod Kortix start, env attach in the poll ([poll-timing] env)",
+   "unit": "ms p50",
+   "before": 54,
+   "after": null,
+   "n": 11,
+   "where": "prod",
+   "source": "[poll-timing] lines on pt-cp (#3109), Kortix org starts 2026-11-09 00:40-01:05 UTC; claim 23 ms in the same lines. After: measured once deployed"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/hostCommandEnv.value-cache.int.test.ts::a start of a box this process delivered before attaches its env with no query; a changed env is read again",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=local-migrated-db bun test src/hostCommandEnv.value-cache.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On the parent commit the repeat start's delivery makes 1 query (Expected: 0, Received: 1). With the change 4/4 pass; hostCommandClaim 10/10, start-carries-env 11/11, create-env-by-ref 3/3, commandLongPoll 17/17 still pass."
+  },
+  {
+   "id": "verify/giga/checks_keyed_create.py::lifecycle.large_env_repeat_values",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 giga.py run --target lane --check lifecycle.large_env_repeat_values --parallel 1",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "A correctness check of the cached path: big repeated env values reach the guest intact through create, stop and start. PASS on the lane in the release gate of 8aa02d5b3 (2026-11-08 16:35, Features: #3098 large_env_repeat_values pass), the reference without this change. This head: the bench worker's run, posted as Benchmaxxer / dynamic."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod start env attach after the change",
+   "why": "needs the deploy; the lane's database is on loopback, where the round trip this removes costs ~0 ms"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/hosts.env_value_hash_min_bytes 0 (the whole read, no cache), or revert #3124. No schema, host or guest change.",
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "8aa02d5b339649aec8c17993961c89ea8830450a",
+   "result": "pass",
+   "detail": "lifecycle.large_env_repeat_values on the lane in the release gate of 8aa02d5b3 (before this change, the reference): PASS. The PR runner runs it on this head (Benchmaxxer / dynamic).",
+   "source": "preprod gate 8aa02d5b3, 2026-11-08 16:35 UTC (attempt 3)"
+  }
+ ]
+}

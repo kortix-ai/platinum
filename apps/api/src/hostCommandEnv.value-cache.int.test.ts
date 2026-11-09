@@ -64,16 +64,17 @@ const create = async (envVars: Record<string, string>) => {
 };
 
 /** The host's side of /commands/poll, as the route runs it, with the bytes the env read brought back. */
-const deliver = async (id: string) => {
+const deliver = async (id: string, op = 'sandbox.create') => {
   const { claimHostCommands } = await import('./hostCommandClaim');
   const { attachArchiveRefs } = await import('./archiveTarballReap');
   const { attachEnvByRef } = await import('./hostCommandEnv');
   const { db } = await import('./db/client');
   const claimed = await attachArchiveRefs(await claimHostCommands(HOST, 50));
   const real = db.execute.bind(db);
-  let bytes = 0;
+  let bytes = 0, queries = 0;
   const spy = spyOn(db, 'execute').mockImplementation((async (q: any) => {
     const r = await real(q);
+    queries++;
     bytes += Buffer.byteLength(JSON.stringify(r));
     return r;
   }) as any);
@@ -83,9 +84,18 @@ const deliver = async (id: string) => {
   } finally {
     spy.mockRestore();
   }
-  const cmd = out.find((r: any) => r.sandbox_id === id && r.op === 'sandbox.create');
+  const cmd = out.find((r: any) => r.sandbox_id === id && r.op === op);
   expect(cmd).toBeTruthy();
-  return { env: cmd.payload.envVars as Record<string, string>, bytes };
+  expect('sandbox_env_version' in cmd).toBe(false);   // read by the poll, never delivered
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${id} AND finished_at IS NULL`;
+  return { env: cmd.payload.envVars as Record<string, string>, bytes, queries };
+};
+
+/** A start of the box by reference, as POST /start enqueues one for a big env. */
+const enqueueStart = async (id: string) => {
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, attempts, max_attempts)
+            VALUES (${'cmd_start_' + Math.random().toString(36).slice(2, 12)}, ${HOST}, ${id}, 'sandbox.start',
+                    ${pg!.json({ sandboxId: id, envVarsFromSandbox: 1 })}, 'pending', now(), 0, 1)`;
 };
 
 describe('a by-reference env whose big values repeat', () => {
@@ -109,6 +119,25 @@ describe('a by-reference env whose big values repeat', () => {
     expect(c.env).toEqual(env);
     expect(c.bytes).toBeGreaterThan(81 * 1024);
     expect(c.bytes).toBeLessThan(V0.length);                    // V0 was not read again
+  });
+
+  dbTest('a start of a box this process delivered before attaches its env with no query; a changed env is read again', async () => {
+    // Prod 2026-11-09 ([poll-timing], after #3098): one tenant's starts still spent 54 ms attaching the env.
+    const { resetEnvValueCache } = await import('./hostCommandEnv');
+    resetEnvValueCache();
+    const env = { KORTIX_COMPILED_AGENT_CONFIG_GZ_0: V0, KORTIX_COMPILED_AGENT_CONFIG_GZ_1: V1, BOX: 'v1' };
+    const id = await create(env);
+    expect((await deliver(id)).env).toEqual(env);               // the create: read, and remembered at its version
+    await enqueueStart(id);
+    const again = await deliver(id, 'sandbox.start');
+    expect(again.env).toEqual(env);
+    expect(again.queries).toBe(0);                              // no round trip at all
+    // A PATCH /env: the trigger bumps env_version, so the next start reads the env again.
+    await pg!`UPDATE sandboxes SET env_vars = ${pg!.json({ ...env, BOX: 'v2' })} WHERE id = ${id}`;
+    await enqueueStart(id);
+    const changed = await deliver(id, 'sandbox.start');
+    expect(changed.env).toEqual({ ...env, BOX: 'v2' });
+    expect(changed.queries).toBeGreaterThan(0);
   });
 
   dbTest('0 reads the whole env, as before', async () => {

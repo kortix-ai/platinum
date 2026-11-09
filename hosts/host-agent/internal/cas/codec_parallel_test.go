@@ -2,6 +2,7 @@ package cas
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"math/rand"
 	"runtime"
@@ -55,32 +56,50 @@ func TestDecodeChunkRunsInParallel(t *testing.T) {
 	}
 	blob := encodeChunk(parallelChunk())
 	const rounds = 40
-
-	best := 10.0
-	for attempt := 0; attempt < 3; attempt++ {
-		start := time.Now()
-		decodeLoop(t, blob, workers*rounds)
-		serial := time.Since(start)
-
-		start = time.Now()
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				decodeLoop(t, blob, rounds)
-			}()
+	decode := func(n int) { decodeLoop(t, blob, n) }
+	// Plain hashing, timed the same way and right beside each decode measurement: a runner that
+	// cannot run 4 CPU-bound goroutines at once cannot show 4 decoders in parallel either (#3108's
+	// go (hosts/host-agent), 2026-11-08: best of three 1.05 on a shared CI runner). An attempt counts
+	// only when the machine showed real parallelism in that same attempt.
+	hash := func(n int) {
+		b := make([]byte, 64<<10)
+		for i := 0; i < n; i++ {
+			sum := sha256.Sum256(b)
+			b[0] = sum[0]
 		}
-		wg.Wait()
-		parallel := time.Since(start)
-
-		if ratio := float64(parallel) / float64(serial); ratio < best {
-			best = ratio
+	}
+	best, counted := 10.0, 0
+	for attempt := 0; attempt < 5 && counted < 3; attempt++ {
+		if cpu := parallelRatio(workers, hash, 400); cpu > 0.6 {
+			continue
 		}
+		counted++
+		if r := parallelRatio(workers, decode, rounds); r < best {
+			best = r
+		}
+	}
+	if counted == 0 {
+		t.Skipf("this machine never ran %d CPU-bound goroutines in parallel: no baseline to judge the decoder against", workers)
 	}
 	if best > 0.8 {
 		t.Fatalf("%d parallel decoders took %.2f of the serial wall time; decodes are queueing on one slot", workers, best)
 	}
+}
+
+// parallelRatio: (wall time of `workers` goroutines each doing work(n)) over (one goroutine doing
+// work(workers*n)). Near 1/workers where the cores exist, near 1 where they do not.
+func parallelRatio(workers int, work func(n int), n int) float64 {
+	start := time.Now()
+	work(workers * n)
+	serial := time.Since(start)
+	start = time.Now()
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); work(n) }()
+	}
+	wg.Wait()
+	return float64(time.Since(start)) / float64(serial)
 }
 
 // BenchmarkDecodeChunkFanout reports chunks/s at the fetch fan-out the host

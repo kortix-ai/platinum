@@ -880,8 +880,11 @@ let running = false;
 export function startBoundarySentinel(
   isLeader: () => boolean = () => true,
   opts: { tickMs?: number; summaryEveryMs?: number; invariantEveryMs?: number; ex?: { execute: (q: any) => Promise<any> } } = {},
-): () => void {
-  if (running) return () => { running = false; };
+): () => Promise<void> {
+  // The stop function resolves once the loop has exited, so a scan that was in flight when it was
+  // called cannot publish after it (a test that clears the boundary next saw that late pass bring back
+  // the carried invariant result: billingSentinel.int on #3124's CI, 2026-11-09).
+  if (running) return async () => { running = false; };
   running = true;
   const tickMs = opts.tickMs ?? SENTINEL_TICK_MS;
   const summaryEveryMs = opts.summaryEveryMs ?? SENTINEL_SUMMARY_EVERY_MS;
@@ -891,7 +894,7 @@ export function startBoundarySentinel(
   const ex = opts.ex ?? billingReadDb();
   console.log(`[billing-sentinel] post-cutover watch starting `
     + `(cycle=${tickMs >= 1000 ? `${Math.round(tickMs / 1000)}s` : `${tickMs}ms`}, leader only)`);
-  (async () => {
+  const loop = (async () => {
     let lastSummary = 0;
     let lastInvariantPass = 0;
     while (running) {
@@ -921,5 +924,5 @@ export function startBoundarySentinel(
       await Bun.sleep(tickMs);
     }
   })();
-  return () => { running = false; };
+  return () => { running = false; return loop; };
 }
