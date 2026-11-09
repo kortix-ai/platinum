@@ -49,8 +49,16 @@ func decodeLoop(t testing.TB, blob []byte, n int) {
 // Timing, because the queue is inside the library and only shows up as wall
 // clock. Best of three so a noisy runner cannot fail it: a serial decoder can
 // never get below 1.0, and a parallel one sits near 1/workers.
+//
+// Not under the race detector: tests.yml runs go (hosts/host-agent) with -race on a 4-vCPU runner beside
+// other packages, and there the wall clock judges the detector and the neighbours, not the decoder
+// (2026-11-09, #3156's run: 0.89 with the hash baseline passing; that PR changed no Go).
+// TestDecoderHasMoreThanOneSlot guards the same bug without a clock.
 func TestDecodeChunkRunsInParallel(t *testing.T) {
 	const workers = 4
+	if raceEnabled {
+		t.Skip("wall-clock parallelism under -race measures the race detector; TestDecoderHasMoreThanOneSlot runs instead")
+	}
 	if runtime.GOMAXPROCS(0) < workers {
 		t.Skipf("needs %d procs, have %d", workers, runtime.GOMAXPROCS(0))
 	}
@@ -83,6 +91,25 @@ func TestDecodeChunkRunsInParallel(t *testing.T) {
 	}
 	if best > 0.8 {
 		t.Fatalf("%d parallel decoders took %.2f of the serial wall time; decodes are queueing on one slot", workers, best)
+	}
+}
+
+// The decoder #3048 fixed had one slot: every fetched chunk on a host queued for it. Without a clock:
+// the decoder is built with as many slots as the process has procs, up to zstdDecodeMax, never one
+// on a machine with more than one proc.
+func TestDecoderHasMoreThanOneSlot(t *testing.T) {
+	procs := runtime.GOMAXPROCS(0)
+	got := zstdDecodeConcurrency()
+	if want := min(zstdDecodeMax, procs); got != want {
+		t.Fatalf("decoder slots = %d, want min(%d, GOMAXPROCS %d) = %d", got, zstdDecodeMax, procs, want)
+	}
+	if procs > 1 && got < 2 {
+		t.Fatalf("decoder has %d slot(s) on %d procs: decodes queue one at a time", got, procs)
+	}
+	prev := runtime.GOMAXPROCS(32)
+	defer runtime.GOMAXPROCS(prev)
+	if got := zstdDecodeConcurrency(); got != zstdDecodeMax {
+		t.Fatalf("on 32 procs the decoder has %d slots, want the bound %d", got, zstdDecodeMax)
 	}
 }
 
