@@ -67,9 +67,10 @@ step "Checking this machine"
 [ "$(uname -s)" = Linux ] || die "the control plane installer runs on Linux"
 case "$(uname -m)" in x86_64|amd64) ;; *) die "the published images are linux/amd64 only (this machine is $(uname -m))" ;; esac
 if [ -r /etc/os-release ]; then
+  # Read in a subshell: os-release sets VERSION, which would replace --version.
   # shellcheck disable=SC1091
-  . /etc/os-release
-  case "${ID:-}" in ubuntu|debian) echo "${PRETTY_NAME:-$ID}" ;; *) warn "tested on Ubuntu; this is ${PRETTY_NAME:-unknown}. Continuing." ;; esac
+  os="$(. /etc/os-release; printf '%s|%s' "${ID:-}" "${PRETTY_NAME:-unknown}")"
+  case "${os%%|*}" in ubuntu|debian) echo "${os#*|}" ;; *) warn "tested on Ubuntu; this is ${os#*|}. Continuing." ;; esac
 fi
 
 SUDO=()
