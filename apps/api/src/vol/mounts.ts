@@ -370,7 +370,8 @@ export async function ensureSubimage(
          AND created_at > now() - interval '1 hour'
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
-    if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
+    // Done but with no image row (the hit above found none): a retention sweep took it, or its result was lost; ask again (a cached image answers at once).
+    if (existing[0]?.id && existing[0].status !== 'failed' && existing[0].status !== 'done') return { cmdId: existing[0].id as string, enqueued: false };
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
     }

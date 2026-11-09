@@ -94,3 +94,12 @@ dbTest('a derivation that failed is built again, however it reported the failure
   expect(await ask(h, 'm3')).toBe('pending');
   expect(await builds(h, 'm3')).toBe(2);
 });
+
+dbTest('a finished derivation whose image row is gone is built again', async () => {
+  const h = await head();
+  const payload = { volumeId: volId, orgId, commit: { commitId: h }, subPath: 'gone', maxBytes: SIZE };
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, attempts, max_attempts)
+           VALUES (${'cmd_' + crypto.randomUUID()}, ${hostId}, 'volume.gateway.subimage', ${pg.json(payload)}, 'done', 1, 1)`;
+  expect(await ask(h, 'gone')).toBe('pending');
+  expect(await builds(h, 'gone')).toBe(2);
+});
