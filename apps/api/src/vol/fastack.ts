@@ -20,6 +20,7 @@
 
 import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { retentionDb } from '../retentionDb';
 import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingBlocks } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
@@ -366,7 +367,13 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
   // process has seen the fleet's beats arrive for that long, only a host
   // that is deleted or gone counts as silent.
   const judged = await heartbeatsJudgeable(opts.now ?? Date.now());
-  const groups = await db.execute(sql`
+  // Every read here is the reconciler's, on the background client, never the request pool: the
+  // groups scan of volume_pending_blocks took 2,350 ms on a request connection on prod
+  // (2026-11-09 16:40, '[db.background.slow] … on the request pool, outside any request'), and
+  // the statements pipelined behind it waited, then hit the 5 s hedge: 22 Kortix GETs at 5-9.6 s.
+  // The command it enqueues is a write and stays where enqueueHostCommand puts it.
+  const bg = retentionDb();
+  const groups = await bg.execute(sql`
     SELECT b.volume_id, b.org_id, b.host_id, b.l2_node, count(*)::int AS n
       FROM volume_pending_blocks b
       LEFT JOIN hosts h ON h.id = b.host_id
@@ -377,19 +384,19 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
   `) as Array<{ volume_id: string; org_id: string; host_id: string; l2_node: string | null; n: number }>;
   let dispatched = 0;
   for (const g of groups) {
-    const [busy] = await db.execute(sql`
+    const [busy] = await bg.execute(sql`
       SELECT 1 FROM host_commands WHERE op = 'volume.flush_l2' AND status IN ('pending', 'in_progress') AND finished_at IS NULL
          AND payload->>'volumeId' = ${g.volume_id} AND payload->>'fromHostId' = ${g.host_id}
          AND payload->>'l2Node' IS NOT DISTINCT FROM ${g.l2_node} LIMIT 1
     `) as any[];
     if (busy) continue;
-    const [vol] = await db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, g.volume_id)).limit(1);
+    const [vol] = await bg.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, g.volume_id)).limit(1);
     if (!vol) continue;
     // The copy must come from the writer's own L2 ring: a host with the
     // regional cache on, in the writer's region (the host's own node list is
     // checked on the host, which fails the command retryably if the node is
     // not in it).
-    const [target] = await db.execute(sql`
+    const [target] = await bg.execute(sql`
       SELECT id FROM hosts WHERE state = 'ready' AND vol_v >= ${VOL_V_INLINE_META} AND id <> ${g.host_id}
          AND last_heartbeat > now() - interval '30 seconds'
          AND regional_cache_enabled
@@ -398,7 +405,7 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
        ORDER BY random() LIMIT 1
     `) as Array<{ id: string }>;
     if (!target) continue; // vol_fast_ack_pending_age pages if this lasts
-    const rows = await db.selectDistinct({ sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
+    const rows = await bg.selectDistinct({ sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
       .where(and(eq(volumePendingBlocks.volumeId, g.volume_id), eq(volumePendingBlocks.hostId, g.host_id), isNull(volumePendingBlocks.lostAt),
         g.l2_node === null ? isNull(volumePendingBlocks.l2Node) : eq(volumePendingBlocks.l2Node, g.l2_node)))
       .limit(FLUSH_L2_BATCH);
