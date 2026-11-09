@@ -9,7 +9,7 @@ describe('automation ingress and public routes', () => {
     const collector = createUserAgentCollector({ intervalMs: 0, async write(batch) { rows.push(...batch); } });
     const app = new Hono();
     app.onError((_error, c) => c.text('internal error', 500));
-    app.use('/private/*', (c) => c.text('unauthorized', 401));
+    app.use('/private/*', async (c) => c.text('unauthorized', 401));
     app.get('/error', () => { throw new Error('fixture'); });
     const handle = automationIngress(collector.observe, async (request: Request, _server: undefined) => {
       // Capture precedes ANY dispatcher, including short circuits outside Hono.
@@ -53,7 +53,7 @@ describe('automation ingress and public routes', () => {
     const rows: UserAgentObservation[] = [];
     const collector = createUserAgentCollector({ intervalMs: 0, async write(batch) { rows.push(...batch); } });
     const handle = automationIngress(collector.observe, (request: Request, _server: undefined) => automationRoute.fetch(request));
-    for (const headers of [{}, { 'user-agent': 'NoContact/1.0' }]) {
+    for (const headers of [new Headers(), new Headers({ 'user-agent': 'NoContact/1.0' })]) {
       const response = await handle(new Request('http://api.test/telemetry/user-agent', { method: 'POST', headers }), undefined);
       expect(response?.status).toBe(204);
     }
