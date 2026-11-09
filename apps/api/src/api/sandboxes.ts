@@ -34,7 +34,7 @@ import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
-import { audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
+import { createAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
@@ -4449,6 +4449,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; placedPool: string | null };
 
     let outcome!: SpawnOutcome;
+    let committedAudit: (() => Promise<void>) | undefined;
 
     // Slot for the inline capacity recompute the scheduler wanted but must not
     // run from inside this transaction. schedule()/scheduleOnHost() hold the
@@ -4659,6 +4660,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
       spawnCommitDispatched = false;
+      committedAudit = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
       return r;
@@ -5345,7 +5347,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // still run behind them on this connection. Its INSERT can therefore
       // carry COMMIT without awaiting a separate row-reply flight first.
       // Keep the ordinary entry point for its existing failure/retry hooks.
-      const dispatchingCommit = () => { spawnCommitDispatched = true; };
+      const dispatchingCommit = () => {
+        spawnCommitDispatched = true;
+        const tail = createAuditTail(c, sbxId);
+        const replies = tx.setCommitTail(tail.token, [tail.query]);
+        committedAudit = () => tail.finish(replies);
+      };
       const enqueueBoot = pendingSpawnWrites
         ? (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
           enqueueHostCommand(args, t, dispatchingCommit)
@@ -5713,7 +5720,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const createMountsRead = !body.wait && !c.req.query('wait_for_state')
       && (preparedMounts.length || heldMounts.length) ? sandboxMounts(sbxId) : undefined;
     createMountsRead?.catch(() => {}); // judged below, with the same best-effort lookup failure
-    await audit(auth, 'sandbox.create', sbxId, c);
+    if (committedAudit) await committedAudit();
+    else await audit(auth, 'sandbox.create', sbxId, c);
     // Join the full projection before the post phase and later response work:
     // no read is left racing an early return (for example an exposure error).
     // Lookup errors are still logged/serialized by createdMounts below.
