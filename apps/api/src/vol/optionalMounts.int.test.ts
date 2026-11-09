@@ -609,3 +609,23 @@ dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and
   // Carved out of the enqueue's wait, so they come before 'writes'.
   expect(line!.indexOf(' enq_insert=')).toBeLessThan(line!.indexOf(' writes='));
 });
+
+dbTest('a required sub_path mount with no image is held at a boot, never left out silently; a start asks for its image first', async () => {
+  const { onSandboxState, volMountsForCommand, settleBootImages } = await import('./mounts');
+  const { db } = await import('../db/client');
+  // The file's earlier sandboxes hold the org's pool; this one needs room.
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE org_id = ${ORG} AND deleted_at IS NULL`;
+  const drive = await volume();
+  await subimage(drive.volId, drive.c2, 'Company');
+  const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company' } });
+  const sbx = (await res.json() as any).id as string;
+  await onSandboxState(sbx, 'stopped');
+  await pg`DELETE FROM volume_subimages WHERE volume_id = ${drive.volId}`;
+  await settleBootImages(sbx, 0);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${drive.volId} AND status = 'pending'` as any;
+  expect(n).toBeGreaterThan(0);
+  const boot = await db.transaction((tx: any) => volMountsForCommand(tx, sbx, HOST, 'sandbox.start', true));
+  expect(boot.volMounts ?? []).toEqual([]);
+  const r = await row(sbx, '/drives/company');
+  expect([r.state, r.error_code, r.required]).toEqual(['pending', 'sub_path_deriving', true]);
+});

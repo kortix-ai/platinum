@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { inOrder } from '../db/pipeline';
@@ -2475,6 +2475,30 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?
   if (!row.mountedCommitId) return null;
   const last = subimages?.get(subimageKey3(row.volumeId, row.mountedCommitId, row.subPath)) ?? await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
   return last ? { ref: last, base: row.mountedCommitId } : null;
+}
+
+/**
+ * Build the sub_path images a start's required mounts have nothing to boot on
+ * (no image at the head, none at the commit each last served), and wait for
+ * them, bounded, so the sandbox is not reported running without its mount: a
+ * guest's writes to the empty path would be hidden when it attached. Past the
+ * bound the boot holds the mount (state pending, sub_path_deriving) and the
+ * retry loop attaches it. Never throws: a start is not refused for an image.
+ */
+export async function settleBootImages(sandboxId: string, waitMs = 20_000): Promise<void> {
+  const rows = await db.select({ volumeId: volumeMounts.volumeId, orgId: volumeMounts.orgId, subPath: volumeMounts.subPath, mountedCommitId: volumeMounts.mountedCommitId })
+    .from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.subPath, ''), sql`${volumeMounts.required} IS NOT FALSE`, isNull(volumeMounts.pinnedCommitId)));
+  await Promise.all(rows.map(async (m) => {
+    try {
+      const vol = await resolveVolume(m.orgId, m.volumeId);
+      const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+      if (!vol || !head || await subimageOf(vol.id, head.id, m.subPath)) return;
+      if (m.mountedCommitId && await subimageOf(vol.id, m.mountedCommitId, m.subPath)) return;
+      await ensureSubimage(vol, head, m.subPath, waitMs);
+    } catch (e) {
+      console.warn(`[vol] start of ${sandboxId}: the image of /${m.subPath} is not ready: ${(e as Error)?.message ?? e}`);
+    }
+  }));
 }
 
 /** A pinned mount's image: its own commit (the derived image for a sub_path mount), never the head. */
