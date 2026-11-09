@@ -67,6 +67,13 @@ mkdir -p "$etc" "$unitdir" "$tmpfiles" "$store"
 chmod 0755 "$etc"
 chmod 0700 "$store"
 run chown "$user:$user" "$store"
+# Repair a store an older 01-bootstrap.sh re-run handed to platinum (its chown -R
+# of /var/platinum went through it): rootless podman then cannot open
+# storage/libpod/bolt_state.db and every build fails. Only what platinum owns is
+# changed; files of pt-builder's subordinate ids keep theirs.
+if [ "$dry" = 1 ] || id platinum >/dev/null 2>&1; then
+  run find "$store" -user platinum -exec chown -h "$user:$user" {} +
+fi
 
 cat > "$etc/storage.conf" <<EOF
 # Managed by platinum (ensure-build-rootless.sh). pt-builder's image store, on

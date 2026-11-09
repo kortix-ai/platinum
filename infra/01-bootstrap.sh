@@ -195,7 +195,10 @@ log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template 
 # Disk strategy and the two layouts: infra/scripts/setup-data-dir.sh.
 bash "$(dirname "$0")/scripts/setup-data-dir.sh"
 mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
-chown -R platinum:platinum /var/platinum
+# Everything but pt-builder's image store, which belongs to pt-builder and its
+# subordinate ids: a re-run that chowned it too left rootless podman unable to
+# open its own database (storage/libpod/bolt_state.db: permission denied).
+find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +
 # ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ─────────
 # The unprivileged user, subordinate range and data-volume image store that a
 # PT_BUILD_ROOTLESS=1 template build runs `podman build` as. After the data dir
