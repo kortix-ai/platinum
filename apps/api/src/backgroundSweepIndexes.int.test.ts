@@ -45,13 +45,17 @@ beforeAll(async () => {
   org = await makeOrg(pg);
   host = await makeHost(pg, {});
   const tpl = await makeTemplate(pg, {});
-  // Two volumes of 3,000 commits each; every seventh is kept, the rest expired (prod: ~16% kept).
+  // Two volumes of 3,000 commits each, shaped as prod's (2026-11-09, read-only): the newest commits kept
+  // (69-97% of kept rows are among a volume's newest), a few older ones pinned, the oldest purged, the rest
+  // expired. Kept here: the newest 450 plus every 100th older one (25) = 475.
   for (const v of [VOL, OTHER]) {
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
              VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${sha('f')}, 2, 3000)`;
-    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at, expired_at)
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at, expired_at, purged_at)
              SELECT ${v + '_c'} || g, ${v}, ${org}, g, false, 'fast', 'sandbox', ${sha('a')}, ${sha('b')}, 1048576, true,
-                    now() - (3001 - g) * interval '1 minute', CASE WHEN g % 7 = 0 THEN NULL ELSE now() - interval '1 day' END
+                    now() - (3001 - g) * interval '1 minute',
+                    CASE WHEN g > 2550 OR g % 100 = 0 THEN NULL ELSE now() - interval '2 days' END,
+                    CASE WHEN g > 2550 OR g % 100 = 0 OR g > 1500 THEN NULL ELSE now() - interval '1 day' END
                FROM generate_series(1, 3000) g`;
   }
   // Stopped boxes past a 1-day window, 300 commands each (one old start), as the archive sweep sees them.
@@ -101,7 +105,7 @@ describe('the volume sweep walks only a volume\'s kept commits', () => {
   // Each kept commit once: a page boundary that lost its microseconds read the last row again.
   dbTest('pages through exactly the kept commits, oldest first, each once', async () => {
     const want = (await pg!`SELECT id FROM volume_commits WHERE volume_id = ${VOL} AND expired_at IS NULL AND purged_at IS NULL ORDER BY created_at, id`).map((r: any) => r.id);
-    expect(want.length).toBe(428);
+    expect(want.length).toBe(475);
     const got: string[] = [];
     let from: { at: string; id: string } | null = null;
     for (;;) {
@@ -115,14 +119,15 @@ describe('the volume sweep walks only a volume\'s kept commits', () => {
   });
 
   dbTest('reads the page along volume_commits_kept_roots_idx, a fraction of the old walk\'s buffers', async () => {
-    const after = await plan(keptCommitsPageSql(VOL, null, 2000));
+    // The whole walk of the volume, one page each way.
+    const after = await plan(keptCommitsPageSql(VOL, null, 3000));
     const scan = after.nodes.find((n) => n['Relation Name'] === 'volume_commits');
     expect(scan?.['Index Name']).toBe('volume_commits_kept_roots_idx');
-    expect(scan?.['Actual Rows']).toBe(428);
-    const before = await plan(allCommitsPageSql(VOL, 2000));
-    // The old walk read all 2,000 rows of the page to keep 285 of them (and a second page for the rest).
-    expect(before.nodes.find((n) => n['Relation Name'] === 'volume_commits')?.['Actual Rows']).toBeGreaterThanOrEqual(2000);
-    console.log(`[sweepidx] kept-commits page: ${after.buffers} buffers along the kept index vs ${before.buffers} for the old walk's first page`);
+    expect(scan?.['Actual Rows']).toBe(475);
+    const before = await plan(allCommitsPageSql(VOL, 3000));
+    // The old walk read all 3,000 rows (purged and expired too) to keep 475 of them.
+    expect(before.nodes.find((n) => n['Relation Name'] === 'volume_commits')?.['Actual Rows']).toBeGreaterThanOrEqual(3000);
+    console.log(`[sweepidx] whole walk of one volume: ${after.buffers} buffers along the kept index vs ${before.buffers} for the old walk`);
     expect(after.buffers * 2).toBeLessThan(before.buffers);
   });
 });
