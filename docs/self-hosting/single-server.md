@@ -43,7 +43,7 @@ echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.single-server.yml' >> .env
 docker compose up -d
 ```
 
-`setup.sh` keeps the override on every later run. With `--build`, it lists the build file between the two.
+`setup.sh` keeps the override on every later run. When you build from source, run `./setup.sh --build` once more after the `echo` and before `docker compose up -d --build`: the `echo` line replaces the build file, and that run puts it back between the two.
 
 Create the bucket as on the [Installation](installation.md#create-the-bucket) page.
 
