@@ -89,6 +89,8 @@ services:
       # No systemd timer here (platinum-cas-gc.timer), so the nightly storage-chunk
       # garbage collection runs inside the server. Only does work with PT_S3_* set.
       PT_CAS_GC_IN_PROCESS: ${PT_CAS_GC_IN_PROCESS:-1}
+      # Endpoint presigned upload URLs for API clients are signed for. Empty: PT_S3_ENDPOINT.
+      PT_S3_PUBLIC_ENDPOINT: ${PT_S3_PUBLIC_ENDPOINT:-}
     volumes:
       # Pinned sandbox-host TLS certificates (PT_VSOCK_PROXY_CA). Losing this
       # volume makes every enrolled host unschedulable until it re-registers.
@@ -118,6 +120,8 @@ services:
       # so the Caddyfile needs no editing to turn them on or off.
       PT_SBX_DOMAIN: ${PT_SBX_DOMAIN:-sbx.invalid}
       PT_CONSOLE_SITE: ${PT_CONSOLE_DOMAIN:-http://console.localhost}
+      # Public name for the bundled store (the optional block at the end of the Caddyfile).
+      PT_S3_PUBLIC_DOMAIN: ${PT_S3_PUBLIC_DOMAIN:-}
       # Optional Let's Encrypt contact address: the Caddyfile's global `email` line.
       PT_CADDY_ACME_EMAIL: ${PT_ACME_EMAIL:+email ${PT_ACME_EMAIL}}
       # DNS-provider token for the wildcard preview certificate (see the Caddyfile).
