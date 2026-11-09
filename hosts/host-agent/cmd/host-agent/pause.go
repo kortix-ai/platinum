@@ -2244,6 +2244,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if ipErr != nil {
 		return "", ipErr
 	}
+	// The image will be restored: its mounts' reports go out beside it.
+	volReportResumeWhileRestoring(sandboxID, snapDir)
+	defer volAwaitBootReports(sandboxID)
 	// CH's launcher starts now, behind a gate, so systemd builds its scope while
 	// the network is set up instead of after it (chprelaunch.go): ~25 ms of every
 	// resume. Its arguments are fixed paths, so they are known here.

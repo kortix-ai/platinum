@@ -916,7 +916,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	// The root disk's report went out while the guest booted. Every report
 	// below is sent after it has landed, so the boot's outcome is the last
 	// word on the row; the probe and the mounts do not wait for it.
-	rootReported := sync.OnceValue(func() bool { return volAwaitRootReport(sandboxID) })
+	rootReported := sync.OnceValue(func() bool { return volAwaitBootReports(sandboxID) })
 	supported, caps, cerr := volGuestSupportFn(ctx, sandboxID, false)
 	steps.mark("caps")
 	allOptional := true
@@ -1133,11 +1133,11 @@ func volMountedReport(d volBootDisk) vold.MountReport {
 		BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
 }
 
-// volRootReports are the root-disk reports a boot sent while its guest came
-// up, by sandbox; each channel closes once its report has landed.
+// volBootReports are the reports a boot sent while its guest came up, by
+// sandbox; each channel closes once they have landed.
 var (
-	volRootReportsMu sync.Mutex
-	volRootReports   = map[string]chan struct{}{}
+	volBootReportsMu sync.Mutex
+	volBootReports   = map[string]chan struct{}{}
 )
 
 // volReportRootWhileBooting reports a boot's root disk mounted as soon as CH
@@ -1146,7 +1146,7 @@ var (
 // was a round trip to the control plane (and its two statements there) on
 // every root-volume create and start, after the guest was up and before the
 // boot could complete. Sent once per boot; volAfterBoot and volAbortBoot wait
-// for it before anything else is reported, so the boot's own outcome is
+// for it (volAwaitBootReports) before anything else is reported, so the boot's own outcome is
 // always the last word on the row. A boot without a root volume sends nothing.
 func volReportRootWhileBooting(sandboxID string) {
 	volBootMu.Lock()
@@ -1160,29 +1160,37 @@ func volReportRootWhileBooting(sandboxID string) {
 	if len(roots) == 0 {
 		return
 	}
-	volRootReportsMu.Lock()
-	if _, sent := volRootReports[sandboxID]; sent {
-		volRootReportsMu.Unlock()
-		return
-	}
-	done := make(chan struct{})
-	volRootReports[sandboxID] = done
-	volRootReportsMu.Unlock()
-	go func() {
-		defer close(done)
+	volSendWhileBooting(sandboxID, func() {
 		for _, d := range roots {
 			volReport(sandboxID, d.Mount.MountID, volMountedReport(d))
 		}
+	})
+}
+
+// volSendWhileBooting runs send beside the boot of sandboxID, once per boot.
+// volAwaitBootReports waits for it.
+func volSendWhileBooting(sandboxID string, send func()) {
+	volBootReportsMu.Lock()
+	if _, sent := volBootReports[sandboxID]; sent {
+		volBootReportsMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	volBootReports[sandboxID] = done
+	volBootReportsMu.Unlock()
+	go func() {
+		defer close(done)
+		send()
 	}()
 }
 
-// volAwaitRootReport waits for the root report volReportRootWhileBooting
-// sent for this boot, and says whether there was one.
-func volAwaitRootReport(sandboxID string) bool {
-	volRootReportsMu.Lock()
-	done, sent := volRootReports[sandboxID]
-	delete(volRootReports, sandboxID)
-	volRootReportsMu.Unlock()
+// volAwaitBootReports waits for the reports volSendWhileBooting sent for this
+// boot, and says whether there were any.
+func volAwaitBootReports(sandboxID string) bool {
+	volBootReportsMu.Lock()
+	done, sent := volBootReports[sandboxID]
+	delete(volBootReports, sandboxID)
+	volBootReportsMu.Unlock()
 	if sent {
 		<-done
 	}
@@ -1201,7 +1209,7 @@ func volAbortBoot(sandboxID string) {
 func volAbortBootFor(sandboxID, why string) map[string]bool {
 	// A root report sent while the guest booted lands first: the boot's
 	// failure (its completion, or the reports below) is what the row ends on.
-	volAwaitRootReport(sandboxID)
+	volAwaitBootReports(sandboxID)
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
 	delete(volBootDisks, sandboxID)
@@ -3332,12 +3340,10 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	if json.Unmarshal(b, &metas) != nil {
 		return
 	}
-	// Each mount is thawed, then reported, in that order. The thaws go at once
-	// when the guest can take them so (together, from volResumeTogether); the reports always
-	// go at once, instead of one ~40 ms round trip after another (the CP's
-	// reportMount touches only its own row), and the resume returns only once
-	// every one has landed. Same shape as volAfterBoot (#2377).
-	var reports sync.WaitGroup
+	// Each mount is thawed; the guest can take the thaws together when
+	// together (from volResumeTogether). A mount's report went out while the
+	// image restored (volReportResumeWhileRestoring), unless it rides the
+	// completion; the resume returns only once every one has landed.
 	volEachN(together, len(metas), func(i int) {
 		m := metas[i]
 		if !m.ReadOnly || m.View {
@@ -3347,25 +3353,11 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 			}
 			cancel()
 		}
-		// Read-only mounts too: the start left every row pending.
-		r := vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
-			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
-		// Carried by the start's completion when the control plane asked
-		// for that (vol_carry.go), but only for a mount whose row already
-		// names the generation the image serves: until a report re-points
-		// the row, the daemon's commits of that generation are fenced
-		// (mount_fenced) and an exclusive mount's unsaved writes go with
-		// them, so those reports still land before the start completes.
-		if volResumeMayCarry(sandboxID, m) && volCarried(sandboxID, m.Mount.MountID, r) {
-			return
+		if volResumeRidesCompletion(sandboxID, m) {
+			volCarried(sandboxID, m.Mount.MountID, volResumeReport(m))
 		}
-		reports.Add(1)
-		go func() {
-			defer reports.Done()
-			volReport(sandboxID, m.Mount.MountID, r)
-		}()
 	})
-	reports.Wait()
+	volAwaitBootReports(sandboxID)
 	// The memory image had to come back on the commit it was frozen at. Other
 	// mounts may have committed while the sandbox was stopped, and a merged
 	// final commit leaves the head past it, so each mount now pulls to head.
@@ -3376,6 +3368,55 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	if !volCarryAfter(sandboxID, pull) {
 		go pull()
 	}
+}
+
+// volResumeReport is the mounted report of a mount a memory image serves.
+// Read-only mounts too: the start left every row pending.
+func volResumeReport(m volMeta) vold.MountReport {
+	return vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
+		MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
+}
+
+// volResumeRidesCompletion: m's mounted report is carried by the start's
+// completion instead of being sent on its own.
+func volResumeRidesCompletion(sandboxID string, m volMeta) bool {
+	return volCarryArmed(sandboxID) && volResumeMayCarry(sandboxID, m)
+}
+
+// volReportResumeWhileRestoring sends the mounted reports of a memory image's
+// mounts as soon as the restore is decided, beside it. A start re-points each
+// row at a new generation and the image serves the one before, so no report
+// but the host's own can put the row back: until one lands the daemon's
+// commits are fenced (mount_fenced). All it says comes from vol-meta.json, not
+// from the guest, so it does not wait for the guest: sent after the thaw it was
+// one more control-plane round trip at the end of every resume with a volume
+// (prod 2026-11-08: ready to done 65 ms with a volume, 3.5 ms without).
+//
+// The row reads mounted while the sandbox is still starting, as a root disk's
+// does. Every way out of the resume waits for the reports first
+// (volAwaitBootReports): a failed start parks the mounts, and a report that
+// landed after that would undo it.
+func volReportResumeWhileRestoring(sandboxID, snapDir string) {
+	var send []volMeta
+	for _, m := range volReadMetas(snapDir) {
+		if !volResumeRidesCompletion(sandboxID, m) {
+			send = append(send, m)
+		}
+	}
+	if len(send) == 0 {
+		return
+	}
+	volSendWhileBooting(sandboxID, func() {
+		var reports sync.WaitGroup
+		for _, m := range send {
+			reports.Add(1)
+			go func() {
+				defer reports.Done()
+				volReport(sandboxID, m.Mount.MountID, volResumeReport(m))
+			}()
+		}
+		reports.Wait()
+	})
 }
 
 // volResumeMayCarry: a memory resume's mounted report of m may ride the

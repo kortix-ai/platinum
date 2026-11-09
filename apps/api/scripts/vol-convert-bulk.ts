@@ -5,6 +5,9 @@
 //   bun scripts/vol-convert-bulk.ts --vulcan-org <id|slug> --kortix-org <id|slug>            # plan
 //   bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute --budget-gib-per-hour 200
 //   bun scripts/vol-convert-bulk.ts --abort vol_a,vol_b      # end their conversions before the flip; they stay format 1
+//   bun scripts/vol-convert-bulk.ts --preconvert-root vol_a --interval-min 10
+//     # root disks in running sandboxes: keep the newest durable commit converted, no flip, until the
+//     # sandbox's next natural start converts the delta and flips (runs until then; safe to stop and rerun)
 //
 // Flags: --include vulcan_source,kortix_drive,vulcan_fork,kortix_other,other
 //        --max-per-host N  --max-in-flight N  --budget-gib-per-hour N (0 = none)
@@ -12,7 +15,7 @@
 //        --state-file path (progress JSON, rewritten each pass)  --rows N  --json
 import { writeFileSync } from 'node:fs';
 import { loadConfig } from '../src/config';
-import { abortBulk, BULK_CLASS_ORDER, buildPlan, bulkDefaults, gib, listBulkCandidates, renderPlan, runBulkConvert, type BulkClass, type BulkOpts } from '../src/vol/convertBulk';
+import { abortBulk, BULK_CLASS_ORDER, buildPlan, bulkDefaults, gib, keepRootPreconverted, listBulkCandidates, renderPlan, runBulkConvert, type BulkClass, type BulkOpts } from '../src/vol/convertBulk';
 
 const argv = process.argv.slice(2);
 const flag = (n: string) => argv.includes(`--${n}`);
@@ -39,6 +42,13 @@ if (opts.maxPerHost < 1 || opts.maxInFlight < 1) throw new Error('--max-per-host
 await loadConfig();
 if (val('abort')) {
   await abortBulk(list('abort'));
+  process.exit(0);
+}
+if (val('preconvert-root')) {
+  let stop = false;
+  for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { stop = true; });
+  const out = await keepRootPreconverted(list('preconvert-root'), { intervalMs: num('interval-min', 10) * 60_000, batchBlocks: val('batch-blocks') ? num('batch-blocks', 0) : undefined, parallel: val('parallel') ? num('parallel', 0) : undefined }, { shouldStop: () => stop });
+  console.log(JSON.stringify(out));
   process.exit(0);
 }
 if (!flag('execute')) {

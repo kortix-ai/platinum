@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
 import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, type GuestFileErrorResponse } from './guestFileErrors';
@@ -94,6 +95,7 @@ import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poo
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -144,7 +146,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows, type ScratchPageRow } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -671,7 +673,7 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // liveResize (an open live-resize claim) and liveResizeRange (what the host
 // says the VM can be resized to) are written by liveResize.ts and the heartbeat.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, ...rest } = m;
   return rest;
 }
 
@@ -1803,9 +1805,16 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   }
   const pin = requestedPin;
   const move = c.req.query('move') === '1';
+  // A verified no-flip conversion of this root disk (vol/convert.ts): the
+  // delta to the stopped head is converted here, inside a bound, so the boot
+  // mounts format 2. Read from the row loaded already: other starts pay nothing.
+  const preconverted = (sbx.metadata as Record<string, any> | null)?.[ROOT_PRECONVERT_KEY];
+  const held = preconverted?.volumeId ? await convertRootAtStart(id, sbx.orgId, String(preconverted.volumeId)) : null;
+  // A flip raises what the mount needs of its host.
+  const volNeeds = held === 'flipped' ? await sandboxMountPlacement(id) : o.volNeeds;
   // Its scratch disk's full size is reserved beside the root disk (scratchDisk.ts).
   const placeDiskGb = sbx.diskGb + await scratchReserveGb(id);
-  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
+  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...volNeeds,
     // The volume's head was cut from the template's rootfs: same guest kernel (guestKernel.ts).
     guestKernel: tplRow.guestKernel,
     capacityReconcileExcludeSandboxId: id };
@@ -1841,10 +1850,12 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
         await db.transaction(async (tx: any) => {
           await rootVol.repointRootMount(tx, id, placement.hostId);
           await rootVol.repointExclusiveMounts(tx, id, placement.hostId);
-          await tx.update(sandboxes).set({
+          const moved = await tx.update(sandboxes).set({
             state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
             internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
-          }).where(eq(sandboxes.id, id));
+          }).where(and(eq(sandboxes.id, id), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+          // Deleted while the start waited: a row must not come back from that.
+          if (!moved.length) throw new VolConflict(409, 'conflict', 'the sandbox was deleted');
           await enqueueHostCommand({
             hostId: placement.hostId, sandboxId: id, op: 'sandbox.create',
             payload: { sandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
@@ -1880,7 +1891,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   invalidateSbx(id);
   wakeHost(placement.hostId);
   await audit(auth, o.route === 'start' ? 'sandbox.start' : 'sandbox.resume', id, c);
-  const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince });
+  const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince, ...(held ? { maxMs: heldWaitMs(o.waitSince) } : {}) });
   return waitedLifecycleResponse(c, { id, state: finalState, host_id: placement.hostId }, ['provisioning', ...START_JOINABLE_STATES]);
 }
 
@@ -1916,7 +1927,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts',
+  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
 ]);
 
 function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -2404,7 +2415,7 @@ export function normalizeWaitTarget(target: string | undefined): string | undefi
 async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: WaitOpts = {}): Promise<string> {
   const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
-  const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
+  const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000, opts.maxMs ?? 60000);
   return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
 }
 
@@ -2463,7 +2474,7 @@ function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string)
  * read the row otherwise (a backstop read, another control plane's completion).
  */
 type WaitSeen = { state?: string; lastStart?: unknown; lastStop?: unknown };
-type WaitOpts = { since?: number; seen?: WaitSeen };
+type WaitOpts = { since?: number; seen?: WaitSeen; maxMs?: number };
 
 async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: WaitOpts = {}): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -3560,8 +3571,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // change it on the way).
     const tplEarlyKey = idemKey && typeof raw.template === 'string' && raw.template.trim() && !raw.image
       && !isDefaultTemplateRequest(raw.template) ? raw.template : null;
-    const tplEarly = tplEarlyKey ? (createOpening && createOpening.key === tplEarlyKey
-      ? createOpening.template() : lookupTemplate(tplEarlyKey, auth)) : null;
+    // Mounted keyed name lookups already fetch the caps columns. Read that
+    // row uncached for this request so the later caps gate need not ask twice.
+    // Explicit ids and ordinary names retain their existing opening wave.
+    const freshNamedCaps = !!(mountSpecs.length && tplEarlyKey && !tplEarlyKey.startsWith('tpl_'));
+    const tplEarly = tplEarlyKey ? (freshNamedCaps ? lookupFreshTemplate(tplEarlyKey, auth)
+      : createOpening && createOpening.key === tplEarlyKey
+        ? createOpening.template() : lookupTemplate(tplEarlyKey, auth)) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
     // For an explicit template id, BOTH read-only mount prerequisites can go
     // with the first template/key wave. Moving volume resolution alone leaves
@@ -4088,7 +4104,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // is prepared (a prepare may create a subdir). It was one more round trip
     // in a row on every mounted create.
     const tplSupportRead = mountSpecs.length
-      ? (earlyMountCaps && tpl.id === mountReadId ? earlyMountCaps : templateVolumeSupport(tpl.id)) : null;
+      ? (freshNamedCaps && raw.template === tplEarlyKey && hasFreshTemplateObservation(tpl)
+        ? Promise.resolve(volumeSupportFromCaps(tpl.guestCaps, tpl.guestCapsAt))
+        : earlyMountCaps && tpl.id === mountReadId ? earlyMountCaps : templateVolumeSupport(tpl.id)) : null;
     tplSupportRead?.catch(() => {});
     // Routing can reuse its first org-scoped rows. prepareOne still refreshes
     // the head through the unchanged departing-writer snapshot below.
@@ -5798,7 +5816,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } finally {
       // A replay/refusal may never judge either read. Drain every sibling,
       // without letting an unused read's failure replace the original answer.
-      await Promise.allSettled([earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
+      await Promise.allSettled([tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
   })
 

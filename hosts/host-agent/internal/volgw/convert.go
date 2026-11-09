@@ -84,6 +84,13 @@ type ConvertReq struct {
 	// finish of a live conversion: a moved mount stored it), so a recipe a
 	// live writer just wrote is never written over. It is verified like any.
 	SkipStored bool `json:"skipStored,omitempty"`
+	// Base, when set, names a commit whose conversion already verified: only
+	// the blocks of Commit that Base does not name are converted and verified,
+	// and no file extents are read (a delta is small; the cut is only dedup).
+	Base *volimg.CommitRef `json:"base,omitempty"`
+	// MaxDeltaBlocks refuses (delta_too_large) a delta of more distinct blocks
+	// than this before any of it is converted. 0 is no limit.
+	MaxDeltaBlocks int `json:"maxDeltaBlocks,omitempty"`
 }
 
 // ConvertResult says what a conversion did. Verified is the only field the
@@ -91,9 +98,12 @@ type ConvertReq struct {
 type ConvertResult struct {
 	CommitID string `json:"commitId"`
 	ImageSha string `json:"imageSha"`
-	// Blocks are the image's non-hole blocks; Distinct the distinct shas.
+	// Blocks are the image's non-hole blocks; Distinct the distinct shas. With
+	// a Base they are the blocks and shas the base does not have.
 	Blocks   int `json:"blocks"`
 	Distinct int `json:"distinct"`
+	// BaseDistinct counts the distinct shas the base already holds (0 without a base).
+	BaseDistinct int `json:"baseDistinct,omitempty"`
 	// Skipped distinct blocks were recipes stored earlier (the journal).
 	Skipped int `json:"skipped"`
 	// Converted distinct blocks were planned and stored by this run.
@@ -249,6 +259,37 @@ func (g *Gateway) Convert(ctx context.Context, req ConvertReq) (ConvertResult, e
 			distinct[s] = i
 		}
 	}
+	if req.Base != nil {
+		// Whatever the base names was verified when the base converted; only
+		// the shas it does not have are this run's work.
+		bm, err := volimg.LoadImage(ctx, g.cfg.Store, req.OrgID, req.VolumeID, *req.Base)
+		if err != nil {
+			return res, apiErr(409, "base_unavailable", fmt.Sprintf("load base %s: %v", req.Base.CommitID, err), nil)
+		}
+		have := map[volimg.SHA]bool{}
+		for i := int64(0); i < bm.NumBlocks(); i++ {
+			if s, ok := bm.BlockSHA(i); ok {
+				have[s] = true
+			}
+		}
+		kept := blocks[:0]
+		for _, b := range blocks {
+			if !have[shaOf[b]] {
+				kept = append(kept, b)
+			}
+		}
+		blocks = kept
+		for s := range distinct {
+			if have[s] {
+				delete(distinct, s)
+				res.BaseDistinct++
+			}
+		}
+		if req.MaxDeltaBlocks > 0 && len(distinct) > req.MaxDeltaBlocks {
+			res.Blocks, res.Distinct = len(blocks), len(distinct)
+			return res, apiErr(409, "delta_too_large", fmt.Sprintf("delta of %d blocks over the limit %d", len(distinct), req.MaxDeltaBlocks), nil)
+		}
+	}
 	res.Blocks, res.Distinct = len(blocks), len(distinct)
 	res.LogicalBytes = int64(len(blocks)) * volimg.BlockSize
 	img := volimg.NewLayered(ctx, g.cfg.Store, req.OrgID, m, 0)
@@ -256,7 +297,13 @@ func (g *Gateway) Convert(ctx context.Context, req ConvertReq) (ConvertResult, e
 
 	if !req.VerifyOnly && len(blocks) > 0 {
 		tIdx := time.Now()
-		files, walked, err := g.convertFiles(ctx, req, img)
+		var (
+			files  []volimg.FileExtents
+			walked bool
+		)
+		if req.Base == nil {
+			files, walked, err = g.convertFiles(ctx, req, img)
+		}
 		res.IndexMs = time.Since(tIdx).Milliseconds()
 		res.WalkedImage = walked
 		if err != nil {
@@ -290,7 +337,10 @@ func (g *Gateway) Convert(ctx context.Context, req ConvertReq) (ConvertResult, e
 		journal.forget(shas)
 		sort.Slice(redo, func(i, k int) bool { return redo[i] < redo[k] })
 		g.cfg.Logf("[volgw] convert %s/%s: %d blocks failed verification; converting them again", req.VolumeID, req.Commit.CommitID, len(redo))
-		files, _, _ := g.convertFiles(ctx, req, img)
+		var files []volimg.FileExtents
+		if req.Base == nil {
+			files, _, _ = g.convertFiles(ctx, req, img)
+		}
 		res.Redone = len(redo)
 		if err := g.convertBlocks(ctx, req, cw, img, redo, shaOf, files, journal, true, &res); err != nil {
 			return res, err
