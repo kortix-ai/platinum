@@ -3619,7 +3619,9 @@ export const creditLedger = pgTable('credit_ledger', {
   // CREATE INDEX inside the transactional migrator blocks writers for the whole
   // build — so like every other index on this table it lives in
   // apps/api/migrations/ and is built CONCURRENTLY outside a transaction.
-  // See 2026-07-27-credit-ledger-payments-index.sql.
+  // See 2026-07-27-credit-ledger-payments-index.sql. Likewise
+  // credit_ledger_clawback_org_idx (refund/dispute rows per org, the payments
+  // list's clawback lateral): 2026-11-09-credit-ledger-clawback-index.sql.
 }));
 
 // DEPRECATED — no longer written to. Used to be a pre-INSERT dedup layer, but
