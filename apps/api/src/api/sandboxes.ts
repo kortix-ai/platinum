@@ -4576,7 +4576,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // waiting on another when the spawn bound is disabled (or the pool is too
     // small). Secrets/policy/scratch/snapshot creates keep the late read wave.
     // Mounts retain their reservation requirements and locked write pass below.
-    const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
+    // A name is optional: unnamed requests use the same authoritative key and
+    // CID index fence, with no name precheck or name-index race to arbitrate.
+    const overlapKeyGates = !!idemKey && !!auth.apiKeyId && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
       && !snapshotConfigForTemplate(tpl.name, tpl.id);
