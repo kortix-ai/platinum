@@ -170,7 +170,7 @@ export async function assertFolderFits(vol: VolumeRecord, rel: string, requested
 export async function assertPlanFits(vol: VolumeRecord, plan: { files: Array<{ path: string; size: number }> }): Promise<() => void> {
   if (!vol.headCommitId || !plan.files.length) return NOTHING_HELD;
   const rels = plan.files.map((f) => ({ rel: f.path.replace(/^\/+/, ''), size: f.size }));
-  const folders = (await mountedFolders(vol.id, MOUNTED_TTL_MS)).filter((f) => rels.some((x) => covers(f, x.rel)));
+  const folders = (await mountedFolders(vol.id)).filter((f) => rels.some((x) => covers(f, x.rel)));
   return checkFolders(vol, folders, async (f) => rels.reduce((a, x) => (covers(f, x.rel) ? a + x.size : a), 0));
 }
 
@@ -183,7 +183,7 @@ export async function assertPlanFits(vol: VolumeRecord, plan: { files: Array<{ p
  */
 export async function assertTreeFits(vol: VolumeRecord, dst: string, src: string, o: { move: boolean }, sizeAt: (path: string) => Promise<number>): Promise<() => void> {
   if (!vol.headCommitId) return NOTHING_HELD;
-  const all = await mountedFolders(vol.id, MOUNTED_TTL_MS);
+  const all = await mountedFolders(vol.id);
   const under = (f: string) => f.startsWith(`${dst}/`);
   const folders = all.filter((f) => covers(f, dst) || under(f));
   return checkFolders(vol, folders, async (f) => {

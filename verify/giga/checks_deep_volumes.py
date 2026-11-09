@@ -1081,7 +1081,7 @@ def root_disk_restart_no_hold(ctx):
     ctx.metric("root_restart_s", round(took, 2))
 
 
-@check("volume.deep.folder_cap_limits_the_file_api", "volume", kind="correctness", cost="medium")
+@check("volume.deep.folder_cap_limits_the_file_api", "volume", kind="correctness", cost="light")
 def folder_cap_limits_the_file_api(ctx):
     """The folder cap (sub_path_max_bytes) limits the file API, not a mount: an upload plan past it
     into a folder a sandbox mounts is 422 sub_path_too_large with its numbers, the same plan into a
@@ -1089,7 +1089,7 @@ def folder_cap_limits_the_file_api(ctx):
     with _VOL:
         vols = Vols(ctx)
         try:
-            lim = rq(ctx, "GET", "/v1/volumes/limits")
+            _, lim, _ = ctx.req("GET", "/v1/volumes/limits")
             cap, top = int(lim["sub_path_max_bytes"]), int(lim["max_bytes_per_volume"])
             if cap >= top:
                 raise Skip(f"this org's folder cap {cap} is its volume size {top}: no plan fits between them")
@@ -1102,7 +1102,6 @@ def folder_cap_limits_the_file_api(ctx):
 def _folder_cap(ctx, v, cap):
     must_put(ctx, v, "/held/readme.txt", b"held")
     a, _ = ctx.create(volumes={"/m": {"volume": v, "subdir": "/held"}})
-    ctx.wait_running(a)
     n = cap + (1 << 30)
     blocks = [hashlib.sha256(b"x").hexdigest()] * ((n + (1 << 20) - 1) // (1 << 20))
     plan = lambda p: ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"overwrite": True, "files": [{"path": p, "size": n, "blocks": blocks}]}, timeout=60)
