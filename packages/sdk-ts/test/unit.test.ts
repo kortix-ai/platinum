@@ -1152,3 +1152,16 @@ describe('residential proxy', () => {
     expect(serializeNetwork({ allowOut: ['1.1.1.1'] })).toEqual({ allow_out: ['1.1.1.1'] });
   });
 });
+
+test('events sends limit and before as query params and omits them when unset', async () => {
+  const page = { events: [{ id: 'evt_1', time: '2026-01-01T00:00:00.000Z', type: 'start_failed', severity: 'error', message: 'm', detail: {} }], next_cursor: 'evt_1' };
+  const { dn, calls } = client(() => json(200, page));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  expect(await sbx.events({ limit: 2, before: 'evt_9' })).toEqual(page);
+  expect(calls[0].method).toBe('GET');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/events');
+  expect(calls[0].url.searchParams.get('limit')).toBe('2');
+  expect(calls[0].url.searchParams.get('before')).toBe('evt_9');
+  await sbx.events();
+  expect(calls[1].url.search).toBe('');
+});

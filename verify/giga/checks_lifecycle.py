@@ -229,3 +229,26 @@ def patch_name(ctx):
         code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/{path}", timeout=30)
         if code != 200:
             raise Fail(f"GET /:id/{path} -> {code}: {str(b)[:160]}")
+
+
+@check("lifecycle.events_timeline", "lifecycle")
+def events_timeline(ctx):
+    """GET /:id/events answers the documented page for the caller's own sandbox (events newest first,
+    next_cursor, each event time/type/severity/message/detail), carries nothing of the machine it ran
+    on, honors limit, and is a 404 for a sandbox that is not the caller's."""
+    sid, _ = ctx.create()
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/events?limit=5", timeout=30)
+    if code != 200 or not isinstance(b, dict) or set(b) != {"events", "next_cursor"} or not isinstance(b["events"], list):
+        raise Fail(f"GET /:id/events -> {code}: {str(b)[:200]}")
+    if len(b["events"]) > 5:
+        raise Fail(f"limit=5 returned {len(b['events'])} events")
+    for e in b["events"]:
+        if set(e) != {"id", "time", "type", "severity", "message", "detail"} or e["severity"] not in ("info", "warn", "error"):
+            raise Fail(f"event shape: {str(e)[:200]}")
+    text = str(b)
+    for leak in ("host_id", "hostId", "internal_ip", "10.42."):
+        if leak in text:
+            raise Fail(f"events carry {leak!r}: {text[:200]}")
+    code, b, _ = ctx.req("GET", "/v1/sandboxes/sbx_00000000000000000000000000/events", timeout=30)
+    if code != 404:
+        raise Fail(f"events of a sandbox that is not ours -> {code}, wanted 404")
