@@ -215,16 +215,15 @@ dbTest('a required node mount of a drive folder whose head is not derived opens 
   expect([r.mounted_commit_id, r.base_commit_id, r.state]).toEqual([drive.c1, drive.c1, 'pending']);
 });
 
-dbTest('sub_path_too_large on an optional mount → 201, the mount failed with bytes and max_bytes; required → 422', async () => {
+dbTest('a derivation a host refused for size is a failed derivation: an optional mount is held pending, a required one is 503', async () => {
   const drive = await volume();
   await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
   const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
   expect(res.status, await res.clone().text()).toBe(201);
   const m = (await res.json() as any).volume_mounts[0];
-  expect(m).toMatchObject({ state: 'failed', code: 'sub_path_too_large', bytes: 20 * 1024 ** 3, max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), retry_at: null });
-  const required = await create({ '/drives/company': { volume: drive.name, subdir: '/Company' } });
-  expect(required.status).toBe(422);
-  expect(await required.json()).toMatchObject({ code: 'sub_path_too_large' });
+  expect(m).toMatchObject({ state: 'pending', code: 'sub_path_derive_failed' });
+  const required = await quiet(() => create({ '/drives/company': { volume: drive.name, subdir: '/Company' } }));
+  expect(required.status).toBe(503);
 });
 
 dbTest('an optional mount of a volume that does not exist → 201, listed in volume_mount_failures; required → 404', async () => {
@@ -303,22 +302,19 @@ dbTest('a retry that fails again backs off: attempts grow and retry_at moves out
   }
 });
 
-dbTest('a failed size refusal is retried when the head moves, not before', async () => {
+dbTest('a mount held as sub_path_too_large before the upgrade is retried at once, and attaches', async () => {
   const { retryHeldMounts } = await import('./optionalMounts');
   const drive = await volume();
-  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
+  await subimage(drive.volId, drive.c2, 'Company');
   const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
   const sbx = (await res.json() as any).id as string;
   await running(sbx);
-  expect((await quiet(() => retryHeldMounts())).claimed).toBe(0);
-  // A new head: the folder may be smaller now; its image is there.
-  const c3 = newCommitId();
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${c3}, ${drive.volId}, ${ORG}, 3, true, 'merge', 'system', ${sha('3')}, ${sha('f')}, 1073741824, true)`;
-  await pg`UPDATE volumes SET head_commit_id = ${c3} WHERE id = ${drive.volId}`;
-  await subimage(drive.volId, c3, 'Company');
+  // As a CP before this change left it: failed, due, judged under this cap, head unchanged.
+  await pg`UPDATE volume_mounts SET state = 'failed', device_id = NULL, retry_at = now() - interval '1 minute', error_code = 'sub_path_too_large',
+             error_detail = ${pg.json({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: 20 * 1024 ** 3, head_commit_id: drive.c2 })}
+           WHERE sandbox_id = ${sbx}`;
   expect(await quiet(() => retryHeldMounts())).toMatchObject({ claimed: 1, attached: 1 });
-  expect((await row(sbx, '/drives/company')).mounted_commit_id).toBe(c3);
+  expect((await row(sbx, '/drives/company')).retry_at).toBeNull();
 });
 
 // ── the host ──────────────────────────────────────────────────────────────
