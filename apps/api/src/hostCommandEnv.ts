@@ -68,7 +68,7 @@ function envPayload(env: Record<string, string> | null | undefined, min: number)
   return { envVars: e };
 }
 
-type EnvReader = (ids: string[]) => Promise<Map<string, Record<string, string>>>;
+type EnvReader = (ids: string[], versions?: Map<string, number>) => Promise<Map<string, Record<string, string>>>;
 
 // Reading the env back is not one round trip on prod. The poll reads it from
 // PlanetScale over sockets the edge recycles every 2-4 minutes, and a new
@@ -107,10 +107,41 @@ function cachePut(hash: string, value: string): void {
   }
 }
 
+// A sandbox's env at an env_version (the counter the sandboxes_env_derived trigger bumps on every env
+// change): its small values and the hashes of its big ones, which valueCache holds. The claim returns
+// each command's sandbox_env_version, so a start of a box this process has delivered before attaches
+// its env with no query at all. Prod 2026-11-09 ([poll-timing], after #3098): one tenant's starts still
+// spent 54 ms p50 (n=11) attaching the env, creates 35 ms, against a 23 ms claim; its boxes are started
+// over and over. A version that moved (a PATCH /env) reads the env again.
+type EnvEntry = { version: number; small: Record<string, unknown>; big: Record<string, string> };
+const ENV_ENTRIES_MAX = 20_000;
+const envByVersion = new Map<string, EnvEntry>(); // sandbox id -> entry; Map order is recency
+
+function envPut(id: string, e: EnvEntry): void {
+  envByVersion.delete(id);
+  envByVersion.set(id, e);
+  if (envByVersion.size > ENV_ENTRIES_MAX) envByVersion.delete(envByVersion.keys().next().value as string);
+}
+
+function envFromCache(id: string, version: number | undefined): Record<string, string> | undefined {
+  if (version === undefined) return undefined;
+  const e = envByVersion.get(id);
+  if (!e || e.version !== version) return undefined;
+  const env: Record<string, string> = { ...(e.small as Record<string, string>) };
+  for (const [k, h] of Object.entries(e.big)) {
+    const v = cacheGet(h);
+    if (v === undefined) return undefined;   // the value fell out of valueCache: read again
+    env[k] = v;
+  }
+  envPut(id, e);
+  return env;
+}
+
 /** Test seam: forget every cached value. */
 export function resetEnvValueCache(): void {
   valueCache.clear();
   valueCacheBytes = 0;
+  envByVersion.clear();
 }
 
 const sha256 = (v: string) => createHash('sha256').update(v, 'utf8').digest('hex');
@@ -123,18 +154,25 @@ async function readSandboxEnvWhole(ids: string[]): Promise<Map<string, Record<st
   return new Map(rows.map((r) => [r.id as string, (r.env_vars ?? {}) as Record<string, string>]));
 }
 
-async function readSandboxEnv(ids: string[]): Promise<Map<string, Record<string, string>>> {
+async function readSandboxEnv(ids: string[], versions: Map<string, number> = new Map()): Promise<Map<string, Record<string, string>>> {
   const min = cfgNumber(K.ENV_VALUE_HASH_MIN_BYTES);
   if (!(min > 0)) return readSandboxEnvWhole(ids);
+  const out = new Map<string, Record<string, string>>();
+  for (const id of ids) {
+    const env = envFromCache(id, versions.get(id));
+    if (env) out.set(id, env);
+  }
+  const rest = ids.filter((id) => !out.has(id));
+  if (rest.length === 0) return out;
   // small: every value under the line, as stored (any JSON type). big: key -> sha256 of the string value.
   const rows = await db.execute(sql`
-    SELECT s.id,
+    SELECT s.id, s.env_version,
            COALESCE((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(COALESCE(s.env_vars, '{}'::jsonb)) e
                       WHERE NOT (jsonb_typeof(e.value) = 'string' AND octet_length(e.value #>> '{}') >= ${min})), '{}'::jsonb) AS small,
            COALESCE((SELECT jsonb_object_agg(e.key, encode(sha256(convert_to(e.value #>> '{}', 'UTF8')), 'hex'))
                        FROM jsonb_each(COALESCE(s.env_vars, '{}'::jsonb)) e
                       WHERE jsonb_typeof(e.value) = 'string' AND octet_length(e.value #>> '{}') >= ${min}), '{}'::jsonb) AS big
-      FROM sandboxes s WHERE s.id IN (${idList(ids)})`) as any[];
+      FROM sandboxes s WHERE s.id IN (${idList(rest)})`) as any[];
   const missIds = new Set<string>(), missKeys = new Set<string>();
   for (const r of rows) {
     for (const [k, h] of Object.entries((r.big ?? {}) as Record<string, string>)) {
@@ -152,7 +190,6 @@ async function readSandboxEnv(ids: string[]): Promise<Map<string, Record<string,
       if (want && typeof f.value === 'string' && sha256(f.value) === want) cachePut(want, f.value);
     }
   }
-  const out = new Map<string, Record<string, string>>();
   for (const r of rows) {
     const env: Record<string, string> = { ...((r.small ?? {}) as Record<string, string>) };
     for (const [k, h] of Object.entries((r.big ?? {}) as Record<string, string>)) {
@@ -161,6 +198,9 @@ async function readSandboxEnv(ids: string[]): Promise<Map<string, Record<string,
       env[k] = v;
     }
     out.set(r.id, env);
+    if (Number.isInteger(r.env_version)) {
+      envPut(r.id, { version: r.env_version, small: (r.small ?? {}) as Record<string, unknown>, big: (r.big ?? {}) as Record<string, string> });
+    }
   }
   return out;
 }
@@ -178,11 +218,19 @@ async function readSandboxEnv(ids: string[]): Promise<Map<string, Record<string,
  */
 export async function attachEnvByRef(rows: any[], read: EnvReader = readSandboxEnv): Promise<any[]> {
   if (!Array.isArray(rows) || rows.length === 0) return rows;
+  // The claim's sandbox_env_version (hostCommandClaim.ts): read here, never delivered.
+  const versions = new Map<string, number>();
+  for (const r of rows) {
+    if (r && typeof r === 'object' && 'sandbox_env_version' in r) {
+      if (r.sandbox_id && Number.isInteger(r.sandbox_env_version)) versions.set(r.sandbox_id, r.sandbox_env_version);
+      delete r.sandbox_env_version;
+    }
+  }
   const byRef = rows.filter((r) => r?.payload && typeof r.payload === 'object' && r.payload[ENV_BY_REF_KEY] && r.sandbox_id);
   if (byRef.length === 0) return rows;
   let env: Map<string, Record<string, string>>;
   try {
-    env = await read([...new Set(byRef.map((r) => r.sandbox_id as string))]);
+    env = await read([...new Set(byRef.map((r) => r.sandbox_id as string))], versions);
   } catch (e: any) {
     console.warn(`[env-ref] reading ${byRef.length} sandbox env(s) failed, holding those commands for redelivery: ${e?.message ?? e}`);
     const held = new Set(byRef);
