@@ -639,6 +639,63 @@ def _read_bundle(resp):
     return stats, names, version
 
 
+# infra/compose/install.sh: what the one-command control-plane installer reads from the API.
+INSTALL_CMD = re.compile(r"^curl -fsSL -H 'Authorization: Bearer (htok_[A-Za-z0-9]+)' (\S+)/install\.sh "
+                         r"\| sudo bash -s -- (htok_[A-Za-z0-9]+) (\S+) (\S+) (\S+)$")
+
+
+@check("meta.compose_installer_contract", "meta", kind="correctness", cost="light")
+def compose_installer_contract(ctx):
+    """The answers infra/compose/install.sh acts on, from the live API: a kept API key is kept
+    only while GET /v1/sandboxes?limit=1 answers it 200, and a junk key gets 401 there (else the
+    installer keeps a dead key or mints a new one on every run); a sign-in carrying the API's own
+    origin, as the installer sends it, is judged on the password (401), never refused for its
+    origin; and the host command it prints is the bootstrap-tokens mint's install_command for
+    the region it names, with expires_at (Dev; the token lives 60 s and is deleted)."""
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1")
+    if code != 200:
+        raise Fail(f"GET /v1/sandboxes?limit=1 with a working key -> HTTP {code}, wanted 200")
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1", key="pt_live_" + uuid.uuid4().hex[:8] + "_" + uuid.uuid4().hex)
+    if code != 401:
+        raise Fail(f"GET /v1/sandboxes?limit=1 with a junk key -> HTTP {code}, wanted 401")
+    origin = ctx.t.api.rstrip("/")
+    code, _, body = _http(ctx, "POST", "/api/auth/sign-in/email", key=False, timeout=30,
+                          data=json.dumps({"email": f"giga-install-{uuid.uuid4().hex[:12]}@example.com",
+                                           "password": uuid.uuid4().hex}).encode(),
+                          headers={"Content-Type": "application/json", "Origin": origin})
+    if code != 401:
+        raise Fail(f"sign-in with a wrong password and Origin {origin} -> HTTP {code} ({_text(body, 120)!r}), wanted 401")
+    _no_secret(body, "a refused sign-in")
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (the installer mints the host command with ADMIN_TOKEN)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-compose-install-{ctx.run_id}", "region": "eu-west",
+                                           "ttl_seconds": 60}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id"):
+        raise Fail(f"mint a host bootstrap token with a region -> HTTP {code}, wanted 201 with an id")
+    try:
+        m = INSTALL_CMD.match(str(minted.get("install_command") or ""))
+        if not m:
+            raise Fail("install_command is not `curl … /install.sh | sudo bash -s -- <token> <api> <region> <zone>`")
+        tok_h, api_h, tok_a, api_a, region, zone = m.groups()
+        if not (tok_h == tok_a == minted.get("token_returned_once")) or api_h != api_a:
+            raise Fail("install_command names two different tokens or API URLs, or not the minted token")
+        if (region, zone) != ("eu-west", "eu-west"):
+            raise Fail(f"install_command joins region {region!r} zone {zone!r}, wanted the requested eu-west eu-west")
+        try:
+            exp = time.mktime(time.strptime(str(minted.get("expires_at", ""))[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            raise Fail(f"expires_at {minted.get('expires_at')!r} is not an ISO timestamp")
+        if exp <= time.mktime(time.gmtime()) - 5:
+            raise Fail(f"expires_at {minted.get('expires_at')} is already past")
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{minted['id']}", key=admin, timeout=30)
+
+
 # ---------------------------------------------------------------- OAuth screens
 
 def _form(fields):

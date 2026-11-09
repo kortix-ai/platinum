@@ -137,8 +137,10 @@ if [ -z "$VERSION" ]; then VERSION="$installed"; fi
 if [ -z "$VERSION" ]; then
   gh="$(printf '%s' "$REPO_URL" | sed -nE 's#^https://github\.com/([^/]+/[^/.]+)(\.git)?/?$#\1#p')"
   if [ -n "$gh" ]; then
-    tag="$(curl -fsSL --max-time 10 "https://api.github.com/repos/$gh/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)"
-    case "$tag" in v[0-9]*.[0-9]*.[0-9]*) VERSION="${tag#v}" ;; esac
+    # The newest vX.Y.Z release: the repository publishes other releases too.
+    tag="$(curl -fsSL --max-time 10 "https://api.github.com/repos/$gh/releases?per_page=100" 2>/dev/null \
+      | jq -r '[.[] | select((.draft or .prerelease) | not) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty' 2>/dev/null || true)"
+    [ -z "$tag" ] || VERSION="${tag#v}"
   fi
   [ -n "$VERSION" ] || VERSION=edge
 fi

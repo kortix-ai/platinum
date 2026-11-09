@@ -21,7 +21,7 @@ stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$BIN/$1"; chmod +x "$BIN/$1"
 stub uname 'case "${1:-}" in -m) echo x86_64 ;; *) echo Linux ;; esac'
 stub id 'case "${1:-}" in -u|-g) echo 0 ;; *) /usr/bin/id "$@" ;; esac'
 stub getent 'exit 0'
-stub curl 'for a in "$@"; do case "$a" in *api.github.com*) echo "{\"tag_name\":\"v1.2.3\"}"; exit 0 ;; *get.docker.com*) exit 1 ;; esac; done; exit 0'
+stub curl 'for a in "$@"; do case "$a" in *api.github.com*) echo "[{\"tag_name\":\"cli-v9.9.9\",\"draft\":false,\"prerelease\":false},{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":true},{\"tag_name\":\"v1.2.3\",\"draft\":false,\"prerelease\":false}]"; exit 0 ;; *get.docker.com*) exit 1 ;; esac; done; exit 0'
 # docker: the API answers from inside the "server" container, the store from "s3".
 cat > "$BIN/docker" <<EOF
 #!/usr/bin/env bash
@@ -76,7 +76,7 @@ OUT=$(run --domain api.test.example --email me@corp.test --private-ip 10.0.0.5);
 ENVF="$D/infra/compose/.env"; CREDS="$D/infra/compose/admin.env"
 [ $RC -eq 0 ] && pass "a fresh install exits 0" || fail "exit $RC: $OUT"
 [ "$(envv PLATINUM_VERSION "$ENVF")" = 1.2.3 ] && [ "$(git -C "$D" rev-parse HEAD)" = "$(git -C "$SRC" rev-parse v1.2.3)" ] \
-  && pass "with no --version it installs the latest release: checkout v1.2.3, images 1.2.3" || fail "version $(envv PLATINUM_VERSION "$ENVF")"
+  && pass "with no --version it installs the newest vX.Y.Z release (not another tag, not a prerelease): checkout v1.2.3, images 1.2.3" || fail "version $(envv PLATINUM_VERSION "$ENVF")"
 [ "$(cat "$ST/bucket" 2>/dev/null)" = platinum ] && [ "$(cat "$ST/weed.n")" -gt 3 ] \
   && pass "the bucket is created in the bundled store, retrying while the store is still starting" || fail "bucket: $(cat "$ST/bucket" 2>/dev/null), weed calls $(cat "$ST/weed.n" 2>/dev/null)"
 PW=$(envv PT_ADMIN_PASSWORD "$CREDS"); K1=$(envv PT_TOKEN "$CREDS")
