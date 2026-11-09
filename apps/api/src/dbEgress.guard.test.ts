@@ -132,7 +132,9 @@ test('the root-seed reaper, the dense-recipe gate and the host heartbeat never r
 // A handler that only needs state or host fields uses loadSbxLite(c) or the
 // narrow by-id reads. Frozen like the budgets above: lower it when you remove
 // one, never raise it without a reason in the PR.
-const LOADSBX_FULL_BUDGET = 19;
+// DELETE's handler admission now projects only its response/billing fields;
+// it no longer fetches the full sandbox (and its env_vars) through loadSbx.
+const LOADSBX_FULL_BUDGET = 18;
 test('api/sandboxes.ts loads the full row (env_vars included) no more often than its frozen budget', () => {
   const n = (code(readFileSync(join(SRC_ROOT, 'api/sandboxes.ts'), 'utf8')).match(/await loadSbx\(c\)/g) ?? []).length;
   expect(n).toBe(LOADSBX_FULL_BUDGET);
