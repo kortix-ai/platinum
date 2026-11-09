@@ -1689,6 +1689,15 @@ export const volumeDirectory = pgTable('volume_directory', {
 // commits (seq NULL) are what a writer produced against a stale base, folded
 // into the head by a merge. commit.json in S3 mirrors every row, so the chain
 // can be rebuilt from the bucket alone.
+// When the retention pass next has a reason to read a volume (vol/gc.ts
+// nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
+// and org-usage triggers, and this row is written on every read.
+export const volumeRetentionMarks = pgTable('volume_retention_marks', {
+  volumeId: text('volume_id').primaryKey(),
+  visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
+  nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
+});
+
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
