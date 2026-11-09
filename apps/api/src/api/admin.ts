@@ -1956,12 +1956,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN org_suspensions sus
           ON sus.org_id = o.id AND sus.expires_at > now()
    LEFT JOIN (
-              -- The live set in WHERE, not in a FILTER: the FILTER form aggregated
-              -- all 275k sandboxes, deleted included (3.6 s on prod, 2026-11-09);
-              -- this reads only live rows (sandboxes_live_state_idx).
+              -- THE ALLOCATED SET, stated verbatim as the live-disk partial indexes'
+              -- predicate (and as capacitySampler.ts / orgPool.ts count it), so the
+              -- planner reads only the ~100 sandboxes holding a host. With the old
+              -- predicate (no 'archiving') it walked all 70k live rows of
+              -- sandboxes_live_state_idx with a heap fetch each: 3.7 s on prod,
+              -- 0.9 ms this way (2026-11-09). An archiving sandbox is not active.
               SELECT org_id, COUNT(*) AS active, COALESCE(SUM(gpus), 0) AS gpus_in_use
                 FROM sandboxes
-               WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')
+               WHERE deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
                GROUP BY org_id
              ) s ON s.org_id = o.id
        WHERE o.id != 'org_pool_warm_internal'
