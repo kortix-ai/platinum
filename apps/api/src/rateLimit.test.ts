@@ -6,7 +6,7 @@
 // Run: `bun test src/rateLimit.test.ts`.
 import { test, expect, afterEach } from 'bun:test';
 import {
-  rateAllow, rateCheck, clientIpFromHeaders, rateLimitIp, preAuthGate, rateLimitCounters,
+  rateAllow, rateCheck, clientIp, preAuthGate, rateLimitCounters,
   __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest,
 } from './rateLimit';
 import { dashboardOrigins } from './dashboardOrigins';
@@ -67,46 +67,72 @@ test('keys are independent — one sandbox flooding does not throttle another', 
   expect(rateAllow(b, 5, 20, 1000)).toBe(true); // b untouched
 });
 
-test('clientIpFromHeaders prefers the un-spoofable x-pt-peer-ip', () => {
-  const h = new Headers({ 'x-pt-peer-ip': '1.2.3.4', 'x-forwarded-for': '9.9.9.9, 8.8.8.8' });
-  expect(clientIpFromHeaders(h)).toBe('1.2.3.4');
-});
-test('clientIpFromHeaders falls back to first x-forwarded-for hop, else unknown', () => {
-  expect(clientIpFromHeaders(new Headers({ 'x-forwarded-for': '9.9.9.9, 8.8.8.8' }))).toBe('9.9.9.9');
-  expect(clientIpFromHeaders(new Headers())).toBe('unknown');
-});
+// ── client IP ───────────────────────────────────────────────────────────────
+// One function for every caller. A forwarded header is read only from a hop
+// that is one of our own proxy layers; the leftmost X-Forwarded-For entry is
+// whatever the caller typed and must never decide the key.
 
-// ── Stage B: client-IP derivation for rate limiting ─────────────────────────
-// The bug this exists to prevent: preferring x-real-ip (or any single-hop
-// header) behind our proxy collapses every dashboard user on the internet into
-// ONE bucket, which is how a "rate limiter" becomes a global outage switch.
+const LOOP = '::ffff:127.0.0.1'; // our same-host reverse proxy, as Bun sees it
 
-test('rateLimitIp: real prod header triple resolves to the CLIENT, not the proxy', () => {
-  const h = new Headers({
-    'x-pt-peer-ip': '::ffff:127.0.0.1',            // our own reverse proxy
-    'x-real-ip': '76.76.21.9',                     // CDN egress (immediate hop)
-    'x-forwarded-for': '203.0.113.7, 76.76.21.9',  // real client, then the hop
-  });
-  expect(rateLimitIp(h)).toBe('203.0.113.7');
+test('clientIp: a public TCP peer wins verbatim, forwarded headers ignored', () => {
+  const h = new Headers({ 'x-pt-peer-ip': '198.51.100.4', 'x-forwarded-for': '203.0.113.7', 'x-real-ip': '203.0.113.8', 'cf-connecting-ip': '203.0.113.9' });
+  expect(clientIp(h)).toBe('198.51.100.4');
 });
 
-test('rateLimitIp: a public TCP peer wins verbatim (direct-to-Bun, unspoofable)', () => {
-  const h = new Headers({ 'x-pt-peer-ip': '198.51.100.4', 'x-forwarded-for': '203.0.113.7' });
-  expect(rateLimitIp(h)).toBe('198.51.100.4');
+test('clientIp: behind our proxy, a forged leftmost X-Forwarded-For entry is ignored', () => {
+  // The caller sent "X-Forwarded-For: 1.2.3.4"; Caddy appended the peer it saw.
+  const h = new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '1.2.3.4, 198.51.100.20', 'x-real-ip': '198.51.100.20' });
+  expect(clientIp(h)).toBe('198.51.100.20');
+  // Rotating the forged entry does not rotate the key.
+  h.set('x-forwarded-for', '5.6.7.8, 198.51.100.20');
+  expect(clientIp(h)).toBe('198.51.100.20');
 });
 
-test('rateLimitIp: falls back to x-real-ip, then unknown', () => {
-  expect(rateLimitIp(new Headers({ 'x-real-ip': '76.76.21.9' }))).toBe('76.76.21.9');
-  expect(rateLimitIp(new Headers())).toBe('unknown');
+test('clientIp: X-Real-IP (set by our proxy) counts as the nearest hop', () => {
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '198.51.100.21' }))).toBe('198.51.100.21');
+  // A proxy that overwrote XFF and set X-Real-IP to the same hop.
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '198.51.100.21', 'x-real-ip': '198.51.100.21' }))).toBe('198.51.100.21');
 });
 
-test('rateLimitIp: cf-connecting-ip is ignored unless PT_TRUST_CF=1', () => {
-  const h = new Headers({ 'cf-connecting-ip': '203.0.113.9' });
+test('clientIp: the Compose network (private peer) is a proxy too', () => {
+  const h = new Headers({ 'x-pt-peer-ip': '172.18.0.5', 'x-forwarded-for': '203.0.113.30', 'x-real-ip': '203.0.113.30' });
+  expect(clientIp(h)).toBe('203.0.113.30');
+});
+
+test('clientIp: private hops are walked past, right to left', () => {
+  const h = new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '9.9.9.9, 203.0.113.31, 10.0.0.7', 'x-real-ip': '10.0.0.7' });
+  expect(clientIp(h)).toBe('203.0.113.31');
+});
+
+test('clientIp: a LAN client with no public hop is its own address', () => {
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': '172.18.0.5', 'x-forwarded-for': '192.168.1.40', 'x-real-ip': '192.168.1.40' }))).toBe('192.168.1.40');
+});
+
+test('clientIp: cf-connecting-ip is read only when the hop is a Cloudflare edge', () => {
+  // Through Cloudflare: the hop our proxy saw is a Cloudflare address.
+  const viaCf = new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '1.2.3.4, 203.0.113.40, 172.68.10.1', 'x-real-ip': '172.68.10.1', 'cf-connecting-ip': '203.0.113.40' });
+  expect(clientIp(viaCf)).toBe('203.0.113.40');
+  const viaCf6 = new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '2606:4700:10::1', 'cf-connecting-ip': '2001:db8::5' });
+  expect(clientIp(viaCf6)).toBe('2001:db8::5');
+  // Straight to the origin with a forged cf-connecting-ip: not a Cloudflare hop.
+  const direct = new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '198.51.100.50', 'cf-connecting-ip': '203.0.113.99' });
+  expect(clientIp(direct)).toBe('198.51.100.50');
+});
+
+test('clientIp: PT_TRUST_CF=1 trusts cf-connecting-ip from any hop', () => {
+  const h = new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '198.51.100.50', 'cf-connecting-ip': '203.0.113.9' });
   delete process.env.PT_TRUST_CF;
-  expect(rateLimitIp(h)).toBe('unknown');
+  expect(clientIp(h)).toBe('198.51.100.50');
   process.env.PT_TRUST_CF = '1';
-  try { expect(rateLimitIp(h)).toBe('203.0.113.9'); }
+  try { expect(clientIp(h)).toBe('203.0.113.9'); }
   finally { delete process.env.PT_TRUST_CF; }
+});
+
+test('clientIp: junk hops are skipped, ports unwrapped, nothing left is unknown', () => {
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '203.0.113.60:4431, not-an-ip' }))).toBe('203.0.113.60');
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '[2001:db8::9]:443' }))).toBe('2001:db8::9');
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP }))).toBe(LOOP);
+  expect(clientIp(new Headers())).toBe('unknown');
 });
 
 // ── Stage C: the pre-auth gate ─────────────────────────────────────────────

@@ -3103,8 +3103,8 @@ function sbxRpcRefusal(c: any, what: string): Response {
 // Admins keep their existing full bypass.
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
-  const { spawnAdmit, shouldAuditThrottle, clientIpFromHeaders } = await import('../rateLimit');
-  const ip = clientIpFromHeaders(c.req.raw.headers);
+  const { spawnAdmit, shouldAuditThrottle, clientIp } = await import('../rateLimit');
+  const ip = clientIp(c.req.raw.headers);
   const r = spawnAdmit(
     auth.orgId, ip,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),

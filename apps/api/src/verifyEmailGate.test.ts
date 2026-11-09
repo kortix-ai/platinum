@@ -18,7 +18,7 @@ import { test, expect, describe, beforeEach } from 'bun:test';
 // suite passed alone and failed in the full run. Re-assert per test and clear
 // the memo so the value below wins regardless of collection order.
 process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
-const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
+const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, RESET_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
   await import('./verifyEmailGate');
 const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
 
@@ -308,6 +308,28 @@ describe('sign-in and sign-up attempts', () => {
     const r = await call(post('newN@example.com', { ip, path: SIGN_UP_PATH }), T0);
     expect(r?.status).toBe(429);
     expect(((await r!.json()) as { error: string }).error).toContain('sign-up attempts');
+  });
+
+  test('spending a reset token is held per IP', async () => {
+    const ip = '198.51.100.93';
+    const reset = () => post(undefined, { ip, path: RESET_PATH, body: JSON.stringify({ newPassword: 'x'.repeat(12), token: 't' }) });
+    for (let i = 0; i < ATTEMPT_RATES.signIn.ip.burst; i++) expect(await call(reset(), T0)).toBeNull();
+    const r = await call(reset(), T0);
+    expect(r?.status).toBe(429);
+    expect(((await r!.json()) as { error: string }).error).toContain('password reset attempts');
+  });
+
+  test('a forged X-Forwarded-For does not get a fresh sign-in IP bucket', async () => {
+    const real = '198.51.100.94';
+    const viaProxy = (i: number) => {
+      const req = post(`fwd${i}@example.com`, { path: SIGN_IN_PATH });
+      req.headers.set('x-pt-peer-ip', '127.0.0.1');
+      req.headers.set('x-forwarded-for', `203.0.113.${i % 250}, ${real}`);
+      req.headers.set('x-real-ip', real);
+      return req;
+    };
+    for (let i = 0; i < ATTEMPT_RATES.signIn.ip.burst; i++) expect(await call(viaProxy(i), T0)).toBeNull();
+    expect((await call(viaProxy(999), T0))?.status).toBe(429);
   });
 
   test('the verification bucket is not spent by sign-ins', async () => {

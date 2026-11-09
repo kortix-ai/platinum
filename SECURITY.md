@@ -210,7 +210,7 @@ installed and still enforcing, just no longer reconciled; remove it with
 
 **Gaps**:
 - **No per-org quota** (see GAPS.md N6). Today an org can in principle eat the whole host.
-- The per-IP request buckets are a courtesy limiter, not a DoS control: behind our own reverse proxy the forwarded chain is client-suppliable, so an attacker can rotate the bucket key. The auth concurrency lanes and the reserved control-loop DB pool are what actually hold. Limits are also per-process, so a multi-CP deployment is N times looser.
+- The per-IP request buckets are a courtesy limiter, not a DoS control: the client IP cannot be forged through a forwarded header (only our own proxy layers and Cloudflare are trusted), but an attacker who owns many addresses can rotate the bucket key. The auth concurrency lanes and the reserved control-loop DB pool are what actually hold. Limits are also per-process, so a multi-CP deployment is N times looser.
 - No bandwidth/disk-IO quota inside the sandbox.
 
 ### 7. Image supply chain and template builds
