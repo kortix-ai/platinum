@@ -123,18 +123,26 @@ dbTest('per-org cost tracks that org month-to-date rows, and only that', async (
   await rows(ORGS[2], 200, 'wsd_lt_c_');
   await db.execute(sql`ANALYZE billing_events`);
 
-  await evaluateSpendLimits(ORGS, { notify: false });
-  const s = spendSweepStats()!;
   // The slowest organization is the one with the rows. Stated as an ordering
   // rather than a threshold so it does not become a timing-flaky assertion on a
-  // loaded machine.
+  // loaded machine, and over three sweeps, not one: 20,000 indexed rows cost
+  // ~12 ms against a light org's ~2 ms, so a single hiccup on a light org's read
+  // flipped the order (Dev deploy of 9361b6129, 2026-11-09: org_wsd_sweep_c).
+  // A fleet scan costs every org the same and still fails this.
+  let heavySlowest = 0;
+  const seen: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    await evaluateSpendLimits(ORGS, { notify: false });
+    const s = spendSweepStats()!;
+    seen.push(`${s.slowestOrgId}=${s.slowestOrgMs}ms/median ${s.medianMs}ms`);
+    if (s.slowestOrgId === ORGS[0]) heavySlowest++;
+  }
   expect(
-    s.slowestOrgId,
-    'the expensive organization must be the one carrying the month-to-date rows — ' +
-    'if every org costs the same, the org predicate is not reaching the index and this is a fleet scan',
-  ).toBe(ORGS[0]);
-  expect(s.slowestOrgMs).toBeGreaterThanOrEqual(s.medianMs);
-  console.log(`[f15] heavy=${s.slowestOrgMs}ms median(light)=${s.medianMs}ms`);
+    heavySlowest,
+    'the expensive organization must be the one carrying the month-to-date rows in most sweeps — ' +
+    `if every org costs the same, the org predicate is not reaching the index and this is a fleet scan (${seen.join('; ')})`,
+  ).toBeGreaterThanOrEqual(2);
+  console.log(`[f15] heavy slowest in ${heavySlowest}/3 sweeps: ${seen.join('; ')}`);
 });
 
 dbTest('the alarm budget is derived from the gate max age, not picked', async () => {
