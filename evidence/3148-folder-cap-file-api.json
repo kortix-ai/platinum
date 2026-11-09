@@ -1,0 +1,125 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "folder-cap-file-api",
+  "pr": 3148,
+  "commit": "76e14c10539fd7ab387cde8bd29cc0c59fc1b8bb",
+  "claim": "A sub_path mount of a folder past the folder cap now derives and mounts instead of failing 422: a real 92.8 GiB folder derived in 27 s.",
+  "metrics": [
+    {
+      "name": "sub_path derivations of folders past the cap refused as too large",
+      "unit": "failures",
+      "before": 254,
+      "after": 0,
+      "n_before": 254,
+      "n_after": 3,
+      "where_before": "prod",
+      "where_after": "local",
+      "window": "2026-11-02/2026-11-09",
+      "source": "host_commands volume.gateway.subimage status failed, code sub_path_too_large, as reported in the task brief"
+    },
+    {
+      "name": "derivation of a real 20.72 GiB folder",
+      "unit": "s",
+      "after": 70,
+      "n": 1,
+      "where": "local",
+      "source": "rig: allen-metal (host agent git:df19d63897b9, older than the branch) on a control plane built from this branch, folder cap 26843545600 via vol.subdir_max_bytes; scratchpad scripts derive.py, report.py, matrix.py host_commands finished_at - picked_at"
+    },
+    {
+      "name": "derivation of a real 24.92 GiB folder",
+      "unit": "s",
+      "after": 87,
+      "n": 1,
+      "where": "local",
+      "source": "rig: allen-metal (host agent git:df19d63897b9, older than the branch) on a control plane built from this branch, folder cap 26843545600 via vol.subdir_max_bytes; scratchpad scripts derive.py, report.py, matrix.py host_commands finished_at - picked_at"
+    },
+    {
+      "name": "derivation of a 92.83 GiB folder on a 100 GiB volume",
+      "unit": "s",
+      "after": 27,
+      "n": 1,
+      "where": "local",
+      "source": "rig: allen-metal (host agent git:df19d63897b9, older than the branch) on a control plane built from this branch, folder cap 26843545600 via vol.subdir_max_bytes; scratchpad scripts derive.py, report.py, matrix.py 36 GiB guest-written random data plus server-side copies"
+    },
+    {
+      "name": "derivation of a folder of 2,000,000 files",
+      "unit": "s",
+      "after": 543,
+      "n": 1,
+      "where": "local",
+      "source": "rig: allen-metal (host agent git:df19d63897b9, older than the branch) on a control plane built from this branch, folder cap 26843545600 via vol.subdir_max_bytes; scratchpad scripts derive.py, report.py, matrix.py"
+    },
+    {
+      "name": "peak host-agent RSS during the derivations of the 20.7 to 92.8 GiB folders",
+      "unit": "MiB",
+      "after": 2389,
+      "n": 12,
+      "where": "local",
+      "source": "5 s RSS sampler on the host; not isolated from concurrent rig work"
+    },
+    {
+      "name": "sandbox create with a required mount of a 92.8 GiB folder whose image exists",
+      "unit": "s",
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "rig: allen-metal (host agent git:df19d63897b9, older than the branch) on a control plane built from this branch, folder cap 26843545600 via vol.subdir_max_bytes; scratchpad scripts derive.py, report.py, matrix.py matrix2.py f"
+    }
+  ],
+  "tests": [
+    {
+      "id": "subimageTooLarge.int.test.ts::a derivation asks for what the volume can hold, not the folder cap",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 30000 src/vol/subimageTooLarge.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same test on main at 5b6f45f37: Expected 53687091200, Received 10737418240"
+    },
+    {
+      "id": "optionalMounts.int.test.ts::a mount held as sub_path_too_large before the upgrade is retried at once, and attaches",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 30000 src/vol/optionalMounts.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.folder_cap_limits_the_file_api",
+      "kind": "giga",
+      "command": "python3 giga.py run --target lima82 --check volume.deep.folder_cap_limits_the_file_api",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "76e14c10539fd7ab387cde8bd29cc0c59fc1b8bb",
+      "detail": "allen-metal with cap 25 GiB: guest-written folder over the cap mounted (a), file-API copied 45.6 GiB folder mounted required (b), write into a mounted folder refused 422 (c), 8 concurrent writes landed 3 of 8 with the cap at 100 MiB (d), write with gateway down 503 (e), required and optional at create, start, attach, pause and resume (f), a row left failed by the old code attached in 6 s (g), debugfs of the mount disk held only the folder (h), an older host agent (i)",
+      "source": "scratchpad matrix.py, matrix2.py, case_gh.py, case_b2.py",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "write path with the index still pending",
+      "why": "the rig gave no way to hold a head's index open; the folder size fallback path was exercised only with the gateway stopped"
+    },
+    {
+      "what": "a 100 GiB derivation of fully unique data",
+      "why": "the 92.8 GiB folder holds 36 GiB of guest-written random files plus server-side copies of them, so its upload step reused blocks already stored"
+    },
+    {
+      "what": "preprod gate run on the PR head",
+      "why": "the gate lane was not available from this session; this is a live-dev eval on the rig"
+    },
+    {
+      "what": "giga check against main",
+      "why": "main refuses a plan into a mounted folder the same way and answers the rest the same, so the check is a contract check and does not discriminate; the integration test above does"
+    }
+  ],
+  "rollback": "Revert the PR: a folder past the cap is refused 422 at mount again. No schema or config change.",
+  "links": [
+    "apps/api/src/vol/folderUsage.ts",
+    "apps/api/src/vol/limits.ts"
+  ]
+}
