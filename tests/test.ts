@@ -63,6 +63,8 @@ export const suites: Suite[] = [
   { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "run", "test"], description: "Runtime-gated preview token and proxy request contracts" },
   { id: "proxy-streams", tier: "offline", command: ["bun", "tests/proxy-streams.ts"], description: "Runtime-gated real gateway sockets: truncation, stalled clients, healthy drains and exactly-once release; no database" },
   { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
+  { id: "user-agents", tier: "offline", cwd: "apps/api", command: ["bash", "--noprofile", "--norc", "-c", "bun --no-env-file test src/userAgents.test.ts && bun --no-env-file test src/automationPolicy.test.ts"], description: "Exact raw client identifiers, bounded asynchronous collection and public automation guidance" },
+  { id: "user-agents-db", tier: "integration", cwd: "apps/api", command: ["bun", "--no-env-file", "test", "src/userAgents.int.test.ts"], description: "Raw User-Agent text, observation counts and first/last timestamps across real PostgreSQL upserts" },
   { id: "sdk-ts", tier: "offline", cwd: "packages/sdk-ts", command: ["bun", "test", "test/unit.test.ts", "test/process.test.ts", "test/process-transport.test.ts"], description: "TypeScript SDK transport, real-socket process streams and lifecycle contracts" },
   { id: "sdk-py", tier: "offline", cwd: "packages/sdk-py", command: ["python3", "-m", "pytest", "tests/test_unit.py", "tests/test_process_transport.py"], description: "Python SDK sync/async contracts and real-socket process streams" },
   { id: "cli", tier: "offline", cwd: "packages/cli", command: ["bun", "test"], description: "Real CLI subprocess contracts" },
@@ -347,11 +349,11 @@ export const flows: Flow[] = [
   },
   {
     id: "docs-status-landing",
-    journey: "Browse landing, docs, status, discovery metadata, themes, and not-found routes",
-    surfaces: ["web", "rest"], suites: ["web-contract", "api-unit"],
-    edgeCases: ["API unavailable at build", "same-origin rewrite", "mobile viewport", "light and dark theme", "404 metadata", "agent discovery negotiation"],
-    recorder: [{ action: "goto", path: "/", caption: "open Platinum" }, { action: "expect", selector: "main", caption: "landing visible" }, { action: "goto", path: "/docs", caption: "open documentation" }, { action: "expect", selector: "body", caption: "documentation visible" }],
-    gap: "Accessibility and cross-browser visual baselines are not implemented.",
+    journey: "Browse landing, docs, status and agent discovery, disclose an authorized automation contact, and retain raw client identifiers",
+    surfaces: ["web", "rest"], suites: ["web-contract", "api-unit", "user-agents", "user-agents-db"],
+    edgeCases: ["API unavailable at build", "same-origin rewrite", "Next-owned API routes are observed by web, not mistaken for control-plane rewrites", "mobile viewport", "light and dark theme", "404 metadata", "agent discovery negotiation", "missing or refused contact never gates access", "long and case-distinct raw User-Agent values", "database outage and bounded collector memory", "observations arriving during a flush", "web repeats coalesced without email parsing"],
+    recorder: [{ action: "goto", path: "/", caption: "open Platinum" }, { action: "expect", selector: "main", caption: "landing visible" }, { action: "goto", path: "/automation.md", caption: "read automation identification policy" }, { action: "expect", selector: "body:has-text('User-Agent')", caption: "public contact guidance visible" }, { action: "goto", path: "/docs", caption: "open documentation" }, { action: "expect", selector: "body", caption: "documentation visible" }],
+    gap: "Agent compliance is nondeterministic; a fresh Claude session with a synthetic authorized contact is a smoke check, not a guarantee for every bot. Collector durability is best-effort across crashes and database outages. Accessibility and cross-browser visual baselines are not implemented.",
   },
 ];
 

@@ -950,6 +950,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
 	m.loadedAt.Store(time.Now().UnixNano())
+	m.cold.Store(coldRecovered) // a recovered mount is not a cold start
 	m.rpoOn.Store(m.st.Policy.recordsFirstWrite())
 	base, err := d.loadBase(dir, m.st)
 	if err != nil {

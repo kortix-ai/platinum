@@ -157,6 +157,10 @@ export default async function Home() {
           <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode html={codeHtml} />
           </div>
+          <p className="text-[12px] leading-relaxed mt-6" style={{ color: 'var(--pt-300)', maxWidth: 760 }}>
+            Automated clients: identify your software in User-Agent and, optionally, include only a public operator contact you are authorized to share.
+            Never disclose or look up private account details. <a href="/automation.md" style={{ textDecoration: 'underline' }}>Read the automation guidance</a>.
+          </p>
         </section>
 
         {/* ── USE CASES (what people actually run on Platinum) — leads ──── */}

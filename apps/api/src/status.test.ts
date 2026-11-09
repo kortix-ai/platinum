@@ -125,12 +125,12 @@ test('fmtRatio: any value is shown, small ones with two decimals', () => {
 
 test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; none → no section', () => {
   const metric = (key: string, name: string, median_s: number | null) => ({ key, name, median_s, series: [] });
-  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 0.39, storage_ratio: 6.4, bill_ratio: 0.39 };
+  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 6.4 };
   const html = renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes });
   expect(html).toContain('Volumes · last 7 days');
   expect(html).toContain('<b>210ms</b><small> median</small>');
   expect(html).toContain('<b>—</b><small> median</small>');
-  expect(html).toMatch(/<span class=n title="[^"]*">Storage ratio<\/span><span class=u title="[^"]*"><b>6\.4×<\/b><small> files ÷ stored<\/small>/);
-  expect(html).toMatch(/<span class=n title="[^"]*history[^"]*">Bill ratio<\/span><span class=u title="[^"]*"><b>0\.39×<\/b><small> files ÷ billed<\/small>/);
+  expect(html).toMatch(/<span class=n title="[^"]*forks[^"]*">Dedupe<\/span><span class=u title="[^"]*"><b>6\.4×<\/b><small> files ÷ unique<\/small>/i);
+  expect(html.match(/<small> files ÷ /g)).toHaveLength(1);
   expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
 });

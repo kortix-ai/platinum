@@ -74,6 +74,18 @@ export const ADMIN_READ_DB_MAX = 1;
 export const PREWARM_READ_DB_MAX = 1;
 
 /**
+ * Connections of the audit retention client (retentionDb.ts): the reconciler's
+ * per-org audit retention (auditRetention.ts) runs there, never on the request
+ * pool. Its hourly over-cap scan is 24-29 s of cold reads; on a request
+ * connection the statements queued behind it waited for the 5 s hedge, and the
+ * hedge ran the scan a second time (prod 2026-11-09 02:07: two copies at once,
+ * SELECT 1 at 1.8 s, six GET /v1/sandboxes/:id at 7.9-8.3 s). One connection: a
+ * hedge on it cannot win (makeClient turns it off), and a trim waits for the
+ * scan. Counted in the server budget like the others.
+ */
+export const RETENTION_DB_MAX = 1;
+
+/**
  * Connections of the chunk catalog's client (vol/catalogDb.ts): claims and reports
  * run there, never on the request pool. Six: at the 2026-11-06 peak the catalog
  * held the equivalent of 12, in cold reads, half the request pool. Counted in the

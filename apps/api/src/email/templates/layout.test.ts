@@ -31,6 +31,8 @@ const HERO: Array<[string, string]> = ([
   ['usage 95% (red)', { kind: 'limit', pct: 95, spendUsd: 95, limitUsd: 100 }],
   ['usage 100% (blocked)', { kind: 'limit', pct: 100, spendUsd: 100, limitUsd: 100 }],
   ['usage alert (info)', { kind: 'alert', spendUsd: 250.5, alertUsd: 200 }],
+  ['volume storage 70%', { kind: 'stored', pct: 70, usedGiB: 35840, limitGiB: 51200 }],
+  ['volume storage 90%', { kind: 'stored', pct: 90, usedGiB: 46080, limitGiB: 51200 }],
 ] as Array<[string, any]>)
   .map(([n, p]) => [n, renderUsageEmail({ ...p, manageUrl, recipientEmail } as UsageEmailProps).html] as [string, string])
   .concat(([

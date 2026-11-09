@@ -12,6 +12,20 @@ import { bauthOrganization, bauthUser } from '../auth/schema';
 
 const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
 
+// Operator-only operational observations. Never expose raw values via public
+// routes or journals; a fixed-size digest avoids PostgreSQL text-index limits.
+export const userAgents = pgTable('user_agents', {
+  fingerprint: text('fingerprint').primaryKey(),
+  rawUserAgent: text('raw_user_agent').notNull(),
+  firstSeen: timestamp('first_seen', { withTimezone: true }).notNull(),
+  lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
+  observationCount: bigint('observation_count', { mode: 'bigint' }).notNull(),
+}, (t) => ({
+  fingerprintCk: check('user_agents_fingerprint_ck', sql`${t.fingerprint} ~ '^[0-9a-f]{64}$'`),
+  countCk: check('user_agents_count_ck', sql`${t.observationCount} > 0`),
+  seenCk: check('user_agents_seen_ck', sql`${t.firstSeen} <= ${t.lastSeen}`),
+}));
+
 export const apiKeys = pgTable('api_keys', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
@@ -1675,6 +1689,15 @@ export const volumeDirectory = pgTable('volume_directory', {
 // commits (seq NULL) are what a writer produced against a stale base, folded
 // into the head by a merge. commit.json in S3 mirrors every row, so the chain
 // can be rebuilt from the bucket alone.
+// When the retention pass next has a reason to read a volume (vol/gc.ts
+// nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
+// and org-usage triggers, and this row is written on every read.
+export const volumeRetentionMarks = pgTable('volume_retention_marks', {
+  volumeId: text('volume_id').primaryKey(),
+  visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
+  nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
+});
+
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),

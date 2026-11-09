@@ -914,6 +914,87 @@ def _two_writers(ctx, v, tpl):
     raise_bad(bad)
 
 
+@check("volume.deep.retention_reads_only_what_changed", "volume")
+def retention_reads_only_what_changed(ctx):
+    """One volume's turn of the hourly retention pass (POST /internal/admin/vol/gc/run with
+    retain_volume): a volume nothing touched since its last read is not read again, the daily
+    re-read still reaches it, a commit made after a skip is seen on the next turn, and the file
+    in that commit reads back. Needs the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("retain")
+            vid = made.get("id") or v
+
+            def read(now_ms=None):
+                body = {"retain_volume": vid, **({"now_ms": now_ms} if now_ms else {})}
+                r = admin_req(ctx, "POST", "/internal/admin/vol/gc/run", body)
+                got = (r or {}).get("retention") if isinstance(r, dict) else None
+                if not isinstance(got, dict) or got.get("volumes") not in (0, 1):
+                    raise Fail(f"gc/run retain_volume -> {str(r)[:200]}")
+                return got["volumes"]
+
+            bad = []
+            read()  # the first read: the hourly pass may already have made it
+            if read() != 0:
+                bad.append("a volume nothing changed on was read again")
+            if read(int((time.time() + 25 * 3600) * 1000)) != 1:
+                bad.append("the daily re-read did not reach an idle volume")
+            if read() != 0:
+                bad.append("the volume stayed due after its daily re-read")
+            must_put(ctx, v, "/kept.txt", b"after a skip")
+            if read() != 1:
+                bad.append("a commit made after a skip was not read")
+            if get(ctx, v, "/kept.txt")[1] != b"after a skip":
+                bad.append("the committed file did not read back")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
+@check("volume.deep.stored_budget_alert_levels", "volume")
+def stored_budget_alert_levels(ctx):
+    """The stored-bytes alert decision on a live control plane (GET
+    /internal/admin/vol/stored-budget-alerts/preview, which sends and records nothing): an org
+    that stores real bytes reads as no mail at 50% of a budget, a mail at the 70% level at 75%,
+    and a mail at the 90% level at 95%. Needs the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    org = ctx.req("GET", "/v1/me")[1].get("orgId")
+
+    def preview(budget=None):
+        extra = f"&budget_gib={budget!r}" if budget else ""
+        r = admin_req(ctx, "GET", f"/internal/admin/vol/stored-budget-alerts/preview?org_id={g.q(org)}{extra}")
+        if not isinstance(r, dict) or "pct" not in r:
+            raise Fail(f"preview -> {str(r)[:200]}")
+        return r
+
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("budget")
+            must_put(ctx, v, "/blob.bin", os.urandom(MIB))
+            end = time.time() + 60
+            used = 0
+            while time.time() < end and used <= 0:
+                used = preview(1024)["used_bytes"]
+                time.sleep(2 if used <= 0 else 0)
+            if used <= 0:
+                raise Fail("the org's stored bytes stayed 0 after a 1 MiB write")
+            bad = []
+            for share, level, mail in ((0.50, 0, False), (0.75, 70, True), (0.95, 90, True)):
+                r = preview(used / (1024 ** 3) / share)
+                if r.get("level") != level or r.get("mail") is not mail:
+                    bad.append(f"at {share:.0%} of a budget: {str(r)[:160]}")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.live_convert_finish_beside_writer", "volume", cost="heavy")
 def live_convert_finish(ctx):
     """The last step of a live format conversion (POST /internal/admin/vol/convert finish=true)

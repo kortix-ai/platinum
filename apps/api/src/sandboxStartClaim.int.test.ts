@@ -105,17 +105,25 @@ dbTest('blocked claim reads placement/host/env committed while it waited, not th
   await pg.begin(async tx => {
     await tx`SELECT id FROM sandboxes WHERE id = ${id} FOR UPDATE`;
     pending = claimResidentStart(id, claim(id)); pending.catch(() => {});
-    // Wait until the actual UPDATE is blocked; no timing-based dispatch claim. Up to 15 s: the claim
-    // first needs a pool connection, and on a loaded runner 100 polls (~1.2 s) were not enough (main's
-    // Dev deploy of bbf1bd18c, 2026-11-09: "Expected: true, Received: false" after 1219 ms). A passing
-    // run still leaves the loop the moment the UPDATE waits.
+    // Wait until the claim is blocked on this row lock; no timing-based dispatch claim. The waiter is
+    // found by its client, this process's request pool (db/client.ts application_name), not by its
+    // statement text: the claim is a pipelined transaction, and twice on 2026-11-09 a match on the
+    // UPDATE's text never fired (1.2 s, then the whole 5 s default test timeout, which also left this
+    // lock held and hung the cleanup). Up to 15 s, inside a 30 s test timeout, so a miss fails here, the
+    // transaction rolls back and the lock goes; it then prints what the pool's backends were doing.
+    const app = `platinum-cp-${process.pid}`;
     let blocked = false;
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
       const [r] = await tx`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
-        AND query LIKE '%prev_billable_since%' AND pid <> pg_backend_pid()) AS blocked`;
+        AND application_name = ${app} AND pid <> pg_backend_pid()) AS blocked`;
       if (r!.blocked) { blocked = true; break; }
       await Bun.sleep(10);
+    }
+    if (!blocked) {
+      const seen = await tx`SELECT pid, state, wait_event_type, wait_event, left(query, 120) AS query
+        FROM pg_stat_activity WHERE application_name = ${app} AND pid <> pg_backend_pid()`;
+      console.warn(`[blocked-claim] the claim never waited on the row lock; ${app} backends: ${JSON.stringify(seen)}`);
     }
     expect(blocked).toBe(true);
     await mount(id, '/');
@@ -126,7 +134,7 @@ dbTest('blocked claim reads placement/host/env committed while it waited, not th
   expect(out.facts!.taken.internalIp).toBe('10.42.28.222'); expect(out.facts!.sourceHost!.id).toBe(other);
   expect(out.facts!.rootSandbox).toBe(true); expect(out.facts!.placementRows).toHaveLength(1);
   expect(out.facts!.taken.envVersion).toBe((await pg`SELECT env_version FROM sandboxes WHERE id = ${id}`)[0]!.env_version);
-});
+}, 30_000);
 dbTest('archived race is distinguishable; failed-start remains eligible only with started_at', async () => {
   const archived = await fixture('archived'); const a = await claimResidentStart(archived, claim(archived));
   expect(a.claimed[0].state).toBe('unarchiving'); expect(new Date(a.claimed[0].prev_billable_since).getTime()).toBeGreaterThan(0);

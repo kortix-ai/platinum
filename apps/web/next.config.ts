@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
-import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
+import { AGENT_LINK_HEADER, AUTOMATION_POLICY } from "./lib/agent-discovery";
 import { SECURITY_HEADERS } from "./lib/security-headers";
+import { apiRewrites } from "./lib/api-proxy";
 
 // Every Vercel branch supplies its matching control-plane origin. Browser HTTP
 // stays same-origin while dev, staging, and production remain isolated.
@@ -31,7 +32,7 @@ const nextConfig: NextConfig = {
       // (security review M3/LM3). Why each one, and why there is no
       // script-src or HSTS here: lib/security-headers.ts.
       source: "/:path*",
-      headers: [...SECURITY_HEADERS],
+      headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY }],
     }, {
       source: "/",
       headers: [
@@ -59,21 +60,7 @@ const nextConfig: NextConfig = {
       // with no React, no hydration script and no bundle attached to it.
       { source: "/osx", destination: "/osx.html" },
 
-      { source: "/api/:path*", destination: `${API_ORIGIN}/api/:path*` },
-      { source: "/internal/:path*", destination: `${API_ORIGIN}/internal/:path*` },
-      { source: "/v1/:path*", destination: `${API_ORIGIN}/v1/:path*` },
-      { source: "/openapi.json", destination: `${API_ORIGIN}/openapi.json` },
-      // Authenticated Streamable HTTP MCP transport. Discovery metadata lives
-      // at /.well-known/mcp/server-card.json; the transport itself runs on the
-      // control plane and is also reachable same-origin for browser agents.
-      { source: "/mcp", destination: `${API_ORIGIN}/mcp` },
-      // Public status page lives on the control plane (computed from live fleet
-      // signals). Proxy it onto the apex so the human-typed URL works.
-      { source: "/status", destination: `${API_ORIGIN}/status` },
-      { source: "/status.json", destination: `${API_ORIGIN}/status.json` },
-      // The regex constraint only matches paths ending in .md; the captured
-      // :slug (e.g. "quickstart.md") passes through unchanged to the API.
-      { source: "/docs/:slug(.+\\.md)", destination: `${API_ORIGIN}/docs/:slug` },
+      ...apiRewrites(API_ORIGIN),
     ];
   },
 };

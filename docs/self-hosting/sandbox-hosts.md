@@ -102,8 +102,6 @@ Each host row carries its `state` and `hb_age_s`, the seconds since its last hea
 | List the last 100 | `GET /v1/admin/hosts/bootstrap-tokens` |
 | Revoke | `DELETE /v1/admin/hosts/bootstrap-tokens/<id>` |
 
-> **Warning:** An unused token downloads an install script that contains your object storage keys and control-channel token. Revoke the ones you will not use.
-
 ## Remove a host
 
 1. Drain it: `POST /v1/admin/hosts/<id>/drain`. Add `{"dry_run":true}` to preview, or `{"mode":"now"}` to stop running sandboxes too.
