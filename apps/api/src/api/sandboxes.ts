@@ -27,6 +27,7 @@ import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { mountPlacementForRows } from '../vol/mounts';
+import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -7392,6 +7393,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       mem_limit_mb: live?.mem_limit_mb ?? null,
       disk_used_mb: live?.disk_used_mb ?? null,
     });
+  })
+
+  // GET /:id/events — what happened to this sandbox (failed starts, retries,
+  // memory not restored, disk pressure, ...), newest first. The customer view
+  // of the operator timeline: same query (sandboxTimeline.ts), but only an
+  // allowlist of kinds, each as a fixed type + message + numeric detail; host
+  // ids, addresses and command errors never leave. ?limit= (default 50, max
+  // 200) and ?before=<event id> page backwards; next_cursor is the id to pass.
+  .get('/:id/events', async (c) => {
+    const { sbx } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const limit = Math.min(Math.max(Number.parseInt(c.req.query('limit') ?? '50') || 50, 1), SANDBOX_EVENTS_MAX);
+    const before = c.req.query('before') || undefined;
+    const rows = await sandboxEventRows(sbx.id, { limit: limit + 1, before, kinds: PUBLIC_EVENT_KINDS });
+    const page = rows.slice(0, limit);
+    const events = page.map(publicSandboxEvent).filter((e): e is NonNullable<typeof e> => e !== null);
+    return c.json({ events, next_cursor: rows.length > limit ? page[page.length - 1].id : null });
   })
 
   // GET /:id/usage — cumulative billed usage for THIS sandbox (cpu-hours,

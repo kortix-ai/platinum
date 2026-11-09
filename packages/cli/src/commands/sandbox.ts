@@ -856,6 +856,22 @@ const metrics = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/metrics`), ctx.output)),
 });
 
+const events = defineCommand({
+  meta: { name: 'events', description: 'Show what happened to a sandbox (failed starts, retries, disk pressure), newest first.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    limit: { type: 'string', description: 'Events per page (default 50, max 200)' },
+    before: { type: 'string', description: 'Only events older than this event id (the previous next_cursor)' },
+  },
+  run: handler(async (ctx, args) => {
+    const q: Record<string, unknown> = {};
+    if (args.limit) q.limit = args.limit;
+    if (args.before) q.before = args.before;
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/events`, q), ctx.output);
+  }),
+});
+
 function lifecycle(name: string, verb: string, doneVerb = verb) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox.` },
@@ -1188,7 +1204,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

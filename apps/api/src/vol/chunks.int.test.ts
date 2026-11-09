@@ -12,6 +12,16 @@ let orgId = '';
 let hostA = '';
 let hostB = '';
 const vols: string[] = [];
+// The two bulk tests load hundreds and tens of thousands of chunks. In the shared org those rows fill its
+// probable-stored filter, and a later single report (swept-c, own-client-upload) could be a false positive
+// that chunksStored drops: never written, so forgetPacks deleted 0 (Dev deploy of d227ad6cd, 2026-11-09).
+// Each bulk test writes into an org of its own.
+const bulkOrgs: string[] = [];
+async function bulkOrg(): Promise<string> {
+  const id = await makeOrg(pg);
+  bulkOrgs.push(id);
+  return id;
+}
 const FP = createHash('sha256').update(`chunks-int-${randomBytes(8).toString('hex')}`).digest('hex');
 const sha = (s: string) => createHash('sha256').update(`${FP}/${s}`).digest('hex');
 
@@ -36,6 +46,10 @@ afterAll(async () => {
   }
   for (const h of [hostA, hostB]) await pg`DELETE FROM hosts WHERE id = ${h}`;
   await cleanupOrg(pg, orgId);
+  for (const o of bulkOrgs) {
+    await pg`DELETE FROM volume_chunks WHERE org_id = ${o}`;
+    await cleanupOrg(pg, o);
+  }
   await pg.end();
 });
 
@@ -165,10 +179,11 @@ dbTest('a report past the time the catalog can give it is recorded all the same,
   const { chunksStored, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget } = chunks;
   resetCatalogBudgets();
   chunkFilter.reset();
+  const org = await bulkOrg();
   // Every row of this org costs its INSERT a millisecond or so: a report of
   // packs is slow in the way a burst of cold PK pages is.
   await pg.unsafe(`CREATE OR REPLACE FUNCTION public.chunks_test_slow_row() RETURNS trigger AS $f$ BEGIN PERFORM pg_sleep(0.015); RETURN NEW; END $f$ LANGUAGE plpgsql`);
-  await pg.unsafe(`CREATE TRIGGER chunks_test_slow BEFORE INSERT ON volume_chunks FOR EACH ROW WHEN (NEW.org_id = '${orgId}') EXECUTE FUNCTION public.chunks_test_slow_row()`);
+  await pg.unsafe(`CREATE TRIGGER chunks_test_slow BEFORE INSERT ON volume_chunks FOR EACH ROW WHEN (NEW.org_id = '${org}') EXECUTE FUNCTION public.chunks_test_slow_row()`);
   const restore = setCatalogUploadBudget(1_500); // the 20 s budget a large write spends, scaled down
   try {
     const up = 'vc_slow_catalog';
@@ -181,13 +196,13 @@ dbTest('a report past the time the catalog can give it is recorded all the same,
       const refs = Array.from({ length: perPack }, (_, i) => ref(sha(`slow-${p}-${i}`), pk));
       all.push(...refs);
       const t1 = Date.now();
-      await chunksStored(orgId, up, refs);
+      await chunksStored(org, up, refs);
       slowest = Math.max(slowest, Date.now() - t1);
     }
     await chunks.chunkReportsDrained?.();
     await Bun.sleep(chunks.chunkReportsDrained ? 0 : 1_500);
     const shas = all.map((r) => r.sha);
-    const n = (await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ANY(${shas})`)[0]!.n;
+    const n = (await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${org} AND sha = ANY(${shas})`)[0]!.n;
     console.log(`[slow catalog] ${n} of ${all.length} recorded; reports took ${Date.now() - t0} ms in all, the slowest answered in ${slowest} ms`);
     expect(n).toBe(all.length);
     expect(slowest).toBeLessThan(500); // the host is not kept waiting for the database
@@ -222,7 +237,8 @@ dbTest('a pack a writer found gone loses its rows; the chunk is the next writer\
   expect((await claimChunks(orgId, 'vc_g2', [{ sha: c, raw: 700 }], [p]))[0]!.state).toBe('mine');
   // And the sweep's delete of a pack drops its rows too.
   const c2 = sha('swept-c'), p2 = sha('swept-p');
-  await reported(orgId, 'vc_g3', [ref(c2, p2)]);
+  expect(await reported(orgId, 'vc_g3', [ref(c2, p2)])).toBe(1);   // recorded, not taken for a stored one
+  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c2}`)[0]!.n).toBe(1);
   expect(await forgetPacks(orgId, [p2])).toBe(1);
   expect((await claimChunks(orgId, 'vc_g4', [{ sha: c2, raw: 1000 }], []))[0]!.state).toBe('mine');
 });
@@ -352,6 +368,7 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
   resetCatalogBudgets();
   // The first batches are looked up while the org's filter loads, the rest are not.
   chunkFilter.reset();
+  const org = await bulkOrg();
   // This test is about batching, not about how fast the CI database is: a
   // budget the shared CI Postgres can outrun under parallel suites made it
   // flaky (2026-10-28). The budget's own behaviour is the test above.
@@ -364,7 +381,7 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
   let mine = 0;
   const t0 = Date.now();
   for (let i = 0; i < N; i += BATCH) {
-    const got = await claimChunks(orgId, up, all.slice(i, i + BATCH), [], slow);
+    const got = await claimChunks(org, up, all.slice(i, i + BATCH), [], slow);
     mine += got.filter((g) => g.state === 'mine').length;
   }
   const claimMs = Date.now() - t0;
@@ -378,7 +395,7 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
   const t1 = Date.now();
   for (let i = 0; i < N; i += PACK) {
     const p = sha(`backlog-pack-${i}`);
-    recorded += await chunksStored(orgId, up, all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw })));
+    recorded += await chunksStored(org, up, all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw })));
   }
   expect(recorded).toBe(N);
   expect(await chunkReportsDrained(120_000)).toBe(true);
@@ -388,7 +405,7 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
     resetCatalogBudgets();
     let stored = 0;
     for (let i = 0; i < N; i += BATCH) {
-      stored += (await claimChunks(orgId, who, all.slice(i, i + BATCH), [], slow)).filter((g) => g.state === 'stored').length;
+      stored += (await claimChunks(org, who, all.slice(i, i + BATCH), [], slow)).filter((g) => g.state === 'stored').length;
     }
     expect(stored).toBe(N);
   }
