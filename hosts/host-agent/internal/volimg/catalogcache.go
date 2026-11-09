@@ -153,8 +153,8 @@ type cachedCatalog struct {
 const cacheNothingMax = 2
 
 // Claim answers what the cache knows as stored and asks the catalog about the rest. A gone pack is
-// forgotten before anything is answered, and always reaches the catalog, which drops its rows for every
-// host. A failed claim fails as it would have, so the writer's breaker sees the catalog's errors.
+// forgotten before anything is answered, and reaches the catalog, which drops its rows for every host,
+// unless this write has stopped asking it (cacheNothingMax below: the catalog was answering it nothing). A failed claim fails as it would have, so the writer's breaker sees the catalog's errors.
 //
 // A claim the catalog answers nothing still answers the hits: that is when the cache matters most. The
 // catalog answers nothing when it is busy (no database connection within its wait, or a call past its
