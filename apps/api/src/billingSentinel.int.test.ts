@@ -285,7 +285,7 @@ dbTest('an OLD writer settling ABOVE the boundary is reported within one tick, m
     expect((await uncoveredMeteredRows(undefined, { sandboxIds: [id], notBefore: boundary })).count)
       .toBeGreaterThan(0);
   } finally {
-    stop();
+    await stop();
   }
 
   // THE ALERT, through the real cron path. gather() runs the query against this
@@ -415,7 +415,7 @@ dbTest('the invariant scan keeps its own cadence and its finding stays published
     expect(later.invariantBreaches, 'a breach must not read as zero between passes').toBe(2);
     expect(later.findings.map((f) => f.code)).toContain('segment_invariant');
   } finally {
-    stop();
+    await stop();
   }
 
   // A pass comes back when it is due.
@@ -425,7 +425,7 @@ dbTest('the invariant scan keeps its own cadence and its finding stays published
   try {
     await sleep(1_000);
   } finally {
-    stop();
+    await stop();
   }
   expect(passes, 'the scan must run again once it is due').toBeGreaterThan(2);
 
@@ -467,7 +467,7 @@ dbTest('a failed reconcile summary is not retried on every tick', async () => {
   try {
     await sleep(2_000);
   } finally {
-    stop();
+    await stop();
     await clearBoundary();
   }
   expect(ticks, 'the loop must have ticked several times').toBeGreaterThan(3);
