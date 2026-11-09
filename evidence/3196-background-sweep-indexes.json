@@ -28,9 +28,9 @@
       "unit": "ms",
       "before": 16410,
       "after": null,
-      "n_before": 2,
+      "n_before": 1,
       "where_before": "prod",
-      "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the sweep's SELECT on prod 2026-11-09 18:2x, twice: 16.4 s; unarchive probe 2,916 and start probe 450 buffers from disk along host_commands_sbx_idx for 29 boxes"
+      "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the sweep's SELECT on prod 2026-11-09 18:2x: 16.4 s for one pass (unarchive probe 2,916 and start probe 450 buffers from disk along host_commands_sbx_idx, 29 boxes); pg_stat_activity samples caught passes 5.5-16.5 s into their run"
     },
     {
       "name": "auto-archive candidate query buffers, 20 stopped boxes of 300 commands",
@@ -56,8 +56,8 @@
       "kind": "integration",
       "command": "cd apps/api && bun test src/backgroundSweepIndexes.int.test.ts (api-int, real Postgres)",
       "result": "pass",
-      "fails_without_change": true,
-      "without_change": "Without the migration the plans name volume_commits_volume_created_idx and host_commands_sbx_idx, not volume_commits_kept_roots_idx and host_commands_sbx_wake_idx, which the test asserts by name."
+      "fails_without_change": false,
+      "without_change": "Not run without the migration. Its plan assertions name volume_commits_kept_roots_idx and host_commands_sbx_wake_idx, which only the migration creates; the observed failure without the change is the paging test's above."
     },
     {
       "id": "verify/giga/checks_archive.py::archive.archive_unarchive_keeps_data",

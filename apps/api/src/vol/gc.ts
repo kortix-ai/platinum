@@ -944,12 +944,12 @@ const ROOTS_PAGE = 2000;
  * walk keeps; `kept` stays in the answer and the walk still skips a row that is
  * not, so a database without the index answers the same set, only slower.
  *
- * PROD 2026-11-09 18:2x: volume_commits held 2.73 M rows (2 GB of heap), ~16% of
- * them kept (a 1% sample: 4,484 of 27,810). Reading every row of a volume and
- * dropping the expired ones here, the sweep's walk was the database's biggest
- * reader from disk: 156 of 60 one-second samples of IO-waiting backends (2.6
- * backends on DataFileRead all along), ahead of the chunk catalog's claims
- * (128), while every other cold read (placement: 0.5-1.8 s) waited behind it.
+ * PROD 2026-11-09 18:2x (read-only): volume_commits held 2.73 M rows (2 GB of
+ * heap), ~16% of them kept (a 1% sample: 4,484 of 27,810), and the walk read
+ * every row of a volume, purged and expired too (vol ...P25WEB9T: ~314k rows,
+ * 256 kept). In 60 one-second samples of backends waiting on IO it was the top
+ * reader, 156 backend-samples (2.6 backends on DataFileRead on average), ahead
+ * of the chunk catalog's claims (128).
  */
 export function keptCommitsPageSql(volumeId: string, from: { at: string; id: string } | null, limit = ROOTS_PAGE) {
   return sql`
@@ -961,9 +961,10 @@ export function keptCommitsPageSql(volumeId: string, from: { at: string; id: str
      LIMIT ${limit}`;
 }
 // The page boundary goes in as text (created_at::text, microseconds) and is cast in SQL. Cast as
-// `$n::timestamptz`, the server types the parameter timestamptz and postgres.js sends it through a JS
-// Date, milliseconds: the boundary fell below the last row's created_at and every page read that row
-// again (backgroundSweepIndexes.int.test.ts, 2 duplicates in 428 rows over pages of 150).
+// `$n::timestamptz`, the server types the parameter timestamptz and postgres.js serializes it as
+// new Date(x).toISOString() (postgres/src/types.js), milliseconds: the boundary fell below the last
+// row's created_at and every page read that row again (backgroundSweepIndexes.int.test.ts saw 2
+// duplicates in 428 rows over pages of 150).
 /** Volumes recordSweep takes at once: its catch-up reads every commit of them since their last sweep. */
 const RECORD_PAGE = 20;
 

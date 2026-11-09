@@ -4544,12 +4544,12 @@ export function startAttemptedWithin(window: SQL): SQL {
  * (migrations/2026-11-09-background-sweep-indexes.sql), not every command the
  * box ever had.
  *
- * PROD 2026-11-09 18:2x, read-only EXPLAIN ANALYZE: 16.4 s per pass, twice in a
- * row. The unarchive probe went along host_commands_sbx_idx and dropped 104
- * commands per box (29 boxes, 2,916 buffers from disk), the start probe 450
- * more; neither op set was covered by a narrower index (243 unarchives and
- * 1,050 fetch_snaps of ~850k rows). The pass runs on the control loop, every
- * reconcile cycle.
+ * PROD 2026-11-09 18:2x, read-only EXPLAIN (ANALYZE, BUFFERS) of one pass: 16.4 s.
+ * The unarchive probe went along host_commands_sbx_idx and dropped 104 commands
+ * per box (29 boxes, 2,916 buffers from disk), the start probe 450 more; neither
+ * op set had a narrower index (243 unarchives and 1,050 fetch_snaps of ~850k
+ * rows). pg_stat_activity samples (platinum-cp-ctl) caught a new pass about every
+ * 20 s, 5.5-16.5 s into its run, on DataFileRead.
  */
 export function autoArchiveCandidatesSql(): SQL {
   return sql`
