@@ -6,6 +6,8 @@ description: Start the control plane on one Linux machine with Docker Compose an
 
 The control plane runs on one Linux machine from prebuilt images: Postgres, migrations, the API server and Caddy for TLS. Nothing is compiled.
 
+To install Docker Engine and the Compose plugin on Ubuntu, run `curl -fsSL https://get.docker.com | sudo sh`, then check `docker compose version`.
+
 ## Check what you need
 
 | Need | Detail |
@@ -80,6 +82,7 @@ Use your own hostname: `setup.sh` refuses the `api.example.com` placeholder.
 | `--console-domain` | Turns on the web console. See [Console](console.md). |
 | `--no-s3` | Drops the bundled object store, when you bring your own. |
 | `--build` | Builds both images from this checkout instead of pulling them. |
+| `--source-version` | With `--build`, the commit stamp as `git:<12 hex>`. Needed only when the tree is not a git checkout. |
 | `--force` | Regenerates every secret. Fresh installs only. |
 
 Re-running `setup.sh` keeps every secret, and a flag you leave out keeps its current value. So it is safe to run again to change one setting.
@@ -112,6 +115,28 @@ Postgres (`:5432`) and the bundled store (`:9000`) are published on `--private-i
 
 `setup.sh` prints a note when that address is public. Docker-published ports bypass ufw, so filter them in the `DOCKER-USER` chain or keep hosts on a private network. See [Hardening](hardening.md).
 
+Docker rewrites the destination port, so match the original port with conntrack. This allows only the listed host addresses and drops everyone else. Rules placed first win, so the drop goes in first and the allows above it. Traffic between the stack's own containers (the `br-` bridges) is left alone.
+
+```bash
+HOSTS="203.0.113.10 203.0.113.11"     # your sandbox hosts
+for port in 5432 9000; do
+  sudo iptables -I DOCKER-USER ! -i br-+ -p tcp -m conntrack --ctorigdstport $port --ctdir ORIGINAL -j DROP
+  for ip in $HOSTS; do
+    sudo iptables -I DOCKER-USER -s $ip -p tcp -m conntrack --ctorigdstport $port --ctdir ORIGINAL -j ACCEPT
+  done
+done
+sudo iptables -L DOCKER-USER -n
+```
+
+Rules added this way are gone after a reboot. Save them:
+
+```bash
+sudo apt-get install -y iptables-persistent
+sudo netfilter-persistent save
+```
+
+To add a host later, insert one more `ACCEPT` rule for each port the same way, then `save` again.
+
 ## Serve plain HTTP on a private network
 
 With no domain, pass an `http://` address instead. Caddy then serves plain HTTP.
@@ -141,6 +166,14 @@ docker compose up -d --build
 ```
 
 `--build` stamps the images with the checkout's commit, so re-run `setup.sh` after each pull. `--no-build --version X.Y.Z` goes back to the published images. The console build needs about 2 GB of RAM.
+
+Plan on about 12 minutes on 4 vCPU and 8 GB, plus about 1.5 minutes for the first migrations. The build needs about 4 GB of free RAM.
+
+A tree that is not a git checkout, such as a downloaded archive, has no commit to stamp. Pass one yourself: the server serves the host bundle only when the stamp matches the host agent.
+
+```bash
+./setup.sh --domain api.example.com --build --source-version git:0123456789ab
+```
 
 ## Check a stack
 

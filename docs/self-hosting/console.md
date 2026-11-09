@@ -55,6 +55,19 @@ export PT_API_URL=https://api.example.com
 export PT_TOKEN=pt_live_…
 ```
 
+To create a key from a terminal instead, sign in for a session token and post to `/v1/auth/api-keys`. The key is shown once.
+
+```bash
+SESSION=$(curl -si -X POST https://api.example.com/api/auth/sign-in/email \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"…"}' | tr -d '\r' | awk -F': ' 'tolower($1)=="set-auth-token"{print $2}')
+curl -s -X POST https://api.example.com/v1/auth/api-keys \
+  -H "Authorization: Bearer $SESSION" -H 'content-type: application/json' \
+  -d '{"name":"cli"}'
+```
+
+The response holds the key in `token`.
+
 Every guide in these docs works the same against your install. Start with the [Quickstart](../quickstart.md).
 
 ## Invite people

@@ -42,6 +42,10 @@ To build from the SDKs, the CLI or a spec, see [Templates](../templates.md) and 
 - A name with no registry resolves to Docker Hub.
 - Without [object storage](object-storage.md), a template exists only on the host that built it, and all its sandboxes land there.
 
+## Build from a Dockerfile
+
+A Dockerfile build uploads the local build context straight to the object store, through a presigned URL. The machine that uploads must reach that endpoint. The bundled store is plain HTTP on a private address, so for a client on another network set `PT_S3_PUBLIC_ENDPOINT` to a public HTTPS name. See [Let clients upload build contexts](object-storage.md#let-clients-upload-build-contexts).
+
 ## Size it
 
 The template sets defaults. A create can override CPU, RAM and disk.
