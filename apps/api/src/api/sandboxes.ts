@@ -58,7 +58,7 @@ import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
 import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
-import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
+import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
@@ -2953,6 +2953,10 @@ const PROC_STREAM_MAX_FAILURES = 5;
 // Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
 // below that edge; SDKs spend longer caller budgets as consecutive slices.
 const PROC_HTTP_WAIT_MAX_MS = 55_000;
+// How long a create waits for its inline-image build: inside the idle timeout
+// the create holds for it (DRAIN_IDLE_TIMEOUT_S, Bun's 255 s cap), so the
+// caller gets an answer instead of a closed socket.
+const INLINE_BUILD_WAIT_MS = (DRAIN_IDLE_TIMEOUT_S - 15) * 1000;
 
 // Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
 // execve's environ is NUL-terminated: a value containing one would silently
@@ -3833,11 +3837,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
       }
       const { resolveImageSpecToTemplate } = await import('./templates');
+      // A build that misses the cache (the first default create on a new
+      // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
+      // 60 s idleTimeout closed the connection mid-build: the caller saw a
+      // dropped socket while the build went on. Hold the request open
+      // for the build, and stop waiting before the held timeout does.
+      const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       try {
-        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);
+        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
+          { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
         raw.template = templateId;
       } catch (e) {
         return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
+      } finally {
+        // Re-arms the held timeout from now, for the create that follows.
+        restoreIdle(false);
       }
     }
     if (!raw.template) {

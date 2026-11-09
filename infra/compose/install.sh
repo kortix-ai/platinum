@@ -17,6 +17,11 @@
 #   --version TAG          image tag: a release X.Y.Z, edge, or sha-<12 hex>
 #                          (default: the version already installed, else the latest
 #                          release, else edge)
+#   --build                build the images from the checkout instead of pulling
+#                          them (setup.sh --build); --version then picks the commit,
+#                          and a re-run without it rebuilds the checkout as it is
+#   --source-version git:<12 hex>  the commit a --build image is stamped with
+#                          (default: the checkout's)
 #   --sbx-domain NAME      preview URLs <port>-<sandbox>.NAME (needs *.NAME pointing here)
 #   --console-domain NAME  the web console on NAME (needs NAME pointing here)
 #   --private-ip IP        the address sandbox hosts reach this machine on
@@ -31,7 +36,7 @@ REPO_URL="${PT_INSTALL_REPO_URL:-https://github.com/kortix-ai/platinum.git}"
 
 usage() {
   local self="${BASH_SOURCE[0]:-}"
-  if [ -f "$self" ]; then sed -n '2,26p' "$self" | sed 's/^# \{0,1\}//'
+  if [ -f "$self" ]; then sed -n '2,31p' "$self" | sed 's/^# \{0,1\}//'
   else echo "usage: install.sh --domain api.example.com --email you@example.com [--version X.Y.Z] [options] (see infra/compose/install.sh)"; fi
   exit "${1:-0}"
 }
@@ -45,7 +50,7 @@ die() { echo "${R}error:${N} $*" >&2; exit 1; }
 # script arrives on stdin, so bash must read all of it before any command (apt,
 # sudo, docker exec) can consume the rest as its own input.
 main() {
-DIR=/opt/platinum VERSION="" REGION=eu-west YES=0 EMAIL=""
+DIR=/opt/platinum VERSION="" REGION=eu-west YES=0 EMAIL="" BUILD=0
 SETUP_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -53,6 +58,8 @@ while [ $# -gt 0 ]; do
     --email) EMAIL="${2:?--email needs a value}"; SETUP_ARGS+=(--email "$2"); shift 2 ;;
     --no-s3) SETUP_ARGS+=(--no-s3); shift ;;
     --version) VERSION="${2:?--version needs a value}"; VERSION="${VERSION#v}"; shift 2 ;;
+    --build) BUILD=1; shift ;;
+    --source-version) SETUP_ARGS+=(--source-version "${2:?--source-version needs a value}"); shift 2 ;;
     --region) REGION="${2:?--region needs a value}"; shift 2 ;;
     --dir) DIR="${2:?--dir needs a value}"; shift 2 ;;
     --yes|-y) YES=1; shift ;;
@@ -132,10 +139,14 @@ cred_set() {
 # ── Version and repository ────────────────────────────────────────────────
 # The checkout and the images are the same version: a release X.Y.Z is tag
 # vX.Y.Z, edge is main, sha-<12 hex> is that commit.
+# A --build install (PLATINUM_VERSION=local) stays one: --version then only
+# picks the commit to build, and without it the checkout is rebuilt as it is.
 installed="$(env_get "$ENV_FILE" PLATINUM_VERSION)"
-[ "$installed" != local ] || die "$ENV_FILE builds the images from source (setup.sh --build); upgrade it with setup.sh as in docs/self-hosting/upgrades.md"
+if [ "$installed" = local ]; then BUILD=1; installed=""; fi
+KEEP_CHECKOUT=0
+[ "$BUILD" = 0 ] || [ -n "$VERSION" ] || [ ! -d "$DIR/.git" ] || KEEP_CHECKOUT=1
 if [ -z "$VERSION" ]; then VERSION="$installed"; fi
-if [ -z "$VERSION" ]; then
+if [ -z "$VERSION" ] && [ "$KEEP_CHECKOUT" = 0 ]; then
   gh="$(printf '%s' "$REPO_URL" | sed -nE 's#^https://github\.com/([^/]+/[^/.]+)(\.git)?/?$#\1#p')"
   if [ -n "$gh" ]; then
     # The newest vX.Y.Z release: the repository publishes other releases too.
@@ -146,6 +157,7 @@ if [ -z "$VERSION" ]; then
   [ -n "$VERSION" ] || VERSION=edge
 fi
 case "$VERSION" in
+  '') REF=HEAD ;;
   [0-9]*.[0-9]*.[0-9]*) REF="v$VERSION" ;;
   edge) REF=main ;;
   sha-[0-9a-f]*) REF="${VERSION#sha-}" ;;
@@ -161,6 +173,9 @@ checkout_ref() {
        git -C "$DIR" checkout -q --detach FETCH_HEAD ;;
   esac
 }
+if [ "$KEEP_CHECKOUT" = 1 ]; then
+  step "Building the checkout in $DIR as it is (pass --version to fetch another)"
+else
 step "Fetching $REPO_URL at $REF into $DIR"
 if [ -d "$DIR/.git" ]; then
   git -C "$DIR" diff --quiet HEAD -- || die "$DIR has local changes to tracked files (git -C $DIR status). Commit or revert them, then re-run."
@@ -174,6 +189,7 @@ else
   git -C "$DIR" remote add origin "$REPO_URL"
   checkout_ref
 fi
+fi
 echo "at $(git -C "$DIR" rev-parse --short HEAD)"
 [ -x "$COMPOSE_DIR/setup.sh" ] || die "$REF has no infra/compose/setup.sh; pick a newer --version"
 
@@ -182,7 +198,12 @@ step "Writing $ENV_FILE"
 if [ -z "$EMAIL" ] && [ -z "$(env_get "$CREDS" PT_ADMIN_EMAIL)" ] && [ -z "$(env_get "$ENV_FILE" PT_ADMIN_EMAILS)" ]; then
   die "--email is required on the first run (your account)"
 fi
-PT_ENV_FILE="$ENV_FILE" bash "$COMPOSE_DIR/setup.sh" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} --version "$VERSION"
+if [ "$BUILD" = 1 ]; then
+  PT_ENV_FILE="$ENV_FILE" bash "$COMPOSE_DIR/setup.sh" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} --build
+  VERSION="$(env_get "$ENV_FILE" PT_VERSION)"
+else
+  PT_ENV_FILE="$ENV_FILE" bash "$COMPOSE_DIR/setup.sh" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} --version "$VERSION"
+fi
 
 DOMAIN="$(env_get "$ENV_FILE" PT_DOMAIN)"
 API_URL="$(env_get "$ENV_FILE" PT_PUBLIC_API_URL)"
@@ -202,8 +223,13 @@ compose_fail() {
   dc logs --tail 40 migrate server >&2 2>/dev/null || true
   die "$1"
 }
-step "Pulling the images"
-dc pull -q || compose_fail "cannot pull the images at $VERSION"
+if [ "$BUILD" = 1 ]; then
+  step "Building the images from source ($VERSION)"
+  dc build || compose_fail "cannot build the images"
+else
+  step "Pulling the images"
+  dc pull -q || compose_fail "cannot pull the images at $VERSION"
+fi
 step "Starting the stack (migrations run first)"
 dc up -d --remove-orphans || compose_fail "docker compose up failed"
 
@@ -358,6 +384,10 @@ Enroll a sandbox host: run this as root on an Ubuntu 24.04 machine with /dev/kvm
 The token is single-use and expires $HOST_EXP. Re-run this installer for a new one.
 
   $HOST_CMD
+
+Once the host is ready, create a sandbox with no template (pt sandbox create, or
+create({}) in an SDK): the first one builds the default template, which takes a
+few minutes; later ones start from it.
 
 Settings live in $ENV_FILE; after editing it: cd $COMPOSE_DIR && ${DOCKER[*]} compose up -d
 EOF

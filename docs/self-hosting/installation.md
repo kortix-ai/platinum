@@ -30,12 +30,16 @@ It installs Docker if it is missing, checks out the repository in `/opt/platinum
 |---|---|
 | `--domain`, `--email` | As for `setup.sh` below. Required on the first run. `--email` is also your account. |
 | `--version` | `X.Y.Z`, `edge` or `sha-<12 hex>`. Defaults to the installed version, else the latest release. |
+| `--build` | Builds both images from the checkout instead of pulling them. See [Build from source](#build-from-source). |
+| `--source-version` | `git:<12 hex>`: the commit a `--build` image is stamped with. Defaults to the checkout's. |
 | `--sbx-domain`, `--console-domain`, `--private-ip`, `--no-s3` | Passed to `setup.sh`. |
 | `--region` | The region the printed host command joins. Default `eu-west`. |
 | `--dir` | Where the repository goes. Default `/opt/platinum`. |
 | `--yes` | Install Docker and packages without asking. |
 
 The password and API key are printed once and kept in `infra/compose/admin.env` (mode 600). Run the command again at any time: it keeps every secret, the account and a working key, prints no kept secret again, and mints a fresh host command. Pass a newer `--version` to upgrade.
+
+Once the host you enroll is ready, create a sandbox with no template: `pt sandbox create`, or `create({})` in an SDK. That first create builds the default template from `PT_DEFAULT_IMAGE` (`alpine:3.20` on Compose), which takes a few minutes; every later create in the organization starts from it. To give every organization one shared default instead, see [Building templates](building-templates.md).
 
 The account is the first one on the control plane. It becomes platform admin once its address is verified by email, which needs [email sending](configuration.md#send-email).
 
@@ -120,7 +124,16 @@ With no domain, pass an `http://` address instead. Caddy then serves plain HTTP.
 
 ## Build from source
 
-For contributors, or to run unreleased changes:
+For contributors, to run unreleased changes, or when you cannot pull the published images. With the one-command install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \
+  | bash -s -- --build --version edge --domain api.example.com --email you@example.com
+```
+
+`--version` then picks the commit to check out and build. A re-run remembers `--build`: with no `--version` it rebuilds the checkout in `/opt/platinum` as it is, local changes included, and with one it checks out that version and builds it.
+
+By hand:
 
 ```bash
 ./setup.sh --domain api.example.com --build
