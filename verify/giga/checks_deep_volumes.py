@@ -957,7 +957,7 @@ def retention_reads_only_what_changed(ctx):
 
 @check("volume.deep.stored_budget_alert_levels", "volume")
 def stored_budget_alert_levels(ctx):
-    """The stored-bytes alert decision on a live control plane (POST
+    """The stored-bytes alert decision on a live control plane (GET
     /internal/admin/vol/stored-budget-alerts/preview, which sends and records nothing): an org
     that stores real bytes reads as no mail at 50% of a budget, a mail at the 70% level at 75%,
     and a mail at the 90% level at 95%. Needs the target's admin token (skipped without one)."""
@@ -967,8 +967,8 @@ def stored_budget_alert_levels(ctx):
     org = ctx.req("GET", "/v1/me")[1].get("orgId")
 
     def preview(budget=None):
-        body = {"org_id": org, **({"budget_gib": budget} if budget else {})}
-        r = admin_req(ctx, "POST", "/internal/admin/vol/stored-budget-alerts/preview", body)
+        extra = f"&budget_gib={budget!r}" if budget else ""
+        r = admin_req(ctx, "GET", f"/internal/admin/vol/stored-budget-alerts/preview?org_id={g.q(org)}{extra}")
         if not isinstance(r, dict) or "pct" not in r:
             raise Fail(f"preview -> {str(r)[:200]}")
         return r
