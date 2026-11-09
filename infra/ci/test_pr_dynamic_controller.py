@@ -143,10 +143,13 @@ class DecideGate(unittest.TestCase):
 class FakeGateGitHub(FakeGitHub):
     def __init__(self, state, head=SHA):
         super().__init__(state)
-        self.head, self.contexts = head, []
+        self.head, self.contexts, self.deployed = head, [], True
 
     def branch_head(self, branch):
         return self.head
+
+    def deploy_ok(self, sha, branch):
+        return self.deployed
 
     def dynamic_state(self, sha, context=None):
         return self.state
@@ -175,6 +178,12 @@ class ReleaseGatePass(unittest.TestCase):
         g, b = FakeGateGitHub("pending"), FakeGateBench(GOOD)
         pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
         self.assertEqual(g.posted, [(SHA, "success", "gate PASS", "https://claude.ai/artifact/x")])
+
+    def test_undeployed_staging_head_is_not_submitted(self):
+        g, b = FakeGateGitHub(None), FakeGateBench(None)
+        g.deployed = False
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual((g.posted, b.submitted), ([], []))
 
     def test_malformed_head_does_nothing(self):
         g, b = FakeGateGitHub(None, head="main; rm -rf /"), FakeGateBench(None)

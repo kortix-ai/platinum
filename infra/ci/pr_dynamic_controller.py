@@ -115,6 +115,12 @@ class GitHub:
         mine = [x for x in s.get("statuses", []) if x.get("context") == context]
         return mine[0]["state"] if mine else None  # newest first
 
+    def deploy_ok(self, sha, branch):
+        """The newest deploy-cp run of `sha` on `branch` succeeded: the gate needs that commit deployed there."""
+        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/deploy-cp.yml/runs?head_sha={sha}&branch={branch}&per_page=5")
+        r = (runs or {}).get("workflow_runs") or [] if st == 200 else []
+        return bool(r) and r[0].get("status") == "completed" and r[0].get("conclusion") == "success"
+
     def branch_head(self, branch):
         st, ref = self.call("GET", f"/repos/{self.repo}/git/ref/heads/{branch}")
         return ref["object"]["sha"] if st == 200 and ref else None
@@ -210,6 +216,10 @@ def release_gate_pass(gh, bench, now, log=print):
     if not sha or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         return log(f"release gate: no usable {GATE_BRANCH} head")
     current = gh.dynamic_state(sha, GATE_CONTEXT)
+    if current is None and not gh.deploy_ok(sha, GATE_BRANCH):
+        # The gate runs against the deployed staging lane: a head whose staging deploy is not green (still running,
+        # or red like 9c4748aea, which predates the #3123 test fix) would sit "pending" for ever. Wait for it.
+        return log(f"release gate {sha[:12]}: staging deploy not green yet, not submitted")
     result = bench.gate_status(sha) if current == "pending" else None
     action, state, desc, target = decide_gate(current, result, sha, now)
     if action in ("submit", "resubmit"):
