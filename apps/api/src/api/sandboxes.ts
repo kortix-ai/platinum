@@ -568,7 +568,7 @@ const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_
  * every other variable the sandbox was created with.
  */
 const SandboxEnvPatchBody = z.object({
-  env: z.record(z.string().nullable()),
+  env: z.record(z.string(), z.string().nullable()),
 });
 
 /**
@@ -709,14 +709,14 @@ const CreateBody = z.object({
   // metadata serialized capped at 16 KiB so callers can't slip arbitrary blobs
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
   // Keep it small; upload bulk data with the /files API instead.
-  metadata: z.record(z.unknown()).default({}).refine(
+  metadata: z.record(z.string(), z.unknown()).default({}).refine(
     (m) => JSON.stringify(m).length <= 16 * 1024,
     { message: 'metadata too large (16 KiB max)' },
   ).transform((m) => {
     return stripReservedMetadata(m as Record<string, unknown>);
   }),
-  envVars: z.record(z.string()).default({}),
-  env: z.record(z.string()).optional(),   // E2B-style key
+  envVars: z.record(z.string(), z.string()).default({}),
+  env: z.record(z.string(), z.string()).optional(),   // E2B-style key
   // Parent sandbox. Omit for a root sandbox. Must be a live sandbox in the same
   // org — validated in the handler so an agent driving the API from inside a
   // sandbox can only ever build a subtree under something it already owns.
@@ -727,7 +727,7 @@ const CreateBody = z.object({
   // shorthand, refused explicitly so a caller never silently gets a sandbox
   // without the storage it asked for.
   volume_ids: z.array(z.unknown()).max(32).default([]),
-  volumes: z.union([z.array(z.unknown()).max(32), z.record(z.unknown())]).optional(),
+  volumes: z.union([z.array(z.unknown()).max(32), z.record(z.string(), z.unknown())]).optional(),
   // Boot from a volume instead of a copy of the template: true makes one from
   // the template, {"volume": name} boots an existing one (vol/rootVolume.ts).
   root_volume: z.union([z.boolean(), z.object({ volume: z.union([z.string().min(1), z.literal(true)]), delete_with_sandbox: z.boolean().optional() })]).optional(),
@@ -795,9 +795,9 @@ const CreateBody = z.object({
   // request to a freshly created cell 404'd for ~40 minutes of measurement
   // before the create body turned out to be the cause. Naming the right field
   // costs one line here and saves that hunt.
-  exposed_ports: z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
-  exposedPorts:  z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
-  ports:         z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  exposed_ports: z.never({ error: PORTS_ALIAS_MSG }).optional(),
+  exposedPorts:  z.never({ error: PORTS_ALIAS_MSG }).optional(),
+  ports:         z.never({ error: PORTS_ALIAS_MSG }).optional(),
   // Network policy at create time. Deliberately NOT a post-create step: the
   // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
   // created with a locked-down policy never has a route out — not even for the
@@ -1002,7 +1002,7 @@ const ProcStartBody = z.object({
   // Object form, not the guest's KEY=VALUE array: it is the shape `envVars`
   // already uses on create, and an object cannot express the one malformed
   // entry ("FOO", no '=') that an array can. Converted at the call site.
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
   pty: z.boolean().optional(),
   // 1000 is not a terminal size anyone has, it is the point past which the
   // number is certainly a bug; the guest's ioctl takes uint16 either way.
@@ -1906,15 +1906,15 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
  */
 const RootForkBody = z.object({
   name: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
-  volumes: z.union([z.array(z.unknown()), z.record(z.unknown())]).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  volumes: z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())]).optional(),
 });
 type RootForkOpts = z.infer<typeof RootForkBody>;
 
 function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
   const r = RootForkBody.safeParse(raw ?? {});
   if (r.success) return r.data;
-  return err(c, 400, 'bad_request', r.error.errors.map((e) => `${e.path.join('.') || 'body'}: ${e.message}`).join('; '));
+  return err(c, 400, 'bad_request', r.error.issues.map((e) => `${e.path.join('.') || 'body'}: ${e.message}`).join('; '));
 }
 
 /**
@@ -6159,7 +6159,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       body = SandboxEnvPatchBody.parse(await c.req.json());
     } catch (e: any) {
       return c.json(
-        { error: 'invalid body', code: 'invalid_env', detail: e?.errors?.[0]?.message ?? 'env must be an object of string or null values' },
+        { error: 'invalid body', code: 'invalid_env', detail: e?.issues?.[0]?.message ?? 'env must be an object of string or null values' },
         400,
       );
     }
@@ -6284,7 +6284,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       try {
         newName = RenameBody.parse({ name: body.name }).name; // trimmed; '' coerced to null
       } catch (e: any) {
-        return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+        return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.issues?.[0]?.message ?? SBX_NAME_MSG }, 400);
       }
     }
     const nameChanges = renames && newName !== (sbx.name ?? null);
@@ -6565,7 +6565,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const { sbx, auth, id } = t;
     let body: z.infer<typeof ProcStartBody>;
     try { body = ProcStartBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     // cwd goes through the same sanitiser as the file routes: `..` is refused
     // rather than resolved. The guest is jailed to the VM either way, so this is
@@ -6759,7 +6759,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (typeof handle !== 'string') return handle;
     let body: z.infer<typeof ProcStdinBody>;
     try { body = ProcStdinBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     // Decode BEFORE the size check so the cap is on the bytes that actually
     // reach the pipe, not on their base64 inflation (which would let a 1 MiB
@@ -6791,7 +6791,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (typeof handle !== 'string') return handle;
     let body: z.infer<typeof ProcSignalBody>;
     try { body = ProcSignalBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     let r: Awaited<ReturnType<typeof procSignal>>;
     try { r = await procSignal(t.sbx.id, handle, body.signal, body.group); }
@@ -6809,7 +6809,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (typeof handle !== 'string') return handle;
     let body: z.infer<typeof ProcResizeBody>;
     try { body = ProcResizeBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     let r: Awaited<ReturnType<typeof procResize>>;
     try { r = await procResize(t.sbx.id, handle, body.cols, body.rows); }
