@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
@@ -1678,12 +1678,17 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);
           // A drive mount of the folder that synced to an earlier image, or
           // was told its head is still being derived, catches up now.
-          if (p.subPath) await scheduleFolderSync(p.volumeId, p.subPath);
+          if (p.subPath) {
+            await scheduleFolderSync(p.volumeId, p.subPath);
+            // A mount held for this folder's image need not wait out its backoff.
+            await db.update(volumeMounts).set({ retryAt: new Date() })
+              .where(and(eq(volumeMounts.volumeId, p.volumeId), eq(volumeMounts.subPath, p.subPath), eq(volumeMounts.state, 'pending'), isNotNull(volumeMounts.retryAt), isNull(volumeMounts.unmountedAt)));
+          }
         } else if (p.volumeId) {
           notifyVol(`vol-sub:${p.volumeId}`);
           // Failed: asked for again once, so a mount told it was being
           // derived is not left to the minute reconcile.
-          if (body.status === 'failed' && p.subPath && r.code !== 'sub_path_too_large') {
+          if (body.status === 'failed' && p.subPath) {
             await retryFolderDerivation(p.volumeId, p.subPath);
           }
         }

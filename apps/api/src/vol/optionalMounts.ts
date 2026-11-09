@@ -4,8 +4,8 @@
 // request. When it cannot be prepared (vol/mounts.ts prepareMountSet) or its
 // host cannot attach it (a boot, a volume.mount, a volume.share.attach), it is
 // HELD: its row stays live with retry_at set and no device, state 'pending'
-// (retried with backoff) or 'failed' (retried when the volume's head or the
-// sub_path size cap changes), error_code and error saying why.
+// (retried with backoff) or 'failed' (retried when the volume's head
+// changes), error_code and error saying why.
 //
 // The retry loop (retryHeldMounts, every 5 s on the region leader) takes the
 // held mounts of running sandboxes that are due, prepares each again, and
@@ -24,7 +24,7 @@
 import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, volumeMounts } from '../db/schema';
-import { cfgNumber, K, volLimits } from '../config';
+import { volLimits } from '../config';
 import { VolConflict } from './commits';
 import { resolveVolume, volumeFormat } from './service';
 import { mountKey, notifyVol } from './events';
@@ -122,13 +122,13 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
 /**
  * One tick of the retry loop: claim the held mounts of running sandboxes that
  * are due and try each again. Due: a pending hold whose retry_at passed; a
- * failed hold whose volume has a new head since it failed, or whose
- * sub_path_too_large was judged under another cap; any hold whose volume was
+ * failed hold whose volume has a new head since it failed, or one held
+ * as sub_path_too_large (nothing refuses a mount for its folder's size any
+ * more: those rows mount at their next try); any hold whose volume was
  * deleted (it ends failed). Claimed with SKIP LOCKED and a lease, so two
  * leaders for a moment never retry one mount twice.
  */
 export async function retryHeldMounts(): Promise<{ claimed: number; attached: number }> {
-  const cap = cfgNumber(K.VOL_SUBDIR_MAX_BYTES);
   const claimed = await db.execute(sql`
     WITH due AS (
       SELECT m.id FROM volume_mounts m
@@ -138,7 +138,7 @@ export async function retryHeldMounts(): Promise<{ claimed: number; attached: nu
          AND s.deleted_at IS NULL AND s.state = 'running' AND s.host_id IS NOT NULL
          AND (m.state = 'pending' OR v.deleted_at IS NOT NULL
            OR (m.state = 'failed' AND (v.head_commit_id IS DISTINCT FROM (m.error_detail->>'head_commit_id')
-             OR (m.error_code = 'sub_path_too_large' AND (m.error_detail->>'max_bytes') IS DISTINCT FROM ${String(cap)}))))
+             OR m.error_code = 'sub_path_too_large')))
        ORDER BY m.retry_at LIMIT ${RETRY_BATCH}
        FOR UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET retry_at = now() + make_interval(secs => ${CLAIM_LEASE_S})
