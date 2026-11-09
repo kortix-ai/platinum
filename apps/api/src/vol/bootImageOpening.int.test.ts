@@ -40,7 +40,8 @@ app.use('*', async (c, next) => {
   if (c.req.path.endsWith('/start')) {
     clock = performance.now(); store.prefetch(c.req.raw, org); await ready;
     await beforeRoute(c.req.path.split('/')[3]!);
-    if (stale) clock += opening.START_OPENING_REUSE_MS;
+    // +1: (a + 250) - a rounds below 250 for many fractional clocks (3.6% under 10 s), which read as fresh.
+    if (stale) clock += opening.START_OPENING_REUSE_MS + 1;
   }
   await next();
 });
