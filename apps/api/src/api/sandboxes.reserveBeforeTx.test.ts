@@ -39,8 +39,12 @@ test('a create that does not commit returns the reservation, and only once', () 
   expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(2);
   // ...which returns it on any outcome but a committed cold create...
   expect(handler).toMatch(/if \(outcome\?\.kind === 'cold'\) earlyKept = true;\s+else if \(early\) \{\s+await releaseCapacity\(early\.id,[^;]+;\s+early = undefined;/);
-  // ...and the finally returns it only for a throw before any transaction
-  // began; after one began the commit may have landed, so it is kept.
-  expect(handler).toContain('if (early && !earlyKept && !spawnTxBegan) await releaseCapacity(early.id,');
-  expect(handler).toMatch(/timing\.mark\('slot_begin'\);\s+spawnTxBegan = true;/);
+  // ...and the finally returns it only before downstream transaction work
+  // began. A bounded keyed opening may SELECT while external gates settle;
+  // that read-only opening cannot have consumed the reservation. Once the
+  // gates and read join, an ambiguous downstream commit must retain it.
+  expect(handler).toContain('if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id,');
+  expect(handler).toMatch(/if \(overlapKeyGates\) \{\s+keyOnlyTransaction = true;\s+const \[key\] = inOrder\(tx, \[authoritativeKeyQuery\(tx\)\]\);/);
+  expect(handler).toContain('const [gate, read] = await Promise.allSettled([acquireGates(), key]);');
+  expect(handler).toMatch(/keyOnlyTransaction = false;\s+spawnTxBegan = true;/);
 });

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -467,5 +468,157 @@ func TestThawBookkeepingReportsNoDirtyBytes(t *testing.T) {
 	}
 	if s := m.Stats(); s.DirtyBytes <= 0 || s.NoiseBytes != 0 {
 		t.Fatalf("stats after a real write: dirty %d noise %d, want the write counted as dirty", s.DirtyBytes, s.NoiseBytes)
+	}
+}
+
+// reloadMount is a daemon restart: the mount comes back from its directory.
+func reloadMount(t *testing.T, m *Mount) *Mount {
+	t.Helper()
+	m.closeFiles()
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.d.load(m.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(got.closeFiles)
+	return got
+}
+
+// setFirstWriteRecord is what a previous daemon left in state.json.
+func setFirstWriteRecord(t *testing.T, m *Mount, id int, at int64) {
+	t.Helper()
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for i := range m.st.Epochs {
+		if m.st.Epochs[i].E == id {
+			m.st.Epochs[i].FirstWrite = at
+		}
+	}
+	if err := m.saveStateLocked(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func firstWriteRecord(m *Mount, id int) int64 {
+	for _, r := range m.snapshotState().Epochs {
+		if r.E == id {
+			return r.FirstWrite
+		}
+	}
+	return -1
+}
+
+func newRpoRestartMount(t *testing.T) (*Mount, *[]string) {
+	t.Helper()
+	m, _, _ := newFastMount(t, 4232*BlockSize, true)
+	alerts := &[]string{}
+	m.d.cfg.Alert = func(err error, tags map[string]string) { *alerts = append(*alerts, tags["where"]) }
+	writeUnits(t, m, map[int64][]byte{0: journalUnits(t)["read"].base})
+	if _, err := m.commitEpoch(context.Background(), takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	m.st.Policy.RpoTargetS = 60
+	m.rpoOn.Store(true)
+	return m, alerts
+}
+
+// A restart does not date a real write by the thaw before it. Prod
+// 2026-11-08: a box idle since its commit 56 s earlier wrote during a host
+// roll; its epoch's record still held that commit's thaw (the look that moves
+// the first write past it was memory only), so the new daemon's first look
+// raised vold.rpo_at_risk, throttled it, and cut a commit without a freeze.
+func TestRestartDoesNotDateARealWriteByTheThaw(t *testing.T) {
+	read := journalUnits(t)["read"]
+	m, alerts := newRpoRestartMount(t)
+	writeUnits(t, m, read.units)
+	if !m.onlyThawNoise() {
+		t.Fatal("the fixture's bookkeeping does not read as bookkeeping")
+	}
+	a := m.ls.Load().active
+	old := time.Now().Add(-56 * time.Second).UnixNano()
+	a.firstWrite.Store(old)
+	setFirstWriteRecord(t, m, a.id, old)
+	m.rpoCheck(time.Now())
+	deadline := time.Now().Add(5 * time.Second)
+	for firstWriteRecord(m, a.id) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the epoch's record still dates its thaw noise")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	got := reloadMount(t, m)
+	writeUnits(t, got, map[int64][]byte{1000: unitOf("a file")})
+	got.rpoCheck(time.Now())
+	if got.bp.Load() || len(*alerts) != 0 {
+		t.Fatalf("reads as unsaved since %s: backpressure %v, alerts %q", got.UnsavedSince().Format(time.TimeOnly), got.bp.Load(), *alerts)
+	}
+	if age := time.Since(got.UnsavedSince()); age > 5*time.Second {
+		t.Fatalf("the write reads as unsaved for %s", age.Round(time.Second))
+	}
+}
+
+// With no record of the first write, the age is only an upper bound: the
+// warning and the throttle count from the recovery, the breach from the last
+// commit.
+func TestRecoveredEpochOfUnknownAge(t *testing.T) {
+	m, alerts := newRpoRestartMount(t)
+	m.rpoOn.Store(false) // nothing on the record
+	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+	m.stMu.Lock()
+	m.st.LastCommitAt = time.Now().Add(-50 * time.Second)
+	m.stMu.Unlock()
+	if err := m.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	got := reloadMount(t, m)
+	now := time.Now()
+	got.rpoCheck(now)
+	if got.bp.Load() || len(*alerts) != 0 {
+		t.Fatalf("idle 50 s, unknown age: backpressure %v, alerts %q", got.bp.Load(), *alerts)
+	}
+	// No commit since the recovery: it counts from there, and is judged.
+	got.rpoCheck(now.Add(46 * time.Second))
+	if !got.bp.Load() || len(*alerts) == 0 || (*alerts)[0] != "vold.rpo_at_risk" {
+		t.Fatalf("46 s after the recovery: backpressure %v, alerts %q", got.bp.Load(), *alerts)
+	}
+}
+
+func TestRecoveredEpochOfUnknownAgeKeepsTheBreach(t *testing.T) {
+	m, alerts := newRpoRestartMount(t)
+	m.rpoOn.Store(false)
+	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+	m.stMu.Lock()
+	m.st.LastCommitAt = time.Now().Add(-2 * time.Minute)
+	m.stMu.Unlock()
+	if err := m.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	got := reloadMount(t, m)
+	got.rpoCheck(time.Now())
+	if got.bp.Load() || len(*alerts) != 1 || (*alerts)[0] != "vold.rpo_breach" {
+		t.Fatalf("backpressure %v, alerts %q; want the breach alone", got.bp.Load(), *alerts)
+	}
+}
+
+// A frozen epoch whose first write is on record keeps its full age across a
+// restart, with an active epoch of unknown age beside it.
+func TestRecoveredFrozenEpochKeepsItsAge(t *testing.T) {
+	m, alerts := newRpoRestartMount(t)
+	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+	old := time.Now().Add(-56 * time.Second).UnixNano()
+	m.ls.Load().active.firstWrite.Store(old)
+	takeEpoch(t, m)
+	m.rpoOn.Store(false)
+	writeUnits(t, m, map[int64][]byte{2000: unitOf("another")})
+	got := reloadMount(t, m)
+	got.rpoCheck(time.Now())
+	if age := time.Since(got.UnsavedSince()); age < 55*time.Second {
+		t.Fatalf("the frozen epoch reads as unsaved for %s", age.Round(time.Second))
+	}
+	if !got.bp.Load() || len(*alerts) != 1 || (*alerts)[0] != "vold.rpo_at_risk" {
+		t.Fatalf("backpressure %v, alerts %q; want the at-risk alert and the throttle", got.bp.Load(), *alerts)
 	}
 }

@@ -12,7 +12,7 @@ export const RevenueChart = ({ chart, ct, costLine }) => html`
                 <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
                 <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
                 <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} labelStyle=${{ color: ct.ttLabel }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
-                <${ReferenceLine} y=${costLine} stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
+                <${ReferenceLine} y=${costLine} ifOverflow="extendDomain" stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
                 <${Bar} dataKey="revenue" fill="#7c3aed" maxBarSize=${44} />
               <//>
             <//>`;

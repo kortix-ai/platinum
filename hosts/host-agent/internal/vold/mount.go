@@ -41,8 +41,10 @@ type epochRec struct {
 	// kernel replays its journal at the next mount), rather than replay it
 	// into the base under the running guest.
 	LiveCrash bool `json:"liveCrash,omitempty"`
-	// FirstWrite (unix ns) is the epoch's first write, recorded when it is
-	// frozen: the age of the oldest unsaved write survives a restart.
+	// FirstWrite (unix ns) is the epoch's first write, recorded as it
+	// happens and when the epoch is frozen: the age of the oldest unsaved
+	// write survives a restart. An active epoch holding only thaw noise has
+	// none (noteWrite, unsavedSince).
 	FirstWrite int64 `json:"firstWrite,omitempty"`
 }
 
@@ -397,7 +399,10 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
-	bpMu  sync.Mutex  // guards bpNext
+	// loadedAt (unix ns): when this process recovered the mount (0: created
+	// here), the floor of an epoch of unknown age (rpoCheck).
+	loadedAt atomic.Int64
+	bpMu     sync.Mutex // guards bpNext
 	// bpRate is the write rate backpressure allows, bytes/s (0: none);
 	// bpNext is when the next throttled byte may go (unix nanos, the token
 	// bucket's clock).
@@ -843,7 +848,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 // readBaseOf is readBase; traced says the read is the guest's, which the
 // boot trace records (a commit's own reads of its image are not).
 func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
-	miss, err := m.d.readBlockAt(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.policy().Format)
+	miss, err := m.d.readImageBlock(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, sha, p, off, m.st.Policy.L2, m.policy().Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
@@ -1439,10 +1444,6 @@ func (m *Mount) noteBaseRead(blk int64) {
 	for b := from; b <= to; b++ {
 		sha := ls.base.Blocks[b]
 		if sha.IsZero() {
-			continue
-		}
-		if m.d.packed(m.policy().Format) {
-			m.d.prefetchAt(m.org(), ls.base, b, sha)
 			continue
 		}
 		m.d.prefetch(m.org(), sha)

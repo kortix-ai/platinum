@@ -1293,6 +1293,86 @@ export const capacitySamples = pgTable('capacity_samples', {
   orgTsIdx: index('capacity_samples_org_ts_idx').on(t.orgId, t.ts),
 }));
 
+// ── Admin rollups (adminRollups.ts) ─────────────────────────────────────────
+// What the admin panel's analytics read instead of raw rows. Prod 2026-11-08:
+// inference.json scanned inference_requests nine times per load (7 and 30 days
+// never answered), profitability.json scanned 254k billing_events rows five
+// times (55 s for 24 h, 7 and 30 days 503), metrics.json read all 893k
+// host_commands (14 s). The region leader keeps these current every 5 minutes;
+// a page reads at most 720 hours of small rows. REGIONAL, like their sources.
+
+/** Metered usage per hour, apportioned exactly as usageSeries does. */
+export const adminUsageHourly = pgTable('admin_usage_hourly', {
+  bucket:    timestamp('bucket', { withTimezone: true }).notNull(),
+  orgId:     text('org_id').notNull(),
+  eventType: text('event_type').notNull(),
+  sizeClass: text('size_class').notNull(),
+  quantity:  doublePrecision('quantity').notNull(),
+  /** Σ usageMicros(): the µ$ every billing reader sums. */
+  micros:    doublePrecision('micros').notNull(),
+  /** Σ quantity × unit_price_micros, undivided (request revenue reads it). */
+  qtyPrice:  doublePrecision('qty_price').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.bucket, t.orgId, t.eventType, t.sizeClass] }),
+}));
+
+/** Inference requests per hour and group. Empty strings / 0 stand for NULL in the key. */
+export const adminInferenceHourly = pgTable('admin_inference_hourly', {
+  bucket:      timestamp('bucket', { withTimezone: true }).notNull(),
+  orgId:       text('org_id').notNull(),
+  upstream:    text('upstream').notNull(),
+  model:       text('model').notNull(),
+  status:      text('status').notNull(),
+  errorClass:  text('error_class').notNull(),
+  httpStatus:  integer('http_status').notNull(),
+  requests:    integer('requests').notNull(),
+  failedOver:  integer('failed_over').notNull(),
+  inputTokens:       doublePrecision('input_tokens').notNull(),
+  cachedInputTokens: doublePrecision('cached_input_tokens').notNull(),
+  outputTokens:      doublePrecision('output_tokens').notNull(),
+  chargeMicros:       doublePrecision('charge_micros').notNull(),
+  upstreamCostMicros: doublePrecision('upstream_cost_micros').notNull(),
+  /** Σ total_ms of served requests: busy time, for average concurrency. */
+  busyMs:      doublePrecision('busy_ms').notNull(),
+  /** Log-scale histograms of served requests (adminRollups.ts HIST): ttft and total. */
+  ttftHist:    integer('ttft_hist').array().notNull(),
+  totalHist:   integer('total_hist').array().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.bucket, t.orgId, t.upstream, t.model, t.status, t.errorClass, t.httpStatus] }),
+}));
+
+/** Per upstream and hour: the busiest minute, TTFT phase histograms, and attempts that did not serve. */
+export const adminInferenceUpstreamHourly = pgTable('admin_inference_upstream_hourly', {
+  bucket:     timestamp('bucket', { withTimezone: true }).notNull(),
+  upstream:   text('upstream').notNull(),
+  peakMinuteBusyMs: doublePrecision('peak_minute_busy_ms').notNull(),
+  phasesN:    integer('phases_n').notNull(),
+  /** One histogram per adminRollups.ts PHASE_KEYS entry, concatenated. */
+  phasesHist: integer('phases_hist').array().notNull(),
+  /** { "<outcome>|<status>": n } for attempts on this upstream that did not serve. */
+  failovers:  jsonb('failovers').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.bucket, t.upstream] }),
+}));
+
+/** host_commands latency per UTC day and op, exact (percentile_cont over the day's rows). */
+export const adminOpLatencyDaily = pgTable('admin_op_latency_daily', {
+  day:        text('day').notNull(),
+  op:         text('op').notNull(),
+  n:          integer('n').notNull(),
+  failed:     integer('failed').notNull(),
+  excluded:   integer('excluded').notNull(),
+  avgMs:      doublePrecision('avg_ms'),
+  p99Ms:      doublePrecision('p99_ms'),
+  queueAvgMs: doublePrecision('queue_avg_ms'),
+  queueP99Ms: doublePrecision('queue_p99_ms'),
+  runAvgMs:   doublePrecision('run_avg_ms'),
+  runP99Ms:   doublePrecision('run_p99_ms'),
+  computedAt: timestamp('computed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.day, t.op] }),
+}));
+
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
 // uploading to S3, the CP enqueues `sandbox.warm_chunks` to each family
 // peer of the source host. The peer downloads the snap's chunks into its

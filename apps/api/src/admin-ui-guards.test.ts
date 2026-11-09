@@ -56,13 +56,20 @@ test('profitability labels the window the server SERVED, not the one requested',
 });
 
 test('profitability offers no window the server will clamp', () => {
-  // The server caps at 24*7 = 168h. Any larger option is a silent lie.
-  const seg = webNext.match(/seg\(\[(\[\d+, '[^']*'\](?:,\s*)?)+\], hours, setHours\)/);
+  // Any option past the server's cap is a silent lie. The cap is read from the
+  // handler itself (30 days since the hourly rollup, adminRollups.ts; 7 before).
+  const admin = readFileSync(join(import.meta.dir, 'api', 'admin.ts'), 'utf8');
+  const handler = admin.slice(admin.indexOf(".get('/profitability.json'"));
+  const m = handler.match(/Math\.min\(24 \* (\d+), parseInt\(c\.req\.query\('hours'\)/);
+  expect(m, 'profitability window cap not found in the handler').toBeTruthy();
+  const cap = 24 * Number(m![1]);
+  const view = webNext.slice(webNext.indexOf('const ProfitabilityView'));
+  const seg = view.match(/seg\(\[(\[\d+, '[^']*'\](?:,\s*)?)+\], hours, setHours\)/);
   expect(seg, 'profitability window selector not found').toBeTruthy();
   const offered = [...(seg?.[0] ?? '').matchAll(/\[(\d+),/g)].map((m) => Number(m[1]));
   expect(offered.length, 'expected at least two window options').toBeGreaterThan(1);
   for (const h of offered) {
-    expect(h, `window option ${h}h exceeds the server cap of 168h and would be clamped`).toBeLessThanOrEqual(168);
+    expect(h, `window option ${h}h exceeds the server cap of ${cap}h and would be clamped`).toBeLessThanOrEqual(cap);
   }
 });
 

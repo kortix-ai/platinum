@@ -2276,10 +2276,9 @@ const CLAIM_REFRESH_MS = 24 * HOUR;
  * A retained commit is in every sweep's live set and needs none of this.
  *
  * A block is held by whichever object stores it: blocks/<sha> (whole), or
- * (format 2 and 3) recipes/<sha> plus every pack that recipe names. A block
- * stored only as a recipe has no blocks/<sha>, so the recipe and its packs
- * are what is claimed. A format 3 segment's locator is claimed beside it
- * when there is one; it is only a hint, so a missing one is no refusal.
+ * (format 2) recipes/<sha> plus every pack that recipe names. A block stored
+ * only as a recipe has no blocks/<sha>, so the recipe and its packs are what
+ * is claimed.
  */
 export async function claimCommitObjects(vol: { id: string; orgId: string }, commit: Pick<CommitRecord, 'id' | 'expiredAt' | 'purgedAt'>): Promise<{ checked: number; refreshed: number; resurrected: number }> {
   const out = { checked: 0, refreshed: 0, resurrected: 0 };
@@ -2360,7 +2359,6 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
     const segs = [...new Set(parseImageJson(img).segments.filter((x): x is string => !!x))];
     await eachLimit([...new Set([...root.pages, ...root.inoPages])], GC_PARALLEL, (p) => claim('idx', p));
     await eachLimit(segs, GC_PARALLEL, (seg) => claim('maps', seg));
-    await eachLimit(segs, GC_PARALLEL, async (seg) => { await held('locs', seg); });
     const blocks = new Set<string>();
     for (const seg of segs) {
       const body = await getObject(s3, objKey(s3.cfg, vol.orgId, 'maps', seg)) ?? await getObject(s3, platformObjKey(s3.cfg, 'maps', seg));

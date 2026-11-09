@@ -106,6 +106,7 @@ import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
+import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
@@ -3288,6 +3289,9 @@ startAppDeployReaper(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());
+// The admin panel's analytics read hourly rollups this region's leader keeps
+// current every 5 minutes, instead of raw rows per page load (adminRollups.ts).
+startAdminRollups(() => regionLeader.isLeader());
 // The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
 // streaming host and the ordered pushes, on the region leader. It holds no
 // connection while no volume streams (flags.vol_seq_stream).

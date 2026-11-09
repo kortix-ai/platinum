@@ -47,15 +47,14 @@ package vold
 // traceStableMounts of the last traceStableOf mounts read it: a startup set
 // read every time qualifies from the third mount on, a one-off read never
 // does. And the trace remembers how its last prefetch did: a prefetch fetches
-// its boot set (the stable blocks the last mount read too), then other blocks
-// up to the larger of the boot set and what the last one saw read, plus
-// traceSlackBlocks (never more than twice what it read plus
-// traceGrowBlocks). The blocks past the boot set are fetched only while no
-// read on the host waits on a fetch, and skipped from the first that finds
-// one waiting. One whose blocks were hardly read (under 1 in traceSkipBelow) makes the
-// next mounts skip the prefetch (1, 2, 4 ... traceMaxSkip mounts), while
-// still recording. An unhelpful trace costs one mount's prefetch, not every
-// mount's, and a prefetch the guest uses is never skipped.
+// its boot set (the stable blocks the last mount read too), then other
+// stable blocks up to the larger of the boot set and what the last one saw
+// read, plus traceSlackBlocks (never more than twice what it read plus
+// traceGrowBlocks). One whose traced blocks were hardly read (under 1 in
+// traceSkipBelow) makes the next mounts skip those (1, 2, 4 ... traceMaxSkip
+// mounts), while still recording. An unhelpful trace costs one mount's
+// prefetch, not every mount's, and a prefetch the guest uses is never
+// skipped.
 //
 // What was just written is prefetched too. A checkpoint handoff is a
 // writer saving a large file and a new sandbox, on any host, opening the
@@ -70,8 +69,14 @@ package vold
 // rest of the trace always was); the control plane copies it with the
 // commit on a fork, and drops it with the intent of a commit that never
 // landed. A fresh mount fetches them after the stable blocks, in ascending
-// block order (the order a read of a file mostly goes in), under the same
-// bounds, backoff and verification as the rest of the trace.
+// block order (the order a read of a file mostly goes in), at most
+// traceRecentFirst of them. The feedback and backoff above do not apply to
+// them: they say how the last session used what it read, which says nothing
+// of what this one will read, and L1 is keyed by content, so a host pays for
+// them once. Everything past the boot set is the tail: a phase of its own
+// after the boot set, on the host's tailSlots and tailRate, whose batches
+// wait a moment for reads waiting on a fetch and never give up. A commit
+// with no recent blocks takes its tail from the image (prewarm.go).
 //
 // Prefetch: the chosen blocks run through the prewarm (prewarm.go) in trace
 // order, in a lane of its own ("pf/<volume>") that is not a demand lane, so
@@ -163,6 +168,12 @@ func (e traceEntry) stable() bool {
 // the latest recorded mount too.
 func (e traceEntry) isBoot() bool { return e.stable() && e.Seen&1 != 0 }
 
+// plan is what a mount with this trace prefetches, in order.
+func (d *bootTraceDoc) plan() []int64 {
+	blks, _, _ := d.planned()
+	return blks
+}
+
 // bootLen is how many of plan's blocks, its first, are the boot set.
 func (d *bootTraceDoc) bootLen() int {
 	n := 0
@@ -188,49 +199,49 @@ type bootTraceDoc struct {
 	Recent []int64
 }
 
-// plan is what a mount with this trace prefetches, in order.
-func (d *bootTraceDoc) plan() []int64 {
-	if d == nil || d.Skip > 0 {
-		return nil
+// planned is what a mount with this trace prefetches, in order: boot is how
+// many of it, the first, are the boot set, traced how many come from the
+// trace's entries; the rest are the recent blocks.
+func (d *bootTraceDoc) planned() (blks []int64, boot, traced int) {
+	if d == nil {
+		return nil, 0, 0
 	}
 	var out []int64
 	in := map[int64]bool{}
-	// The boot set: stable blocks the last recorded mount read as well.
-	// Every mount reads them, so they are prefetched whatever the limit;
-	// the limit shrinks only the rest.
-	for _, e := range d.Entries {
-		if len(out) == traceMaxBlocks {
-			break
+	if d.Skip == 0 {
+		// The boot set: stable blocks the last recorded mount read as well.
+		// Every mount reads them, so they are prefetched whatever the limit;
+		// the limit shrinks only the rest.
+		for _, e := range d.Entries {
+			if len(out) == traceMaxBlocks {
+				break
+			}
+			if e.isBoot() {
+				out = append(out, e.Blk)
+				in[e.Blk] = true
+			}
 		}
-		if e.isBoot() {
-			out = append(out, e.Blk)
-			in[e.Blk] = true
+		boot = len(out)
+		limit := traceMaxBlocks
+		if d.Fetched > 0 {
+			used := int(d.Used)
+			limit = min(limit, 2*used+traceGrowBlocks, max(len(out), used)+traceSlackBlocks)
+		}
+		limit = max(limit, len(out))
+		for _, e := range d.Entries {
+			if len(out) >= limit {
+				break
+			}
+			if e.stable() && !in[e.Blk] {
+				out = append(out, e.Blk)
+				in[e.Blk] = true
+			}
 		}
 	}
-	limit := traceMaxBlocks
-	if d.Fetched > 0 {
-		used := int(d.Used)
-		limit = min(limit, 2*used+traceGrowBlocks, max(len(out), used)+traceSlackBlocks)
-	}
-	limit = max(limit, len(out))
-	for _, e := range d.Entries {
-		if len(out) >= limit {
-			break
-		}
-		if e.stable() && !in[e.Blk] {
-			out = append(out, e.Blk)
-			in[e.Blk] = true
-		}
-	}
+	traced = len(out)
 	recent := slices.Clone(d.Recent)
 	slices.Sort(recent)
-	// Recent blocks obey the same limit as the traced ones, so a prefetch
-	// whose blocks went unread shrinks them too; before any feedback they
-	// are held to traceRecentFirst.
-	rlimit := limit
-	if d.Fetched == 0 {
-		rlimit = min(limit, len(out)+traceRecentFirst)
-	}
+	rlimit := len(out) + traceRecentFirst
 	for _, b := range recent {
 		if len(out) >= rlimit {
 			break
@@ -240,7 +251,7 @@ func (d *bootTraceDoc) plan() []int64 {
 			out = append(out, b)
 		}
 	}
-	return out
+	return out, boot, traced
 }
 
 // encodeTrace: magic, version, Fetched, Used, Skip, Backoff, the entry
@@ -502,48 +513,71 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 		}
 	}
 	if doc == nil {
+		m.prefetchPlan(ctx, st, "none", nil, 0, nil)
 		return
 	}
-	blks, boot := doc.plan(), 0
-	if len(blks) > 0 {
-		boot = min(doc.bootLen(), len(blks))
-	}
+	blks, boot, traced := doc.planned()
 	if nb := int64(len(m.ls.Load().base.Blocks)); len(blks) > 0 {
-		kept, kb := blks[:0:0], 0
+		kept, kb, kt := blks[:0:0], 0, 0
 		for i, b := range blks {
 			if b < nb {
 				kept = append(kept, b)
 				if i < boot {
 					kb++
 				}
+				if i < traced {
+					kt++
+				}
 			}
 		}
-		blks, boot = kept, kb
+		blks, boot, traced = kept, kb, kt
 	}
 	t := &m.trace
 	t.mu.Lock()
 	t.inheritedRecent = doc.Recent
 	if t.on.Load() {
 		t.inherited = doc
-		if len(blks) > 0 {
-			t.prefetched = blks
+		if traced > 0 {
+			t.prefetched = blks[:traced] // what the feedback is about
 		}
 		t.cur.CompareAndSwap(nil, doc)
 	}
 	t.mu.Unlock()
-	if len(blks) == 0 {
+	if len(blks) == 0 && len(doc.Recent) > 0 {
 		log.Printf("[vold] %s boot trace (%s, %d blocks): nothing stable to prefetch (skip %d)", m.key(), from, len(doc.Entries), doc.Skip)
 		return
 	}
+	m.prefetchPlan(ctx, st, from, blks, boot, doc)
+}
+
+// prefetchPlan fetches the boot set, then the tail. Each phase holds a host
+// slot of its own kind. A commit with no recent blocks takes its tail from
+// the image, when the mount's policy does not prewarm the image anyway.
+func (m *Mount) prefetchPlan(ctx context.Context, st mountState, from string, blks []int64, boot int, doc *bootTraceDoc) {
+	ref := st.MountedCommit
 	ev0 := m.d.l1.Evictions.Load()
-	res, err := m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: ref, L2: st.Policy.L2,
-		Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks, BootBlocks: boot})
-	if res.Joined {
+	var res PrewarmResult
+	var err error
+	if boot > 0 {
+		res, err = m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: ref, L2: st.Policy.L2,
+			Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks[:boot]})
+	}
+	imageTail := st.Policy.Format == FormatChunked && !st.Policy.Prewarm && (doc == nil || len(doc.Recent) == 0)
+	var tail PrewarmResult
+	if err == nil && (len(blks) > boot || imageTail) {
+		tail, err = m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: ref, L2: st.Policy.L2,
+			Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks[boot:], Tail: true, ImageTail: imageTail})
+	}
+	if res.Joined || tail.Joined {
 		return
 	}
-	log.Printf("[vold] %s boot trace (%s, %d blocks, %d planned, last %d/%d used): %d local, %d fetched (%d MiB) in %d ms, %d failed, %d skipped, l1 evictions %d, err=%v",
-		m.key(), from, len(doc.Entries), len(blks), doc.Used, doc.Fetched, res.Local, res.Fetched, res.FetchedBytes>>20, res.ElapsedMs, res.Failed, res.Skipped,
-		m.d.l1.Evictions.Load()-ev0, err)
+	entries, used, fetched := 0, uint32(0), uint32(0)
+	if doc != nil {
+		entries, used, fetched = len(doc.Entries), doc.Used, doc.Fetched
+	}
+	log.Printf("[vold] %s boot trace (%s, %d blocks, %d planned, last %d/%d used): boot %d local, %d fetched in %d ms; tail %d blocks (image %v, via L2 %v): %d local, %d fetched (%d MiB) in %d ms, %d failed, %d skipped, l1 evictions %d, err=%v",
+		m.key(), from, entries, len(blks), used, fetched, res.Local, res.Fetched, res.ElapsedMs, tail.Blocks, imageTail, tail.ViaL2, tail.Local, tail.Fetched, tail.FetchedBytes>>20, tail.ElapsedMs,
+		res.Failed+tail.Failed, res.Skipped+tail.Skipped, m.d.l1.Evictions.Load()-ev0, err)
 }
 
 // noteTrace records a base read of image block blk. It runs in the guest's

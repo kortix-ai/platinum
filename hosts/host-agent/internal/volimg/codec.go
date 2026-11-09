@@ -111,9 +111,9 @@ const (
 
 // packLevel is the zstd level for a pack of a write that has made newBytes
 // of new chunks (this pack's included): full is whether the pack reached the
-// writer's pack target, whole whether the plan is a format 3 one.
-func packLevel(full, whole bool, newBytes int64) zstd.EncoderLevel {
-	if full && !whole && newBytes <= bulkBudget {
+// writer's pack target.
+func packLevel(full bool, newBytes int64) zstd.EncoderLevel {
+	if full && newBytes <= bulkBudget {
 		return frameLevelBulk
 	}
 	return frameLevelTail

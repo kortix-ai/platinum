@@ -2173,13 +2173,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// instead (behindOK, chunkbehind.go); the whole-block fast ack of format
 	// 1 stays off for it.
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
-	// Format 3: the chunk writer stores each changed block whole, in packs,
-	// and the changed segments get locators (packed.go).
-	packed := chunked && st.Policy.Format == FormatPacked
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	// Format 2 with fast ack: acknowledged once the changed blocks are on L1
 	// and the L2, the chunk write behind the ack (chunkbehind.go).
-	behindOK := m.behindEligible(st.Policy, chunked, packed) && !e.carrier
+	behindOK := m.behindEligible(st.Policy, chunked) && !e.carrier
 	org := st.OrgID
 	// One hold of the host's commit memory for the try: what the index
 	// build keeps past its walk and what the chunk write plans stay charged
@@ -2193,7 +2190,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
 	if chunked {
-		hreq.Blocks, hreq.Whole = len(dirty), packed
+		hreq.Blocks = len(dirty)
 	}
 	hctx, release, herr := m.d.hold(ctx, hreq)
 	if herr != nil {
@@ -2409,7 +2406,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	async := m.asyncIndexOK(st, e, chunked, adoptSent)
 	// A format 2 single writer (a root disk) builds its index inline, for
 	// its chunk plan, but a failed build does not fail the save.
-	soft := m.softIndexOK(st, e, chunked, packed, adoptSent)
+	soft := m.softIndexOK(st, e, chunked, adoptSent)
 	if soft && m.indexSlow.Load() {
 		// This mount's tree already ran its inline index past the budget:
 		// the late index does it from here on.
@@ -2472,7 +2469,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				var berr error
 				idx, berr = m.d.cfg.Index.Build(bctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 					Base: st.BaseRef, Image: view{ls: pin, br: commitReader{m}}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked && !packed, Drive: st.Drive && st.MountPath != "/"})
+					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked, Drive: st.Drive && st.MountPath != "/"})
 				return berr
 			})
 			if err != nil {
@@ -2578,16 +2575,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 					errs <- fmt.Errorf("chunked blocks: panic: %v", p)
 				}
 			}()
-			chunkRes, err = m.writeChunked(hctx, e, base, newMap, wdirty, files, packed, func(wait func() int) { reportsWait = wait })
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, wdirty, files, func(wait func() int) { reportsWait = wait })
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
-			} else if packed {
-				// After the recipes: every entry names a pack that is there.
-				tl := time.Now()
-				nl, ne := m.writeLocators(hctx, base, newMap, desc, chunkRes.Placed)
-				if nl > 0 {
-					log.Printf("[vold] %s commit %s: %d locators (%d blocks) in %s", m.key(), e.commitID, nl, ne, time.Since(tl).Round(time.Millisecond))
-				}
 			}
 			errs <- err
 		}(idx.Files)
@@ -2982,9 +2972,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 }
 
 // followAckPolicyLocked applies the flags a commit's answer carried, for this
-// mount's next commit. Format 3 stays out: it has no fast ack. Callers hold stMu.
+// mount's next commit. Callers hold stMu.
 func (m *Mount) followAckPolicyLocked(p *AckPolicy) {
-	if p == nil || m.st.Policy.Format == FormatPacked || (m.st.Policy.L2 == p.L2 && m.st.Policy.FastAck == p.FastAck) {
+	if p == nil || (m.st.Policy.L2 == p.L2 && m.st.Policy.FastAck == p.FastAck) {
 		return
 	}
 	log.Printf("[vold] %s policy: l2 %v -> %v, fast ack %v -> %v", m.key(), m.st.Policy.L2, p.L2, m.st.Policy.FastAck, p.FastAck)

@@ -45,11 +45,12 @@ test('the 2026-11-02 fleet: an uncapped CI org drives it past supply → critica
   const general = plan.pools.find((p) => p.pool === 'general')!;
   expect(general.supply.ramMb).toBe(Math.floor(5 * 386303 * 1.3));
   expect(Math.round(general.demand.peak.ramMb / GB)).toBe(1312 + 756 + 334);
-  // required = 2402 GB × 1.25 + one 490 GB host = 3493 GB against 2452 GB: 3 hosts.
-  expect(general.hosts_to_buy).toBe(3);
+  // required = 2402 GB × 1.25 = 3003 GB against 2452 GB: 551 GB short, 2 hosts of 490 GB.
+  // (Until 2026-11-09 a spare host was added on top, which made it 3.)
+  expect(general.hosts_to_buy).toBe(2);
   expect(general.status).toBe('buy');
-  expect(plan.buy.hosts).toBe(3);
-  expect(plan.buy.summary).toContain('3 × 240 vCPU / 377 GB RAM / 3500 GB disk for eu-west/general');
+  expect(plan.buy.hosts).toBe(2);
+  expect(plan.buy.summary).toContain('2 × 240 vCPU / 377 GB RAM / 3500 GB disk for eu-west/general');
 });
 
 test('the same week with the CI org capped at 1 TB: its demand is cut to its cap', () => {
@@ -186,4 +187,55 @@ test('findings: critical pools first, then buy, then information', () => {
   expect(plan.findings[0]).toMatchObject({ severity: 'warning', key: 'pool_buy:general' });
   expect(plan.findings.find((f) => f.key === 'overbooked')).toMatchObject({ severity: 'info' });
   expect(plan.findings.find((f) => f.key === 'capped:org_ci')!.message).toContain('capped out instead of taking the region');
+});
+
+// 2026-11-09: the admin panel said "OVER CAPACITY · 5 hosts to buy" on every tab
+// while the fleet sat at 27% RAM sold. Three of the five came from rules below.
+test('a one-host pool at low use is ok: a missing spare host is information, not "buy"', () => {
+  // us-east on 2026-11-09: one 160 vCPU host, 7-day peak 148 GB of 655 GB, 6% allocated now.
+  const hosts = [host('general', { cpuTotal: 160, ramTotalMb: 515628, cpuAllocated: 10, ramAllocatedMb: 20 * GB })];
+  const plan = computeCapacityPlan({
+    region: 'us-east', now: NOW, hosts, params,
+    samples: series('org_a', 'general', 24 * 7, (i) => ({ cpu: i === 50 ? 72 : 10, ramGb: i === 50 ? 148 : 20 })).map((x) => ({ ...x, region: 'us-east' })),
+    orgs: [org('org_a', 1024, 512)],
+  });
+  expect(plan.pools[0].status).toBe('ok');
+  expect(plan.pools[0].hosts_to_buy).toBe(0);
+  expect(plan.pools[0].no_spare_host).toBe(true);
+  expect(plan.status).toBe('ok');
+  expect(plan.buy.hosts).toBe(0);
+  expect(plan.findings.find((f) => f.key === 'no_spare:general')).toMatchObject({ severity: 'info' });
+  expect(plan.findings.some((f) => f.severity !== 'info')).toBe(false);
+});
+
+test('a 7-day peak above today\'s supply is "buy", not "critical", while allocation now is low', () => {
+  // eu-west/fast on 2026-11-09: one 80 vCPU host at 65% now; the 11-03 peak (106 vCPU) ran on an older, bigger host.
+  const hosts = [host('fast', { cpuTotal: 80, ramTotalMb: 190719, cpuAllocated: 52, ramAllocatedMb: 184 * GB })];
+  const plan = computeCapacityPlan({
+    region: 'eu-west', now: NOW, hosts, params,
+    samples: series('org_ci', 'fast', 24 * 7, (i) => ({ cpu: i === 30 ? 106 : 40, ramGb: i === 30 ? 280 : 120 })),
+    orgs: [org('org_ci', 4096, 2048)],
+  });
+  const fast = plan.pools[0];
+  expect(fast.utilization_now_pct).toBeLessThan(DEFAULT_PLAN_PARAMS.criticalPct);
+  expect(fast.status).toBe('buy');
+  expect(fast.reason).toContain('the 7-day peak passed supply');
+  // 106 vCPU × 1.25 = 133 against 80: one more 80 vCPU host.
+  expect(fast.hosts_to_buy).toBe(1);
+  expect(plan.status).toBe('buy');
+});
+
+test('an archived org: its past use is still demand, but it is not listed and holds no limit', () => {
+  const hosts = Array.from({ length: 2 }, () => host('general', { ramAllocatedMb: 100 * GB, cpuAllocated: 40 }));
+  const plan = computeCapacityPlan({
+    region: 'eu-west', now: NOW, hosts, params: noShare,
+    samples: [
+      ...series('org_live', 'general', 24 * 7, () => ({ cpu: 40, ramGb: 100 })),
+      ...series('org_gone', 'general', 24 * 7, () => ({ cpu: 4, ramGb: 8 })),
+    ],
+    orgs: [org('org_live', 1024, 512), org('org_gone', 8, 4, { archived: true })],
+  });
+  expect(Math.round(plan.pools[0].demand.peak.ramMb / GB)).toBe(108);
+  expect(plan.orgs.map((o) => o.org_id)).toEqual(['org_live']);
+  expect(plan.committed.ramMb).toBe(1024 * GB);
 });

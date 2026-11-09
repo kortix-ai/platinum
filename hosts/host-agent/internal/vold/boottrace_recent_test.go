@@ -26,62 +26,6 @@ func recentRange(n int) []int64 {
 	return r
 }
 
-// Recent blocks nobody reads shrink the next prefetch: the first one is
-// held to traceRecentFirst, and once it went unused the recent blocks share
-// the feedback limit and back off like the traced ones.
-func TestBootTraceUnusedRecentShrinksAcrossAttaches(t *testing.T) {
-	doc := &bootTraceDoc{Recent: recentRange(3000)}
-	plan := doc.plan()
-	if len(plan) != traceRecentFirst {
-		t.Fatalf("first plan %d blocks, want %d", len(plan), traceRecentFirst)
-	}
-	read := []int64{5000, 5001}
-	next := mergeTrace(read, doc, plan, 1<<20)
-	next.Recent = doc.Recent
-	if next.Skip != 1 || next.Used != 0 || next.Fetched != uint32(len(plan)) {
-		t.Fatalf("after an unused prefetch: %+v", next)
-	}
-	if p := next.plan(); p != nil {
-		t.Fatalf("the next attach prefetches %d blocks, want none", len(p))
-	}
-	skipped := mergeTrace(read, &next, nil, 1<<20)
-	skipped.Recent = doc.Recent
-	// The two blocks read on both mounts are the boot set; the rest is held
-	// to the slack, since nothing of the prefetch was read.
-	if p := skipped.plan(); len(p) != 2+traceSlackBlocks {
-		t.Fatalf("after the skip, plan %d blocks, want %d", len(p), 2+traceSlackBlocks)
-	}
-	// A reader that does use them keeps the handoff: used + slack.
-	used := &bootTraceDoc{Recent: recentRange(3000), Fetched: 500, Used: 400}
-	if p := used.plan(); len(p) != 400+traceSlackBlocks {
-		t.Fatalf("used recent plan %d blocks, want %d", len(p), 400+traceSlackBlocks)
-	}
-}
-
-// A prefetch that ran and then saw no read at all still records that it
-// went unused, so the next attach does not repeat it.
-func TestBootTraceUnreadPrefetchIsRecorded(t *testing.T) {
-	st := newLatStore(0, 64)
-	m, objs, _ := traceMount(t, 32, st, st.putter())
-	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Recent: recentRange(20)}))
-	m.startBootTrace()
-	waitTrace(t, "the prefetch to be planned", func() bool {
-		m.trace.mu.Lock()
-		defer m.trace.mu.Unlock()
-		return len(m.trace.prefetched) > 0
-	})
-	m.endTrace()
-	m.trace.wg.Wait()
-	raw, err := objs.get("vc_base/" + traceFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := decodeTrace(raw)
-	if err != nil || got.Fetched != 20 || got.Used != 0 || got.Skip != 1 || !slices.Equal(got.Recent, recentRange(20)) {
-		t.Fatalf("stored trace %+v (%v), want 20 fetched, 0 used, skip 1, recent kept", got, err)
-	}
-}
-
 // A large recent set does not delay a guest's read of a block outside it.
 func TestDemandReadsWinOverRecentPrefetch(t *testing.T) {
 	const lat = 40 * time.Millisecond
@@ -128,7 +72,7 @@ func TestDemandReadsWinOverRecentPrefetch(t *testing.T) {
 func TestBootTraceFeedbackReachesTheMountsOwnCommit(t *testing.T) {
 	st := newLatStore(0, 64)
 	m, objs, _ := traceMount(t, 32, st, st.putter())
-	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Recent: recentRange(20)}))
+	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Entries: coveringTrace(20)}))
 	m.startBootTrace()
 	waitTrace(t, "the prefetch to be planned", func() bool {
 		m.trace.mu.Lock()
@@ -143,12 +87,11 @@ func TestBootTraceFeedbackReachesTheMountsOwnCommit(t *testing.T) {
 	m.trace.wg.Wait()
 	check := func(where string, got *bootTraceDoc) {
 		t.Helper()
-		if got == nil || got.Fetched != 20 || got.Used != 1 || got.Skip != 1 || !slices.Equal(got.Recent, []int64{25}) ||
-			!slices.Equal(got.Entries, []traceEntry{{Blk: 3, Seen: 1}, {Blk: 25, Seen: 1}}) {
-			t.Fatalf("%s: trace %+v, want 20 fetched, 1 used, skip 1, the reads, recent [25]", where, got)
+		if got == nil || got.Fetched != 20 || got.Used != 1 || got.Skip != 1 || !slices.Equal(got.Recent, []int64{25}) {
+			t.Fatalf("%s: trace %+v, want 20 fetched, 1 used, skip 1, recent [25]", where, got)
 		}
-		if p := got.plan(); p != nil {
-			t.Fatalf("%s: the next mount prefetches %d blocks, want none", where, len(p))
+		if p := got.plan(); !slices.Equal(p, []int64{25}) {
+			t.Fatalf("%s: the next mount prefetches %v, want only its recent block", where, p)
 		}
 	}
 	raw, err := objs.get("vc_own/" + traceFile)
@@ -163,26 +106,22 @@ func TestBootTraceFeedbackReachesTheMountsOwnCommit(t *testing.T) {
 	check("the host", m.d.localTrace(own.ImageSha))
 }
 
-// A guest that reads the same boot set on every mount, plus one-off reads
-// and never the writer's recent blocks, gets a prefetch on every mount once
-// the set is stable: the boot set first and whole, the unread rest held to
-// the usage limit, never a skip that drops a prefetch it uses.
+// A guest that reads the same boot set on every mount, plus one-off reads,
+// gets a prefetch on every mount once the set is stable: the boot set first
+// and whole, the unread rest held to the usage limit, never a skip that
+// drops a prefetch it uses.
 func TestBootTraceUsedBootSetPlansEveryMount(t *testing.T) {
 	var boot []int64
 	for b := int64(5000); b < 5040; b++ {
 		boot = append(boot, b)
 	}
-	doc := &bootTraceDoc{Recent: recentRange(3000)}
+	doc := &bootTraceDoc{}
 	for mount := 1; mount <= 12; mount++ {
 		plan := doc.plan()
 		switch {
-		case mount == 1:
-			if len(plan) != traceRecentFirst {
-				t.Fatalf("mount 1 plans %d, want the first recent %d", len(plan), traceRecentFirst)
-			}
-		case mount == 2:
-			if plan != nil {
-				t.Fatalf("mount 2 plans %d after an unread 1 GiB prefetch, want a skip", len(plan))
+		case mount <= 2:
+			if len(plan) != 0 {
+				t.Fatalf("mount %d plans %d before anything is stable", mount, len(plan))
 			}
 		case mount >= 3:
 			if len(plan) < len(boot) || !slices.Equal(plan[:len(boot)], boot) {
@@ -198,7 +137,6 @@ func TestBootTraceUsedBootSetPlansEveryMount(t *testing.T) {
 			pf = plan
 		}
 		next := mergeTrace(read, doc, pf, 1<<20)
-		next.Recent = doc.Recent
 		if mount >= 3 && next.Skip != 0 {
 			t.Fatalf("mount %d: a prefetch whose boot set was read (%d/%d) makes the next skip", mount, next.Used, next.Fetched)
 		}

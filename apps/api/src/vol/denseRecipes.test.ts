@@ -43,6 +43,5 @@ describe('mountPolicy denseRecipes', () => {
     expect(mountPolicy('org_x', 15, false, 2).denseRecipes).toBe(true);
     expect(mountPolicy('org_x', 15, false, 1).denseRecipes).toBeUndefined();
     expect(mountPolicy('org_x', 15, true, 2).denseRecipes).toBeUndefined();
-    expect(mountPolicy('org_x', 15, false, 3).denseRecipes).toBeUndefined();
   });
 });

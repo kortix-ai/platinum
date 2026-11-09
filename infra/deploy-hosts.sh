@@ -580,7 +580,13 @@ for H in "${HOSTS[@]}"; do
     # killed (pt-host-ams-5 2026-11-04: an archived box's VMM, exiting since
     # 17:37, aborted the 20:03 roll). /proc/PID/stat is read without the mmap lock.
     exiting_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ \"\${3:-}\" = Z ] || [ \$(( \${9:-0} & 4 )) -ne 0 ]; }
-    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # A VMM younger than 120 s is a boot in progress, not a session VM: a start whose guest has not
+    # answered yet, which can still fail and take its VMM with it. Counted as live, node-4's five
+    # boxes stuck in disk-only failed starts (each retried every 15 min, 64 s to give up) read as
+    # VMs the restart killed and aborted the 2026-11-08 17:35 prod roll (17 -> 12). A restart that
+    # kills session VMs (KillMode) kills the older ones too, so the gate keeps that catch.
+    young_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ -n \"\${22:-}\" ] || return 1; up=\$(cut -d. -f1 /proc/uptime); [ \$(( up - \${22} / \$(getconf CLK_TCK 2>/dev/null || echo 100) )) -lt 120 ]; }
+    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; young_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
     # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
     # POST, how many ended by a stop/delete/archive/transfer command for that
     # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
