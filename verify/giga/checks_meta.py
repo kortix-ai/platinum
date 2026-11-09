@@ -524,6 +524,51 @@ def install_bundle_gated(ctx):
         raise Fail("GET /install/source.tar.gz: " + "; ".join(bad))
 
 
+@check("meta.install_script_edge_port", "meta", kind="correctness", cost="light")
+def install_script_edge_port(ctx):
+    """The served /install.sh (minted token, admin, Dev; 60 s, deleted afterwards) configures the
+    host's edge proxy on ONE port: the EDGE_PORT it writes into edge-proxy.env is the port its
+    start gate waits for with ss and the port its loopback probe dials, and setup-vsock-rpc.sh is
+    told PT_EDGE_PORT only when that port is not 80. A control plane on the default port serves
+    exactly the :80 script the fleet always ran; one on PT_EDGE_PORT (a host beside the Compose
+    control plane, whose Caddy holds :80) gets that port everywhere and its firewall."""
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (an operator mints host bootstrap tokens)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-edge-port-{ctx.run_id}", "ttl_seconds": 60}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id") or not str(minted.get("token_returned_once", "")).startswith("htok_"):
+        raise Fail(f"mint a host bootstrap token (admin) -> HTTP {code}: no id/token in the answer")
+    try:
+        code, _, body = _http(ctx, "GET", "/install.sh", key=minted["token_returned_once"], timeout=60)
+        if code != 200:
+            raise Fail(f"/install.sh with a live token -> HTTP {code}")
+        script = body.decode("utf-8", "replace")
+        if "edge-proxy.env" not in script:
+            raise Skip("this control plane ships no edge proxy in /install.sh (EDGE_HMAC_SECRET or the database URL unset)")
+        written = re.findall(r"^EDGE_PORT=(\d+)$", script, re.M)
+        gated = set(re.findall(r"ss -ltn \| grep -qE ':(\d+)\[\[:space:\]\]'", script))
+        probed = re.findall(r"--connect-timeout 2 http://127\.0\.0\.1(?::(\d+))?/", script)
+        vsock = re.findall(r" PT_EDGE_PORT='(\d+)' ", script)
+        if len(written) != 1:
+            raise Fail(f"/install.sh writes EDGE_PORT {len(written)} times, wanted once")
+        port = written[0]
+        ctx.metric("edge_port", int(port))
+        if gated != {port}:
+            raise Fail(f"/install.sh writes EDGE_PORT={port} but its start gate waits for {sorted(gated)}: "
+                       "a host whose edge listens elsewhere would fail the install, or pass it with a dead edge")
+        if [p or "80" for p in probed] != [port]:
+            raise Fail(f"/install.sh probes the edge on {[p or '80' for p in probed]}, wanted [{port}]")
+        if "bash infra/scripts/setup-vsock-rpc.sh" in script and vsock != ([] if port == "80" else [port]):
+            raise Fail(f"setup-vsock-rpc.sh is told PT_EDGE_PORT {vsock} for edge port {port}: "
+                       + ("the fleet's :80 script changed" if port == "80" else "the edge port is left unfirewalled"))
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{minted['id']}", key=admin, timeout=30)
+
+
 @check("meta.install_bundle_with_bootstrap_token", "meta")
 def install_bundle_with_token(ctx):
     """With a host bootstrap token an operator minted (admin, Dev; 180 s, deleted afterwards): a

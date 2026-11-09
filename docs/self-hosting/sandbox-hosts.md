@@ -13,7 +13,7 @@ A sandbox host runs your sandboxes as micro-VMs. Enroll one with a one-time inst
 | A machine | Ubuntu 24.04 on bare metal, with `/dev/kvm`. See [Hardware](hardware.md). |
 | Root | The installer runs as root and reboots the machine at the end. |
 | A control plane | Running, and reachable from this machine. See [Installation](installation.md). |
-| Free ports | `:80` (edge proxy) and `:18048` (control channel). |
+| Free ports | `:80` (edge proxy) and `:18048` (control channel). On [one machine](single-server.md) with the control plane, `:8080` instead of `:80`. |
 
 ## Mint an install command
 
