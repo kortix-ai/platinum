@@ -171,7 +171,19 @@ test('/install.sh brings up the edge proxy before the host-agent is enabled', ()
   expect(edgeStage).toContain('render-edge-env.sh');
   expect(edgeStage).toContain('platinum-edge-env-sync.service');
   expect(edgeStage).toContain('exit 15');
-  expect(edgeStage).toContain("ss -ltn | grep -qE ':80[[:space:]]'");
+  // Gated on the port the edge is configured with (PT_EDGE_PORT, 80 on the fleet),
+  // never a fixed :80 another listener may hold (Caddy, on a one-machine install).
+  expect(edgeStage).toContain("ss -ltn | grep -qE ':${edgePort}[[:space:]]'");
+  expect(edgeStage).toContain('EDGE_PORT=${edgePort}');
+  expect(edgeStage).not.toContain("':80[[:space:]]'");
+});
+
+// The edge port reaches setup-vsock-rpc.sh only when it is not 80, so the fleet's
+// install script stays what it was.
+test('/install.sh passes a non-80 edge port to setup-vsock-rpc.sh, and nothing at 80', () => {
+  const body = handlerBody('/install.sh');
+  expect(body).toContain("${edgePort === 80 ? '' : ` PT_EDGE_PORT='${edgePort}'`}");
+  expect(body).toContain('const edgePort = edgeListenPort();');
 });
 
 test('/install.sh forwards the CP observability env into host.env', () => {

@@ -31,6 +31,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `PT_CP_ADVERTISE_IP` | `PT_PRIVATE_IP`. Hosts accept `:18048` only from it. |
 | `PT_EDGE_DATABASE_URL` | Postgres at `PT_PRIVATE_IP`. Given to each host's edge proxy. |
 | `PT_S3_ENDPOINT` | `http://<PT_PRIVATE_IP>:<PT_S3_PORT>`, the bundled store |
+| `PT_EDGE_PORT` | `80`. The port each host's edge proxy listens on and the server dials. `8080` on [one machine](single-server.md). |
 
 ## Set endpoints and images
 
