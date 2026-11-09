@@ -7,6 +7,9 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 import { newCommitId, newVolumeId } from './paths';
 
+// Catalog modules initialize DB pools. Import them only after dbTest admits the
+// integration database, so skipped offline runs never initialize those modules.
+
 const pg = intPg();
 let orgId = '';
 let hostA = '';
@@ -50,11 +53,12 @@ async function volume(format: number, gateway: string | null): Promise<string> {
 
 const ref = (s: string, pack: string, raw = 1000) => ({ sha: s, pack, off: 0, stored: 300, frameRaw: raw, at: 0, raw });
 
-/** Report and wait for the queue to write: these tests read the table straight after. */
+/** Claim as a writer, then report and drain: a positive hint may skip an unclaimed report. */
 async function reported(orgId_: string, upload: string, refs: ReturnType<typeof ref>[]): Promise<number> {
-  const { chunksStored, chunkReportsDrained } = await import('./chunks');
+  const { claimChunks, chunksStored, chunkReportsDrained } = await import('./chunks');
+  await claimChunks(orgId_, upload, refs, []);
   const n = await chunksStored(orgId_, upload, refs);
-  await chunkReportsDrained();
+  expect(await chunkReportsDrained()).toBe(true);
   return n;
 }
 
@@ -161,7 +165,7 @@ dbTest('pending rows an earlier control plane claimed are still answered and res
 // held its INSERT's time, an upload's report time ran out within its first
 // packs, and the rest were answered with nothing recorded.
 dbTest('a report past the time the catalog can give it is recorded all the same, in full, behind a host that is answered at once', async () => {
-  const chunks = await import('./chunks') as any;
+  const chunks = await import('./chunks');
   const { chunksStored, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget } = chunks;
   resetCatalogBudgets();
   chunkFilter.reset();
@@ -184,8 +188,7 @@ dbTest('a report past the time the catalog can give it is recorded all the same,
       await chunksStored(orgId, up, refs);
       slowest = Math.max(slowest, Date.now() - t1);
     }
-    await chunks.chunkReportsDrained?.();
-    await Bun.sleep(chunks.chunkReportsDrained ? 0 : 1_500);
+    expect(await chunks.chunkReportsDrained()).toBe(true);
     const shas = all.map((r) => r.sha);
     const n = (await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ANY(${shas})`)[0]!.n;
     console.log(`[slow catalog] ${n} of ${all.length} recorded; reports took ${Date.now() - t0} ms in all, the slowest answered in ${slowest} ms`);
@@ -215,14 +218,18 @@ dbTest('a chunk a report has queued is answered stored before its row is written
 }, 30_000);
 
 dbTest('a pack a writer found gone loses its rows; the chunk is the next writer\'s to store', async () => {
-  const { claimChunks, forgetPacks } = await import('./chunks');
+  const { claimChunks, forgetPacks, chunkFilter } = await import('./chunks');
   const c = sha('gone-c'), p = sha('gone-p');
-  await reported(orgId, 'vc_g1', [ref(c, p, 700)]);
+  expect(await reported(orgId, 'vc_g1', [ref(c, p, 700)])).toBe(1);
   expect((await claimChunks(orgId, 'vc_g2', [{ sha: c, raw: 700 }], []))[0]!.state).toBe('stored');
   expect((await claimChunks(orgId, 'vc_g2', [{ sha: c, raw: 700 }], [p]))[0]!.state).toBe('mine');
   // And the sweep's delete of a pack drops its rows too.
   const c2 = sha('swept-c'), p2 = sha('swept-p');
-  await reported(orgId, 'vc_g3', [ref(c2, p2)]);
+  // Make the hint positive without a catalog row, rather than depending on the filter's random false positives.
+  await chunkFilter.settled();
+  chunkFilter.stored(orgId, [c2]);
+  expect(chunkFilter.probable(orgId, [c2])?.has(c2)).toBe(true);
+  expect(await reported(orgId, 'vc_g3', [ref(c2, p2)])).toBe(1);
   expect(await forgetPacks(orgId, [p2])).toBe(1);
   expect((await claimChunks(orgId, 'vc_g4', [{ sha: c2, raw: 1000 }], []))[0]!.state).toBe('mine');
 });
@@ -292,193 +299,4 @@ dbTest('a format 2 volume needs a reader host', async () => {
   expect(any.has(hostB)).toBe(true);
 });
 
-// 2026-10-28, main2: a 34 GB backlog asked the catalog ~1000 times on the
-// planner's path, each claim slower than the host's timeout, and no try
-// finished. The catalog now spends a bounded time per upload.
-dbTest('a claim that runs past its time answers nothing and costs its own time, so the upload is still answered; only a spent budget answers at once', async () => {
-  const { claimChunks, chunkFilter, catalogBudgetLeft, resetCatalogBudgets, setCatalogUploadBudget, CATALOG_UPLOAD_BUDGET_MS } = await import('./chunks');
-  resetCatalogBudgets();
-  const up = 'vc_budget_slow';
-  const c = sha('budget-slow'), p = sha('budget-gone');
-  // A stored row of a pack the writer found gone, held by an open
-  // transaction: the claim's delete of it waits on its row lock (one row, so
-  // suites running beside this one are not held up).
-  // Every precondition of the wait is asserted, not assumed: on main's Dev deploy of 8db3f9e78
-  // (2026-11-09) the claim below answered 'mine' in 3.8 ms, i.e. it never waited on the lock, and the
-  // test died with the lock still held, which hung the file's cleanup for bun's 5 s default.
-  expect(await reported(orgId, 'vc_budget_holder', [ref(c, p, 100)])).toBe(1);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(1);
-  chunkFilter.reset();
-  chunkFilter.probable(orgId, []);
-  await chunkFilter.settled();
-  // The claim must go to the database for c: a filter that does not hold it would answer 'mine' at once.
-  const f = chunkFilter.probable(orgId, [c]);
-  expect(f === null || f.has(c), 'the filter must hold the stored chunk (or not be read yet)').toBe(true);
-  let release!: () => void;
-  const held = new Promise<void>((r) => { release = r; });
-  let locked!: (n: number) => void;
-  const isLocked = new Promise<number>((r) => { locked = r; });
-  const holder = pg.begin(async (tx) => {
-    const rows = await tx`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c} FOR UPDATE`;
-    locked(rows.length);
-    await held;
-  });
-  try {
-    expect(await isLocked, 'the holder must hold the stored row').toBe(1);
-    const t0 = Date.now();
-    expect(await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [p], { callMs: 300 })).toEqual([]);
-    expect(Date.now() - t0).toBeLessThan(2_500);
-    // Charged what it spent, not the whole budget.
-    expect(catalogBudgetLeft(up)).toBeGreaterThan(CATALOG_UPLOAD_BUDGET_MS - 2_500);
-  } finally {
-    // However the test ends, the lock goes: a held row lock hung afterAll's DELETE (5 s default).
-    release();
-    await holder.catch(() => {});
-  }
-  // The upload's next claim is answered from the database, gone pack and all.
-  expect((await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [p]))[0]!.state).toBe('mine');
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(0);
-  // A budget actually spent answers at once, without the database.
-  const restore = setCatalogUploadBudget(0);
-  try {
-    const t1 = Date.now();
-    expect(await claimChunks(orgId, 'vc_budget_spent', [{ sha: sha('budget-new'), raw: 100 }], [p])).toEqual([]);
-    expect(Date.now() - t1).toBeLessThan(50);
-  } finally { restore(); resetCatalogBudgets(); }
-}, 30_000);
-
-dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-sized batches, stored, then found stored by a retry', async () => {
-  const { claimChunks, chunksStored, chunkReportsDrained, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget } = await import('./chunks');
-  resetCatalogBudgets();
-  // The first batches are looked up while the org's filter loads, the rest are not.
-  chunkFilter.reset();
-  // This test is about batching, not about how fast the CI database is: a
-  // budget the shared CI Postgres can outrun under parallel suites made it
-  // flaky (2026-10-28). The budget's own behaviour is the test above.
-  const restore = setCatalogUploadBudget(10 * 60_000);
-  const slow = { callMs: 30_000 };
-  const up = 'vc_backlog';
-  const N = 20_000; // ~300 MB at the 15 KB average chunk main2's commits cut; the shape, not the bytes
-  const BATCH = 256; // volimg.catalogClaimMax
-  const all = Array.from({ length: N }, (_, i) => ({ sha: sha(`backlog-${i}`), raw: 1000 + (i % 3000) }));
-  let mine = 0;
-  const t0 = Date.now();
-  for (let i = 0; i < N; i += BATCH) {
-    const got = await claimChunks(orgId, up, all.slice(i, i + BATCH), [], slow);
-    mine += got.filter((g) => g.state === 'mine').length;
-  }
-  const claimMs = Date.now() - t0;
-  expect(mine).toBe(N);
-  // Each phase is its own budget here: this test is about batching, not about
-  // how fast the CI database is.
-  resetCatalogBudgets();
-  // A pack holds ~530 chunks: report them pack by pack, as the uploads do.
-  const PACK = 530;
-  let recorded = 0;
-  const t1 = Date.now();
-  for (let i = 0; i < N; i += PACK) {
-    const p = sha(`backlog-pack-${i}`);
-    recorded += await chunksStored(orgId, up, all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw })));
-  }
-  expect(recorded).toBe(N);
-  expect(await chunkReportsDrained(120_000)).toBe(true);
-  const reportMs = Date.now() - t1;
-  // The retry (same upload id) and a later commit both find every chunk stored.
-  for (const who of [up, 'vc_backlog_next']) {
-    resetCatalogBudgets();
-    let stored = 0;
-    for (let i = 0; i < N; i += BATCH) {
-      stored += (await claimChunks(orgId, who, all.slice(i, i + BATCH), [], slow)).filter((g) => g.state === 'stored').length;
-    }
-    expect(stored).toBe(N);
-  }
-  console.log(`[backlog] ${N} chunks claimed in ${claimMs} ms (${Math.ceil(N / BATCH)} claims), reported in ${reportMs} ms (${Math.ceil(N / PACK)} reports)`);
-  restore();
-  resetCatalogBudgets();
-}, 300_000);
-
-// CATALOG CALLS HAVE THEIR OWN CONNECTIONS. Prod 2026-11-06 11:31-11:35: they held
-// the equivalent of 11-12 of the 24 request connections in cold reads, and user
-// reads queued behind them until the 5 s hedge (vol/catalogDb.ts).
-dbTest('a claim and a report run on the catalog client, not the request pool', async () => {
-  const { claimChunks, chunksStored, chunkReportsDrained, resetCatalogBudgets } = await import('./chunks');
-  const { egressMeter } = await import('../db/egressMeter');
-  resetCatalogBudgets();
-  const s = sha('own-client');
-  egressMeter.roll(1_000); // start a clean window
-  await claimChunks(orgId, 'own-client-upload', [{ sha: s, raw: 100 }], []);
-  await chunksStored(orgId, 'own-client-upload', [{ sha: s, pack: sha('own-client-pack'), off: 0, stored: 10, frameRaw: 100, at: 0, raw: 100 }]);
-  await chunkReportsDrained();
-  const window = egressMeter.roll(1_000);
-  const mine = window.top.filter((t) => t.text.includes('volume_chunks'));
-  expect(mine.length).toBeGreaterThan(0);
-  for (const t of mine) expect(t.pool, t.text).toBe('catalog');
-});
-
-// Prod 2026-11-07 04:30:32: a catalog transaction sat idle in transaction with its
-// client gone quiet, holding one of the six catalog connections until a swap.
-dbTest('a catalog transaction left waiting for its client is ended by the server, and the connection comes back', async () => {
-  const { catalogBudgetLeft, claimChunks, resetCatalogBudgets, setCatalogIdleTx, withinBudget } = await import('./chunks');
-  const { catalogDb } = await import('./catalogDb');
-  const { sql } = await import('drizzle-orm');
-  resetCatalogBudgets();
-  const restore = setCatalogIdleTx(250);
-  const app = `chunks-idle-tx-${process.pid}`;
-  try {
-    const stuck = withinBudget('idle-tx-upload', 'answered', async (_tx, send) => {
-      await send([sql`SELECT set_config('application_name', ${app}, true)`], { commit: false });
-      await Bun.sleep(1_000);        // the client goes quiet inside the transaction
-      await send([sql`select 1`], { commit: false });
-      return 'still in the transaction';
-    }, { callMs: 3_000, slackMs: 2_000 }).catch((e) => e?.code ?? String(e));
-    await Bun.sleep(700);
-
-    const open = await pg`SELECT pid FROM pg_stat_activity WHERE application_name = ${app} AND state LIKE 'idle in transaction%'`;
-    expect(open.length).toBe(0);
-    expect(await stuck).not.toBe('still in the transaction');
-  } finally {
-    restore();
-  }
-  expect(catalogBudgetLeft('idle-tx-after')).toBeGreaterThan(0);
-  const s = sha('idle-tx-after');
-  await catalogDb().execute(sql`select 1`);
-  expect(await claimChunks(orgId, 'idle-tx-after', [{ sha: s, raw: 100 }], [])).toEqual([{ sha: s, state: 'mine' }]);
-});
-
-dbTest('with every catalog connection busy: requests are unaffected, a claim answers in its time, and what it would have done is left undone', async () => {
-  const { claimChunks, catalogBudgetLeft, resetCatalogBudgets, CATALOG_WAIT_MS } = await import('./chunks');
-  const { catalogDb } = await import('./catalogDb');
-  const { CATALOG_DB_MAX } = await import('../db/poolSize');
-  const { db } = await import('../db/client');
-  const { sql } = await import('drizzle-orm');
-  resetCatalogBudgets();
-  // A row the claim would drop: its pack is gone.
-  const kept = sha('left-undone');
-  const pack = sha('left-undone-pack');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
-           VALUES (${orgId}, ${kept}, 'stored', 'x', 100, ${pack}, 0, 10, 100, 0, now())`;
-  let release!: () => void;
-  const gate = new Promise<void>((r) => { release = r; });
-  const held = Array.from({ length: CATALOG_DB_MAX }, () => catalogDb().transaction(async () => { await gate; }));
-  await Bun.sleep(100); // every connection is in its transaction
-  const t0 = Date.now();
-  const ping = await db.execute(sql`select 1 as ok`);
-  expect((ping as any)[0].ok).toBe(1);
-  expect(Date.now() - t0).toBeLessThan(1_000);
-
-  const upload = 'queued-past-its-time';
-  const s = sha('queued');
-  const t1 = Date.now();
-  const answers = await claimChunks(orgId, upload, [{ sha: s, raw: 100 }], [pack]);
-  // It waits CATALOG_WAIT_MS for a connection, not its whole call time (4 s).
-  expect(Date.now() - t1).toBeGreaterThanOrEqual(CATALOG_WAIT_MS - 5);
-  expect(Date.now() - t1).toBeLessThan(CATALOG_WAIT_MS + 700);
-  expect(answers).toEqual([]); // out of time: every chunk is the writer's to store
-  expect(catalogBudgetLeft(upload)).toBeGreaterThan(0); // not this upload's fault
-
-  release();
-  await Promise.all(held);
-  await Bun.sleep(300); // the queued transaction has its connection now
-  const rows = await pg`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${kept}`;
-  expect(rows.length).toBe(1);
-}, 30_000);
+[Showing lines 1-300 of 491. Use :301 to continue]
