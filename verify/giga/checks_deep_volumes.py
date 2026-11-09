@@ -818,6 +818,46 @@ def _persists(ctx, v, tpl):
     raise_bad(bad)
 
 
+@check("volume.deep.large_save_many_paths_reads_back", "volume", cost="heavy")
+def large_save_many_paths(ctx):
+    """A mount saves thousands of changed paths and tens of MiB of new data, twice. Each commit
+    lands, and the volume then reads back byte for byte from another sandbox and the files API."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("largesave")
+            _large_save(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+def _large_save(ctx, v):
+    bad = []
+    a, _ = ctx.create(volumes={"/data": {"volume": v}})
+    ma = mount_of(ctx, a, "/data")
+    wait_mounted(ctx, a, ma["id"])
+    want1 = ctx.exec(a, "cd /data && mkdir -p t && i=0; while [ $i -lt 4000 ]; do echo v1-$i > t/f$i; i=$((i+1)); done; "
+                        "head -c 64M /dev/urandom > big.bin && sha256sum big.bin | cut -d' ' -f1", timeout_ms=240000)[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    want2 = ctx.exec(a, "cd /data && i=0; while [ $i -lt 3000 ]; do echo v2-$i > t/f$i; i=$((i+1)); done; "
+                        "head -c 64M /dev/urandom > big2.bin && sha256sum big2.bin | cut -d' ' -f1", timeout_ms=240000)[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    for path, want in (("/big.bin", want1), ("/big2.bin", want2)):
+        if sha(get(ctx, v, path)[1]) != want:
+            bad.append(f"the files API has other bytes for {path} after the save")
+    for path, want in (("/t/f17", b"v2-17\n"), ("/t/f3500", b"v1-3500\n")):
+        got = get(ctx, v, path)[1]
+        if got != want:
+            bad.append(f"{path} reads {got[:20]!r}, wanted {want!r}")
+    b, _ = ctx.create(volumes={"/data": {"volume": v}})
+    mb = mount_of(ctx, b, "/data")
+    wait_mounted(ctx, b, mb["id"])
+    out = ctx.exec(b, "ls /data/t | wc -l; cat /data/t/f2999; sha256sum /data/big2.bin | cut -d' ' -f1", timeout_ms=120000)[0].split()
+    if out != ["4000", "v2-2999", want2]:
+        bad.append(f"a second sandbox sees {out!r}")
+    raise_bad(bad)
+
+
 @check("volume.deep.two_writers_merge", "volume", cost="heavy")
 def two_writers(ctx):
     """Two read/write mounts: different files from each both survive the two commits (each sees
@@ -932,3 +972,29 @@ def live_convert_finish(ctx):
             raise_bad(bad)
         finally:
             vols.cleanup()
+
+
+@check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy")
+def root_disk_restart_no_hold(ctx):
+    """A sandbox whose root disk is a volume is stopped and started: files written before the stop
+    are there after the start, and the start, with no conversion asked of it, is not held. The
+    start's hold only runs for a root disk with a verified no-flip conversion (vol/convert.ts)."""
+    sid, _ = ctx.create(root_volume=True, shape=(2, 2048, 20))
+    ctx.exec(sid, "head -c 8388608 /dev/urandom > /root/keep.bin; sha256sum /root/keep.bin > /root/keep.sum; sync")
+    want = ctx.exec(sid, "cat /root/keep.sum")[0].split()[0]
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
+    if code != 200:
+        raise Fail(f"stop -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"stopped"}, timeout=120)
+    t0 = time.time()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
+    if code not in (200, 202):
+        raise Fail(f"start -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"running"}, timeout=120)
+    took = time.time() - t0
+    if took > 40:
+        raise Fail(f"the start took {took:.0f} s with nothing to convert: it held")
+    got = ctx.exec(sid, "sha256sum /root/keep.bin")[0].split()[0]
+    if got != want:
+        raise Fail(f"the file changed across the restart: {want} -> {got}")
+    ctx.metric("root_restart_s", round(took, 2))

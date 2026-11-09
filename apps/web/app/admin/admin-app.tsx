@@ -712,6 +712,21 @@ const timeStr = (ts) => {
 // One source of truth for the utilization/saturation colour ramp (>85 red,
 // >70 amber, else emerald) shared by capacity, host bars and host cards.
 // Thresholds match PT_HOST_CPU_REFUSE_PCT (85). Pass {nullClass} for "no signal".
+// Money as people read it: "−$149.34", "$3,801.47"; four places only below a
+// dollar ("$0.3816"), where cents would round real inference revenue to $0.00.
+const fmtUsd = (n) => {
+  const v = Number(n) || 0;
+  const abs = Math.abs(v);
+  const d = abs >= 1 || abs === 0 ? 2 : 4;
+  return (v < 0 ? '−' : '') + '$' + abs.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+};
+// Counts past ten thousand read compact ("11.6B tokens"); smaller ones exact.
+const COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+const fmtCount = (n) => {
+  const v = Number(n) || 0;
+  return Math.abs(v) >= 10_000 ? COMPACT.format(v) : v.toLocaleString('en-US', { maximumFractionDigits: 0 });
+};
+
 const pctColor = (pct, { nullClass = 'text-zinc-600' } = {}) =>
   pct == null ? nullClass
   : pct > 85 ? 'text-red-400'
@@ -3484,75 +3499,46 @@ const Sparkline = ({ points }) => {
   </div>`;
 };
 
-// One horizontal RAM bar per host, sorted by % allocated. Color shifts amber
-// → red as we approach saturation so the operator's eye lands on the worst
-// host first.
+// One row per host: RAM and CPU, sold and real, each a short bar and a number.
+// Colour shifts amber → red as a host nears saturation, so the eye lands on the
+// worst host first. (Was a tall card per host: 8 hosts filled a screen.)
+const miniBar = (pct, color, text, title) => html`<div class="flex items-center gap-2 min-w-[150px]" title=${title || ''}>
+  <div class="w-16 h-1.5 bg-zinc-900 shrink-0"><div class=${`h-full ${color}`} style=${{ width: `${Math.max(0, Math.min(100, pct ?? 0))}%` }} /></div>
+  <span class="tabular-nums text-zinc-300">${text}</span>
+</div>`;
 const HostBars = ({ hosts, memRefusePct }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`;
-  return html`
-    <div class="space-y-2 p-2">
+  return html`<div class="table-scroll"><table class="w-full text-[11px] data-table">
+    <thead class="text-zinc-500"><tr class="text-left">
+      <th>host</th><th>RAM sold</th><th>RAM real</th><th>CPU sold</th><th>CPU real</th><th class="text-right">state</th>
+    </tr></thead>
+    <tbody class="divide-y divide-zinc-900">
       ${hosts.map(h => {
         const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
         const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
-        // Actual host CPU% from /proc/stat in the heartbeat. NULL if the
-        // host-agent on this box predates the cpu_used_pct field — fall back
-        // gracefully (the bar just shows declared, like before).
+        // Measured in the heartbeat; NULL until the host-agent reports it (shown as n/a, never 0).
         const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
-        // Actual host memory pressure, (1 - MemAvailable/MemTotal)*100. Same
-        // NULL-until-rolled contract as CPU, and NULL is shown as n/a: a 0 here
-        // would read as an empty host, which is exactly the misreading the
-        // metric was chosen to avoid.
         const realMem = typeof h.memUsedPct === 'number' ? h.memUsedPct : null;
         const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
-        const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
-        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-zinc-400';
-        const realColor = realPct == null ? 'bg-zinc-700'
-                        : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
-        // Coloured against the LIVE knob the scheduler is enforcing, not a
-        // hardcoded 90 — an operator who retunes overcommit.host_ram_refuse_pct
-        // must not be left reading a bar that turns red at the old line. Red
-        // here means the placement gate is refusing this host right now, which
-        // is the whole reason this column exists.
+        // Against the LIVE refuse gate the scheduler enforces, not a hardcoded line.
         const memGate = h.memRefusePct ?? memRefusePct;
         const memRefused = realMem != null && memGate != null && realMem >= memGate;
-        const memColor  = realMem == null ? 'bg-zinc-700'
-                        : memRefused ? 'bg-red-500'
-                        : memGate != null && realMem > memGate - 15 ? 'bg-amber-500' : 'bg-emerald-500';
-        return html`
-          <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/[0.02]">
-            <div class="flex items-center justify-between mb-2 gap-3">
-              <div class="min-w-0 flex items-center gap-2">
-                <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
-                <span class="text-[11px] text-zinc-300 truncate" title=${h.id}>${h.id.slice(0, 24)}</span>
-                <span class="text-[9px] text-zinc-600">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</span>
-              </div>
-              <div class="flex items-center gap-2 shrink-0">
-                <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
-                <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
-              </div>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 sm:gap-3 text-[10px]">
-              <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM sold</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
-                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
-                ${h.ramLimitMb != null && html`<div class="mt-1 text-zinc-500">new-placement limit ${(h.ramLimitMb/1024).toFixed(1)} GiB · ${(h.ramHeadroomMb/1024).toFixed(1)} GiB allowance left</div>`}
-              </div>
-              <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM real${memRefused ? html` <span class="text-red-400">· refused</span>` : ''}</span><span class="text-zinc-300 tabular-nums">${realMem == null ? '— · n/a' : `${realMem.toFixed(0)}% · gate ${memGate ?? '—'}%`}</span></div>
-                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${memColor}`} style=${{width:`${realMem ?? 0}%`}}/></div>
-              </div>
-              <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU sold</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated}/${h.cpuTotal}</span></div>
-                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${cpuColor}`} style=${{width:`${cpuPct}%`}}/></div>
-              </div>
-              <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU real</span><span class="text-zinc-300 tabular-nums">${realPct == null ? '— · n/a' : `${realPct.toFixed(0)}% · ld ${h.load1?.toFixed(1) ?? '—'}`}</span></div>
-                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${realColor}`} style=${{width:`${realPct ?? 0}%`}}/></div>
-              </div>
-            </div>
-          </div>`;
+        const tone = (v) => (v == null ? 'bg-zinc-700' : v > 85 ? 'bg-red-500' : v > 70 ? 'bg-amber-500' : 'bg-emerald-500');
+        const limit = h.ramLimitMb != null ? `new-placement limit ${(h.ramLimitMb / 1024).toFixed(1)} GiB · ${(h.ramHeadroomMb / 1024).toFixed(1)} GiB left` : '';
+        return html`<tr key=${h.id}>
+          <td><div class="text-zinc-300 font-mono" title=${h.id}>${h.id.slice(0, 22)}</div>
+            <div class="text-[10px] text-zinc-600">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</div></td>
+          <td>${miniBar(ramPct, tone(ramPct), `${ramPct}% · ${(h.ramAllocatedMb / 1024).toFixed(0)}/${(h.ramTotalMb / 1024).toFixed(0)} GiB`, limit)}</td>
+          <td>${miniBar(realMem, memRefused ? 'bg-red-500' : memGate != null && realMem > memGate - 15 ? 'bg-amber-500' : tone(realMem == null ? null : 0),
+            realMem == null ? 'n/a' : `${realMem.toFixed(0)}%${memRefused ? ' · refused' : ''}`, memGate != null ? `refuse gate ${memGate}%` : '')}</td>
+          <td>${miniBar(cpuPct, cpuPct > 85 ? 'bg-red-500' : cpuPct > 70 ? 'bg-amber-500' : 'bg-zinc-400', `${cpuPct}% · ${h.cpuAllocated}/${h.cpuTotal}`)}</td>
+          <td>${miniBar(realPct, tone(realPct), realPct == null ? 'n/a' : `${realPct.toFixed(0)}% · ld ${h.load1?.toFixed(1) ?? '—'}`)}</td>
+          <td class="text-right whitespace-nowrap"><${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
+            <div class="text-[10px] text-zinc-600 mt-0.5">${ageStr(h.lastHeartbeat)}</div></td>
+        </tr>`;
       })}
-    </div>`;
+    </tbody>
+  </table></div>`;
 };
 
 // ── CAPACITY PLAN ───────────────────────────────────────────────────────
@@ -3564,26 +3550,26 @@ const HostBars = ({ hosts, memRefusePct }) => {
 const gib = (mb) => (mb == null ? '—' : `${Math.round(mb / 1024).toLocaleString()} GB`);
 const resText = (r) => (r ? `${r.cpu.toLocaleString()} vCPU · ${gib(r.ramMb)}` : '—');
 const PLAN_TONE = {
-  ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2, tag: 'capacity covers the limits in force' },
-  buy:      { cls: 'border-amber-700/40 bg-amber-950/30 text-amber-300', Icon: AlertTriangle, tag: 'buy hosts' },
+  ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2, tag: 'enough capacity' },
+  buy:      { cls: 'border-amber-700/40 bg-amber-950/30 text-amber-300', Icon: AlertTriangle, tag: 'plan a host' },
   critical: { cls: 'border-red-700/40 bg-red-950/30 text-red-300', Icon: AlertCircle, tag: 'over capacity' },
   no_data:  { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: 'no samples yet' },
 };
 
-// On every admin tab: a one-line bar when the capacity plan of any region says
-// buy or critical, so "we need more hosts" is never a page someone has to open.
+// On every admin tab: a one-line bar ONLY when a pool is critical right now
+// (allocated at the critical share of supply). A planning signal ("buy a host
+// for next week") lives on the overview, not on every page: the bar used to
+// show "OVER CAPACITY · 5 hosts to buy" at 27% RAM sold (2026-11-09), and an
+// alarm that is always on is read as noise.
 const CapacityAlertBar = ({ token, onOpen }) => {
   const { data } = useFetch('/internal/admin/capacity-plan.json?regions=all', token, 120000);
-  const bad = (data?.plans || []).filter((p) => p.status === 'buy' || p.status === 'critical');
-  if (!bad.length) return null;
-  const critical = bad.some((p) => p.status === 'critical');
-  const hosts = bad.reduce((a, p) => a + (p.buy?.hosts || 0), 0);
-  return html`<div role="status" class=${'px-3 py-1.5 text-[11px] border-b '
-      + (critical ? 'border-red-800/50 bg-red-950/40 text-red-300' : 'border-amber-800/50 bg-amber-950/30 text-amber-300')}>
+  const hot = (data?.plans || []).flatMap((p) => (p.pools || []).filter((x) => x.status === 'critical').map((x) => ({ ...x, region: p.region })));
+  if (!hot.length) return null;
+  return html`<div role="status" class="px-3 py-1.5 text-[11px] border-b border-red-800/50 bg-red-950/40 text-red-300">
     <button onClick=${onOpen} class="w-full text-left flex items-center gap-2">
-      <${critical ? AlertCircle : AlertTriangle} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
-      <span class="font-medium uppercase tracking-wider">${critical ? 'over capacity' : 'buy hosts'}</span>
-      <span class="truncate opacity-90">${hosts ? `${hosts} host(s) to buy · ` : ''}${bad.map((p) => p.region).join(', ')} · open the capacity plan</span>
+      <${AlertCircle} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
+      <span class="font-medium uppercase tracking-wider">over capacity</span>
+      <span class="truncate opacity-90">${hot.map((x) => `${x.region}/${x.pool} ${x.utilization_now_pct}% allocated`).join(' · ')} · open the capacity plan</span>
     </button>
   </div>`;
 };
@@ -3621,25 +3607,18 @@ const CapacityPlanView = ({ token }) => {
     </div>`}
     ${(data.plans || []).map((plan) => {
       const tone = PLAN_TONE[plan.status] || PLAN_TONE.no_data;
-      return html`<${Card} key=${plan.region} title=${`capacity plan · ${plan.region} · ${plan.window_days}-day window`}>
+      const toBuy = plan.pools.filter((p) => p.hosts_to_buy > 0);
+      // Pool status and its reason are in the table below; findings add only what the table does not say.
+      const notes = (plan.findings || []).filter((f) => !f.key.startsWith('pool_buy:') && !f.key.startsWith('pool_critical:'));
+      const active = plan.orgs.filter((o) => o.now.ramMb > 0 || o.denials_1h > 0 || o.peak_cap_pct >= 80);
+      return html`<${Card} key=${plan.region} title=${`capacity plan · ${plan.region} · last ${plan.window_days} days`}>
         <div class=${`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-2 ${tone.cls}`}>
           <${tone.Icon} className="w-4 h-4 shrink-0" strokeWidth=${1.5} />
           <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
-          <div class="text-xs opacity-80">${plan.buy.summary}</div>
-        </div>
-        ${(plan.findings || []).length > 0 && html`<ul class="px-3 py-2 space-y-1 border-b border-zinc-800" aria-label="Capacity findings">
-          ${plan.findings.map((f) => html`<li key=${f.key} class=${'text-[11px] ' + (FINDING_TONE[f.severity] || 'text-zinc-400')}>
-            <span class="uppercase tracking-wider mr-2 opacity-70">${f.severity}</span>${f.message}
-          </li>`)}
-        </ul>`}
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-2 p-3">
-          <${Stat} label="hosts to buy" value=${plan.buy.hosts} sub=${`required = capped peak × ${1 + plan.params.growth_margin} + 1 host`} />
-          <${Stat} label="limits sold" value=${resText(plan.committed)} sub="Σ pools of orgs active in the window" />
-          <${Stat} label="supply" value=${resText(plan.supply)} sub="ready hosts × allocation ratios" />
-          <${Stat} label="overbooking" value=${`${plan.overbooking.ram}× RAM`} sub=${`${plan.overbooking.cpu}× vCPU · limits ÷ supply`} />
-        </div>
-        <div class="px-3 pb-2 text-[11px] text-zinc-500">
-          no org may hold more than its share of this region (limits.org_max_fleet_share_pct) · a new org gets ${resText(plan.signup_pool)} until it climbs a tier
+          <div class="text-xs opacity-80">${toBuy.length
+            ? toBuy.map((p) => `${p.pool}: ${p.hosts_to_buy} × ${p.host_shape ? `${p.host_shape.cpu} vCPU · ${gib(p.host_shape.ramMb)}` : 'host'}`).join(' · ')
+            : plan.status === 'critical' ? 'allocation is at the critical share of supply now' : 'no host to buy'}</div>
+          <div class="text-[11px] opacity-70 ml-auto tabular-nums">${plan.overbooking.ram}× RAM sold vs supply</div>
         </div>
         <div class="table-scroll">
         <table class="w-full text-[11px] data-table">
@@ -3662,14 +3641,22 @@ const CapacityPlanView = ({ token }) => {
           </tbody>
         </table>
         </div>
-        <div class="px-3 pt-3 pb-1 text-[11px] uppercase tracking-wider text-zinc-400">orgs · limit vs use</div>
+        ${notes.length > 0 && html`<details class="border-t border-zinc-800">
+          <summary class="px-3 py-2 text-[11px] text-zinc-400 cursor-pointer select-none">${notes.length} note${notes.length === 1 ? '' : 's'}</summary>
+          <ul class="px-3 pb-2 space-y-1" aria-label="Capacity findings">
+            ${notes.map((f) => html`<li key=${f.key} class=${'text-[11px] ' + (FINDING_TONE[f.severity] || 'text-zinc-400')}>${f.message}</li>`)}
+            <li class="text-[11px] text-zinc-500">Limits sold ${resText(plan.committed)} against supply ${resText(plan.supply)}. A new org gets ${resText(plan.signup_pool)}; no org may hold more than its share of the region.</li>
+          </ul>
+        </details>`}
+        <details class="border-t border-zinc-800">
+          <summary class="px-3 py-2 text-[11px] text-zinc-400 cursor-pointer select-none">orgs · limit vs use · ${active.length} using compute${plan.orgs.length > active.length ? ` of ${plan.orgs.length}` : ''}</summary>
         <div class="table-scroll">
         <table class="w-full text-[11px] data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>org</th><th>tier</th><th>pool (enforced)</th><th>now</th><th>p95</th><th>peak</th><th>peak / limit</th><th>refused 1 h</th><th>suggested pool</th><th></th>
           </tr></thead>
           <tbody class="divide-y divide-zinc-900">
-            ${plan.orgs.map((o) => html`<tr key=${o.org_id}>
+            ${active.map((o) => html`<tr key=${o.org_id}>
               <td><div class="text-zinc-200">${o.name || '—'}</div><div class="font-mono text-[10px] text-zinc-600">${o.org_id}</div></td>
               <td class="font-mono text-zinc-400">${o.tier || 'default'}</td>
               <td class="tabular-nums">${resText(o.cap)}<div class="text-[10px] text-zinc-600">${o.cap.diskGb.toLocaleString()} GB disk${o.clamped ? html` · <span class="text-amber-300" title=${`tier/override: ${resText(o.configured_cap)}; region share ceiling: ${resText(o.share_ceiling)}`}>held to region share</span>` : ''}</div></td>
@@ -3682,13 +3669,34 @@ const CapacityPlanView = ({ token }) => {
               <td class="text-right"><button class="btn-secondary" style=${{ height: '24px', padding: '0 .6rem', fontSize: '11px' }}
                 disabled=${busy === o.org_id} onClick=${() => applySuggested(o)}>${busy === o.org_id ? '…' : 'set pool'}</button></td>
             </tr>`)}
-            ${!plan.orgs.length && html`<tr><td colspan="10" class="text-center text-zinc-600 py-3">no org held compute in the window</td></tr>`}
+            ${!active.length && html`<tr><td colspan="10" class="text-center text-zinc-600 py-3">no org is using compute in this region now</td></tr>`}
           </tbody>
         </table>
         </div>
+        </details>
       <//>`;
     })}
   </div>`;
+};
+
+// Retries of one refused create arrive as a burst of identical rows (VULCAN's CI
+// runners: 15 in a minute). One row per (org, shape, pool, reasons), newest first,
+// with the count, the time span and the source IPs.
+const groupRejections = (rows) => {
+  const m = new Map();
+  for (const r of rows || []) {
+    const reasons = [...new Set((r.excludedHosts || []).map((h) => h.reason))].sort().join(',');
+    const k = [r.orgId, r.resourceId, r.pool, r.poolFallback, reasons].join('|');
+    const g = m.get(k);
+    if (!g) m.set(k, { ...r, count: 1, firstAt: r.createdAt, ips: r.ip ? [r.ip] : [] });
+    else {
+      g.count++;
+      if (new Date(r.createdAt) < new Date(g.firstAt)) g.firstAt = r.createdAt;
+      if (new Date(r.createdAt) > new Date(g.createdAt)) g.createdAt = r.createdAt;
+      if (r.ip && !g.ips.includes(r.ip)) g.ips.push(r.ip);
+    }
+  }
+  return [...m.values()].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 };
 
 const CapacityView = ({ token }) => {
@@ -3723,20 +3731,14 @@ const CapacityView = ({ token }) => {
 
   return html`
     <div class="space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500">
-        <span>fleet capacity · ${incomplete ? 'responding regions' : 'all regions'}</span>
-        <span>${datacenters.length} datacenter${datacenters.length === 1 ? '' : 's'}</span>
-      </div>
       ${incomplete && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
         Regional capacity incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Totals include responding regions only.
       </div>`}
-      ${!incomplete || recommendation.action !== 'ok' ? html`<${RecBanner} rec=${recommendation} />` : null}
-      ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
-        ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} placement rejection(s) in the last 5 minutes. Inspect the recorded reasons below; current headroom does not explain past failures.
-      </div>`}
-      <${CapacityPlanView} token=${token} />
-      ${optedOut > 0 && html`<div role="status" class="border border-zinc-800 p-3 text-xs text-zinc-400">
-        ${optedOut}${rejectionSummary.last_5_min_exact ? '' : '+'} refusal(s) in the last 5 minutes asked for a dedicated pool with pool_fallback none. That pool was full and the caller declined the general fleet, so these are not a fleet shortage.
+      ${/* Only when placement headroom is gone NOW. "Headroom available" next to the
+            plan's own status was a second, contradicting verdict on one screen. */''}
+      ${recommendation?.action === 'buy_now' ? html`<${RecBanner} rec=${recommendation} />` : null}
+      ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 px-3 py-2 text-xs text-amber-400">
+        ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} create(s) refused for capacity in the last 5 minutes · reasons in the table below
       </div>`}
 
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
@@ -3754,8 +3756,12 @@ const CapacityView = ({ token }) => {
         <${Stat} label="CPU/RAM slots" value=${cc.headroom_std ?? '—'} sub=${cc.headroom_std == null ? 'regional standard sizes differ' : `× ${cc.std_ram_mb} MiB / ${cc.std_cpu} vCPU · other placement gates apply`} />
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
-        <${Card} title="hosts by datacenter · RAM utilization">
+      <${Card} title="compute units created · last 24h">
+        <div class="px-3 py-2"><${Sparkline} points=${hourly_created} /></div>
+      <//>
+
+      <div>
+        <${Card} title="hosts">
           <div class="divide-y divide-zinc-800">
             ${datacenters.map(group => html`<section key=${group.key} aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
               <${DatacenterHeading} group=${group} />
@@ -3764,16 +3770,13 @@ const CapacityView = ({ token }) => {
             ${!datacenters.length && html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`}
           </div>
         <//>
-        <${Card} title="compute units created · last 24h">
-          <div class="p-3">
-            <${Sparkline} points=${hourly_created} />
-          </div>
-        <//>
       </div>
+
+      <${CapacityPlanView} token=${token} />
 
       <${Card} title="recent 'no capacity' rejections · last hour">
         <div aria-label="Placement rejection history" class="px-3 py-2 text-[11px] text-zinc-500">
-          ${rejectionSummary ? `${rejectionSummary.last_hour}${rejectionSummary.last_hour_exact ? '' : '+'} rejected attempts in the last hour · ` : ''}newest 50 shown · retries count separately · recorded after refusal
+          ${rejectionSummary ? `${rejectionSummary.last_hour}${rejectionSummary.last_hour_exact ? '' : '+'} rejected attempts in the last hour · ` : ''}newest 50 shown${optedOut > 0 ? ` · ${optedOut} in the last 5 min pinned a full dedicated pool with no fallback (not a fleet shortage)` : ''}
         </div>
         ${(nc || []).length === 0
           ? html`<div class="p-4 text-[11px] text-zinc-600">no recorded no-capacity rejections in the last hour</div>`
@@ -3781,18 +3784,19 @@ const CapacityView = ({ token }) => {
             <div class="table-scroll">
             <table class="w-full text-[11px]">
               <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-                <th class="py-1.5 px-3">when (UTC)</th><th>org</th><th>requested shape</th><th class="px-3">recorded reason</th><th class="px-3">source IP</th>
+                <th class="py-1.5 px-3">when (UTC)</th><th class="text-right pr-3">×</th><th>org</th><th>requested shape</th><th class="px-3">recorded reason</th><th class="px-3">source IP</th>
               </tr></thead>
-              <tbody>${nc.map((r, i) => html`
+              <tbody>${groupRejections(nc).map((r, i) => html`
                 <tr key=${i} class="border-b border-zinc-900">
-                  <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
+                  <td class="py-1 px-3 text-zinc-500 tabular-nums whitespace-nowrap">${new Date(r.createdAt).toISOString().slice(11,19)}${r.count > 1 ? html`<span class="text-zinc-700"> – ${new Date(r.firstAt).toISOString().slice(11,19)}</span>` : ''}</td>
+                  <td class="text-right pr-3 tabular-nums text-zinc-300">${r.count}</td>
                   <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
                   <td class="font-mono text-amber-400">${r.resourceId || ''}${r.pool ? html`<span class="text-violet-300"> · pool ${r.pool}${r.poolFallback === 'none' ? ' · no fallback' : ''}</span>` : ''}</td>
                   <td class="px-3 text-zinc-400">${r.excludedHosts?.length ? html`<details>
                     <summary>${[...new Set(r.excludedHosts.map(h => h.reason))].join(', ')}</summary>
                     ${r.excludedHosts.map(h => html`<div key=${h.host_id} class="py-1 font-mono text-[10px]">${h.host_id}: ${h.reason}${h.ram_limit_mb != null ? ` · RAM ${(h.ram_allocated_mb/1024).toFixed(1)} / ${(h.ram_limit_mb/1024).toFixed(1)} GiB limit` : ''}</div>`)}
                   </details>` : 'reason not recorded'}</td>
-                  <td class="text-zinc-500">${r.ip || ''}</td>
+                  <td class="text-zinc-500">${r.ips.join(', ')}</td>
                 </tr>`)}
               </tbody>
             </table></div>`}
@@ -6266,16 +6270,13 @@ const StuckBadge = ({ token }) => {
 // Prices, the reference and the factor are all set in code (config.ts BILLING_POLICY).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
-  // 24h default and no 30d option: this view runs four aggregations over the raw
-  // billing_events table, and the server caps the window at 7 days. Offering a
-  // 30d button the server silently clamps would label seven days of revenue as
-  // thirty — a wrong number presented confidently, which is the one failure mode
-  // this panel must not have. Longer windows belong on a rollup, not here.
+  // The server reads the hourly usage rollup (adminRollups.ts) and serves up to
+  // 30 days. Every label below uses the window it echoes (window_hours).
   const [hours, setHours] = useState(24);
   const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
   const [hostPrice, setHostPrice] = useState({});
   const [savingHost, setSavingHost] = useState(null);
-  const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const usd = (n) => fmtUsd(n);
   const num = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
   const mColor = (m) => (m >= 50 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
   if (loading && !data) return html`<div class="fade-in space-y-3">
@@ -6328,9 +6329,9 @@ const ProfitabilityView = ({ token }) => {
           <span class="text-[11px] text-zinc-500">platinum <span class="text-zinc-300">${num(pct)}%</span> of competitor</span>
         </div>
         <div class="space-y-2">
-          ${bar('competitor', usd(compV, 4), w(compV), 'bg-zinc-600')}
-          ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
-          ${bar('target', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
+          ${bar('competitor', usd(compV), w(compV), 'bg-zinc-600')}
+          ${bar('current', usd(curV), w(curV), 'bg-zinc-400')}
+          ${bar('target', usd(tgtV), w(tgtV), 'bg-brand-500')}
         </div>
       </div>`;
   };
@@ -6338,33 +6339,18 @@ const ProfitabilityView = ({ token }) => {
     ['revenue · ' + winLabel, usd(cur.revenue_usd), 'external orgs · at current rates'],
     ['infra cost · ' + winLabel, usd(cur.infra_cost_usd), usd(cost.burn_usd_per_month) + '/mo burn'],
     ['competitor-equivalent', usd(pnl.competitor_equivalent_revenue_usd), 'same usage on a competitor'],
-    ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity'],
+    ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd), num(cost.capacity.vcpu) + ' vCPU capacity'],
   ];
-  const pnlCard = (title, d, isTarget) => html`
-    <div class=${'frame p-4 sm:p-5 ' + (isTarget ? 'border-brand-500/30' : '')}>
-      <div class="flex items-center gap-2 mb-4">
-        <div class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</div>
-        ${isTarget ? html`<span class="badge border-brand-700 text-brand-400 text-[9px]">modeled</span>` : ''}
-      </div>
-      <div class="space-y-2.5 text-[13px]">
-        <div class="flex justify-between"><span class="text-zinc-500">revenue</span><span class="tabular-nums">${usd(d.revenue_usd)}</span></div>
-        <div class="flex justify-between"><span class="text-zinc-500">infra cost</span><span class="tabular-nums text-zinc-400">−${usd(d.infra_cost_usd)}</span></div>
-        ${d.inference_upstream_cost_usd ? html`<div class="flex justify-between"><span class="text-zinc-500">inference upstream cost</span><span class="tabular-nums text-zinc-400">−${usd(d.inference_upstream_cost_usd, 4)}</span></div>` : ''}
-        <div class="flex justify-between pt-2.5 border-t border-zinc-800">
-          <span class="text-zinc-200">profit</span>
-          <span class=${'tabular-nums font-semibold text-[15px] ' + mColor(d.margin_pct)}>${usd(d.profit_usd)}</span>
-        </div>
-      </div>
-      <div class="mt-4">
-        <div class="flex justify-between text-[10px] text-zinc-500 mb-1.5"><span class="uppercase tracking-wider">margin</span><span class=${'tabular-nums ' + mColor(d.margin_pct)}>${mpct(d)}</span></div>
-        <div class="h-1.5 bg-zinc-800 overflow-hidden"><div class=${'h-full ' + (d.margin_pct >= 0 ? 'bg-emerald-500' : 'bg-red-500')} style=${{ width: Math.min(100, Math.abs(d.margin_pct)) + '%' }}></div></div>
-      </div>
-    </div>`;
+  // One P&L table: today's prices next to the modeled target (factor × competitor).
+  const pnlRow = (label, f, cls = 'text-zinc-400') => html`<tr class="border-b border-zinc-900">
+    <td class="py-2 text-zinc-500">${label}</td>
+    <td class=${'py-2 text-right tabular-nums ' + cls}>${f(cur)}</td>
+    <td class=${'py-2 text-right tabular-nums ' + cls}>${f(tgt)}</td>
+  </tr>`;
   return html`
     <div class="space-y-6">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-        ${seg([[24, '24h'], [72, '3d'], [168, '7d']], hours, setHours)}
-        <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
+        ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
       </div>
 
       <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
@@ -6401,9 +6387,9 @@ const ProfitabilityView = ({ token }) => {
       ${data.inference ? html`
       <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-2">
         <div class="text-[11px] uppercase tracking-wider text-zinc-500 basis-full">inference · ${winLabel} · external orgs</div>
-        <div><div class="text-[10px] text-zinc-600">revenue</div><div class="text-xl tabular-nums">${usd(data.inference.revenue_usd, 4)}</div></div>
-        <div><div class="text-[10px] text-zinc-600">upstream cost</div><div class="text-xl tabular-nums text-zinc-400">−${usd(data.inference.upstream_cost_usd, 4)}</div></div>
-        <div><div class="text-[10px] text-zinc-600">margin</div><div class=${'text-xl tabular-nums ' + mColor(data.inference.margin_pct)}>${usd(data.inference.margin_usd, 4)} <span class="text-[13px]">${data.inference.revenue_usd > 0 ? num(data.inference.margin_pct, 1) + '%' : '—'}</span></div></div>
+        <div><div class="text-[10px] text-zinc-600">revenue</div><div class="text-xl tabular-nums">${usd(data.inference.revenue_usd)}</div></div>
+        <div><div class="text-[10px] text-zinc-600">upstream cost</div><div class="text-xl tabular-nums text-zinc-400">${usd(-data.inference.upstream_cost_usd)}</div></div>
+        <div><div class="text-[10px] text-zinc-600">margin</div><div class=${'text-xl tabular-nums ' + mColor(data.inference.margin_pct)}>${usd(data.inference.margin_usd)} <span class="text-[13px]">${data.inference.revenue_usd > 0 ? num(data.inference.margin_pct, 1) + '%' : '—'}</span></div></div>
       </div>` : ''}
 
       ${intl.orgs && intl.orgs.length ? html`
@@ -6435,9 +6421,22 @@ const ProfitabilityView = ({ token }) => {
         ${ladder('storage', 'GB·hr', p.usd_per_hour.competitor.storage, p.usd_per_hour.current.storage, p.usd_per_hour.target.storage, p.pct_of_competitor.storage)}
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-        ${pnlCard('at current pricing', cur, false)}
-        ${pnlCard('at target-of-competitor pricing', tgt, true)}
+      <div class="frame p-4 sm:p-5">
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-3">P&L · ${winLabel}</div>
+        <table class="w-full text-[13px]">
+          <thead><tr class="border-b border-zinc-800 text-[10px] uppercase tracking-wider text-zinc-500">
+            <th class="py-2 text-left font-normal"></th>
+            <th class="py-2 text-right font-normal">at current prices</th>
+            <th class="py-2 text-right font-normal">at target prices · modeled</th>
+          </tr></thead>
+          <tbody>
+            ${pnlRow('revenue', (d) => usd(d.revenue_usd), 'text-zinc-200')}
+            ${pnlRow('infra cost', (d) => usd(-d.infra_cost_usd))}
+            ${cur.inference_upstream_cost_usd ? pnlRow('inference upstream cost', (d) => usd(-d.inference_upstream_cost_usd)) : ''}
+            ${pnlRow('profit', (d) => html`<span class=${'font-semibold ' + mColor(d.margin_pct)}>${usd(d.profit_usd)}</span>`, 'text-zinc-200')}
+            ${pnlRow('margin', (d) => html`<span class=${mColor(d.margin_pct)}>${mpct(d)}</span>`)}
+          </tbody>
+        </table>
       </div>
 
       <div class="frame p-4 sm:p-5">
@@ -6808,7 +6807,9 @@ const MetricRow = ({ title, sub, data, avgKey, p99Key, onClick, open }) => {
 };
 
 const MetricsView = ({ token }) => {
-  const [days, setDays] = useState(30);
+  // 7 days by default: host_commands keeps about a week, and the stored daily
+  // rows (adminRollups.ts) grow the longer windows from the first deploy on.
+  const [days, setDays] = useState(7);
   const [open, setOpen] = useState({});
   const { data, err, loading } = useFetch(`/internal/admin/metrics.json?days=${days}`, token, 60_000);
   const series = useMemo(() => {
@@ -7002,7 +7003,8 @@ const InferenceAdminView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [hours, setHours] = useState(24);
   const { data, err, loading } = useFetch('/internal/admin/inference.json?hours=' + hours, token, 15000);
-  const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  // Cents for anything a dollar or more; four places only below a dollar.
+  const usd = (n) => fmtUsd(n);
   const num = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
   const pct = (n, d = 1) => ((Number(n) || 0) * 100).toFixed(d) + '%';
   const ms = (n) => (n == null ? '—' : Number(n) >= 1000 ? (Number(n) / 1000).toFixed(2) + ' s' : Math.round(Number(n)) + ' ms');
@@ -7041,10 +7043,15 @@ const InferenceAdminView = ({ token }) => {
     ['requests · ' + winLabel, num(t.requests), `${num(t.served)} served · ${num(t.aborted)} aborted`],
     ['error rate', pct(t.error_rate), `${num(t.failed)} failed · ${num(t.request_errors)} bad requests`],
     ['failover rate', pct(t.failover_rate), `${num(t.failed_over)} served after a failover`],
-    ['tokens', num(t.input_tokens + t.cached_input_tokens + t.output_tokens), `in ${num(t.input_tokens)} · cached ${num(t.cached_input_tokens)} · out ${num(t.output_tokens)}`],
+    ['tokens', fmtCount(t.input_tokens + t.cached_input_tokens + t.output_tokens), `in ${fmtCount(t.input_tokens)} · cached ${fmtCount(t.cached_input_tokens)} · out ${fmtCount(t.output_tokens)}`],
     ['time to first token', ms(t.ttft_p50_ms), `p95 ${ms(t.ttft_p95_ms)}`],
-    ['upstream cost', usd(t.upstream_cost_usd, 4), 'what the upstreams cost us'],
+    ['upstream cost', usd(t.upstream_cost_usd), 'what the upstreams cost us'],
   ];
+  // Rollup freshness (adminRollups.ts): rebuilt every 5 minutes; after a deploy
+  // the history fills back to 30 days in the background.
+  const asOf = data.as_of ? new Date(data.as_of) : null;
+  const windowStart = Date.now() - served * 3600_000;
+  const filling = data.covered_from && new Date(data.covered_from).getTime() > windowStart + 3600_000;
   const cap = data.capacity || { live: [], configured: [] };
   const live = new Map((cap.live || []).map((l) => [l.upstream, l]));
   const capRows = [...new Set([...(cap.configured || []).map((c) => c.upstream), ...(cap.live || []).map((l) => l.upstream)])].map((u) => {
@@ -7066,23 +7073,23 @@ const InferenceAdminView = ({ token }) => {
   return html`
     <div class="space-y-6">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-        ${seg([[1, '1h'], [24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
-        <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">internal · upstreams are never shown to customers</span>
+        ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
+        <span class="sm:ml-auto text-[11px] text-zinc-500 tabular-nums">${asOf ? `as of ${asOf.toISOString().slice(11, 16)} UTC` : 'building the first rollup…'}${filling ? ` · history from ${new Date(data.covered_from).toISOString().slice(0, 10)}, still filling` : ''}</span>
       </div>
 
       <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-3">
         <div>
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">revenue · ${winLabel}</div>
-          <div class="text-4xl tabular-nums text-zinc-100">${usd(t.charge_usd, t.charge_usd < 10 ? 4 : 2)}</div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">charged · ${winLabel} · all orgs</div>
+          <div class="text-4xl tabular-nums text-zinc-100">${usd(t.charge_usd)}</div>
         </div>
         <div>
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin</div>
-          <div class=${'text-2xl tabular-nums ' + mColor(t.margin_pct)}>${usd(t.margin_usd, t.margin_usd < 10 ? 4 : 2)} <span class="text-[14px]">${t.charge_usd > 0 ? num(t.margin_pct, 1) + '%' : '—'}</span></div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin over upstream cost</div>
+          <div class=${'text-2xl tabular-nums ' + mColor(t.margin_pct)}>${usd(t.margin_usd)} <span class="text-[14px]">${t.charge_usd > 0 ? num(t.margin_pct, 1) + '%' : '—'}</span></div>
         </div>
         ${data.pnl ? html`<div class="sm:ml-auto text-right">
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">P&L · external orgs</div>
-          <div class="text-[13px] tabular-nums text-zinc-300">${usd(data.pnl.revenue_usd, 4)} revenue · −${usd(data.pnl.upstream_cost_usd, 4)} cost</div>
-          <div class=${'text-[13px] tabular-nums ' + mColor(data.pnl.margin_pct)}>${usd(data.pnl.margin_usd, 4)} · ${data.pnl.revenue_usd > 0 ? num(data.pnl.margin_pct, 1) + '%' : '—'}</div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">billed · external orgs only</div>
+          <div class="text-[13px] tabular-nums text-zinc-300">${usd(data.pnl.revenue_usd)} revenue · ${usd(-data.pnl.upstream_cost_usd)} cost</div>
+          <div class=${'text-[13px] tabular-nums ' + mColor(data.pnl.margin_pct)}>${usd(data.pnl.margin_usd)} · ${data.pnl.revenue_usd > 0 ? num(data.pnl.margin_pct, 1) + '%' : '—'}</div>
         </div>` : ''}
       </div>
 
@@ -7107,13 +7114,14 @@ const InferenceAdminView = ({ token }) => {
 
       <div class="frame">
         <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">upstreams · ${winLabel}</div>
-        ${table(['upstream', 'share', 'requests', 'tokens', 'revenue', 'cost', 'margin', 'ttft p50 / p95', 'total p50 / p95'],
+        ${table(['upstream', 'share', 'requests', 'tokens', 'revenue', 'cost', 'margin', 'ttft p50 / p95', 'total p50 / p95', 'concurrency avg / peak'],
           (data.upstreams || []).map((u) => html`<tr key=${u.upstream} class="border-b border-zinc-900">
             <td class=${td}><span class="font-mono">${u.upstream}</span></td>
-            <td class=${tdr}>${pct(u.share)}</td><td class=${tdr}>${num(u.requests)}</td><td class=${tdr}>${num(u.tokens)}</td>
-            <td class=${tdr}>${usd(u.charge_usd, 4)}</td><td class=${tdr}>${usd(u.upstream_cost_usd, 4)}</td>
+            <td class=${tdr}>${pct(u.share)}</td><td class=${tdr}>${num(u.requests)}</td><td class=${tdr}>${fmtCount(u.tokens)}</td>
+            <td class=${tdr}>${usd(u.charge_usd)}</td><td class=${tdr}>${usd(u.upstream_cost_usd)}</td>
             <td class=${tdr + ' ' + mColor(margin(u))}>${num(margin(u), 1)}%</td>
             <td class=${tdr}>${ms(u.ttft_p50)} / ${ms(u.ttft_p95)}</td><td class=${tdr}>${ms(u.total_p50)} / ${ms(u.total_p95)}</td>
+            <td class=${tdr}>${num(u.avg_concurrency, 1)} / ${num(u.peak_minute_concurrency, 1)}</td>
           </tr>`), 'no served requests')}
       </div>
 
@@ -7123,12 +7131,13 @@ const InferenceAdminView = ({ token }) => {
           (data.models || []).map((m) => html`<tr key=${m.model} class="border-b border-zinc-900">
             <td class=${td}><span class="font-mono">${m.model}</span></td>
             <td class=${tdr}>${num(m.requests)}</td><td class=${tdr}>${num(m.not_served)}</td><td class=${tdr}>${num(m.failed_over)}</td>
-            <td class=${tdr}>${num(m.input_tokens)}</td><td class=${tdr}>${num(m.cached_input_tokens)}</td><td class=${tdr}>${num(m.output_tokens)}</td>
-            <td class=${tdr}>${usd(m.charge_usd, 4)}</td><td class=${tdr + ' ' + mColor(margin(m))}>${num(margin(m), 1)}%</td>
+            <td class=${tdr}>${fmtCount(m.input_tokens)}</td><td class=${tdr}>${fmtCount(m.cached_input_tokens)}</td><td class=${tdr}>${fmtCount(m.output_tokens)}</td>
+            <td class=${tdr}>${usd(m.charge_usd)}</td><td class=${tdr + ' ' + mColor(margin(m))}>${num(margin(m), 1)}%</td>
             <td class=${tdr}>${ms(m.ttft_p50)} / ${ms(m.ttft_p95)}</td>
           </tr>`), 'no requests')}
       </div>
 
+      ${(cap.configured || []).length ? html`
       <div class="frame">
         <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
           <span class="text-[11px] uppercase tracking-wider text-zinc-500">capacity · own GPUs fill first, overflow to the vendor chain</span>
@@ -7138,7 +7147,17 @@ const InferenceAdminView = ({ token }) => {
           'no upstream has served on this node yet')}
         ${(cap.configured || []).length ? '' : html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-600">no own GPUs configured — add one with PT_INFERENCE_SELF_UPSTREAMS (docs/internal/inference-router.md)</div>`}
       </div>
+      ` : ''}
 
+      <div class="frame">
+          <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">errors · requests not served</div>
+          ${table(['class', 'http', 'count'], (data.errors || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
+            <td class=${td}>${(e.error_class || '—').replace('_', ' ')}</td><td class=${tdr}>${e.http_status}</td><td class=${tdr}>${num(e.n)}</td></tr>`), 'no errors')}
+        </div>
+
+      <details class="frame">
+        <summary class="px-3 py-2 text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer select-none">diagnostics · breakers, time to first token, failovers</summary>
+        <div class="space-y-3 p-3 border-t border-zinc-800">
       <div class="frame">
         <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
           <span class="text-[11px] uppercase tracking-wider text-zinc-500">circuit breakers · a failing upstream is skipped, then probed</span>
@@ -7168,25 +7187,20 @@ const InferenceAdminView = ({ token }) => {
           </tr>`), 'no timed requests in this window')}
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div class="frame">
           <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">failover reasons · attempts that did not serve</div>
           ${table(['upstream', 'outcome', 'status', 'count'], (data.failovers || []).map((f, i) => html`<tr key=${i} class="border-b border-zinc-900">
             <td class=${td}><span class="font-mono">${f.upstream}</span></td><td class=${tdr}>${f.outcome.replace('_', ' ')}</td>
             <td class=${tdr}>${f.status ?? '—'}</td><td class=${tdr}>${num(f.n)}</td></tr>`), 'no failovers')}
         </div>
-        <div class="frame">
-          <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">errors · requests not served</div>
-          ${table(['class', 'http', 'count'], (data.errors || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
-            <td class=${td}>${(e.error_class || '—').replace('_', ' ')}</td><td class=${tdr}>${e.http_status}</td><td class=${tdr}>${num(e.n)}</td></tr>`), 'no errors')}
         </div>
-      </div>
+      </details>
 
       <div class="frame">
         <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">top orgs · ${winLabel}</div>
         ${table(['org', 'requests', 'tokens', 'revenue', 'cost'], (data.orgs || []).map((o) => html`<tr key=${o.org_id} class="border-b border-zinc-900">
           <td class=${td}>${o.name || html`<span class="font-mono">${o.org_id}</span>`}</td><td class=${tdr}>${num(o.requests)}</td>
-          <td class=${tdr}>${num(o.tokens)}</td><td class=${tdr}>${usd(o.charge_usd, 4)}</td><td class=${tdr}>${usd(o.upstream_cost_usd, 4)}</td></tr>`), 'no requests')}
+          <td class=${tdr}>${fmtCount(o.tokens)}</td><td class=${tdr}>${usd(o.charge_usd)}</td><td class=${tdr}>${usd(o.upstream_cost_usd)}</td></tr>`), 'no requests')}
       </div>
     </div>`;
 };

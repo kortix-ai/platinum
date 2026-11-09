@@ -2520,70 +2520,82 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	defer awaitReports()
 	enterStage(ctx, "upload")
-	// The pins the index build overlapped with: the blocks durable on L1
-	// and the L2 are chunk-written behind the ack; the others (over the
-	// unsaved bounds, or refused by L1 or the L2) before it, here.
 	useBehind := false
-	wdirty := dirty
-	if behind != nil && idxErr == nil {
-		<-behind.done
-		pinned := behind.pinned()
-		if behind.err == nil && len(pinned) > 0 {
-			useBehind = true
-			if n := len(behind.blocks) - len(pinned); n > 0 {
-				log.Printf("[vold] %s commit %s: L1 or the L2 refused %d of %d blocks (%v); they are stored before the ack", m.key(), e.commitID, n, len(behind.blocks), behind.refusedErr)
-			}
-			in := make(map[Sha]bool, len(pinned))
-			for _, b := range pinned {
-				if sha, err := ParseSha(b.Sha); err == nil {
-					in[sha] = true
+	// The pins the index build overlapped with, then the blocks they leave to
+	// the chunk writer. A commit going behind the ack runs this after the
+	// metadata upload has started: the two are independent, and with pins
+	// awaited first the pages only started to upload when the pins ended,
+	// which is most of a large save's wait for its ack.
+	var tPins time.Duration
+	startChunks := func() {
+		// The pins the index build overlapped with: the blocks durable on L1
+		// and the L2 are chunk-written behind the ack; the others (over the
+		// unsaved bounds, or refused by L1 or the L2) before it, here.
+		wdirty := dirty
+		if behind != nil && idxErr == nil {
+			<-behind.done
+			tPins = time.Since(t0)
+			pinned := behind.pinned()
+			if behind.err == nil && len(pinned) > 0 {
+				useBehind = true
+				if n := len(behind.blocks) - len(pinned); n > 0 {
+					log.Printf("[vold] %s commit %s: L1 or the L2 refused %d of %d blocks (%v); they are stored before the ack", m.key(), e.commitID, n, len(behind.blocks), behind.refusedErr)
 				}
-			}
-			wdirty = nil
-			for _, blk := range dirty {
-				if !in[newMap.Blocks[blk]] {
-					wdirty = append(wdirty, blk)
+				in := make(map[Sha]bool, len(pinned))
+				for _, b := range pinned {
+					if sha, err := ParseSha(b.Sha); err == nil {
+						in[sha] = true
+					}
 				}
+				wdirty = nil
+				for _, blk := range dirty {
+					if !in[newMap.Blocks[blk]] {
+						wdirty = append(wdirty, blk)
+					}
+				}
+			} else {
+				why := behind.err
+				if why == nil {
+					why = behind.refusedErr
+				}
+				log.Printf("[vold] %s commit %s: %d blocks could not be pinned on L1 and the L2 (%v); storing them before the ack", m.key(), e.commitID, len(behind.blocks), why)
+				behind.release(m.d, org)
+				behind.handed = true
 			}
-		} else {
-			why := behind.err
-			if why == nil {
-				why = behind.refusedErr
+		}
+		if chunked && idxErr == nil && len(wdirty) > 0 {
+			enterStage(ctx, "chunks")
+			// Beside the map and index uploads: the commit is invisible until
+			// the head CAS, so their order is free. The writer takes the files
+			// over: nothing after it reads them, and a commit of millions of
+			// files holds them for as long as it chunks.
+			wg.Add(1)
+			go func(files []FileExtents) {
+				defer wg.Done()
+				defer func() { tChunks = time.Since(t0) }()
+				var err error
+				// It reads the epoch's files: a fault fails this commit (and
+				// fences a live epoch), never the daemon.
+				defer faultsAsPanics()()
+				defer func() {
+					if p := recover(); p != nil {
+						m.notePanic("chunked blocks", p)
+						errs <- fmt.Errorf("chunked blocks: panic: %v", p)
+					}
+				}()
+				chunkRes, err = m.writeChunked(hctx, e, base, newMap, wdirty, files, func(wait func() int) { reportsWait = wait })
+				if err != nil {
+					err = fmt.Errorf("chunked blocks: %w", err)
+				}
+				errs <- err
+			}(idx.Files)
+			if !useBehind {
+				idx.Files = nil // the behind job keeps them otherwise
 			}
-			log.Printf("[vold] %s commit %s: %d blocks could not be pinned on L1 and the L2 (%v); storing them before the ack", m.key(), e.commitID, len(behind.blocks), why)
-			behind.release(m.d, org)
-			behind.handed = true
 		}
 	}
-	if chunked && idxErr == nil && len(wdirty) > 0 {
-		enterStage(ctx, "chunks")
-		// Beside the map and index uploads: the commit is invisible until
-		// the head CAS, so their order is free. The writer takes the files
-		// over: nothing after it reads them, and a commit of millions of
-		// files holds them for as long as it chunks.
-		wg.Add(1)
-		go func(files []FileExtents) {
-			defer wg.Done()
-			defer func() { tChunks = time.Since(t0) }()
-			var err error
-			// It reads the epoch's files: a fault fails this commit (and
-			// fences a live epoch), never the daemon.
-			defer faultsAsPanics()()
-			defer func() {
-				if p := recover(); p != nil {
-					m.notePanic("chunked blocks", p)
-					errs <- fmt.Errorf("chunked blocks: panic: %v", p)
-				}
-			}()
-			chunkRes, err = m.writeChunked(hctx, e, base, newMap, wdirty, files, func(wait func() int) { reportsWait = wait })
-			if err != nil {
-				err = fmt.Errorf("chunked blocks: %w", err)
-			}
-			errs <- err
-		}(idx.Files)
-		if !useBehind {
-			idx.Files = nil // the behind job keeps them otherwise
-		}
+	if behind == nil {
+		startChunks()
 	}
 	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
@@ -2659,6 +2671,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				})
 			}()
 		}
+	}
+	if behind != nil {
+		startChunks()
 	}
 	wg.Wait()
 	// Nothing after the wave charges the hold, and what it counted (the
@@ -2946,11 +2961,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.PlanBlockedMs, chunkRes.PlanDrainMs,
 			chunkRes.ClaimsMs, chunkRes.RegMs, chunkRes.PollsMs, chunkRes.ReportsMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))
 	}
-	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_frag=%d l1_dropped=%d l1_demoted=%d",
+	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_frag=%d l1_dropped=%d l1_demoted=%d pins=%s",
 		m.key(), e.commitID, resp.Outcome, len(dirty), stats.UploadedBlocks, nReused.Load(), len(req.PendingBlocks), len(meta),
 		e.sync.Round(time.Millisecond), e.pause.Round(time.Millisecond), tReplay.Round(time.Millisecond), tCompose.Round(time.Millisecond),
 		tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond),
-		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.frag.Load(), keep.dropped.Load(), demoted)
+		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.frag.Load(), keep.dropped.Load(), demoted, tPins.Round(time.Millisecond))
 	res.Ref = &ref
 	landed = true
 	m.adoptSettled(adoptSent, idx.Adopted)

@@ -151,11 +151,16 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
   const denials = new Map<string, number>(rows(denialRows).map((r) => [String(r.org_id), Number(r.n)]));
   const orgIds = [...new Set([...samples.map((s) => s.orgId), ...denials.keys()])];
   const names = new Map<string, string>();
+  const archived = new Set<string>();
   if (orgIds.length) {
+    const ids = sql`ARRAY[${sql.join(orgIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
     const nameRows = rows(await ex.execute(sql`
-      SELECT id, name FROM bauth_organization
-       WHERE id = ANY(ARRAY[${sql.join(orgIds.map((id) => sql`${id}`), sql`, `)}]::text[])`));
-    for (const r of nameRows) names.set(String(r.id), String(r.name));
+      SELECT o.id, o.name, EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id) AS archived
+        FROM bauth_organization o WHERE o.id = ANY(${ids})`));
+    for (const r of nameRows) {
+      names.set(String(r.id), String(r.name));
+      if (r.archived === true) archived.add(String(r.id));
+    }
   }
   const orgs: PlanOrg[] = orgIds.map((id) => {
     const p = orgPoolLimits(id);
@@ -163,10 +168,14 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       orgId: id, name: names.get(id) ?? null, tier: orgTierName(id),
       cap: { cpu: p.maxTotalCpu, ramMb: p.maxTotalRamMb, diskGb: p.maxTotalDiskGb },
       denials1h: denials.get(id) ?? 0,
+      archived: archived.has(id),
     };
   });
   const params = { ...DEFAULT_PLAN_PARAMS, fleetSharePct: cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT), ramRatioFor: ramAllocRatioFor, cpuRatio: cpuAllocRatio() };
-  const regions = [...new Set([...hosts.map((h) => h.region), ...samples.map((s) => s.region)])].sort();
+  // A region is one we run hosts in, or one whose samples name it. 'unknown' (a
+  // sandbox with no region: the warm pool, once, 2026-11-04 04:45) is neither,
+  // and planned on its own it read "critical, no hosts to buy" on every admin tab.
+  const regions = [...new Set([...hosts.map((h) => h.region), ...samples.map((s) => s.region).filter((r) => r !== 'unknown')])].sort();
   const signupPool = { cpu: tierPoolCap(null, 'maxTotalCpu'), ramMb: tierPoolCap(null, 'maxTotalRamMb'), diskGb: tierPoolCap(null, 'maxTotalDiskGb') };
   return regions.map((region) => computeCapacityPlan({
     region, now, signupPool,

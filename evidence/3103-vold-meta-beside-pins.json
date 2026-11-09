@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vold-meta-beside-pins",
+  "pr": 3103,
+  "commit": "fee2031d8ca71aa0cd919ea440ad84b8b5d8abd2",
+  "claim": "A commit behind the ack uploads its index pages beside its pins: pins-done to wave-done drops from 0.214 s to 0.001 s p50 on the rig, and the log gains pins=.",
+  "metrics": [
+    {
+      "name": "time from the pin wave ending to the commit wave ending, saves whose blocks all pinned (p50)",
+      "unit": "s",
+      "before": 0.214,
+      "after": 0.001,
+      "n_before": 4,
+      "n_after": 5,
+      "where": "bench",
+      "source": "jang, volume of 150k files, 25k changed paths plus 500 MiB random per save, wave minus pins from the vold commit line; before is origin/main 8aa02d5b3 with only the pins= log added (range 0.159-3.826 s), after is this commit; the after maximum of 37.9 s is a save whose L2 refusals sent it through the chunk write"
+    },
+    {
+      "name": "whole commit try, same saves, p50 (not improved: pin time dominates, 6-23 s between runs)",
+      "unit": "s",
+      "before": 16.901,
+      "after": 20.76,
+      "n_before": 4,
+      "n_after": 5,
+      "where": "bench",
+      "source": "jang, total= from the same vold commit lines; the rig L2 node shares the host's loop-backed disk and the host load average was 25-34"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/chunkbehind_test.go::TestBehindIndexPagesUploadBesideThePins",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run BehindIndexPages ./internal/vold",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the test on origin/main code the pins wait for the first page, run out their 5 s budget and the save goes before the ack: '0 blocks behind the ack, want both'."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.large_save_many_paths_reads_back",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig3192 --check volume.deep.large_save_many_paths_reads_back",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "A correctness check of a save with thousands of changed paths: it passes on main too. Run 20261108T153848-5618a6 on the rig passed against jang on df19d63, the reference build, not this head; the PR runner runs it on this head."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "fee2031d8ca71aa0cd919ea440ad84b8b5d8abd2",
+      "result": "pass",
+      "detail": "Serial and overlapped builds run on jang against the rig control plane, 8 saves each; go test ./internal/vold passes in full on this commit.",
+      "source": ".worktrees/ops/results/E17.md and RIG.md window 14:58-15:34 UTC 2026-11-08"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate and live-dev eval",
+      "why": "no deploy was allowed for this work; the rig bench above is the only runtime eval"
+    },
+    {
+      "what": "prod effect",
+      "why": "prod hosts cannot split pin time from metadata time until the pins= field added here is deployed"
+    }
+  ],
+  "rollback": "Revert #3103. No schema, flag or control plane change."
+}
