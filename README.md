@@ -88,7 +88,14 @@ pt mcp init claude     # or cursor / windsurf
 
 A deployment has two parts: a **control plane** (the API, the scheduler and Postgres) on any Linux server, and one or more **sandbox hosts**, Linux machines with KVM that run the VMs. Add hosts to add capacity; the control plane schedules across all of them.
 
-**1. Start the control plane.** The quickest way is the Docker Compose stack, on a Linux server with DNS for your API hostname pointing at it:
+**1. Start the control plane.** On a fresh Ubuntu server with DNS for your API hostname pointing at it, one command installs Docker, starts the Docker Compose stack, creates your account, an API key and the storage bucket, and prints the command that enrolls a sandbox host:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \
+  | bash -s -- --domain api.example.com --email you@example.com --console-domain app.example.com
+```
+
+Run the host command it prints as root on a KVM machine; the account and API key it prints replace steps 2 and 3 below. [Installation](docs/self-hosting/installation.md) lists the installer's options. By hand, the same stack is:
 
 ```bash
 git clone --branch v0.1.0 https://github.com/kortix-ai/platinum.git && cd platinum/infra/compose
