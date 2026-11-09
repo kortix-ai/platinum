@@ -16,6 +16,7 @@ import { probeHostProxy, lastHostProbeError } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
 import { isKnownDatacenter } from './regions';
 import { regionScope } from './regionSql';
+import { edgeAuthority } from './edgePort';
 
 // Warn ONCE per unmapped datacenter: a host whose region isn't in the public
 // region registry (src/regions.ts) is invisible to public-region placement.
@@ -326,7 +327,8 @@ export function edgeAnswerIsAlive(status: number, verdict: string | null): boole
 
 async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolean> {
   try {
-    const res = await fetch(`http://${address}/`, {
+    // On PT_EDGE_PORT, the port the previews are dialled on (edgePort.ts).
+    const res = await fetch(`http://${edgeAuthority(address)}/`, {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),

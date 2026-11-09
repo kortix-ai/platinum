@@ -6,7 +6,8 @@ and the web console. Nothing is compiled.
 
 **Topology.** The control plane runs in Docker. Sandboxes do not: each sandbox is
 a micro-VM on a separate Linux machine with KVM (`/dev/kvm`), enrolled with the
-installer the control plane serves. Running both on one machine is not supported.
+installer the control plane serves. To run both on one machine, add
+`docker-compose.single-server.yml` to `COMPOSE_FILE` (docs/self-hosting/single-server.md).
 
 | Image | What it is |
 | --- | --- |
