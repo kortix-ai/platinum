@@ -31,7 +31,7 @@ class Eligible(unittest.TestCase):
         self.assertTrue(pdc.eligible(fix, REPO))
         self.assertEqual(pdc.mode(fix), "regress")
         self.assertEqual(pdc.mode(pr()), "")                                              # the feature label
-        self.assertEqual(pdc.mode(pr(labels=("ready-for-test",), title="feat(api): b")), "")  # a feature title
+        self.assertIsNone(pdc.mode(pr(labels=("ready-for-test",), title="feat(api): b")))  # a feature title, unlabeled
         self.assertEqual(pdc.mode(pr(labels=("ready-for-test",), title="featured(x): c")), "regress")
 
     def test_the_feature_title_rule_is_the_merge_verdicts(self):
@@ -159,6 +159,17 @@ class Handle(unittest.TestCase):
         g.call = lambda m, path: (200, {"commit": {"committer": {"date": "2026-11-09T11:00:00Z"}}}) if path.endswith(SHA) else (404, None)
         self.assertEqual(g.committed_at(SHA), "2026-11-09T11:00:00Z")
         self.assertIsNone(g.committed_at("f" * 40))
+
+    def test_a_feat_or_perf_title_without_the_label_is_never_submitted(self):
+        # 2026-11-09: the first pass after #3156 queued #1576 … #3029, unlabeled feat/perf PRs 1-6 weeks old.
+        for current, bench in ((None, None), ("pending", {"state": "none"}), ("pending", {"state": "error", "at": "2026-11-08T00:00:00Z"})):
+            g, b = FakeGitHub(current), FakeBench(bench)
+            got = pdc.handle(pr(labels=("ready-for-test",), title="perf(host-agent): old"), g, b, NOW, log=lambda *_: None,
+                             current=current, allowed=True)
+            self.assertEqual((got, b.submitted, g.posted), ("unlabeled", [], []), (current, bench))
+        g, b = FakeGitHub(None), FakeBench(None)                     # labeled: submitted as a feature
+        pdc.handle(pr(labels=("ready-for-test", "feature"), title="perf(host-agent): old"), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(b.submitted, [(3107, SHA, "")])
 
     def test_a_fix_head_is_submitted_as_regress(self):
         g, b = FakeGitHub(None), FakeBench(None)

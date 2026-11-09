@@ -7,6 +7,7 @@ import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { startEnvRefMinBytes } from './hostCommandEnv';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
+import { bootImageMountOpening } from './vol/bootImageOpening';
 
 // Keep large envs out of this read just as the route's original prepared
 // START query did: the host can resolve those by reference at delivery.
@@ -15,6 +16,9 @@ import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
 export const START_SANDBOX_COLUMNS = {
   ...columns,
+  // Only carry mount identities. Resolve heads/derive images after the route's
+  // startability gate, never in authentication. A stopping row is re-read.
+  bootImageMounts: bootImageMountOpening(sandboxes.id),
   envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sql.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
   envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sql.placeholder('envRefMin')}, false)`,
 };
@@ -29,6 +33,7 @@ export async function readSandboxStartOpening(orgId: string, id: string, crossOr
   if (!canPrepare()) {
     // Unit-test doubles do not implement prepared queries or placeholder binding.
     const [row] = await db.select({ ...columns,
+      bootImageMounts: bootImageMountOpening(sandboxes.id),
       envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${envRefMin} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
       envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${envRefMin}, false)`,
     }).from(sandboxes).where(crossOrg ? eq(sandboxes.id, id)

@@ -524,6 +524,51 @@ def install_bundle_gated(ctx):
         raise Fail("GET /install/source.tar.gz: " + "; ".join(bad))
 
 
+@check("meta.install_script_edge_port", "meta", kind="correctness", cost="light")
+def install_script_edge_port(ctx):
+    """The served /install.sh (minted token, admin, Dev; 60 s, deleted afterwards) configures the
+    host's edge proxy on ONE port: the EDGE_PORT it writes into edge-proxy.env is the port its
+    start gate waits for with ss and the port its loopback probe dials, and setup-vsock-rpc.sh is
+    told PT_EDGE_PORT only when that port is not 80. A control plane on the default port serves
+    exactly the :80 script the fleet always ran; one on PT_EDGE_PORT (a host beside the Compose
+    control plane, whose Caddy holds :80) gets that port everywhere and its firewall."""
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (an operator mints host bootstrap tokens)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-edge-port-{ctx.run_id}", "ttl_seconds": 60}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id") or not str(minted.get("token_returned_once", "")).startswith("htok_"):
+        raise Fail(f"mint a host bootstrap token (admin) -> HTTP {code}: no id/token in the answer")
+    try:
+        code, _, body = _http(ctx, "GET", "/install.sh", key=minted["token_returned_once"], timeout=60)
+        if code != 200:
+            raise Fail(f"/install.sh with a live token -> HTTP {code}")
+        script = body.decode("utf-8", "replace")
+        if "edge-proxy.env" not in script:
+            raise Skip("this control plane ships no edge proxy in /install.sh (EDGE_HMAC_SECRET or the database URL unset)")
+        written = re.findall(r"^EDGE_PORT=(\d+)$", script, re.M)
+        gated = set(re.findall(r"ss -ltn \| grep -qE ':(\d+)\[\[:space:\]\]'", script))
+        probed = re.findall(r"--connect-timeout 2 http://127\.0\.0\.1(?::(\d+))?/", script)
+        vsock = re.findall(r" PT_EDGE_PORT='(\d+)' ", script)
+        if len(written) != 1:
+            raise Fail(f"/install.sh writes EDGE_PORT {len(written)} times, wanted once")
+        port = written[0]
+        ctx.metric("edge_port", int(port))
+        if gated != {port}:
+            raise Fail(f"/install.sh writes EDGE_PORT={port} but its start gate waits for {sorted(gated)}: "
+                       "a host whose edge listens elsewhere would fail the install, or pass it with a dead edge")
+        if [p or "80" for p in probed] != [port]:
+            raise Fail(f"/install.sh probes the edge on {[p or '80' for p in probed]}, wanted [{port}]")
+        if "bash infra/scripts/setup-vsock-rpc.sh" in script and vsock != ([] if port == "80" else [port]):
+            raise Fail(f"setup-vsock-rpc.sh is told PT_EDGE_PORT {vsock} for edge port {port}: "
+                       + ("the fleet's :80 script changed" if port == "80" else "the edge port is left unfirewalled"))
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{minted['id']}", key=admin, timeout=30)
+
+
 @check("meta.install_bundle_with_bootstrap_token", "meta")
 def install_bundle_with_token(ctx):
     """With a host bootstrap token an operator minted (admin, Dev; 180 s, deleted afterwards): a
@@ -637,6 +682,63 @@ def _read_bundle(resp):
     if err:
         stats["error"] = err
     return stats, names, version
+
+
+# infra/compose/install.sh: what the one-command control-plane installer reads from the API.
+INSTALL_CMD = re.compile(r"^curl -fsSL -H 'Authorization: Bearer (htok_[A-Za-z0-9]+)' (\S+)/install\.sh "
+                         r"\| sudo bash -s -- (htok_[A-Za-z0-9]+) (\S+) (\S+) (\S+)$")
+
+
+@check("meta.compose_installer_contract", "meta", kind="correctness", cost="light")
+def compose_installer_contract(ctx):
+    """The answers infra/compose/install.sh acts on, from the live API: a kept API key is kept
+    only while GET /v1/sandboxes?limit=1 answers it 200, and a junk key gets 401 there (else the
+    installer keeps a dead key or mints a new one on every run); a sign-in carrying the API's own
+    origin, as the installer sends it, is judged on the password (401), never refused for its
+    origin; and the host command it prints is the bootstrap-tokens mint's install_command for
+    the region it names, with expires_at (Dev; the token lives 60 s and is deleted)."""
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1")
+    if code != 200:
+        raise Fail(f"GET /v1/sandboxes?limit=1 with a working key -> HTTP {code}, wanted 200")
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1", key="pt_live_" + uuid.uuid4().hex[:8] + "_" + uuid.uuid4().hex)
+    if code != 401:
+        raise Fail(f"GET /v1/sandboxes?limit=1 with a junk key -> HTTP {code}, wanted 401")
+    origin = ctx.t.api.rstrip("/")
+    code, _, body = _http(ctx, "POST", "/api/auth/sign-in/email", key=False, timeout=30,
+                          data=json.dumps({"email": f"giga-install-{uuid.uuid4().hex[:12]}@example.com",
+                                           "password": uuid.uuid4().hex}).encode(),
+                          headers={"Content-Type": "application/json", "Origin": origin})
+    if code != 401:
+        raise Fail(f"sign-in with a wrong password and Origin {origin} -> HTTP {code} ({_text(body, 120)!r}), wanted 401")
+    _no_secret(body, "a refused sign-in")
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (the installer mints the host command with ADMIN_TOKEN)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-compose-install-{ctx.run_id}", "region": "eu-west",
+                                           "ttl_seconds": 60}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id"):
+        raise Fail(f"mint a host bootstrap token with a region -> HTTP {code}, wanted 201 with an id")
+    try:
+        m = INSTALL_CMD.match(str(minted.get("install_command") or ""))
+        if not m:
+            raise Fail("install_command is not `curl … /install.sh | sudo bash -s -- <token> <api> <region> <zone>`")
+        tok_h, api_h, tok_a, api_a, region, zone = m.groups()
+        if not (tok_h == tok_a == minted.get("token_returned_once")) or api_h != api_a:
+            raise Fail("install_command names two different tokens or API URLs, or not the minted token")
+        if (region, zone) != ("eu-west", "eu-west"):
+            raise Fail(f"install_command joins region {region!r} zone {zone!r}, wanted the requested eu-west eu-west")
+        try:
+            exp = time.mktime(time.strptime(str(minted.get("expires_at", ""))[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            raise Fail(f"expires_at {minted.get('expires_at')!r} is not an ISO timestamp")
+        if exp <= time.mktime(time.gmtime()) - 5:
+            raise Fail(f"expires_at {minted.get('expires_at')} is already past")
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{minted['id']}", key=admin, timeout=30)
 
 
 # ---------------------------------------------------------------- OAuth screens
