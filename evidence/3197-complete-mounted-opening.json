@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "complete-mounted-opening",
+  "pr": 3197,
+  "commit": "1684fb0aa843a9bfb75ed51a31f4302981228d17",
+  "claim": "Eligible named keyed mounted creates use 6 sequential database round trips instead of 7 by overlapping the complete bounded read-only opening.",
+  "metrics": [
+    {
+      "name": "named keyed mounted create sequential database round trips",
+      "unit": "RT",
+      "before": 7,
+      "after": 6,
+      "n": 1,
+      "where": "bench",
+      "source": "Official bin/rt all13 scenarios: base20261109T175317-00b4d63d0ce4-9973; candidate20261109T180758-1684fb0aa843-30075. Other12 unchanged; invalid180432 excluded."
+    },
+    {
+      "name": "named keyed mounted create pre-enqueue sequential database round trips",
+      "unit": "RT",
+      "before": 6,
+      "after": 5,
+      "n": 1,
+      "where": "bench",
+      "source": "Same official all13 base/candidate pair; host and guest trees identical."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxCreateOpening.mounts.int.test.ts::exact normalized mounts reuse one real coherent snapshot and fresh template provenance",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxCreateOpening.mounts.int.test.ts src/sandboxCreateOpening.test.ts src/sandboxCreateOpening.keyed.test.ts (migrated local Postgres16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Negative control disabling complete opening dispatch failed fresh template provenance at line67: Expected true, Received false. Candidate passed65 tests including17 new real-DB cases; /tmp/g21-negative-dispatch.log and /tmp/g21-ship-opening-tests.log."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted",
+      "kind": "giga",
+      "command": "bench giga-request volume.deep.keyed_create_named_mounted 1684fb0aa843a9bfb75ed51a31f4302981228d17",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Development main passed this candidate's check in run20261109T182501-872b12. This validates the ID-volume contract/test, not candidate runtime or latency."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted_by_name",
+      "kind": "giga",
+      "command": "bench giga-request volume.deep.keyed_create_named_mounted_by_name 1684fb0aa843a9bfb75ed51a31f4302981228d17",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Development main passed the name-volume fallback contract in run20261109T181908-191cff. This validates the test, not the candidate runtime."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1684fb0aa843a9bfb75ed51a31f4302981228d17",
+      "result": "pass",
+      "detail": "Official full13 counts: named keyed mounted7 to6 and pre-enqueue6 to5; other12 scenarios unchanged. Host and guest trees identical. Opening65 and focused144 integration checks plus typecheck pass; independent source review found no blocker.",
+      "source": "bin/rt base20261109T175317-00b4d63d0ce4-9973 candidate20261109T180758-1684fb0aa843-30075; /tmp/g21-ship-* logs; review ses_pi63d78ee9dd1af6cd1474743f."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "1684fb0aa843a9bfb75ed51a31f4302981228d17",
+      "result": "pass",
+      "detail": "Candidate giga scripts executed against Development MAIN, not candidate runtime. Both ID eligible-shape and name fallback named keyed mounted create/replay contracts passed. No candidate live effect claimed.",
+      "source": "bench giga-status: ID run20261109T182501-872b12 PASS; name run20261109T181908-191cff PASS; scripts from1684fb0aa843, operator Dev runner."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live Development runtime and release-lane evaluation",
+      "why": "The operator runner executes this commit's tests against Development main. Official counts evaluate candidate behavior; its release lane still must exercise candidate runtime before production promotion."
+    },
+    {
+      "what": "Production workload-wide latency and bounded opening hit rate",
+      "why": "Isolated requests do not establish admission rates under the1/s per-org speculative budget,32KiB body bound and250ms reuse deadline. Ineligible requests retain the original handler path."
+    }
+  ],
+  "rollback": "Revert this PR; named keyed mounted creates return to the prior handler read opening. No schema, data migration, host or guest changes."
+}
