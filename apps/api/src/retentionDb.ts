@@ -1,5 +1,6 @@
-// The audit retention's own client: the reconciler's per-org audit retention
-// (auditRetention.ts, reconciler.ts) runs here, never on the request pool.
+// The background maintenance client: the reconciler's per-org audit retention
+// (auditRetention.ts, reconciler.ts) and the org growth snapshot read (vol/service.ts
+// readGrowthSnap) run here, never on the request pool.
 //
 // postgres.js puts a new statement on a BUSY connection once every connection
 // in the pool is in use, so a slow statement on the request pool holds up the

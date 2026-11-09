@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
 import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
@@ -917,7 +918,12 @@ function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
   const running = growthReads.get(orgId);
   if (running) return running;
   const read = growthChain.then(async () => {
-    const [r] = await db.execute(sql`
+    // On the background client (retentionDb.ts: one connection, never hedged), not the request pool: for an
+    // org with many volumes this sums every volume's uploads, 5-6 s of IO/DataFileRead, and on a request
+    // connection the statements queued behind it waited for the 5 s hedge (prod 2026-11-09 10:31, 10:35,
+    // 10:47: 16 GET /v1/sandboxes/:id at ~5.04 s, the read 'active, IO/DataFileRead, 6.4 s into' each time).
+    // Never awaited by a request (orgStoredBound), so a wait behind the hourly audit scan costs nothing.
+    const [r] = await retentionDb().execute(sql`
       WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
       SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS swept,
              COALESCE((SELECT json_object_agg(g.id, g.u) FROM (
