@@ -90,7 +90,7 @@ import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } 
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -3478,7 +3478,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       || (Array.isArray(raw.volumes) ? raw.volumes.length > 0 : raw.volumes != null && Object.keys(raw.volumes).length > 0);
     let mountSpecs: MountSpec[] = [];
     if (wantsVolumes) {
-      if (!volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
+      if (!volumesAvailable()) return err(c, 503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
+      if (!orgVolumesEnabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
       if (raw.volume_ids.length > 0) return err(c, 400, 'bad_request', 'volume_ids is not supported; use volumes: {"/mount/path": {"volume": "name"}}');
       try { mountSpecs = parseSandboxVolumes(raw.volumes); }
       catch (e: any) {
@@ -6117,7 +6118,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, homeDisk, [tplMin]] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
-      volV1Enabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
+      orgVolumesEnabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
       scratchDiskFor(sbx as any),
       safeWorkDisk(sbx.id),

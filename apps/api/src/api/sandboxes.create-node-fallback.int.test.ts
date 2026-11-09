@@ -22,12 +22,15 @@ import * as commandWake from '../commandWake';
 import * as pipeline from '../db/pipeline';
 import * as createMounts from '../vol/createMounts';
 import * as inflightGate from '../spawnInflightGate';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', VOL = '';
 const FP = 'd'.repeat(64);
 const sha = (c: string) => c.repeat(64).slice(0, 64);
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE] as const;
+const FLAGS = [K.VOL_NODE_SHARE] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -46,8 +49,6 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, 'create-node-fallback.int');
-  await setConfig(K.VOL_V1_ENABLED, true, 'create-node-fallback.int');
   // Node share off: every share "node" request falls back (flag_off).
   await setConfig(K.VOL_NODE_SHARE, false, 'create-node-fallback.int');
   ORG = await makeOrg(pg);

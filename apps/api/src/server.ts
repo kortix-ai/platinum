@@ -3042,9 +3042,6 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
-  // Volumes: per-org gated at runtime; the spec hides the namespace unless the
-  // switch and the v1 implementation are on globally.
-  ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),

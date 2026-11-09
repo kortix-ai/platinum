@@ -14,6 +14,9 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 let forkResult: { id: string } | null = null;
 const actualRootVolume = { ...(await import('./rootVolume')) };
@@ -111,15 +114,13 @@ beforeAll(async () => {
                             vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);
-  await setConfig(K.VOLUMES_ENABLED, true, 'int-test');
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true } }, 'int-test');
 });
 
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   try {
     await resetConfig(K.ORG_OVERRIDES, 'int-test');
-    await resetConfig(K.VOLUMES_ENABLED, 'int-test');
     const sbx = (await pg`SELECT id FROM sandboxes WHERE org_id = ${ORG}`).map((r: any) => r.id);
     for (const v of vols) {
       await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;

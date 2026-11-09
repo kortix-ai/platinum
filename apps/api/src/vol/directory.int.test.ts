@@ -7,6 +7,9 @@ process.env.PT_REGION = 'us-east';
 process.env.PT_REGIONAL_API = '1';
 
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 // Imported after PT_REGION is set: static imports are hoisted above it, and
 // the region is read once at module load (cpRegion.ts).
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
@@ -23,7 +26,7 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 // 200, not 409) or GONE (the reconcile saw a live volume and kept the row).
 const RUN = Array.from({ length: 25 }, () => CROCKFORD[Math.floor(Math.random() * 32)]).join('');
 const ACTOR = 'directory-int-test';
-const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.ORG_OVERRIDES, K.REGIONS] as const;
+const CFG_KEYS = [K.ORG_OVERRIDES, K.REGIONS] as const;
 let snapshot: any[] = [];
 let ORG = '';
 let TPL = '';
@@ -45,8 +48,6 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   await makeCreditAccount(pg, ORG, 100_000_000);
   TPL = await makeTemplate(pg);
-  await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-  await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
   await setConfig(K.ORG_OVERRIDES, { [ORG]: { regions: ['us-east'] } }, ACTOR);
   await setConfig(K.REGIONS, {
     'eu-west': { label: 'EU', datacenters: ['eu-west'], api_origin: `http://127.0.0.1:${eu.port}` },
