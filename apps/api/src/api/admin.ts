@@ -93,6 +93,23 @@ const TOP_ORGS_TTL_MS = 5 * 60_000;
 const CAPACITY_PLAN_TTL_MS = 60_000;
 const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
+
+/**
+ * Keep this process's top-orgs answer warm. Its cold read is ~5 s on prod
+ * (2026-11-09: the archived count walks ~69k index entries, each a heap visit
+ * on a hot table), so the first viewer after a deploy or an idle hour waited for
+ * it. Once 90 s after start, then every 50 minutes: inside the stale window, so
+ * every viewer gets an answer at once while cachedAnalytics refreshes behind it.
+ * Same key and read as the route below, so they share one cache entry.
+ */
+export function startAdminWarmers(): void {
+  const warm = () => {
+    void cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(topOrgsQuery()), { staleMs: TOP_ORGS_STALE_MS })
+      .catch((e: any) => console.warn(`[admin] top-orgs warm failed: ${e?.message ?? e}`));
+  };
+  setTimeout(warm, 90_000).unref?.();
+  setInterval(warm, 50 * 60_000).unref?.();
+}
 /** profitability.json: fresh for a minute, served stale up to 15 min while it refreshes. */
 const PROFITABILITY_TTL_MS = 60_000;
 const PROFITABILITY_STALE_MS = 15 * 60_000;

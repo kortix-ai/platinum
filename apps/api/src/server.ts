@@ -58,7 +58,7 @@ import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
-import { adminRoute } from './api/admin';
+import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
@@ -3299,6 +3299,8 @@ startCapacityPlanner(() => regionLeader.isLeader());
 // The admin panel's analytics read hourly rollups this region's leader keeps
 // current every 5 minutes, instead of raw rows per page load (adminRollups.ts).
 startAdminRollups(() => regionLeader.isLeader());
+// Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
+startAdminWarmers();
 // The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
 // streaming host and the ordered pushes, on the region leader. It holds no
 // connection while no volume streams (flags.vol_seq_stream).
