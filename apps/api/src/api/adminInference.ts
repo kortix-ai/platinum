@@ -225,6 +225,7 @@ export async function inferenceMetrics(hours: number) {
     orgs: orgs.map(usd),
     series: [...byBucket.values()],
     // This node only: in-flight now and peak since process start, per upstream.
+    // The route replaces both with a per-request read (inferenceLiveState).
     capacity: { node: hostname(), live: capacitySnapshot(), configured },
     // This node only: circuit breaker per (upstream, model) and recent transitions.
     breakers: { node: hostname(), ...breakerSnapshot() },
@@ -234,12 +235,28 @@ export async function inferenceMetrics(hours: number) {
 }
 
 const INFERENCE_TTL_MS = 10_000;
+/** Past the TTL, the aggregates answer at once while one refresh runs behind them. */
+const INFERENCE_STALE_MS = 10 * 60_000;
+
+/** This node's live capacity and breaker state, read per request (in process, no database). */
+export function inferenceLiveState() {
+  const configured = selfUpstreams().map((b) => ({ upstream: `self:${b.name}`, capacity: Math.floor(Number(b.capacity)), models: Object.keys(b.models) }));
+  return {
+    capacity: { node: hostname(), live: capacitySnapshot(), configured },
+    breakers: { node: hostname(), ...breakerSnapshot() },
+  };
+}
 
 export const adminInferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/inference.json', async (c) => {
     const hours = Math.min(720, Math.max(1, Math.floor(Number(c.req.query('hours')) || 24)));
-    // Short, and never served stale: this page also shows live breaker and
-    // capacity state. It joins overlapping polls into one read (prod 2026-11-07:
-    // 23-57 s each, on the request pool, while the panel was open).
-    return c.json(await cachedAnalytics(`admin:inference:${hours}`, INFERENCE_TTL_MS, () => inferenceMetrics(hours)));
+    // The aggregates come from the hourly rollups, which rebuild every 5 minutes,
+    // so they are served stale while one refresh runs behind them. They joined
+    // overlapping polls already (prod 2026-11-07: 23-57 s each, on the request
+    // pool), but with a 10 s TTL and the panel's 15 s poll every poll recomputed
+    // them: prod 2026-11-09, 2.1 s on a first load. The live breaker and
+    // capacity state is not cached at all: it is read per request below, so it is
+    // fresher than before, when it rode inside the cached value.
+    const metrics = await cachedAnalytics(`admin:inference:${hours}`, INFERENCE_TTL_MS, () => inferenceMetrics(hours), { staleMs: INFERENCE_STALE_MS });
+    return c.json({ ...metrics, ...inferenceLiveState() });
   });

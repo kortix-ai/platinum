@@ -4537,16 +4537,35 @@ const fmtBytes = (n) => {
 //   'warm'   — chunks pre-fetched in cas-chunks/ but no rootfs yet
 //              (~800 ms materialize then sub-second spawn)
 //   'absent' — neither rootfs nor warmed chunks (full S3 fetch on next spawn)
+// One index per topology.json response (keyed by its hosts array), not a scan of
+// every host's presence list for every template on every render. The tab asks
+// three times per template per render (row, classifyTemplate, coverage), and
+// prod 2026-11-09 had 1,413 templates × 7 hosts × up to 1,286 presence entries:
+// ~40M comparisons per render, which the 3 s poll repeated.
+const _presenceIndexes = new WeakMap();
+const presenceIndex = (hosts) => {
+  let index = _presenceIndexes.get(hosts);
+  if (!index) {
+    index = hosts.map(h => {
+      const entries = h?.metadata?.templatePresence?.templates ?? [];
+      const warmed = h?.metadata?.warmedTemplates;
+      return {
+        rootfs: new Set(entries.filter(e => e?.hasRootfs).map(e => e.name)),
+        warm: new Set(Array.isArray(warmed) ? warmed : []),
+      };
+    });
+    _presenceIndexes.set(hosts, index);
+  }
+  return index;
+};
 const templatePresenceByHost = (template, hosts) => {
   const rootfsPath = template.rootfsPath || '';
   const m = rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
   const dirName = m ? m[1] : null;
-  return hosts.map(h => {
+  return presenceIndex(hosts).map(p => {
     if (!dirName) return 'absent';
-    const entries = h?.metadata?.templatePresence?.templates ?? [];
-    if (entries.some(e => e.name === dirName && e.hasRootfs)) return 'rootfs';
-    const warmed = h?.metadata?.warmedTemplates ?? [];
-    if (Array.isArray(warmed) && warmed.includes(template.id)) return 'warm';
+    if (p.rootfs.has(dirName)) return 'rootfs';
+    if (p.warm.has(template.id)) return 'warm';
     return 'absent';
   });
 };
@@ -4666,7 +4685,10 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
 };
 
 const TopologyView = ({ token, onCreate, navigate }) => {
-  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 3000);
+  // 30 s, the server's cache TTL for the template counts (TOPOLOGY_TEMPLATES_TTL_MS).
+  // It was 3 s: prod 2026-11-09, one open tab fetched 260 kB (1.85 MB of JSON)
+  // 20 times a minute while template presence changes on a scale of minutes.
+  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 30000);
   const [toast, setToast] = useState(null);
   const [filter, setFilter] = useState('active'); // active | all | needs-attention
   useEffect(() => {
