@@ -340,23 +340,35 @@ const RETENTION_FAILURES_NAMED = 3;
 /**
  * The live volumes a retention pass must read: never read, due by their mark
  * (retainVolume), or holding a commit newer than their last read. The window
- * covers a commit whose transaction was still open when that read ran.
+ * covers a commit whose transaction was still open when that read ran. A
+ * volume's init commit is not news: its age is in the mark like any other's.
  */
-async function retentionDueVolumes(now: number, all: boolean): Promise<Array<{ id: string }>> {
-  const every = () => sweepDb().select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
+async function retentionDueVolumes(now: number, all: boolean, only?: string): Promise<Array<{ id: string }>> {
+  const every = () => sweepDb().select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), only ? eq(volumes.id, only) : undefined));
   if (all) return every();
   try {
     return await sweepDb().execute(sql`
     SELECT v.id FROM volumes v LEFT JOIN volume_retention_marks m ON m.volume_id = v.id
-     WHERE v.driver = 'vold' AND v.deleted_at IS NULL
+     WHERE v.driver = 'vold' AND v.deleted_at IS NULL ${only ? sql`AND v.id = ${only}` : sql``}
        AND (m.volume_id IS NULL OR m.next_at <= ${new Date(now).toISOString()}::timestamptz
-         OR EXISTS (SELECT 1 FROM volume_commits c WHERE c.volume_id = v.id AND c.created_at > m.visited_at - interval '10 minutes'))
+         OR EXISTS (SELECT 1 FROM volume_commits c WHERE c.volume_id = v.id AND c.kind <> 'init' AND c.created_at > m.visited_at - interval '10 minutes'))
     `) as unknown as Array<{ id: string }>;
   } catch (e: any) {
     // Not knowing what is due must not stop retention: read them all.
     console.warn(`[vol] retention: due volumes unreadable, reading every volume: ${e?.message ?? e}`);
     return every();
   }
+}
+
+/**
+ * One volume's turn of the hourly pass, for an operator or a test on a live
+ * control plane: read only if the pass would. `volumes` is 1 when it was read.
+ */
+export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Promise<{ volumes: number; expired: number }> {
+  const due = await retentionDueVolumes(now, false, volumeId);
+  if (!due.length) return { volumes: 0, expired: 0 };
+  const expired = await retainVolume(volumeId, now, { keepLast: cfgNumber(K.VOL_RETENTION_COMMITS) || 50, days: cfgNumber(K.VOL_RETENTION_DAYS) || 7 });
+  return { volumes: 1, expired };
 }
 
 /**

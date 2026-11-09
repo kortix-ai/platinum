@@ -2430,7 +2430,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
-  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?}
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?, retain_volume?}
   // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
   // then the block sweep (daily) for one org, or every org under the sweep
   // lease. A big org's sweep takes minutes, so this answers 202 with a run id
@@ -2441,14 +2441,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // trash cycle); the sweep still keeps anything an active intent or the live
   // set holds, so it can only reclaim what is unreachable. One org at now_ms
   // records no progress, bill or reach (gc.ts sweepOrgHoldingLease).
+  // retain_volume runs that one volume's turn of the hourly pass and nothing
+  // else: read only if the pass would, answered at once as {retention:
+  // {volumes: 0|1, expired}}, no sweep and no lease.
   .post('/vol/gc/run', async (c) => {
     const body = z.object({
       org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
       dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(), wait: z.boolean().default(false),
+      retain_volume: z.string().min(1).max(128).optional(),
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait } = body.data;
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait, retain_volume: retainOne } = body.data;
     const gc = await import('../vol/gc');
+    if (retainOne) return c.json({ retention: await gc.retainVolumeIfDue(retainOne, nowMs) });
     // One org: under the sweep lease, never beside the real run (gc.ts acquireOrgSweep).
     const run = await gc.startAdminGc({ org: orgId, retention, dryRun, now: nowMs });
     if (!run) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
