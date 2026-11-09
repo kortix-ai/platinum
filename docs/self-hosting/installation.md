@@ -39,11 +39,22 @@ It installs Docker if it is missing, checks out the repository in `/opt/platinum
 | `--dir` | Where the repository goes. Default `/opt/platinum`. |
 | `--yes` | Install Docker and packages without asking. |
 
-The password and API key are printed once and kept in `infra/compose/admin.env` (mode 600). Run the command again at any time: it keeps every secret, the account and a working key, prints no kept secret again, and mints a fresh host command. Pass a newer `--version` to upgrade.
+The password and API key are printed once and kept in `infra/compose/admin.env` (mode 600). The URLs and the host command are also saved to `/opt/platinum-install-summary.txt`, readable only by root (next to `--dir`). Run the command again at any time: it keeps every secret, the account and a working key, prints no kept secret again, and mints a fresh host command. With `--build`, a re-run with no source change skips the image build. Pass a newer `--version` to upgrade.
 
-Once the host you enroll is ready, create a sandbox with no template: `pt sandbox create`, or `create({})` in an SDK. That first create builds the default template from `PT_DEFAULT_IMAGE` (`alpine:3.20` on Compose), which takes a few minutes; every later create in the organization starts from it. To give every organization one shared default instead, see [Building templates](building-templates.md).
+Once the host you enroll is ready, create a sandbox with no template: `pt sandbox create`, or `create({})` in an SDK. That first create builds the default template from `PT_DEFAULT_IMAGE` (`python:3.12-slim` on Compose), which takes a few minutes; every later create in the organization starts from it. To give every organization one shared default instead, see [Building templates](building-templates.md).
 
 The account is the first one on the control plane. It becomes platform admin once its address is verified by email, which needs [email sending](configuration.md#send-email).
+
+### Before you enroll a host
+
+Do these first when the control plane and your hosts are not on a private network:
+
+1. Firewall Postgres (`:5432`) and the object store (`:9000`) with the `DOCKER-USER` rules in [Firewall the shared ports](#firewall-the-shared-ports).
+2. Set the control plane's address as each host's trusted edge peer in `infra/compose/.env`, then `docker compose up -d`. The installer writes this into every host it enrolls. See [Gate each host's edge proxy](hardening.md#gate-each-hosts-edge-proxy).
+
+```bash
+EDGE_TRUSTED_PEERS=<control-plane-ip>
+```
 
 The sections below are the same steps by hand.
 
@@ -156,7 +167,7 @@ curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compo
   | bash -s -- --build --version edge --domain api.example.com --email you@example.com
 ```
 
-`--version` then picks the commit to check out and build. A re-run remembers `--build`: with no `--version` it rebuilds the checkout in `/opt/platinum` as it is, local changes included, and with one it checks out that version and builds it.
+`--version` then picks the commit to check out and build. A re-run remembers `--build`: with no `--version` it rebuilds the checkout in `/opt/platinum` as it is, local changes included, and skips the build when nothing changed since the last one. With `--version` it checks out that version and builds it.
 
 By hand:
 

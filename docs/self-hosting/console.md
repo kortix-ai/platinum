@@ -22,13 +22,15 @@ Compose sets `PT_PUBLIC_APP_ORIGIN` to `https://app.example.com`, so sign-in, in
 
 ## Create the first account
 
-Open `https://app.example.com/dashboard` and sign up with an address listed in `PT_ADMIN_EMAILS`. `setup.sh --email` put yours there.
+The one-command install already created your account: sign in at `https://app.example.com/dashboard` with the email you passed and the password it printed. They are also in `infra/compose/admin.env`.
+
+Installed by hand with `setup.sh`? Open `https://app.example.com/dashboard` and sign up with an address listed in `PT_ADMIN_EMAILS`. `setup.sh --email` put yours there.
 
 A listed address can always sign up, even in `invite-only` mode. It becomes a platform admin once the address is verified: through the emailed link, or by signing in with Google.
 
 ### Without an email provider
 
-With no email provider and no Google sign-in, no verification link arrives. Sign up in the console first, then confirm the address from the control plane with the password you just chose:
+With no email provider and no Google sign-in, no verification link arrives. Confirm the address from the control plane with the account's password. That is the password in `infra/compose/admin.env` after a one-command install; after a `setup.sh` install, sign up in the console first and use the password you chose:
 
 ```bash
 # on the control plane, in platinum/infra/compose

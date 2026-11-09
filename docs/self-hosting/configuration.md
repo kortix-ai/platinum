@@ -48,7 +48,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `COMPOSE_PROFILES` | `s3` | Optional services: `s3` (bundled store), `console` |
 | `PT_POSTGRES_PORT` | `5432` | Host port Postgres is published on |
 | `PT_HTTP_PORT`, `PT_HTTPS_PORT` | `80`, `443` | Host ports Caddy publishes |
-| `PT_DEFAULT_IMAGE` | `alpine:3.20` | Image a create with no template builds, until `pt-base` exists |
+| `PT_DEFAULT_IMAGE` | `python:3.12-slim` | Image a create with no template builds, until `pt-base` exists |
 
 ## Keep the secrets
 

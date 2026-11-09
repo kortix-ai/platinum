@@ -20,7 +20,7 @@ Platinum runs untrusted and AI-generated code in isolated sandboxes. This page t
 image → template → sandbox → snapshot → fork
 ```
 
-If you name no template, Platinum uses the built-in `pt-base`. See [Templates](templates.md) and [Snapshots](snapshots.md).
+If you name no template, Platinum uses the built-in `pt-base`. On a self-hosted install, the first such create builds it, which takes a few minutes. See [Templates](templates.md) and [Snapshots](snapshots.md).
 
 ## Get an API key
 
@@ -110,7 +110,7 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
 
 ## Stop and resume
 
-Stop keeps memory and processes. Start restores them where they left off. See [Sandboxes](sandboxes.md) for the full lifecycle.
+Stop keeps memory and processes where it can, and start restores them where they left off. When memory could not be saved, start boots the kept disk: files survive and processes do not. See [What a stop saved](sandboxes.md#what-a-stop-saved) for how to tell which happened.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
