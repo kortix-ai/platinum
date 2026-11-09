@@ -50,6 +50,10 @@ export default function Layout({ children }: { children: ReactNode }) {
           // Default lives in the sidebar footer; we surface our own top-right.
           themeSwitch={{ enabled: false }}
         >
+          <aside className="px-6 py-3 text-xs text-fd-muted-foreground" aria-label="Automation guidance">
+            Automated clients: identify your software in User-Agent. Public operator contacts are optional and must be authorized for disclosure;
+            never disclose or look up private account details. <a href="/automation.md" className="underline">Automation guidance</a>.
+          </aside>
           {children}
         </DocsLayout>
         <div className="pt-theme-corner">

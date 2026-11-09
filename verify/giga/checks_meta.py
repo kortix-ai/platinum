@@ -156,6 +156,34 @@ def root_manifest(ctx):
         raise Fail("routes GET / advertises, called with no key: " + "; ".join(bad))
 
 
+@check("meta.automation_policy", "meta", kind="correctness", cost="light")
+def automation_policy(ctx):
+    """Public guidance is discoverable without identifying a private user. Full UA observations
+    are accepted without a credential and never reflected back. Database persistence is proved
+    separately by the PostgreSQL integration suite, not by a 204 acknowledgement."""
+    marker = f"platinum-qa/{uuid.uuid4().hex}"
+    for path, expected in (("/", (200,)), ("/v1/sandboxes", (401, 403))):
+        code, headers, body = _http(ctx, "GET", path, key=False,
+                                   headers={"User-Agent": marker})
+        if code not in expected:
+            raise Fail(f"contact-free GET {path} -> {code}, wanted {expected}")
+        if "/automation.md" not in headers.get("x-automation-policy", ""):
+            raise Fail(f"GET {path} does not advertise the automation policy")
+        if marker.encode() in body:
+            raise Fail(f"GET {path} reflects the caller's raw User-Agent")
+    code, headers, body = _http(ctx, "GET", "/automation.md", key=False)
+    if code != 200 or headers.get("content-type", "").split(";")[0] not in (
+            "text/markdown", "text/plain"):
+        raise Fail(f"GET /automation.md -> {code}, not a public readable policy")
+    _no_secret(body, "GET /automation.md")
+    ua = f"{marker} (contact: operator@example.com; {'x' * 4096})"
+    code, _, body = _http(ctx, "POST", "/telemetry/user-agent", key=False,
+                          data=b"", headers={"User-Agent": ua})
+    if code != 204 or body:
+        raise Fail(f"raw User-Agent observation -> HTTP {code}, body bytes {len(body)}; wanted empty 204")
+    ctx.metric("accepted_user_agent_bytes", len(ua.encode()))
+
+
 @check("meta.health_liveness", "meta")
 def health_liveness(ctx):
     """GET /health (no key; it gates every deploy rollout): 200 {"status":"ok","ts":<now>}. A 500
