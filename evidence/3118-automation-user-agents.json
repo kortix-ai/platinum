@@ -32,6 +32,16 @@
       "source": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-perf.ts; 7 trials of 1000000 observations after 10000 warmups each; 7 total flush batches for 7070000 observations, no writer call during observe; Bun 1.4.2 macOS arm64"
     },
     {
+      "name": "Next-owned API User-Agent observations captured",
+      "unit": "fraction",
+      "before": 0,
+      "after": 1,
+      "n_before": 4,
+      "n_after": 2,
+      "where": "local",
+      "source": "Actual pre-fix production bundle: 4 requests to /api/chat and /api/search yielded 0 raw values. Corrected production bundle: 2 requests yielded 2 exact values. SELECT count(*) FROM user_agents WHERE raw_user_agent LIKE 'LocalSearch/platinum-qa-%' OR raw_user_agent LIKE 'LocalChat/platinum-qa-%': 0 before, 2 after."
+    },
+    {
       "name": "observation response while the real database table is exclusively locked",
       "unit": "ms",
       "after": 0.990042,
@@ -44,10 +54,18 @@
     {
       "id": "verify/giga/checks_meta.py::meta.automation_policy",
       "kind": "giga",
-      "command": "Import core.Ctx/core.Target and checks_meta.automation_policy; call against https://api-dev.platinum.dev before change and http://127.0.0.1:3333 after change, with no credentials",
+      "command": "PYTHONPATH=verify/giga python3 -c 'import core,checks_meta; c=core.Ctx(core.Target(name=\"local\",api=\"http://127.0.0.1:3333\",key=\"\"),\"automation-policy-final\"); checks_meta.automation_policy(c); print(c.calls,c.metrics)'",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Development GET / returned 200 but no X-Automation-Policy; check failed with GET / does not advertise the automation policy. Actual changed API passed root 200, unauthenticated sandboxes 401, policy 200 and long-UA submission 204."
+    },
+    {
+      "id": "production-built-web-owned-api-raw-user-agent",
+      "kind": "e2e",
+      "command": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-smoke.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The pre-fix production bundle answered /api/search 405 and /api/chat 200 but retained neither User-Agent. The smoke failed with web-owned-search-api: missing raw database value. The corrected bundle passed all 10 scenarios, with both exact owned-API values in PostgreSQL."
     },
     {
       "id": "apps/api/src/userAgents.int.test.ts",
@@ -65,6 +83,13 @@
     }
   ],
   "eval": [
+    {
+      "kind": "giga",
+      "commit": "899934d7ff52c508994b09d13ba2f9b01e4a900a",
+      "result": "pass",
+      "detail": "Corrected production-built web plus actual API and isolated PostgreSQL passed 10 ingress scenarios and the real database-lock scenario. Both Next-owned API raw headers now persist, while rewritten API requests still count once. The future-dated new migration timestamp was corrected without changing SQL; the existing journal ordering suite passed 14 tests. Web 263 tests, typecheck, production build and real DB collector integration passed again.",
+      "source": "Local full-stack smoke run platinum-qa-78de3931-6166-4aa3-bf12-771783e35269; databaseRows=9; real locked-table response 1.139584 ms; owned API value readback 0 before and 2 after"
+    },
     {
       "kind": "giga",
       "commit": "c9b101e58a9ebbdd6d01500060ed7b8cb7df268a",
