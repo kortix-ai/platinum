@@ -261,22 +261,37 @@ export async function rebuildInference(ex: Exec, fromMs: number, toMs: number): 
 export async function rebuildOpDay(ex: Exec, day: string, generalPool: string): Promise<number> {
   return inTx(ex, async (tx) => {
     await tx.execute(sql`DELETE FROM admin_op_latency_daily WHERE day = ${day}`);
+    // The dedicated set is built from the day's own sandboxes, not the whole
+    // table. `SELECT id FROM sandboxes WHERE pool <> general` was 112,974 rows
+    // on prod 2026-11-09 (39% of the table, VULCAN's fast pool), a sequential
+    // scan reading 51k pages (~400 MB) from disk, 4.0 s, on every rebuild of
+    // today (every 15 min). Restricted to the day's ~9k distinct sandboxes it
+    // is primary-key lookups; still hashed once, not joined per command (the
+    // per-row join is what made the 30-day live read 7x slower). Same output:
+    // identical md5 for 2026-11-08 on prod, 16.8k pages read instead of ~68k.
     const r = await tx.execute(sql`
-      WITH ded_sbx AS MATERIALIZED (SELECT id FROM sandboxes WHERE pool <> ${generalPool}),
-           ded_host AS MATERIALIZED (SELECT id FROM hosts WHERE pool <> ${generalPool}),
-      c AS (
-        SELECT hc.op, hc.status,
+      WITH day_cmds AS MATERIALIZED (
+        SELECT hc.op, hc.status, hc.sandbox_id, hc.host_id,
                extract(epoch FROM hc.finished_at - hc.created_at) * 1000 AS total_ms,
                extract(epoch FROM hc.picked_at   - hc.created_at) * 1000 AS queue_ms,
-               extract(epoch FROM hc.finished_at - hc.picked_at)  * 1000 AS run_ms,
-               (ds.id IS NOT NULL OR dh.id IS NOT NULL) AS dedicated
+               extract(epoch FROM hc.finished_at - hc.picked_at)  * 1000 AS run_ms
           FROM host_commands hc
-          LEFT JOIN ded_sbx ds ON ds.id = hc.sandbox_id
-          LEFT JOIN ded_host dh ON dh.id = hc.host_id
          WHERE hc.created_at >= (${day}::date)::timestamp AT TIME ZONE 'UTC'
            AND hc.created_at <  (${day}::date + 1)::timestamp AT TIME ZONE 'UTC'
            AND hc.status IN ('done', 'failed')
            AND hc.finished_at IS NOT NULL
+      ),
+      ded_sbx AS MATERIALIZED (
+        SELECT id FROM sandboxes
+         WHERE pool <> ${generalPool} AND id IN (SELECT sandbox_id FROM day_cmds)
+      ),
+      ded_host AS MATERIALIZED (SELECT id FROM hosts WHERE pool <> ${generalPool}),
+      c AS (
+        SELECT d.op, d.status, d.total_ms, d.queue_ms, d.run_ms,
+               (ds.id IS NOT NULL OR dh.id IS NOT NULL) AS dedicated
+          FROM day_cmds d
+          LEFT JOIN ded_sbx ds ON ds.id = d.sandbox_id
+          LEFT JOIN ded_host dh ON dh.id = d.host_id
       )
       INSERT INTO admin_op_latency_daily (day, op, n, failed, excluded, avg_ms, p99_ms, queue_avg_ms, queue_p99_ms, run_avg_ms, run_p99_ms)
       SELECT ${day}, op,
