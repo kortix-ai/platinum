@@ -407,6 +407,30 @@ class PrDynamicTests(unittest.TestCase):
         self.assertEqual(pr_report.pr_dynamic_from(md, PR["head"]["sha"])["checks"]["lifecycle.create_named_unkeyed"]["status"], "pass")
         self.assertIsNone(pr_report.pr_dynamic_from(md, "f" * 40))   # another head: nothing carried over
 
+    def test_a_check_with_only_metrics_or_only_wall_time_still_draws_its_panel(self):
+        # 2026-11-09 bench results: root_disk_restart recorded root_restart_s, automation_policy
+        # accepted_user_agent_bytes, resident_mounted_start_cycles nothing but its wall time.
+        for row, title, bar in (
+            ({"status": "pass", "timings": {}, "metrics": {"root_restart_s": 1.38, "keyed_sandbox": "sbx_x"}},
+             "1 pass, 0 not passing (median ms; a metric in its own unit, named on its bar)", "bar [1.38]"),
+            ({"status": "pass", "timings": {}, "metrics": {}, "wall_ms": 3372},
+             "1 pass, 0 not passing (median ms)", "bar [3372]"),
+        ):
+            d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 155/155", "at": "t",
+                 "checks": {"volume.deep.root_disk_restart_keeps_files_with_no_hold": row}}
+            md = self.render(("success", "✅ PASS · light 155/155"), d)
+            self.assertIn(f'title "Dynamic tests on the lane, this PR: {title}"', md)
+            self.assertIn(bar, md)
+
+    def test_one_check_shows_all_its_timings(self):
+        t = {"keyed_create": [970.6, 946.7], "repeat_env_create_first": [970.6],
+             "repeat_env_create_second": [946.7], "repeat_env_start": [320.9]}
+        d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 155/155", "at": "t",
+             "checks": {"lifecycle.large_env_repeat_values": {"status": "pass", "timings": t, "metrics": {}}}}
+        md = self.render(("success", "✅ PASS · light 155/155"), d)
+        self.assertIn("repeat_env_start", md)
+        self.assertIn("bar [970.6, 970.6, 946.7, 320.9]", md)
+
     def test_a_feature_merged_before_pr_runs_is_not_outstanding(self):
         merged = dict(PR, merged_at="2026-11-08T11:00:00Z")
         md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g")
