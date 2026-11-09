@@ -46,6 +46,14 @@ function transactionalEnqueues(src: string): number[] {
   return out;
 }
 
+// A growing handler must not borrow a wake from the next route, even when
+// its own transaction/retry cleanup needs a longer source window.
+function wakeWindow(src: string, at: number): string {
+  const tail = src.slice(at, at + 15000);
+  const nextRoute = tail.search(/\n  \.(?:get|post|put|patch|delete)\(/);
+  return nextRoute < 0 ? tail : tail.slice(0, nextRoute);
+}
+
 describe('post-commit wake coverage', () => {
   test('every transactional enqueue has a wakeHost() after it', () => {
     const missing: string[] = [];
@@ -65,9 +73,12 @@ describe('post-commit wake coverage', () => {
         // both directions — too small and it cries wolf, too large and it stops
         // distinguishing this handler from the next one.
         //
-        // RAISED from 12,000 (#2591): the create path's wake had sat ~65 chars inside
-        // it, and the spawn transaction's retry predicate grew by one line.
-        const window = src.slice(at, at + 13000);
+        // RAISED from 12,000 (#2591), then 13,000: insert-time identity's
+        // name-index race now resolves the authoritative actor-scoped replay
+        // after rollback. The real-DB plain-identity suite also proves the wake
+        // observes the committed row, anchor and command. Cap at the next route
+        // as well, so the larger window cannot borrow another handler's wake.
+        const window = wakeWindow(src, at);
         if (!window.includes('wakeHost(')) {
           missing.push(`${rel} @${src.slice(0, at).split('\n').length}`);
         }
@@ -97,6 +108,14 @@ describe('post-commit wake coverage', () => {
     expect(beforeWake).toContain('await db.execute(sql`');
     expect(beforeWake).not.toContain('tx.execute');
   });
+});
+
+test('the wake window cannot borrow a wake from the next route', () => {
+  const enqueue = 'const enqueueWrite = enqueueBoot(args, tx);';
+  const unrelated = `${enqueue}\n  .post('/other', async () => { wakeHost(host); });`;
+  expect(wakeWindow(unrelated, 0)).not.toContain('wakeHost(');
+  expect(wakeWindow(`${enqueue}\n${' '.repeat(13500)}wakeHost(host);`, 0)).toContain('wakeHost(');
+  expect(wakeWindow(`${enqueue}\n${' '.repeat(15000)}wakeHost(host);`, 0)).not.toContain('wakeHost(');
 });
 
 // This return-form terminal helper must not silently drop out of coverage.

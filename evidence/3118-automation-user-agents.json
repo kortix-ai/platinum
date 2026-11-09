@@ -75,6 +75,13 @@
       "fails_without_change": false
     },
     {
+      "id": "fresh-and-renumbered-user-agent-migration",
+      "kind": "integration",
+      "command": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-migration-smoke.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
       "id": "fresh-claude-authorized-and-no-contact",
       "kind": "e2e",
       "command": "psql --host=127.0.0.1 --port=55477 --username=platinum --dbname=platinum_automation --no-psqlrc -c \"select raw_user_agent, observation_count from user_agents where raw_user_agent like '%platinum-qa-claude-b-20261109@example.com%' or raw_user_agent like '%ClaudePrivacySmoke-20261109%';\"",

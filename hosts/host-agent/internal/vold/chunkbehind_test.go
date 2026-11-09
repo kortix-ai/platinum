@@ -738,6 +738,65 @@ func TestBehindTryKeepsTheGCMargin(t *testing.T) {
 	}
 }
 
+// pageSeenObjects closes seen when the first index page reaches the store.
+type pageSeenObjects struct {
+	*memObjects
+	seen chan struct{}
+	once sync.Once
+}
+
+func (o *pageSeenObjects) PutIdx(ctx context.Context, org string, raw []byte) error {
+	o.once.Do(func() { close(o.seen) })
+	return o.memObjects.PutIdx(ctx, org, raw)
+}
+
+// pageGateL2 takes no write before the commit's first index page is stored.
+type pageGateL2 struct {
+	memL2
+	seen <-chan struct{}
+}
+
+func (l *pageGateL2) Put(ctx context.Context, key string, b []byte) error {
+	return l.PutProducer(ctx, key, b)
+}
+
+func (l *pageGateL2) PutProducer(ctx context.Context, key string, b []byte) error {
+	select {
+	case <-l.seen:
+		return l.memL2.PutProducer(ctx, key, b)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// A commit going behind the ack stores its index pages beside its pins, not
+// after them: pins that wait for the first page still make the ack. Awaited
+// in turn, the pins run out their budget and the save goes before the ack.
+func TestBehindIndexPagesUploadBesideThePins(t *testing.T) {
+	ctx := context.Background()
+	r := newBehindRig(t, 8*BlockSize)
+	m := r.m
+	m.st.Policy.InlineMeta = false
+	objs := &pageSeenObjects{memObjects: m.d.cfg.Objects.(*memObjects), seen: make(chan struct{})}
+	m.d.cfg.Objects = objs
+	l2 := &pageGateL2{memL2: memL2{m: map[string][]byte{}}, seen: objs.seen}
+	m.d.cfg.L2, m.d.l2 = l2, newL2Tier(m.d.ctx, l2)
+	data := behindTextBytes(rand.New(rand.NewSource(7)), 2*BlockSize)
+	if err := m.writeAt(ctx, data, BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "fast" || len(r.cp.reqs) != 1 {
+		t.Fatalf("outcome %q, %d submits", res.Outcome, len(r.cp.reqs))
+	}
+	if n := len(r.cp.reqs[0].PendingBlocks); n != 2 {
+		t.Fatalf("%d blocks behind the ack, want both: the pins waited for the pages' turn", n)
+	}
+}
+
 // A mount opened before the operator turned fast ack on follows the flag from
 // the commit whose answer carries it: that commit is stored before its ack,
 // the next goes behind it. The flag turned off again takes the mount back.

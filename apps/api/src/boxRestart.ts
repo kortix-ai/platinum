@@ -60,6 +60,7 @@ import { sandboxes } from './db/schema';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { capabilityLost } from './capabilityLoss';
 import { isRootSandbox } from './vol/rootVolume';
+import { ROOT_PRECONVERT_KEY } from './vol/convert';
 import { hostReportsWedged } from './wedgedSandbox';
 import type { AuthCtx } from './auth';
 
@@ -510,15 +511,19 @@ async function finish(id: string, row: any, r: RestartRecord, step: { do: 'done'
 }
 
 /** The reconciler's pass: every restart still going on, one step each. */
-export async function advanceRestarts(scope: SQL = sql`TRUE`): Promise<void> {
+export async function advanceRestarts(scope: SQL = sql`TRUE`, step: typeof advanceRestart = advanceRestart): Promise<void> {
   const rows = (await db.execute(sql`
-    SELECT s.id FROM ${sandboxes} s
+    SELECT s.id, s.metadata FROM ${sandboxes} s
      WHERE s.metadata->'restart'->>'phase' IN ('stopping', 'starting')
        AND ${scope}
      LIMIT 200
   `)) as any[];
   for (const r of rows) {
-    await advanceRestart(r.id, { skipIfBusy: true }).catch((e) => console.warn(`[restart] ${r.id}: ${e?.message ?? e}`));
+    const stepped = step(r.id, { skipIfBusy: true }).catch((e) => console.warn(`[restart] ${r.id}: ${e?.message ?? e}`));
+    // Its start may hold for a conversion (vol/convert.ts HOLD_MS): the
+    // reconciler's pass must not wait on it. The next pass finds the step
+    // still in flight and leaves it (skipIfBusy).
+    if (!r.metadata?.[ROOT_PRECONVERT_KEY]) await stepped;
   }
 }
 

@@ -1,0 +1,413 @@
+// ADMIN ROLLUPS: the hourly aggregates the admin panel's analytics read instead
+// of raw rows.
+//
+// WHY. Prod 2026-11-08, one call each on the EU control plane:
+//   inference.json      24 h 4.8 s, 7 days timed out, 30 days 503
+//                       (nine scans of up to 911k inference_requests rows)
+//   profitability.json  24 h 55.6 s, 7 and 30 days 503
+//                       (five scans of ~254k raw billing_events rows a day)
+//   metrics.json        7 days 12.7 s, 30 days 14.5 s (all 893k host_commands)
+//   billing.json        24 h 9.7 s (the same raw usage scan)
+// Every one re-read raw rows per page load. A finished hour never changes, so
+// it is aggregated once, here, and a page reads at most 720 small rows a group.
+//
+// WHAT IS KEPT (db/schema.ts, migration 0181):
+//   admin_usage_hourly               usageSeries(…, 'hour') summed per org, event type and size class:
+//                                    the SAME apportioned reader every billing surface uses, so a
+//                                    window's total equals the raw read up to one partial hour at
+//                                    each edge (the panel already labelled these figures approximate).
+//   admin_inference_hourly           inference_requests per hour, org, upstream, model, status and
+//                                    error: counts and sums exact, TTFT/total as histograms.
+//   admin_inference_upstream_hourly  per upstream: the busiest minute, TTFT phase histograms, and the
+//                                    attempts that did not serve.
+//   admin_op_latency_daily           host_commands latency per UTC day and op, exact.
+//
+// PERCENTILES come from log-scale histograms (HIST: 112 buckets, each 2^(1/4) wide from 0.01 ms),
+// so a p50 or p95 is within about ±10% of percentile_cont over the same rows. Sums and counts are
+// exact. Daily op latency is computed with percentile_cont over the closed day: exact.
+//
+// HOW IT STAYS CURRENT. The region leader runs adminRollupTick every 5 minutes (server.ts):
+//   forward   rebuild from 2 hours before the last covered hour up to now (late settlements and
+//             in-flight requests land in hours already written), at most 24 hours a tick, so a
+//             leader that was down catches up without one huge statement;
+//   backward  extend the covered range back toward RETAIN_DAYS a chunk at a time (the first
+//             deploy fills 30 days in the background; nothing reads raw rows meanwhile);
+//   prune     drop rows older than KEEP_DAYS.
+// Each rebuild is DELETE + INSERT of whole buckets in one transaction, so a reader never sees a
+// half-written hour. Progress lives in region_state 'admin.rollups'.
+
+import { sql } from 'drizzle-orm';
+import { usageMicros, usageSeries } from './usageSource';
+
+type Exec = { execute: (q: any) => Promise<any>; transaction?: <T>(fn: (tx: any) => Promise<T>) => Promise<T> };
+const rows = (r: any): any[] => (Array.isArray(r) ? r : (r?.rows ?? []));
+const num = (v: unknown) => Number(v ?? 0) || 0;
+
+export const HOUR_MS = 3_600_000;
+export const DAY_MS = 86_400_000;
+/** How far back the panel offers (its longest window), filled in the background. */
+export const RETAIN_DAYS = 30;
+/** Rows older than this are pruned. */
+export const KEEP_DAYS = 90;
+export const STATE_KEY = 'admin.rollups';
+
+// ── Histograms ────────────────────────────────────────────────────────────────
+
+export const HIST = { buckets: 112, minMs: 0.01, perOctave: 4 } as const;
+
+/** The histogram bucket of a duration in ms; -1 for none. Bucket i covers [0.01·2^(i/4), 0.01·2^((i+1)/4)). */
+export function histIndex(ms: number | null | undefined): number {
+  if (ms == null || !Number.isFinite(ms)) return -1;
+  if (ms <= HIST.minMs) return 0;
+  return Math.min(HIST.buckets - 1, Math.max(0, Math.floor(HIST.perOctave * Math.log2(ms / HIST.minMs))));
+}
+
+export const emptyHist = (): number[] => new Array(HIST.buckets).fill(0);
+
+/**
+ * The p-th quantile (0..1) of a histogram, interpolated geometrically inside the
+ * bucket that holds it; null when empty. Same rank convention as percentile_cont.
+ */
+export function histQuantile(hist: ArrayLike<number>, p: number): number | null {
+  let total = 0;
+  for (let i = 0; i < hist.length; i++) total += hist[i] || 0;
+  if (total <= 0) return null;
+  const rank = p * (total - 1);
+  let seen = 0;
+  for (let i = 0; i < hist.length; i++) {
+    const c = hist[i] || 0;
+    if (c <= 0) continue;
+    if (seen + c > rank) {
+      const lo = HIST.minMs * 2 ** (i / HIST.perOctave);
+      const hi = HIST.minMs * 2 ** ((i + 1) / HIST.perOctave);
+      const frac = c === 1 ? 0.5 : (rank - seen) / (c - 1 || 1);
+      return lo * (hi / lo) ** Math.min(1, Math.max(0, frac));
+    }
+    seen += c;
+  }
+  return HIST.minMs * 2 ** (hist.length / HIST.perOctave);
+}
+
+export function addHist(into: number[], from: ArrayLike<number> | null | undefined): number[] {
+  if (!from) return into;
+  for (let i = 0; i < into.length && i < from.length; i++) into[i] += Number(from[i]) || 0;
+  return into;
+}
+
+// ── Inference: raw rows → hourly rows (pure, unit-tested) ────────────────────
+
+export const PHASE_KEYS = ['middleware', 'parse', 'gate', 'prep', 'upstreamHeaders', 'peek', 'ttft'] as const;
+
+export type InfRaw = {
+  ts: string | Date; org_id: string; upstream: string | null; model: string; status: string;
+  error_class: string | null; http_status: number | null; attempts: number;
+  input_tokens: number; cached_input_tokens: number; output_tokens: number;
+  charge_micros: number; upstream_cost_micros: number;
+  ttft_ms: number | null; total_ms: number | null;
+  phases: Record<string, unknown> | null; trail: unknown;
+};
+export type InfGroup = {
+  bucket: string; org_id: string; upstream: string; model: string; status: string; error_class: string; http_status: number;
+  requests: number; failed_over: number; input_tokens: number; cached_input_tokens: number; output_tokens: number;
+  charge_micros: number; upstream_cost_micros: number; busy_ms: number; ttft_hist: number[]; total_hist: number[];
+};
+export type InfUpstream = {
+  bucket: string; upstream: string; peak_minute_busy_ms: number; phases_n: number; phases_hist: number[];
+  failovers: Record<string, number>;
+};
+
+export const hourOf = (t: string | Date | number): string => {
+  const ms = typeof t === 'number' ? t : new Date(t).getTime();
+  return new Date(Math.floor(ms / HOUR_MS) * HOUR_MS).toISOString();
+};
+
+export function aggregateInference(raw: InfRaw[]): { groups: InfGroup[]; upstreams: InfUpstream[] } {
+  const groups = new Map<string, InfGroup>();
+  const ups = new Map<string, InfUpstream>();
+  const minuteBusy = new Map<string, number>(); // `${bucket}|${upstream}|${minute}` → Σ total_ms
+  const upOf = (bucket: string, upstream: string) => {
+    const k = `${bucket}|${upstream}`;
+    let u = ups.get(k);
+    if (!u) {
+      u = { bucket, upstream, peak_minute_busy_ms: 0, phases_n: 0, phases_hist: new Array(HIST.buckets * PHASE_KEYS.length).fill(0), failovers: {} };
+      ups.set(k, u);
+    }
+    return u;
+  };
+  for (const r of raw) {
+    const tsMs = new Date(r.ts).getTime();
+    const bucket = hourOf(tsMs);
+    const served = r.status === 'served';
+    const key = [bucket, r.org_id, r.upstream ?? '', r.model, r.status, r.error_class ?? '', r.http_status ?? 0].join('\u0000');
+    let g = groups.get(key);
+    if (!g) {
+      g = { bucket, org_id: r.org_id, upstream: r.upstream ?? '', model: r.model, status: r.status, error_class: r.error_class ?? '',
+        http_status: Number(r.http_status ?? 0), requests: 0, failed_over: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+        charge_micros: 0, upstream_cost_micros: 0, busy_ms: 0, ttft_hist: emptyHist(), total_hist: emptyHist() };
+      groups.set(key, g);
+    }
+    g.requests++;
+    if (served && num(r.attempts) > 1) g.failed_over++;
+    g.input_tokens += num(r.input_tokens); g.cached_input_tokens += num(r.cached_input_tokens); g.output_tokens += num(r.output_tokens);
+    g.charge_micros += num(r.charge_micros); g.upstream_cost_micros += num(r.upstream_cost_micros);
+    if (served) {
+      const ti = histIndex(r.ttft_ms); if (ti >= 0) g.ttft_hist[ti]++;
+      const oi = histIndex(r.total_ms); if (oi >= 0) g.total_hist[oi]++;
+      if (r.upstream) {
+        g.busy_ms += num(r.total_ms);
+        const mk = `${bucket}|${r.upstream}|${Math.floor(tsMs / 60_000)}`;
+        minuteBusy.set(mk, (minuteBusy.get(mk) ?? 0) + num(r.total_ms));
+        const u = upOf(bucket, r.upstream);
+        if (r.phases && typeof r.phases === 'object') {
+          u.phases_n++;
+          PHASE_KEYS.forEach((k, j) => {
+            const v = Number((r.phases as any)[k]);
+            const i = Number.isFinite(v) ? histIndex(v) : -1;
+            if (i >= 0) u.phases_hist[j * HIST.buckets + i]++;
+          });
+        }
+      }
+    }
+    // Every attempt that did not serve, on the upstream that took it.
+    if (Array.isArray(r.trail)) {
+      for (const a of r.trail as any[]) {
+        if (!a || a.outcome === 'served' || !a.upstream) continue;
+        const st = a.status == null || a.status === '' ? '' : String(Number(a.status));
+        const fk = `${a.outcome}|${st}`;
+        const u = upOf(bucket, String(a.upstream));
+        u.failovers[fk] = (u.failovers[fk] ?? 0) + 1;
+      }
+    }
+  }
+  for (const [mk, busy] of minuteBusy) {
+    const [bucket, upstream] = mk.split('|');
+    const u = upOf(bucket, upstream);
+    if (busy > u.peak_minute_busy_ms) u.peak_minute_busy_ms = busy;
+  }
+  return { groups: [...groups.values()], upstreams: [...ups.values()] };
+}
+
+// ── Rebuilds: one range of whole hours, DELETE + INSERT in one transaction ───
+
+const ts = (ms: number) => new Date(ms).toISOString();
+const inTx = async <T>(ex: Exec, fn: (tx: Exec) => Promise<T>): Promise<T> =>
+  (ex.transaction ? ex.transaction((tx) => fn(tx)) : fn(ex));
+
+/** Usage per hour for [fromMs, toMs), both on hour boundaries (toMs may be now). */
+export async function rebuildUsage(ex: Exec, fromMs: number, toMs: number): Promise<number> {
+  return inTx(ex, async (tx) => {
+    await tx.execute(sql`DELETE FROM admin_usage_hourly WHERE bucket >= ${ts(fromMs)}::timestamptz AND bucket < ${ts(toMs)}::timestamptz`);
+    const r = await tx.execute(sql`
+      INSERT INTO admin_usage_hourly (bucket, org_id, event_type, size_class, quantity, micros, qty_price)
+      SELECT date_trunc('hour', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+             COALESCE(org_id, ''), COALESCE(event_type, ''), COALESCE(size_class, ''),
+             COALESCE(sum(quantity), 0)::float8, COALESCE(sum(${usageMicros()}), 0)::float8,
+             COALESCE(sum(quantity * unit_price_micros), 0)::float8
+        FROM ${usageSeries(fromMs, toMs, 'hour')} usage_events
+       GROUP BY 1, 2, 3, 4
+      RETURNING 1`);
+    return rows(r).length;
+  });
+}
+
+const intArray = (a: number[]) => sql`${`{${a.join(',')}}`}::int[]`;
+
+/** Inference per hour for [fromMs, toMs). Reads only the columns the rollup needs. */
+export async function rebuildInference(ex: Exec, fromMs: number, toMs: number): Promise<number> {
+  const raw = rows(await ex.execute(sql`
+    SELECT ts, org_id, upstream, model, status, error_class, http_status, attempts,
+           input_tokens, cached_input_tokens, output_tokens, charge_micros, upstream_cost_micros,
+           ttft_ms, total_ms,
+           CASE WHEN status = 'served' THEN phases END AS phases,
+           -- A served request on its first attempt has nothing in its trail to count;
+           -- every other request may (a single failed attempt counts too).
+           CASE WHEN status <> 'served' OR attempts > 1 THEN trail END AS trail
+      FROM inference_requests
+     WHERE ts >= ${ts(fromMs)}::timestamptz AND ts < ${ts(toMs)}::timestamptz`)) as InfRaw[];
+  const { groups, upstreams } = aggregateInference(raw);
+  return inTx(ex, async (tx) => {
+    await tx.execute(sql`DELETE FROM admin_inference_hourly WHERE bucket >= ${ts(fromMs)}::timestamptz AND bucket < ${ts(toMs)}::timestamptz`);
+    await tx.execute(sql`DELETE FROM admin_inference_upstream_hourly WHERE bucket >= ${ts(fromMs)}::timestamptz AND bucket < ${ts(toMs)}::timestamptz`);
+    for (let i = 0; i < groups.length; i += 200) {
+      const part = groups.slice(i, i + 200);
+      await tx.execute(sql`
+        INSERT INTO admin_inference_hourly (bucket, org_id, upstream, model, status, error_class, http_status, requests, failed_over,
+          input_tokens, cached_input_tokens, output_tokens, charge_micros, upstream_cost_micros, busy_ms, ttft_hist, total_hist)
+        VALUES ${sql.join(part.map((g) => sql`(${g.bucket}::timestamptz, ${g.org_id}, ${g.upstream}, ${g.model}, ${g.status}, ${g.error_class},
+          ${g.http_status}, ${g.requests}, ${g.failed_over}, ${g.input_tokens}, ${g.cached_input_tokens}, ${g.output_tokens},
+          ${g.charge_micros}, ${g.upstream_cost_micros}, ${g.busy_ms}, ${intArray(g.ttft_hist)}, ${intArray(g.total_hist)})`), sql`, `)}`);
+    }
+    for (let i = 0; i < upstreams.length; i += 100) {
+      const part = upstreams.slice(i, i + 100);
+      await tx.execute(sql`
+        INSERT INTO admin_inference_upstream_hourly (bucket, upstream, peak_minute_busy_ms, phases_n, phases_hist, failovers)
+        VALUES ${sql.join(part.map((u) => sql`(${u.bucket}::timestamptz, ${u.upstream}, ${u.peak_minute_busy_ms}, ${u.phases_n},
+          ${intArray(u.phases_hist)}, ${JSON.stringify(u.failovers)}::jsonb)`), sql`, `)}`);
+    }
+    return groups.length;
+  });
+}
+
+/** The op latency of one UTC day (YYYY-MM-DD), exact. Same rules as the live read it replaces. */
+export async function rebuildOpDay(ex: Exec, day: string, generalPool: string): Promise<number> {
+  return inTx(ex, async (tx) => {
+    await tx.execute(sql`DELETE FROM admin_op_latency_daily WHERE day = ${day}`);
+    const r = await tx.execute(sql`
+      WITH ded_sbx AS MATERIALIZED (SELECT id FROM sandboxes WHERE pool <> ${generalPool}),
+           ded_host AS MATERIALIZED (SELECT id FROM hosts WHERE pool <> ${generalPool}),
+      c AS (
+        SELECT hc.op, hc.status,
+               extract(epoch FROM hc.finished_at - hc.created_at) * 1000 AS total_ms,
+               extract(epoch FROM hc.picked_at   - hc.created_at) * 1000 AS queue_ms,
+               extract(epoch FROM hc.finished_at - hc.picked_at)  * 1000 AS run_ms,
+               (ds.id IS NOT NULL OR dh.id IS NOT NULL) AS dedicated
+          FROM host_commands hc
+          LEFT JOIN ded_sbx ds ON ds.id = hc.sandbox_id
+          LEFT JOIN ded_host dh ON dh.id = hc.host_id
+         WHERE hc.created_at >= (${day}::date)::timestamp AT TIME ZONE 'UTC'
+           AND hc.created_at <  (${day}::date + 1)::timestamp AT TIME ZONE 'UTC'
+           AND hc.status IN ('done', 'failed')
+           AND hc.finished_at IS NOT NULL
+      )
+      INSERT INTO admin_op_latency_daily (day, op, n, failed, excluded, avg_ms, p99_ms, queue_avg_ms, queue_p99_ms, run_avg_ms, run_p99_ms)
+      SELECT ${day}, op,
+             count(*) FILTER (WHERE status = 'done'   AND NOT dedicated),
+             count(*) FILTER (WHERE status = 'failed' AND NOT dedicated),
+             count(*) FILTER (WHERE dedicated),
+             avg(total_ms) FILTER (WHERE status = 'done' AND NOT dedicated),
+             percentile_cont(0.99) WITHIN GROUP (ORDER BY total_ms) FILTER (WHERE status = 'done' AND NOT dedicated),
+             avg(queue_ms) FILTER (WHERE status = 'done' AND NOT dedicated),
+             percentile_cont(0.99) WITHIN GROUP (ORDER BY queue_ms) FILTER (WHERE status = 'done' AND NOT dedicated),
+             avg(run_ms) FILTER (WHERE status = 'done' AND NOT dedicated),
+             percentile_cont(0.99) WITHIN GROUP (ORDER BY run_ms) FILTER (WHERE status = 'done' AND NOT dedicated)
+        FROM c GROUP BY op
+      RETURNING 1`);
+    return rows(r).length;
+  });
+}
+
+// ── The tick ─────────────────────────────────────────────────────────────────
+
+export type RollupState = {
+  usage?: { from: string; to: string };
+  inference?: { from: string; to: string };
+  /** Closed days already stored exactly (YYYY-MM-DD), newest first, capped. */
+  op_days?: string[];
+  /** When today's op latency row was last rebuilt. */
+  op_today_at?: string;
+  ticked_at?: string;
+};
+
+const FORWARD_REDO_MS = 2 * HOUR_MS;   // late settlements and in-flight requests
+const FORWARD_MAX_MS = DAY_MS;         // one tick's catch-up, at most
+const BACK_CHUNK_MS = { usage: 6 * HOUR_MS, inference: 6 * HOUR_MS } as const;
+/** Background time per kind and tick; the backward fill stops when it is spent. */
+const BUDGET_MS = { inference: 20_000, usage: 30_000, ops: 30_000 } as const;
+const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
+export const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** Advance one range kind: forward to now, then backward toward RETAIN_DAYS while time allows. */
+async function advance(kind: 'usage' | 'inference', st: RollupState, ex: Exec, now: number,
+                       rebuild: (ex: Exec, from: number, to: number) => Promise<number>): Promise<void> {
+  const deadline = Date.now() + BUDGET_MS[kind];
+  const cur = floorHour(now);
+  const cov = st[kind];
+  let from = cov ? new Date(cov.from).getTime() : cur - FORWARD_REDO_MS;
+  let to = cov ? new Date(cov.to).getTime() : cur - FORWARD_REDO_MS;
+  const fwdFrom = Math.max(floorHour(Math.min(to, now)) - FORWARD_REDO_MS, now - RETAIN_DAYS * DAY_MS - HOUR_MS, from);
+  const fwdFromH = floorHour(fwdFrom);
+  const fwdTo = Math.min(fwdFromH + FORWARD_MAX_MS, now);
+  await rebuild(ex, fwdFromH, fwdTo);
+  to = fwdTo; from = Math.min(from, fwdFromH);
+  st[kind] = { from: ts(from), to: ts(to) };
+  const floor = floorHour(now - RETAIN_DAYS * DAY_MS);
+  while (from > floor && Date.now() < deadline) {
+    const f = Math.max(floor, from - BACK_CHUNK_MS[kind]);
+    await rebuild(ex, f, from);
+    from = f;
+    st[kind] = { from: ts(from), to: ts(to) };
+  }
+}
+
+/**
+ * One rollup tick: inference, usage, op days, prune, save state. Never throws.
+ * `ex` defaults to the control pool (background work stays off the request pool).
+ */
+export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { generalPool?: string } = {}): Promise<RollupState | null> {
+  const started = Date.now();
+  let run: Exec;
+  try { run = ex ?? (await import('./db/client')).dbControl; } catch { return null; }
+  let st: RollupState = {};
+  try {
+    const [row] = rows(await run.execute(sql`SELECT value FROM region_state WHERE key = ${STATE_KEY}`));
+    st = (row?.value ?? {}) as RollupState;
+  } catch (e: any) {
+    console.error(`[admin-rollups] state read failed: ${e?.message ?? e}`);
+    return null;
+  }
+  const save = () => run.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${STATE_KEY}, ${JSON.stringify({ ...st, ticked_at: new Date().toISOString() })}::jsonb, 'admin-rollups', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`)
+    .catch((e: any) => console.error(`[admin-rollups] state save failed: ${e?.message ?? e}`));
+  const step = async (name: string, fn: () => Promise<void>) => {
+    try { await fn(); } catch (e: any) { console.error(`[admin-rollups] ${name} failed: ${e?.message ?? e}`); }
+    await save();
+  };
+  await step('inference', () => advance('inference', st, run, now, rebuildInference));
+  await step('usage', () => advance('usage', st, run, now, rebuildUsage));
+  await step('op days', async () => {
+    const deadline = Date.now() + BUDGET_MS.ops;
+    const pool = opts.generalPool ?? (await import('./hostPools')).GENERAL_POOL;
+    // Today every 15 minutes: one day of host_commands is ~5 s of reads on prod
+    // (2026-11-09), and a daily chart does not need fresher. Yesterday every tick
+    // until 02:00 UTC (commands created before midnight finish after it), then it
+    // is frozen. Every older day once.
+    const done = new Set(st.op_days ?? []);
+    if (!st.op_today_at || now - Date.parse(st.op_today_at) >= 15 * 60_000 || utcDay(Date.parse(st.op_today_at)) !== utcDay(now)) {
+      await rebuildOpDay(run, utcDay(now), pool);
+      st.op_today_at = new Date(now).toISOString();
+    }
+    const yesterday = utcDay(now - DAY_MS);
+    if (!done.has(yesterday)) {
+      await rebuildOpDay(run, yesterday, pool);
+      if (now % DAY_MS > 2 * HOUR_MS) done.add(yesterday);
+    }
+    for (let d = 2; d <= RETAIN_DAYS && Date.now() < deadline; d++) {
+      const day = utcDay(now - d * DAY_MS);
+      if (done.has(day)) continue;
+      await rebuildOpDay(run, day, pool);
+      done.add(day);
+    }
+    st.op_days = [...done].sort().reverse().slice(0, KEEP_DAYS);
+  });
+  await step('prune', async () => {
+    const cut = ts(now - KEEP_DAYS * DAY_MS);
+    await run.execute(sql`DELETE FROM admin_usage_hourly WHERE bucket < ${cut}::timestamptz`);
+    await run.execute(sql`DELETE FROM admin_inference_hourly WHERE bucket < ${cut}::timestamptz`);
+    await run.execute(sql`DELETE FROM admin_inference_upstream_hourly WHERE bucket < ${cut}::timestamptz`);
+    await run.execute(sql`DELETE FROM admin_op_latency_daily WHERE day < ${utcDay(now - KEEP_DAYS * DAY_MS)}`);
+  });
+  const ms = Date.now() - started;
+  if (ms > 10_000) console.log(`[admin-rollups] tick ${ms} ms: usage ${st.usage?.from}..${st.usage?.to}, inference ${st.inference?.from}..${st.inference?.to}`);
+  return st;
+}
+
+/** Run the rollups on this region's leader every 5 minutes (first tick after 45 s). */
+export function startAdminRollups(isLeader: () => boolean): void {
+  let running = false;
+  const tick = () => {
+    if (!isLeader() || running) return;
+    running = true;
+    void adminRollupTick().finally(() => { running = false; });
+  };
+  setTimeout(tick, 45_000).unref?.();
+  setInterval(tick, 5 * 60_000).unref?.();
+}
+
+/** What the readers need to know about coverage: from/to of a kind, or null before the first tick. */
+export async function rollupCoverage(ex: Exec, kind: 'usage' | 'inference'): Promise<{ from: number; to: number } | null> {
+  const [row] = rows(await ex.execute(sql`SELECT value FROM region_state WHERE key = ${STATE_KEY}`));
+  const c = (row?.value as RollupState | undefined)?.[kind];
+  return c ? { from: new Date(c.from).getTime(), to: new Date(c.to).getTime() } : null;
+}

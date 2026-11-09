@@ -54,10 +54,21 @@
 // under a running sandbox, one between states, a root disk or exclusive
 // mount, an older host) keeps the volume format 1. The flip is one way: a
 // moved mount writes recipes a format 1 row's sweep would not keep.
+//
+// A root disk cannot move live (its format 2 policy differs in more than the
+// format), so it converts in two parts around a stop its sandbox makes anyway.
+// While it runs, no-flip passes (preconvertRoot) keep a recent commit verified:
+// each reads an immutable commit and converts only the blocks the last verified
+// commit does not name (ConvertReq.Base), so every block of the newest verified
+// commit has been read back from its recipe by one pass of the chain. Then the
+// sandbox's next start holds briefly (convertRootAtStart): the delta from that
+// commit to the stopped head is converted and verified, and the ordinary flip
+// makes the volume format 2 before the start mounts it. Anything slow or
+// failing gives up inside HOLD_MS and the start goes on with format 1.
 
-import { eq, sql } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, lte, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumes } from '../db/schema';
+import { volumeCommits, volumes } from '../db/schema';
 import { enqueueHostCommandUnless } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { myDatacenters } from '../regions';
@@ -70,6 +81,8 @@ import { LIVE_MOUNT_STATES } from './volumeMountState';
 
 export const VOL_CONVERT_OP = 'volume.gateway.convert';
 export const VOL_CONVERT_V = 1;
+/** volConvertV of a host that converts against a base commit (ConvertReq.Base). */
+export const VOL_CONVERT_BASE_V = 3;
 /** Rounds of convert-then-flip a volume written meanwhile gets. */
 export const MAX_ROUNDS = 3;
 
@@ -87,6 +100,13 @@ export type ConvertOpts = {
    * whole blocks they committed before the move. Flips nothing.
    */
   finish?: boolean;
+  /** A pass over a running root disk: converts the newest durable commit and flips nothing. */
+  noFlip?: boolean;
+  /** Convert only what this verified commit does not name (no-flip reruns, the start's delta). */
+  base?: CommitRef;
+  /** The delta of a held start: refused past maxDeltaBlocks, and a head that moved ends it. */
+  atStart?: boolean;
+  maxDeltaBlocks?: number;
 };
 
 export type ConvertRefusal = { error: string; code: string; status: 404 | 409 | 503 };
@@ -190,7 +210,7 @@ export async function liveWriterMoves(volumeId: string): Promise<{ live: number;
  * cordoned, on the volume's object store, reading and writing chunked blocks
  * and advertising volConvertV. The volume's own gateway host first.
  */
-export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint' | 'gatewayHostId'>, only: string | null = null): Promise<string | null> {
+export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint' | 'gatewayHostId'>, only: string | null = null, minConvertV = VOL_CONVERT_V): Promise<string | null> {
   const dcs = myDatacenters();
   const rows = await db.execute(sql`
     SELECT h.id FROM hosts h
@@ -199,7 +219,7 @@ export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFing
        AND h.vol_config_fingerprint IS NOT NULL
        AND ${vol.storageConfigFingerprint ? sql`h.vol_config_fingerprint = ${vol.storageConfigFingerprint}` : sql`true`}
        AND COALESCE((h.metadata->>'volChunkV')::int, 0) >= 1
-       AND COALESCE((h.metadata->>'volConvertV')::int, 0) >= ${VOL_CONVERT_V}
+       AND COALESCE((h.metadata->>'volConvertV')::int, 0) >= ${minConvertV}
        AND ${only ? sql`h.id = ${only}` : sql`true`}
        AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
      ORDER BY (h.id = ${vol.gatewayHostId ?? ''}) DESC, random() LIMIT 1
@@ -268,6 +288,7 @@ async function verifiedConversion(volumeId: string): Promise<string | null> {
     SELECT payload->'commit'->>'commitId' AS commit_id FROM host_commands
      WHERE op = ${VOL_CONVERT_OP} AND status = 'done' AND payload->>'volumeId' = ${volumeId}
        AND COALESCE((payload->>'verifyOnly')::boolean, false) = false AND COALESCE((payload->>'finish')::boolean, false) = false
+       AND COALESCE((payload->>'noFlip')::boolean, false) = false
        AND COALESCE((payload->>'aborted')::boolean, false) = false
        AND result->>'verified' = 'true' AND result->>'imageSha' = payload->'commit'->>'imageSha'
        AND finished_at > now() - interval '6 hours'
@@ -290,16 +311,20 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
     return refuse(409, 'root_disk_not_supported', 'a root disk stays format 1; pass allow_root to convert it anyway');
   }
   if (!cur.head_commit_id) return refuse(409, 'no_head', 'the volume has no head commit');
-  const head = await resolveRef({ ...vol, headCommitId: cur.head_commit_id } as VolumeRecord, 'head');
+  // A no-flip pass converts what is durable: a live writer's head is ahead of
+  // object storage for a moment after every commit.
+  const head = opts.noFlip
+    ? await newestDurableCommit(vol, Number(cur.durable_seq))
+    : await resolveRef({ ...vol, headCommitId: cur.head_commit_id } as VolumeRecord, 'head');
   if (!head) return refuse(409, 'no_head', 'the volume has no head commit');
   if (!head.imageSha || !(Number(head.sizeBytes) > 0)) return refuse(409, 'no_image', 'the head commit has no image');
-  if (!opts.verifyOnly && !opts.finish && (await writers(vol.id)).blocking > 0) {
+  if (!opts.verifyOnly && !opts.finish && !opts.noFlip && (await writers(vol.id)).blocking > 0) {
     return refuse(409, 'volume_mounted', 'a writer the flip cannot move live holds the volume (a sandbox between states, a lost mount of a running sandbox, a root disk or exclusive mount, a host without volume.format) or a node replica; retry once it has stopped');
   }
   // A conversion that finished verified but was never flipped (the control
   // plane restarted between the host's answer and the flip): flip it now, if
   // its commit is still the head, or live writers hold the volume.
-  const verified = !opts.verifyOnly && !opts.finish ? await verifiedConversion(vol.id) : null;
+  const verified = !opts.verifyOnly && !opts.finish && !opts.noFlip && !opts.atStart ? await verifiedConversion(vol.id) : null;
   if (verified) {
     const out = await flipVolumeFormat(vol.id, verified);
     if (out === 'flipped' || out === 'converted') {
@@ -307,10 +332,10 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
       return { ok: true, state: 'flipped', volFormat: 2, commitId: verified };
     }
   }
-  if (Number(cur.durable_seq) < Number(cur.commit_seq)) return refuse(409, 'head_not_durable', 'the head commit has blocks that are not in object storage yet; retry shortly');
+  if (!opts.noFlip && Number(cur.durable_seq) < Number(cur.commit_seq)) return refuse(409, 'head_not_durable', 'the head commit has blocks that are not in object storage yet; retry shortly');
   const ref: CommitRef = refOf(head);
   if (await abortedRunning(vol.id)) return refuse(409, 'conversion_aborting', 'an aborted conversion of the volume is still running on its host; retry once it has ended');
-  const hostId = await pickConvertHost(vol, opts.hostId ?? null);
+  const hostId = await pickConvertHost(vol, opts.hostId ?? null, opts.noFlip || opts.base || opts.atStart ? VOL_CONVERT_BASE_V : VOL_CONVERT_V);
   if (!hostId) return refuse(503, 'unavailable', opts.hostId ? 'that host cannot run volume.gateway.convert (volConvertV, volChunkV)' : 'no host that can run volume.gateway.convert is available');
   const payload = {
     orgId: vol.orgId, volumeId: vol.id, commit: ref, round: opts.round ?? 1,
@@ -321,6 +346,10 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
     // The finish leaves a recipe a moved mount stored as it is (and
     // verifies it): it never writes over a live writer's recipe.
     ...(opts.finish ? { finish: true, skipStored: true } : {}),
+    ...(opts.noFlip ? { noFlip: true } : {}),
+    ...(opts.atStart ? { atStart: true } : {}),
+    ...(opts.base ? { base: opts.base } : {}),
+    ...(opts.maxDeltaBlocks ? { maxDeltaBlocks: opts.maxDeltaBlocks } : {}),
   };
   const enq = await db.transaction(async (tx: any) =>
     enqueueHostCommandUnless({ hostId, sandboxId: null, op: VOL_CONVERT_OP, payload } as any, tx,
@@ -330,6 +359,14 @@ export async function startConversion(vol: VolumeRecord, opts: ConvertOpts = {})
   if (!enq.joined) wakeHost(hostId);
   const [c] = await db.execute(sql`SELECT host_id, status, payload FROM host_commands WHERE id = ${enq.id}`) as Array<any>;
   return { ok: true, state: enq.joined || c?.status === 'in_progress' ? 'running' : 'queued', commandId: enq.id, hostId: c?.host_id ?? hostId, commitId: c?.payload?.commit?.commitId ?? head.id };
+}
+
+/** The newest commit on the head whose blocks are all in object storage. */
+async function newestDurableCommit(vol: VolumeRecord, durableSeq: number) {
+  const [c] = await db.select().from(volumeCommits)
+    .where(and(eq(volumeCommits.volumeId, vol.id), lte(volumeCommits.seq, durableSeq), eq(volumeCommits.onHead, true), isNotNull(volumeCommits.imageSha)))
+    .orderBy(desc(volumeCommits.seq)).limit(1);
+  return c ?? null;
 }
 
 /** Whether an aborted conversion of the volume is still open (abortConversion): no other may start until it ends. */
@@ -380,7 +417,7 @@ async function audit(vol: Pick<VolumeRecord, 'id' | 'orgId'>, status: 'ok' | 'er
  * run another round for the new head (MAX_ROUNDS).
  */
 export async function onConvertCommandComplete(cmd: { id: string; hostId: string; payload: unknown }, status: string, result: unknown, errorMessage: string | null): Promise<void> {
-  const p = (cmd.payload ?? {}) as { orgId?: string; volumeId?: string; commit?: CommitRef; round?: number; verifyOnly?: boolean; allowRoot?: boolean; batchBlocks?: number; parallel?: number; aborted?: boolean; finish?: boolean };
+  const p = (cmd.payload ?? {}) as { orgId?: string; volumeId?: string; commit?: CommitRef; round?: number; verifyOnly?: boolean; allowRoot?: boolean; batchBlocks?: number; parallel?: number; aborted?: boolean; finish?: boolean; noFlip?: boolean; atStart?: boolean };
   if (!p.volumeId || !p.orgId || !p.commit?.imageSha) return;
   const vol = { id: p.volumeId, orgId: p.orgId };
   const r = (result ?? {}) as ConvertResult;
@@ -408,10 +445,22 @@ export async function onConvertCommandComplete(cmd: { id: string; hostId: string
     await audit(vol, 'error', { ...stats, verified: false, failed: r.failed });
     return;
   }
+  if (p.noFlip) {
+    // The next start of the sandbox reads this hint with the row it loads
+    // anyway, so a start with nothing to convert pays nothing.
+    // After PRECONVERT_MAX_MISSES holds that cost time and converted nothing
+    // it stops asking: a volume that keeps missing must not tax every start.
+    const hinted = await db.execute(sql`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${ROOT_PRECONVERT_KEY}::text, ${JSON.stringify({ volumeId: p.volumeId, commitId: p.commit.commitId, at: new Date().toISOString() })}::jsonb)
+       WHERE id = (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${p.volumeId} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1)
+         AND COALESCE((metadata->>${ROOT_PRECONVERT_MISSES_KEY})::int, 0) < ${PRECONVERT_MAX_MISSES} RETURNING id`) as Array<{ id: string }>;
+    if (!hinted.length) console.warn(`[vol] no-flip pass of ${p.volumeId} verified; no start hold asked for (no root mount, or ${PRECONVERT_MAX_MISSES} holds missed: rerun --preconvert-root to try again)`);
+    await audit(vol, 'ok', { ...stats, no_flip: true, verified: true });
+    return;
+  }
   const out = await flipVolumeFormat(p.volumeId, p.commit.commitId);
   await audit(vol, out === 'flipped' || out === 'converted' ? 'ok' : 'error', { ...stats, verified: true, flip: out });
   if (out === 'flipped') console.log(`[vol] volume ${p.volumeId} is format 2 (${r.distinct} blocks verified, ${Math.round((r.convertMBps ?? 0))} MiB/s)`);
-  if (out === 'head_moved' && (p.round ?? 1) < MAX_ROUNDS) {
+  if (out === 'head_moved' && !p.atStart && (p.round ?? 1) < MAX_ROUNDS) {
     // Written to while it converted: the blocks the new head changed.
     const [v] = await db.select().from(volumes).where(eq(volumes.id, p.volumeId)).limit(1);
     if (!v) return;
@@ -431,4 +480,144 @@ export async function onConvertCommandComplete(cmd: { id: string; hostId: string
  */
 export async function finishConversion(vol: VolumeRecord, opts: Pick<ConvertOpts, 'hostId' | 'batchBlocks' | 'parallel'> = {}): Promise<ConvertStarted> {
   return startConversion(vol, { ...opts, finish: true });
+}
+
+/** `sandboxes.metadata` key: a verified no-flip pass exists, so the next start is worth holding. Never trusted beyond that. */
+export const ROOT_PRECONVERT_KEY = 'rootPreconvert';
+/**
+ * The longest a start waits for the delta. Under Bun's request idle timeout
+ * (SERVER_IDLE_TIMEOUT_S, 60 s: past it a held POST /start loses its connection
+ * while the start goes on), and under the reconciler's START_CLAIM_GRACE_MS
+ * (90 s), which the hold's end re-stamps.
+ */
+export const HOLD_MS = 45_000;
+const SETTLE_MS = 15_000;
+const JOIN_PASS_MS = 10_000;
+/** Batches of a held start's delta at once: its blocks are scattered, one or two per 1 GiB window. */
+const HOLD_PARALLEL = 8;
+/** Holds that cost real time and did not convert, in a row, before passes stop asking for another. */
+export const PRECONVERT_MAX_MISSES = 3;
+/** `sandboxes.metadata` key: those holds so far. A new `--preconvert-root` run clears it. */
+export const ROOT_PRECONVERT_MISSES_KEY = 'rootPreconvertMisses';
+/** How long a held start's whole request may run: the answer must beat Bun's 60 s idle timeout. */
+const HELD_REQUEST_MS = 55_000;
+/** What is left of a held request's time for its own wait after the hold. */
+export const heldWaitMs = (since: number, now = Date.now()): number => Math.max(0, HELD_REQUEST_MS - (now - since));
+/** The largest delta a held start converts, in 1 MiB blocks: about 25 s at 60 MiB/s. A root disk 15 min behind is a few hundred. */
+export const HOLD_MAX_DELTA_BLOCKS = 1536;
+/** A verified pass this old no longer stands for the volume: the sweep keeps its packs for PRECONVERT_KEEP_DAYS. */
+export const PRECONVERT_BASE_MAX_DAYS = 7;
+export const PRECONVERT_KEEP_DAYS = 14;
+
+/** A host_commands row (alias `h`) whose conversion finished, verified the commit it was given, and was not aborted. */
+const acceptedPass = (h: string) => sql.raw(`(${h}.status = 'done' AND COALESCE((${h}.payload->>'aborted')::boolean, false) = false
+  AND ${h}.result->>'verified' = 'true' AND ${h}.result->>'imageSha' = ${h}.payload->'commit'->>'imageSha')`);
+
+/** What a pass's command row must say for its work to count (the loop's view of acceptedPass). */
+export const passAccepted = (c: { status?: string; result?: any; aborted?: unknown } | undefined): boolean =>
+  c?.status === 'done' && c.result?.verified === true && c.aborted !== true && c.aborted !== 'true';
+
+/**
+ * The commit of the newest accepted no-flip pass of the volume, if recent
+ * enough: every block it names has been read back from its recipe. A later
+ * conversion with no base rewrites the recipes of blocks that commit names;
+ * unless it was accepted (and so is the newer answer) those recipes were
+ * never verified, so the older commit stands for nothing any more and the
+ * next pass starts over.
+ */
+export async function preconvertedBase(volumeId: string): Promise<CommitRef | null> {
+  const [r] = await db.execute(sql`
+    SELECT n.payload->'commit' AS commit FROM host_commands n
+     WHERE n.payload->>'volumeId' = ${volumeId} AND n.op = ${VOL_CONVERT_OP} AND n.created_at > now() - make_interval(days => ${PRECONVERT_BASE_MAX_DAYS})
+       AND COALESCE((n.payload->>'noFlip')::boolean, false) AND ${acceptedPass('n')}
+       AND NOT EXISTS (SELECT 1 FROM host_commands x
+             WHERE x.payload->>'volumeId' = ${volumeId} AND x.op = ${VOL_CONVERT_OP} AND x.created_at > n.created_at
+               AND x.payload->'base' IS NULL AND COALESCE((x.payload->>'verifyOnly')::boolean, false) = false AND NOT ${acceptedPass('x')})
+     ORDER BY n.created_at DESC LIMIT 1
+  `) as Array<{ commit: CommitRef }>;
+  return r?.commit ?? null;
+}
+
+/** One no-flip pass of a root disk: the blocks the last verified commit does not name, or everything if there is none. */
+export async function preconvertRoot(vol: VolumeRecord, opts: Pick<ConvertOpts, 'hostId' | 'batchBlocks' | 'parallel'> & { full?: boolean } = {}): Promise<ConvertStarted> {
+  if (vol.mountPath !== ROOT_MOUNT_PATH) return refuse(409, 'not_root', 'a no-flip pass is for a root disk');
+  const base = opts.full ? null : await preconvertedBase(vol.id);
+  return startConversion(vol, { hostId: opts.hostId, batchBlocks: opts.batchBlocks, parallel: opts.parallel, allowRoot: true, noFlip: true, ...(base ? { base } : {}) });
+}
+
+export type HoldOutcome = 'flipped' | 'format1' | 'not_root' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const openConvert = async (volumeId: string) => (await db.execute(sql`
+  SELECT id FROM host_commands WHERE payload->>'volumeId' = ${volumeId} AND op = ${VOL_CONVERT_OP} AND status IN ('pending', 'in_progress') LIMIT 1`) as Array<{ id: string }>)[0]?.id ?? null;
+
+async function holdRun(vol: VolumeRecord, deadline: number): Promise<HoldOutcome> {
+  // Nothing to convert against: no wait, and nothing of the volume's touched.
+  if (!(await preconvertedBase(vol.id))) return 'no_base';
+  // The stop's last commit lands a moment after the stop answers.
+  const settleBy = Math.min(deadline, Date.now() + SETTLE_MS);
+  for (;;) {
+    const [v] = await db.execute(sql`SELECT COALESCE(v.vol_format, 1) AS f, v.durable_seq, v.commit_seq, ${writersSql('v.id')} AS w FROM volumes v WHERE v.id = ${vol.id} AND v.deleted_at IS NULL`) as Array<{ f: number; durable_seq: number; commit_seq: number; w: number }>;
+    if (!v) return 'format1';
+    if (Number(v.f) >= 2) return 'flipped';
+    if (Number(v.w) === 0 && Number(v.durable_seq) >= Number(v.commit_seq)) break;
+    if (Date.now() >= settleBy) return 'not_settled';
+    await sleep(250);
+  }
+  // A pass still running: only one conversion of a volume at a time.
+  const joinBy = Math.min(deadline, Date.now() + JOIN_PASS_MS);
+  while (await openConvert(vol.id)) {
+    if (Date.now() >= joinBy) { await abortConversion(vol.id, 'a start held for the delta found a pass still running'); return 'pass_running'; }
+    await sleep(250);
+  }
+  const base = await preconvertedBase(vol.id);
+  if (!base) return 'no_base';
+  const started = await startConversion(vol, { allowRoot: true, atStart: true, base, maxDeltaBlocks: HOLD_MAX_DELTA_BLOCKS, parallel: HOLD_PARALLEL });
+  if (!started.ok) return started.refusal.code === 'unavailable' ? 'no_host' : 'refused';
+  if (started.state === 'converted' || started.state === 'flipped') return 'flipped';
+  for (;;) {
+    const [c] = await db.execute(sql`SELECT status, error_message FROM host_commands WHERE id = ${started.commandId}`) as Array<{ status: string; error_message: string | null }>;
+    const [v] = await db.execute(sql`SELECT COALESCE(vol_format, 1) AS f FROM volumes WHERE id = ${vol.id}`) as Array<{ f: number }>;
+    if (Number(v?.f ?? 1) >= 2) return 'flipped';
+    if (c && !['pending', 'in_progress'].includes(c.status)) {
+      // Done, with the flip running in the host's completion: a beat to land.
+      if (c.status === 'done') { await sleep(500); const [w] = await db.execute(sql`SELECT COALESCE(vol_format, 1) AS f FROM volumes WHERE id = ${vol.id}`) as Array<{ f: number }>; return Number(w?.f ?? 1) >= 2 ? 'flipped' : 'format1'; }
+      return (c.error_message ?? '').includes('delta_too_large') ? 'too_large' : 'failed';
+    }
+    if (Date.now() >= deadline) { await abortConversion(vol.id, 'the start hold ended'); return 'timeout'; }
+    await sleep(250);
+  }
+}
+
+/**
+ * Holds a start of a root-disk sandbox with a verified no-flip pass for at
+ * most HOLD_MS, to convert the delta to the stopped head and flip the volume
+ * first. Never throws and never fails the start: whatever happens, the start
+ * goes on, on the format the row says when this returns. One attempt per
+ * pass: the hint is cleared, and the next pass writes it again.
+ */
+export async function convertRootAtStart(sandboxId: string, orgId: string, volumeId: string, holdMs = HOLD_MS): Promise<HoldOutcome> {
+  const t0 = Date.now();
+  let out: HoldOutcome = 'error';
+  try {
+    const { resolveVolume } = await import('./service');
+    const vol = await resolveVolume(orgId, volumeId);
+    // The hint is only a hint: it must name this sandbox's own root disk.
+    const [own] = await db.execute(sql`SELECT 1 AS x FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND volume_id = ${volumeId} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1`) as Array<{ x: number }>;
+    out = !vol || !own ? 'not_root' : await Promise.race([holdRun(vol, t0 + holdMs), sleep(holdMs + 2000).then((): HoldOutcome => 'timeout')]);
+    if (out === 'timeout') await Promise.race([abortConversion(volumeId, 'the start hold ended'), sleep(1000)]);
+  } catch (e: any) {
+    console.warn(`[vol] start hold of ${sandboxId}: ${e?.message ?? e}`);
+  }
+  // A hold that cost real time and converted nothing counts against the next.
+  const missed = !['flipped', 'format1', 'no_base', 'not_root'].includes(out) && Date.now() - t0 >= 5000;
+  await Promise.race([db.execute(sql`UPDATE sandboxes
+      SET metadata = (COALESCE(metadata, '{}'::jsonb) - ${ROOT_PRECONVERT_KEY}::text - ${ROOT_PRECONVERT_MISSES_KEY}::text)
+            || CASE WHEN ${missed} THEN jsonb_build_object(${ROOT_PRECONVERT_MISSES_KEY}::text, COALESCE((metadata->>${ROOT_PRECONVERT_MISSES_KEY})::int, 0) + 1)
+                    WHEN ${out === 'flipped'} THEN '{}'::jsonb
+                    ELSE COALESCE(jsonb_build_object(${ROOT_PRECONVERT_MISSES_KEY}::text, (metadata->>${ROOT_PRECONVERT_MISSES_KEY})::int), '{}'::jsonb) END,
+          lifecycle_claimed_at = now()
+    WHERE id = ${sandboxId} AND state IN ('starting', 'resuming', 'unarchiving')`).catch((e: any) => console.warn(`[vol] start hold of ${sandboxId}: ${e?.message ?? e}`)), sleep(1000)]);
+  console.log(`[vol] start hold of ${sandboxId} (${volumeId}): ${out} in ${Date.now() - t0} ms`);
+  return out;
 }

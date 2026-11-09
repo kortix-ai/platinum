@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""pr-dynamic controller: hands every feature PR head to the bench's lane worker and posts its verdict.
+
+A feature PR merges only once its own head's dynamic tests passed on the load lane (test_lanes.py pr_verdict
+reads the `Benchmaxxer / dynamic` status). The lane run itself happens on the bench (bench/preprod-gate's
+pr-dynamic worker). This controller runs in .github/workflows/pr-dynamic.yml from the DEFAULT branch only:
+it never checks out or runs PR code. It reads PR metadata from the GitHub API and sends the bench nothing
+but a PR number and a 40-hex head, over a key the bench confines to two verbs
+(/opt/pr-dynamic-bridge/bridge.sh):
+    submit <pr> <sha40>   queue that head
+    status <sha40>        {"state": "queued|running|success|failure|error|none", "description": ..., "at": ...}
+Per eligible PR (feature + ready-for-test, same repository, not a draft), on the head's current status:
+    none                          submit, post pending
+    pending + success|failure     post it as is, then rerun that head's gate so pr_verdict reads it
+    pending + error (infra)       re-submit once the error is RESUBMIT_ERROR_MIN old; failure means the PR
+    pending + none (queue lost)   submit again
+    success|failure|error         settled: leave it
+Off unless PR_DYNAMIC_CONTROLLER is "on" (repo variable), so nothing double-runs a head before the worker
+replaces the Mac runner.
+"""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+CONTEXT = "Benchmaxxer / dynamic"
+RESUBMIT_ERROR_MIN = 20
+UA = "platinum-pr-dynamic-controller"  # the edge 403s Python-urllib's default agent; be explicit everywhere
+FINAL = ("success", "failure", "error")
+
+
+# ------------------------------------------------------------------ decisions (pure, unit-tested)
+def eligible(pr, repo):
+    labels = {l["name"] for l in pr.get("labels", [])}
+    return (pr.get("state") == "open" and not pr.get("draft")
+            and {"feature", "ready-for-test"} <= labels
+            and (pr.get("head", {}).get("repo") or {}).get("full_name") == repo)
+
+
+def decide(current, bench, now):
+    """current: the head's `Benchmaxxer / dynamic` state on GitHub (None when absent).
+    bench: the bench's status JSON (dict) or None when it was not read. Returns (action, state, description)."""
+    if current is None:
+        return ("submit", "pending", "queued on the load lane")
+    if current in FINAL:
+        return ("settled", None, None)
+    # current == "pending": our own submission (or the Mac runner's) is in flight
+    if bench is None:
+        return ("wait", None, None)
+    b = bench.get("state")
+    if b in ("success", "failure"):
+        return ("post", b, (bench.get("description") or b)[:139])
+    if b == "error":
+        at = parse_at(bench.get("at"))
+        if at is None or (now - at).total_seconds() >= RESUBMIT_ERROR_MIN * 60:
+            return ("resubmit", "pending", f"infra error, re-submitted: {bench.get('description', '')}"[:139])
+        return ("wait", None, None)
+    if b == "none":
+        return ("submit", "pending", "re-queued on the load lane (the bench had no record of this head)")
+    return ("wait", None, None)  # queued / running
+
+
+def parse_at(s):
+    if not s:
+        return None
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------------ GitHub and bench I/O
+class GitHub:
+    def __init__(self, repo, token):
+        self.repo, self.token = repo, token
+
+    def call(self, method, path, body=None):
+        req = urllib.request.Request(
+            "https://api.github.com" + path, method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28", "User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def open_prs(self, number=None):
+        if number:
+            st, pr = self.call("GET", f"/repos/{self.repo}/pulls/{int(number)}")
+            return [pr] if st == 200 and pr else []
+        out = []
+        for page in (1, 2, 3):
+            st, prs = self.call("GET", f"/repos/{self.repo}/pulls?state=open&per_page=100&page={page}")
+            if st != 200 or not prs:
+                break
+            out += prs
+        return out
+
+    def dynamic_state(self, sha):
+        st, s = self.call("GET", f"/repos/{self.repo}/commits/{sha}/status")
+        if st != 200:
+            raise RuntimeError(f"cannot read statuses of {sha[:12]} (HTTP {st})")
+        mine = [x for x in s.get("statuses", []) if x.get("context") == CONTEXT]
+        return mine[0]["state"] if mine else None  # newest first
+
+    def post(self, sha, state, description, target=None):
+        body = {"state": state, "context": CONTEXT, "description": description[:139]}
+        if target:
+            body["target_url"] = target
+        st, _ = self.call("POST", f"/repos/{self.repo}/statuses/{sha}", body)
+        return st == 201
+
+    def rerun_gate(self, sha):
+        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=5")
+        if st != 200 or not runs or not runs.get("workflow_runs"):
+            return "no tests.yml run"
+        run = runs["workflow_runs"][0]
+        st, jobs = self.call("GET", f"/repos/{self.repo}/actions/runs/{run['id']}/jobs?per_page=100")
+        gate = [j for j in (jobs or {}).get("jobs", []) if j.get("name") == "gate"] if st == 200 else []
+        if not gate:
+            return "no gate job"
+        if gate[0].get("status") != "completed":
+            return "gate still running (it reads the status itself)"
+        st, _ = self.call("POST", f"/repos/{self.repo}/actions/jobs/{gate[0]['id']}/rerun")
+        return "gate rerun" if st == 201 else f"gate rerun refused (HTTP {st})"
+
+
+class Bench:
+    def __init__(self, host, key, known_hosts):
+        self.dir = tempfile.mkdtemp(prefix="pr-dynamic-")
+        self.key, self.kh = os.path.join(self.dir, "key"), os.path.join(self.dir, "known_hosts")
+        fd = os.open(self.key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, (key.strip() + "\n").encode())
+        os.close(fd)
+        open(self.kh, "w").write(known_hosts.strip() + "\n")
+        self.host = host
+
+    def run(self, *args):
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                            "-o", f"UserKnownHostsFile={self.kh}", "-o", "ConnectTimeout=20", "-i", self.key, self.host,
+                            *args], capture_output=True, text=True, timeout=60)
+        try:
+            return json.loads(r.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise RuntimeError(f"bench {args[0]}: no JSON (exit {r.returncode})")
+
+    def submit(self, pr, sha):
+        return self.run("submit", str(int(pr)), sha)
+
+    def status(self, sha):
+        return self.run("status", sha)
+
+    def close(self):
+        for f in (self.key, self.kh):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        os.rmdir(self.dir)
+
+
+# ------------------------------------------------------------------ one pass
+def handle(pr, gh, bench, now, log=print):
+    sha, n = pr["head"]["sha"], pr["number"]
+    if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        return log(f"#{n}: skipped, head is not a 40-hex sha")
+    current = gh.dynamic_state(sha)
+    status = bench.status(sha) if current == "pending" else None
+    action, state, desc = decide(current, status, now)
+    if action in ("submit", "resubmit"):
+        bench.submit(n, sha)
+        gh.post(sha, state, desc)
+        log(f"#{n} {sha[:12]}: {action} -> pending")
+    elif action == "post":
+        gh.post(sha, state, desc)
+        log(f"#{n} {sha[:12]}: {state} posted ({desc}); {gh.rerun_gate(sha)}")
+    else:
+        log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})")
+
+
+def main():
+    if os.environ.get("PR_DYNAMIC_CONTROLLER") != "on":
+        print("pr-dynamic controller is off (repo variable PR_DYNAMIC_CONTROLLER != 'on')")
+        return 0
+    repo = os.environ["GITHUB_REPOSITORY"]
+    gh = GitHub(repo, os.environ["GITHUB_TOKEN"])
+    prs = [p for p in gh.open_prs(os.environ.get("PR_DYNAMIC_EVENT_PR") or None) if eligible(p, repo)]
+    if not prs:
+        print("no eligible feature PR")
+        return 0
+    bench = Bench(os.environ["PR_BENCH_SSH_HOST"], os.environ["PR_DYNAMIC_SSH_KEY"], os.environ["PR_BENCH_KNOWN_HOSTS"])
+    bad = 0
+    try:
+        now = dt.datetime.now(dt.timezone.utc)
+        for pr in prs:
+            try:
+                handle(pr, gh, bench, now)
+            except Exception as e:  # one PR's failure must not stop the others
+                bad += 1
+                print(f"#{pr['number']}: {type(e).__name__}: {e}")
+    finally:
+        bench.close()
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

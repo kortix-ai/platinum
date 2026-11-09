@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mounted-keyed-fresh-caps",
+  "pr": 3084,
+  "commit": "ed947da0279350b041c97b3746a0b5280733127c",
+  "claim": "The original isolated caps-reuse lever measured 9 to 8 RT; the current-main total benefit is unconfirmed after merging main.",
+  "metrics": [
+    {
+      "name": "bench: named keyed mounted create sequential database round trips",
+      "unit": "RT",
+      "before": 9,
+      "after": 8,
+      "n": 1,
+      "where": "bench",
+      "source": "Historical original base25fd1a11 run20261108T101937-25fd1a11d55a-11694:9 RT; rebased ancestor ed947da0 run20261108T115659-ed947da02793-30795:8 RT. Fresh main d308a830 also measures8; this is not a fresh paired improvement."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/templateLookup.fresh-caps.int.test.ts::mounted keyed name refuses fresh negative caps despite positive cached template",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local-migrated-db bun test src/templateLookup.fresh-caps.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Disabling the route fresh-cap reuse branch fails at line101: expected0 calls to templateVolumeSupport, received1. Restoring branch passes12 real-Postgres tests."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted_by_name",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check volume.deep.keyed_create_named_mounted_by_name",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Operator note12:32Z reports this registered check PASSED on the lane at prior branch head3f2b0c8be (keyed_create1688ms). That validates the prior candidate only. The lane must rerun the current head."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ed947da0279350b041c97b3746a0b5280733127c",
+      "result": "pass",
+      "detail": "Ancestor ed947da0 official counts: named mounted keyed8 RT; other12 scenarios covered in separate valid runs. Current merged head e9efb633 passed134 focused tests and TypeScript; its production counts are invalid due to phase attribution disagreement. No fresh gate acceptance claimed.",
+      "source": "Ancestor runs20261108T115659-ed947da02793-30795,20261108T120238-ed947da02793-12723,20261108T120856-ed947da02793-30624. New base20261108T125434-d308a830a980-30897 also reports mounted8. See not_measured."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Current-main paired RT gain and production latency",
+      "why": "Fresh base d308a830 already reports8 mounted RT. e9efb633 candidate production runs exited75 for phase statement attribution mismatch although diagnostic totals read8. Invalid runs do not establish a gain or gate acceptance. Original historical9 to8 is not a claim of improvement over current main."
+    },
+    {
+      "what": "Current-head lane result",
+      "why": "Operator confirms prior3f2b0c8be dynamic check passed; the lane automatically retests the new evidence-bearing head. This file does not claim that pending current-head result."
+    }
+  ],
+  "rollback": "Revert this PR; no schema or host/guest changes. Named keyed mounted creates return to the separate fresh capabilities query."
+}
