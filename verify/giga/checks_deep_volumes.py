@@ -955,6 +955,46 @@ def retention_reads_only_what_changed(ctx):
             vols.cleanup()
 
 
+@check("volume.deep.stored_budget_alert_levels", "volume")
+def stored_budget_alert_levels(ctx):
+    """The stored-bytes alert decision on a live control plane (POST
+    /internal/admin/vol/stored-budget-alerts/preview, which sends and records nothing): an org
+    that stores real bytes reads as no mail at 50% of a budget, a mail at the 70% level at 75%,
+    and a mail at the 90% level at 95%. Needs the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    org = ctx.req("GET", "/v1/me")[1].get("orgId")
+
+    def preview(budget=None):
+        body = {"org_id": org, **({"budget_gib": budget} if budget else {})}
+        r = admin_req(ctx, "POST", "/internal/admin/vol/stored-budget-alerts/preview", body)
+        if not isinstance(r, dict) or "pct" not in r:
+            raise Fail(f"preview -> {str(r)[:200]}")
+        return r
+
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("budget")
+            must_put(ctx, v, "/blob.bin", os.urandom(MIB))
+            end = time.time() + 60
+            used = 0
+            while time.time() < end and used <= 0:
+                used = preview(1024)["used_bytes"]
+                time.sleep(2 if used <= 0 else 0)
+            if used <= 0:
+                raise Fail("the org's stored bytes stayed 0 after a 1 MiB write")
+            bad = []
+            for share, level, mail in ((0.50, 0, False), (0.75, 70, True), (0.95, 90, True)):
+                r = preview(used / (1024 ** 3) / share)
+                if r.get("level") != level or r.get("mail") is not mail:
+                    bad.append(f"at {share:.0%} of a budget: {str(r)[:160]}")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.live_convert_finish_beside_writer", "volume", cost="heavy")
 def live_convert_finish(ctx):
     """The last step of a live format conversion (POST /internal/admin/vol/convert finish=true)

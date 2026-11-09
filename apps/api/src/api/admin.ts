@@ -2483,6 +2483,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ run_id: run.id, state: 'running', status_url: `/internal/admin/vol/gc/run/${run.id}` }, 202);
   })
 
+  // POST /internal/admin/vol/stored-budget-alerts/preview  {org_id, budget_gib?}
+  // What the stored-bytes alert pass would decide for an org that has not been
+  // mailed yet (vol/storedBudgetAlerts.ts). Sends nothing and records nothing.
+  .post('/vol/stored-budget-alerts/preview', async (c) => {
+    const body = z.object({ org_id: z.string().min(1).max(128), budget_gib: z.number().positive().optional() }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const out = await (await import('../vol/storedBudgetAlerts')).previewStoredAlert(body.data.org_id, body.data.budget_gib);
+    return out ? c.json(out) : c.json({ error: 'this org has no stored-bytes budget', code: 'not_found' }, 404);
+  })
+
   // GET /internal/admin/vol/gc/run/:id: a gc/run's state, result and progress.
   .get('/vol/gc/run/:id', async (c) => {
     const st = await (await import('../vol/gc')).adminGcStatus(c.req.param('id'));

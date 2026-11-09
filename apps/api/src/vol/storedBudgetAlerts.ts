@@ -27,6 +27,19 @@ export function nextStoredLevel(prev: number, pct: number): { level: number; mai
   return { level: prev > 0 && pct < prev - RESET_GAP_PCT ? reached : prev, mail: false };
 }
 
+/**
+ * What a pass would decide for this org if nothing had been mailed yet, against
+ * its budget or `budgetGiB`. Sends nothing and records nothing. null when the
+ * org has no budget.
+ */
+export async function previewStoredAlert(orgId: string, budgetGiB?: number) {
+  const limitGiB = budgetGiB ?? volLimits(orgId).volMaxStoredGiB;
+  if (limitGiB === null) return null;
+  const used = await orgStoredBytes(orgId);
+  const pct = Math.floor((used / (limitGiB * GIB)) * 100);
+  return { used_bytes: used, budget_gib: limitGiB, pct, ...nextStoredLevel(0, pct), recipients: (await billingContactEmails(orgId)).length };
+}
+
 /** Mail the org's owners and admins. True when at least one address took it. */
 async function mailOwners(a: StoredAlert): Promise<boolean> {
   const to = await billingContactEmails(a.orgId);
