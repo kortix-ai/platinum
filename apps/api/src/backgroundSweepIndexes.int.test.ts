@@ -48,7 +48,7 @@ beforeAll(async () => {
   // Two volumes of 3,000 commits each; every seventh is kept, the rest expired (prod: ~16% kept).
   for (const v of [VOL, OTHER]) {
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq)
-             VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 'fp', 2, 3000)`;
+             VALUES (${v}, ${org}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${sha('f')}, 2, 3000)`;
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at, expired_at)
              SELECT ${v + '_c'} || g, ${v}, ${org}, g, false, 'fast', 'sandbox', ${sha('a')}, ${sha('b')}, 1048576, true,
                     now() - (3001 - g) * interval '1 minute', CASE WHEN g % 7 = 0 THEN NULL ELSE now() - interval '1 day' END
