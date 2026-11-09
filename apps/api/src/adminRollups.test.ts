@@ -146,3 +146,21 @@ test('a backfill chunk that times out is halved, and the one hour that still fai
   expect(db.state().back_stop?.usage).toBe('2026-10-28T16:00:00.000Z');
   expect(db.state().usage?.from).toBe('2026-10-28T16:00:00.000Z');   // everything after the bad hour is filled
 });
+
+test('a hand-written usage_floor becomes back_stop and usage.from tells the truth again', async () => {
+  const now = Date.parse('2026-11-09T13:30:00Z');
+  const days = Array.from({ length: 30 }, (_, d) => new Date(now - d * DAY_MS).toISOString().slice(0, 10));
+  const floor = new Date(Math.floor((now - 30 * DAY_MS) / HOUR_MS) * HOUR_MS).toISOString();
+  // Prod 2026-11-09 12:57: the stuck backfill was ended by hand with usage.from at the 30-day floor.
+  const db = timeoutDb({
+    usage: { from: floor, to: '2026-11-09T13:00:00.000Z' },
+    inference: { from: floor, to: '2026-11-09T13:00:00.000Z' },
+    inference_v: INFERENCE_V, op_days: days, op_today_at: new Date(now).toISOString(),
+    usage_floor: '2026-10-28T18:00:00.000Z',
+  } as any, Date.parse('2026-10-28T15:00:00Z'));
+  const st = await adminRollupTick(db.ex as any, now, { generalPool: 'general' });
+  expect(st?.back_stop?.usage).toBe('2026-10-28T18:00:00.000Z');
+  expect(db.state().usage?.from).toBe('2026-10-28T18:00:00.000Z');
+  expect((db.state() as any).usage_floor).toBeUndefined();
+  expect(db.failed).toEqual([]);               // no backfill below the stop: nothing retried
+});

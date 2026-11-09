@@ -302,7 +302,8 @@ export type RollupState = {
   inference?: { from: string; to: string };
   /** Backward chunk per kind (ms): halved after a chunk fails, doubled back after one succeeds. */
   back_ms?: { usage?: number; inference?: number };
-  /** Where a kind's backfill stopped for good: the one hour before it failed on its own. */
+  /** Where a kind's backfill stopped for good (ISO, an hour boundary): the hour before it failed on its own.
+   *  The backfill never goes below it, so <kind>.from is always the oldest covered instant. */
   back_stop?: { usage?: string; inference?: string };
   /** Version of the inference rows; a bump rebuilds the covered history (INFERENCE_V). */
   inference_v?: number;
@@ -390,6 +391,15 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
     try { await fn(); } catch (e: any) { console.error(`[admin-rollups] ${name} failed: ${e?.message ?? e}`); }
     await save();
   };
+  // A hand-written stop (prod 2026-11-09 12:57: usage.from set to the 30-day floor to end the stuck backfill,
+  // the true start kept as usage_floor) becomes back_stop, and <kind>.from is the oldest covered instant again:
+  // readers need nothing else.
+  const legacy = (st as RollupState & { usage_floor?: string }).usage_floor;
+  if (legacy) {
+    st.back_stop = { ...st.back_stop, usage: legacy };
+    if (st.usage && Date.parse(st.usage.from) < Date.parse(legacy)) st.usage = { ...st.usage, from: legacy };
+    delete (st as RollupState & { usage_floor?: string }).usage_floor;
+  }
   if ((st.inference_v ?? 1) !== INFERENCE_V) {
     // Rebuild from scratch: the covered range is dropped, the backfill walks it again.
     delete st.inference;
