@@ -1942,6 +1942,11 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
+  every(15 * 60_000, 'stored-budget-alerts', async () => {
+    const r = await (await import('./storedBudgetAlerts')).runStoredBudgetAlerts();
+    if (r.mailed) console.log(`[vol] stored budget alerts: mailed=${r.mailed}`);
+  });
   const first = setTimeout(() => { if (isLeader()) directory().catch((e) => console.warn(`[vol] directory: ${e?.message ?? e}`)); }, 30_000);
   first.unref?.();
   // Inline metadata the host has not reported flushed 30 s after its commit,
