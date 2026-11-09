@@ -37,9 +37,9 @@
    "id": "verify/giga/checks_keyed_create.py::lifecycle.large_env_repeat_values",
    "kind": "giga",
    "command": "cd verify/giga && python3 giga.py run --target lane --check lifecycle.large_env_repeat_values --parallel 1",
-   "result": "pending",
+   "result": "pass",
    "fails_without_change": false,
-   "without_change": "A correctness check of the cached path: big repeated env values reach the guest intact through create, stop and start. It passes on main (the read path); the bench worker runs it on this head (Benchmaxxer / dynamic)."
+   "without_change": "A correctness check of the cached path: big repeated env values reach the guest intact through create, stop and start. PASS on the lane in the release gate of 8aa02d5b3 (2026-11-08 16:35, Features: #3098 large_env_repeat_values pass), the reference without this change. This head: the bench worker's run, posted as Benchmaxxer / dynamic."
   }
  ],
  "not_measured": [
@@ -48,5 +48,14 @@
    "why": "needs the deploy; the lane's database is on loopback, where the round trip this removes costs ~0 ms"
   }
  ],
- "rollback": "PUT /internal/admin/config/hosts.env_value_hash_min_bytes 0 (the whole read, no cache), or revert #3124. No schema, host or guest change."
+ "rollback": "PUT /internal/admin/config/hosts.env_value_hash_min_bytes 0 (the whole read, no cache), or revert #3124. No schema, host or guest change.",
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "8aa02d5b339649aec8c17993961c89ea8830450a",
+   "result": "pass",
+   "detail": "lifecycle.large_env_repeat_values on the lane in the release gate of 8aa02d5b3 (before this change, the reference): PASS. The PR runner runs it on this head (Benchmaxxer / dynamic).",
+   "source": "preprod gate 8aa02d5b3, 2026-11-08 16:35 UTC (attempt 3)"
+  }
+ ]
 }
