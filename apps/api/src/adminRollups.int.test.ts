@@ -17,7 +17,7 @@ import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg, makeHost } from './test/factories';
 import { db } from './db/client';
-import { HOUR_MS, adminRollupTick, histQuantile, rebuildInference, rebuildOpDay, rebuildUsage, STATE_KEY, utcDay } from './adminRollups';
+import { HOUR_MS, adminRollupTick, histQuantile, rebuildInference, rebuildOpDay, rebuildUsage, rollupCoverage, STATE_KEY, utcDay } from './adminRollups';
 import { opLatencySeries } from './adminMetrics';
 import { usageMicros, usageWindow } from './usageSource';
 import { K, loadConfig } from './config';
@@ -217,3 +217,19 @@ dbTest('the tick covers now, walks back toward 30 days, and saves where it is', 
     if (prev[0]) await pg!`INSERT INTO region_state (key, value) VALUES (${STATE_KEY}, ${pg!.json(prev[0].value)})`;
   }
 }, 120_000);
+
+dbTest('coverage honours a hand-set floor until the tick folds it into from', async () => {
+  const prev = await pg!`SELECT value FROM region_state WHERE key = ${STATE_KEY}`;
+  try {
+    const st = (floor?: string) => ({ usage: { from: '2026-10-10T00:00:00.000Z', to: '2026-11-09T12:59:40.161Z' }, ...(floor ? { usage_floor: floor } : {}) });
+    await pg!`INSERT INTO region_state (key, value) VALUES (${STATE_KEY}, ${pg!.json(st('2026-10-28T18:00:00.000Z') as any)})
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    expect(new Date((await rollupCoverage(db, 'usage'))!.from).toISOString()).toBe('2026-10-28T18:00:00.000Z');
+    await pg!`UPDATE region_state SET value = ${pg!.json(st() as any)} WHERE key = ${STATE_KEY}`;
+    expect(new Date((await rollupCoverage(db, 'usage'))!.from).toISOString()).toBe('2026-10-10T00:00:00.000Z');
+    expect(await rollupCoverage(db, 'inference')).toBeNull();
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = ${STATE_KEY}`;
+    if (prev[0]) await pg!`INSERT INTO region_state (key, value) VALUES (${STATE_KEY}, ${pg!.json(prev[0].value)})`;
+  }
+});

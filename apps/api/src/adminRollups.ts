@@ -458,9 +458,22 @@ export function startAdminRollups(isLeader: () => boolean): void {
   setInterval(tick, 5 * 60_000).unref?.();
 }
 
-/** What the readers need to know about coverage: from/to of a kind, or null before the first tick. */
+/**
+ * What the readers need to know about coverage: the oldest and newest covered
+ * instants of a kind, or null before the first tick. A page whose window starts
+ * before `from` must say so: the missing hours are absent rows, and a sum over
+ * them reads as $0, not as "unknown".
+ *
+ * `<kind>_floor` (usage_floor, written by hand on prod 2026-11-09 12:57 to stop
+ * a backfill that timed out every tick) is honoured until the tick folds it
+ * into `<kind>.from` (#3171); after that `from` alone is the answer.
+ */
 export async function rollupCoverage(ex: Exec, kind: 'usage' | 'inference'): Promise<{ from: number; to: number } | null> {
   const [row] = rows(await ex.execute(sql`SELECT value FROM region_state WHERE key = ${STATE_KEY}`));
-  const c = (row?.value as RollupState | undefined)?.[kind];
-  return c ? { from: new Date(c.from).getTime(), to: new Date(c.to).getTime() } : null;
+  const st = row?.value as (RollupState & Record<string, unknown>) | undefined;
+  const c = st?.[kind];
+  if (!c) return null;
+  const floor = typeof st?.[`${kind}_floor`] === 'string' ? Date.parse(st[`${kind}_floor`] as string) : NaN;
+  const from = new Date(c.from).getTime();
+  return { from: Number.isFinite(floor) ? Math.max(from, floor) : from, to: new Date(c.to).getTime() };
 }

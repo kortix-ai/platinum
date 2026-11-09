@@ -6416,6 +6416,9 @@ const ProfitabilityView = ({ token }) => {
     <div class="space-y-6">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
         ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
+        ${data.usage_covered_from && new Date(data.usage_covered_from).getTime() > Date.now() - servedHours * 3600_000 + 3600_000
+          ? html`<span class="sm:ml-auto text-[11px] text-amber-400/80 tabular-nums">usage history starts ${new Date(data.usage_covered_from).toISOString().slice(0, 10)}: this window sums fewer hours than its label</span>`
+          : ''}
       </div>
 
       <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
