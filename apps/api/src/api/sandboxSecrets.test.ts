@@ -277,9 +277,22 @@ mock.module('../hostCommandPolicy', () => ({
   // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
   enqueueSpawnAndCommit: async (a: any, _tx: any, dispatched: () => void) => { dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`; },
   enqueueDeleteWithTombstone: async (a: any, tx: any, tombstone: any) => {
+    // This collaborator fake models the optional late-admission result too.
+    // Production sends admission, tombstone and command as ordered statements;
+    // the real-DB late-admission suite proves their fences and rollback.
+    let admission: any;
+    if (a.admission) {
+      const { params } = render(a.admission);
+      const id = params.find((p) => typeof p === 'string' && p.startsWith('sbx_'));
+      const row = store.sandboxes.find((r) => r.id === id);
+      admission = {
+        sandbox: row ? { ...row } : null,
+        children: store.sandboxes.filter((r) => r.parentId === id && r.deletedAt == null).map((r) => r.id),
+      };
+    }
     const previous = await tx.execute(tombstone);
     if (previous[0]?.host_id) enqueued.push({ ...a, hostId: previous[0].host_id });
-    return previous;
+    return a.admission ? [{ ...previous[0], ...admission }] : previous;
   },
 }));
 const actualHelpers = await import('./_helpers');
