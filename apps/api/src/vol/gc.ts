@@ -23,7 +23,7 @@ import { db, sql as rawSql } from '../db/client';
 // stub would fail at load on a name their stub lacks (db/poolSize.ts).
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
-import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
+import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
@@ -41,7 +41,7 @@ import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, typ
 import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
-import { reconcileVolumeDirectory } from './directory';
+import { directoryPass } from './directory';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -259,6 +259,25 @@ const RETENTION_UPDATE_BATCH = 5000;
  */
 export const RETENTION_READ_TIMEOUT_MS = 90_000;
 
+/** The longest a volume with nothing due goes unread: a removed pin or a lowered retention setting is noticed within this. */
+export const RETENTION_REVISIT_MS = DAY;
+
+/**
+ * When a volume's retention can next change anything: at once while a commit
+ * sits expired and unpurged (a new pin must revive it before the purge, and
+ * the purge does not look at pins), otherwise the first moment a commit
+ * crosses an age computeRetained judges (the hour its thinning starts, the
+ * horizon), and at the latest RETENTION_REVISIT_MS on.
+ */
+export function nextRetentionVisit(createdAts: number[], inTrash: boolean, now: number, days: number): number {
+  if (inTrash) return now;
+  let next = now + RETENTION_REVISIT_MS;
+  for (const at of createdAts) {
+    for (const due of [at + HOUR + 1, at + days * DAY + 1]) if (due > now && due < next) next = due;
+  }
+  return next;
+}
+
 /** ONE volume's retention: expire what fell out of it, revive what a new pin holds. Returns how many it expired. */
 export async function retainVolume(volumeId: string, now: number, opts: { keepLast: number; days: number }): Promise<number> {
   // Which statement failed and how long in, on the error: runRetention names
@@ -292,6 +311,14 @@ export async function retainVolume(volumeId: string, now: number, opts: { keepLa
     for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
       await sdb.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
     }
+    // visitedAt is when this read began, so a commit that lands during it
+    // still reads as new. An unwritten mark costs one more visit, nothing else.
+    const visitedAt = new Date(t0);
+    const nextAt = new Date(nextRetentionVisit(rows.map((r) => new Date(r.createdAt).getTime()),
+      toExpire.length > 0 || rows.some((r) => r.expiredAt && !keep.has(r.id)), now, opts.days));
+    await sdb.insert(volumeRetentionMarks).values({ volumeId, visitedAt, nextAt })
+      .onConflictDoUpdate({ target: volumeRetentionMarks.volumeId, set: { visitedAt, nextAt } })
+      .catch((e: any) => console.warn(`[vol] retention mark ${volumeId}: ${e?.message ?? e}`));
     return toExpire.length;
   } catch (e) {
     if (e && typeof e === 'object') Object.assign(e, { retentionStep: step, retentionMs: Date.now() - t0 });
@@ -309,12 +336,38 @@ export function retentionFailureLine(volumeId: string, e: any): string {
 /** How many skipped volumes the warn line names; the count covers the rest. */
 const RETENTION_FAILURES_NAMED = 3;
 
-/** Expire what fell out of retention, revive what a new pin holds, purge what expired 48 h ago. */
-export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
+/**
+ * The live volumes a retention pass must read: never read, due by their mark
+ * (retainVolume), or holding a commit newer than their last read. The window
+ * covers a commit whose transaction was still open when that read ran.
+ */
+async function retentionDueVolumes(now: number, all: boolean): Promise<Array<{ id: string }>> {
+  const every = () => sweepDb().select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
+  if (all) return every();
+  try {
+    return await sweepDb().execute(sql`
+    SELECT v.id FROM volumes v LEFT JOIN volume_retention_marks m ON m.volume_id = v.id
+     WHERE v.driver = 'vold' AND v.deleted_at IS NULL
+       AND (m.volume_id IS NULL OR m.next_at <= ${new Date(now).toISOString()}::timestamptz
+         OR EXISTS (SELECT 1 FROM volume_commits c WHERE c.volume_id = v.id AND c.created_at > m.visited_at - interval '10 minutes'))
+    `) as unknown as Array<{ id: string }>;
+  } catch (e: any) {
+    // Not knowing what is due must not stop retention: read them all.
+    console.warn(`[vol] retention: due volumes unreadable, reading every volume: ${e?.message ?? e}`);
+    return every();
+  }
+}
+
+/**
+ * Expire what fell out of retention, revive what a new pin holds, purge what
+ * expired 48 h ago. Reads only the volumes something can have changed on;
+ * `all` reads every one, for an operator's run.
+ */
+export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume, opts: { all?: boolean } = {}): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
   const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
   const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
   const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
-  const vols = await sweepDb().select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
+  const vols = await retentionDueVolumes(now, opts.all === true);
   let expired = 0;
   const failed: string[] = [];
   const named: string[] = [];
@@ -669,6 +722,9 @@ async function reapEndedRows(): Promise<number> {
             AND id NOT IN (SELECT s.mount_id FROM volume_merge_jobs u JOIN volume_commits s ON s.id = u.side_commit_id
                             WHERE ${UNRESOLVED_JOB} AND s.mount_id IS NOT NULL)
           LIMIT 5000)`,
+    // A mark says when to read a live volume again; a deleted one is never read.
+    sql`DELETE FROM volume_retention_marks WHERE volume_id IN (SELECT m.volume_id FROM volume_retention_marks m
+          LEFT JOIN volumes v ON v.id = m.volume_id WHERE v.id IS NULL OR v.deleted_at IS NOT NULL LIMIT 5000)`,
     // A purged commit may still be named by a live merge job or tag only if
     // something is badly wrong; those rows stay, the rest go.
     sql`DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
@@ -1929,7 +1985,7 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // Where this region's volumes live, for every other region (vol/directory.ts).
   // The first pass is the backfill; later passes repair missed best-effort writes.
   const directory = async () => {
-    const r = await reconcileVolumeDirectory();
+    const r = await directoryPass();
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
@@ -2066,7 +2122,7 @@ export async function startAdminGc(opts: { org?: string; retention: boolean; dry
   try { await writeAdminRun(run); } catch (e) { adminRunsLive.delete(run.id); await go?.().catch(() => {}); throw e; }
   void (async () => {
     try {
-      const retained = opts.retention && !opts.dryRun ? await runRetention(opts.now ?? Date.now()) : null;
+      const retained = opts.retention && !opts.dryRun ? await runRetention(opts.now ?? Date.now(), retainVolume, { all: true }) : null;
       const sweeps = go ? [await go()] : await runBlockSweep({ dryRun: opts.dryRun });
       await writeAdminRun({ ...run, state: 'done', finished_at: new Date().toISOString(), retained, sweeps });
     } catch (e: any) {
