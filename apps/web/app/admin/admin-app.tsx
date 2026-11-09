@@ -591,18 +591,37 @@ const useInterval = (fn, ms) => {
     };
   }, [ms]);
 };
+// One GET per token and URL at a time across the whole panel. Two mounted views
+// that read the same URL used to send it twice, 0.3 s apart (prod 2026-11-09:
+// the capacity alert bar and the overview's capacity plan; the sidebar's stuck
+// badge and the commands view). A mount or a poll joins a request for the same
+// key that is already in flight. A refresh or reload() never joins one: it
+// follows a write, and a request that started before the write can answer with
+// the state before it. Joined views share one parsed object: `data` is read-only.
+const sharedGets = new Map();
+const sharedGet = (key, path, token, fresh) => {
+  const running = sharedGets.get(key);
+  if (running && !fresh) return running;
+  const request = apiJSON(path, token);
+  sharedGets.set(key, request);
+  const done = () => { if (sharedGets.get(key) === request) sharedGets.delete(key); };
+  request.then(done, done);
+  return request;
+};
 const useFetch = (path, token, ms) => {
   const key = path ? `${token}:${path}` : null;
   const [result, setResult] = useState({ key: null, data: null, err: null, loading: false });
   const requestRef = useRef(0);
   const inflightRef = useRef(null);
-  const load = useCallback(() => {
+  // `fresh` is any argument: reload(true) or the pt:admin-refresh event. The
+  // mount and the interval call load() bare.
+  const load = useCallback((fresh) => {
     if (!path) return Promise.resolve();
-    if (inflightRef.current) return inflightRef.current;
+    if (inflightRef.current && !fresh) return inflightRef.current;
     const request = ++requestRef.current;
     const pending = (async () => {
     try {
-      const data = await apiJSON(path, token);
+      const data = await sharedGet(key, path, token, !!fresh);
       if (request !== requestRef.current) return;
       setResult({ key, data, err: null, loading: false });
     } catch (e) {
@@ -623,8 +642,9 @@ const useFetch = (path, token, ms) => {
     return () => { requestRef.current++; inflightRef.current = null; window.removeEventListener('pt:admin-refresh', load); };
   }, [load]);
   useInterval(load, path ? ms : 0);
+  const reload = useCallback(() => load(true), [load]);
   const current = result.key === key ? result : { data: null, err: null, loading: !!path };
-  return { data: current.data, err: current.err, loading: current.loading, reload: load };
+  return { data: current.data, err: current.err, loading: current.loading, reload };
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
