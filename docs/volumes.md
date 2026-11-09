@@ -314,8 +314,6 @@ curl -X PATCH "$PT_API_URL/v1/volumes/$VOL" -H "Authorization: Bearer $PT_TOKEN"
 
 The change applies from each mount's next start.
 
-> **Warning:** A pull fails with `volume_busy` while any process has a file open on the mount or its working directory inside it. The error lists each one (`pid`, command, and path). Close those files, and `cd /` before you run `pt-vol pull /data` from a shell.
-
 ### When two sandboxes change the same files
 
 Commits from different mounts merge file by file. The last commit to land wins each file it changed, as a whole file. Nothing is mixed inside a file.

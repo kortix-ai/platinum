@@ -46,8 +46,6 @@ The `guard` chain in `inet platinum_filter` matches guest traffic to link-local 
 | `drop` | Drops matches. |
 | `reject` | Rejects matches at once, so a probe fails fast. |
 
-> **Warning:** The default only counts. On any provider with a cloud metadata service, set `PT_EGRESS_GUARD_MODE=drop` or `reject` before you run untrusted code.
-
 ## Control egress per sandbox
 
 Set a policy at create time or with `POST /v1/sandboxes/:id/network`. The control plane validates it (`apps/api/src/api/network.ts`), and the host enforces it per TAP.
@@ -84,8 +82,6 @@ The `:18048` listener (`hosts/host-agent/cmd/host-agent/vsockrpc.go`) is protect
 | Bearer token | `PT_VSOCK_RPC_TOKEN` on the host must match `PT_VSOCK_PROXY_TOKEN` on the control plane. |
 
 Each host publishes its certificate to `POST /internal/hosts/:id/vsock-cert` at install and again every time the host agent starts. The control plane adds it to the bundle without a restart.
-
-> **Warning:** A host whose certificate is not in the bundle registers and heartbeats, but is never scheduled. Keep the bundle on persistent storage. If it is lost, restart the host agent on each host to publish again.
 
 ## Serve preview URLs
 

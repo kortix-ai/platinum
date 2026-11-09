@@ -66,8 +66,6 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `PT_SECRETS_ACTIVE_KID`, `PT_SECRETS_KEY_<KID>` | The org-secret keyring. Keep old kids when you rotate. |
 | `PT_VSOCK_PROXY_TOKEN` | Bearer for the control channel to each host's `:18048`. Copied by the installer. |
 
-> **Warning:** Losing `PT_SECRETS_KEY` or `PT_SIG_PRIVATE_KEY` makes stored secrets unreadable and signed snapshots invalid. Keep a copy of `.env` off the machine.
-
 ## Control accounts and sign-in
 
 | Setting | Default | Meaning |
