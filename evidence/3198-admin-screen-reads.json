@@ -2,8 +2,8 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "admin-screen-reads",
  "pr": 3198,
- "commit": "7c14081735187acc67ccc4923354131641de46af",
- "claim": "The admin templates tab stops waiting 14.5-17.9 s on a cold aggregate and polling 1.75 MB every 3 s; compute units and inference stop recomputing on each load.",
+ "commit": "02cf1021fe31cc09092bd4bfcebe0a47ceefa7d4",
+ "claim": "The admin templates tab stops waiting 14.5-17.9 s on a cold aggregate and polling 1.75 MB every 3 s; compute units and inference stop recomputing on each load; views that read one URL send it once.",
  "metrics": [
   {
    "name": "topology.json wall time on the first open of the templates tab after a quiet minute",
@@ -95,6 +95,17 @@
    "n": 1,
    "where": "prod",
    "source": "headless Chrome over the real admin panel, inference screen (CDP Network timings)"
+  },
+  {
+   "name": "capacity-plan.json requests when the overview opens (alert bar + capacity plan view)",
+   "unit": "requests",
+   "before": 2,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: CDP Network log of one headless overview open (calls 278 ms apart); after: apps/web/test/admin-fetch-lifecycle.test.mjs mounts two views on one URL and counts apiJSON calls"
   }
  ],
  "tests": [
@@ -151,6 +162,14 @@
    "command": "cd verify/giga && python3 -m unittest test_admin_screens",
    "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test/admin-fetch-lifecycle.test.mjs: views that mount on one URL send one request; reload() and the refresh event never take a pre-write answer",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/admin-fetch-lifecycle.test.mjs",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's useFetch: 2 requests for one URL (expected 1) in both new tests; a mutant that coalesces but lets reload() join fails the second test (expected 2 requests, received 1)"
   }
  ],
  "eval": [
