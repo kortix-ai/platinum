@@ -936,6 +936,35 @@ const VOLUME_PAGE = 500;
  * to 29: `done` stayed empty and every retry started the org over).
  */
 const ROOTS_PAGE = 2000;
+
+/**
+ * One page of a volume's kept commits, the sweep's roots, oldest first: only the
+ * rows that are neither expired nor purged, along volume_commits_kept_roots_idx
+ * (migrations/2026-11-09-background-sweep-indexes.sql). Exactly the rows the
+ * walk keeps; `kept` stays in the answer and the walk still skips a row that is
+ * not, so a database without the index answers the same set, only slower.
+ *
+ * PROD 2026-11-09 18:2x (read-only): volume_commits held 2.73 M rows (2 GB of
+ * heap), ~16% of them kept (a 1% sample: 4,484 of 27,810), and the walk read
+ * every row of a volume, purged and expired too (vol ...P25WEB9T: ~314k rows,
+ * 256 kept). In 60 one-second samples of backends waiting on IO it was the top
+ * reader, 156 backend-samples (2.6 backends on DataFileRead on average), ahead
+ * of the chunk catalog's claims (128).
+ */
+export function keptCommitsPageSql(volumeId: string, from: { at: string; id: string } | null, limit = ROOTS_PAGE) {
+  return sql`
+    SELECT id, created_at::text AS at, image_sha, index_sha, (expired_at IS NULL AND purged_at IS NULL) AS kept
+      FROM volume_commits
+     WHERE volume_id = ${volumeId} AND expired_at IS NULL AND purged_at IS NULL
+       ${from ? sql`AND created_at >= ${from.at}::text::timestamptz AND (created_at, id) > (${from.at}::text::timestamptz, ${from.id})` : sql``}
+     ORDER BY created_at, id
+     LIMIT ${limit}`;
+}
+// The page boundary goes in as text (created_at::text, microseconds) and is cast in SQL. Cast as
+// `$n::timestamptz`, the server types the parameter timestamptz and postgres.js serializes it as
+// new Date(x).toISOString() (postgres/src/types.js), milliseconds: the boundary fell below the last
+// row's created_at and every page read that row again (backgroundSweepIndexes.int.test.ts saw 2
+// duplicates in 428 rows over pages of 150).
 /** Volumes recordSweep takes at once: its catch-up reads every commit of them since their last sweep. */
 const RECORD_PAGE = 20;
 
@@ -1101,22 +1130,14 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
     },
     async roots(v) {
       // The volume's retained commits, ROOTS_PAGE rows a statement in
-      // (created_at, id) order along volume_commits_volume_created_idx. The
-      // expired ones are filtered here, not in the statement: filtered there,
-      // a page could read every expired row of the volume to fill itself.
-      // A commit made while this reads is no less safe than one made after
-      // it: what it reaches is younger than the trash window, or claimed.
+      // (created_at, id) order (keptCommitsPageSql). A commit made while this
+      // reads is no less safe than one made after it: what it reaches is
+      // younger than the trash window, or claimed.
       const roots: SweepRoot[] = [];
       let after: { at: string; id: string } | null = null;
       for (;;) {
         const from: { at: string; id: string } | null = after;
-        const page = await dbRetry(`${org} roots of ${v.id}`, () => sdb.execute(sql`
-          SELECT id, created_at::text AS at, image_sha, index_sha, (expired_at IS NULL AND purged_at IS NULL) AS kept
-            FROM volume_commits
-           WHERE volume_id = ${v.id}
-             ${from ? sql`AND created_at >= ${from.at}::timestamptz AND (created_at, id) > (${from.at}::timestamptz, ${from.id})` : sql``}
-           ORDER BY created_at, id
-           LIMIT ${ROOTS_PAGE}`)) as Array<{ id: string; at: string; image_sha: string; index_sha: string | null; kept: boolean }>;
+        const page = await dbRetry(`${org} roots of ${v.id}`, () => sdb.execute(keptCommitsPageSql(v.id, from))) as Array<{ id: string; at: string; image_sha: string; index_sha: string | null; kept: boolean }>;
         for (const c of page) {
           if (!c.kept) continue;
           const dir = commitDir(s3.cfg, org, v.id, c.id);

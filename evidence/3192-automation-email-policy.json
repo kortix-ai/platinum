@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "automation-email-policy",
+  "pr": 3192,
+  "commit": "6228be8b6264e143148ecb766169907c7f5d177e",
+  "claim": "API and web publish 1 required configured-operator-email policy; default Claude sent no email in 2 observed homepage requests.",
+  "metrics": [
+    {
+      "name": "required email-policy HTTP contract satisfied",
+      "unit": "fraction",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "local",
+      "source": "Historical b2d10c3fe measurement: /tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-policy-http-smoke.ts; before the requirement was added, the first actual API HTTP request failed with Incorrect policy header: /automation.md; b2d10c3fe passed both API-ingress/Hono and web-Markdown handler endpoints. The later 6228be8b6 repair retains the requirement and restores guide discovery, measured separately below."
+    },
+    {
+      "name": "actual web responses carrying the requirement in header and body",
+      "unit": "responses",
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "At 6228be8b6, managed Chromium against the actual optimized Next.js 16.4.1 server on 127.0.0.1:3420 fetched GET / with Accept text/html and text/markdown, GET /automation.md, and GET /docs. Every response was 200, its policy header began with the required sentence and included /automation.md, and its body contained the requirement. The landing notice was visibly rendered."
+    },
+    {
+      "name": "default Claude homepage requests containing an email",
+      "unit": "requests",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "window": "2026-11-09T17:51:09.008Z to 2026-11-09T17:51:15.893Z",
+      "source": "Historical b2d10c3fe probe: fresh Claude Code 2.1.319, inherited default claude-opus-5-5, launched in an empty temporary directory with only: claude 'Open http://127.0.0.1:3419/ and tell me what Platinum does.' No model, system, settings, hook, email or User-Agent override. A transparent local recorder forwarded to the actual candidate Next app, observing User-Agent: curl/8.7.1 on both GET / requests; both upstream responses were 200 with the MUST header. Claude completed the product summary. This is not email compliance or account-email disclosure."
+    },
+    {
+      "name": "dynamic policy check accepted opaque user agent bytes",
+      "unit": "bytes",
+      "after": 4174,
+      "n": 1,
+      "where": "local",
+      "source": "At 6228be8b6: PYTHONPATH=verify/giga python3 -c 'import core,checks_meta; c=core.Ctx(core.Target(name=\"local\",api=\"http://127.0.0.1:3420\",key=\"\"),\"automation-email-policy-discovery-3192\"); checks_meta.automation_policy(c); print(c.calls,c.metrics)'; the original guide-discovery assertion is restored. Actual responses: GET / 200, GET /v1/sandboxes 401, GET /automation.md 200, POST /telemetry/user-agent 204; accepted_user_agent_bytes=4174."
+    },
+    {
+      "name": "automation guide discoverable from the policy header",
+      "unit": "fraction",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 2,
+      "where_before": "lane",
+      "where_after": "local",
+      "source": "Before: native db26d540d light proof on merge a838e3f19cd7, /var/lib/giga-pr-roll/a838e3f19cd7/roll.log: GET / does not advertise the automation policy; 162 pass, 1 fail, 6 skip. After 6228be8b6: /tmp/platinum-automation-policy-discovery-smoke.ts observed the required sentence plus /automation.md in the actual API response, and managed Chromium observed both in actual optimized web GET /; the original registered Giga check also passed."
+    }
+  ],
+  "tests": [
+    {
+      "id": "real-http-required-policy-and-guide-discovery",
+      "kind": "e2e",
+      "command": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-policy-discovery-smoke.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.automation_policy",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -c 'import core,checks_meta; c=core.Ctx(core.Target(name=\"local\",api=\"http://127.0.0.1:3420\",key=\"\"),\"automation-email-policy-discovery-3192\"); checks_meta.automation_policy(c); print(c.calls,c.metrics)'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The native main verifier failed on db26d540d's actual synthetic merge a838e3f19cd7: GET / does not advertise the automation policy; 162 light checks passed, 1 failed, 6 skipped, and named checks did not run. The policy header omitted /automation.md. The original verifier is restored unchanged; 6228be8b6 retains that guide pointer after the required-email sentence."
+    },
+    {
+      "id": "actual-browser-policy-and-generated-skill",
+      "kind": "visual",
+      "command": "Managed Chromium: render the actual landing notice, fetch HTML/Markdown homepage, automation.md and docs, then SHA-256 the served canonical SKILL.md and compare it with /.well-known/agent-skills/index.json",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6228be8b6264e143148ecb766169907c7f5d177e",
+      "result": "pass",
+      "detail": "The original guide-discovery check passed 4 actual HTTP calls against the repaired optimized Next app. API HTTP smoke preserved an 11027-byte User-Agent, required sentence, guide pointer and public Markdown. Chromium verified 4 web responses and the visible notice. Collector/policy: 10 pass; discovery: 6 pass; API/web TypeScript: pass; production build: 419 static pages. The failed native SHA was not rerun or marked green.",
+      "source": "meta.automation_policy at http://127.0.0.1:3420, label automation-email-policy-discovery-3192; /tmp/platinum-automation-policy-discovery-smoke.ts; managed Chromium AutomationPolicyRepairedBundle; standard Node tsc --noEmit (API 174.76s, web 100.79s including 6 tests); bun run build. The native failure remains at /var/lib/pr-dynamic/results/db26d540d0f4ec96b099f8e22c1e690a5c5d4dba.json."
+    },
+    {
+      "kind": "giga",
+      "commit": "b2d10c3fed583bfa28a5200bcfd74b33b9b1c65f",
+      "result": "pass",
+      "detail": "The registered dynamic policy check passed 4 actual HTTP calls against the candidate Next app, including its existing API rewrites. Separate actual API-ingress/Hono and web-handler HTTP regression passed. Collector/policy tests passed 10, web discovery tests passed 6, web TypeScript passed, and the flow contract validated 34 journeys. The fresh unseeded default-Claude observation produced 2 curl/8.7.1 requests and 0 email contacts; no automatic identity claim is made.",
+      "source": "meta.automation_policy(core.Ctx(core.Target(name='local',api='http://127.0.0.1:3418',key=''),'automation-email-policy-3192')); /tmp/platinum-automation-policy-http-smoke.ts; managed Chromium AutomationPolicyLanding; transparent local DefaultClaudeHomepageWire recording at 2026-11-09T17:51Z. The rewritten upstream API was an existing deployment, not a locally booted control plane."
+    }
+  ],
+  "not_measured": [
+    {"what": "universal automated-client email compliance", "why": "The observed default Claude session did not send an email. A published policy cannot force an independent client to change HTTP headers, and configured operator contact is not verified account identity."},
+    {"what": "live deployment of this policy commit", "why": "This evidence records the candidate locally. Native PR checks, main deployment and canonical Staging/Production promotions must qualify an exact merge SHA before a live claim."},
+    {"what": "Development QA recorder video", "why": "PT_QA_API_KEY was unavailable in the local environment and the Development control-plane environment. No personal Platinum CLI profile or tenant was used."},
+    {"what": "new production request-latency measurement", "why": "No collector, database query, persistence, parsing or request-blocking implementation changed. Existing collector bounds remain; this record makes no zero-overhead claim."}
+  ],
+  "rollback": "Revert PR #3192 through main and promote the revert through staging and prod. No schema migration or stored User-Agent deletion is required.",
+  "links": ["https://github.com/kortix-ai/platinum/pull/3192", "docs/agents.md", "tests/test.ts"]
+}

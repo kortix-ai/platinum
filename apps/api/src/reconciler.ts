@@ -4536,23 +4536,23 @@ export function startAttemptedWithin(window: SQL): SQL {
        AND a.created_at > NOW() - ${window})`;
 }
 
-export async function enforceAutoArchive(): Promise<void> {
-  // Bounded per host. The host executes at most archiveGate's width of archives
-  // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
-  // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
-  // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
-  // stuck-command reaper, and burns max_attempts until it's marked failed. Every
-  // one of those is a healthy box that lands back in 'stopped' having done
-  // nothing — and the whole fleet's archive throughput goes to retry churn.
-  // Nothing capped this: the sweep flipped EVERY eligible row in one tick.
-  // Reproduced 2026-07-27 (254 enqueued at once) and throttled by hand.
-  //
-  // 4 = twice the gate, so a host always has the next archive ready the instant
-  // one finishes, and never a backlog deeper than a few minutes. Oldest-idle
-  // first, so a box can't starve behind newer ones; the rest are simply picked up
-  // on a later tick. Idle boxes are not urgent — steady drain beats a thundering
-  // herd. Hardcoded on purpose (no env knob for something with one right answer).
-  const archRows = await db.execute(sql`
+/**
+ * The auto-archive sweep's candidates (enforceAutoArchive): stopped boxes past
+ * their window, at most 4 in flight per host. Its two per-box probes of
+ * host_commands (a done unarchive within the window, a start attempted within
+ * it) go along host_commands_sbx_wake_idx
+ * (migrations/2026-11-09-background-sweep-indexes.sql), not every command the
+ * box ever had.
+ *
+ * PROD 2026-11-09 18:2x, read-only EXPLAIN (ANALYZE, BUFFERS) of one pass: 16.4 s.
+ * The unarchive probe went along host_commands_sbx_idx and dropped 104 commands
+ * per box (29 boxes, 2,916 buffers from disk), the start probe 450 more; neither
+ * op set had a narrower index (243 unarchives and 1,050 fetch_snaps of ~850k
+ * rows). pg_stat_activity samples (platinum-cp-ctl) caught a new pass about every
+ * 20 s, 5.5-16.5 s into its run, on DataFileRead.
+ */
+export function autoArchiveCandidatesSql(): SQL {
+  return sql`
     WITH inflight AS (
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
@@ -4639,7 +4639,26 @@ export async function enforceAutoArchive(): Promise<void> {
        LEFT JOIN inflight i ON i.host_id = e.host_id
      WHERE e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
      ORDER BY e.host_id, e.rn
-  `);
+`;
+}
+
+export async function enforceAutoArchive(): Promise<void> {
+  // Bounded per host. The host executes at most archiveGate's width of archives
+  // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
+  // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
+  // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
+  // stuck-command reaper, and burns max_attempts until it's marked failed. Every
+  // one of those is a healthy box that lands back in 'stopped' having done
+  // nothing — and the whole fleet's archive throughput goes to retry churn.
+  // Nothing capped this: the sweep flipped EVERY eligible row in one tick.
+  // Reproduced 2026-07-27 (254 enqueued at once) and throttled by hand.
+  //
+  // 4 = twice the gate, so a host always has the next archive ready the instant
+  // one finishes, and never a backlog deeper than a few minutes. Oldest-idle
+  // first, so a box can't starve behind newer ones; the rest are simply picked up
+  // on a later tick. Idle boxes are not urgent — steady drain beats a thundering
+  // herd. Hardcoded on purpose (no env knob for something with one right answer).
+  const archRows = await db.execute(autoArchiveCandidatesSql());
 
   // PER-ORG BACKGROUND HEAVY-OP CAP. The per-host bound above stops one HOST
   // drowning, but nothing stopped one ORG from spreading background heavy ops
