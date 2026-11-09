@@ -47,6 +47,8 @@ docker compose up -d
 
 Let's Encrypt allows 50 new certificates per registered domain per week. For many previews, use one **wildcard** certificate instead.
 
+Shared test domains such as `sslip.io` and `nip.io` share those Let's Encrypt limits with everyone who uses them, so certificates there are often refused. Use your own domain for anything real.
+
 ## Use a wildcard certificate
 
 A wildcard needs the DNS-01 challenge. The stock Caddy image has no DNS modules, so build one with yours:

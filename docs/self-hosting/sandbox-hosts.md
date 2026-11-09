@@ -31,7 +31,7 @@ curl -s -X POST https://api.example.com/v1/admin/hosts/bootstrap-tokens \
 |---|---|---|
 | `label` | none | Free text, shown when you list tokens. |
 | `region` | none | The region the host joins. The installer refuses to run without one. |
-| `zone` | the region | The zone within the region. |
+| `zone` | the region | The zone within the region. The response shows `zone: null` when you omit it, but the command passes the region as the zone. |
 | `ttl_seconds` | `86400` | Token lifetime, from 60 seconds to 7 days. |
 
 The response carries `install_command` and `token_returned_once`. The plaintext token appears only in this response.
@@ -40,7 +40,7 @@ Regions come from the `placement.regions` config key. To add your own, see [Conf
 
 ## Run the installer
 
-Run the printed `install_command` as root on the new machine.
+Run the printed `install_command` on the new machine as a user with sudo. It already includes `sudo bash`, so do not add another.
 
 ```bash
 # on the sandbox host
@@ -52,13 +52,15 @@ The arguments after the token are the API URL, region and zone. When the control
 
 The installer logs to `/var/log/platinum-install.log` and reboots the machine when it is done. Set `PT_INSTALL_REBOOT=0` to reboot yourself.
 
+The whole run takes about 6 to 7 minutes, including the reboot. The machine needs outbound internet and working DNS: the hypervisor stage may build Cloud Hypervisor from source, which fetches from GitHub, crates.io and container registries.
+
 | Stage | Work |
 |---|---|
 | Preflight | Checks for `/dev/kvm` and `apt`, announces the host to the control plane |
 | Bundle | Downloads the host agent, guest agent, volume helper and guest kernel, built from the same commit as the server |
 | Bootstrap | Packages, sysctls, the XFS data directory, kernel boot parameters |
 | Network | The `pt-br0` bridge and NAT |
-| Hypervisor | Cloud Hypervisor and the guest kernel |
+| Hypervisor | Cloud Hypervisor, built from source when possible and downloaded otherwise, and the guest kernel |
 | Control channel | A TLS certificate for `:18048`, firewalled to the control plane |
 | Config | `/etc/platinum/host.env`, with the region, object storage keys and the fleet profile |
 | Edge proxy | `platinum-edge-proxy` on `:80`, for preview URLs |
@@ -83,6 +85,12 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" https://api.example.com/v1/admin
 ```
 
 Each host row carries its `state` and `hb_age_s`, the seconds since its last heartbeat. A host gets sandboxes once it is `ready`.
+
+## Reboot a host
+
+A reboot stops every micro-VM on the host, and the host agent does not bring them back. Once the host is `ready` again, its sandboxes that were `running` move to `failed-start`. Their disks are kept, but processes and memory are gone.
+
+Drain the host first when you can: see [Upgrades](upgrades.md). Otherwise call `POST /v1/sandboxes/<id>/start` on each `failed-start` sandbox to boot it again.
 
 ## Open the network paths
 
