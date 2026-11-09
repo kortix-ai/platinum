@@ -362,7 +362,7 @@ export async function ensureSubimage(
   const start = (target: CommitRecord) => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
-      SELECT id, status, error_message,
+      SELECT id, status, error_message, result->>'code' AS code, payload->>'maxBytes' AS max_bytes,
              created_at > now() - make_interval(secs => ${Math.max(0, opts.reuseFailureS ?? 0)}) AS recent
         FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
@@ -372,6 +372,12 @@ export async function ensureSubimage(
     `) as any[];
     // Done but with no image row (the hit above found none): a retention sweep took it, or its result was lost; ask again (a cached image answers at once).
     if (existing[0]?.id && existing[0].status !== 'failed' && existing[0].status !== 'done') return { cmdId: existing[0].id as string, enqueued: false };
+    // Refused at everything the volume can hold: the same build refuses the
+    // same way, so it answers at once. One refused under a smaller limit (the
+    // folder cap, from a control plane before this one) is built again.
+    if (existing[0]?.status === 'failed' && existing[0].code === 'sub_path_too_large' && Number(existing[0].max_bytes) >= subPathImageMaxBytes(vol)) {
+      throw deriveFailed(existing[0].error_message);
+    }
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
     }

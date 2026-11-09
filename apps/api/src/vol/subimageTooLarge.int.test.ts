@@ -103,3 +103,10 @@ dbTest('a finished derivation whose image row is gone is built again', async () 
   expect(await ask(h, 'gone')).toBe('pending');
   expect(await builds(h, 'gone')).toBe(2);
 });
+
+dbTest('a derivation refused at the volume\'s own size answers at once and is not built again', async () => {
+  const h = await head();
+  await failed(h, 'full', { error: 'sub_path_too_large: cannot build', result: { code: 'sub_path_too_large', bytes: CAP + 1 }, maxBytes: SIZE });
+  expect(await ask(h, 'full')).toBe('503 unavailable');
+  expect(await builds(h, 'full')).toBe(1);
+});

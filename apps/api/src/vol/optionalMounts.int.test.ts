@@ -93,11 +93,11 @@ async function subimage(volId: string, commitId: string, sub: string) {
 }
 
 /** A derivation of (commit, folder) that already failed, as the gateway reports it. */
-async function failedDerivation(volId: string, commitId: string, sub: string, o: { tooLarge?: number } = {}) {
+async function failedDerivation(volId: string, commitId: string, sub: string, o: { tooLarge?: number; maxBytes?: number } = {}) {
   const result = o.tooLarge ? { code: 'sub_path_too_large', bytes: o.tooLarge } : {};
   await pg`INSERT INTO host_commands (id, host_id, op, payload, status, error_message, result, created_at)
            VALUES (${`cmd_${crypto.randomUUID().replace(/-/g, '')}`}, ${HOST}, 'volume.gateway.subimage',
-                   ${pg.json({ volumeId: volId, orgId: ORG, commit: { commitId }, subPath: sub, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES) })},
+                   ${pg.json({ volumeId: volId, orgId: ORG, commit: { commitId }, subPath: sub, maxBytes: o.maxBytes ?? cfgNumber(K.VOL_SUBDIR_MAX_BYTES) })},
                    'failed', ${o.tooLarge ? 'sub_path_too_large: the folder is larger than a sub_path mount allows' : OVER_BUDGET},
                    ${pg.json(result)}, now())`;
 }
@@ -215,9 +215,9 @@ dbTest('a required node mount of a drive folder whose head is not derived opens 
   expect([r.mounted_commit_id, r.base_commit_id, r.state]).toEqual([drive.c1, drive.c1, 'pending']);
 });
 
-dbTest('a derivation a host refused for size is a failed derivation: an optional mount is held pending, a required one is 503', async () => {
+dbTest('a derivation a host refused at the volume\'s own size answers at once: an optional mount is held pending, a required one is 503', async () => {
   const drive = await volume();
-  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
+  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3, maxBytes: 100 * 1024 ** 3 });
   const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
   expect(res.status, await res.clone().text()).toBe(201);
   const m = (await res.json() as any).volume_mounts[0];
