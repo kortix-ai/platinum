@@ -43,7 +43,7 @@ Use your own hostname: `setup.sh` refuses the `api.example.com` placeholder.
 | Flag | Effect |
 |---|---|
 | `--domain` | The API hostname Caddy serves. Required on the first run. |
-| `--email` | Added to `PT_ADMIN_EMAILS`, and used as the Let's Encrypt contact. |
+| `--email` | Added to `PT_ADMIN_EMAILS`, and used as the Let's Encrypt contact. With no email provider, confirm it after signing up: see [Console](console.md#without-an-email-provider). |
 | `--version` | The image tag. Defaults to the release a `vX.Y.Z` checkout is at, else the value in `.env`. |
 | `--private-ip` | The address sandbox hosts reach this machine on. Detected when omitted. |
 | `--sbx-domain` | Turns on preview URLs. See [Domains & TLS](domains-tls.md). |

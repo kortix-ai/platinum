@@ -26,6 +26,24 @@ Open `https://app.example.com/dashboard` and sign up with an address listed in `
 
 A listed address can always sign up, even in `invite-only` mode. It becomes a platform admin once the address is verified: through the emailed link, or by signing in with Google.
 
+### Without an email provider
+
+With no email provider and no Google sign-in, no verification link arrives. Sign up in the console first, then confirm the address from the control plane with the password you just chose:
+
+```bash
+# on the control plane, in platinum/infra/compose
+ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
+read -rsp 'Console password: ' PW; echo
+jq -n --arg email you@example.com --arg password "$PW" '{$email, $password}' |
+  curl -fsS -X POST https://api.example.com/internal/admin/admin-emails/confirm \
+    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d @-
+unset PW
+```
+
+The response is `{"email":"you@example.com","role":"admin"}`. Reload the console and `/admin` opens.
+
+The address must be in `PT_ADMIN_EMAILS`, and the password must match the account. A `password_mismatch` answer means someone else registered the address before you did: do not confirm it. A `no_account` answer means the console sign-up has not happened yet.
+
 A regular account still creates sandboxes and API keys in its own organization. The `ADMIN_TOKEN` covers operator tasks either way.
 
 ## Create an API key

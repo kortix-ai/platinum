@@ -87,4 +87,4 @@ An app's own `404` usually means it listens on `127.0.0.1`. Bind it to `0.0.0.0`
 |---|---|
 | No email arrives | With no provider, the log shows `[email] no provider configured` and nothing is sent. Set `RESEND_API_KEY` or `MAILTRAP_API_TOKEN`. |
 | Sign-up refused | `PT_SIGNUP_MODE` is `invite-only` or `closed`. Use an address in `PT_ADMIN_EMAILS`, or invite it. |
-| Signed in, but not a platform admin | The address is not verified yet. See [Console](console.md#create-the-first-account). |
+| Signed in, but not a platform admin | The address is not verified yet. With no email provider, confirm it with the admin token. See [Console](console.md#without-an-email-provider). |
