@@ -112,6 +112,21 @@ def parse_at(s):
         return None
 
 
+def gate_run(runs):
+    """(the tests.yml run whose gate to rerun, None) or (None, why not). Admitted runs of one head share the
+    `checks` concurrency group with cancel-in-progress: rerunning a gate job puts its run back in the group
+    and cancels whichever run of the head is still going. 2026-11-09 #3156: the opened and labeled runs
+    started in the same second; the gate rerun of the one that had been cancelled at its start cancelled the
+    other 13 min into api-int, and every job read CANCELLED. So: no rerun while any run of the head is not
+    completed (its own gate reads the status when it runs), and never the gate of a cancelled run."""
+    if any(r.get("status") != "completed" for r in runs):
+        return None, "suite still running (its gate reads the status itself)"
+    done = [r for r in runs if r.get("conclusion") != "cancelled"]
+    if not done:
+        return None, "every run of this head was cancelled: no gate to rerun"
+    return max(done, key=lambda r: r.get("id", 0)), None
+
+
 # ------------------------------------------------------------------ GitHub and bench I/O
 class GitHub:
     def __init__(self, repo, token):
@@ -172,10 +187,12 @@ class GitHub:
         return st == 201
 
     def rerun_gate(self, sha):
-        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=5")
+        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=20")
         if st != 200 or not runs or not runs.get("workflow_runs"):
             return "no tests.yml run"
-        run = runs["workflow_runs"][0]
+        run, why = gate_run(runs["workflow_runs"])
+        if run is None:
+            return why
         st, jobs = self.call("GET", f"/repos/{self.repo}/actions/runs/{run['id']}/jobs?per_page=100")
         gate = [j for j in (jobs or {}).get("jobs", []) if j.get("name") == "gate"] if st == 200 else []
         if not gate:

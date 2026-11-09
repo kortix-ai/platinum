@@ -128,6 +128,31 @@ class Handle(unittest.TestCase):
         self.assertEqual(pdc.handle(fix(5, old), g, b, NOW, log=lambda *_: None, current="pending", allowed=False,
                                     report=lambda n, r: "ok"), "post")
 
+    def test_no_gate_rerun_while_a_run_of_the_head_is_going_and_never_a_cancelled_runs(self):
+        # 2026-11-09 #3156: a gate rerun of the run cancelled at its start cancelled the live run (api-int 13 min in).
+        live = [{"id": 2, "status": "in_progress", "conclusion": None},
+                {"id": 1, "status": "completed", "conclusion": "cancelled"}]
+        self.assertEqual(pdc.gate_run(live), (None, "suite still running (its gate reads the status itself)"))
+        done = [{"id": 1, "status": "completed", "conclusion": "success"},
+                {"id": 2, "status": "completed", "conclusion": "cancelled"},
+                {"id": 3, "status": "completed", "conclusion": "failure"}]
+        self.assertEqual(pdc.gate_run(done)[0]["id"], 3)                       # newest that was not cancelled
+        self.assertIsNone(pdc.gate_run([{"id": 1, "status": "completed", "conclusion": "cancelled"}])[0])
+
+    def test_rerun_gate_posts_nothing_while_the_suite_runs(self):
+        calls = []
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        def call(method, path, body=None):
+            calls.append((method, path))
+            if "/runs?head_sha=" in path:
+                return 200, {"workflow_runs": [{"id": 2, "status": "queued", "conclusion": None},
+                                               {"id": 1, "status": "completed", "conclusion": "cancelled"}]}
+            return 200, {"jobs": [{"id": 9, "name": "gate", "status": "completed"}]}
+        g.call = call
+        self.assertIn("still running", g.rerun_gate(SHA))
+        self.assertEqual([m for m, _ in calls], ["GET"])                       # no jobs read, no rerun posted
+
     def test_the_commit_date_is_read_from_the_commit(self):
         g = pdc.GitHub.__new__(pdc.GitHub)
         g.repo = REPO
