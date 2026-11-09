@@ -53,6 +53,7 @@ mock.module('./email/client', () => ({
   appBaseUrl: () => 'http://localhost:3001',
 }));
 
+process.env.PT_AUTH_TRUSTED_ORIGINS = 'https://platinum.dev,https://api.platinum.dev,https://*.platinum.dev';
 const { auth, pinCallbackToAppOrigin } = await import('./auth/index');
 const { renderVerifyEmail } = await import('./email/templates/verify');
 

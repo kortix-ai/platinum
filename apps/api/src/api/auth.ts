@@ -151,6 +151,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
       oauthProviders,
+      // Who to ask for access when signups are closed. Null = the sign-in page names no one.
+      accessEmail: process.env.PT_ACCESS_EMAIL?.trim() || null,
     });
   })
 
