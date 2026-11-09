@@ -411,6 +411,29 @@ class SandboxLogs(BaseModel):
     truncated: bool = Field(..., description='The file has more lines than were returned.')
 
 
+class Severity(Enum):
+    info = 'info'
+    warn = 'warn'
+    error = 'error'
+
+
+class SandboxEvent(BaseModel):
+    """
+    One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.
+    """
+    id: str = Field(..., description='Opaque event id; pass the last one as ?before= for the next page.')
+    time: AwareDatetime
+    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational.')
+    severity: Severity
+    message: str = Field(..., description='A short sentence for people. Do not parse it; use `type`.')
+    detail: dict[str, float] = Field(..., description='Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.')
+
+
+class SandboxEvents(BaseModel):
+    events: list[SandboxEvent] = Field(..., description='Newest first.')
+    next_cursor: str | None = Field(..., description='Pass as ?before= to read older events; null when there are none.')
+
+
 class State(Enum):
     pending = 'pending'
     provisioning = 'provisioning'

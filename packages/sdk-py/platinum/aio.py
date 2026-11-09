@@ -844,6 +844,10 @@ class AsyncSandbox:
     async def metrics(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/metrics"))
 
+    async def events(self, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/events",
+                                     query={"limit": limit, "before": before}))
+
     async def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/usage",
                                      query={"since_ms": since_ms}))
