@@ -126,7 +126,9 @@ dbTest('blocked claim reads placement/host/env committed while it waited, not th
   expect(out.facts!.taken.internalIp).toBe('10.42.28.222'); expect(out.facts!.sourceHost!.id).toBe(other);
   expect(out.facts!.rootSandbox).toBe(true); expect(out.facts!.placementRows).toHaveLength(1);
   expect(out.facts!.taken.envVersion).toBe((await pg`SELECT env_version FROM sandboxes WHERE id = ${id}`)[0]!.env_version);
-});
+// The wait above allows 15 s, so the test needs longer than bun's 5 s default: #3125 widened the wait and the
+// test still died at 5000 ms on main's deploy of 9db51fa56 (2026-11-09).
+}, 30_000);
 dbTest('archived race is distinguishable; failed-start remains eligible only with started_at', async () => {
   const archived = await fixture('archived'); const a = await claimResidentStart(archived, claim(archived));
   expect(a.claimed[0].state).toBe('unarchiving'); expect(new Date(a.claimed[0].prev_billable_since).getTime()).toBeGreaterThan(0);
