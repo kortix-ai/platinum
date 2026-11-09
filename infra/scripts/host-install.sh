@@ -121,7 +121,7 @@ cat > /etc/containers/registries.conf.d/00-platinum-unqualified.conf <<'REGEOF'
 unqualified-search-registries = ["docker.io"]
 REGEOF
 chmod 0644 /etc/containers/registries.conf.d/00-platinum-unqualified.conf
-podman info --format '{{.Registries}}' | grep -q 'docker.io' \
+grep -q 'docker.io' <<<"$(podman info --format '{{.Registries}}')" \
   || { echo "FATAL: podman still has no unqualified-search registry — short-name builds would fail" >&2; exit 1; }
 
 # podman's image store (/var/lib/containers/storage) and the dir it stages each
@@ -172,7 +172,7 @@ log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-
 # after installing OUR fork. We rebuild only if that marker is missing or CH isn't v52
 # — so a host can never silently keep an un-forked CH (the fork reports plain v52.0.0,
 # indistinguishable from upstream by --version, which is exactly why we use a marker).
-if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
+if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! grep -q v52 <<<"$(/usr/local/bin/cloud-hypervisor --version 2>&1)"; then
   bash "$REPO_DIR/infra/ch/install.sh"
 fi
 cloud-hypervisor --version
@@ -369,11 +369,13 @@ EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED
 # these, so a host installed with it ran with S3 off (no volumes, no CAS
 # templates, no backups) although the runbook passes them. The installer env
 # wins (a rotated key), else the host keeps its current value on a reinstall.
-# The endpoint is host[:port] with no scheme, as the host-agent's client wants.
-S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX; do
+# The endpoint keeps its scheme: the host-agent accepts host[:port] or
+# http(s)://host[:port] and an explicit scheme decides TLS, so stripping it
+# would turn a plain-HTTP store into an HTTPS dial. A bare host is unchanged.
+S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX PT_S3_USE_SSL; do
   _v=$(printenv "$_k" || true)
   if [ -z "$_v" ] && [ -r /etc/platinum/host.env ]; then _v=$(sed -n "s/^$_k=//p" /etc/platinum/host.env | tail -1); fi
-  [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#^https\{0,1\}://##' -e 's#/*$##')
+  [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#/*$##')
   _v=$(printf %s "$_v" | tr -d '\r\n')
   if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
 done)
@@ -393,7 +395,7 @@ PT_L2_ISOLATION=enforce
 HOSTENV
 [ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
 [ -z "$S3_CARRY" ] || printf '%s\n' "$S3_CARRY" >> /etc/platinum/host.env
-printf '%s\n' "$S3_CARRY" | grep -q '^PT_S3_BUCKET=' || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
+grep -q '^PT_S3_BUCKET=' <<<"$S3_CARRY" || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -535,7 +537,7 @@ systemctl daemon-reload
 systemctl enable platinum-edge-proxy
 systemctl restart platinum-edge-proxy
 sleep 2
-if ss -ltn 2>/dev/null | grep -qE ':80 '; then
+if grep -qE ':80 ' <<<"$(ss -ltn 2>/dev/null)"; then
   log "edge-proxy active on :80 ✓"
 else
   echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."

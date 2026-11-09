@@ -186,6 +186,7 @@ await sbx.restore();                        // roll back to the latest snapshot
 | `rename(name)` / `archive()` | Relabel, or archive to free resources |
 | `delete()` / `kill()` | Destroy (`kill` is an alias) |
 | `metrics()` / `usage({ sinceMs? })` | Live cpu/mem/disk, and billed usage |
+| `events({ limit?, before? })` | What happened to this sandbox, newest first: `{ events: [{ id, time, type, severity, message, detail }], next_cursor }`. Pass `next_cursor` as `before` for older events |
 
 | Snapshots | |
 |---|---|

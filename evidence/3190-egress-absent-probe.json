@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "egress-absent-probe",
+  "pr": 3190,
+  "commit": "0e87fec86b9c311dafa5bcef71d235f2dc90a947",
+  "claim": "Resume skips two nft forks when the kernel confirms the egress chain is absent: network_setup 18.5 to 16.0 ms on the twin, host total resume_ms held.",
+  "metrics": [
+    {
+      "name": "resume_phase_resume_network_setup_ms",
+      "unit": "ms",
+      "before": 18.5,
+      "after": 16.0,
+      "n": 11,
+      "where": "bench",
+      "source": "Twin epoch parity5, median of finished runs. Base 27b2387548a3 (8 runs): 20261109T112242-27b2387548a3-25162 \u2026 20261109T133137-27b2387548a3-8747. Candidate 0e87fec86b9c (11 runs): 20261109T115710-0e87fec86b9c-17090 \u2026 20261109T135547-0e87fec86b9c-27728. resume_ms 146 -> 147 ms (held, noise 5.8%); other resume phases +4.0 ms inside their noise."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/egress_absent_native_test.go::TestEgressAbsenceSkipsOnlyKernelConfirmedAbsent",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestEgressAbsence -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Run on the bench CP (go1.26.10, linux) on the candidate tree with only network.go's 6-line wiring reverted to base 27b23875 (new probe file and test kept): FAIL TestEgressAbsenceSkipsOnlyKernelConfirmedAbsent, 'proven absent egress chain must not fork filter cleanup: nft -a list chain inet platinum_filter forward'. The candidate tree: ok."
+    },
+    {
+      "id": "verify/giga/checks_resume_egress.py::network.resume_open_and_policy_egress",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check network.resume_open_and_policy_egress --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "0e87fec86b9c311dafa5bcef71d235f2dc90a947",
+      "result": "pass",
+      "detail": "Bench gate ACCEPT (phase, totals held): resume_phase_resume_network_setup_ms 18.5 -> 16.0 ms (+13.5%, noise 9.5%, other phases +4.0 ms), resume_ms 146 -> 147 ms (noise 5.8%), failures 0.",
+      "source": "shipgate.py re-judged 2026-11-09 15:58Z on the twin runs listed in metrics"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "4f93392cc93ecf18557539a70cb8bf80d1e4d507",
+      "result": "pass",
+      "detail": "Operator ran network.resume_open_and_policy_egress from this branch head on Development: PASS 13.9 s, open_resume_to_exec=1516 ms, policy_resume_to_exec=1215 ms. Dev hosts run main's host-agent, so this proves the live test (open and policy egress survive a resume), not this candidate's effect.",
+      "source": "giga run 20261109T155618-5cba84"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production resume latency",
+      "why": "A host-agent change reaches prod only through a host roll after promotion; the twin isolates the network phase."
+    }
+  ],
+  "rollback": "Revert the PR. host-agent only: no schema, API or guest change; hosts return to the two nft forks on their next roll.",
+  "links": []
+}

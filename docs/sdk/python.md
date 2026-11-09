@@ -188,6 +188,8 @@ sbx.expose(8000, public=True)    # public URL, no token
 
 **Metrics:** `sbx.metrics()` returns allocated resources plus live cpu/mem/disk. Live values are `None` until the first sample. `sbx.usage(since_ms=None)` returns cumulative billed usage.
 
+**Events:** `sbx.events(limit=None, before=None)` returns what happened to the sandbox, newest first: `{"events": [{"id", "time", "type", "severity", "message", "detail"}], "next_cursor": ...}`. Pass `next_cursor` as `before` for older events.
+
 ### Snapshots and forking
 
 Disk snapshots and clones. See [snapshots](../snapshots.md).

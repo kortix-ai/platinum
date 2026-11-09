@@ -119,6 +119,27 @@ test('install.sh path: only the fleet kernel\'s bundle is installed; a differing
   } finally { r.cleanup(); }
 });
 
+test('install.sh path: a large real module tree is accepted under pipefail (no SIGPIPE false negative)', () => {
+  // modules.dep first, then enough entries that tar is still writing when a
+  // first-match grep -q exits: `tar | grep -q` dies of SIGPIPE and pipefail
+  // would reject a valid tree.
+  const r = runStage(({ inst }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));
+    const src = mkdtempSync(join(tmpdir(), 'pt-mods-big-'));
+    writeFileSync(join(src, 'modules.dep'), 'kernel/net/vsock.ko: # big\n');
+    mkdirSync(join(src, 'kernel'));
+    for (let i = 0; i < 4000; i++) writeFileSync(join(src, 'kernel', `m${i}-${'x'.repeat(60)}.ko`), '');
+    const t = Bun.spawnSync(['tar', '-cf', join(inst, 'bin', 'modules-6.8.0-88-generic.tar.zst'), '-C', src, './modules.dep', './kernel']);
+    rmSync(src, { recursive: true, force: true });
+    expect(t.exitCode).toBe(0);
+  });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain('not a module tree');
+    expect(r.files).toContain('modules-6.8.0-88-generic.tar.zst');
+  } finally { r.cleanup(); }
+});
+
 test('install.sh path: an identical local bundle is left alone, a non-module-tree shipped bundle is ignored', () => {
   const same = runStage(({ inst, k }) => {
     writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));

@@ -6,6 +6,7 @@
 import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
+import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
 import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
@@ -2492,9 +2493,11 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?
  * bound the boot holds the mount (state pending, sub_path_deriving) and the
  * retry loop attaches it. Never throws: a start is not refused for an image.
  */
-export async function settleBootImages(sandboxId: string, waitMs = 50_000): Promise<void> {
-  const rows = await db.select({ volumeId: volumeMounts.volumeId, orgId: volumeMounts.orgId, subPath: volumeMounts.subPath, mountedCommitId: volumeMounts.mountedCommitId })
-    .from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.subPath, ''), sql`${volumeMounts.required} IS NOT FALSE`, isNull(volumeMounts.pinnedCommitId)));
+export async function settleBootImages(sandboxId: string, waitMs = 50_000, opening?: readonly BootImageMount[]): Promise<void> {
+  // Undefined retains the standalone caller's fresh read. An empty opening is
+  // a real answer (no required unpinned folder mounts), not a cache miss.
+  const rows = opening ?? await db.select(bootImageMountColumns)
+    .from(volumeMounts).where(bootImageMountWhere(sandboxId));
   await Promise.all(rows.map(async (m) => {
     try {
       const vol = await resolveVolume(m.orgId, m.volumeId);

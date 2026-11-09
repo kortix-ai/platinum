@@ -144,6 +144,7 @@ import {
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
@@ -674,6 +675,12 @@ app.get('/install.sh', async (c) => {
   // The CP's own private addresses: a host with an internal_ip is probed on it, from
   // one of these (cpPrivateIps.ts). Validated IPv4s only, so safe inside the quotes.
   const cpPrivateIps = vsockToken ? cpPrivateIpv4s().filter((ip) => ip !== cpIp).join(' ') : '';
+  // The edge proxy's port (PT_EDGE_PORT, default 80): the port this control plane
+  // dials for previews, so the host's edge listens there. Not 80 only when :80 is
+  // taken on the host (the Compose control plane's Caddy on the same machine); then
+  // setup-vsock-rpc.sh also firewalls it to the control plane, like :18048. At 80
+  // the script below is byte-for-byte what it was.
+  const edgePort = edgeListenPort();
   if (vsockToken && !vsockEnabled) {
     // A host that installs, registers, heartbeats and is then NEVER scheduled is
     // indistinguishable from a healthy idle host on every dashboard we have. The
@@ -693,7 +700,7 @@ app.get('/install.sh', async (c) => {
 # with || so a vsock hiccup never aborts the install — the host still reboots +
 # registers (worst case: unschedulable until a re-run).
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
-PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}' PT_API_URL="\$API_URL" \\
+PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}'${edgePort === 80 ? '' : ` PT_EDGE_PORT='${edgePort}'`} PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
   PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\
@@ -755,7 +762,7 @@ PT_VSOCK_RPC_TOKEN=${vsockToken}
 # already holds (EDGE_HMAC_SECRET MUST equal the CP's or every signed hint is
 # rejected), then a loopback gate that FAILS THE INSTALL before the host-agent
 # unit is ever enabled — a broken edge must never reach 'ready'.
-stage "6c/10 edge-proxy (Bun) on :80"
+stage "6c/10 edge-proxy (Bun) on :${edgePort}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 bash infra/scripts/install-host-bun.sh
 install -d -o platinum -g platinum "$INSTALL_DIR/apps/edge/node_modules"
@@ -765,7 +772,7 @@ umask 077
 cat > /etc/platinum/edge-proxy.env <<EOF
 DATABASE_URL=${heredocLiteral(edgeDbUrl)}
 EDGE_HMAC_SECRET=${heredocLiteral(edgeHmac)}
-${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\nEDGE_PEER_GATE=enforce\n` : ''}EDGE_PORT=80
+${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\nEDGE_PEER_GATE=enforce\n` : ''}EDGE_PORT=${edgePort}
 ${onFailureUrl ? `PT_ONFAILURE_URL=${heredocLiteral(onFailureUrl)}\n` : ''}EOF
 chmod 0600 /etc/platinum/edge-proxy.env
 umask 022
@@ -783,15 +790,15 @@ systemctl daemon-reload
 systemctl enable platinum-edge-proxy platinum-edge-env-sync
 systemctl restart platinum-edge-proxy
 for _i in \$(seq 1 30); do
-  systemctl is-active --quiet platinum-edge-proxy && ss -ltn | grep -qE ':80[[:space:]]' && break
+  systemctl is-active --quiet platinum-edge-proxy && ss -ltn | grep -qE ':${edgePort}[[:space:]]' && break
   sleep 1
 done
-if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':80[[:space:]]'; then
+if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':${edgePort}[[:space:]]'; then
   systemctl status platinum-edge-proxy --no-pager --full || true
-  echo "[install] FATAL: edge-proxy is not active and listening on :80 — refusing to enable the host-agent (a registered host with a dead :80 502s every preview)" >&2
+  echo "[install] FATAL: edge-proxy is not active and listening on :${edgePort} — refusing to enable the host-agent (a registered host with a dead :${edgePort} 502s every preview)" >&2
   exit 15
 fi
-echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/ || echo 000))"
+echo "[install] edge-proxy active on :${edgePort} (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://${edgeAuthority('127.0.0.1', edgePort)}/ || echo 000))"
 
 ` : '';
   const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
@@ -1115,7 +1122,9 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
     # FLEET_KVER, and only if it is a module tree. A host's own differing bundle
     # of that name is kept aside, never overwritten in place.
     MB="$INSTALL_DIR/bin/modules-$FLEET_KVER.tar.zst"
-    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Eq '(^|/)modules\\.dep$'; then
+    # grep -c, not -q: -q exits on the first match, tar dies of SIGPIPE (141) and
+    # pipefail turns a real module tree into a false negative.
+    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Ec '(^|/)modules\\.dep$' >/dev/null; then
       if [ -f "$K/modules-$FLEET_KVER.tar.zst" ] && ! cmp -s "$MB" "$K/modules-$FLEET_KVER.tar.zst"; then
         mv "$K/modules-$FLEET_KVER.tar.zst" "$K/modules-$FLEET_KVER.tar.zst.prev-\$(date -u +%Y%m%dT%H%M%SZ)"
         echo "[install] kept this host's previous modules-$FLEET_KVER.tar.zst aside (.prev-<time>)"
@@ -1240,7 +1249,7 @@ fi
 FLEET_ENV=\$(bash infra/scripts/fleet-profile-env.sh) || FLEET_ENV=""
 # PT_CH_UID names a user 01-bootstrap.sh creates; the agent refuses to start if
 # it is missing, so drop the flag rather than leave a host that never boots.
-if printf '%s\\n' "\$FLEET_ENV" | grep -q '^PT_CH_UID=' && ! id platinum-vmm >/dev/null 2>&1; then
+if grep -q '^PT_CH_UID=' <<<"\$FLEET_ENV" && ! id platinum-vmm >/dev/null 2>&1; then
   echo "[install] WARNING: no platinum-vmm user, so Cloud Hypervisor keeps running as root"
   FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
 fi

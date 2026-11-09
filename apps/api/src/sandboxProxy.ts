@@ -43,6 +43,7 @@ import { previewRevocationDenial } from './previewRevocation';
 import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
+import { edgeListenPort } from './edgePort';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -68,9 +69,9 @@ function sbxDomainValue(): string {
 /** Test-only: drop the memo so a suite can set the env and re-read it. */
 export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 
-// Where each sandbox host's edge-proxy lives. The default `:80` matches the
-// systemd unit. Override only if you remap.
-const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
+// Where each sandbox host's edge-proxy lives: PT_EDGE_PORT, default :80
+// (edgePort.ts; /install.sh writes the same port into each host's edge env).
+const EDGE_PORT = edgeListenPort();
 // Set by the host edge on every response it generates itself (apps/edge/src/verdict.ts).
 export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 /** Positive edge protocol proof required before HTTP request metering. */
