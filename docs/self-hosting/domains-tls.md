@@ -16,7 +16,7 @@ Point every name at the control plane, never at a sandbox host.
 | `*.sbx.example.com` | `A` | Preview URLs, if you turn them on |
 | `app.example.com` | `A` | The console, if you turn it on |
 
-A preview hostname is `<port>-<sandbox>.sbx.example.com`: one label under the domain, so one wildcard record covers every sandbox.
+A preview hostname is `<port>-<sandbox>.sbx.example.com`: one label under the domain, so one wildcard record covers every sandbox. Sandbox hosts in any region share it. Setting `PT_REGION` on the server adds the sandbox's region as a second label, `<port>-<sandbox>.<region>.sbx.example.com`, which then needs a `*.<region>.sbx.example.com` record and its own preview site in the `Caddyfile` for each region.
 
 ```bash
 dig +short api.example.com              # the control plane's address

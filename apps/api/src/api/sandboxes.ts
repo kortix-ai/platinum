@@ -103,6 +103,7 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
+import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
@@ -2188,40 +2189,11 @@ async function exposePorts(
   const portSuffix = isStdPort ? '' : `:${publicPort}`;
   const scheme = publicPort === 80 ? 'http' : 'https';
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
-  // Region label: `<port>-<shortid>.<region>.<domain>`.
-  //
-  // The point is that DNS alone routes a preview to the control plane that owns
-  // the sandbox — no lookup, no cross-region proxy hop. Without it, a US preview
-  // arriving at EU DNS has to be resolved and proxied back across the Atlantic
-  // (~87 ms each way), forever, for every URL ever issued in the flat shape.
-  //
-  // PUBLIC region, not the datacenter. sandboxes.region stores the DC (nl-ams);
-  // the public region (eu-west) spans several DCs, so labelling with the DC
-  // would change a sandbox's public URL when it moves between fr-par and nl-ams
-  // inside the same region. Same translation the read path does (see toApi).
-  //
-  // Additive: both matchSandboxHost (sandboxProxy.ts) and the host edge's
-  // parseHost read ONLY the first label, so previously-issued flat URLs keep
-  // resolving and this needs no migration.
-  //
-  // A DNS wildcard matches exactly ONE label, so *.sbx.<dom> does NOT cover
-  // this. Bringing up a new public region REQUIRES its own
-  // `*.<region>.sbx.<dom>` record + Caddy site block, alongside its hosts —
-  // otherwise URLs minted for it resolve nowhere. Falls back to the flat shape
-  // when the sandbox has no region yet, so an unplaced box still gets a URL.
-  // publicRegionForDatacenter PASSES THROUGH an unrecognised datacenter (it
-  // returns the input, so the read path can surface an odd value rather than
-  // hide it). A DNS label cannot do that: `.not-a-real-dc.sbx.<dom>` has no
-  // record and no certificate, so the preview would resolve nowhere. Only label
-  // with a value that is genuinely a public region; anything else degrades to
-  // the flat shape, which always resolves.
-  const regionLabelOf = (region: string | null | undefined): string => {
-    const r = publicRegionForDatacenter(region ?? null);
-    return r && isPublicRegion(r) ? `.${r}` : '';
-  };
-  const hostFor = (port: number, regionLabel: string): string => sbxDomain
-    ? `${port}-${shortId}${regionLabel}.${sbxDomain}`
-    : `${port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+  // Region label (`<port>-<shortid>.<region>.<domain>`) only on a regional
+  // control plane: see previewRegionLabel for when and why.
+  const regionLabelOf = (region: string | null | undefined): string => previewRegionLabel(region);
+  const hostFor = (port: number, regionLabel: string): string =>
+    previewHostname(port, shortId, regionLabel, sbxDomain, process.env.PUBLIC_HOST_IP ?? '127.0.0.1');
   const httpBaseUrl = (host: string): string => sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
 
   // FAST PATH: a re-expose that changes nothing. Prod 2026-10-16: 12,270

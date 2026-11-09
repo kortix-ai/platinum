@@ -72,7 +72,10 @@
 # `dns <provider> {env.DNS_API_TOKEN}`.
 #
 # Preview hosts are <port>-<sandbox>.{$PT_SBX_DOMAIN}: one label under the
-# domain, so the single wildcard site address covers them all.
+# domain, so the single wildcard site address covers them all. That holds while
+# PT_REGION is unset on the server (the default). With it set, previews become
+# <port>-<sandbox>.<region>.{$PT_SBX_DOMAIN}, and each region needs a site
+# `*.<region>.{$PT_SBX_DOMAIN}` like this one.
 *.{$PT_SBX_DOMAIN} {
 	tls {
 		on_demand
