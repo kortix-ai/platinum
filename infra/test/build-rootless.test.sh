@@ -240,7 +240,7 @@ cat > "$S/install" <<'EOF'
 [ "${FAKE_NOINSTALL:-0}" = 1 ] && exit 1; exit 0
 EOF
 chmod +x "$S/install"
-refuse "storage/ and tmp/ cannot be created (a stale bind mount)" FAKE_NOINSTALL=1
+refuse "storage/ and tmp/ cannot be created (a stale bind mount)" FAKE_NOINSTALL=1 PT_ROOTLESS_RUNDIR="$T/l/run"
 chk=$(grep -n 'command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die' "$LAUNCH" | cut -d: -f1)
 call=$(grep -n 'as_builder' "$LAUNCH" | grep -v 'as_builder() {' | head -1 | cut -d: -f1)
 [ -n "$chk" ] && [ -n "$call" ] && [ "$chk" -lt "$call" ] && pass "refuses before the drop when newuidmap/newgidmap are missing (uidmap is a podman Recommends)" || bad "no newuidmap check before the first as_builder call (check=$chk call=$call)"
