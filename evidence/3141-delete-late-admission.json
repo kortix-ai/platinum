@@ -34,8 +34,8 @@
     {
       "id": "verify/giga/checks_lifecycle.py::lifecycle.delete_twice_then_404",
       "kind": "giga",
-      "command": "cd verify/giga && python3 giga.py run --target lane --check lifecycle.delete_twice_then_404 --parallel 1",
-      "result": "not_run",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check lifecycle.delete_twice_then_404 --parallel 1",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -46,12 +46,19 @@
       "result": "pass",
       "detail": "Independent gate ACCEPT: delete 7 -> 6, delete_pre_enqueue 3 -> 2; host/guest identical, all other 12 official scenarios unchanged. No production latency measurement claimed.",
       "source": "bench ship: 20261109T045211-climb_delete-late-admission-fresh-c4d38da8e278.md; full13 runs 20261109T043411-9db51fa5680f-16640 and 20261109T041912-c4d38da8e278-11591"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "049b189d385b320710cbef80e18003f0485843ca",
+      "result": "pass",
+      "detail": "Operator ran lifecycle.delete_twice_then_404 from this PR head against Development: PASS in 1.5 s. Development ran main adb370dc9 without PR3141, so this verifies the registered lifecycle test, not the candidate latency effect. Official bench counts separately measure that effect.",
+      "source": "Operator bench note 2026-11-09 07:19 UTC; giga run 20261109T071629-ab7d2a"
     }
   ],
   "not_measured": [
     {
-      "what": "Live candidate dynamic test",
-      "why": "Evidence registers the existing DELETE lifecycle check for the PR lane runner. The result remains not_run until its exact-head result is verified; this evidence is intentionally not passing validation yet."
+      "what": "Exact-candidate live lane evaluation",
+      "why": "The Development lifecycle check passed against main without PR3141. It proves the test and existing DELETE contract, not this candidate effect. The next PR lane run must evaluate the new head; the prior lane light proof failed ch_round exit 1 and the operator is investigating."
     },
     {
       "what": "Production end-to-end latency and preprod release gate",
