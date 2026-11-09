@@ -59,9 +59,10 @@ def mode(pr):
 
 
 # One lane serves PR heads and release gates first come, first served: 27 admitted PRs submitted at once
-# (2026-11-09, most idle for weeks) would hold a release gate ~4.5 h. A regress head is submitted only for a
-# PR that moved in the last 48 h (an idle one is submitted once it is pushed or its branch updated), and at
-# most 3 are in flight; a feature is always submitted.
+# (2026-11-09, most idle for weeks) would hold a release gate ~4.5 h. A regress head is submitted only when
+# its commit is under 48 h old (an idle PR is submitted once it is pushed or its branch updated), and at
+# most 3 are in flight; a feature is always submitted. The head commit's date, not the PR's updated_at: a
+# label, a comment or our own report refresh moves updated_at on a PR nobody pushed.
 REGRESS_RECENT_H = 48
 REGRESS_INFLIGHT = 3
 
@@ -71,10 +72,11 @@ def regress_room(prs, states):
     return REGRESS_INFLIGHT - sum(1 for p in prs if mode(p) == "regress" and states.get(p["head"]["sha"]) == "pending")
 
 
-def may_submit(pr, now, room):
+def may_submit(pr, now, room, committed_at=None):
+    """committed_at: the head commit's committer date (ISO), read only for a regress head with room."""
     if mode(pr) != "regress":
         return True
-    at = parse_at(pr.get("updated_at"))
+    at = parse_at(committed_at)
     return room > 0 and at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
 
 
@@ -139,6 +141,11 @@ class GitHub:
                 break
             out += prs
         return out
+
+    def committed_at(self, sha):
+        """The commit's committer date (ISO), or None when unreadable."""
+        st, c = self.call("GET", f"/repos/{self.repo}/commits/{sha}")
+        return ((c or {}).get("commit") or {}).get("committer", {}).get("date") if st == 200 else None
 
     def dynamic_state(self, sha, context=CONTEXT):
         st, s = self.call("GET", f"/repos/{self.repo}/commits/{sha}/status")
@@ -358,7 +365,9 @@ def main():
             if sha not in states:
                 continue
             try:
-                action = handle(pr, gh, bench, now, current=states[sha], allowed=may_submit(pr, now, room))
+                fresh = states[sha] is None and mode(pr) == "regress" and room > 0
+                allowed = may_submit(pr, now, room, gh.committed_at(sha) if fresh else None)
+                action = handle(pr, gh, bench, now, current=states[sha], allowed=allowed)
                 if action == "submit" and states[sha] is None and mode(pr) == "regress":
                     room -= 1
             except Exception as e:  # one PR's failure must not stop the others

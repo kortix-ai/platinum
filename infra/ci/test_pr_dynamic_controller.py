@@ -115,9 +115,10 @@ class Handle(unittest.TestCase):
         self.assertEqual(pdc.regress_room(prs, states), 3)
         states[prs[0]["head"]["sha"]] = states[prs[1]["head"]["sha"]] = "pending"
         self.assertEqual(pdc.regress_room(prs, states), 1)                 # the feature never counts
-        self.assertTrue(pdc.may_submit(fix(5, recent), NOW, 1))
-        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 0))           # no room
-        self.assertFalse(pdc.may_submit(fix(5, old), NOW, 3))              # idle for weeks
+        self.assertTrue(pdc.may_submit(fix(5, old), NOW, 1, recent))       # pushed lately, whatever updated_at says
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 0, recent))   # no room
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, old))      # a head weeks old, though the PR was touched
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, None))     # commit date unreadable: hold
         self.assertTrue(pdc.may_submit(pr(), NOW, 0))                      # a feature always goes
         g, b = FakeGitHub(None), FakeBench(None)
         self.assertEqual(pdc.handle(fix(5, recent), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "held")
@@ -126,6 +127,13 @@ class Handle(unittest.TestCase):
         g, b = FakeGitHub("pending"), FakeBench({"state": "success", "description": "✅", "sha": SHA})
         self.assertEqual(pdc.handle(fix(5, old), g, b, NOW, log=lambda *_: None, current="pending", allowed=False,
                                     report=lambda n, r: "ok"), "post")
+
+    def test_the_commit_date_is_read_from_the_commit(self):
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        g.call = lambda m, path: (200, {"commit": {"committer": {"date": "2026-11-09T11:00:00Z"}}}) if path.endswith(SHA) else (404, None)
+        self.assertEqual(g.committed_at(SHA), "2026-11-09T11:00:00Z")
+        self.assertIsNone(g.committed_at("f" * 40))
 
     def test_a_fix_head_is_submitted_as_regress(self):
         g, b = FakeGitHub(None), FakeBench(None)
