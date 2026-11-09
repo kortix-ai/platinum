@@ -35,9 +35,10 @@ sed -i.bak '/^COMPOSE_FILE=/d' "$ENVF"; OUT=$(setup --build --source-version git
 # The merged stack.
 if docker compose version >/dev/null 2>&1; then
   sed -i.bak '/^COMPOSE_FILE=/d' "$ENVF"; echo "COMPOSE_FILE=$SS" >> "$ENVF"
-  CFG=$(cd "$D" && docker compose --env-file "$ENVF" --profile s3 config --format json 2>&1)
+  # Warnings (unset optional variables) go to stderr, apart from the JSON.
+  CFG=$(cd "$D" && docker compose --env-file "$ENVF" --profile s3 config --format json 2>"$T/config.err")
   if ! printf '%s' "$CFG" | jq -e . >/dev/null 2>&1; then
-    fail "docker compose config: $(printf '%s' "$CFG" | head -c 400)"
+    fail "docker compose config: $(head -c 400 "$T/config.err")"
   else
     q() { printf '%s' "$CFG" | jq -r "$1"; }
     PW=$(awk -F= '$1 == "POSTGRES_PASSWORD" { print substr($0, 19) }' "$ENVF")
