@@ -112,9 +112,9 @@ class Handle(unittest.TestCase):
         fix = lambda n, at: dict(pr(labels=("ready-for-test",), title="fix(x): y", number=n, sha=f"{n:040x}"), updated_at=at)
         prs = [fix(1, recent), fix(2, recent), fix(3, recent), fix(4, recent), pr()]
         states = {p["head"]["sha"]: None for p in prs}
-        self.assertEqual(pdc.regress_room(prs, states), 3)
+        self.assertEqual(pdc.regress_room(prs, states), pdc.REGRESS_INFLIGHT)
         states[prs[0]["head"]["sha"]] = states[prs[1]["head"]["sha"]] = "pending"
-        self.assertEqual(pdc.regress_room(prs, states), 1)                 # the feature never counts
+        self.assertEqual(pdc.regress_room(prs, states), pdc.REGRESS_INFLIGHT - 2)   # the feature never counts
         self.assertTrue(pdc.may_submit(fix(5, old), NOW, 1, recent))       # pushed lately, whatever updated_at says
         self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 0, recent))   # no room
         self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, old))      # a head weeks old, though the PR was touched
@@ -159,6 +159,14 @@ class Handle(unittest.TestCase):
         g.call = lambda m, path: (200, {"commit": {"committer": {"date": "2026-11-09T11:00:00Z"}}}) if path.endswith(SHA) else (404, None)
         self.assertEqual(g.committed_at(SHA), "2026-11-09T11:00:00Z")
         self.assertIsNone(g.committed_at("f" * 40))
+
+    def test_the_pr_that_waited_longest_gets_a_freed_slot_first(self):
+        # 2026-11-09: newest-first held #3162 for 20 min while newer PRs took every freed slot.
+        import inspect
+        src = inspect.getsource(pdc.main)
+        self.assertIn('sorted(prs, key=lambda p: p.get("updated_at") or "")', src)
+        self.assertNotIn("reverse=True", src)
+        self.assertGreaterEqual(pdc.REGRESS_INFLIGHT, 5)
 
     def test_a_fix_head_is_submitted_as_regress(self):
         g, b = FakeGitHub(None), FakeBench(None)

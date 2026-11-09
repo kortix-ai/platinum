@@ -64,7 +64,9 @@ def mode(pr):
 # most 3 are in flight; a feature is always submitted. The head commit's date, not the PR's updated_at: a
 # label, a comment or our own report refresh moves updated_at on a PR nobody pushed.
 REGRESS_RECENT_H = 48
-REGRESS_INFLIGHT = 3
+# 5, not 3: with every admitted PR on the lane, 3 held #3162 for 20 min while newer PRs took each freed slot
+# (2026-11-09). The 48 h head-commit window and the unlabeled feat/perf rule bound a burst on their own.
+REGRESS_INFLIGHT = 5
 
 
 def regress_room(prs, states):
@@ -376,8 +378,9 @@ def main():
                 bad += 1
                 print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
         room = regress_room(prs, states)
-        # The most recently moved PR gets the room first.
-        for pr in sorted(prs, key=lambda p: p.get("updated_at") or "", reverse=True):
+        # First come, first served: the PR that has waited longest gets a freed slot first. Newest-first starved
+        # a PR that stopped moving (#3162, 2026-11-09, behind three newer PRs for 20 min).
+        for pr in sorted(prs, key=lambda p: p.get("updated_at") or ""):
             sha = pr["head"]["sha"]
             if sha not in states:
                 continue
